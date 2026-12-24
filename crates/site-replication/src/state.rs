@@ -596,32 +596,110 @@ where
     })
 }
 
-pub fn request_endpoint(host: &dyn SiteReplicationHost, uri: &Uri, headers: &HeaderMap) -> String {
-    let scheme = get_source_scheme(headers)
-        .and_then(|value| {
-            value
-                .split(',')
-                .next()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_ascii_lowercase)
-        })
-        .or_else(|| uri.scheme_str().map(str::to_ascii_lowercase))
-        .unwrap_or_else(|| {
-            if runtime_tls_enabled(host) {
-                "https".to_string()
-            } else {
-                "http".to_string()
-            }
-        });
+/// Forwarded origin supplied by a trusted proxy for the current request.
+///
+/// Callers set these fields only when the socket peer is a configured trusted
+/// proxy; raw `X-Forwarded-*`, `Forwarded`, and `Host` headers are never
+/// forwarded into the persisted site endpoint on their own.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrustedProxyOrigin<'a> {
+    pub scheme: Option<&'a str>,
+    pub host: Option<&'a str>,
+}
 
-    let host_part = headers
+fn normalized_origin_scheme(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.eq_ignore_ascii_case("http") || value.eq_ignore_ascii_case("https") {
+        Some(value.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn valid_origin_authority(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '@' | '#' | '?'))
+    {
+        return None;
+    }
+    let parsed = Url::parse(&format!("http://{value}")).ok()?;
+    if parsed.host_str().is_none()
+        || parsed.port() == Some(0)
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn authority_hostname(authority: &str) -> Option<String> {
+    Url::parse(&format!("http://{authority}"))
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+}
+
+fn is_known_local_authority(authority: &str, configured_hosts: &[String]) -> bool {
+    let Some(hostname) = authority_hostname(authority) else {
+        return false;
+    };
+    if configured_hosts
+        .iter()
+        .any(|configured| authority_hostname(configured).is_some_and(|name| name.eq_ignore_ascii_case(&hostname)))
+    {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(&format!("http://{authority}")) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+pub fn request_endpoint(
+    host: &dyn SiteReplicationHost,
+    uri: &Uri,
+    headers: &HeaderMap,
+    trusted_origin: TrustedProxyOrigin<'_>,
+) -> String {
+    let scheme = normalized_origin_scheme(trusted_origin.scheme)
+        .or_else(|| {
+            if runtime_tls_enabled(host) {
+                Some("https".to_string())
+            } else {
+                uri.scheme_str()
+                    .filter(|scheme| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                    .map(str::to_ascii_lowercase)
+            }
+        })
+        .unwrap_or_else(|| "http".to_string());
+
+    let configured_hosts = host.local_endpoint_hosts();
+    let requested_host = headers
         .get(http::header::HOST)
         .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| uri.authority().map(|value| value.as_str().to_string()))
-        .or_else(|| host.local_endpoint_host_port())
+        .or_else(|| uri.authority().map(|value| value.as_str()));
+    let host_part = trusted_origin
+        .host
+        .and_then(valid_origin_authority)
+        .or_else(|| {
+            requested_host
+                .and_then(valid_origin_authority)
+                .filter(|authority| is_known_local_authority(authority, &configured_hosts))
+        })
+        .or_else(|| {
+            host.local_endpoint_host_port()
+                .and_then(|host_port| valid_origin_authority(&host_port))
+        })
         .unwrap_or_else(|| format!("127.0.0.1:{}", host.current_runtime_port()));
 
     format!("{scheme}://{host_part}")
@@ -641,12 +719,17 @@ pub fn runtime_console_port(host: &dyn SiteReplicationHost) -> Option<u16> {
         .and_then(|parsed| parsed.port_or_known_default())
 }
 
-pub fn site_replication_local_endpoint(host: &dyn SiteReplicationHost, uri: &Uri, headers: &HeaderMap) -> String {
-    let endpoint = request_endpoint(host, uri, headers);
+pub fn site_replication_local_endpoint(
+    host: &dyn SiteReplicationHost,
+    uri: &Uri,
+    headers: &HeaderMap,
+    trusted_origin: TrustedProxyOrigin<'_>,
+) -> String {
+    let endpoint = request_endpoint(host, uri, headers, trusted_origin);
     match Url::parse(&endpoint) {
         Ok(mut parsed) => {
             if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                return request_endpoint(host, &Uri::from_static("/"), &HeaderMap::new());
+                return request_endpoint(host, &Uri::from_static("/"), &HeaderMap::new(), TrustedProxyOrigin::default());
             }
             if parsed.port_or_known_default() == runtime_console_port(host)
                 && parsed.set_port(Some(host.current_runtime_port())).is_ok()
@@ -656,12 +739,12 @@ pub fn site_replication_local_endpoint(host: &dyn SiteReplicationHost, uri: &Uri
                 endpoint
             }
         }
-        Err(_) => request_endpoint(host, &Uri::from_static("/"), &HeaderMap::new()),
+        Err(_) => request_endpoint(host, &Uri::from_static("/"), &HeaderMap::new(), TrustedProxyOrigin::default()),
     }
 }
 
 pub fn current_local_runtime_endpoint(host: &dyn SiteReplicationHost) -> String {
-    site_replication_local_endpoint(host, &Uri::from_static("/"), &HeaderMap::new())
+    site_replication_local_endpoint(host, &Uri::from_static("/"), &HeaderMap::new(), TrustedProxyOrigin::default())
 }
 
 pub fn infer_site_name(endpoint: &str) -> String {

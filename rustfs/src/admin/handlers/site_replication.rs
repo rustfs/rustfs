@@ -935,7 +935,7 @@ fn non_negative_u64(value: i64) -> u64 {
 }
 
 fn current_local_peer(req: &AdminRequest, state: &SiteReplicationState) -> PeerInfo {
-    local_peer_at_endpoint(site_replication_local_endpoint(req.uri(), req.headers()), state)
+    local_peer_at_endpoint(site_replication_local_endpoint(req.uri(), req.headers(), req.client_info()), state)
 }
 
 fn existing_peer_for_endpoint(state: &SiteReplicationState, endpoint: &str) -> Option<PeerInfo> {
@@ -7534,7 +7534,7 @@ impl Operation for SiteReplicationAddHandler {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
         reject_site_replicator_on_public_admin(&cred)?;
         let replicate_ilm_expiry = sr_add_replicate_ilm_expiry(req.uri());
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let mut sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
         let admin_access_key = cred.access_key.clone();
@@ -7791,7 +7791,7 @@ impl Operation for SiteReplicationRemoveHandler {
         // transaction: a client that stalls mid-body must hold neither the
         // state-object lock nor the write half of the bucket-op RwLock (which
         // would starve every bucket-operation hook in the meantime).
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
         let admission_store =
             current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store is unavailable"))?;
@@ -7965,7 +7965,7 @@ fn unsupported_site_netperf_result(endpoint: String) -> SiteNetPerfNodeResult {
 impl Operation for SiteReplicationNetPerfHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
-        let endpoint = request_endpoint(req.uri(), req.headers());
+        let endpoint = request_endpoint(req.uri(), req.headers(), req.client_info());
         Ok(go_gob_site_netperf_response(&unsupported_site_netperf_result(endpoint)))
     }
 }
@@ -8199,7 +8199,7 @@ impl Operation for SRPeerJoinHandler {
         let initial_sync_only = query_pairs(req.uri())
             .get("initial-sync")
             .is_some_and(|value| value == "true");
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         // The body is fully read before the admission takes the lifecycle
         // guard: a sender that stalls mid-body must not block this node's
         // add/remove/rotate/reconciler.
@@ -8787,7 +8787,7 @@ impl Operation for SRPeerEditHandler {
         let ilm_expiry_override = sr_edit_ilm_expiry_override(req.uri());
         let endpoint_refresh_requested = queries.get("refresh-targets").is_some_and(|value| value == "true");
         let commit_fence = peer_edit_fence(&queries);
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let (refresh_id, incoming) = if endpoint_refresh_requested {
             let refresh: EndpointRefreshRequest = read_site_replication_json(req, "", false).await?;
             (Some(refresh.id), refresh.peer)
@@ -9340,7 +9340,7 @@ impl Operation for SRRotateServiceAccountHandler {
         // stale one. (The removed process mutex used to provide this
         // exclusion as a side effect.)
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let rotation_parent = cred.access_key.clone();
         let (pending_rotation, local_peer, previous_access_key) = update_site_replication_state_when_changed(move |state| {
             if !state.enabled() {

@@ -3252,28 +3252,49 @@ fn test_normalize_peer_map_by_identity_prefers_https_endpoint() {
 }
 
 #[test]
-fn test_request_endpoint_prefers_forwarded_proto() {
+fn test_request_endpoint_uses_trusted_forwarded_proto_and_host() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("x-forwarded-scheme", HeaderValue::from_static("http"));
     headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     headers.insert("host", HeaderValue::from_static("node-a.example.com:9000"));
 
-    let endpoint = request_endpoint(&TEST_HOST, &uri, &headers);
+    let endpoint = request_endpoint(
+        &TEST_HOST,
+        &uri,
+        &headers,
+        TrustedProxyOrigin {
+            scheme: Some("https"),
+            host: Some("node-a.example.com:9000"),
+        },
+    );
 
     assert_eq!(endpoint, "https://node-a.example.com:9000");
 }
 
 #[test]
-fn test_request_endpoint_uses_absolute_uri_without_host_header() {
-    let uri: Uri = "https://node-a.example.com:9443/rustfs/admin/v3/site-replication/status"
+fn test_request_endpoint_ignores_untrusted_forwarded_headers_and_host() {
+    let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+    headers.insert("x-forwarded-host", HeaderValue::from_static("attacker.example.com"));
+    headers.insert("host", HeaderValue::from_static("attacker.example.com:9000"));
+
+    let endpoint = request_endpoint(&TEST_HOST, &uri, &headers, TrustedProxyOrigin::default());
+
+    assert_eq!(endpoint, "http://127.0.0.1:9000");
+}
+
+#[test]
+fn test_request_endpoint_uses_local_absolute_uri_without_host_header() {
+    let uri: Uri = "https://127.0.0.1:9443/rustfs/admin/v3/site-replication/status"
         .parse()
         .unwrap();
     let headers = HeaderMap::new();
 
-    let endpoint = request_endpoint(&TEST_HOST, &uri, &headers);
+    let endpoint = request_endpoint(&TEST_HOST, &uri, &headers, TrustedProxyOrigin::default());
 
-    assert_eq!(endpoint, "https://node-a.example.com:9443");
+    assert_eq!(endpoint, "https://127.0.0.1:9443");
 }
 
 #[test]
@@ -3282,20 +3303,28 @@ fn test_request_endpoint_falls_back_to_https_when_tls_path_is_configured() {
         let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
         let headers = HeaderMap::new();
 
-        let endpoint = request_endpoint(&TEST_HOST, &uri, &headers);
+        let endpoint = request_endpoint(&TEST_HOST, &uri, &headers, TrustedProxyOrigin::default());
 
         assert!(endpoint.starts_with("https://"));
     });
 }
 
 #[test]
-fn test_site_replication_local_endpoint_uses_api_port_for_console_host_header() {
+fn test_site_replication_local_endpoint_uses_api_port_for_trusted_console_host() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
     let mut headers = HeaderMap::new();
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
     headers.insert("host", HeaderValue::from_static("node-a.example.com:9001"));
 
-    let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers);
+    let endpoint = site_replication_local_endpoint(
+        &TEST_HOST,
+        &uri,
+        &headers,
+        TrustedProxyOrigin {
+            scheme: Some("https"),
+            host: Some("node-a.example.com:9001"),
+        },
+    );
 
     assert_eq!(endpoint, "https://node-a.example.com:9000");
 }
@@ -3304,24 +3333,48 @@ fn test_site_replication_local_endpoint_uses_api_port_for_console_host_header() 
 fn test_site_replication_local_endpoint_preserves_ipv6_host() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
     let mut headers = HeaderMap::new();
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     headers.insert("host", HeaderValue::from_static("[::1]:9001"));
 
-    let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers);
+    let endpoint = site_replication_local_endpoint(
+        &TEST_HOST,
+        &uri,
+        &headers,
+        TrustedProxyOrigin {
+            scheme: Some("https"),
+            host: None,
+        },
+    );
 
     assert_eq!(endpoint, "https://[::1]:9000");
 }
 
 #[test]
-fn test_site_replication_local_endpoint_preserves_non_console_port() {
+fn test_site_replication_local_endpoint_preserves_trusted_non_console_port() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-    headers.insert("host", HeaderValue::from_static("lb.example.com:9443"));
+    let headers = HeaderMap::new();
 
-    let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers);
+    let endpoint = site_replication_local_endpoint(
+        &TEST_HOST,
+        &uri,
+        &headers,
+        TrustedProxyOrigin {
+            scheme: Some("https"),
+            host: Some("lb.example.com:9443"),
+        },
+    );
 
     assert_eq!(endpoint, "https://lb.example.com:9443");
+}
+
+#[test]
+fn test_site_replication_local_endpoint_rejects_untrusted_non_local_host() {
+    let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", HeaderValue::from_static("lb.example.com:9443"));
+
+    let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers, TrustedProxyOrigin::default());
+
+    assert_eq!(endpoint, "http://127.0.0.1:9000");
 }
 
 #[test]
@@ -3329,11 +3382,19 @@ fn test_site_replication_local_endpoint_rejects_forwarded_non_http_scheme() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("x-forwarded-proto", HeaderValue::from_static("ftp"));
-    headers.insert("host", HeaderValue::from_static("node-a.example.com:9000"));
+    headers.insert("host", HeaderValue::from_static("127.0.0.1:9000"));
 
-    let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers);
+    let endpoint = site_replication_local_endpoint(
+        &TEST_HOST,
+        &uri,
+        &headers,
+        TrustedProxyOrigin {
+            scheme: Some("ftp"),
+            host: None,
+        },
+    );
 
-    assert!(!endpoint.starts_with("ftp://"));
+    assert_eq!(endpoint, "http://127.0.0.1:9000");
 }
 
 #[test]
