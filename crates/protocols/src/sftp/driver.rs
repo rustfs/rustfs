@@ -41,7 +41,7 @@ use rustfs_gateway_types::dto::{AbortMultipartUploadInput, CopyObjectInput, List
 use rustfs_gateway_types::{BucketName, ObjectKey};
 use rustfs_utils::MaskedAccessKey;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Semaphore;
 use tracing::Instrument;
@@ -120,6 +120,16 @@ pub struct SftpDriver<S: StorageBackend + Send + Sync + 'static> {
     /// total is checked against read_cache_total_mem_limit before
     /// each populate call.
     pub(super) read_cache_in_use: Arc<AtomicU64>,
+    /// Process-wide ceiling on bytes buffered by open write handles
+    /// across every live SFTP session. Configured per installation via
+    /// RUSTFS_SFTP_WRITE_BUFFER_BYTES.
+    pub(super) write_buffer_limit: u64,
+    /// Process-wide accumulator of bytes currently reserved for open
+    /// write-handle part buffers. Shared across every SftpDriver.
+    pub(super) write_buffer_in_use: Arc<AtomicU64>,
+    /// Bytes reserved for each write handle in this session, released
+    /// on flush, failure, close, and session teardown.
+    write_buffer_reserved: HashMap<String, u64>,
     /// Per-session activity record. Stamp on every handler entry / exit
     /// so the per-session wedge watchdog can detect SFTP-handler silence
     /// independently of russh's own keepalive and inactivity layers.
@@ -142,6 +152,8 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         read_cache_window: u64,
         read_cache_total_mem_limit: u64,
         read_cache_in_use: Arc<AtomicU64>,
+        write_buffer_limit: u64,
+        write_buffer_in_use: Arc<AtomicU64>,
         session_diag: Arc<SessionDiag>,
     ) -> Self {
         Self {
@@ -155,7 +167,61 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
             read_cache_window,
             read_cache_total_mem_limit,
             read_cache_in_use,
+            write_buffer_limit,
+            write_buffer_in_use,
+            write_buffer_reserved: HashMap::new(),
             session_diag,
+        }
+    }
+
+    /// Reserve bytes for a write handle's part buffer. Returns false when
+    /// the reservation would push the process-wide total past the limit.
+    pub(super) fn reserve_write_buffer(&mut self, handle: &str, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.write_buffer_in_use.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.write_buffer_limit {
+                return false;
+            }
+            match self
+                .write_buffer_in_use
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        *self.write_buffer_reserved.entry(handle.to_owned()).or_insert(0) += bytes;
+        true
+    }
+
+    /// Release `bytes` of a write handle's reservation after a part flush.
+    pub(super) fn release_write_buffer(&mut self, handle: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let Some(reserved) = self.write_buffer_reserved.get_mut(handle) else {
+            return;
+        };
+        let released = bytes.min(*reserved);
+        *reserved -= released;
+        if *reserved == 0 {
+            self.write_buffer_reserved.remove(handle);
+        }
+        if released > 0 {
+            self.write_buffer_in_use.fetch_sub(released, Ordering::AcqRel);
+        }
+    }
+
+    /// Release every byte reserved for a handle (failure or close).
+    pub(super) fn release_all_write_buffer(&mut self, handle: &str) {
+        if let Some(bytes) = self.write_buffer_reserved.remove(handle) {
+            self.write_buffer_in_use.fetch_sub(bytes, Ordering::AcqRel);
         }
     }
 
@@ -674,79 +740,94 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
             phase,
         }) = removed
         else {
+            self.release_all_write_buffer(&handle);
             return Ok(ok_status(id));
         };
 
-        match phase {
-            WritePhase::Buffering { part_buffer } => {
-                // Small-file path. No multipart state exists so nothing
-                // to abort on failure.
-                self.commit_write(&bucket, &key, &open_attrs, part_buffer).await?;
-            }
-            WritePhase::Streaming {
-                upload_id,
-                abort_authorized,
-                part_buffer,
-                uploaded_parts,
-                next_part_number,
-            } => {
-                // Insert a tombstone before the close_streaming await so
-                // that if the future is cancelled, the Drop drain loop
-                // finds the upload_id and issues AbortMultipartUpload.
-                //
-                // On Ok: remove the tombstone. CompleteMultipartUpload
-                // has finalised the upload. A later AbortMultipartUpload
-                // from Drop would return NoSuchUpload. This will be
-                // logged in the Drop at debug but the tokio::spawn would
-                // still run. Removing the tombstone here avoids that
-                // spawn.
-                //
-                // On Err: keep the tombstone in place so Drop retries
-                // the abort. close_streaming has already attempted its
-                // own abort via close_abort_or_skip, but that attempt
-                // may itself have failed (transient network error,
-                // mid-call cancellation). The tombstone-before-await
-                // pattern survives such abort-failure modes; removing
-                // the tombstone on Err would trust the inline abort
-                // unconditionally, which the tombstone exists to avoid.
-                //
-                // The synchronous window between the await returning Ok
-                // and the remove call below contains no other await, so
-                // cancellation cannot fire between them.
-                self.handles.insert(
-                    handle.clone(),
-                    build_write_tombstone(&bucket, &key, &attrs, upload_id.clone(), abort_authorized),
-                );
-                let result = self
-                    .close_streaming(&bucket, &key, upload_id, abort_authorized, part_buffer, uploaded_parts, next_part_number)
-                    .await;
-                match result {
-                    Ok(()) => {
-                        self.handles.remove(&handle);
+        let result: Result<(), SftpError> = async {
+            match phase {
+                WritePhase::Buffering { part_buffer } => {
+                    // Small-file path. No multipart state exists so nothing
+                    // to abort on failure.
+                    self.commit_write(&bucket, &key, &open_attrs, part_buffer).await?;
+                }
+                WritePhase::Streaming {
+                    upload_id,
+                    abort_authorized,
+                    part_buffer,
+                    uploaded_parts,
+                    next_part_number,
+                } => {
+                    // Insert a tombstone before the close_streaming await so
+                    // that if the future is cancelled, the Drop drain loop
+                    // finds the upload_id and issues AbortMultipartUpload.
+                    //
+                    // On Ok: remove the tombstone. CompleteMultipartUpload
+                    // has finalised the upload. A later AbortMultipartUpload
+                    // from Drop would return NoSuchUpload. This will be
+                    // logged in the Drop at debug but the tokio::spawn would
+                    // still run. Removing the tombstone here avoids that
+                    // spawn.
+                    //
+                    // On Err: keep the tombstone in place so Drop retries
+                    // the abort. close_streaming has already attempted its
+                    // own abort via close_abort_or_skip, but that attempt
+                    // may itself have failed (transient network error,
+                    // mid-call cancellation). The tombstone-before-await
+                    // pattern survives such abort-failure modes; removing
+                    // the tombstone on Err would trust the inline abort
+                    // unconditionally, which the tombstone exists to avoid.
+                    //
+                    // The synchronous window between the await returning Ok
+                    // and the remove call below contains no other await, so
+                    // cancellation cannot fire between them.
+                    self.handles.insert(
+                        handle.clone(),
+                        build_write_tombstone(&bucket, &key, &attrs, upload_id.clone(), abort_authorized),
+                    );
+                    let result = self
+                        .close_streaming(
+                            &bucket,
+                            &key,
+                            upload_id,
+                            abort_authorized,
+                            part_buffer,
+                            uploaded_parts,
+                            next_part_number,
+                        )
+                        .await;
+                    match result {
+                        Ok(()) => {
+                            self.handles.remove(&handle);
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
+                }
+                WritePhase::Failed {
+                    upload_id,
+                    abort_authorized,
+                } => {
+                    // Handle entered WritePhase::Failed via an earlier
+                    // UploadPart failure. Release the upload_id so S3 does
+                    // not hold partial state.
+                    // Error and skip paths are both log-and-continue: the
+                    // client already saw the write error that poisoned the
+                    // handle, so close itself returns Ok. Cancellation of
+                    // close_abort_or_skip leaves the tombstone for Drop.
+                    self.handles.insert(
+                        handle.clone(),
+                        build_write_tombstone(&bucket, &key, &attrs, upload_id.clone(), abort_authorized),
+                    );
+                    self.close_abort_or_skip(&bucket, &key, &upload_id, abort_authorized, "Failed handle")
+                        .await;
+                    self.handles.remove(&handle);
                 }
             }
-            WritePhase::Failed {
-                upload_id,
-                abort_authorized,
-            } => {
-                // Handle entered WritePhase::Failed via an earlier
-                // UploadPart failure. Release the upload_id so S3 does
-                // not hold partial state.
-                // Error and skip paths are both log-and-continue: the
-                // client already saw the write error that poisoned the
-                // handle, so close itself returns Ok. Cancellation of
-                // close_abort_or_skip leaves the tombstone for Drop.
-                self.handles.insert(
-                    handle.clone(),
-                    build_write_tombstone(&bucket, &key, &attrs, upload_id.clone(), abort_authorized),
-                );
-                self.close_abort_or_skip(&bucket, &key, &upload_id, abort_authorized, "Failed handle")
-                    .await;
-                self.handles.remove(&handle);
-            }
+            Ok(())
         }
+        .await;
+        self.release_all_write_buffer(&handle);
+        result?;
 
         Ok(ok_status(id))
     }
@@ -1071,6 +1152,10 @@ impl<S: StorageBackend + Send + Sync + 'static> Drop for SftpDriver<S> {
         let credentials = self.session_context.credentials().clone();
         let peer = self.session_context.source_ip;
         let backend_op_timeout_secs = self.backend_op_timeout_secs;
+        let leftover: u64 = self.write_buffer_reserved.drain().map(|(_, bytes)| bytes).sum();
+        if leftover > 0 {
+            self.write_buffer_in_use.fetch_sub(leftover, Ordering::AcqRel);
+        }
 
         for (_handle_id, handle_state) in self.handles.drain() {
             let HandleState::Write { bucket, key, phase, .. } = handle_state else {
