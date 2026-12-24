@@ -223,11 +223,11 @@ impl Operation for GetBucketLifecycleV5Handler {
         let rules_access = authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_RULES, &snapshot).await;
         let versioning_access = authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_VERSIONING, &snapshot).await;
         if let (Err(rules), Err(versioning)) = (&rules_access, &versioning_access) {
-            let failed = [(READ_RULES, rules), (READ_VERSIONING, versioning)]
-                .into_iter()
-                .filter(|(_, error)| error.code() != &S3ErrorCode::AccessDenied)
-                .map(|(action, _)| action);
-            return unavailable(&req, bucket, failed).await;
+            let failed = [
+                (rules.code() != &S3ErrorCode::AccessDenied).then_some(READ_RULES),
+                (versioning.code() != &S3ErrorCode::AccessDenied).then_some(READ_VERSIONING),
+            ];
+            return unavailable(&req, bucket, failed.into_iter().flatten()).await;
         }
         let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
         let mut output = json!({"name":format!("buckets/{bucket}/lifecycle"), "sections":{}});

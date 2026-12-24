@@ -201,6 +201,11 @@ mod tests {
         let spec: serde_json::Value = serde_json::from_str(include_str!("../../../admin/openapi.v5.json")).unwrap();
         let mut declared = Vec::new();
         for (path, verbs) in spec["paths"].as_object().unwrap() {
+            // Gateway route records use the Rust field names for these parameters.
+            let path = path
+                .replace("{vectorBucket}", "{vector_bucket}")
+                .replace("{serviceAccount}", "{service_account}")
+                .replace("{temporaryAccount}", "{temporary_account}");
             for verb in verbs.as_object().unwrap().keys() {
                 declared.push(format!("{} /rustfs/admin/v5{path}", verb.to_ascii_uppercase()));
             }
@@ -212,9 +217,15 @@ mod tests {
         declared.sort_unstable();
         mounted.sort_unstable();
         assert_eq!(mounted, declared);
-        assert_eq!(ROWS.len() + deferred.len(), added.len());
 
-        for record in added {
+        // Some native routes, including MFA, also exist in the legacy table.
+        let mounted_routes = native::ROUTES
+            .iter()
+            .filter(|record| contains(record.operation))
+            .collect::<Vec<_>>();
+        assert_eq!(ROWS.len(), mounted_routes.len());
+
+        for record in mounted_routes.into_iter().chain(deferred) {
             assert!(
                 !object_lambda_dialect
                     .claimed_operations()
