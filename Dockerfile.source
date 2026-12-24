@@ -255,7 +255,7 @@ LABEL name="RustFS (dev-local)" \
     vcs-ref="${VCS_REF}" \
     description="RustFS - local development image built from source (NOT for production)."
 
-# Minimal runtime deps: certificates + tzdata + coreutils (for chroot --userspec)
+# Minimal runtime deps: certificates + tzdata + coreutils
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
@@ -268,7 +268,7 @@ RUN set -eux; \
     coreutils; \
     rm -rf /var/lib/apt/lists/*
 
-# Create a conventional runtime user/group (final switch happens in entrypoint via chroot --userspec)
+# Create the runtime user/group used by the final stage
 RUN set -eux; \
     groupadd -g 10001 rustfs; \
     useradd -u 10001 -g rustfs -M -s /usr/sbin/nologin rustfs
@@ -302,6 +302,6 @@ ENV RUSTFS_VOLUMES="/data" \
 EXPOSE 9000
 VOLUME ["/data"]
 
-# Keep root here; entrypoint will drop privileges using chroot --userspec
+USER rustfs
 ENTRYPOINT ["/etc/rustfs/entrypoint.sh"]
 CMD ["/usr/bin/rustfs"]

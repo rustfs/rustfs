@@ -15,6 +15,7 @@
 services:
   rustfs-decommission-latest:
     image: ${RUSTFS_DOCKER_IMAGE:-rustfs-local:decommission-latest}
+    user: "${RUSTFS_HOST_UID:-10001}:${RUSTFS_HOST_GID:-10001}"
     entrypoint:
       - /bin/sh
       - -lc

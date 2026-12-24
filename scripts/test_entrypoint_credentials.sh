@@ -41,6 +41,10 @@ for dockerfile in Dockerfile Dockerfile.glibc Dockerfile.source Dockerfile.decom
   assert_contains "$ROOT_DIR/$dockerfile" "bootstrap/"
   assert_contains "$ROOT_DIR/$dockerfile" "/etc/rustfs/entrypoint.sh"
   assert_contains "$ROOT_DIR/$dockerfile" "/usr/bin/rc"
+  if ! awk '/^USER rustfs[[:space:]]*$/{u=NR} /^ENTRYPOINT/{e=NR} END{exit !(u && e && u < e)}' "$ROOT_DIR/$dockerfile"; then
+    echo "$dockerfile must switch to USER rustfs before ENTRYPOINT" >&2
+    exit 1
+  fi
 done
 
 if [ "$(jq -c . "$ROOT_DIR/bootstrap/buckets.json")" != "[]" ]; then

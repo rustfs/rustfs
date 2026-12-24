@@ -597,10 +597,15 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
     log_info "Removing existing container (if any)..."
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
+    # Prepare the host bind mount and run as the host user so the container
+    # can write the data directory while the image default stays non-root.
+    mkdir -p "/tmp/${CONTAINER_NAME}"
+
     # Start RustFS container
     log_info "Starting RustFS container..."
     docker run -d --name "${CONTAINER_NAME}" \
         --network "${NETWORK_NAME}" \
+        --user "$(id -u):$(id -g)" \
         -p "${S3_PORT}:9000" \
         -e RUSTFS_ADDRESS=0.0.0.0:9000 \
         -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
