@@ -426,10 +426,13 @@ mod vector_runtime_tests {
     }
 
     #[tokio::test]
-    async fn vector_default_spawn_does_not_start_discovery() {
+    async fn vector_default_spawn_starts_discovery_and_explicit_off_without_requests_skips_spawn() {
         let source = Source::new(vec![]);
-        let runtime = spawn_vector_maintenance(
-            VectorMaintenanceRuntimeConfig::default(),
+        let disabled = spawn_vector_maintenance(
+            VectorMaintenanceRuntimeConfig {
+                enabled: false,
+                ..Default::default()
+            },
             ServerContextSlot::new(),
             TestCatalogObjectBackend::default(),
             VectorMaintenanceExecutionContext {
@@ -441,8 +444,40 @@ mod vector_runtime_tests {
             &CancellationToken::new(),
         )
         .unwrap();
-        assert!(runtime.is_none());
+        assert!(disabled.is_none());
         assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+
+        let shutdown = CancellationToken::new();
+        let default_cfg = VectorMaintenanceRuntimeConfig {
+            execution_account: "maintenance-user".into(),
+            ..Default::default()
+        };
+        assert!(default_cfg.enabled);
+        let runtime = spawn_vector_maintenance(
+            default_cfg,
+            Arc::new(ReadyServer),
+            TestCatalogObjectBackend::default(),
+            VectorMaintenanceExecutionContext {
+                identity: identity(),
+                source: source.clone(),
+                executor: Arc::new(Executor),
+            },
+            None,
+            &shutdown,
+        )
+        .unwrap()
+        .expect("default enabled maintenance spawns worker");
+        tokio::time::timeout(Duration::from_secs(5), source.catalog_scanned.notified())
+            .await
+            .expect("default enabled worker runs initial discovery pass");
+        assert!(source.optimization_calls.load(Ordering::SeqCst) >= 1);
+        shutdown.cancel();
+        let mut runtime = runtime;
+        tokio::time::timeout(Duration::from_secs(5), runtime.join_result())
+            .await
+            .expect("worker drains cleanly")
+            .expect("join result")
+            .expect("clean shutdown");
     }
 
     #[tokio::test(start_paused = true)]

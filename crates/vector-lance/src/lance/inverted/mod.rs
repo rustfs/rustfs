@@ -119,6 +119,10 @@ impl SnapshotInvertedIndex {
     /// Evaluate exact multi-field BM25 scores over active covered fields directly from the
     /// persisted inverted index artifacts, matching `lance::text::search` scoring semantics.
     ///
+    /// Exact `f64` score ties at the `top_k` boundary are broken deterministically by `row_id`;
+    /// callers requiring lexical `key` tie-breaking across tied scores should pass a candidate
+    /// window and re-rank via [`rank_inverted_matches_with_keys`].
+    ///
     /// # Errors
     /// Returns [`DatasetError::InvalidColumn`] if a queried field is unconfigured or still `BUILDING`,
     /// or [`DatasetError::InvalidQueryLimit`] if `top_k > 10_000`.

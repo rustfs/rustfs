@@ -20373,6 +20373,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_paths(&self, volume: &str, paths: &[String]) -> Result<()> {
+        super::validate_delete_volume(volume, true)?;
         for path in paths {
             pool_meta_native::reject_raw_path(&self.root, volume, path)?;
             multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
@@ -21004,6 +21005,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
+        super::validate_delete_volume(volume, false)?;
         let p = self.io_get_bucket_path(volume)?;
         invalidate_append_directory_synced(&self.append_directory_synced, &p);
         // Deferred cleanup can recheck a retired generation under its metadata

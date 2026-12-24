@@ -454,11 +454,13 @@ pub(crate) struct PlannedInvertedCoverageTransition {
 /// - Assigns strictly increasing `config_version`s for newly added fields (including re-added fields).
 /// - Drops removed fields and all retired/deleted/compacted fragment coverage.
 /// - Reuses existing immutable `InvertedArtifactRef`s whenever `(field, config_version, fragment_id, physical_rows, deletion)`
-///   is unchanged, rebuilds previously covered fragments whose deletion vectors changed, and builds
-///   newly created fragments (`!base_fragment_ids.contains(&fragment.id)`) while leaving pre-existing
-///   uncovered legacy fragments untouched until compacted or backfilled.
+///   is unchanged, rebuilds previously covered fragments whose deletion vectors changed, builds
+///   newly created fragments (`!base_fragment_ids.contains(&fragment.id)`), and finalizes any surviving
+///   0-live-row pre-build fragments when a field transitions from `BUILDING` to `ACTIVE`, while leaving
+///   pre-existing uncovered legacy fragments untouched until compacted or backfilled.
 pub(crate) fn plan_inverted_coverage_transition(
     base: Option<&InvertedIndexManifest>,
+    base_search: Option<&SearchConfiguration>,
     base_fragments: &[Fragment],
     target_search: &SearchConfiguration,
     candidate_fragments: &[Fragment],
@@ -514,6 +516,7 @@ pub(crate) fn plan_inverted_coverage_transition(
             if building && !max_building_fragment_id.is_some_and(|max_id| fragment.id > max_id) {
                 continue;
             }
+            let was_building = base_search.is_some_and(|prev| prev.is_building(field_name));
             let prev_for_field_fragment = base
                 .and_then(|prev| prev.artifact_for(field_name, fragment.id))
                 .filter(|art| art.field_config_version == cfg.config_version);
@@ -528,7 +531,7 @@ pub(crate) fn plan_inverted_coverage_transition(
                         config_version: cfg.config_version,
                     });
                 }
-                None if !base_fragment_ids.contains(&fragment.id) => {
+                None if !base_fragment_ids.contains(&fragment.id) || (was_building && !building) => {
                     needed_fields.push(PendingFieldBuild {
                         field_name: field_name.clone(),
                         language: cfg.language.clone(),
@@ -586,7 +589,7 @@ mod tests {
         let mut frag0 = Fragment::new(0);
         frag0.physical_rows = Some(10);
         let s1 = search_with(&[("body", Some("en")), ("title", None)], None);
-        let p1 = plan_inverted_coverage_transition(None, &[], &s1, std::slice::from_ref(&frag0))
+        let p1 = plan_inverted_coverage_transition(None, None, &[], &s1, std::slice::from_ref(&frag0))
             .expect("plan 1")
             .expect("some plan 1");
         assert_eq!(p1.fields["body"].config_version, 1);
@@ -635,9 +638,15 @@ mod tests {
 
         // Remove "body": "title" retains config_version 2 and reuses its artifact; "body" artifact retired.
         let s2 = search_with(&[("title", None)], None);
-        let p2 = plan_inverted_coverage_transition(Some(&base1), std::slice::from_ref(&frag0), &s2, std::slice::from_ref(&frag0))
-            .expect("plan 2")
-            .expect("some plan 2");
+        let p2 = plan_inverted_coverage_transition(
+            Some(&base1),
+            Some(&s1),
+            std::slice::from_ref(&frag0),
+            &s2,
+            std::slice::from_ref(&frag0),
+        )
+        .expect("plan 2")
+        .expect("some plan 2");
         assert_eq!(p2.fields.len(), 1);
         assert_eq!(p2.fields["title"].config_version, 2);
         assert_eq!(p2.next_config_version, 3);
@@ -656,10 +665,15 @@ mod tests {
         // "body" MUST receive config_version 3 (never reusing 1), and only frag1 > 0 is built while BUILDING.
         let frag1 = Fragment { id: 1, ..frag0.clone() };
         let s3 = search_with(&[("body", Some("fr")), ("title", None)], Some((&["body"], 0)));
-        let p3 =
-            plan_inverted_coverage_transition(Some(&base2), std::slice::from_ref(&frag0), &s3, &[frag0.clone(), frag1.clone()])
-                .expect("plan 3")
-                .expect("some plan 3");
+        let p3 = plan_inverted_coverage_transition(
+            Some(&base2),
+            Some(&s2),
+            std::slice::from_ref(&frag0),
+            &s3,
+            &[frag0.clone(), frag1.clone()],
+        )
+        .expect("plan 3")
+        .expect("some plan 3");
         assert_eq!(p3.fields["title"].config_version, 2);
         assert_eq!(p3.fields["body"].config_version, 3);
         assert_eq!(p3.next_config_version, 4);
@@ -670,12 +684,45 @@ mod tests {
 
         // Legacy populated base (`base == None`, `base_fragments == &[frag0]`) appending `frag1`:
         // `frag0` stays uncovered while newly written `frag1` is scheduled for `.rfts` construction.
-        let p_legacy = plan_inverted_coverage_transition(None, std::slice::from_ref(&frag0), &s2, &[frag0.clone(), frag1])
-            .expect("legacy plan")
-            .expect("some legacy plan");
+        let p_legacy =
+            plan_inverted_coverage_transition(None, Some(&s2), std::slice::from_ref(&frag0), &s2, &[frag0.clone(), frag1])
+                .expect("legacy plan")
+                .expect("some legacy plan");
         assert_eq!(p_legacy.fields["title"].config_version, 1);
         assert!(p_legacy.reused_artifacts.is_empty());
         assert_eq!(p_legacy.pending_fragments.len(), 1);
         assert_eq!(p_legacy.pending_fragments[0].fragment.id, 1);
+
+        // Surviving pre-build fragment (`frag0.id <= max_fragment_id`) transitioning from `BUILDING -> ACTIVE`
+        // (`was_building && !building`) MUST be scheduled in `pending_fragments` so it receives `.rfts` coverage.
+        let s_building = search_with(&[("body", Some("en"))], Some((&["body"], 0)));
+        let s_active = search_with(&[("body", Some("en"))], None);
+        let base_building = InvertedIndexManifest {
+            encoding_version: 1,
+            bucket_incarnation: Uuid::from_u128(1),
+            table_id: Uuid::from_u128(2).to_string(),
+            next_config_version: 2,
+            fields: BTreeMap::from([(
+                "body".into(),
+                FieldInvertedConfiguration {
+                    config_version: 1,
+                    language: Some("en".into()),
+                },
+            )]),
+            artifacts: Vec::new(),
+        };
+        let p_activate = plan_inverted_coverage_transition(
+            Some(&base_building),
+            Some(&s_building),
+            std::slice::from_ref(&frag0),
+            &s_active,
+            std::slice::from_ref(&frag0),
+        )
+        .expect("activation plan")
+        .expect("some activation plan");
+        assert_eq!(p_activate.pending_fragments.len(), 1);
+        assert_eq!(p_activate.pending_fragments[0].fragment.id, 0);
+        assert_eq!(p_activate.pending_fragments[0].fields[0].field_name, "body");
+        assert_eq!(p_activate.pending_fragments[0].fields[0].config_version, 1);
     }
 }

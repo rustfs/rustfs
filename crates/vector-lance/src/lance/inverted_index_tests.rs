@@ -1548,3 +1548,266 @@ async fn legacy_pre_pr06_fulltext_index_upgrade_partial_coverage_ann_compaction_
     .await
     .expect("legacy pre-PR06 upgrade and partial coverage test timed out");
 }
+
+#[tokio::test]
+async fn historical_maintenance_recovery_after_metadata_update_and_zero_live_row_text_build_activation() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        // ── Part A: `prepare_exact_catalog_candidate` recovers historical `CreateIndex`, `ReserveFragments`,
+        //    and `Rewrite` commits even after a later `UpdateMetadataConfiguration` changed `self.index.search`! ──
+        let (fixture, adapter, access) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 4).await;
+        let resource =
+            CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+        let ns = Namespace::parse("indexes").unwrap();
+        let cat_name = CatalogName::parse("service-index").unwrap();
+
+        {
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 180_001).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            adapter
+                .update_metadata_configuration(&access, req, BTreeMap::from([("title".to_owned(), Some("en".to_owned()))]))
+                .await
+                .unwrap();
+        }
+        let rows: Vec<VectorRecord> = (0..1_040_usize)
+            .map(|i| VectorRecord {
+                key: format!("rec-{i:04}"),
+                data: vec![(i % 32) as f32 + 1.0, ((i / 32) % 32) as f32 + 1.0, 0.25, 1.0],
+                metadata: Some(
+                    json!({"title": format!("historical recovery doc {i}"), "notes": format!("note {i}")})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            })
+            .collect();
+        for (chunk_idx, chunk) in rows.chunks(520).enumerate() {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 180_002 + chunk_idx as u128).await;
+            req.parts.operation = "put-vectors".into();
+            adapter.put_vectors(&access, req, chunk).await.unwrap();
+        }
+
+        // Run ANN `CreateIndex` (`v5`), then two-stage Compaction (`ReserveFragments` `v6` + `Rewrite` `v7`),
+        // capturing each stage's `expected_head` and published `(metadata, descriptor)`.
+        let ann_base_head = fixture
+            .store
+            .read_catalog_head(access.bucket(), &ns, &cat_name)
+            .await
+            .unwrap();
+        {
+            let authorizer = Arc::new(TestPublicationAdmission {
+                resource: resource.clone(),
+                pause_at: usize::MAX,
+                allowed: std::sync::atomic::AtomicBool::new(true),
+                candidates: tokio::sync::Mutex::new(Vec::new()),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            let (ann_adapter, ann_access) = reopen_maintenance_adapter(&fixture).await;
+            let control = maintenance_control();
+            let ann_adapter = ann_adapter
+                .with_maintenance_publication_authorizer(authorizer)
+                .unwrap()
+                .with_maintenance_control(control.clone())
+                .unwrap();
+            let index = current_index_spec(&fixture, &ann_access).await;
+            let mut ann_req = maintenance_request(&fixture, &ann_access, &index, 180_010).await;
+            ann_req.parts.operation = "ann-build".into();
+            let base = ann_adapter.maintenance_base(&ann_access, &ann_req).await.unwrap();
+            let handler = Arc::new(ann_adapter.handler(Some(ann_req)));
+            super::super::dataset::build_ann(base.dataset.clone(), &index, handler, &control)
+                .await
+                .unwrap()
+                .expect("ANN built at v5");
+        }
+        let after_ann_head = fixture
+            .store
+            .read_catalog_head(access.bucket(), &ns, &cat_name)
+            .await
+            .unwrap();
+
+        let after_reserve_head = {
+            let authorizer = Arc::new(TestPublicationAdmission {
+                resource: resource.clone(),
+                pause_at: usize::MAX,
+                allowed: std::sync::atomic::AtomicBool::new(true),
+                candidates: tokio::sync::Mutex::new(Vec::new()),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            let (comp_adapter, comp_access) = reopen_maintenance_adapter(&fixture).await;
+            let control = maintenance_control();
+            let comp_adapter = comp_adapter
+                .with_maintenance_publication_authorizer(authorizer)
+                .unwrap()
+                .with_maintenance_control(control.clone())
+                .unwrap();
+            let index = current_index_spec(&fixture, &comp_access).await;
+            let mut comp_req = maintenance_request(&fixture, &comp_access, &index, 180_020).await;
+            comp_req.parts.operation = "reserve-fragments".into();
+            let base = comp_adapter.maintenance_base(&comp_access, &comp_req).await.unwrap();
+            let task = super::super::commit::plan_bounded_compaction_task(&base.dataset)
+                .await
+                .unwrap()
+                .expect("2 fragments eligible for compaction");
+            let rewrite_res = task.execute(&base.dataset).await.unwrap();
+            let expected_fragments = rewrite_res.new_fragments.len() as u32;
+            let handler = comp_adapter.compaction_handler(
+                comp_req,
+                CatalogCommitId::try_new(uuid::Uuid::from_u128(180_021).to_string()).unwrap(),
+                expected_fragments,
+                control,
+            );
+            let pause = handler.pause_after_reserve();
+            let mut working = comp_adapter
+                .open_for_compaction(base.info().manifest_version, handler)
+                .await
+                .unwrap();
+            let compaction_opts = super::super::dataset::compaction_options();
+            let mut commit_fut = Box::pin(lance::dataset::optimize::commit_compaction(
+                &mut working,
+                vec![rewrite_res],
+                Arc::new(lance::dataset::index::DatasetIndexRemapperOptions::default()),
+                &compaction_opts,
+            ));
+            tokio::select! {
+                res = &mut commit_fut => panic!("compaction bypassed reserve pause: {res:?}"),
+                _ = pause.entered.notified() => {}
+            }
+            let reserved_head = fixture
+                .store
+                .read_catalog_head(access.bucket(), &ns, &cat_name)
+                .await
+                .unwrap();
+            pause.release.notify_one();
+            commit_fut.await.unwrap();
+            reserved_head
+        };
+        let after_rewrite_head = fixture
+            .store
+            .read_catalog_head(access.bucket(), &ns, &cat_name)
+            .await
+            .unwrap();
+
+        // Advance Catalog head with `UpdateMetadataConfiguration` (`v8`), adding `"notes"` (`BUILDING`)
+        // so `reopen_maintenance_adapter` now binds the newer 2-field `SearchConfiguration`!
+        {
+            let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
+            let index = current_index_spec(&fixture, &access).await;
+            let mut req = maintenance_request(&fixture, &access, &index, 180_030).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            let updated = adapter
+                .update_metadata_configuration(
+                    &access,
+                    req,
+                    BTreeMap::from([("notes".to_owned(), None), ("title".to_owned(), Some("en".to_owned()))]),
+                )
+                .await
+                .unwrap();
+            assert!(updated.is_building("notes"));
+        }
+
+        // Reopen with the NEW `v8` search config and verify `prepare_exact_catalog_candidate` succeeds
+        // on historical `ann-build` (`v5`), `reserve-fragments` (`v6`), and `rewrite` (`v7`)!
+        let (recovery_adapter, recovery_access) = reopen_maintenance_adapter(&fixture).await;
+        let current_v8_index = current_index_spec(&fixture, &recovery_access).await;
+        assert_eq!(current_v8_index.search.fields.len(), 2);
+
+        for (op, commit_num, base_h, target_h) in [
+            ("ann-build", 180_010_u128, &ann_base_head, &after_ann_head),
+            ("reserve-fragments", 180_020_u128, &after_ann_head, &after_reserve_head),
+            ("rewrite", 180_021_u128, &after_reserve_head, &after_rewrite_head),
+        ] {
+            let mut req = maintenance_request(&fixture, &recovery_access, &current_v8_index, commit_num).await;
+            req.parts.expected_head = base_h.expected_head();
+            req.parts.operation = op.to_owned();
+            recovery_adapter
+                .prepare_exact_catalog_candidate(req, target_h.metadata(), target_h.format_descriptor())
+                .await
+                .unwrap_or_else(|err| panic!("historical {op} recovery after UpdateMetadataConfiguration failed: {err:?}"));
+        }
+
+        // ── Part B: `TextBuild` zero-remaining-row metadata-only fast activation when pre-build rows are deleted concurrently ──
+        let (z_fixture, _, z_access) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+        let z_resource =
+            CatalogResourceIdentity::try_new(z_access.bucket().clone(), z_access.table_id().clone(), CatalogFormat::Lance)
+                .unwrap();
+        {
+            let (z_adapter, _) = reopen_maintenance_adapter(&z_fixture).await;
+            let z_index = current_index_spec(&z_fixture, &z_access).await;
+            let mut req = maintenance_request(&z_fixture, &z_access, &z_index, 180_101).await;
+            req.parts.operation = "put-vectors".into();
+            z_adapter
+                .put_vectors(
+                    &z_access,
+                    req,
+                    &[
+                        meta_record("z-1", [1.0, 0.0, 0.0], json!({"body": "alpha"})),
+                        meta_record("z-2", [0.0, 1.0, 0.0], json!({"body": "beta"})),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        // Enable `"body"` on this populated dataset -> enters `BUILDING` (`max_fragment_id == 0`).
+        {
+            let (z_adapter, _) = reopen_maintenance_adapter(&z_fixture).await;
+            let z_index = current_index_spec(&z_fixture, &z_access).await;
+            let mut req = maintenance_request(&z_fixture, &z_access, &z_index, 180_102).await;
+            req.parts.operation = "update-metadata-configuration".into();
+            let s = z_adapter
+                .update_metadata_configuration(&z_access, req, BTreeMap::from([("body".to_owned(), Some("en".to_owned()))]))
+                .await
+                .unwrap();
+            assert!(s.is_building("body"));
+        }
+        // Concurrent foreground `put_vectors` (`z-3`, new fragment `id > max_fragment_id` covered immediately)
+        // and `delete_vectors` deleting all pre-build rows (`z-1`, `z-2`) before `build_text_batch` runs!
+        {
+            let (z_adapter, _) = reopen_maintenance_adapter(&z_fixture).await;
+            let z_index = current_index_spec(&z_fixture, &z_access).await;
+            let mut req = maintenance_request(&z_fixture, &z_access, &z_index, 180_103).await;
+            req.parts.operation = "put-vectors".into();
+            z_adapter
+                .put_vectors(&z_access, req, &[meta_record("z-3", [0.0, 0.0, 1.0], json!({"body": "gamma"}))])
+                .await
+                .unwrap();
+        }
+        {
+            let (z_adapter, _) = reopen_maintenance_adapter(&z_fixture).await;
+            let z_index = current_index_spec(&z_fixture, &z_access).await;
+            let mut req = maintenance_request(&z_fixture, &z_access, &z_index, 180_104).await;
+            req.parts.operation = "delete-vectors".into();
+            z_adapter
+                .delete_vectors(&z_access, req, &["z-1".to_owned(), "z-2".to_owned()])
+                .await
+                .unwrap();
+        }
+        // Single `build_text_batch` sees 0 remaining pre-build rows and activates `"body"` via metadata-only commit!
+        {
+            let (z_adapter, _) = reopen_maintenance_adapter(&z_fixture).await;
+            let snap = z_adapter.open_current(&z_access, &z_resource).await.unwrap();
+            assert!(snap.info().index.search.is_building("body"));
+            let mut req = maintenance_request(&z_fixture, &z_access, &snap.info().index, 180_105).await;
+            req.parts.operation = "text-build".into();
+            z_adapter.build_text_batch(snap, req).await.unwrap();
+        }
+        {
+            let (z_adapter, _) = reopen_maintenance_adapter(&z_fixture).await;
+            let active_snap = z_adapter.open_current(&z_access, &z_resource).await.unwrap();
+            assert!(active_snap.info().index.search.build.is_none());
+            assert_eq!(active_snap.dataset.manifest().fragments.len(), 1);
+            let report = active_snap
+                .verify_inverted_index_against_ground_truth()
+                .await
+                .expect("zero-remaining-row TextBuild fast activation must preserve full ground-truth coverage");
+            assert_eq!(report.verified_artifacts, 1);
+            assert_eq!(report.field_stats["body"].covered_fragments, 1);
+            assert_eq!(report.field_stats["body"].live_rows, 1);
+        }
+    })
+    .await
+    .expect("historical recovery and 0-live-row activation test timed out");
+}

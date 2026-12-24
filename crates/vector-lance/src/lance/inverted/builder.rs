@@ -379,7 +379,7 @@ pub async fn build_ground_truth_from_dataset(
     if search.fields.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let transition = plan_inverted_coverage_transition(None, &[], search, &dataset.manifest().fragments)?.ok_or(
+    let transition = plan_inverted_coverage_transition(None, None, &[], search, &dataset.manifest().fragments)?.ok_or(
         LanceManifestError::CorruptManifest {
             reason: "non-empty search configuration produced no coverage plan",
         },

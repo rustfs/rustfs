@@ -2446,12 +2446,14 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         manifest: &'a mut Manifest,
         index: &'a VectorIndexManifestSpec,
         base_inverted: Option<&'a super::inverted::InvertedIndexManifest>,
+        base_search: Option<&'a super::SearchConfiguration>,
         base_fragments: &'a [lance_table::format::Fragment],
         update_binding: bool,
     ) -> BoxFuture<'a, Result<std::collections::BTreeSet<uuid::Uuid>, LanceManifestError>> {
         Box::pin(async move {
             let Some(plan) = super::inverted::coverage::plan_inverted_coverage_transition(
                 base_inverted,
+                base_search,
                 base_fragments,
                 &index.search,
                 &manifest.fragments,
@@ -2597,11 +2599,12 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 None
             };
             let base_inverted = base_validated.as_ref().and_then(|validated| validated.inverted());
+            let base_search = base_descriptor.as_ref().map(LanceManifestDescriptorV1::search);
             let base_fragments = base_validated
                 .as_ref()
                 .map_or(&[][..], |validated| validated.manifest().fragments.as_slice());
             let known_verified_inverted = self
-                .sync_candidate_inverted_metadata(manifest, &index, base_inverted, base_fragments, update_binding)
+                .sync_candidate_inverted_metadata(manifest, &index, base_inverted, base_search, base_fragments, update_binding)
                 .await?;
             let staged_transaction = self.resolve_staged_transaction(manifest, transaction.as_ref()).await?;
             if let Some(staged) = staged_transaction.as_ref() {
@@ -3228,7 +3231,7 @@ impl<B: TableCatalogObjectBackend> CompactionCommitHandler<B> {
                 .ok_or_else(|| lance_core::Error::prerequisite_failed("compaction stage has no bound request"))?;
             let head = handler.adapter.head().await.map_err(to_engine_error)?;
             if head.expected_head() != expected.parts.expected_head {
-                return Err(lance_core::Error::prerequisite_failed("compaction Catalog head changed"));
+                return Err(to_engine_error(LanceManifestError::ExpectedHeadConflict));
             }
             Ok(())
         })
@@ -3324,9 +3327,7 @@ impl<B: TableCatalogObjectBackend> CommitHandler for CompactionCommitHandler<B> 
             .publish(manifest, indices, base, writer, transaction)
             .await
             .map_err(|error| match error {
-                CommitError::CommitConflict => {
-                    CommitError::OtherError(lance_core::Error::prerequisite_failed("compaction stage publication conflicted"))
-                }
+                CommitError::CommitConflict => CommitError::OtherError(to_engine_error(LanceManifestError::ExpectedHeadConflict)),
                 error => error,
             })?;
         if reserve {
@@ -3425,12 +3426,12 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     })?,
                 )
                 .await?;
+            let base_descriptor =
+                self.descriptor(expected.format_descriptor().ok_or(LanceManifestError::ReferenceMismatch {
+                    reason: "maintenance descriptor is absent",
+                })?)?;
             if text_change {
-                let descriptor =
-                    self.descriptor(expected.format_descriptor().ok_or(LanceManifestError::ReferenceMismatch {
-                        reason: "text source descriptor is absent",
-                    })?)?;
-                let mut index = descriptor.index_for_version(&self.index);
+                let mut index = base_descriptor.index_for_version(&self.index);
                 let source = base.manifest();
                 let invalid = || LanceManifestError::ReferenceMismatch {
                     reason: "text change differs from its source version",
@@ -3497,6 +3498,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 )?;
                 let expected_plan = super::inverted::coverage::plan_inverted_coverage_transition(
                     base.inverted(),
+                    Some(base_descriptor.search()),
                     &base.manifest().fragments,
                     &index.search,
                     &candidate.fragments,
@@ -3506,6 +3508,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 }
                 return Ok(());
             }
+            let base_search = base_descriptor.search();
             let inverted_key = super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY;
             let metadata_valid = candidate.table_metadata.get(super::manifest::VECTOR_BINDING_KEY)
                 == base.manifest().table_metadata.get(super::manifest::VECTOR_BINDING_KEY)
@@ -3522,15 +3525,13 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     reason: "maintenance changed schema, binding or configuration",
                 });
             }
-            let candidate_inv = super::inverted::InvertedIndexManifest::decode_from_manifest(
-                candidate,
-                Some(&self.resource),
-                Some(&request.index.search),
-            )?;
+            let candidate_inv =
+                super::inverted::InvertedIndexManifest::decode_from_manifest(candidate, Some(&self.resource), Some(base_search))?;
             let expected_plan = super::inverted::coverage::plan_inverted_coverage_transition(
                 base.inverted(),
+                Some(base_search),
                 &base.manifest().fragments,
-                &request.index.search,
+                base_search,
                 &candidate.fragments,
             )?;
             if !expected_inverted_plan_matches_candidate(&expected_plan, &candidate_inv) {
@@ -3559,9 +3560,11 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                         || candidate.max_fragment_id != base.manifest().max_fragment_id
                         || new_indices.is_empty()
                         || !(1..=2).contains(&indices.len())
-                        || removed_indices
-                            .iter()
-                            .any(|removed| !base.indices().iter().any(|existing| existing == removed))
+                        || removed_indices.iter().any(|removed| {
+                            !base.indices().iter().any(|existing| {
+                                persisted_indices_match(std::slice::from_ref(existing), std::slice::from_ref(removed))
+                            })
+                        })
                         || !persisted_indices_match(&expected_final, indices)
                     {
                         return Err(LanceManifestError::ReferenceMismatch {
@@ -3595,9 +3598,11 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     }
                 }
                 Operation::ReserveFragments { num_fragments } => {
+                    // Shared Lance sessions retain `CreateIndex` metadata with nanosecond `created_at`,
+                    // whereas persisted manifest protobufs store millisecond precision.
                     if transaction.read_version != base.manifest().version
                         || candidate.fragments != base.manifest().fragments
-                        || indices != base.indices()
+                        || !persisted_indices_match(indices, base.indices())
                         || base.manifest().max_fragment_id.unwrap_or(0).checked_add(*num_fragments) != candidate.max_fragment_id
                     {
                         return Err(LanceManifestError::ReferenceMismatch {
@@ -3751,21 +3756,29 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                                     reason: "remapped coverage differs from rewrite",
                                 });
                             }
-                        } else if current != previous {
+                        } else if !persisted_indices_match(std::slice::from_ref(current), std::slice::from_ref(previous)) {
                             return Err(LanceManifestError::ReferenceMismatch {
                                 reason: "unchanged index differs from original",
                             });
                         }
                     }
+                    let original_descriptor_decoded = self.descriptor(&original_descriptor)?;
+                    let original_search = original_descriptor_decoded.search();
+                    if original_search != base_search {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "rewrite search configuration differs from reservation",
+                        });
+                    }
                     let candidate_inv = super::inverted::InvertedIndexManifest::decode_from_manifest(
                         candidate,
                         Some(&self.resource),
-                        Some(&request.index.search),
+                        Some(original_search),
                     )?;
                     let expected_plan = super::inverted::coverage::plan_inverted_coverage_transition(
                         original.inverted(),
+                        Some(original_search),
                         &original.manifest().fragments,
-                        &request.index.search,
+                        original_search,
                         &candidate.fragments,
                     )?;
                     if !expected_inverted_plan_matches_candidate(&expected_plan, &candidate_inv) {
@@ -3838,7 +3851,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .engine_stages()
                 .first()
                 .ok_or_else(|| TableCatalogStoreError::Invalid("Lance compute requires an engine job".into()))?;
-            if *job.kind() == VectorMaintenanceKind::Compaction && self.inner.index.search.build.is_some() {
+            if job.kind().is_performance_optimization() && self.inner.index.search.build.is_some() {
                 return self
                     .maintenance_no_work(&work, VectorMaintenanceNoWorkReason::NoCandidates)
                     .await;
@@ -4107,21 +4120,44 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
 }
 
 fn maintenance_execution_error(error: impl Into<DatasetError>) -> crate::table_catalog::VectorMaintenanceExecutionError {
-    use crate::table_catalog::{VectorMaintenanceBudgetError::Stopped, VectorMaintenanceFailureCode};
+    use crate::table_catalog::{
+        VectorMaintenanceBudgetError::{Exceeded, Stopped, Unavailable},
+        VectorMaintenanceFailureCode,
+    };
 
     let error = error.into();
-    // Lance can return an admission stop through the managed object store.
+    // Lance can return an admission stop or budget rejection through the managed object store.
     // Inspect the typed cause rather than interpreting engine error messages.
     let root: &(dyn std::error::Error + 'static) = &error;
-    let stopped = std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
-        matches!(cause.downcast_ref::<DatasetError>(), Some(DatasetError::Budget(Stopped)))
+    let mut stopped = false;
+    let mut capacity_exceeded = false;
+    for cause in std::iter::successors(Some(root), |cause| cause.source()) {
+        if matches!(cause.downcast_ref::<DatasetError>(), Some(DatasetError::Budget(Stopped)))
             || matches!(cause.downcast_ref::<LanceManifestError>(), Some(LanceManifestError::Budget(Stopped)))
             || matches!(cause.downcast_ref::<crate::table_catalog::VectorMaintenanceBudgetError>(), Some(Stopped))
-    });
+        {
+            stopped = true;
+            break;
+        }
+        if matches!(
+            cause.downcast_ref::<DatasetError>(),
+            Some(DatasetError::Budget(Unavailable | Exceeded { .. }))
+        ) || matches!(
+            cause.downcast_ref::<LanceManifestError>(),
+            Some(LanceManifestError::Budget(Unavailable | Exceeded { .. }))
+        ) || matches!(
+            cause.downcast_ref::<crate::table_catalog::VectorMaintenanceBudgetError>(),
+            Some(Unavailable | Exceeded { .. })
+        ) {
+            capacity_exceeded = true;
+        }
+    }
     let category = if error.is_definite_conflict() {
         VectorMaintenanceFailureCode::Conflict
     } else if stopped {
         return Stopped.into();
+    } else if capacity_exceeded {
+        VectorMaintenanceFailureCode::CapacityExceeded
     } else {
         VectorMaintenanceFailureCode::UnknownOutcome
     };

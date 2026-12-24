@@ -27668,6 +27668,17 @@ async fn lifecycle_expiry_requires_namespace_locking_before_mutation() {
                 .contains("current-version lifecycle expiry requires namespace locking")
         );
 
+        assert!(matches!(store.capture_rename_source(&original), Err(Error::PreconditionFailed)));
+        let rename_opts = ObjectOptions {
+            rename_source: Some(Arc::new(crate::object_api::HourlyExpiryTarget::from(&original))),
+            ..Default::default()
+        };
+        let rename_error = store
+            .delete_object_with_tier_delete_journal(bucket, object, rename_opts)
+            .await
+            .expect_err("rename cleanup requires namespace locking");
+        assert!(matches!(rename_error, Error::PreconditionFailed));
+
         let swift_expiry_opts = ObjectOptions {
             swift_expiration_target: Some(Arc::new(crate::object_api::SwiftExpirationTarget::new(
                 original.version_id,

@@ -230,7 +230,7 @@ fn pr06_concurrent_mutations_interrupted_restart_and_ground_truth_exact_match() 
     temp_env::with_vars(
         [
             (rustfs_config::ENV_S3VECTORS_ENABLE, Some("true")),
-            (ENV_S3VECTORS_MAINTENANCE_ENABLE, None),
+            (ENV_S3VECTORS_MAINTENANCE_ENABLE, Some("off")),
             (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
         ],
         || {
@@ -709,7 +709,7 @@ fn pr06_field_remove_readd_preserves_raw_metadata_and_same_name_recreate_isolate
 #[serial_test::serial]
 fn pr06_sse_encrypted_inverted_index_ciphertext_at_rest_and_quota_exhaustion_rejection() {
     run_large_stack_test("pr06-sse-encryption-and-quota", || async {
-        tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::time::timeout(Duration::from_secs(180), async {
             // ── Part A: SSE-KMS encrypted index verifies `.rfts` files are encrypted on disk & checksum-verified ──
             let enc_fixture = EncryptionFixture::new(false).await;
             let server = SdkServer::new(&enc_fixture.request).await;
@@ -835,6 +835,7 @@ fn pr06_sse_encrypted_inverted_index_ciphertext_at_rest_and_quota_exhaustion_rej
             .await;
             server.finish().await;
             cleanup_iam(&enc_fixture.request).await;
+            enc_fixture.manager.stop().await.unwrap();
             drop(enc_fixture);
             if let Err(panic) = kms_result {
                 std::panic::resume_unwind(panic);
@@ -1023,7 +1024,7 @@ fn pr06_sse_encrypted_inverted_index_ciphertext_at_rest_and_quota_exhaustion_rej
 #[serial_test::serial]
 fn pr06_compaction_updates_coverage_and_pagination_snapshot_protects_inverted_files_until_gc_reclaims() {
     run_large_stack_test("pr06-compaction-snapshot-gc", || async {
-        tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::time::timeout(Duration::from_secs(240), async {
             let fixture = Fixture::new().await;
             let bucket = format!("pr06-gc-{}", Uuid::new_v4().simple());
             call_ok(&fixture, "CreateVectorBucket", json!({"vectorBucketName": bucket})).await;

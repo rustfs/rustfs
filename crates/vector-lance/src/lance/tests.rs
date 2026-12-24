@@ -6183,3 +6183,515 @@ async fn tg_p0_2_encrypted_spill_store_zero_plaintext_roundtrip_quota_and_lance_
     );
     assert_eq!(shared_cache.spill_store_for_test().reserved_bytes(), 0);
 }
+
+fn pr05_threshold_record(row: usize) -> super::VectorRecord {
+    const PRIMES: [usize; 16] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53];
+    let data = PRIMES
+        .into_iter()
+        .enumerate()
+        .map(|(dim, prime)| {
+            let phase = ((row + 1) * (prime * 1_619 + dim * 97)) % 25_013;
+            (phase as f32 / 25_012.0) * 2.0 - 1.0
+        })
+        .collect();
+    super::VectorRecord {
+        key: format!("vec-{row:05}"),
+        data,
+        metadata: Some(
+            serde_json::json!({
+                "singleton": row == 0,
+                "bucket": row % 8,
+            })
+            .as_object()
+            .expect("object metadata")
+            .clone(),
+        ),
+    }
+}
+
+fn pr05_threshold_records(range: std::ops::Range<usize>) -> Vec<super::VectorRecord> {
+    range.map(pr05_threshold_record).collect()
+}
+
+#[tokio::test]
+async fn pr05_adaptive_index_row_threshold_boundaries_upgrade_observations_and_idempotency() {
+    use crate::table_catalog::{
+        CatalogFormat, CatalogResourceIdentity, VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState,
+    };
+    use lance::index::DatasetIndexExt;
+
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 16).await;
+        let resource = CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance)
+            .expect("Lance resource identity");
+        let index = adapter
+            .open_current(&access, &resource)
+            .await
+            .expect("open initial empty index")
+            .info()
+            .index
+            .clone();
+        let top3 = NonZeroUsize::new(3).expect("top_k = 3");
+        let singleton_filter =
+            crate::filter::ValidatedFilter::parse(&serde_json::json!({ "singleton": true }), &index.non_filterable_metadata_keys)
+                .expect("parse singleton filter");
+        let proj = super::VectorProjection {
+            data: true,
+            metadata: true,
+        };
+        let mut commit_seq: u128 = 200_000;
+        let mut next_id = || {
+            commit_seq += 1;
+            commit_seq
+        };
+
+        // 1. 1,023 rows (ANN_MIN_ROWS - 1): no index built, exact scan NotEligible, key lookup unindexed.
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        adapter
+            .put_vectors(&access, req, &pr05_threshold_records(0..1_023))
+            .await
+            .expect("write 1,023 vectors");
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base = adapter.maintenance_base(&access, &req).await.expect("base at 1,023");
+        let handler = Arc::new(adapter.handler(Some(req)));
+        assert!(
+            super::dataset::build_ann_with_kinds(base.dataset.clone(), &index, handler, &maintenance_control())
+                .await
+                .expect("evaluate ANN at 1,023")
+                .is_none(),
+            "1,023 rows (< 1,024) must not build any index"
+        );
+        let snap_1023 = adapter.open_current(&access, &resource).await.expect("reopen 1,023");
+        assert!(snap_1023.dataset.load_indices().await.expect("indices at 1,023").is_empty());
+        let target_500 = pr05_threshold_record(500);
+        let (m_1023, obs_1023) = snap_1023
+            .query_matches_with_observation(&target_500.data, top3, None)
+            .await
+            .expect("query at 1,023");
+        assert_eq!(m_1023[0].key, "vec-00500");
+        assert_eq!(obs_1023.index_state, VectorQueryIndexState::NotEligible);
+        assert_eq!(obs_1023.ann_index_kind, None);
+        assert!(!obs_1023.index_built && !obs_1023.index_used);
+        assert_eq!(obs_1023.rows_read, 1_023);
+        let (get_1023, key_used_1023) = snap_1023
+            .get_with_observation(&["vec-00000".into(), "vec-01022".into()], proj)
+            .await
+            .expect("get at 1,023");
+        assert_eq!(get_1023.len(), 2);
+        assert!(!key_used_1023);
+
+        // 2. 1,024 rows (ANN_MIN_ROWS): BuildEligible before build -> builds IvfFlat (no KeyBtree) -> QueryUsedIndex + fallbacks + idempotency.
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let pre_1024 = adapter
+            .put_vectors(&access, req, &pr05_threshold_records(1_023..1_024))
+            .await
+            .expect("write row 1,023 -> 1,024");
+        let target_1023 = pr05_threshold_record(1_023);
+        let (_, pre_obs_1024) = pre_1024
+            .query_matches_with_observation(&target_1023.data, top3, None)
+            .await
+            .expect("pre-build query at 1,024");
+        assert_eq!(pre_obs_1024.index_state, VectorQueryIndexState::BuildEligible);
+        assert_eq!(pre_obs_1024.ann_index_kind, Some(VectorIndexKind::IvfFlat));
+        assert!(!pre_obs_1024.index_built && !pre_obs_1024.index_used);
+
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base = adapter.maintenance_base(&access, &req).await.expect("base at 1,024");
+        let handler = Arc::new(adapter.handler(Some(req)));
+        let (built_1024, kinds_1024) =
+            super::dataset::build_ann_with_kinds(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+                .await
+                .expect("build ANN at 1,024")
+                .expect("1,024 rows must build IvfFlat");
+        assert_eq!(kinds_1024, vec![VectorIndexKind::IvfFlat]);
+        let snap_1024 = adapter.committed_snapshot(built_1024, &handler).expect("committed 1,024");
+        let idx_1024 = snap_1024.dataset.load_indices().await.expect("indices at 1,024");
+        assert_eq!(idx_1024.len(), 1);
+        assert_eq!(idx_1024[0].name, super::files::ANN_INDEX_NAME);
+        assert_eq!(super::files::classify_ann_index_kind(&idx_1024[0]), VectorIndexKind::IvfFlat);
+
+        // Second pass at 1,024 with no data change performs zero redundant rebuilds.
+        let req_noop = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base_noop = adapter.maintenance_base(&access, &req_noop).await.expect("noop base 1,024");
+        let handler_noop = Arc::new(adapter.handler(Some(req_noop)));
+        assert!(
+            super::dataset::build_ann_with_kinds(base_noop.dataset.clone(), &index, handler_noop, &maintenance_control())
+                .await
+                .expect("idempotent check at 1,024")
+                .is_none(),
+            "unchanged 1,024-row dataset must never rebuild ANN"
+        );
+
+        let (m_1024, obs_1024) = snap_1024
+            .query_matches_with_observation(&target_1023.data, top3, None)
+            .await
+            .expect("ANN query at 1,024");
+        assert_eq!(m_1024[0].key, "vec-01023");
+        assert_eq!(m_1024[0].distance_f64, 0.0);
+        assert_eq!(obs_1024.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(obs_1024.ann_index_kind, Some(VectorIndexKind::IvfFlat));
+        assert!(obs_1024.index_built && obs_1024.index_used);
+        assert_eq!(obs_1024.fallback_reason, VectorQueryFallbackReason::None);
+
+        // Fallback behaviors at 1,024: QueryNumericIneligible and InsufficientCandidates.
+        let mut inelig_query = target_1023.data.clone();
+        inelig_query[0] = 1_048_576.0_f32.next_up();
+        let (inelig_matches, inelig_obs) = snap_1024
+            .query_matches_with_observation(&inelig_query, top3, None)
+            .await
+            .expect("numeric-ineligible query fallback at 1,024");
+        assert_eq!(inelig_matches.len(), 3);
+        assert_eq!(inelig_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(inelig_obs.fallback_reason, VectorQueryFallbackReason::QueryNumericIneligible);
+        assert!(inelig_obs.index_built && !inelig_obs.index_used);
+
+        let (filt_matches, filt_obs) = snap_1024
+            .query_matches_with_observation(&target_1023.data, top3, Some(singleton_filter.clone()))
+            .await
+            .expect("selective filter fallback at 1,024");
+        assert_eq!(filt_matches.len(), 1);
+        assert_eq!(filt_matches[0].key, "vec-00000");
+        assert_eq!(filt_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(filt_obs.fallback_reason, VectorQueryFallbackReason::InsufficientCandidates);
+
+        let (get_1024, key_used_1024) = snap_1024
+            .get_with_observation(&["vec-01023".into()], proj)
+            .await
+            .expect("get at 1,024");
+        assert_eq!(get_1024.len(), 1);
+        assert!(!key_used_1024);
+
+        // 3. 1,025 rows (ANN_MIN_ROWS + 1): 1-row delta skips rebuild while QueryUsedIndex combines IVF + delta.
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let snap_1025 = adapter
+            .put_vectors(&access, req, &pr05_threshold_records(1_024..1_025))
+            .await
+            .expect("write row 1,024 -> 1,025");
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base = adapter.maintenance_base(&access, &req).await.expect("base at 1,025");
+        let handler = Arc::new(adapter.handler(Some(req)));
+        assert!(
+            super::dataset::build_ann_with_kinds(base.dataset.clone(), &index, handler, &maintenance_control())
+                .await
+                .expect("delta check at 1,025")
+                .is_none(),
+            "1 uncovered row at 1,025 (< 1,024 refresh threshold) must not trigger redundant rebuild"
+        );
+        let target_1024 = pr05_threshold_record(1_024);
+        let (m_1025, obs_1025) = snap_1025
+            .query_matches_with_observation(&target_1024.data, top3, None)
+            .await
+            .expect("query at 1,025");
+        assert_eq!(m_1025[0].key, "vec-01024");
+        assert_eq!(obs_1025.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(obs_1025.ann_index_kind, Some(VectorIndexKind::IvfFlat));
+        let (get_1025, key_used_1025) = snap_1025
+            .get_with_observation(&["vec-01024".into()], proj)
+            .await
+            .expect("get at 1,025");
+        assert_eq!(get_1025.len(), 1);
+        assert!(!key_used_1025);
+
+        // 4. 9,999 rows (KEY_BTREE_MIN_ROWS - 1): refreshes IvfFlat (39 partitions), still no KeyBtree.
+        for chunk in [(1_025, 5_500), (5_500, 9_999)] {
+            let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+            adapter
+                .put_vectors(&access, req, &pr05_threshold_records(chunk.0..chunk.1))
+                .await
+                .expect("write up to 9,999");
+        }
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base = adapter.maintenance_base(&access, &req).await.expect("base at 9,999");
+        let handler = Arc::new(adapter.handler(Some(req)));
+        let (built_9999, kinds_9999) =
+            super::dataset::build_ann_with_kinds(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+                .await
+                .expect("build ANN at 9,999")
+                .expect("8,974 uncovered rows at 9,999 must refresh IvfFlat");
+        assert_eq!(kinds_9999, vec![VectorIndexKind::IvfFlat]);
+        let snap_9999 = adapter.committed_snapshot(built_9999, &handler).expect("committed 9,999");
+        let idx_9999 = snap_9999.dataset.load_indices().await.expect("indices at 9,999");
+        assert_eq!(idx_9999.len(), 1);
+        assert_eq!(idx_9999[0].name, super::files::ANN_INDEX_NAME);
+        assert_eq!(super::files::classify_ann_index_kind(&idx_9999[0]), VectorIndexKind::IvfFlat);
+        let target_9998 = pr05_threshold_record(9_998);
+        let (m_9999, obs_9999) = snap_9999
+            .query_matches_with_observation(&target_9998.data, top3, None)
+            .await
+            .expect("query at 9,999");
+        assert_eq!(m_9999[0].key, "vec-09998");
+        assert_eq!(obs_9999.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(obs_9999.ann_index_kind, Some(VectorIndexKind::IvfFlat));
+        assert!(obs_9999.rows_read < 9_999);
+        let (get_9999, key_used_9999) = snap_9999
+            .get_with_observation(&["vec-09998".into()], proj)
+            .await
+            .expect("get at 9,999");
+        assert_eq!(get_9999.len(), 1);
+        assert!(!key_used_9999, "9,999 rows (< 10,000) must not build or use KeyBtree");
+
+        // 5. 10,000 rows (KEY_BTREE_MIN_ROWS): builds KeyBtree (preserving IvfFlat) -> ScalarIndexExec used_key_index = true.
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        adapter
+            .put_vectors(&access, req, &pr05_threshold_records(9_999..10_000))
+            .await
+            .expect("write row 9,999 -> 10,000");
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base = adapter.maintenance_base(&access, &req).await.expect("base at 10,000");
+        let handler = Arc::new(adapter.handler(Some(req)));
+        let (built_10000, kinds_10000) =
+            super::dataset::build_ann_with_kinds(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+                .await
+                .expect("build KeyBtree at 10,000")
+                .expect("10,000 rows must build KeyBtree");
+        assert_eq!(kinds_10000, vec![VectorIndexKind::KeyBtree]);
+        let snap_10000 = adapter.committed_snapshot(built_10000, &handler).expect("committed 10,000");
+        let idx_10000 = snap_10000.dataset.load_indices().await.expect("indices at 10,000");
+        assert_eq!(idx_10000.len(), 2);
+        assert!(idx_10000.iter().any(|idx| idx.name == super::files::KEY_BTREE_INDEX_NAME));
+
+        let req_noop = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base_noop = adapter.maintenance_base(&access, &req_noop).await.expect("noop base 10,000");
+        let handler_noop = Arc::new(adapter.handler(Some(req_noop)));
+        assert!(
+            super::dataset::build_ann_with_kinds(base_noop.dataset.clone(), &index, handler_noop, &maintenance_control())
+                .await
+                .expect("idempotent check at 10,000")
+                .is_none(),
+            "unchanged 10,000-row dataset must never rebuild KeyBtree or IvfFlat"
+        );
+
+        let (get_10000, key_used_10000) = snap_10000
+            .get_with_observation(&["vec-00000".into(), "vec-09999".into()], proj)
+            .await
+            .expect("get at 10,000");
+        assert_eq!(get_10000.len(), 2);
+        assert!(key_used_10000, "10,000 rows must execute ScalarIndexExec via KeyBtree");
+        let target_9999 = pr05_threshold_record(9_999);
+        let (m_10000, obs_10000) = snap_10000
+            .query_matches_with_observation(&target_9999.data, top3, None)
+            .await
+            .expect("query at 10,000");
+        assert_eq!(m_10000[0].key, "vec-09999");
+        assert_eq!(obs_10000.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(obs_10000.ann_index_kind, Some(VectorIndexKind::IvfFlat));
+
+        // 6. 10,001 rows (KEY_BTREE_MIN_ROWS + 1): skips redundant rebuild, KeyBtree + delta lookup returns both indexed & new keys.
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let snap_10001 = adapter
+            .put_vectors(&access, req, &pr05_threshold_records(10_000..10_001))
+            .await
+            .expect("write row 10,000 -> 10,001");
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base = adapter.maintenance_base(&access, &req).await.expect("base at 10,001");
+        let handler = Arc::new(adapter.handler(Some(req)));
+        assert!(
+            super::dataset::build_ann_with_kinds(base.dataset.clone(), &index, handler, &maintenance_control())
+                .await
+                .expect("delta check at 10,001")
+                .is_none()
+        );
+        let (get_10001, key_used_10001) = snap_10001
+            .get_with_observation(&["vec-00042".into(), "vec-10000".into()], proj)
+            .await
+            .expect("get at 10,001");
+        assert_eq!(get_10001.len(), 2);
+        assert!(key_used_10001);
+
+        // 7. 24,999 rows (IVF_SQ_MIN_ROWS - 1): refreshes IvfFlat (64 partitions) + KeyBtree, still IvfFlat (not IvfSq).
+        for chunk in [(10_001, 17_500), (17_500, 24_999)] {
+            let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+            adapter
+                .put_vectors(&access, req, &pr05_threshold_records(chunk.0..chunk.1))
+                .await
+                .expect("write up to 24,999");
+        }
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base = adapter.maintenance_base(&access, &req).await.expect("base at 24,999");
+        let handler = Arc::new(adapter.handler(Some(req)));
+        let (built_24999, kinds_24999) =
+            super::dataset::build_ann_with_kinds(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+                .await
+                .expect("build at 24,999")
+                .expect("14,998 uncovered rows at 24,999 must refresh IvfFlat and KeyBtree");
+        assert_eq!(kinds_24999, vec![VectorIndexKind::IvfFlat, VectorIndexKind::KeyBtree]);
+        let snap_24999 = adapter.committed_snapshot(built_24999, &handler).expect("committed 24,999");
+        let idx_24999 = snap_24999.dataset.load_indices().await.expect("indices at 24,999");
+        let ann_24999 = idx_24999
+            .iter()
+            .find(|idx| idx.name == super::files::ANN_INDEX_NAME)
+            .expect("ANN index at 24,999");
+        assert_eq!(super::files::classify_ann_index_kind(ann_24999), VectorIndexKind::IvfFlat);
+        let target_24998 = pr05_threshold_record(24_998);
+        let (m_24999, obs_24999) = snap_24999
+            .query_matches_with_observation(&target_24998.data, top3, None)
+            .await
+            .expect("query at 24,999");
+        assert_eq!(m_24999[0].key, "vec-24998");
+        assert_eq!(obs_24999.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(obs_24999.ann_index_kind, Some(VectorIndexKind::IvfFlat));
+        assert!(obs_24999.rows_read < 24_999);
+
+        // 8. 25,000 rows (IVF_SQ_MIN_ROWS): upgrades existing IvfFlat -> IvfSq even with 1 uncovered row (< 5,000)!
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        adapter
+            .put_vectors(&access, req, &pr05_threshold_records(24_999..25_000))
+            .await
+            .expect("write row 24,999 -> 25,000");
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base = adapter.maintenance_base(&access, &req).await.expect("base at 25,000");
+        let handler = Arc::new(adapter.handler(Some(req)));
+        let (built_25000, kinds_25000) =
+            super::dataset::build_ann_with_kinds(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+                .await
+                .expect("upgrade to IvfSq at 25,000")
+                .expect("crossing 25,000 rows must upgrade IvfFlat to IvfSq");
+        assert_eq!(kinds_25000, vec![VectorIndexKind::IvfSq]);
+        let snap_25000 = adapter.committed_snapshot(built_25000, &handler).expect("committed 25,000");
+        let idx_25000 = snap_25000.dataset.load_indices().await.expect("indices at 25,000");
+        let ann_25000 = idx_25000
+            .iter()
+            .find(|idx| idx.name == super::files::ANN_INDEX_NAME)
+            .expect("ANN index at 25,000");
+        assert_eq!(super::files::classify_ann_index_kind(ann_25000), VectorIndexKind::IvfSq);
+
+        let req_noop = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base_noop = adapter.maintenance_base(&access, &req_noop).await.expect("noop base 25,000");
+        let handler_noop = Arc::new(adapter.handler(Some(req_noop)));
+        assert!(
+            super::dataset::build_ann_with_kinds(base_noop.dataset.clone(), &index, handler_noop, &maintenance_control())
+                .await
+                .expect("idempotent check at 25,000")
+                .is_none(),
+            "upgraded 25,000-row IvfSq dataset must not rebuild when unchanged"
+        );
+
+        let target_24999 = pr05_threshold_record(24_999);
+        let (m_25000, obs_25000) = snap_25000
+            .query_matches_with_observation(&target_24999.data, top3, None)
+            .await
+            .expect("query IvfSq at 25,000");
+        assert_eq!(m_25000[0].key, "vec-24999");
+        assert_eq!(m_25000[0].distance_f64, 0.0);
+        assert_eq!(obs_25000.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(obs_25000.ann_index_kind, Some(VectorIndexKind::IvfSq));
+        assert!(obs_25000.index_built && obs_25000.index_used);
+        assert!(obs_25000.rows_read < 5_000, "IvfSq must prune scan rows vs 25,000 full scan");
+
+        let (sq_filt, sq_filt_obs) = snap_25000
+            .query_matches_with_observation(&target_24999.data, top3, Some(singleton_filter))
+            .await
+            .expect("IvfSq fallback under selective filter");
+        assert_eq!(sq_filt.len(), 1);
+        assert_eq!(sq_filt[0].key, "vec-00000");
+        assert_eq!(sq_filt_obs.index_state, VectorQueryIndexState::BuildCompletedUnused);
+        assert_eq!(sq_filt_obs.ann_index_kind, Some(VectorIndexKind::IvfSq));
+        assert_eq!(sq_filt_obs.fallback_reason, VectorQueryFallbackReason::InsufficientCandidates);
+
+        let (get_25000, key_used_25000) = snap_25000
+            .get_with_observation(&["vec-24999".into()], proj)
+            .await
+            .expect("get at 25,000");
+        assert_eq!(get_25000.len(), 1);
+        assert!(key_used_25000);
+
+        // 9. 25,001 rows (IVF_SQ_MIN_ROWS + 1): skips redundant rebuild once already IvfSq, compacts cleanly, and skips re-compaction.
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let snap_25001 = adapter
+            .put_vectors(&access, req, &pr05_threshold_records(25_000..25_001))
+            .await
+            .expect("write row 25,000 -> 25,001");
+        let req = maintenance_request(&fixture, &access, &index, next_id()).await;
+        let base = adapter.maintenance_base(&access, &req).await.expect("base at 25,001");
+        let handler = Arc::new(adapter.handler(Some(req)));
+        assert!(
+            super::dataset::build_ann_with_kinds(base.dataset.clone(), &index, handler, &maintenance_control())
+                .await
+                .expect("delta check at 25,001")
+                .is_none(),
+            "1 uncovered row on existing IvfSq must not trigger redundant rebuild"
+        );
+        let target_25000 = pr05_threshold_record(25_000);
+        let (m_25001, obs_25001) = snap_25001
+            .query_matches_with_observation(&target_25000.data, top3, None)
+            .await
+            .expect("query at 25,001");
+        assert_eq!(m_25001[0].key, "vec-25000");
+        assert_eq!(obs_25001.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(obs_25001.ann_index_kind, Some(VectorIndexKind::IvfSq));
+        let (get_25001, key_used_25001) = snap_25001
+            .get_with_observation(&["vec-00007".into(), "vec-25000".into()], proj)
+            .await
+            .expect("get at 25,001");
+        assert_eq!(get_25001.len(), 2);
+        assert!(key_used_25001);
+
+        // Compact multi-fragment 25,001-row dataset (11 fragments > max_source_fragments=8)
+        // using the production bounded compaction planner, and verify idempotent no-op once converged.
+        let initial_fragments = snap_25001.dataset.get_fragments().len();
+        assert!(initial_fragments > 8);
+        let mut compacted = snap_25001;
+        let mut compaction_passes = 0_usize;
+        while let Some(task) = super::commit::plan_bounded_compaction_task(&compacted.dataset)
+            .await
+            .expect("plan bounded compaction")
+        {
+            compaction_passes += 1;
+            let req_compact = maintenance_request(&fixture, &access, &index, next_id()).await;
+            let base = adapter
+                .maintenance_base(&access, &req_compact)
+                .await
+                .expect("compaction base");
+            let rewrite = task.execute(&base.dataset).await.expect("execute bounded compaction");
+            let expected_fragments = rewrite.new_fragments.len() as u32;
+            let stage_commit_id = crate::table_catalog::CatalogCommitId::try_new(uuid::Uuid::from_u128(next_id()).to_string())
+                .expect("compaction rewrite commit id");
+            let handler = adapter.compaction_handler(req_compact, stage_commit_id, expected_fragments, maintenance_control());
+            let mut working = adapter
+                .open_for_compaction(base.info().manifest_version, handler.clone())
+                .await
+                .expect("open dataset for compaction");
+            lance::dataset::optimize::commit_compaction(
+                &mut working,
+                vec![rewrite],
+                Arc::new(lance::dataset::index::DatasetIndexRemapperOptions::default()),
+                &super::dataset::compaction_options(),
+            )
+            .await
+            .expect("commit bounded compaction");
+            compacted = adapter
+                .committed_snapshot(working, handler.rewrite.get().expect("compaction rewrite stage"))
+                .expect("committed compacted snapshot");
+        }
+        assert!(compaction_passes >= 1);
+        assert!(
+            compacted.dataset.get_fragments().len() < initial_fragments,
+            "bounded compaction must reduce fragment count ({} -> {}) while respecting index boundaries",
+            initial_fragments,
+            compacted.dataset.get_fragments().len()
+        );
+        assert_eq!(compacted.dataset.count_rows(None).await.expect("count after compact"), 25_001);
+        assert!(
+            super::commit::plan_bounded_compaction_task(&compacted.dataset)
+                .await
+                .expect("post-compaction check")
+                .is_none(),
+            "converged compacted dataset must never re-run compaction when unchanged"
+        );
+        let (m_comp, obs_comp) = compacted
+            .query_matches_with_observation(&target_25000.data, top3, None)
+            .await
+            .expect("query after 25,001 compaction");
+        assert_eq!(m_comp[0].key, "vec-25000");
+        assert_eq!(obs_comp.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(obs_comp.ann_index_kind, Some(VectorIndexKind::IvfSq));
+        let (get_comp, key_used_comp) = compacted
+            .get_with_observation(&["vec-25000".into()], proj)
+            .await
+            .expect("get after 25,001 compaction");
+        assert_eq!(get_comp.len(), 1);
+        assert!(key_used_comp);
+    })
+    .await
+    .expect("pr05 threshold boundary test must complete within timeout");
+}
