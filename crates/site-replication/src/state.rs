@@ -638,31 +638,28 @@ fn valid_origin_authority(value: &str) -> Option<String> {
     Some(value.to_string())
 }
 
-fn authority_hostname(authority: &str) -> Option<String> {
-    Url::parse(&format!("http://{authority}"))
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
-}
-
-fn is_known_local_authority(authority: &str, configured_hosts: &[String]) -> bool {
-    let Some(hostname) = authority_hostname(authority) else {
+fn is_known_local_authority(host: &dyn SiteReplicationHost, scheme: &str, authority: &str) -> bool {
+    let Ok(parsed) = Url::parse(&format!("{scheme}://{authority}")) else {
         return false;
     };
-    if configured_hosts
-        .iter()
-        .any(|configured| authority_hostname(configured).is_some_and(|name| name.eq_ignore_ascii_case(&hostname)))
-    {
-        return true;
+    // A local hostname alone does not establish that the requested port serves RustFS.
+    let Some(port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    if port != host.current_runtime_port() && Some(port) != runtime_console_port(host) {
+        return false;
     }
-    let Ok(parsed) = Url::parse(&format!("http://{authority}")) else {
-        return false;
-    };
-    match parsed.host() {
+    let loopback = match parsed.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        None => false,
-    }
+        None => return false,
+    };
+    loopback
+        || host
+            .local_endpoint_hosts()
+            .iter()
+            .any(|configured| Url::parse(&format!("{scheme}://{configured}")).is_ok_and(|local| local.host() == parsed.host()))
 }
 
 pub fn request_endpoint(
@@ -683,7 +680,6 @@ pub fn request_endpoint(
         })
         .unwrap_or_else(|| "http".to_string());
 
-    let configured_hosts = host.local_endpoint_hosts();
     let requested_host = headers
         .get(http::header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -694,7 +690,7 @@ pub fn request_endpoint(
         .or_else(|| {
             requested_host
                 .and_then(valid_origin_authority)
-                .filter(|authority| is_known_local_authority(authority, &configured_hosts))
+                .filter(|authority| is_known_local_authority(host, &scheme, authority))
         })
         .or_else(|| {
             host.local_endpoint_host_port()

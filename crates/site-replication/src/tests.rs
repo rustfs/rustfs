@@ -67,6 +67,10 @@ impl SiteReplicationHost for StubSiteReplicationHost {
         None
     }
 
+    fn local_endpoint_hosts(&self) -> Vec<String> {
+        vec!["local-site.example.com:9000".to_owned()]
+    }
+
     fn local_endpoint_is_https(&self) -> bool {
         false
     }
@@ -3287,14 +3291,36 @@ fn test_request_endpoint_ignores_untrusted_forwarded_headers_and_host() {
 
 #[test]
 fn test_request_endpoint_uses_local_absolute_uri_without_host_header() {
-    let uri: Uri = "https://127.0.0.1:9443/rustfs/admin/v3/site-replication/status"
-        .parse()
-        .unwrap();
-    let headers = HeaderMap::new();
+    for (authority, expected) in [
+        ("local-site.example.com:9000", "https://local-site.example.com:9000"),
+        ("local-site.example.com:9443", "https://127.0.0.1:9000"),
+        ("127.0.0.1:9443", "https://127.0.0.1:9000"),
+        ("[::1]:9000", "https://[::1]:9000"),
+    ] {
+        let uri = format!("https://{authority}/rustfs/admin/v3/site-replication/status")
+            .parse()
+            .expect("valid absolute request URI");
+        let endpoint = request_endpoint(&TEST_HOST, &uri, &HeaderMap::new(), TrustedProxyOrigin::default());
+        assert_eq!(endpoint, expected, "{authority}");
+    }
+}
 
-    let endpoint = request_endpoint(&TEST_HOST, &uri, &headers, TrustedProxyOrigin::default());
-
-    assert_eq!(endpoint, "https://127.0.0.1:9443");
+#[test]
+fn test_site_replication_local_endpoint_checks_direct_host_port() {
+    let uri = Uri::from_static("/rustfs/admin/v3/site-replication/status");
+    for (authority, expected) in [
+        ("local-site.example.com:9000", "http://local-site.example.com:9000"),
+        ("local-site.example.com:9001", "http://local-site.example.com:9000"),
+        ("local-site.example.com:9443", "http://127.0.0.1:9000"),
+        ("local-site.example.com", "http://127.0.0.1:9000"),
+        ("[::1]:9443", "http://127.0.0.1:9000"),
+        ("localhost:9443", "http://127.0.0.1:9000"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static(authority));
+        let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers, TrustedProxyOrigin::default());
+        assert_eq!(endpoint, expected, "{authority}");
+    }
 }
 
 #[test]
