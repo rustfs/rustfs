@@ -2704,6 +2704,28 @@ async fn durable_iam_state_reconcile_grants_object_lock_configuration_read_to_a_
 }
 
 #[test]
+fn peer_idp_settings_requires_owner_replicator_or_server_info_access() {
+    assert!(
+        peer_idp_settings_caller_allowed(false, SITE_REPLICATOR_SERVICE_ACCOUNT),
+        "the site replicator service account must remain able to read peer IDP settings"
+    );
+    assert!(peer_idp_settings_caller_allowed(true, "owner-or-admin"));
+    assert!(
+        !peer_idp_settings_caller_allowed(false, "delegated-site-replication-add"),
+        "a delegated SiteReplicationAdd principal must not read IDP settings without an IDP/admin read grant"
+    );
+
+    let src = include_str!("site_replication.rs");
+    let handler_block = src
+        .split("impl Operation for SRPeerGetIDPSettingsHandler")
+        .nth(1)
+        .and_then(|rest| rest.split("pub struct SiteReplicationEditHandler").next())
+        .expect("SRPeerGetIDPSettingsHandler block should exist");
+    assert!(handler_block.contains("authorize_peer_idp_settings_request(&req, &cred).await?;"));
+    assert!(src.contains("validate_site_replication_admin_request(req, AdminAction::ServerInfoAdminAction).await?;"));
+}
+
+#[test]
 fn test_sr_peer_edit_handler_uses_site_replication_operation_action() {
     let src = include_str!("site_replication.rs");
     let handler_block = src
