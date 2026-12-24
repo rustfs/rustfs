@@ -85,6 +85,7 @@ pub(super) async fn authorize(
             | ops::get_v5_storage_units::NAME
             | ops::get_v5_temporary_accounts_by_temporary_account::NAME
             | ops::get_v5_tiers::NAME
+            | ops::get_v5_tiers_by_tier_deletion_check::NAME
             | ops::get_v5_users::NAME
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
@@ -306,6 +307,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::ListTemporaryAccountsAdminAction),
         )),
         ops::get_v5_tiers::NAME => Some((ops::get_v5_tiers::AUTH, Some(AdminAction::ListTierAction))),
+        ops::get_v5_tiers_by_tier_deletion_check::NAME => {
+            Some((ops::get_v5_tiers_by_tier_deletion_check::AUTH, Some(AdminAction::ListTierAction)))
+        }
         ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
         ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::get_v5_users_by_user_mfa::NAME => Some((ops::get_v5_users_by_user_mfa::AUTH, Some(AdminAction::GetUserAdminAction))),
@@ -675,22 +679,24 @@ mod tests {
     }
 
     #[test]
-    fn v5_tier_directory_requires_the_service_scoped_list_action() {
-        use ops::get_v5_tiers as tiers;
+    fn v5_tier_routes_require_the_service_scoped_list_action() {
+        use ops::{get_v5_tiers as tiers, get_v5_tiers_by_tier_deletion_check as deletion_check};
         let bucket = BucketName::new("photos").unwrap();
-        let mut request = route(tiers::NAME, tiers::AUTH, None);
-        assert_eq!(
-            permission(&request).unwrap(),
-            Permission::Admin {
-                action: Action::AdminAction(AdminAction::ListTierAction),
-                bucket: None
-            }
-        );
-        request.route_bucket = Some(&bucket);
-        assert!(permission(&request).is_err());
-        request.route_bucket = None;
-        request.action = "admin:SetTier";
-        assert!(permission(&request).is_err());
+        for (name, auth) in [(tiers::NAME, tiers::AUTH), (deletion_check::NAME, deletion_check::AUTH)] {
+            let mut request = route(name, auth, None);
+            assert_eq!(
+                permission(&request).unwrap(),
+                Permission::Admin {
+                    action: Action::AdminAction(AdminAction::ListTierAction),
+                    bucket: None
+                }
+            );
+            request.route_bucket = Some(&bucket);
+            assert!(permission(&request).is_err());
+            request.route_bucket = None;
+            request.action = "admin:SetTier";
+            assert!(permission(&request).is_err());
+        }
     }
 
     #[test]

@@ -640,38 +640,38 @@
             }
           }
         },
-        "/tiers/{tier}/deletionCheck": {
-          "get": {
-            "operationId": "GetTierDeletionCheck",
-            "description": "Inspect local lifecycle, transition and cleanup blockers with admin:ListTier. The result is advisory. Deletion independently checks current references and tier state.",
-            "parameters": [
-              {
-                "name": "tier",
-                "in": "path",
-                "required": true,
-                "schema": {
-                  "type": "string",
-                  "pattern": "^[^/]+$"
-                }
-              }
-            ],
-            "responses": {
-              "200": {
-                "description": "Local deletion evidence, with explicit incomplete scans and no remote check.",
-                "content": {
-                  "application/json": {
-                    "schema": {
-                      "$ref": "#/components/schemas/TierDeletionCheck"
-                    }
-                  }
-                }
-              },
-              "default": {
-                "$ref": "#/components/responses/Error"
+      "/tiers/{tier}/deletionCheck": {
+        "get": {
+          "operationId": "GetTierDeletionCheck",
+          "description": "Inspect local lifecycle, transition and cleanup blockers with admin:ListTier. The result is advisory. Deletion independently checks current references and tier state.",
+          "parameters": [
+            {
+              "name": "tier",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
               }
             }
+          ],
+          "responses": {
+            "200": {
+              "description": "Local deletion evidence, with explicit incomplete scans and no remote check.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/TierDeletionCheck"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
           }
-        },
+        }
+      },
       "/buckets/{bucket}/notifications": {
         "get": {
           "operationId": "GetBucketNotifications",

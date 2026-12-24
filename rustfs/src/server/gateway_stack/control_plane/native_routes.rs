@@ -112,6 +112,7 @@ native_routes!(
     get_v5_storage_units::GetV5StorageUnits,
     get_v5_temporary_accounts_by_temporary_account::GetV5TemporaryAccountsByTemporaryAccount,
     get_v5_tiers::GetV5Tiers,
+    get_v5_tiers_by_tier_deletion_check::GetV5TiersByTierDeletionCheck,
     get_v5_users::GetV5Users,
     get_v5_users_by_user::GetV5UsersByUser,
     get_v5_users_by_user_mfa::GetV5UsersByUserMfa,
