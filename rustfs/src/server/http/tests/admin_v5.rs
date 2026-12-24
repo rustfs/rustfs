@@ -97,6 +97,46 @@ fn admin_v5_method_rollback_updates_discovery_and_existing_signed_clients() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_login_challenge_is_signed_and_has_no_account_selector() {
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-mfa-challenge", || async {
+        const PATH: &str = "/rustfs/admin/v5/account:beginMfaChallenge";
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let original = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
+        let challenge = |query, bytes| signed_body_request(Method::POST, PATH, query, READER, USER_SECRET, bytes);
+        let legacy = |path| signed(path, "", AUTHORITY, READER, USER_SECRET, Signed::Header);
+        let old = answer(original.clone(), legacy("/rustfs/admin/v3/mfa/challenge")).await;
+        assert_eq!(old.0, StatusCode::OK);
+        let value = v5_json(answer(original.clone(), challenge("", Bytes::new())).await, StatusCode::OK);
+        assert_eq!(value, json!({"required": false}));
+        assert_eq!(value, serde_json::from_slice::<Value>(&old.2).unwrap());
+        for request in [
+            challenge("user=some-other-account", Bytes::new()),
+            challenge("", Bytes::from_static(b"{}")),
+        ] {
+            v5_json(answer(original.clone(), request).await, StatusCode::BAD_REQUEST);
+        }
+
+        config.admin_v5_disabled_methods = vec!["BeginMfaChallenge".into()];
+        let restricted = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let caps = v5_json(answer(restricted.clone(), legacy(CAPABILITIES)).await, StatusCode::OK);
+        assert!(
+            !caps["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|method| method == "BeginMfaChallenge")
+        );
+        v5_json(answer(restricted.clone(), challenge("", Bytes::new())).await, StatusCode::NOT_FOUND);
+        assert_eq!(answer(restricted, legacy("/rustfs/admin/v3/mfa/challenge")).await.0, StatusCode::OK);
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_federated_service_account_uses_its_virtual_parent() {
     use rustfs_iam::federation::OIDC_VIRTUAL_PARENT_CLAIM;
     use rustfs_iam::sys::{NewServiceAccountOpts, POLICYNAME};

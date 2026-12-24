@@ -42,7 +42,7 @@
 use super::account_audit::{
     AccountAuditContext, AccountAuditFailure, AccountAuditOperation, AccountAuditRecord, MfaMethod, emit as emit_audit,
 };
-use super::owned_admin_json_response;
+use super::{admin_v5::json_headers, owned_admin_json_response};
 use crate::admin::auth::{AdminRequestOrigin, SelfServiceMutation, action_credentials_from_envelope, validate_admin_request};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
@@ -50,7 +50,7 @@ use crate::admin::runtime_sources::{current_token_signing_key, object_store_from
 use crate::admin::service::caller_identity::CallerIdentity;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::storage_api::s3::{self, S3Error, S3ErrorCode, S3Result};
-use crate::admin::utils::read_compatible_admin_body;
+use crate::admin::utils::{owned_json_response, read_compatible_admin_body};
 use crate::app::RequestEnvelope;
 use crate::auth::constant_time_eq;
 use futures::future::BoxFuture;
@@ -63,7 +63,7 @@ use rustfs_madmin::account::{MfaChallengeResponse, MfaCodeRequest, MfaDisableReq
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::Body;
 use rustfs_utils::MaskedAccessKey;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tracing::{info, warn};
@@ -506,40 +506,77 @@ pub struct MfaChallengeHandler {}
 impl Operation for MfaChallengeHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let caller = CallerIdentity::resolve_envelope_with_context(req.envelope()).await?;
-        let audit = AccountAuditContext::from_envelope(req.envelope());
-        let store = store_from_req(&req)?;
-        let now = OffsetDateTime::now_utc();
-
-        let required = mfa_service::is_enabled(store, &caller.access_key, now)
-            .await
-            .map_err(map_service_error)?;
-
-        let response = if required {
-            let Some(signing_key) = action_credentials_from_envelope(req.envelope()).map(|cred| cred.secret_key) else {
-                return Err(s3::error(S3ErrorCode::InternalError, "the session signing key is not initialized"));
-            };
-            let challenge = mfa_service::issue_challenge(&caller.access_key, now, signing_key.as_bytes());
-
-            emit_audit(
-                &audit,
-                AccountAuditRecord::success(AccountAuditOperation::MfaChallengeIssued, &caller.access_key, caller.identity_type)
-                    .with_session_access_key(caller.session_access_key.as_deref()),
-            );
-
-            MfaChallengeResponse {
-                required: true,
-                challenge: Some(challenge),
-                expires_at: Some(now + time::Duration::seconds(mfa_service::challenge_ttl_seconds() as i64)),
-            }
-        } else {
-            MfaChallengeResponse {
-                required: false,
-                challenge: None,
-                expires_at: None,
-            }
-        };
-
+        let response = login_challenge(&req, &caller).await?;
         owned_admin_json_response(req.uri().path(), &caller.credentials.secret_key, StatusCode::OK, &response)
+    }
+}
+
+async fn login_challenge(req: &AdminRequest, caller: &CallerIdentity) -> S3Result<MfaChallengeResponse> {
+    let audit = AccountAuditContext::from_envelope(req.envelope());
+    let store = store_from_req(req)?;
+    let now = OffsetDateTime::now_utc();
+
+    let required = mfa_service::is_enabled(store, &caller.access_key, now)
+        .await
+        .map_err(map_service_error)?;
+
+    Ok(if required {
+        let Some(signing_key) = action_credentials_from_envelope(req.envelope()).map(|cred| cred.secret_key) else {
+            return Err(s3::error(S3ErrorCode::InternalError, "the session signing key is not initialized"));
+        };
+        let challenge = mfa_service::issue_challenge(&caller.access_key, now, signing_key.as_bytes());
+
+        emit_audit(
+            &audit,
+            AccountAuditRecord::success(AccountAuditOperation::MfaChallengeIssued, &caller.access_key, caller.identity_type)
+                .with_session_access_key(caller.session_access_key.as_deref()),
+        );
+
+        MfaChallengeResponse {
+            required: true,
+            challenge: Some(challenge),
+            expires_at: Some(now + time::Duration::seconds(mfa_service::challenge_ttl_seconds() as i64)),
+        }
+    } else {
+        MfaChallengeResponse {
+            required: false,
+            challenge: None,
+            expires_at: None,
+        }
+    })
+}
+
+pub(super) struct BeginMfaChallengeV5Handler;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct V5MfaChallenge {
+    required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    challenge: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    expire_time: Option<OffsetDateTime>,
+}
+
+#[async_trait::async_trait]
+impl Operation for BeginMfaChallengeV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.uri().query().is_some_and(|query| !query.is_empty()) || req.take_body().store_all_limited(0).await.is_err() {
+            return Err(s3::error(S3ErrorCode::InvalidRequest, "MFA challenge accepts no query or body"));
+        }
+        let caller = CallerIdentity::resolve_envelope_with_context(req.envelope()).await?;
+        let challenge = login_challenge(&req, &caller).await?;
+        let (status, mut headers, body) = owned_json_response(
+            StatusCode::OK,
+            &V5MfaChallenge {
+                required: challenge.required,
+                challenge: challenge.challenge,
+                expire_time: challenge.expires_at,
+            },
+        )?
+        .into_parts();
+        json_headers(&mut headers);
+        Ok(AdminResponse::with_headers(status, body, headers))
     }
 }
 
@@ -984,6 +1021,28 @@ mod tests {
 
                 let codes_a = enroll_first(&console_a).await;
                 let codes_b = enroll_first(&console_b).await;
+
+                let challenge_request = TestRequest::new(Method::POST, "/rustfs/admin/v5/account:beginMfaChallenge")
+                    .credentials(&user_a, secret, None)
+                    .build();
+                let (status, headers, mut body) = BeginMfaChallengeV5Handler
+                    .call(challenge_request, Params::new())
+                    .await
+                    .expect("enrolled user's v5 challenge")
+                    .into_parts();
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(headers[http::header::CACHE_CONTROL], "no-store");
+                let payload = body.store_all_limited(4096).await.expect("small challenge response");
+                let challenge: serde_json::Value = serde_json::from_slice(&payload).expect("JSON challenge");
+                assert_eq!(challenge["required"], true);
+                assert!(challenge["challenge"].as_str().is_some_and(|token| !token.is_empty()));
+                assert!(
+                    challenge["expireTime"]
+                        .as_str()
+                        .and_then(|value| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok())
+                        .is_some_and(|expiry| expiry > OffsetDateTime::now_utc())
+                );
+                assert_eq!(challenge.as_object().expect("challenge resource").len(), 3);
 
                 // Re-enrolling without a body is refused with 400 InvalidRequest.
                 let empty_reenroll = TestRequest::new(Method::POST, ACCOUNT_MFA_ENROLL_ROUTE)

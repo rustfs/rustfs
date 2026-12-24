@@ -123,6 +123,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/account/usage"),
         admin_route(Method::GET, "/v5/account/adminStatus"),
         admin_route(Method::GET, "/v5/account/mfa"),
+        admin_route(Method::POST, "/v5/account:beginMfaChallenge"),
         admin_route(Method::POST, "/v5/account:checkPermissions"),
         admin_route(Method::GET, "/v5/storageUnits"),
         admin_route_sample(Method::GET, "/v5/buckets/{bucket}/kvOverview", "/v5/buckets/photos/kvOverview"),

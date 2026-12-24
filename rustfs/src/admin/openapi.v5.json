@@ -944,6 +944,19 @@
         }
       }
     },
+    "/account:beginMfaChallenge": {
+      "post": {
+        "operationId": "BeginMfaChallenge",
+        "description": "Ask for the signing identity's MFA challenge before establishing a session. The request has no parameters or body. Echo the challenge unchanged to STS when MFA is required.",
+        "responses": {
+          "200": {
+            "description": "The signing identity's MFA requirement and, where required, its time-limited challenge.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MfaChallenge"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/account/usage": {
       "get": {
         "operationId": "GetAccountUsage",
@@ -2407,6 +2420,26 @@
           "activatedAt": {"type": "string", "format": "date-time"},
           "remainingCodes": {"type": "integer", "minimum": 0}
         }
+      },
+      "MfaChallenge": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["required"],
+            "properties": {"required": {"const": false}},
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["required", "challenge", "expireTime"],
+            "properties": {
+              "required": {"const": true},
+              "challenge": {"type": "string", "minLength": 1},
+              "expireTime": {"type": "string", "format": "date-time"}
+            },
+            "additionalProperties": false
+          }
+        ]
       },
       "AccountUsage": {
         "type": "object",

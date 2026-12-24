@@ -2119,6 +2119,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Post,
+        "/rustfs/admin/v5/account:beginMfaChallenge",
+        DeferredRoutePolicyReason::CredentialOnly,
+    ),
+    deferred(
+        HttpMethod::Post,
         "/rustfs/admin/v5/account:checkPermissions",
         DeferredRoutePolicyReason::CredentialOnly,
     ),
