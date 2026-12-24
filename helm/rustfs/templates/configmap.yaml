@@ -3,6 +3,9 @@
 {{- if and $tlsEnabled .Values.mtls.enabled -}}
 {{- fail "tls.enabled and mtls.enabled are mutually exclusive; use ingress TLS for public access to an mTLS backend" -}}
 {{- end -}}
+{{- if eq (int .Values.service.endpoint.port) (int .Values.service.console.port) -}}
+{{- fail "service.endpoint.port and service.console.port must differ" -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,9 +15,10 @@ metadata:
     {{- toYaml .Values.commonLabels | nindent 4 }}
 data:
   {{- with .Values.config.rustfs }}
-  RUSTFS_ADDRESS: {{ .address | quote }}
-  RUSTFS_CONSOLE_ADDRESS: {{ .console_address | quote }}
+  RUSTFS_ADDRESS: {{ include "rustfs.listenAddress" (dict "address" .address "port" $.Values.service.endpoint.port "key" "address") | quote }}
+  RUSTFS_CONSOLE_ADDRESS: {{ include "rustfs.listenAddress" (dict "address" .console_address "port" $.Values.service.console.port "key" "console_address") | quote }}
   RUSTFS_CONSOLE_ENABLE: {{ .console_enable | quote }}
+  RUSTFS_ADMIN_LEGACY_ON_S3: {{ .admin_legacy_on_s3 | default false | toString | quote }}
   RUSTFS_OBS_LOG_DIRECTORY: {{ .obs_log_directory | quote }}
   RUSTFS_OBS_LOGGER_LEVEL: {{ .log_level | quote }}
   RUSTFS_OBS_ENVIRONMENT: {{ .obs_environment | quote }}

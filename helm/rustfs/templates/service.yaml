@@ -20,8 +20,6 @@ spec:
   ports:
     - name: endpoint
       port: {{ .Values.service.endpoint.port }}
-    - name: console
-      port: {{ .Values.service.console.port }}
   selector:
     {{- include "rustfs.selectorLabels" . | nindent 4 }}
 {{- end }}
@@ -71,16 +69,24 @@ spec:
   ports:
     - name: endpoint
       port: {{ .Values.service.endpoint.port }}
-      targetPort: {{ .Values.service.endpoint.port }}
+      targetPort: endpoint
       {{- if eq $serviceType "NodePort" }}
       nodePort: {{ .Values.service.endpoint.nodePort }}
       {{- end }}
+    {{- if (eq (toString .Values.service.console.legacySharedService) "true") }}
     - name: console
       port: {{ .Values.service.console.port }}
-      targetPort: {{ .Values.service.console.port }}
+      targetPort: console
       {{- if eq $serviceType "NodePort" }}
       nodePort: {{ .Values.service.console.nodePort }}
       {{- end }}
+    {{- end }}
+    {{- range .Values.service.extraPorts }}
+    {{- $target := .targetPort | default .port | toString }}
+    {{- if or (eq .name "console") (eq $target "console") (eq $target (toString $.Values.service.console.port)) }}
+    {{- fail "service.extraPorts cannot expose the management port; use the management Service" }}
+    {{- end }}
+    {{- end }}
     {{- with .Values.service.extraPorts }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

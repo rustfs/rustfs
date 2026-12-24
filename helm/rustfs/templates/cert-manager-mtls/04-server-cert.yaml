@@ -21,6 +21,7 @@ spec:
     - "*.{{ include "rustfs.fullname" . }}-headless"
     - "*.{{ include "rustfs.fullname" . }}-headless.{{ .Release.Namespace }}.svc.{{ include "rustfs.clusterDomain" . }}"
     - "{{ include "rustfs.fullname" . }}-svc.{{ .Release.Namespace }}.svc.{{ include "rustfs.clusterDomain" . }}"
+    - "{{ include "rustfs.managementServiceName" . }}.{{ .Release.Namespace }}.svc.{{ include "rustfs.clusterDomain" . }}"
   usages:
     - server auth
 {{- end }}

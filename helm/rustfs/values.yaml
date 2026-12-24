@@ -139,9 +139,12 @@ config:
     # must match the number of pods (replicaCount) and drives per pod
     # (drivesPerNode). Mismatched values will cause broken volume discovery.
     volumes: ""
-    address: ":9000"
+    # Unset addresses listen on all pod interfaces at the corresponding service port.
+    address: null
     console_enable: "true"
-    console_address: ":9001"
+    console_address: null
+    # Temporary compatibility for needed legacy Admin routes on the S3 listener.
+    admin_legacy_on_s3: false
     region: "us-east-1"
     # Root for notify/audit target queues that keep the default queue_dir; queues use
     # <root>/events and <root>/audit. Empty keeps the image layout (/opt/rustfs -> /data/.rustfs).
@@ -353,7 +356,12 @@ service:
     nodePort: 32000
   console:
     port: 9001
-    nodePort: 32001
+    annotations: {}
+    # Keep the management port on the S3 Service while migrating trusted callers.
+    legacySharedService: false
+    nodePort: 32001 # Used only with legacySharedService and service.type=NodePort.
+    # Enable direct management routes only on a trusted proxy.
+    publishViaProxy: false
   # Extra ports added to the main Service, e.g. for a sidecar from extraContainers.
   # An ingress path selects one by name with servicePort.
   extraPorts: []

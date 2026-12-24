@@ -1,13 +1,16 @@
 {{- if .Values.gatewayApi.enabled }}
-{{- $routes := list (dict "name" "route" "hostname" .Values.gatewayApi.hostname "port" .Values.service.console.port) }}
+{{- $routes := list }}
+{{- if (eq (toString .Values.service.console.publishViaProxy) "true") }}
+{{- $routes = append $routes (dict "name" "route" "hostname" .Values.gatewayApi.hostname "port" .Values.service.console.port "service" "management") }}
+{{- end }}
 {{- with .Values.gatewayApi.endpointHostname }}
-{{- if eq . $.Values.gatewayApi.hostname }}
+{{- if and (eq (toString $.Values.service.console.publishViaProxy) "true") (eq . $.Values.gatewayApi.hostname) }}
 {{- fail "gatewayApi.endpointHostname must differ from gatewayApi.hostname" }}
 {{- end }}
-{{- $routes = append $routes (dict "name" "endpoint-route" "hostname" . "port" $.Values.service.endpoint.port) }}
+{{- $routes = append $routes (dict "name" "endpoint-route" "hostname" . "port" $.Values.service.endpoint.port "service" "svc") }}
 {{- end }}
-{{- range $routes }}
-{{- if eq .name "endpoint-route" }}
+{{- range $index, $route := $routes }}
+{{- if $index }}
 ---
 {{- end }}
 apiVersion: gateway.networking.k8s.io/v1
@@ -39,10 +42,10 @@ spec:
             type: PathPrefix
             value: /
       backendRefs:
-        - name: {{ include "rustfs.fullname" $ }}-svc
+        - name: {{ if eq .service "management" }}{{ include "rustfs.managementServiceName" $ }}{{ else }}{{ include "rustfs.fullname" $ }}-svc{{ end }}
           port: {{ .port }}
 {{- end }}
-{{- if .Values.gatewayApi.httpToHttpsRedirect }}
+{{- if and $routes .Values.gatewayApi.httpToHttpsRedirect }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -60,6 +63,10 @@ spec:
     {{- else }}
     - name: {{ include "rustfs.fullname" $ }}-gateway
       sectionName: {{ .Values.gatewayApi.listeners.http.name | default "web" }}
+    {{- end }}
+  hostnames:
+    {{- range $routes }}
+    - {{ .hostname | quote }}
     {{- end }}
   rules:
     - filters:

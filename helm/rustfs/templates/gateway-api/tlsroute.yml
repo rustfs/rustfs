@@ -1,4 +1,6 @@
-{{- if and .Values.gatewayApi.enabled .Values.gatewayApi.listeners.tls.enabled }}
+{{- $port := int (.Values.gatewayApi.listeners.tls.backendPort | default .Values.service.console.port) }}
+{{- $management := eq $port (int .Values.service.console.port) }}
+{{- if and .Values.gatewayApi.enabled .Values.gatewayApi.listeners.tls.enabled (or (not $management) (eq (toString .Values.service.console.publishViaProxy) "true")) }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: TLSRoute
 metadata:
@@ -20,6 +22,6 @@ spec:
     - {{ .Values.gatewayApi.hostname }}
   rules:
     - backendRefs:
-        - name: {{ include "rustfs.fullname" . }}-svc
-          port: {{ .Values.gatewayApi.listeners.tls.backendPort | default .Values.service.console.port }}
+        - name: {{ if $management }}{{ include "rustfs.managementServiceName" . }}{{ else }}{{ include "rustfs.fullname" . }}-svc{{ end }}
+          port: {{ $port }}
 {{- end }}

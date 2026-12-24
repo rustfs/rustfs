@@ -182,8 +182,9 @@ behavior.
 | clusterDomain | string | `"cluster.local"` | Kubernetes cluster DNS domain used to build in-cluster FQDNs for `RUSTFS_VOLUMES` (distributed mode) and mTLS server certificate SANs. Override for clusters not using the default `cluster.local`. Provide the DNS root only, without a `svc.` prefix or leading/trailing dots. |
 | localEndpointHost.autoInject | bool or null | `null` | Automatically inject `RUSTFS_LOCAL_ENDPOINT_HOST` for chart-generated distributed topologies unless `secret.existingSecret` is set. Use `true` for a credentials-only existing Secret or `false` to preserve legacy DNS locality explicitly. |
 | commonLabels | object | `{}` | Labels to add to all deployed objects. |
-| config.rustfs.address | string | `":9000"` |  |
-| config.rustfs.console_address | string | `":9001"` |  |
+| config.rustfs.address | string | unset | Optional pod bind address using `service.endpoint.port`. |
+| config.rustfs.console_address | string | unset | Optional management bind address using `service.console.port`. |
+| config.rustfs.admin_legacy_on_s3 | bool | `false` | Temporarily serve registered legacy Admin routes on S3. |
 | config.rustfs.console_enable | string | `"true"` |  |
 | config.rustfs.domains | string | `""` | Enable virtual host mode. |
 | config.rustfs.log_level | string | `"info"` |  |
@@ -326,7 +327,10 @@ uer. `ClusterIssuer` or `Issuer`. |
 | secret.rustfs.access_key | string | `"rustfsadmin"` | RustFS Access Key ID |
 | secret.rustfs.secret_key | string | `"rustfsadmin"` | RustFS Secret Key ID |
 | service.type | string | `"ClusterIP"` |  |
-| service.console.nodePort | int | `32001` |  |
+| service.console.annotations | object | `{}` | Management Service annotations. |
+| service.console.legacySharedService | bool | `false` | Temporarily retain the console port on the data Service. |
+| service.console.nodePort | int | `32001` | Console NodePort in shared Service compatibility mode. |
+| service.console.publishViaProxy | bool | `false` | Publish configured management routes through a trusted proxy. |
 | service.console.port | int | `9001` |  |
 | service.endpoint.nodePort | int | `32000` |  |
 | service.endpoint.port | int | `9000` |  |
@@ -514,6 +518,14 @@ You should use `--set-file` parameter when running `helm install` command, for e
 helm install rustfs rustfs/rustfs -n rustfs --set tls.enabled=true,--set-file tls.crt=./tls.crt,--set-file tls.key=./tls.key
 ```
 
+## Management Service
+
+The chart creates a ClusterIP service named `<fullname>-management` for the Console and Admin API. The management listener remains available when `config.rustfs.console_enable` is false. The existing `<fullname>-svc` name and its S3 ports stay in place. Use `kubectl port-forward svc/<fullname>-management 9001:9001` for workstation access, or configure a trusted proxy and set `service.console.publishViaProxy=true`. ClusterIP does not restrict direct pod traffic. Use a NetworkPolicy appropriate to the cluster.
+
+Before upgrading, move clients to the management Service and check your Ingress or Gateway rules. If a trusted client still uses the old Service's console port, `service.console.legacySharedService=true` retains that port temporarily, including its old NodePort. Keep it disabled on publicly reachable Services. If an older binary serves legacy Admin on the S3 listener, keep the S3 proxy restrictions in place throughout rollout and rollback. Use a binary that supports separated listeners before relying on management access with the Console disabled.
+
+The chart uses `service.endpoint.port` and `service.console.port` for pod listeners by default. With reused values, remove stale `config.rustfs.address` or `config.rustfs.console_address` overrides or make their port numbers match. Keep listener settings out of external Secrets and `extraEnv`. An external proxy or the data Service's NodePort can expose a different client port.
+
 # Gateway API support (alpha)
 
 Due to [ingress nginx retirement](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/) in March 2026, so RustFS adds support for [gateway api](https://gateway-api.sigs.k8s.io/). Currently, RustFS supports traefik, contour, and istio as gateway classes. If you want to enable gateway api, specify `gatewayApi.enabled` to `true` while specify `ingress.enabled` to `false`. After installation, you can find the `Gateway` and `HttpRoute` resources,
@@ -542,9 +554,9 @@ gatewayApi:
     namespace: gateway-system
 ```
 
-The console route uses `service.console.port` (9001 by default), and the optional S3 route uses `service.endpoint.port` (9000 by default). Both attach to the configured HTTPS listener and preserve request paths. Configure DNS and the Gateway's TLS certificate for both hostnames. When using a Gateway in another namespace, its listener must allow routes from the RustFS namespace. Leaving `endpointHostname` empty preserves the console-only behavior.
+The console route uses `service.console.port` (9001 by default), and the optional S3 route uses `service.endpoint.port` (9000 by default). Both attach to the configured HTTPS listener and preserve request paths. Configure DNS and the Gateway's TLS certificate for both hostnames. When using a Gateway in another namespace, its listener must allow routes from the RustFS namespace. A management HTTPRoute requires `service.console.publishViaProxy=true`. Set `endpointHostname` to enable an S3 HTTPRoute independently.
 
-For end-to-end encryption, set `gatewayApi.listeners.tls.enabled` to `true`. The chart then adds a `TLS` listener with `tls.mode: Passthrough` to the `Gateway` and generates a `TLSRoute` that forwards the encrypted stream to the RustFS service, where TLS is terminated on the backend side. Note that backend TLS termination must be configured on RustFS itself (for example `RUSTFS_TLS_PATH` pointing to server certificates), and the installed Gateway API CRDs must include `TLSRoute`.
+For end-to-end encryption, set `gatewayApi.listeners.tls.enabled` to `true`. For management passthrough, also set `service.console.publishViaProxy=true`. The chart then adds a `TLS` listener with `tls.mode: Passthrough` to the `Gateway` and generates a `TLSRoute` that forwards the encrypted stream to the RustFS service, where TLS is terminated on the backend side. Note that backend TLS termination must be configured on RustFS itself (for example `RUSTFS_TLS_PATH` pointing to server certificates), and the installed Gateway API CRDs must include `TLSRoute`.
 
 # Uninstall
 

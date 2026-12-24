@@ -1,4 +1,5 @@
-{{- if .Values.ingress.enabled -}}
+{{- $hosts := include "rustfs.ingressHosts" . | fromJsonArray }}
+{{- if and .Values.ingress.enabled $hosts -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -20,7 +21,7 @@ spec:
   {{- if .Values.ingress.tls.enabled }}
   tls:
     - hosts:
-        {{- range .Values.ingress.hosts }}
+        {{- range $hosts }}
         - {{ .host | quote }}
         {{- end }}
       {{- if .Values.ingress.tls.existingSecret.enabled }}
@@ -30,7 +31,7 @@ spec:
       {{- end }}
   {{- end }}
   rules:
-    {{- range .Values.ingress.hosts }}
+    {{- range $hosts }}
     - host: {{ .host | quote }}
       http:
         paths:
@@ -41,7 +42,7 @@ spec:
             {{- end }}
             backend:
               service:
-                name: {{ include "rustfs.fullname" $ }}-svc
+                name: {{ if eq (default "console" .servicePort) "console" }}{{ include "rustfs.managementServiceName" $ }}{{ else }}{{ include "rustfs.fullname" $ }}-svc{{ end }}
                 port:
                   name: {{ .servicePort | default "console" }}
           {{- end }}

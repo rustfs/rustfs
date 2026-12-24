@@ -445,3 +445,54 @@ readinessProbe:
   failureThreshold: {{ .Values.readinessProbe.failureThreshold | default 3 }}
 {{- end }}
 {{- end -}}
+
+{{- define "rustfs.listenAddress" -}}
+{{- if kindIs "invalid" .address -}}
+{{- printf ":%d" (int .port) -}}
+{{- else -}}
+{{- if not (hasSuffix (printf ":%d" (int .port)) .address) -}}
+{{- fail (printf "config.rustfs.%s must use port %d or be unset" .key (int .port)) -}}
+{{- end -}}
+{{- .address -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "rustfs.ingressHosts" -}}
+{{- $hosts := list -}}
+{{- range .Values.ingress.hosts -}}
+  {{- $paths := list -}}
+  {{- range .paths -}}
+    {{- if or (eq (toString $.Values.service.console.publishViaProxy) "true") (ne (default "console" .servicePort) "console") -}}
+      {{- $paths = append $paths . -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $paths -}}
+    {{- $hosts = append $hosts (dict "host" .host "paths" $paths) -}}
+  {{- end -}}
+{{- end -}}
+{{- toJson $hosts -}}
+{{- end -}}
+
+{{- define "rustfs.managementServiceName" -}}
+{{- $name := include "rustfs.fullname" . -}}
+{{- if gt (len $name) 52 -}}
+  {{- printf "%s-%s-management" (trimSuffix "-" (trunc 43 $name)) (trunc 8 (sha256sum $name)) -}}
+{{- else -}}
+  {{- printf "%s-management" $name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "rustfs.managementServiceAnnotations" -}}
+{{- $annotations := deepCopy (.Values.service.console.annotations | default dict) -}}
+{{- if and (eq (toString .Values.service.console.publishViaProxy) "true") (eq .Values.ingress.className "traefik") -}}
+  {{- if and .Values.mode.distributed.enabled .Values.mtls.enabled -}}
+    {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serversscheme" "https" -}}
+    {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serverstransport" (printf "%s-%s-transport@kubernetescrd" .Release.Namespace (include "rustfs.fullname" .)) -}}
+  {{- else if .Values.tls.enabled -}}
+    {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serversscheme" "https" -}}
+  {{- end -}}
+{{- end -}}
+{{- if $annotations -}}
+  {{- toYaml $annotations -}}
+{{- end -}}
+{{- end -}}

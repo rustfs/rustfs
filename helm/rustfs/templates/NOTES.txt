@@ -1,10 +1,14 @@
+{{- $hosts := include "rustfs.ingressHosts" . | fromJsonArray }}
 1. Watch all pods come up
   kubectl get pods -w -l app.kubernetes.io/name={{ include "rustfs.name" . }} -n {{ .Release.Namespace }}
-{{- if .Values.ingress.enabled }}
-2. Visit the dashboard
-{{- range $host := .Values.ingress.hosts }}
+{{- if and .Values.ingress.enabled $hosts }}
+2. Configured proxy URLs
+{{- range $host := $hosts }}
   {{- range .paths }}
-  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}{{ .path }}
+  http{{ if $.Values.ingress.tls.enabled }}s{{ end }}://{{ $host.host }}{{ .path }}
   {{- end }}
 {{- end }}
 {{- end }}
+
+Management access from your workstation:
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "rustfs.managementServiceName" . }} {{ .Values.service.console.port }}:{{ .Values.service.console.port }}
