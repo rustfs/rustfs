@@ -154,6 +154,16 @@ fn identity_from_provider(
     }
 }
 
+pub(super) fn directory_identity(credentials: &StoredCredentials) -> (&str, &'static str, &'static str) {
+    let identity = AccessKeyIdentity::from_credentials(credentials);
+    let (parent, kind) = match identity.user_type {
+        AccessKeyUserType::User => (&credentials.access_key, "USER"),
+        AccessKeyUserType::ServiceAccount => (&credentials.parent_user, "SERVICE_ACCOUNT"),
+        AccessKeyUserType::Sts => (&credentials.parent_user, "STS"),
+    };
+    (parent, identity.provider.as_str(), kind)
+}
+
 pub(crate) async fn resolve_info_access_key_resp<T: IamStore>(
     iam_store: &rustfs_iam::sys::IamSys<T>,
     access_key: String,
@@ -841,6 +851,7 @@ mod tests {
         assert!(signed_credentials.is_service_account());
         assert!(signed_credentials.is_temp());
 
+        assert_eq!(directory_identity(&signed_credentials), ("ldap-parent", "ldap", "SERVICE_ACCOUNT"));
         let resp = resolve_info_access_key_resp(&iam_sys, "svc-ldap".to_string(), signed_credentials)
             .await
             .expect("resolve ldap service account info");
@@ -892,6 +903,7 @@ mod tests {
         };
         let iam_sys = test_iam_sys_with_temp_identity(UserIdentity::from(credentials.clone()));
 
+        assert_eq!(directory_identity(&credentials), ("oidc-parent", "openid", "STS"));
         let resp = resolve_info_access_key_resp(&iam_sys, "sts-openid".to_string(), credentials)
             .await
             .expect("resolve openid sts info");

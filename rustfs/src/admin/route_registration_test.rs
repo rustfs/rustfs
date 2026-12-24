@@ -142,6 +142,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/v5/users/{user}/mfa", "/v5/users/example/mfa"),
         admin_route(Method::GET, "/v5/serviceAccounts"),
         admin_route_sample(Method::GET, "/v5/serviceAccounts/{service_account}", "/v5/serviceAccounts/example"),
+        admin_route_sample(Method::GET, "/v5/accessKeys/{key}", "/v5/accessKeys/example"),
         admin_route_sample(Method::GET, "/v5/temporaryAccounts/{temporary_account}", "/v5/temporaryAccounts/example"),
         admin_route(Method::GET, "/v5/identityProviders"),
         admin_route_sample(Method::GET, "/v5/identityProviders/{provider}", "/v5/identityProviders/oidc:default"),
@@ -1107,6 +1108,9 @@ fn v5_openapi_matches_registered_methods_and_paths() {
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts"));
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/temporaryAccounts/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/temporary-account-info"));
+    router.disable_v5_methods(&["GetAccessKey".into()]).unwrap();
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/accessKeys/example"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/info-access-key"));
 }
 
 #[test]

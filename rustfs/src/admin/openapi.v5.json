@@ -848,6 +848,17 @@
         }
       }
     },
+    "/accessKeys/{key}": {
+      "get": {
+        "operationId": "GetAccessKey",
+        "description": "Read access-key metadata with admin:ListServiceAccounts. Eligible owners may read their own keys unless explicitly denied. The response excludes secrets, session tokens, policy documents, and provider claims.",
+        "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+        "responses": {
+          "200": {"description": "Authorized access-key metadata.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccessKey"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/account": {
       "get": {
         "operationId": "GetAccount",
@@ -2279,6 +2290,18 @@
             }
           }
         },
+      "AccessKey": {
+        "type": "object",
+        "required": ["name", "parent", "provider", "kind"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^accessKeys/.+$"},
+          "parent": {"type": "string", "minLength": 1, "description": "The stored IAM principal, or the user identifier for a regular user."},
+          "provider": {"type": "string", "enum": ["builtin", "ldap", "openid"]},
+          "kind": {"type": "string", "enum": ["USER", "SERVICE_ACCOUNT", "STS"]},
+          "expireTime": {"type": "string", "format": "date-time"}
+        },
+        "additionalProperties": false
+      },
       "Account": {
         "type": "object",
         "required": ["name", "accessKey", "identityType", "credentialsSource", "status", "isOwner", "isAdmin", "memberOf", "mutable", "mfa"],

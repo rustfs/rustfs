@@ -687,7 +687,7 @@ pub(super) fn request_user_name(cred: &StoredCredentials) -> &str {
     }
 }
 
-fn can_fallback_view_access_key_info(requester: &StoredCredentials, target: &StoredCredentials) -> bool {
+pub(super) fn can_fallback_view_access_key_info(requester: &StoredCredentials, target: &StoredCredentials) -> bool {
     if !may_use_owner_self_service_fallback(requester) {
         return false;
     }
