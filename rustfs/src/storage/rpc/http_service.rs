@@ -1015,10 +1015,6 @@ fn ns_scanner_server_epoch_matches(server_epoch: uuid::Uuid) -> bool {
 }
 
 fn verify_internode_rpc_signature(uri: &Uri, method: &Method, headers: &HeaderMap) -> Result<(), RpcErrorResponse> {
-    if method == Method::HEAD {
-        return Ok(());
-    }
-
     verify_rpc_signature(&uri.to_string(), method, headers).map_err(|e| {
         let message = format!("rpc signature verification failed: {e}");
         let operation = internode_http_operation(uri.path());
@@ -3761,10 +3757,17 @@ mod tests {
     }
 
     #[test]
-    fn file_stream_head_signature_verification_is_skipped() {
-        let uri: Uri = READ_FILE_STREAM_PATH.parse().expect("uri");
-        let headers = HeaderMap::new();
-        assert!(verify_internode_rpc_signature(&uri, &Method::HEAD, &headers).is_ok());
+    fn file_stream_head_requires_a_valid_signature() {
+        let _ = rustfs_credentials::set_global_rpc_secret("head-signature-test-secret".to_string());
+        for path in [READ_FILE_STREAM_PATH, WALK_DIR_PATH] {
+            let uri: Uri = path.parse().expect("uri");
+            let unsigned = verify_internode_rpc_signature(&uri, &Method::HEAD, &HeaderMap::new())
+                .expect_err("unsigned HEAD must be refused");
+            assert_eq!(unsigned.status(), StatusCode::FORBIDDEN);
+
+            let headers = gen_signature_headers(path, &Method::HEAD).expect("sign HEAD");
+            verify_internode_rpc_signature(&uri, &Method::HEAD, &headers).expect("signed HEAD must verify");
+        }
     }
 
     #[test]
