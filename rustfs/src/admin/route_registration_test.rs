@@ -172,6 +172,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/bucketSummaries"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/objectEntries"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/settings"),
+        admin_route(Method::PATCH, "/v5/buckets/{bucket}/settings"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/settings:clear"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/notifications"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/objectVersions:search"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/objects:inspect"),
@@ -1122,6 +1124,18 @@ fn v5_openapi_matches_registered_methods_and_paths() {
         let removed = if retained == Method::GET { Method::PATCH } else { Method::GET };
         assert!(!quota_router.contains_compatible_route(removed, path));
         assert!(quota_router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/buckets/photos/quota:clear"));
+    }
+    let settings_routes = [
+        ("GetBucketSettings", Method::GET, "/rustfs/admin/v5/buckets/photos/settings"),
+        ("UpdateBucketSettings", Method::PATCH, "/rustfs/admin/v5/buckets/photos/settings"),
+        ("ClearBucketSetting", Method::POST, "/rustfs/admin/v5/buckets/photos/settings:clear"),
+    ];
+    for (disabled, _, _) in &settings_routes {
+        let mut settings_router = registered_admin_router();
+        settings_router.disable_v5_methods(&[(*disabled).into()]).unwrap();
+        for (name, method, path) in &settings_routes {
+            assert_eq!(settings_router.contains_compatible_route(method.clone(), path), disabled != name);
+        }
     }
     router.disable_v5_methods(&["GetAccessKey".into()]).unwrap();
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/accessKeys/example"));

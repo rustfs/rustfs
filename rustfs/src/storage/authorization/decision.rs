@@ -350,10 +350,28 @@ pub(crate) async fn authorize_bucket_setting_read(
             | S3Action::GetBucketObjectLockConfigurationAction
             | S3Action::GetBucketNotificationAction
             | S3Action::GetBucketVersioningAction
-    ) || req.server_context().is_none()
-        || req.internal_object_authorization()
-        || req.permission_probe()
-    {
+    ) {
+        return Err(s3_error!(AccessDenied));
+    }
+    authorize_bucket_setting_snapshot(req, bucket, action, snapshot).await
+}
+
+/// Both S3 tag replacement and deletion require PutBucketTagging.
+pub(crate) async fn authorize_bucket_tagging_write(
+    req: &mut dyn AuthorizationRequest,
+    bucket: &str,
+    snapshot: &BucketSettingsSnapshot,
+) -> S3Result<()> {
+    authorize_bucket_setting_snapshot(req, bucket, S3Action::PutBucketTaggingAction, snapshot).await
+}
+
+async fn authorize_bucket_setting_snapshot(
+    req: &mut dyn AuthorizationRequest,
+    bucket: &str,
+    action: S3Action,
+    snapshot: &BucketSettingsSnapshot,
+) -> S3Result<()> {
+    if req.server_context().is_none() || req.internal_object_authorization() || req.permission_probe() {
         return Err(s3_error!(AccessDenied));
     }
     let info = req_info_mut(req)?;
@@ -885,15 +903,20 @@ fn authorize_request_with_facts<'a>(
             let evaluation_conditions = probe_evaluation_conditions.as_ref().unwrap_or(&conditions);
             let iam_allowed = {
                 let mut final_args = build_args(&principal, facts, evaluation_conditions);
+                let bucket_tags = settings
+                    .filter(|_| prepared.uses_opa())
+                    .map(BucketSettingsSnapshot::tags_for_authorization)
+                    .transpose()
+                    .map_err(|_| s3_error!(ServiceUnavailable, "bucket tags unavailable"))?;
                 let allowed = iam_store
-                    .try_eval_prepared(&prepared, &final_args)
+                    .try_eval_prepared_with_bucket_tags(&prepared, &final_args, bucket_tags.as_ref())
                     .await
                     .map_err(iam_authorization_error)?;
                 if !allowed && check_explicit_iam_deny {
                     // Only an implicit IAM denial may fall back to a bucket policy Allow.
                     final_args.deny_only = true;
                     if !iam_store
-                        .try_eval_prepared(&prepared, &final_args)
+                        .try_eval_prepared_with_bucket_tags(&prepared, &final_args, bucket_tags.as_ref())
                         .await
                         .map_err(iam_authorization_error)?
                     {

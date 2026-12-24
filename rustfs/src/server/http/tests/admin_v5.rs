@@ -326,6 +326,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "ListBucketSummaries",
             "ListObjectEntries",
             "GetBucketSettings",
+            "UpdateBucketSettings",
+            "ClearBucketSetting",
             "GetBucketNotifications",
             "SearchObjectVersions",
             "InspectObject",

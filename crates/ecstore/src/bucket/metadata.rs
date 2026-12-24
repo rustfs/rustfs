@@ -1248,6 +1248,25 @@ impl BucketMetadata {
         (!self.engine_config_json.is_empty()).then_some((self.engine_config_json.as_slice(), self.engine_config_updated_at))
     }
 
+    pub(crate) fn tags_for_policy(&self, bucket: &str) -> Result<HashMap<String, String>> {
+        let Some(tagging) =
+            ConfigState::of(&self.tagging_config_xml, &self.tagging_config).require(bucket, BUCKET_TAGGING_CONFIG)?
+        else {
+            return Ok(HashMap::new());
+        };
+        let unreadable = || unreadable_config_error(bucket, BUCKET_TAGGING_CONFIG, self.tagging_config_xml.len());
+        let mut tags = HashMap::with_capacity(tagging.tag_set.len());
+        for tag in &tagging.tag_set {
+            let (Some(key), Some(value)) = (&tag.key, &tag.value) else {
+                return Err(unreadable());
+            };
+            if key.is_empty() || tags.insert(key.clone(), value.clone()).is_some() {
+                return Err(unreadable());
+            }
+        }
+        Ok(tags)
+    }
+
     /// Parsed per-bucket durability override, if a valid one is stored.
     /// Invalid payloads follow the global mode after logging a parse failure.
     pub fn durability_config(&self) -> Option<super::durability::BucketDurabilityConfig> {
@@ -1621,9 +1640,14 @@ impl BucketMetadata {
     /// local write time is the edit's source time.
     pub fn update_config(&mut self, config_file: &str, data: Vec<u8>) -> Result<OffsetDateTime> {
         let mut updated = OffsetDateTime::now_utc();
-        if config_file == BUCKET_QUOTA_CONFIG_FILE && updated <= self.quota_config_updated_at {
-            updated = self
-                .quota_config_updated_at
+        let previous_revision = match config_file {
+            BUCKET_QUOTA_CONFIG_FILE => self.quota_config_updated_at,
+            BUCKET_TAGGING_CONFIG => self.tagging_config_updated_at,
+            BUCKET_ENGINE_CONFIG => self.engine_config_updated_at,
+            _ => return self.update_config_at(config_file, data, updated),
+        };
+        if updated <= previous_revision {
+            updated = previous_revision
                 .checked_add(time::Duration::nanoseconds(1))
                 .ok_or(Error::PreconditionFailed)?;
         }

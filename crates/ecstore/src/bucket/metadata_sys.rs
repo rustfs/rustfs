@@ -32,7 +32,9 @@ use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 use crate::store::{ECStore, await_bucket_namespace_operation};
 use futures::future::{BoxFuture, join_all};
 use futures::{FutureExt as _, StreamExt, stream::FuturesUnordered};
-use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration as CORSConfiguration, PersistedTagging as Tagging};
+use rustfs_gateway_types::cors_tagging::{
+    PersistedCorsConfiguration as CORSConfiguration, PersistedTag as Tag, PersistedTagging as Tagging,
+};
 use rustfs_gateway_types::persistence::{
     PersistedAccelerateConfiguration as AccelerateConfiguration,
     PersistedBucketEncryptionConfiguration as ServerSideEncryptionConfiguration,
@@ -1988,39 +1990,52 @@ pub fn update_s3_tagging_config(
     expected_incarnation_id: Option<Uuid>,
 ) -> BoxFuture<'_, Result<OffsetDateTime>> {
     Box::pin(async move {
-        let tags = tagging.map(|tagging| tagging.tag_set).unwrap_or_default();
-        let invalid = |message: &str| Error::InvalidArgument(bucket.to_owned(), String::new(), message.to_owned());
-        if tags.len() > super::metadata::MAX_BUCKET_TAGS {
-            return Err(invalid("Cannot have more than 50 tags per bucket"));
-        }
-        super::metadata::validate_tag_set_entries(&tags).map_err(invalid)?;
+        let tags = validated_s3_tags(bucket, tagging)?;
         update_config_with_expected(bucket, BUCKET_TAGGING_CONFIG, expected_incarnation_id, |metadata| {
-            let mut merged = metadata.tagging_config.clone().unwrap_or_default();
-            if swift_manages_bucket_tags(&merged) {
-                if tags.iter().any(|tag| {
-                    tag.key
-                        .as_deref()
-                        .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
-                }) {
-                    return Err(invalid("Tag key is reserved for Swift metadata on this bucket"));
-                }
-                merged.tag_set.retain(|tag| {
-                    tag.key
-                        .as_deref()
-                        .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
-                });
-            } else {
-                merged.tag_set.clear();
-            }
-            merged.tag_set.extend(tags);
-            if merged.tag_set.is_empty() {
-                Ok(Vec::new())
-            } else {
-                super::utils::serialize(&merged).map_err(Error::other)
-            }
+            merge_s3_tags(metadata, tags)
         })
         .await
     })
+}
+
+fn validated_s3_tags(bucket: &str, tagging: Option<Tagging>) -> Result<Vec<Tag>> {
+    let tags = tagging.map(|tagging| tagging.tag_set).unwrap_or_default();
+    let invalid = |message: &str| Error::InvalidArgument(bucket.to_owned(), String::new(), message.to_owned());
+    if tags.len() > super::metadata::MAX_BUCKET_TAGS {
+        return Err(invalid("Cannot have more than 50 tags per bucket"));
+    }
+    super::metadata::validate_tag_set_entries(&tags).map_err(invalid)?;
+    Ok(tags)
+}
+
+fn merge_s3_tags(metadata: &BucketMetadata, tags: Vec<Tag>) -> Result<Vec<u8>> {
+    let mut merged = metadata.tagging_config.clone().unwrap_or_default();
+    if swift_manages_bucket_tags(&merged) {
+        if tags.iter().any(|tag| {
+            tag.key
+                .as_deref()
+                .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
+        }) {
+            return Err(Error::InvalidArgument(
+                metadata.name.clone(),
+                String::new(),
+                "Tag key is reserved for Swift metadata on this bucket".to_owned(),
+            ));
+        }
+        merged.tag_set.retain(|tag| {
+            tag.key
+                .as_deref()
+                .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
+        });
+    } else {
+        merged.tag_set.clear();
+    }
+    merged.tag_set.extend(tags);
+    if merged.tag_set.is_empty() {
+        Ok(Vec::new())
+    } else {
+        super::utils::serialize(&merged).map_err(Error::other)
+    }
 }
 
 /// Acquire a bucket's metadata transaction lock, held across a whole
@@ -2654,6 +2669,57 @@ impl BucketSettingsSnapshot {
             .as_ref()
             .map(Some)
             .map_err(|_| unreadable_config_error(bucket, super::metadata::BUCKET_POLICY_CONFIG, row.policy_config_json.len()))
+    }
+
+    /// Load OPA's bucket tag facts from the same revision as the settings or write precondition.
+    ///
+    /// # Errors
+    /// Rejects malformed persisted tags.
+    pub fn tags_for_authorization(&self) -> Result<HashMap<String, String>> {
+        self.metadata()
+            .map_or_else(|| Ok(HashMap::new()), |row| row.tags_for_policy(&self.bucket))
+    }
+
+    /// Replace or clear the S3 tag set if the authorized snapshot is still current.
+    ///
+    /// Swift metadata is preserved. The returned revision identifies the committed
+    /// tag set for readback and replication.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` when tags, policy, engine binding or bucket
+    /// identity changed. Returns the underlying validation or storage error otherwise.
+    pub async fn replace_s3_tags(&self, tagging: Option<Tagging>) -> Result<OffsetDateTime> {
+        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let tags = validated_s3_tags(&self.bucket, tagging)?;
+        // Lock order: topology, bucket lifecycle, then metadata transaction.
+        let _topology = self.store.ctx.bucket_topology_gate().read_owned().await;
+        let sys = require_bucket_metadata_sys_in(&self.store.ctx)?;
+        if !sys
+            .read()
+            .await
+            .object_store_if_live()
+            .is_some_and(|owner| Arc::ptr_eq(&self.store, &owner))
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        let guard =
+            acquire_config_write_guard_with_migration(sys.clone(), &self.bucket, Some(expected.bucket_incarnation_id), false)
+                .boxed()
+                .await?;
+        let (updated, ()) = update_config_with_guard(sys, &guard, BUCKET_TAGGING_CONFIG, |current| {
+            if current.tagging_config_updated_at != expected.tagging_config_updated_at
+                || current.tagging_config_xml != expected.tagging_config_xml
+                || current.policy_config_json != expected.policy_config_json
+                || current.engine_config_updated_at != expected.engine_config_updated_at
+                || current.engine_config_json != expected.engine_config_json
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok((merge_s3_tags(current, tags)?, ()))
+        })
+        .boxed()
+        .await?;
+        Ok(updated)
     }
 
     /// # Errors
@@ -6139,6 +6205,78 @@ mod tests {
         assert!(valid.policy_for_authorization(&store, bucket).unwrap().is_some());
         assert!(unreadable.policy_for_authorization(&store, bucket).is_err());
         assert!(unreadable.policy_for_authorization(&store, bucket).is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_tag_snapshot_rejects_competing_writers_and_changed_identity() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-bucket-tags";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let initial = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let tagging = |value: &str| Tagging {
+            tag_set: vec![Tag {
+                key: Some("team".into()),
+                value: Some(value.into()),
+            }],
+        };
+        let (first, second) = tokio::join!(
+            initial.replace_s3_tags(Some(tagging("one"))),
+            initial.replace_s3_tags(Some(tagging("two")))
+        );
+        let (revision, winner) = match (first, second) {
+            (Ok(revision), Err(Error::PreconditionFailed)) => (revision, "one"),
+            (Err(Error::PreconditionFailed), Ok(revision)) => (revision, "two"),
+            results => panic!("expected one commit and one conflict, got {results:?}"),
+        };
+        let saved = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert_eq!(saved.metadata().unwrap().tagging_config_updated_at, revision);
+        assert_eq!(saved.s3_tags().unwrap().tag_set[0].value.as_deref(), Some(winner));
+
+        // The S3 write path stamps a fresh revision even for an identical set.
+        update_s3_tagging_config(bucket, Some(tagging(winner)), Some(saved.metadata().unwrap().bucket_incarnation_id))
+            .await
+            .unwrap();
+        assert!(matches!(saved.replace_s3_tags(None).await, Err(Error::PreconditionFailed)));
+
+        let before_binding = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::BUCKET_ENGINE_CONFIG,
+                br#"{"engine":"kv-cache","config_version":1,"config":{}}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(before_binding.replace_s3_tags(None).await, Err(Error::PreconditionFailed)));
+        store
+            .update_bucket_metadata_config(bucket, crate::bucket::metadata::BUCKET_ENGINE_CONFIG, Vec::new())
+            .await
+            .unwrap();
+
+        let before_policy = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_POLICY_CONFIG, br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(before_policy.replace_s3_tags(None).await, Err(Error::PreconditionFailed)));
+        let before_delete = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store.delete_bucket(bucket, &DeleteBucketOptions::default()).await.unwrap();
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        assert!(matches!(
+            before_delete.replace_s3_tags(Some(tagging("stale"))).await,
+            Err(Error::PreconditionFailed | Error::BucketNotFound(_))
+        ));
+        assert!(
+            BucketSettingsSnapshot::read(store, bucket)
+                .await
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .tagging_config_xml
+                .is_empty()
+        );
     }
 
     #[tokio::test]

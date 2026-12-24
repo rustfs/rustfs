@@ -154,6 +154,7 @@ mod public_access_block;
 mod replication;
 mod request_payment;
 mod tagging;
+pub(crate) use tagging::replace_bucket_tags;
 #[cfg(test)]
 mod test_support;
 mod versioning;

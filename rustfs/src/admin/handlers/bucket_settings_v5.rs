@@ -3,6 +3,7 @@
 
 //! Independent projections and access checks over one immutable bucket revision.
 
+use super::admin_v5::{read_json_body, read_json_body_with_validated_query};
 use super::quota::{BucketQuotaV5, quota_read_actions_for_bucket};
 use crate::admin::auth::{
     AdminResourceScope, authenticate_envelope_credentials_with_context,
@@ -14,20 +15,54 @@ use crate::admin::storage_api::bucket::{
     metadata::BucketMetadata, metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict,
 };
 use crate::admin::utils::owned_json_response;
-use crate::storage::authorization::authorize_bucket_setting_read;
+use crate::app::bucket_usecase::replace_bucket_tags;
+use crate::storage::authorization::{authorize_bucket_setting_read, authorize_bucket_tagging_write};
 use crate::storage::req_info::ReqInfo;
 use http::StatusCode;
 use matchit::Params;
-use rustfs_gateway_types::cors_tagging::parse_cors;
+use rustfs_gateway_types::cors_tagging::{PersistedTag, PersistedTagging, parse_cors};
 use rustfs_gateway_types::persistence::{parse_bucket_encryption, parse_versioning};
 use rustfs_policy::policy::action::{Action, S3Action};
-use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use url::form_urlencoded;
 
 pub(crate) struct GetBucketSettingsV5Handler;
+pub(crate) struct UpdateBucketSettingsV5Handler;
+pub(crate) struct ClearBucketSettingV5Handler;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateTagsRequest {
+    name: String,
+    etag: String,
+    #[serde(default, deserialize_with = "binding_etag")]
+    binding_etag: Option<String>,
+    tags: Vec<BucketTag>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClearSettingRequest {
+    section: String,
+    etag: String,
+    #[serde(default, deserialize_with = "binding_etag")]
+    binding_etag: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BucketTag {
+    key: String,
+    value: String,
+}
+
+fn binding_etag<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(decoder).map(Some)
+}
 
 type Section = (&'static str, S3Action);
 const SECTIONS: [Section; 7] = [
@@ -184,6 +219,9 @@ fn config_section(
         "cors" => cors(raw)?,
         "tags" => {
             let tags = snapshot.s3_tags().map_err(|_| UNAVAILABLE)?;
+            if tags.tag_set.is_empty() {
+                return Ok((json!({"state":"NOT_CONFIGURED", "etag":etag}), None));
+            }
             Value::Array(
                 tags.tag_set
                     .into_iter()
@@ -246,18 +284,7 @@ impl Operation for GetBucketSettingsV5Handler {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
         check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
         let selected = sections(req.uri().query())?;
-        if req.envelope().server_context().is_none() {
-            return Err(s3_error!(ServiceUnavailable, "request context unavailable"));
-        }
-        let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
-        let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
-        req.install_req_info(ReqInfo {
-            cred: Some(cred),
-            is_owner,
-            region: current_region(),
-            ..Default::default()
-        });
-        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let store = authenticate_settings_request(&mut req).await?;
         let Ok(snapshot) = BucketSettingsSnapshot::read(Arc::clone(&store), bucket).await else {
             return unavailable(&req, bucket, &selected).await;
         };
@@ -315,6 +342,162 @@ impl Operation for GetBucketSettingsV5Handler {
     }
 }
 
+async fn authenticate_settings_request(req: &mut AdminRequest) -> S3Result<Arc<crate::admin::storage_api::runtime::ECStore>> {
+    if req.envelope().server_context().is_none() {
+        return Err(s3_error!(ServiceUnavailable, "request context unavailable"));
+    }
+    let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+    let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+    req.install_req_info(ReqInfo {
+        cred: Some(cred),
+        is_owner,
+        region: current_region(),
+        ..Default::default()
+    });
+    object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))
+}
+
+fn update_tags_mask(query: Option<&str>) -> S3Result<()> {
+    match query {
+        Some("updateMask=tags") => Ok(()),
+        _ => Err(s3_error!(InvalidArgument, "updateMask must select tags")),
+    }
+}
+
+fn valid_settings_etag(etag: &str) -> bool {
+    etag.strip_prefix('"')
+        .and_then(|etag| etag.strip_suffix('"'))
+        .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn settings_etag_mismatch() -> S3Error {
+    let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
+    error.set_status_code(StatusCode::CONFLICT);
+    error
+}
+
+fn check_tagging_binding(
+    row: &BucketMetadata,
+    _store: &Arc<crate::admin::storage_api::runtime::ECStore>,
+    supplied: Option<&str>,
+) -> S3Result<()> {
+    if row.engine_config().is_none() {
+        return if supplied.is_none() {
+            Ok(())
+        } else {
+            Err(settings_etag_mismatch())
+        };
+    }
+    #[cfg(feature = "bucket-engines")]
+    if let Some(expected) = settings_binding_etag(row, _store) {
+        if supplied == Some(expected.as_str()) {
+            return Ok(());
+        }
+        return if supplied.is_some() {
+            Err(settings_etag_mismatch())
+        } else {
+            Err(s3_error!(InvalidArgument, "bindingEtag is required for KV buckets"))
+        };
+    }
+    Err(s3_error!(ServiceUnavailable, "bucket binding could not be verified"))
+}
+
+#[async_trait::async_trait]
+impl Operation for UpdateBucketSettingsV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
+        check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+        let store = authenticate_settings_request(&mut req).await?;
+        update_tags_mask(req.uri().query())?;
+        let body: UpdateTagsRequest = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
+        if body.name != format!("buckets/{bucket}/settings") || body.tags.is_empty() {
+            return Err(s3_error!(InvalidArgument, "a matching settings name and a nonempty tag set are required"));
+        }
+        let tagging = PersistedTagging {
+            tag_set: body
+                .tags
+                .into_iter()
+                .map(|tag| PersistedTag {
+                    key: Some(tag.key),
+                    value: Some(tag.value),
+                })
+                .collect(),
+        };
+        mutate_bucket_tags(&mut req, store, bucket, &body.etag, body.binding_etag.as_deref(), Some(tagging)).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for ClearBucketSettingV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
+        check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+        let store = authenticate_settings_request(&mut req).await?;
+        let body: ClearSettingRequest = read_json_body(&mut req).await?;
+        if body.section != "tags" {
+            return Err(s3_error!(InvalidArgument, "only tags can be cleared"));
+        }
+        mutate_bucket_tags(&mut req, store, bucket, &body.etag, body.binding_etag.as_deref(), None).await
+    }
+}
+
+async fn mutate_bucket_tags(
+    req: &mut AdminRequest,
+    store: Arc<crate::admin::storage_api::runtime::ECStore>,
+    bucket: &str,
+    etag: &str,
+    binding: Option<&str>,
+    tagging: Option<PersistedTagging>,
+) -> S3Result<AdminResponse> {
+    if !valid_settings_etag(etag) || binding.is_some_and(|tag| !valid_settings_etag(tag)) {
+        return Err(s3_error!(InvalidArgument, "invalid bucket settings etag"));
+    }
+    let Ok(snapshot) = BucketSettingsSnapshot::read(store.clone(), bucket).await else {
+        return unavailable(req, bucket, &[("tags", S3Action::PutBucketTaggingAction)]).await;
+    };
+    authorize_bucket_tagging_write(req.envelope_mut(), bucket, &snapshot).await?;
+    let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+    let (status, _) =
+        config_section(&snapshot, row, "tags").map_err(|_| s3_error!(ServiceUnavailable, "bucket tags unavailable"))?;
+    if status["etag"].as_str() != Some(etag) {
+        return Err(settings_etag_mismatch());
+    }
+    check_tagging_binding(row, &store, binding)?;
+    let expected_incarnation = row.bucket_incarnation_id;
+    let revision = replace_bucket_tags(req.envelope(), bucket, &snapshot, tagging).await?;
+
+    let mut result = json!({
+        "name":format!("buckets/{bucket}/settings"),
+        "sections":{"tags":{"state":UNAVAILABLE}}
+    });
+    // A readback failure or a later write cannot undo the completed mutation.
+    if let Ok(committed) = BucketSettingsSnapshot::read(store.clone(), bucket).await
+        && let Some(row) = committed.metadata()
+        && row.bucket_incarnation_id == expected_incarnation
+        && row.tagging_config_updated_at == revision
+    {
+        match authorize_bucket_setting_read(req.envelope_mut(), bucket, S3Action::GetBucketTaggingAction, &committed).await {
+            Ok(()) => {
+                if let Ok((status, value)) = config_section(&committed, row, "tags") {
+                    result["sections"]["tags"] = status;
+                    if let Some(value) = value {
+                        result["tags"] = value;
+                    }
+                    #[cfg(feature = "bucket-engines")]
+                    if let Some(etag) = settings_binding_etag(row, &store) {
+                        result["bindingEtag"] = Value::String(etag);
+                    }
+                }
+            }
+            Err(error) if error.code() == &S3ErrorCode::AccessDenied => {
+                result["sections"]["tags"]["state"] = json!("PERMISSION_DENIED");
+            }
+            Err(_) => {}
+        }
+    }
+    owned_json_response(StatusCode::OK, &result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +517,38 @@ mod tests {
             let trailing = format!("{query}&");
             proptest::prop_assert!(sections(Some(&trailing)).is_err());
         }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn bucket_tag_update_mask_rejects_additional_query_pairs(extra in ".{0,128}") {
+            let query = format!("updateMask=tags&{extra}");
+            proptest::prop_assert!(update_tags_mask(Some(&query)).is_err());
+            proptest::prop_assert!(update_tags_mask(Some("updateMask=tags")).is_ok());
+        }
+
+        #[test]
+        fn bucket_tag_write_requests_accept_only_expected_fields(extra in "[a-zA-Z0-9_]{1,32}") {
+            let mut valid = json!({"name":"buckets/photos/settings","etag":"a","tags":[{"key":"team","value":"storage"}]});
+            proptest::prop_assert!(serde_json::from_value::<UpdateTagsRequest>(valid.clone()).is_ok());
+            if !valid.as_object().unwrap().contains_key(&extra) {
+                valid[extra] = json!(true);
+                proptest::prop_assert!(serde_json::from_value::<UpdateTagsRequest>(valid).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_tag_writes_refuse_null_or_duplicate_preconditions() {
+        for invalid in [
+            r#"{"section":"tags","etag":"a","bindingEtag":null}"#,
+            r#"{"section":"tags","etag":"a","etag":"b"}"#,
+            r#"{"section":"tags","etag":"a","requestId":"retry"}"#,
+        ] {
+            assert!(serde_json::from_str::<ClearSettingRequest>(invalid).is_err(), "{invalid}");
+        }
+        assert!(valid_settings_etag(&format!("\"{}\"", "a".repeat(64))));
+        assert!(!valid_settings_etag(&format!("\"{}\"", "g".repeat(64))));
     }
 
     #[test]

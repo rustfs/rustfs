@@ -9,7 +9,7 @@ use super::{
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
     bucket_notifications_v5::GetBucketNotificationsV5Handler,
-    bucket_settings_v5::GetBucketSettingsV5Handler,
+    bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
     groups_v5::{GetGroupV5Handler, ListGroupsV5Handler},
@@ -192,6 +192,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/settings",
         AdminOperation(&GetBucketSettingsV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/buckets/{bucket}/settings",
+        AdminOperation(&UpdateBucketSettingsV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/settings:clear",
+        AdminOperation(&ClearBucketSettingV5Handler),
     )?;
     router.insert(
         Method::GET,
@@ -420,6 +430,8 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "ListBucketSummaries",
         "ListObjectEntries",
         "GetBucketSettings",
+        "UpdateBucketSettings",
+        "ClearBucketSetting",
         "GetBucketNotifications",
         "SearchObjectVersions",
         "InspectObject",

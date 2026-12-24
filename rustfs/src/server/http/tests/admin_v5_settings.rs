@@ -203,3 +203,100 @@ fn admin_v5_settings_project_only_selected_sections_and_bind_each_revision() {
         assert!(partial.get("quota").is_none() && partial["sections"].get("quota").is_none());
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_tag_writes_require_etags_and_keep_read_permission_separate() {
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+    use http::header::CONTENT_TYPE;
+    use serde_json::Value;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-tag-writes", || async {
+        const CLEAR: &str = "/rustfs/admin/v5/buckets/settings-test/settings:clear";
+        const WRITER: &str = "list-allowed";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_TAGGING_CONFIG, TAGS.to_vec())
+            .await
+            .unwrap();
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, policy, action) in [
+            (READER, "settings-tags-reader", "s3:GetBucketTagging"),
+            (WRITER, "settings-tags-writer", "s3:PutBucketTagging"),
+        ] {
+            let rules = super::admin_v5_users::policy(json!([
+                {"Effect":"Allow","Action":action,"Resource":"arn:aws:s3:::settings-test"}
+            ]));
+            iam.set_policy(policy, rules).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, policy).await.unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let read = || {
+            answer(
+                edge.clone(),
+                signed(SETTINGS, "sections=tags", AUTHORITY, READER, USER_SECRET, Signed::Header),
+            )
+        };
+        let submit = |key: &str, method: Method, path: &str, query: &str, body: Value| {
+            let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+            let mut request = signed_body_request(method, path, query, key, secret, Bytes::from(body.to_string()));
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            answer(edge.clone(), request)
+        };
+        let patch = |key, body| submit(key, Method::PATCH, SETTINGS, "updateMask=tags", body);
+        let before = v5_json(read().await, StatusCode::OK);
+        let update = json!({
+            "name":"buckets/settings-test/settings",
+            "etag":before["sections"]["tags"]["etag"],
+            "tags":[{"key":"team","value":"storage"}]
+        });
+        v5_json(patch(READER, update.clone()).await, StatusCode::FORBIDDEN);
+
+        let redacted = v5_json(patch(WRITER, update.clone()).await, StatusCode::OK);
+        assert_eq!(redacted["sections"], json!({"tags":{"state":"PERMISSION_DENIED"}}));
+        assert!(redacted.get("tags").is_none() && redacted.get("bindingEtag").is_none());
+        let current = v5_json(read().await, StatusCode::OK);
+        assert_eq!(current["tags"], update["tags"]);
+        assert_ne!(current["sections"]["tags"]["etag"], update["etag"]);
+        let stale = v5_json(patch(WRITER, update.clone()).await, StatusCode::CONFLICT);
+        assert_eq!(stale["error"]["status"], "ABORTED");
+
+        for input in [
+            json!({"name":"buckets/settings-test/settings","tags":update["tags"]}),
+            json!({"name":"buckets/settings-test/settings","etag":current["sections"]["tags"]["etag"],"tags":[]}),
+            json!({"name":"buckets/other/settings","etag":current["sections"]["tags"]["etag"],"tags":update["tags"]}),
+        ] {
+            v5_json(patch(ROOT, input).await, StatusCode::BAD_REQUEST);
+        }
+
+        let clear = json!({"section":"tags","etag":current["sections"]["tags"]["etag"]});
+        let cleared = v5_json(submit(ROOT, Method::POST, CLEAR, "", clear.clone()).await, StatusCode::OK);
+        assert_eq!(cleared["sections"]["tags"]["state"], "NOT_CONFIGURED");
+        assert_ne!(cleared["sections"]["tags"]["etag"], clear["etag"]);
+        assert!(cleared.get("tags").is_none());
+        assert_eq!(v5_json(read().await, StatusCode::OK), cleared);
+        let (raw, _) = metadata_sys::get_tagging_config(BUCKET).await.unwrap();
+        assert_eq!(raw.tag_set.len(), 2);
+        assert!(raw.tag_set.iter().any(|tag| tag.key.as_deref() == Some("swift-meta-hidden")));
+
+        let deny = json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Deny","Principal":{"AWS":["*"]},"Action":"s3:PutBucketTagging","Resource":"arn:aws:s3:::settings-test"}
+        ]});
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_POLICY_CONFIG, serde_json::to_vec(&deny).unwrap())
+            .await
+            .unwrap();
+        let mut denied = update;
+        denied["etag"] = cleared["sections"]["tags"]["etag"].clone();
+        for key in [WRITER, ROOT] {
+            v5_json(patch(key, denied.clone()).await, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(v5_json(read().await, StatusCode::OK), cleared);
+    });
+}

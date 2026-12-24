@@ -353,6 +353,10 @@ pub struct PreparedIamAuth {
 }
 
 impl PreparedIamAuth {
+    pub fn uses_opa(&self) -> bool {
+        matches!(self.mode, PreparedIamMode::Opa)
+    }
+
     /// The effective identity decision, including session and federated intersections.
     /// None means request-dependent conditions can still change it.
     pub async fn probe_decision(&self, args: &Args<'_>) -> Option<bool> {
@@ -2767,6 +2771,17 @@ where
     /// Preserve resource lookup errors for callers that otherwise fall back to
     /// bucket policies on an IAM denial. An error must not become an implicit deny.
     pub async fn try_eval_prepared(&self, prepared: &PreparedIamAuth, args: &Args<'_>) -> Result<bool> {
+        self.try_eval_prepared_with_bucket_tags(prepared, args, None).await
+    }
+
+    /// Evaluate OPA with authoritative tags already read for this bucket, if supplied.
+    /// A caller taking a conditional snapshot must supply facts from that same revision.
+    pub async fn try_eval_prepared_with_bucket_tags(
+        &self,
+        prepared: &PreparedIamAuth,
+        args: &Args<'_>,
+        bucket_tags: Option<&HashMap<String, String>>,
+    ) -> Result<bool> {
         Ok(match &prepared.mode {
             PreparedIamMode::TerminalDeny => return Err(Error::IAMActionNotAllowed),
             PreparedIamMode::PluginAttemptSts {
@@ -2782,7 +2797,7 @@ where
                 }
                 true
             }
-            PreparedIamMode::Opa => self.eval_opa_prepared(args).await?,
+            PreparedIamMode::Opa => self.eval_opa_prepared(args, bucket_tags).await?,
             PreparedIamMode::Owner => true,
             PreparedIamMode::Deny => false,
             PreparedIamMode::Regular { combined_policy } => combined_policy.is_allowed(args).await,
@@ -2838,7 +2853,11 @@ where
         })
     }
 
-    fn eval_opa_prepared<'a>(&'a self, args: &'a Args<'a>) -> BoxFuture<'a, Result<bool>> {
+    fn eval_opa_prepared<'a>(
+        &'a self,
+        args: &'a Args<'a>,
+        bucket_tags: Option<&'a HashMap<String, String>>,
+    ) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let Some(opa_enable) = Self::get_policy_plugin_client().await else {
                 tracing::warn!("eval_prepared: OPA mode requested but plugin is unavailable");
@@ -2846,6 +2865,8 @@ where
             };
             let tags = if args.bucket.is_empty() {
                 HashMap::new()
+            } else if let Some(tags) = bucket_tags {
+                tags.clone()
             } else {
                 match self.store.api.load_bucket_tags(args.bucket).await {
                     Ok(tags) => tags,
@@ -5748,7 +5769,7 @@ mod tests {
         let url = format!("http://{}/decision", listener.local_addr().expect("receiver address"));
         let receiver = tokio::spawn(async move {
             let mut payloads = Vec::new();
-            for decision_index in 0..7 {
+            for decision_index in 0..8 {
                 let (stream, _) = listener.accept().await.expect("accept OPA request");
                 let mut stream = BufReader::new(stream);
                 let mut length = None;
@@ -5858,6 +5879,15 @@ mod tests {
                     assert!(!iam.is_allowed(&args).await, "ordinary PutBucketTagging must not bypass unreadable tags");
                     outcomes.push(with_bucket_tag_deletion(iam.is_allowed(&args)).await);
                 }
+                *store.bucket_tags.lock().expect("tag state") = Err(Error::other("snapshot must supply bucket tags"));
+                let prepared = iam.prepare_auth(&args).await;
+                assert!(prepared.uses_opa());
+                let snapshot_tags = HashMap::from([("Department".to_owned(), "Operations".to_owned())]);
+                assert!(
+                    iam.try_eval_prepared_with_bucket_tags(&prepared, &args, Some(&snapshot_tags))
+                        .await
+                        .expect("snapshot tags replace the separate read")
+                );
                 get_policy_plugin_state().store(Arc::new(previous));
                 (outcomes, error, denied)
             },
@@ -5883,9 +5913,13 @@ mod tests {
                 "userid": ["tag-user"], "ExistingBucketTag/Department": ["Finance"], "ExistingBucketTag/note": [""]
             })
         );
-        for payload in &payloads[1..] {
+        for payload in &payloads[1..7] {
             assert_eq!(payload["input"]["context"]["conditions"], serde_json::json!({"userid": ["tag-user"]}));
         }
+        assert_eq!(
+            payloads[7]["input"]["context"]["conditions"],
+            serde_json::json!({"userid": ["tag-user"], "ExistingBucketTag/Department": ["Operations"]})
+        );
     }
 
     const CUSTOM_STS_CLAIM_POLICY: &str = "custom-sts-claim-getobject";

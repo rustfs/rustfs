@@ -1239,6 +1239,47 @@
           },
           "default": { "$ref": "#/components/responses/Error" }
         }
+      },
+      "patch": {
+        "operationId": "UpdateBucketSettings",
+        "description": "Replaces the complete nonempty S3 tag set. Requires s3:PutBucketTagging and the current tags section etag. KV buckets require the current bindingEtag. The write response includes the tags section only and applies s3:GetBucketTagging separately.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
+          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["tags"] } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateBucketSettingsRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed. PERMISSION_DENIED redacts the tag data, etag and binding. UNAVAILABLE means the committed revision could not be read back.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketSettings" } } }
+          },
+          "409": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/buckets/{bucket}/settings:clear": {
+      "post": {
+        "operationId": "ClearBucketSetting",
+        "description": "Clears S3 bucket tags and preserves Swift metadata. Requires s3:PutBucketTagging, the current tags section etag and, for KV buckets, the current bindingEtag. The write response applies s3:GetBucketTagging separately.",
+        "parameters": [
+          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClearBucketSettingRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed. Readable tags report NOT_CONFIGURED. PERMISSION_DENIED and UNAVAILABLE omit the value, etag and binding.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketSettings" } } }
+          },
+          "409": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
       }
     },
     "/buckets/{bucket}/objectVersions:search": {
@@ -2930,6 +2971,27 @@
           "contentEtag": { "type": "string", "description": "An object content tag. Never use it as a resource generation or a configuration precondition." },
           "versionId": { "type": "string", "description": "Available only for version-authorized listings with a known version ID." },
           "deleteMarker": { "type": "boolean" }
+        }
+      },
+      "UpdateBucketSettingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "etag", "tags"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/settings$" },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "bindingEtag": { "$ref": "#/components/schemas/Etag" },
+          "tags": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "$ref": "#/components/schemas/Tag" } }
+        }
+      },
+      "ClearBucketSettingRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["section", "etag"],
+        "properties": {
+          "section": { "type": "string", "enum": ["tags"] },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "bindingEtag": { "$ref": "#/components/schemas/Etag" }
         }
       },
       "BucketSettings": {

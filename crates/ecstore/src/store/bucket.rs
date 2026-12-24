@@ -13,10 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use crate::bucket::{
-    metadata::{BUCKET_TABLE_RESERVED_PREFIX, BUCKET_TAGGING_CONFIG, ConfigState},
-    utils::is_meta_bucketname,
-};
+#[cfg(test)]
+use crate::bucket::metadata::BUCKET_TAGGING_CONFIG;
+use crate::bucket::{metadata::BUCKET_TABLE_RESERVED_PREFIX, utils::is_meta_bucketname};
 use crate::disk::{
     DiskAPI,
     error::DiskError,
@@ -1005,29 +1004,7 @@ impl ECStore {
             Err(Error::ConfigNotFound) => return Ok(HashMap::new()),
             Err(err) => return Err(err),
         };
-        let Some(tagging) =
-            ConfigState::of(&metadata.tagging_config_xml, &metadata.tagging_config).require(bucket, BUCKET_TAGGING_CONFIG)?
-        else {
-            return Ok(HashMap::new());
-        };
-        let mut tags = HashMap::with_capacity(tagging.tag_set.len());
-        for tag in &tagging.tag_set {
-            let (Some(key), Some(value)) = (&tag.key, &tag.value) else {
-                return Err(crate::bucket::metadata::unreadable_config_error(
-                    bucket,
-                    BUCKET_TAGGING_CONFIG,
-                    metadata.tagging_config_xml.len(),
-                ));
-            };
-            if key.is_empty() || tags.insert(key.clone(), value.clone()).is_some() {
-                return Err(crate::bucket::metadata::unreadable_config_error(
-                    bucket,
-                    BUCKET_TAGGING_CONFIG,
-                    metadata.tagging_config_xml.len(),
-                ));
-            }
-        }
-        Ok(tags)
+        metadata.tags_for_policy(bucket)
     }
 
     pub async fn table_bucket_enabled(&self, bucket: &str) -> Result<bool> {
