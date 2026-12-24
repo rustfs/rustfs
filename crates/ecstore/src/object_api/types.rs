@@ -1415,6 +1415,9 @@ pub struct ObjectOptions {
     /// Object and matching attributes observed when current-version expiry was scheduled.
     #[doc(hidden)]
     pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
+    /// Source observed by a copy, required to match under the delete write lock.
+    #[doc(hidden)]
+    pub rename_source: Option<Arc<HourlyExpiryTarget>>,
     /// Swift expiration generation and `x-delete-at` observed before deletion.
     /// Rechecked under the object write lock; never serialized or logged.
     #[doc(hidden)]

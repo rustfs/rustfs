@@ -1131,47 +1131,17 @@ where
                     Error::new(ErrorKind::PermanentFileNotAvailable, format!("Failed to build CopyObjectInput: {e}"))
                 })?)
                 .build();
-        if let Err(e) = self.storage.copy_object(input, session_context.credentials()).await {
+        if let Err(e) = self.storage.rename_object(input, session_context.credentials()).await {
             error!(
                 event = EVENT_FTPS_RENAME_STATE,
                 component = LOG_COMPONENT_PROTOCOLS,
                 subsystem = LOG_SUBSYSTEM_FTPS_DRIVER,
-                state = "copy_failed",
+                state = "failed",
                 username = %masked_username,
-                from = %from_str,
-                to = %to_str,
-                source_bucket = %src_bucket,
-                source_object = %src_object,
-                destination_bucket = %dst_bucket,
-                destination_object = %dst_object,
-                error = %e,
-                "FTPS rename copy failed"
+                code = ?e.code(),
+                "FTPS rename failed"
             );
-            return Err(Error::new(ErrorKind::PermanentFileNotAvailable, format!("Rename copy failed: {e}")));
-        }
-
-        if let Err(e) = self
-            .storage
-            .delete_object(&src_bucket, &src_object, session_context.credentials())
-            .await
-        {
-            error!(
-                event = EVENT_FTPS_RENAME_STATE,
-                component = LOG_COMPONENT_PROTOCOLS,
-                subsystem = LOG_SUBSYSTEM_FTPS_DRIVER,
-                state = "delete_failed",
-                username = %masked_username,
-                from = %from_str,
-                to = %to_str,
-                bucket = %src_bucket,
-                object = %src_object,
-                error = %e,
-                "FTPS rename source delete failed"
-            );
-            return Err(Error::new(
-                ErrorKind::PermanentFileNotAvailable,
-                format!("Rename source delete failed: {e}"),
-            ));
+            return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "Rename failed"));
         }
 
         debug!(

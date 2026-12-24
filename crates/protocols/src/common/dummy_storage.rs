@@ -1038,6 +1038,20 @@ impl StorageBackend for DummyBackend {
         }
     }
 
+    #[cfg(feature = "ftps")]
+    async fn rename_object(&self, input: CopyObjectInput, credentials: &Credentials) -> rustfs_s3_types::S3Result<()> {
+        let CopySourceValue::Bucket { bucket, key, .. } = input.copy_source.clone() else {
+            return Err(rustfs_s3_types::s3_error!(NotImplemented));
+        };
+        self.copy_object(input, credentials)
+            .await
+            .map_err(|_| rustfs_s3_types::s3_error!(InternalError))?;
+        self.delete_object(&bucket, &key, credentials)
+            .await
+            .map_err(|_| rustfs_s3_types::s3_error!(InternalError))?;
+        Ok(())
+    }
+
     async fn copy_object(&self, input: CopyObjectInput, _credentials: &Credentials) -> Result<CopyObjectOutput, Self::Error> {
         let mut inner = self.inner.lock().expect("lock");
         inner.copy_object_calls.push(CopyObjectCall {

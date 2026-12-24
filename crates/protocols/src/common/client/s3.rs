@@ -200,6 +200,17 @@ pub trait StorageBackend: Send + Sync {
     /// headers) so protocol drivers can map client-supplied metadata
     /// onto the destination object.
     async fn copy_object(&self, input: CopyObjectInput, credentials: &Credentials) -> Result<CopyObjectOutput, Self::Error>;
+
+    /// Copy the current source and delete it only if its generation is unchanged.
+    /// Cancellation or a failed delete can leave the destination in place.
+    ///
+    /// # Errors
+    /// Returns an error on copy or conditional-delete failure. Backends without
+    /// a generation check must refuse the operation before copying.
+    #[cfg(feature = "ftps")]
+    async fn rename_object(&self, _input: CopyObjectInput, _credentials: &Credentials) -> rustfs_s3_types::S3Result<()> {
+        Err(rustfs_s3_types::s3_error!(NotImplemented))
+    }
     /// Initiate a multipart upload. Returns an upload_id that identifies
     /// the in-progress upload for subsequent UploadPart, CompleteMultipartUpload,
     /// and AbortMultipartUpload calls. The input carries the full S3 surface
