@@ -10,16 +10,21 @@ use super::{
     bucket_settings_v5::GetBucketSettingsV5Handler,
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
+    groups_v5::{GetGroupV5Handler, ListGroupsV5Handler},
     health_report_v5::GetHealthReportV5Handler,
+    identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     inspection_v5::InspectObjectV5Handler,
     kv_overview::GetKvOverviewV5Handler,
     module_switch::GetModuleSwitchesV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
+    policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     quota::{GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     storage_units::GetStorageUnitsV5Handler,
+    target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     usage_v5::GetDataUsageV5Handler,
+    users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler},
 };
 use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -55,11 +60,34 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/account:checkPermissions",
         AdminOperation(&CheckAccountPermissionsV5Handler),
     )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/users", AdminOperation(&ListUsersV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/users/{user}", AdminOperation(&GetUserV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/users/{user}/mfa", AdminOperation(&GetUserMfaV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/identityProviders",
+        AdminOperation(&ListIdentityProvidersV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/identityProviders/{provider}",
+        AdminOperation(&GetIdentityProviderV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/groups", AdminOperation(&ListGroupsV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/groups/{group}", AdminOperation(&GetGroupV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/policies", AdminOperation(&ListPoliciesV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/policies/{policy}", AdminOperation(&GetPolicyV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/moduleSwitches",
         AdminOperation(&GetModuleSwitchesV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/auditTargets", AdminOperation(&ListAuditTargetsV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/notificationTargets",
+        AdminOperation(&ListNotificationTargetsV5Handler),
     )?;
     router.insert(
         Method::GET,
@@ -244,8 +272,19 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetAccountAdminStatus",
         "GetAccountMfa",
         "CheckAccountPermissions",
+        "ListUsers",
+        "GetUser",
+        "GetUserMfa",
+        "ListIdentityProviders",
+        "GetIdentityProvider",
+        "ListGroups",
+        "GetGroup",
+        "ListPolicies",
+        "GetPolicy",
         "GetStorageUnits",
         "GetModuleSwitches",
+        "ListAuditTargets",
+        "ListNotificationTargets",
         "GetKvOverview",
         "GetBucketQuotaStats",
         "GetRuntimeCapabilities",
@@ -276,6 +315,12 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     }
     if enabled.contains(&"GetAccount") {
         views.push(json!({"method": "GetAccount", "views": ["BASIC", "SESSION"]}));
+    }
+    if enabled.contains(&"GetUser") {
+        views.push(json!({"method": "GetUser", "views": ["BASIC", "DETAIL"]}));
+    }
+    if enabled.contains(&"ListNotificationTargets") {
+        views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN"]}));
     }
     if enabled.contains(&"GetAccountUsage") {
         views.push(json!({"method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot"]}));

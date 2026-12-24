@@ -5756,6 +5756,8 @@ mod tests {
         mod admin_v5_cluster;
         #[path = "../admin_v5_entries.rs"]
         mod admin_v5_entries;
+        #[path = "../admin_v5_groups.rs"]
+        mod admin_v5_groups;
         #[path = "../admin_v5_identity.rs"]
         mod admin_v5_identity;
         #[path = "../admin_v5_inspection.rs"]
@@ -5765,6 +5767,10 @@ mod tests {
         mod admin_v5_kv;
         #[path = "../admin_v5_permissions.rs"]
         mod admin_v5_permissions;
+        #[path = "../admin_v5_policies.rs"]
+        mod admin_v5_policies;
+        #[path = "../admin_v5_providers.rs"]
+        mod admin_v5_providers;
         #[path = "../admin_v5_quota_stats.rs"]
         mod admin_v5_quota_stats;
         #[path = "../admin_v5_runtime.rs"]
@@ -5775,8 +5781,14 @@ mod tests {
         mod admin_v5_summaries;
         #[path = "../admin_v5_switches.rs"]
         mod admin_v5_switches;
+        #[path = "../admin_v5_targets.rs"]
+        mod admin_v5_targets;
         #[path = "../admin_v5_usage.rs"]
         mod admin_v5_usage;
+        #[path = "../admin_v5_user_detail.rs"]
+        mod admin_v5_user_detail;
+        #[path = "../admin_v5_users.rs"]
+        mod admin_v5_users;
         #[path = "../admin_v5_versions.rs"]
         mod admin_v5_versions;
         #[path = "control_plane_tests.rs"]

@@ -1,0 +1,374 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Read-only directory for authorized target requests. No target construction,
+//! credential validation, network probes or process-global runtime lookups.
+
+use super::target_descriptor::normalized_endpoint_key;
+use crate::admin::operation::AdminRequest;
+use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
+use crate::admin::storage_api::config::read_optional_admin_server_config;
+use rustfs_config::audit::AUDIT_ROUTE_PREFIX;
+use rustfs_config::notify::NOTIFY_ROUTE_PREFIX;
+use rustfs_config::server_config::Config;
+use rustfs_config::{DEFAULT_DELIMITER, ENABLE_KEY, ENV_PREFIX, EnableState};
+use rustfs_s3_types::{Region, S3Result, s3_error};
+use rustfs_targets::TargetDomain;
+use rustfs_targets::arn::TargetID;
+use rustfs_targets::catalog::builtin::{builtin_audit_target_admin_descriptors, builtin_notify_target_admin_descriptors};
+use rustfs_targets::config::{TargetPluginInstanceCompatDescriptor, normalize_target_plugin_instances_from_env};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
+
+#[derive(Serialize)]
+pub(super) struct Target {
+    pub(super) name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arn: Option<String>,
+    pub(super) kind: &'static str,
+    settings: Settings,
+    state: &'static str,
+    enabled: bool,
+    source: &'static str,
+    #[serde(rename = "lastError", skip_serializing_if = "Option::is_none")]
+    last_error: Option<Finding>,
+}
+
+// Never serialize a KVS or a provider-specific descriptor. No provider setting
+// has been approved for the directory view.
+#[derive(Serialize)]
+struct Settings {}
+
+#[derive(Serialize)]
+struct Finding {
+    field: &'static str,
+    reason: &'static str,
+}
+
+enum View {
+    Audit,
+    Notification { region: Option<Region>, arn_only: bool },
+}
+
+pub(super) async fn audit_targets(req: &AdminRequest, app: &AppContext) -> S3Result<BTreeMap<String, Target>> {
+    let config = read_config(req, app).await?;
+    project(View::Audit, config, std::env::vars_os())
+}
+
+pub(super) async fn notification_targets(
+    req: &AdminRequest,
+    app: &AppContext,
+    arn_only: bool,
+) -> S3Result<BTreeMap<String, Target>> {
+    let config = read_config(req, app).await?;
+    let region = app.region().get().or_else(|| req.region()?.parse().ok());
+    project(View::Notification { region, arn_only }, config, std::env::vars_os())
+}
+
+async fn read_config(req: &AdminRequest, app: &AppContext) -> S3Result<Config> {
+    // A missing object means environment-only configuration. The older
+    // read-without-migration helper can initialize a missing object on a GET.
+    let persisted = read_optional_admin_server_config(app.object_store())
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    if !app_context_from_envelope(req.envelope()).is_some_and(|current| std::ptr::eq(current.as_ref(), app)) {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    Ok(persisted.map(|snapshot| snapshot.config).unwrap_or_default())
+}
+
+fn safe_enable(value: &str) -> &'static str {
+    match value.parse::<EnableState>() {
+        Ok(state) if state.is_enabled() => "on",
+        Ok(_) => "off",
+        Err(_) => "invalid",
+    }
+}
+
+// The shared target loader records diagnostic details about merged settings.
+// Pass it only canonical enable flags and the presence of other environment
+// keys. Even an invalid enable value may contain arbitrary secret text.
+fn directory_env(route: &str, env: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
+    let prefix = format!("{ENV_PREFIX}{route}").to_ascii_uppercase();
+    env.into_iter()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            let (_, field) = key.strip_prefix(&prefix)?.split_once(DEFAULT_DELIMITER)?;
+            let value = if field.split(DEFAULT_DELIMITER).next()?.eq_ignore_ascii_case(ENABLE_KEY) {
+                safe_enable(value.to_str().unwrap_or("invalid"))
+            } else {
+                ""
+            };
+            Some((key, value.to_owned()))
+        })
+        .collect()
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && !matches!(id, "." | "..") && !id.contains([':', '/', '\\']) && !id.chars().any(char::is_control)
+}
+
+fn project(
+    view: View,
+    mut config: Config,
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> S3Result<BTreeMap<String, Target>> {
+    let (collection, domain, route, descriptors) = match view {
+        View::Audit => (
+            "auditTargets",
+            TargetDomain::Audit,
+            AUDIT_ROUTE_PREFIX,
+            builtin_audit_target_admin_descriptors(),
+        ),
+        View::Notification { .. } => (
+            "notificationTargets",
+            TargetDomain::Notify,
+            NOTIFY_ROUTE_PREFIX,
+            builtin_notify_target_admin_descriptors(),
+        ),
+    };
+    let env = directory_env(route, env);
+    let mut seen = HashSet::new();
+    let mut rows = BTreeMap::new();
+    for descriptor in descriptors {
+        let kind = descriptor.manifest().target_type;
+        let subsystem = descriptor.admin_metadata().subsystem();
+        if let Some(instances) = config.0.get_mut(subsystem) {
+            for (id, settings) in instances {
+                if !valid_id(id) {
+                    return Err(s3_error!(ServiceUnavailable));
+                }
+                settings.0.retain(|kv| kv.key == ENABLE_KEY);
+                let duplicate = settings.0.len() > 1;
+                settings.0.truncate(1);
+                if let Some(kv) = settings.0.first_mut() {
+                    kv.value = if duplicate { "invalid" } else { safe_enable(&kv.value) }.to_owned();
+                }
+            }
+        }
+
+        let spec = TargetPluginInstanceCompatDescriptor {
+            domain,
+            plugin_id: descriptor.manifest().plugin_id,
+            target_type: kind,
+            subsystem,
+            route_prefix: route,
+            valid_fields: descriptor.valid_fields(),
+        };
+        for instance in normalize_target_plugin_instances_from_env(&config, &spec, env.iter().cloned()) {
+            let id = instance.instance_id;
+            if !valid_id(&id) || !seen.insert(normalized_endpoint_key(&id, kind)) {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            let invalid = instance.effective_config.get(ENABLE_KEY) == "invalid";
+            let arn = match &view {
+                View::Audit => None,
+                View::Notification { arn_only: true, .. } => {
+                    // Legacy ARN selection requires online targets. Neither the global
+                    // registry nor an active probe is a scoped, passive observation.
+                    if instance.enabled || invalid {
+                        return Err(s3_error!(ServiceUnavailable));
+                    }
+                    continue;
+                }
+                View::Notification { region, .. } => {
+                    let region = region.as_ref().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+                    Some(TargetID::new(id.clone(), kind.to_owned()).to_arn(region.as_str()).to_string())
+                }
+            };
+            let hints = instance.source_hints;
+            let source = match (hints.has_file_instance, hints.has_env_source()) {
+                (true, true) => "MIXED",
+                (true, false) => "CONFIG",
+                (false, true) => "ENV",
+                (false, false) => return Err(s3_error!(ServiceUnavailable)),
+            };
+            let state = if invalid {
+                "ERROR"
+            } else if instance.enabled {
+                "UNKNOWN"
+            } else {
+                "DISABLED"
+            };
+            let key = format!("{kind}:{id}");
+            let row = Target {
+                name: format!("{collection}/{key}"),
+                arn,
+                kind,
+                settings: Settings {},
+                state,
+                enabled: instance.enabled,
+                source,
+                last_error: invalid.then_some(Finding {
+                    field: "enabled",
+                    reason: "CONFIGURATION_INVALID",
+                }),
+            };
+            rows.insert(key, row);
+        }
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use rustfs_config::audit::AUDIT_WEBHOOK_SUB_SYS;
+    use rustfs_config::notify::{NOTIFY_KAFKA_SUB_SYS, NOTIFY_WEBHOOK_SUB_SYS};
+    use rustfs_config::server_config::KVS;
+    use rustfs_config::{WEBHOOK_AUTH_TOKEN, WEBHOOK_ENDPOINT};
+    use rustfs_s3_types::S3ErrorCode;
+    use serde_json::json;
+
+    fn notifications(arn_only: bool) -> View {
+        View::Notification {
+            region: Some(Region::new("eu-west-2").unwrap()),
+            arn_only,
+        }
+    }
+
+    fn add(config: &mut Config, provider: &str, id: &str, enabled: &str) {
+        let mut settings = KVS::new();
+        settings.insert(ENABLE_KEY.to_owned(), enabled.to_owned());
+        settings.insert(WEBHOOK_AUTH_TOKEN.to_owned(), "must-not-leak-token".to_owned());
+        settings.insert(WEBHOOK_ENDPOINT.to_owned(), "https://user:secret@private.invalid/path".to_owned());
+        settings.insert("unrecognized_key".to_owned(), "private-pem".to_owned());
+        config
+            .0
+            .entry(provider.to_owned())
+            .or_default()
+            .insert(id.to_owned(), settings);
+    }
+
+    #[test]
+    fn directory_isolates_domains_providers_and_bad_instances() {
+        let mut config = Config::new();
+        add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "good +%组", "yes");
+        add(&mut config, NOTIFY_KAFKA_SUB_SYS, "good +%组", "off");
+        add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "bad", "raw-provider-failure");
+        add(&mut config, AUDIT_WEBHOOK_SUB_SYS, "good +%组", "off");
+        let rows = project(notifications(false), config.clone(), []).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            serde_json::to_value(&rows["webhook:good +%组"]).unwrap(),
+            json!({
+                "name": "notificationTargets/webhook:good +%组",
+                "arn": "arn:rustfs:sqs:eu-west-2:good +%组:webhook",
+                "kind": "webhook", "source": "CONFIG", "settings": {}, "enabled": true, "state": "UNKNOWN"
+            })
+        );
+        assert_eq!(rows["kafka:good +%组"].state, "DISABLED");
+        assert_eq!(
+            serde_json::to_value(&rows["webhook:bad"]).unwrap(),
+            json!({
+                "name": "notificationTargets/webhook:bad",
+                "arn": "arn:rustfs:sqs:eu-west-2:bad:webhook",
+                "kind": "webhook", "source": "CONFIG", "settings": {}, "enabled": false, "state": "ERROR",
+                "lastError": {"field":"enabled", "reason":"CONFIGURATION_INVALID"}
+            })
+        );
+        let audit = project(View::Audit, config, []).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&audit["webhook:good +%组"]).unwrap(),
+            json!({
+                "name": "auditTargets/webhook:good +%组",
+                "kind": "webhook", "source": "CONFIG", "settings": {}, "enabled": false, "state": "DISABLED"
+            })
+        );
+    }
+
+    #[test]
+    fn directory_resolves_overrides_without_exposing_environment_values() {
+        let mut config = Config::new();
+        add(&mut config, AUDIT_WEBHOOK_SUB_SYS, "override", "on");
+        add(&mut config, AUDIT_WEBHOOK_SUB_SYS, "address", "on");
+        let env = [
+            ("RUSTFS_AUDIT_WEBHOOK_ENABLE_OVERRIDE", "false"),
+            ("RUSTFS_AUDIT_WEBHOOK_ENDPOINT_ADDRESS", "https://secret.invalid/token"),
+            ("RUSTFS_AUDIT_WEBHOOK_ENABLE_NEW", "ON"),
+            ("RUSTFS_AUDIT_WEBHOOK_AUTH_TOKEN_NEW", "secret-from-env"),
+            ("RUSTFS_AUDIT_WEBHOOK_ENABLE_BROKEN", "secret-error"),
+            ("RUSTFS_AUDIT_WEBHOOK_ENDPOINT_INCOMPLETE", "invalid"),
+            ("RUSTFS_NOTIFY_WEBHOOK_ENABLE_OTHER", "true"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()));
+        let rows = project(View::Audit, config, env).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows["webhook:override"].source, "MIXED");
+        assert_eq!(rows["webhook:override"].state, "DISABLED");
+        assert_eq!(rows["webhook:address"].source, "MIXED");
+        assert_eq!(rows["webhook:new"].source, "ENV");
+        assert!(rows["webhook:new"].enabled);
+        assert_eq!(rows["webhook:broken"].state, "ERROR");
+        assert!(!serde_json::to_string(&rows).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn directory_honors_environment_defaults_and_rejects_duplicate_activation_flags() {
+        let mut config = Config::new();
+        let instances = config.0.entry(AUDIT_WEBHOOK_SUB_SYS.to_owned()).or_default();
+        instances.insert("inherited".to_owned(), KVS::new());
+        let mut duplicate = KVS::new();
+        duplicate.insert(ENABLE_KEY.to_owned(), "on".to_owned());
+        duplicate.0.push(duplicate.0[0].clone());
+        duplicate.0[1].value = "off".to_owned();
+        instances.insert("ambiguous".to_owned(), duplicate);
+        let env = [("RUSTFS_AUDIT_WEBHOOK_ENABLE".into(), "true".into())];
+        let rows = project(View::Audit, config, env).unwrap();
+        assert_eq!(rows["webhook:inherited"].source, "MIXED");
+        assert!(rows["webhook:inherited"].enabled);
+        assert_eq!(rows["webhook:ambiguous"].state, "ERROR");
+    }
+
+    #[test]
+    fn arn_view_never_guesses_an_online_target() {
+        let mut config = Config::new();
+        assert!(project(notifications(true), config.clone(), []).unwrap().is_empty());
+        add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "off", "false");
+        assert!(project(notifications(true), config.clone(), []).unwrap().is_empty());
+        for enabled in ["true", "malformed"] {
+            add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "unconfirmed", enabled);
+            let Err(err) = project(notifications(true), config.clone(), []) else {
+                panic!("an unconfirmed target cannot produce a successful ARN page");
+            };
+            assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        }
+    }
+
+    #[test]
+    fn directory_rejects_missing_or_ambiguous_identities() {
+        for invalid in ["", ".", "..", "   ", "a:b", "a/b", "a\\b", "a\0b"] {
+            let mut config = Config::new();
+            add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, invalid, "true");
+            assert!(project(notifications(false), config, []).is_err());
+        }
+        let mut config = Config::new();
+        add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "Case", "on");
+        add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "case", "off");
+        assert!(project(notifications(false), config, []).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn directory_masks_arbitrary_enable_values_and_preserves_valid_ids(
+            raw in ".{0,128}",
+            id in "[a-zA-Z0-9][-a-zA-Z0-9+%_]{0,64}",
+        ) {
+            let mut config = Config::new();
+            add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, &id, &raw);
+            let rows = project(notifications(false), config, []).unwrap();
+            let row = &rows[&format!("webhook:{id}")];
+            let expected = raw.parse::<EnableState>();
+            prop_assert_eq!(row.enabled, expected.is_ok_and(EnableState::is_enabled));
+            prop_assert_eq!(row.last_error.is_some(), expected.is_err());
+            let arn = rustfs_targets::arn::ARN::parse(row.arn.as_deref().unwrap()).unwrap();
+            prop_assert_eq!(arn.target_id.id, id);
+            prop_assert_eq!(arn.target_id.name, "webhook");
+            let settings = serde_json::to_value(&row.settings).unwrap();
+            prop_assert!(settings.as_object().is_some_and(serde_json::Map::is_empty));
+        }
+    }
+}

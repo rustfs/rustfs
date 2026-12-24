@@ -176,8 +176,19 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetAccountAdminStatus",
             "GetAccountMfa",
             "CheckAccountPermissions",
+            "ListUsers",
+            "GetUser",
+            "GetUserMfa",
+            "ListIdentityProviders",
+            "GetIdentityProvider",
+            "ListGroups",
+            "GetGroup",
+            "ListPolicies",
+            "GetPolicy",
             "GetStorageUnits",
             "GetModuleSwitches",
+            "ListAuditTargets",
+            "ListNotificationTargets",
             "GetBucketQuotaStats",
             "GetRuntimeCapabilities",
             "GetReleaseInfo",
@@ -201,6 +212,12 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]
         })));
         assert_eq!(capabilities["features"], json!(["CLUSTER_SECTIONS"]));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "ListNotificationTargets", "views": ["FULL", "ARN"]
+        })));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "GetUser", "views": ["BASIC", "DETAIL"]
+        })));
         assert_eq!(v5_json(get("info-no-policy", CAPABILITIES, "").await, StatusCode::OK), capabilities);
 
         let account = v5_json(get(READER, ACCOUNT, "view=BASIC").await, StatusCode::OK);

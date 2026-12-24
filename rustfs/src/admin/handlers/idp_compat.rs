@@ -639,23 +639,25 @@ fn idp_config_info(idp_type: &str, name: &str) -> S3Result<(bool, Vec<IdpConfigE
 }
 
 /// Enumerate configured LDAP subsystem instances (config-only; no backend).
-fn ldap_subsystem_instances(config: Option<&rustfs_config::server_config::Config>) -> Vec<(String, bool)> {
-    const IDENTITY_LDAP_SUB_SYS: &str = "identity_ldap";
-    let Some(config) = config else {
-        return Vec::new();
-    };
-    let Some(subsystem) = config.0.get(IDENTITY_LDAP_SUB_SYS) else {
-        return Vec::new();
-    };
-    subsystem
-        .iter()
+pub(super) fn ldap_config_entries(
+    config: Option<&rustfs_config::server_config::Config>,
+) -> impl Iterator<Item = (&str, bool, &rustfs_config::server_config::KVS)> {
+    config
+        .and_then(|config| config.0.get("identity_ldap"))
+        .into_iter()
+        .flatten()
         .map(|(instance, kvs)| {
             let enabled = kvs
                 .lookup(rustfs_config::ENABLE_KEY)
                 .map(|v| v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            (instance.clone(), enabled)
+            (instance.as_str(), enabled, kvs)
         })
+}
+
+fn ldap_subsystem_instances(config: Option<&rustfs_config::server_config::Config>) -> Vec<(String, bool)> {
+    ldap_config_entries(config)
+        .map(|(instance, enabled, _)| (instance.to_owned(), enabled))
         .collect()
 }
 

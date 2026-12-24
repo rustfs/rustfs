@@ -47,6 +47,318 @@
         }
       }
     },
+    "/users": {
+      "get": {
+        "operationId": "ListUsers",
+        "description": "List basic IAM user records with admin:ListUsers. No credentials, group or policy expansion.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "Use name = \"users/alice\" for an exact resource or name : \"alice\" for an ASCII case-insensitive substring of the user ID.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "orderBy",
+            "in": "query",
+            "description": "Sort by user ID.",
+            "schema": {"type": "string", "enum": ["name", "name asc", "name desc"], "default": "name"}
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {"type": "integer", "minimum": 0, "default": 50}
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {"type": "string", "minLength": 1}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List basic IAM user records with admin:ListUsers. No credentials, group or policy expansion.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListUsersResponse"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/users/{user}": {
+      "get": {
+        "operationId": "GetUser",
+        "description": "Read an IAM user with admin:GetUser or the applicable self-service rule. DETAIL separately checks MFA, service account count, groups and policy references. Absent values are not empty results.",
+        "parameters": [
+          {"name": "user", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}},
+          {
+            "name": "view",
+            "in": "query",
+            "description": "BASIC returns identity and status. DETAIL adds individually authorized sections without credentials or per-key details.",
+            "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}
+          }
+        ],
+        "responses": {
+          "200": {"description": "User record for the requested view.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/groups": {
+      "get": {
+        "operationId": "ListGroups",
+        "description": "List group names and status with admin:ListGroups. Membership and policy bindings are omitted.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "Use name = \"groups/ops\" for an exact resource or name : \"ops\" for an ASCII case-insensitive substring of the group ID.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {"type": "integer", "minimum": 0, "default": 50}
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {"type": "string", "minLength": 1}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page in ascending ID order.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListGroupsResponse"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/groups/{group}": {
+      "get": {
+        "operationId": "GetGroup",
+        "description": "Read one group with admin:GetGroup. Includes member and policy references, without expanding user profiles or policy documents.",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "required": true,
+            "description": "Encode the original ID once as a single UTF-8 path segment.",
+            "schema": {"type": "string", "minLength": 1}
+          }
+        ],
+        "responses": {
+          "200": {"description": "One authorized group.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Group"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/policies": {
+      "get": {
+        "operationId": "ListPolicies",
+        "description": "List built-in and custom policy names with admin:ListUserPolicies. Documents are omitted.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "Use name = \"policies/readonly\" for an exact resource or name : \"readonly\" for an ASCII case-insensitive substring of the policy ID.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {"type": "integer", "minimum": 0, "default": 50}
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {"type": "string", "minLength": 1}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page in ascending ID order.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListPoliciesResponse"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/policies/{policy}": {
+      "get": {
+        "operationId": "GetPolicy",
+        "description": "Read a single policy document with admin:GetPolicy using the existing IAM export format.",
+        "parameters": [
+          {
+            "name": "policy",
+            "in": "path",
+            "required": true,
+            "description": "Encode the original ID once as a single UTF-8 path segment.",
+            "schema": {"type": "string", "minLength": 1}
+          }
+        ],
+        "responses": {
+          "200": {"description": "One authorized policy.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Policy"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/auditTargets": {
+      "get": {
+        "operationId": "ListAuditTargets",
+        "description": "Read configured targets with admin:GetBucketTarget. Configuration values, credentials and runtime-only instances are omitted. UNKNOWN does not indicate connectivity. The response cannot authorize changes.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "Use name = \"auditTargets/webhook:primary\" for an exact resource or name : \"primary\" for an ASCII case-insensitive substring of the target ID.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "includeModuleState",
+            "in": "query",
+            "description": "Request the module state separately authorized by admin:ServerInfo, including on empty pages.",
+            "schema": {"type": "boolean", "default": false}
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {"type": "integer", "minimum": 0, "default": 50}
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {"type": "string", "minLength": 1}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page ordered by target ID. Only an available module has a value.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListAuditTargetsResponse"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/notificationTargets": {
+      "get": {
+        "operationId": "ListNotificationTargets",
+        "description": "Read configured targets with admin:GetBucketTarget. Configuration values, credentials and runtime-only instances are omitted. UNKNOWN does not indicate connectivity. The response cannot authorize changes.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "Use name = \"notificationTargets/webhook:primary\" for an exact resource or name : \"primary\" for an ASCII case-insensitive substring of the target ID.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "description": "ARN lists online targets only. An enabled target without instance-scoped evidence returns 503. No request probes a target.",
+            "schema": {"type": "string", "enum": ["FULL", "ARN"], "default": "FULL"}
+          },
+          {
+            "name": "includeModuleState",
+            "in": "query",
+            "description": "Request the module state separately authorized by admin:ServerInfo, including on empty pages.",
+            "schema": {"type": "boolean", "default": false}
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {"type": "integer", "minimum": 0, "default": 50}
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {"type": "string", "minLength": 1}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page ordered by target ID. Only an available module has a value.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListNotificationTargetsResponse"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/users/{user}/mfa": {
+      "get": {
+        "operationId": "GetUserMfa",
+        "description": "Read the enrollment status of a named IAM user. Requires admin:GetUser even for the caller.",
+        "parameters": [{"name": "user", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+        "responses": {
+          "200": {"description": "MFA enrollment state.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UserMfa"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/identityProviders": {
+      "get": {
+        "operationId": "ListIdentityProviders",
+        "description": "Requires admin:ServerInfo. Lists configured providers, including disabled entries, without contacting either provider. The cursor is bound to the caller, deployment, providerType and visible directory.",
+        "parameters": [
+          {
+            "name": "providerType",
+            "in": "query",
+            "description": "Select one provider type before pagination. Omit for both.",
+            "schema": {"type": "string", "enum": ["OIDC", "LDAP"]}
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {"type": "integer", "minimum": 0, "default": 50}
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {"type": "string", "minLength": 1}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page in ascending, type-qualified ID order.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListIdentityProvidersResponse"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/identityProviders/{provider}": {
+      "get": {
+        "operationId": "GetIdentityProvider",
+        "description": "Requires admin:ServerInfo. A missing provider returns 404. An unreadable configuration returns 503. LDAP represents stored configuration only and does not indicate directory connectivity.",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "description": "Encode the entire type-qualified ID once as one UTF-8 segment. OIDC uses oidc:default for its default configuration. LDAP preserves ldap:_.",
+            "schema": {"type": "string", "pattern": "^(oidc|ldap):[^/]+$"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized, redacted configuration.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IdentityProvider"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/account": {
       "get": {
         "operationId": "GetAccount",
@@ -469,6 +781,182 @@
             "description": "Whether admin:ConfigUpdate and the switch source allow changes. It does not indicate availability of a write method."
           },
           "reason": {"type": "string", "enum": ["ENVIRONMENT_OVERRIDE", "INVALID_ENVIRONMENT", "RUNTIME_MISMATCH", "PERMISSION_DENIED"]}
+        }
+      },
+      "User": {
+        "type": "object",
+        "description": "Read-only user identity. No write etag is available from the IAM directory snapshot.",
+        "required": ["name", "accessKey", "status"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^users/.+$"},
+          "accessKey": {"type": "string", "minLength": 1},
+          "status": {"type": "string", "enum": ["ENABLED", "DISABLED"]},
+          "mfaStatus": {"$ref": "#/components/schemas/SectionStatus"},
+          "mfa": {"$ref": "#/components/schemas/UserMfa"},
+          "keyStatus": {"$ref": "#/components/schemas/SectionStatus"},
+          "serviceAccountCount": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+          "groupStatus": {"$ref": "#/components/schemas/SectionStatus"},
+          "groupNames": {"type": "array", "items": {"type": "string", "pattern": "^groups/.+$"}},
+          "policyStatus": {"$ref": "#/components/schemas/SectionStatus"},
+          "policies": {"type": "array", "items": {"type": "string", "pattern": "^policies/.+$"}}
+        }
+      },
+      "ListUsersResponse": {
+        "type": "object",
+        "required": ["users"],
+        "properties": {"users": {"type": "array", "items": {"$ref": "#/components/schemas/User"}}, "nextPageToken": {"type": "string", "minLength": 1}}
+      },
+      "Group": {
+        "type": "object",
+        "description": "Read-only group record. The IAM index provides no write-safe group or binding revision. Details include both reference arrays, even when empty.",
+        "required": ["name", "status"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^groups/.+$"},
+          "status": {"type": "string", "enum": ["ENABLED", "DISABLED"]},
+          "members": {"type": "array", "items": {"type": "string", "pattern": "^users/.+$"}, "description": "GetGroup only. Direct member resource names."},
+          "memberCount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "GetGroup only. Number of distinct direct members as an unsigned decimal string."
+          },
+          "policies": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^policies/.+$"},
+            "description": "GetGroup only. Directly bound policy resource names, including bindings on disabled groups."
+          }
+        }
+      },
+      "ListGroupsResponse": {
+        "type": "object",
+        "required": ["groups"],
+        "properties": {
+          "groups": {"type": "array", "maxItems": 500, "items": {"$ref": "#/components/schemas/Group"}},
+          "nextPageToken": {"type": "string", "minLength": 1}
+        }
+      },
+      "Policy": {
+        "type": "object",
+        "description": "Read-only policy record. The IAM index provides no write-safe policy revision.",
+        "required": ["name", "builtIn"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^policies/.+$"},
+          "builtIn": {"type": "boolean", "description": "True for a reserved built-in policy name. Matching is case-sensitive."},
+          "document": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "GetPolicy only. The exported IAM policy document with its original AWS-style field names."
+          }
+        }
+      },
+      "ListPoliciesResponse": {
+        "type": "object",
+        "required": ["policies"],
+        "properties": {
+          "policies": {"type": "array", "maxItems": 500, "items": {"$ref": "#/components/schemas/Policy"}},
+          "nextPageToken": {"type": "string", "minLength": 1}
+        }
+      },
+      "AuditTarget": {
+        "type": "object",
+        "required": ["name", "kind", "state", "enabled", "source", "settings"],
+        "properties": {
+          "name": {"type": "string", "description": "auditTargets/<kind>:<instance>"},
+          "kind": {"type": "string"},
+          "state": {"type": "string", "enum": ["DISABLED", "UNKNOWN", "ERROR"]},
+          "enabled": {"type": "boolean"},
+          "settings": {"type": "object", "additionalProperties": false, "description": "Redacted. No connection details or provider settings are exposed."},
+          "source": {"type": "string", "enum": ["CONFIG", "ENV", "MIXED"]},
+          "lastError": {"$ref": "#/components/schemas/Finding"}
+        }
+      },
+      "ListAuditTargetsResponse": {
+        "type": "object",
+        "required": ["auditTargets"],
+        "properties": {
+          "auditTargets": {"type": "array", "items": {"$ref": "#/components/schemas/AuditTarget"}},
+          "nextPageToken": {"type": "string", "minLength": 1},
+          "moduleStatus": {"$ref": "#/components/schemas/SectionStatus"},
+          "moduleEnabled": {"type": "boolean"}
+        }
+      },
+      "NotificationTarget": {
+        "type": "object",
+        "required": ["name", "arn"],
+        "properties": {
+          "name": {"type": "string", "description": "notificationTargets/<kind>:<instance>"},
+          "arn": {"type": "string"},
+          "kind": {"type": "string"},
+          "state": {"type": "string", "enum": ["DISABLED", "UNKNOWN", "ERROR"]},
+          "enabled": {"type": "boolean"},
+          "settings": {"type": "object", "additionalProperties": false, "description": "Redacted. No connection details or provider settings are exposed."},
+          "source": {"type": "string", "enum": ["CONFIG", "ENV", "MIXED"]},
+          "lastError": {"$ref": "#/components/schemas/Finding"}
+        }
+      },
+      "ListNotificationTargetsResponse": {
+        "type": "object",
+        "required": ["notificationTargets"],
+        "properties": {
+          "notificationTargets": {"type": "array", "items": {"$ref": "#/components/schemas/NotificationTarget"}},
+          "nextPageToken": {"type": "string", "minLength": 1},
+          "moduleStatus": {"$ref": "#/components/schemas/SectionStatus"},
+          "moduleEnabled": {"type": "boolean"}
+        }
+      },
+      "UserMfa": {
+        "type": "object",
+        "description": "The MFA enrollment state only. No factors, recovery data or write revision.",
+        "required": ["name", "enabled"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^users/[^/]+/mfa$"},
+          "enabled": {"type": "boolean"},
+          "activatedAt": {"type": "string", "format": "date-time"}
+        }
+      },
+      "IdentityProvider": {
+        "type": "object",
+        "description": "Read-only effective configuration. Neither an environment override nor the shared server configuration supplies a per-provider write revision. No etag is issued.",
+        "required": ["name", "providerType", "enabled", "credentialsConfigured", "settings"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^identityProviders/(oidc|ldap):[^/]+$",
+            "description": "Raw resource name. The original ID after the first colon is case-sensitive."
+          },
+          "providerType": {"type": "string", "enum": ["OIDC", "LDAP"]},
+          "enabled": {"type": "boolean", "description": "Configured enablement, independent of service availability."},
+          "credentialsConfigured": {
+            "type": "boolean",
+            "description": "Whether the OIDC client secret or LDAP lookup_bind_password is nonblank. No credential is verified or returned."
+          },
+          "settings": {
+            "type": "object",
+            "description": "OIDC exposes these four fields only. LDAP returns an empty object.",
+            "additionalProperties": false,
+            "properties": {
+              "source": {"type": "string", "enum": ["ENV", "PERSISTED"], "description": "An environment provider supersedes the persisted provider of the same ID."},
+              "displayName": {"type": "string"},
+              "hideFromUi": {"type": "boolean"},
+              "redirectUriDynamic": {"type": "boolean"}
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {"properties": {"providerType": {"const": "OIDC"}}},
+            "then": {
+              "properties": {"name": {"pattern": "^identityProviders/oidc:[^/]+$"}, "settings": {"required": ["source", "displayName", "hideFromUi", "redirectUriDynamic"]}}
+            },
+            "else": {"properties": {"name": {"pattern": "^identityProviders/ldap:[^/]+$"}, "settings": {"maxProperties": 0}}}
+          }
+        ]
+      },
+      "ListIdentityProvidersResponse": {
+        "type": "object",
+        "required": ["identityProviders"],
+        "properties": {
+          "identityProviders": {"type": "array", "items": {"$ref": "#/components/schemas/IdentityProvider"}},
+          "nextPageToken": {"type": "string", "minLength": 1}
         }
       },
       "Account": {

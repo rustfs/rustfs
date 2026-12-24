@@ -768,6 +768,15 @@ where
         self.store.api.load_mapped_policies(user_type, is_group, m)
     }
 
+    /// Names from one published IAM index, including the installed built-in
+    /// policies. Listing must not load every policy document from storage.
+    pub fn policy_names(&self) -> Result<Vec<String>> {
+        if !self.is_ready() {
+            return Err(IamError::IamSysNotInitialized);
+        }
+        Ok(self.store.cache.snapshot().policy_docs.keys().cloned().collect())
+    }
+
     pub fn list_policies<'a>(&'a self, bucket_name: &'a str) -> BoxFuture<'a, Result<HashMap<String, Policy>>> {
         Box::pin(async move { self.store.list_policies(bucket_name).await })
     }
@@ -1368,6 +1377,27 @@ where
 
             Ok(updated_at)
         })
+    }
+
+    /// Count the same parent-owned credentials as `list_service_accounts` without cloning key material.
+    ///
+    /// # Errors
+    /// Returns an error for an empty parent or an unavailable IAM index.
+    pub fn count_service_accounts(&self, parent: &str) -> Result<usize> {
+        if parent.is_empty() {
+            return Err(IamError::InvalidArgument);
+        }
+        if !self.is_ready() {
+            return Err(IamError::IamSysNotInitialized);
+        }
+        Ok(self
+            .store
+            .cache
+            .snapshot()
+            .users
+            .values()
+            .filter(|entry| entry.credentials.parent_user == parent && entry.credentials.is_service_account())
+            .count())
     }
 
     pub fn list_service_accounts<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<Vec<Credentials>>> {
@@ -2025,6 +2055,22 @@ where
         is_group: bool,
     ) -> BoxFuture<'a, Option<MappedPolicy>> {
         Box::pin(async move { self.store.get_mapped_policy_record(name, user_type, is_group).await })
+    }
+
+    /// Read only list-visible group fields from one published index. A policy
+    /// mapping alone is not a group and provides no trustworthy group status.
+    pub fn group_statuses(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        if !self.is_ready() {
+            return Err(IamError::IamSysNotInitialized);
+        }
+        Ok(self
+            .store
+            .cache
+            .snapshot()
+            .groups
+            .iter()
+            .map(|(name, group)| (name.clone(), group.status.clone()))
+            .collect())
     }
 
     pub fn list_groups_load(&self) -> BoxFuture<'_, Result<Vec<String>>> {
@@ -6309,6 +6355,26 @@ mod tests {
         let store = StsTestMockStore::new(false);
         let cache = IamCache::new(store).await.expect("IAM cache should initialize");
         IamSys::new(cache)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn iam_directory_reads_ready_group_and_policy_indexes() {
+        let iam = test_iam_sys().await;
+        assert_eq!(iam.group_statuses().unwrap()["testgroup"], STATUS_ENABLED);
+        iam.set_group_status("testgroup", false).await.unwrap();
+        assert_eq!(iam.group_statuses().unwrap()["testgroup"], STATUS_DISABLED);
+        let policies = iam.policy_names().unwrap();
+        assert!(policies.iter().any(|name| name == CUSTOM_STS_CLAIM_POLICY));
+        for name in get_default_policies().keys() {
+            assert!(policies.contains(name));
+        }
+
+        iam.store
+            .state
+            .store(crate::manager::IamState::Error as u8, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(iam.group_statuses(), Err(IamError::IamSysNotInitialized)));
+        assert!(matches!(iam.policy_names(), Err(IamError::IamSysNotInitialized)));
     }
 
     async fn shared_iam_caches() -> (StsTestMockStore, Arc<IamCache<StsTestMockStore>>, Arc<IamCache<StsTestMockStore>>) {

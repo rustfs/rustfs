@@ -107,7 +107,7 @@ fn parent_identity_source(requester: &Credentials) -> &'static str {
 ///   persist only the token).
 ///
 /// Service accounts always use full Allow/Deny evaluation.
-fn should_check_deny_only(target_access_key: &str, requester: &Credentials) -> bool {
+pub(super) fn should_check_deny_only(target_access_key: &str, requester: &Credentials) -> bool {
     if requester.is_service_account() {
         return false;
     }

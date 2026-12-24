@@ -3,7 +3,7 @@
 
 //! Admin object pages retain the S3 listing's scope, table isolation and native cursor.
 
-use super::pagination_v5::{PageScope, invalid_page_token, page_size};
+use super::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{current_region, object_store_from_envelope};
@@ -18,7 +18,6 @@ use crate::storage::access_owned::listing_multipart::authorize_list_objects_v2;
 use crate::storage::authorization::{AuthorizationRequest as _, authorize_bucket_request};
 use http::{StatusCode, Uri};
 use matchit::Params;
-use percent_encoding::percent_decode_str;
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::http::{SUFFIX_INCLUDE_DELETED, SUFFIX_SOURCE_PROXY_REQUEST, get_header, insert_header};
@@ -55,20 +54,7 @@ struct Query {
 
 impl Query {
     fn parse(query: Option<&str>) -> S3Result<Self> {
-        let raw = query.unwrap_or_default();
-        // Form decoding is lossy on malformed escapes and UTF-8. Never turn one
-        // authorized prefix into another by replacing invalid bytes.
-        if (!raw.is_empty() && raw.split('&').any(|pair| !pair.contains('=')))
-            || raw.split('%').skip(1).any(|part| {
-                part.as_bytes()
-                    .get(..2)
-                    .is_none_or(|pair| !pair.iter().all(u8::is_ascii_hexdigit))
-            })
-            || percent_decode_str(raw).decode_utf8().is_err()
-        {
-            return Err(s3_error!(InvalidArgument, "invalid object listing query"));
-        }
-        serde_urlencoded::from_str(raw).map_err(|_| s3_error!(InvalidArgument, "invalid object listing query"))
+        parse_query(query)
     }
 
     fn listing_uri(&self, bucket: &str, size: usize) -> S3Result<Uri> {

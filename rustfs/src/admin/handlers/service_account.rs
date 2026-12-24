@@ -241,7 +241,7 @@ fn add_service_account_parent_within_scope(
 /// qualify. Service accounts and credentials narrowed by a session policy or
 /// policy boundary must pass the full `Allow`/`Deny` IAM evaluation instead of
 /// acting as their parent identity.
-fn may_use_owner_self_service_fallback(cred: &StoredCredentials) -> bool {
+pub(super) fn may_use_owner_self_service_fallback(cred: &StoredCredentials) -> bool {
     !cred.is_service_account() && !claims_have_policy_boundary(cred.claims_or_empty())
 }
 

@@ -10,17 +10,39 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use http::{StatusCode, header};
+use percent_encoding::percent_decode_str;
 use rand::RngExt;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::crypto::{HmacSha256, Mac};
 use rustfs_utils::{base64_decode_url_safe_no_pad, base64_encode_url_safe_no_pad};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAX_TOKEN_LEN: usize = 16 * 1024;
 const NONCE_LEN: usize = 12;
+
+pub(super) fn valid_escapes(raw: &str) -> bool {
+    raw.split('%').skip(1).all(|part| {
+        part.as_bytes()
+            .get(..2)
+            .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+pub(super) fn parse_query<T: DeserializeOwned>(query: Option<&str>) -> S3Result<T> {
+    let raw = query.unwrap_or_default();
+    // Lossy form decoding must not turn an authorized selector into another resource.
+    if (!raw.is_empty() && raw.split('&').any(|pair| !pair.contains('=')))
+        || !valid_escapes(raw)
+        || percent_decode_str(raw).decode_utf8().is_err()
+    {
+        return Err(s3_error!(InvalidArgument, "invalid query"));
+    }
+    serde_urlencoded::from_str(raw).map_err(|_| s3_error!(InvalidArgument, "invalid query"))
+}
 
 pub(super) fn page_size(raw: Option<&str>) -> S3Result<usize> {
     let Some(raw) = raw else { return Ok(50) };
@@ -120,10 +142,129 @@ impl PageScope {
     }
 }
 
+pub(super) fn valid_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..") && id.trim() == id && !id.contains(['/', '\\']) && !id.chars().any(char::is_control)
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+enum Filter {
+    Equal(String),
+    Contains(String),
+}
+
+impl Filter {
+    fn parse(expression: &str, collection: &str) -> S3Result<Self> {
+        let invalid = || s3_error!(InvalidArgument, "invalid directory filter");
+        let predicate = expression.trim().strip_prefix("name").ok_or_else(invalid)?.trim_start();
+        let (operator, value) = predicate.split_at_checked(1).ok_or_else(invalid)?;
+        let literal: String = serde_json::from_str(value.trim()).map_err(|_| invalid())?;
+        match operator {
+            "=" => {
+                let id = literal
+                    .strip_prefix(collection)
+                    .and_then(|name| name.strip_prefix('/'))
+                    .filter(|id| valid_id(id))
+                    .ok_or_else(invalid)?;
+                Ok(Self::Equal(id.to_owned()))
+            }
+            ":" => Ok(Self::Contains(literal.to_ascii_lowercase())),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn matches(&self, id: &str) -> bool {
+        match self {
+            Self::Equal(value) => id == value,
+            Self::Contains(value) => id.to_ascii_lowercase().contains(value),
+        }
+    }
+}
+
+pub(super) struct DirectoryPage {
+    filter: Option<Filter>,
+    descending: bool,
+    size: usize,
+    token: Option<String>,
+}
+
+impl DirectoryPage {
+    pub(super) fn new(
+        collection: &str,
+        filter: Option<&str>,
+        descending: bool,
+        size: Option<&str>,
+        token: Option<String>,
+    ) -> S3Result<Self> {
+        Ok(Self {
+            filter: filter.map(|f| Filter::parse(f, collection)).transpose()?,
+            descending,
+            size: page_size(size)?,
+            token,
+        })
+    }
+
+    pub(super) fn select<T: Serialize>(
+        &self,
+        req: &AdminRequest,
+        method: &'static str,
+        projection: &impl Serialize,
+        mut rows: BTreeMap<String, T>,
+    ) -> S3Result<(Vec<T>, Option<String>)> {
+        if let Some(filter) = &self.filter {
+            rows.retain(|key, _| filter.matches(key));
+        }
+        // Bind a position to the visible projection. A change to the matching
+        // directory invalidates it, but changing page size remains safe.
+        let (start, next) = if self.token.is_none() && rows.len() <= self.size {
+            (0, None)
+        } else {
+            let mut hash = Sha256::new();
+            for row in &rows {
+                hash.update(serde_json::to_vec(&row).map_err(|_| s3_error!(InternalError))?);
+            }
+            let snapshot = faster_hex::hex_string(&hash.finalize());
+            let scope = PageScope::new(req, method, &(&self.filter, self.descending, projection, snapshot))?;
+            let cursor = scope.decode::<usize>(self.token.as_deref())?;
+            if cursor.is_some_and(|start| start == 0 || start >= rows.len()) {
+                return Err(invalid_page_token());
+            }
+            let start = cursor.unwrap_or(0);
+            let end = start.saturating_add(self.size);
+            let next = (end < rows.len()).then(|| scope.encode(&end)).transpose()?;
+            (start, next)
+        };
+        let entries = rows.into_values();
+        let values = if self.descending {
+            entries.rev().skip(start).take(self.size).collect()
+        } else {
+            entries.skip(start).take(self.size).collect()
+        };
+        Ok((values, next))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn directory_filter_is_scoped_to_its_collection() {
+        assert!(Filter::parse("name : \"Li\"", "users").unwrap().matches("ALICE"));
+        assert!(Filter::parse("name = \"groups/Team\"", "groups").unwrap().matches("Team"));
+        assert!(Filter::parse("name = \"groups/team\"", "users").is_err());
+        assert!(Filter::parse("name = \"groups/../team\"", "groups").is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn directory_filters_require_a_string_literal(raw in ".{0,128}") {
+            let _ = Filter::parse(&raw, "users");
+            let literal = serde_json::to_string(&raw).unwrap();
+            let parsed = Filter::parse(&format!("name : {literal}"), "users").unwrap();
+            prop_assert!(parsed.matches(&raw));
+        }
+    }
 
     #[test]
     fn page_size_has_one_default_and_a_hard_limit() {
