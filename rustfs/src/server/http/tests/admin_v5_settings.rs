@@ -281,9 +281,21 @@ fn admin_v5_bucket_tag_writes_require_etags_and_keep_read_permission_separate() 
         assert_ne!(cleared["sections"]["tags"]["etag"], clear["etag"]);
         assert!(cleared.get("tags").is_none());
         assert_eq!(v5_json(read().await, StatusCode::OK), cleared);
-        let (raw, _) = metadata_sys::get_tagging_config(BUCKET).await.unwrap();
+        let committed = metadata_sys::BucketSettingsSnapshot::read(env.ecstore.clone(), BUCKET)
+            .await
+            .unwrap();
+        let raw = rustfs_gateway_types::cors_tagging::parse_tagging(&committed.metadata().unwrap().tagging_config_xml).unwrap();
         assert_eq!(raw.tag_set.len(), 2);
-        assert!(raw.tag_set.iter().any(|tag| tag.key.as_deref() == Some("swift-meta-hidden")));
+        assert!(
+            raw.tag_set
+                .iter()
+                .any(|tag| tag.key.as_deref() == Some("!rustfs-swift-metadata"))
+        );
+        assert!(
+            raw.tag_set
+                .iter()
+                .any(|tag| { tag.key.as_deref() == Some("swift-meta-hidden") && tag.value.as_deref() == Some("private") })
+        );
 
         let deny = json!({"Version":"2012-10-17","Statement":[
             {"Effect":"Deny","Principal":{"AWS":["*"]},"Action":"s3:PutBucketTagging","Resource":"arn:aws:s3:::settings-test"}

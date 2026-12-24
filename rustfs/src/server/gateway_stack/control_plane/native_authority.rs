@@ -87,6 +87,7 @@ pub(super) async fn authorize(
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
             | ops::patch_v5_buckets_by_bucket_quota::NAME
+            | ops::patch_v5_buckets_by_bucket_settings::NAME
             | ops::post_v5_access_keys_search::NAME
             | ops::post_v5_account_begin_mfa_challenge::NAME
             | ops::post_v5_account_check_permissions::NAME
@@ -94,6 +95,7 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
             | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
             | ops::post_v5_buckets_by_bucket_quota_clear::NAME
+            | ops::post_v5_buckets_by_bucket_settings_clear::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
     ) {
@@ -349,6 +351,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_buckets_by_bucket_quota_stats::NAME => Some(ops::get_v5_buckets_by_bucket_quota_stats::AUTH),
         ops::get_v5_buckets_by_bucket_settings::NAME => Some(ops::get_v5_buckets_by_bucket_settings::AUTH),
         ops::patch_v5_buckets_by_bucket_quota::NAME => Some(ops::patch_v5_buckets_by_bucket_quota::AUTH),
+        ops::patch_v5_buckets_by_bucket_settings::NAME => Some(ops::patch_v5_buckets_by_bucket_settings::AUTH),
         ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME => {
             Some(ops::post_v5_buckets_by_bucket_kv_entries_verify_read::AUTH)
         }
@@ -357,6 +360,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::post_v5_buckets_by_bucket_objects_inspect::NAME => Some(ops::post_v5_buckets_by_bucket_objects_inspect::AUTH),
         ops::post_v5_buckets_by_bucket_quota_clear::NAME => Some(ops::post_v5_buckets_by_bucket_quota_clear::AUTH),
+        ops::post_v5_buckets_by_bucket_settings_clear::NAME => Some(ops::post_v5_buckets_by_bucket_settings_clear::AUTH),
         _ => None,
     };
     if let Some(auth) = v5_bucket {
