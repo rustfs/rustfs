@@ -471,6 +471,8 @@ pub enum S3Action {
     GetIncompleteUploadAction,
     #[strum(serialize = "s3:GetObjectAcl")]
     GetObjectAclAction,
+    #[strum(serialize = "s3:GetObjectVersionAcl")]
+    GetObjectVersionAclAction,
     #[strum(serialize = "s3:GetObjectAttributes")]
     GetObjectAttributesAction,
     #[strum(serialize = "s3:HeadBucket")]
@@ -1222,6 +1224,38 @@ mod tests {
         let both = ActionSet(vec![get_object_version, get_object]);
         assert!(both.is_match_for_effect(&get_object, false));
         assert!(both.is_match_for_effect(&get_object_version, false));
+    }
+
+    #[test]
+    fn get_object_version_acl_is_distinct_from_get_object_acl() {
+        let current = Action::S3Action(S3Action::GetObjectAclAction);
+        let version = Action::S3Action(S3Action::GetObjectVersionAclAction);
+        let name: &str = (&version).into();
+        assert_eq!(name, "s3:GetObjectVersionAcl");
+        assert_eq!(Action::try_from("s3:GetObjectVersionAcl").expect("parse versioned ACL action"), version);
+
+        let version_only = ActionSet(vec![version]);
+        assert!(
+            !version_only.is_match_for_effect(&current, false),
+            "GetObjectVersionAcl must not allow GetObjectAcl"
+        );
+        assert!(
+            !version_only.is_match_for_effect(&current, true),
+            "GetObjectVersionAcl must not deny GetObjectAcl"
+        );
+        assert!(version_only.is_match_for_effect(&version, false));
+        assert!(version_only.is_match_for_effect(&version, true));
+
+        let current_only = ActionSet(vec![current]);
+        assert!(
+            !current_only.is_match_for_effect(&version, false),
+            "GetObjectAcl must not allow GetObjectVersionAcl"
+        );
+        assert!(
+            !current_only.is_match_for_effect(&version, true),
+            "GetObjectAcl must not deny GetObjectVersionAcl"
+        );
+        assert!(current_only.is_match_for_effect(&current, false));
     }
 
     #[test]

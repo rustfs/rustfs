@@ -34,7 +34,7 @@ ARG RC_RELEASE=latest
 # -----------------------------
 # Build stage
 # -----------------------------
-FROM rust:1.100.1-trixie AS builder
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 
 # Re-declare args after FROM
 ARG TARGETPLATFORM
@@ -244,7 +244,7 @@ CMD ["cargo", "run", "--bin", "rustfs", "--"]
 # -----------------------------
 # Runtime stage (Ubuntu minimal)
 # -----------------------------
-FROM ubuntu:26.04
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ARG BUILD_DATE
 ARG VCS_REF
