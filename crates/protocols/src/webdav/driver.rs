@@ -1568,26 +1568,54 @@ where
                 .await
                 .map_err(|_| FsError::Forbidden)?;
 
-            if let Ok(output) = self.storage.list_objects_v2(&self.session_context, list_input).await {
-                // Delete all objects in this page
-                for obj in output.contents {
-                    let obj_key = obj.key.as_str();
-                    self.storage
-                        .authorize_operation(&self.session_context, &S3Action::DeleteObject, bucket, Some(obj_key))
-                        .await
-                        .map_err(|_| FsError::Forbidden)?;
+            let output = self
+                .storage
+                .list_objects_v2(&self.session_context, list_input)
+                .await
+                .map_err(|e| {
+                    error!(
+                        event = EVENT_WEBDAV_LIST_FAILED,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                        bucket = %bucket,
+                        prefix = "",
+                        error = %e,
+                        "webdav list failed"
+                    );
+                    FsError::GeneralFailure
+                })?;
 
-                    let _ = self.storage.delete_object(bucket, obj_key, self.credentials()).await;
-                }
+            // Delete all objects in this page
+            for obj in output.contents {
+                let obj_key = obj.key.as_str();
+                self.storage
+                    .authorize_operation(&self.session_context, &S3Action::DeleteObject, bucket, Some(obj_key))
+                    .await
+                    .map_err(|_| FsError::Forbidden)?;
 
-                // Check if there are more objects
-                if !output.is_truncated {
-                    break;
-                }
-                continuation_token = output.next_continuation_token;
-            } else {
+                self.storage
+                    .delete_object(bucket, obj_key, self.credentials())
+                    .await
+                    .map_err(|e| {
+                        error!(
+                            event = EVENT_WEBDAV_DELETE_FAILED,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                            state = "bucket_child_delete_failed",
+                            bucket = %bucket,
+                            object = %obj_key,
+                            error = %e,
+                            "webdav delete failed"
+                        );
+                        FsError::GeneralFailure
+                    })?;
+            }
+
+            // Check if there are more objects
+            if !output.is_truncated {
                 break;
             }
+            continuation_token = output.next_continuation_token;
         }
 
         // Then delete the bucket
@@ -1937,31 +1965,71 @@ where
                         .await
                         .map_err(|_| FsError::Forbidden)?;
 
-                    if let Ok(output) = self.storage.list_objects_v2(&self.session_context, list_input).await {
-                        for obj in output.contents {
-                            let obj_key = obj.key.as_str();
-                            self.storage
-                                .authorize_operation(&self.session_context, &S3Action::DeleteObject, &bucket, Some(obj_key))
-                                .await
-                                .map_err(|_| FsError::Forbidden)?;
+                    let output = self
+                        .storage
+                        .list_objects_v2(&self.session_context, list_input)
+                        .await
+                        .map_err(|e| {
+                            error!(
+                                event = EVENT_WEBDAV_LIST_FAILED,
+                                component = LOG_COMPONENT_PROTOCOLS,
+                                subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                                bucket = %bucket,
+                                prefix = %prefix_with_slash,
+                                error = %e,
+                                "webdav list failed"
+                            );
+                            FsError::GeneralFailure
+                        })?;
 
-                            let _ = self.storage.delete_object(&bucket, obj_key, self.credentials()).await;
-                        }
+                    for obj in output.contents {
+                        let obj_key = obj.key.as_str();
+                        self.storage
+                            .authorize_operation(&self.session_context, &S3Action::DeleteObject, &bucket, Some(obj_key))
+                            .await
+                            .map_err(|_| FsError::Forbidden)?;
 
-                        if !output.is_truncated {
-                            break;
-                        }
-                        continuation_token = output.next_continuation_token;
-                    } else {
+                        self.storage
+                            .delete_object(&bucket, obj_key, self.credentials())
+                            .await
+                            .map_err(|e| {
+                                error!(
+                                    event = EVENT_WEBDAV_DELETE_FAILED,
+                                    component = LOG_COMPONENT_PROTOCOLS,
+                                    subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                                    state = "directory_child_delete_failed",
+                                    bucket = %bucket,
+                                    object = %obj_key,
+                                    error = %e,
+                                    "webdav delete failed"
+                                );
+                                FsError::GeneralFailure
+                            })?;
+                    }
+
+                    if !output.is_truncated {
                         break;
                     }
+                    continuation_token = output.next_continuation_token;
                 }
 
                 // Also delete the directory marker itself
-                let _ = self
-                    .storage
+                self.storage
                     .delete_object(&bucket, &prefix_with_slash, self.credentials())
-                    .await;
+                    .await
+                    .map_err(|e| {
+                        error!(
+                            event = EVENT_WEBDAV_DELETE_FAILED,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                            state = "directory_marker_delete_failed",
+                            bucket = %bucket,
+                            object = %prefix_with_slash,
+                            error = %e,
+                            "webdav delete failed"
+                        );
+                        FsError::GeneralFailure
+                    })?;
 
                 return Ok(());
             }
@@ -3080,6 +3148,7 @@ mod tests {
         delete_keys: Vec<String>,
         deleted_buckets: Vec<String>,
         fail_delete_keys: HashSet<String>,
+        fail_list: bool,
     }
 
     #[derive(Clone, Default)]
@@ -3192,6 +3261,10 @@ mod tests {
             _session: &SessionContext,
             input: ListObjectsV2Input,
         ) -> Result<ListObjectsV2Output, Self::Error> {
+            let fail_list = self.state.lock().expect("recording storage lock poisoned").fail_list;
+            if fail_list {
+                return Err(std::io::Error::other("injected list failure"));
+            }
             let prefix = input.prefix.unwrap_or_default();
             let mut keys: Vec<String> = self
                 .state
@@ -3496,6 +3569,74 @@ mod tests {
                 .objects
                 .contains_key(&("bucket".to_string(), "dir/child.txt".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn directory_delete_propagates_list_failure() {
+        let (driver, storage) = recording_driver(&[("bucket", "dir/child.txt", b"child")], &[]);
+        storage.state.lock().expect("recording storage lock poisoned").fail_list = true;
+        let path = DavPath::new("/bucket/dir/").expect("path should parse");
+
+        let err = with_test_auth_override(|_, _, _| true, driver.remove_dir(&path))
+            .await
+            .expect_err("list failure must fail the directory delete");
+
+        assert_eq!(err, FsError::GeneralFailure);
+        let state = storage.state.lock().expect("recording storage lock poisoned");
+        assert!(state.delete_keys.is_empty(), "no child or marker delete after a list failure");
+        assert!(
+            state
+                .objects
+                .contains_key(&("bucket".to_string(), "dir/child.txt".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn directory_delete_propagates_child_delete_failure() {
+        let (driver, storage) = recording_driver(&[("bucket", "dir/child.txt", b"child")], &["dir/child.txt"]);
+        let path = DavPath::new("/bucket/dir/").expect("path should parse");
+
+        let err = with_test_auth_override(|_, _, _| true, driver.remove_dir(&path))
+            .await
+            .expect_err("child delete failure must not report success");
+
+        assert_eq!(err, FsError::GeneralFailure);
+        let state = storage.state.lock().expect("recording storage lock poisoned");
+        assert!(
+            state
+                .objects
+                .contains_key(&("bucket".to_string(), "dir/child.txt".to_string()))
+        );
+        assert!(
+            !state.delete_keys.iter().any(|key| key == "dir/"),
+            "marker delete must not run after a failed child delete"
+        );
+    }
+
+    #[tokio::test]
+    async fn bucket_delete_propagates_list_and_child_delete_failures() {
+        let (driver, storage) = recording_driver(&[("bucket", "secret.txt", b"secret")], &[]);
+        storage.state.lock().expect("recording storage lock poisoned").fail_list = true;
+        let path = DavPath::new("/bucket/").expect("path should parse");
+
+        let err = with_test_auth_override(|_, _, _| true, driver.remove_dir(&path))
+            .await
+            .expect_err("list failure must fail the bucket delete");
+        assert_eq!(err, FsError::GeneralFailure);
+        {
+            let state = storage.state.lock().expect("recording storage lock poisoned");
+            assert!(state.delete_keys.is_empty());
+            assert!(state.deleted_buckets.is_empty());
+        }
+
+        let (driver, storage) = recording_driver(&[("bucket", "secret.txt", b"secret")], &["secret.txt"]);
+        let err = with_test_auth_override(|_, _, _| true, driver.remove_dir(&path))
+            .await
+            .expect_err("child delete failure must fail the bucket delete");
+        assert_eq!(err, FsError::GeneralFailure);
+        let state = storage.state.lock().expect("recording storage lock poisoned");
+        assert!(state.objects.contains_key(&("bucket".to_string(), "secret.txt".to_string())));
+        assert!(state.deleted_buckets.is_empty(), "bucket must survive a failed child delete");
     }
 
     #[tokio::test]
