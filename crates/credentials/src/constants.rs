@@ -33,6 +33,13 @@ pub const DEFAULT_SECRET_KEY: &str = "rustfsadmin";
 /// Default value: No default value. RUSTFS_SECRET_KEY value is recommended.
 pub const ENV_RPC_SECRET: &str = "RUSTFS_RPC_SECRET";
 
+/// Environment variable for the path of the RPC secret file
+/// The file holds the signing RPC secret and an optional accept-only RPC secret as JSON
+/// When set, the file is the only source of the RPC secrets and RUSTFS_RPC_SECRET is ignored
+/// Example: RUSTFS_RPC_SECRET_FILE=/etc/rustfs/rpc-secret/rpc-secret.json
+/// Default value: No default value. An empty value means not set.
+pub const ENV_RPC_SECRET_FILE: &str = "RUSTFS_RPC_SECRET_FILE";
+
 /// IAM Policy Types
 /// Used to differentiate between embedded and inherited policies
 /// Example: "embedded-policy" or "inherited-policy"

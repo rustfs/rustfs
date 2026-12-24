@@ -192,11 +192,6 @@ impl Intercept for SuccessWire {
 
 fn expected_refusal(name: &str, legacy: bool) -> Option<(u16, &'static str, &'static str)> {
     const STORAGE: (u16, &str, &str) = (400, "InvalidStorageClass", "The storage class you specified is not valid.");
-    const LOCK_XML: (u16, &str, &str) = (
-        400,
-        "MalformedXML",
-        "The XML you provided was not well-formed or did not validate against our published schema",
-    );
     Some(match name {
         "plain" | "reserved" | "utc-date" | "offset-date" => return None,
         "backslash" | "tab" | "class-before-lock" => STORAGE,
@@ -222,7 +217,7 @@ fn expected_refusal(name: &str, legacy: bool) -> Option<(u16, &'static str, &'st
             "InvalidRequest",
             "x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied",
         ),
-        "lock-mode-with-date" | "hold-with-date" => LOCK_XML,
+        "lock-mode-with-date" | "hold-with-date" => (400, "InvalidArgument", "Invalid object lock mode or legal hold status"),
         "invalid-checksum" => (400, "InvalidArgument", "Invalid checksum type"),
         other => panic!("no measured answer for {other}"),
     })
