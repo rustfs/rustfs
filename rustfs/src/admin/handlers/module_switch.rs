@@ -294,6 +294,19 @@ async fn authorize_switches(req: &AdminRequest) -> S3Result<bool> {
 
 pub struct GetModuleSwitchesV5Handler;
 
+pub(super) fn module_switch_etag(store_id: uuid::Uuid, generation: Option<uuid::Uuid>) -> String {
+    let mut revision = Sha256::new();
+    revision.update(b"moduleSwitches");
+    revision.update(store_id.as_bytes());
+    if let Some(generation) = generation {
+        revision.update(generation.as_bytes());
+    } else {
+        // The absent-object marker describes this read only, not a write precondition.
+        revision.update(b"unconfigured");
+    }
+    format!(r#""{}""#, faster_hex::hex_string(&revision.finalize()))
+}
+
 #[async_trait::async_trait]
 impl Operation for GetModuleSwitchesV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -311,21 +324,14 @@ impl Operation for GetModuleSwitchesV5Handler {
         if store.id.is_nil() || !same_context() {
             return Err(s3_error!(ServiceUnavailable));
         }
-        let mut revision = Sha256::new();
-        revision.update(b"moduleSwitches");
-        revision.update(store.id.as_bytes());
+        let store_id = store.id;
         let state = PersistedModuleSwitches::observe_from(store)
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         if !same_context() {
             return Err(s3_error!(ServiceUnavailable));
         }
-        if let Some((_, generation)) = state.persisted {
-            revision.update(generation.as_bytes());
-        } else {
-            // The absent-object marker describes this read only, not a write precondition.
-            revision.update(b"unconfigured");
-        }
+        let etag = module_switch_etag(store_id, state.persisted.map(|(_, generation)| generation));
         let switches = [
             ModuleSwitch::observe(
                 "NOTIFY",
@@ -344,7 +350,6 @@ impl Operation for GetModuleSwitchesV5Handler {
                 may_update,
             ),
         ];
-        let etag = format!(r#""{}""#, faster_hex::hex_string(&revision.finalize()));
         owned_json_response(
             StatusCode::OK,
             &serde_json::json!({"name": "moduleSwitches", "switches": switches, "etag": etag}),

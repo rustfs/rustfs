@@ -193,6 +193,11 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetRuntimeCapabilities",
             "GetReleaseInfo",
             "GetCluster",
+            "ListPools",
+            "GetPool",
+            "GetPoolMaintenance",
+            "ListDecommissions",
+            "GetRebalance",
             "GetStorage",
             "GetClusterSnapshot",
             "GetDataUsage",
@@ -200,20 +205,32 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "ListBucketSummaries",
             "ListObjectEntries",
             "GetBucketSettings",
+            "GetBucketNotifications",
             "SearchObjectVersions",
             "InspectObject",
+            "CheckVectorKeys",
+            "QueryVectorsByKey",
         ];
         for method in expected_methods {
             assert!(methods.iter().any(|m| m == method), "missing {method}");
         }
-        assert_eq!(methods.iter().any(|m| m == "GetKvOverview"), cfg!(feature = "bucket-engines"));
-        assert_eq!(methods.len(), expected_methods.len() + usize::from(cfg!(feature = "bucket-engines")));
+        let engine_methods = ["GetKvOverview", "VerifyKvEntryRead"];
+        for method in engine_methods {
+            assert_eq!(methods.iter().any(|m| m == method), cfg!(feature = "bucket-engines"));
+        }
+        assert_eq!(
+            methods.len(),
+            expected_methods.len() + engine_methods.len() * usize::from(cfg!(feature = "bucket-engines"))
+        );
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]
         })));
         assert_eq!(capabilities["features"], json!(["CLUSTER_SECTIONS"]));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListNotificationTargets", "views": ["FULL", "ARN"]
+        })));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "ListPools", "views": ["BASIC", "OPERATIONS"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "GetUser", "views": ["BASIC", "DETAIL"]

@@ -37,10 +37,10 @@ use crate::runtime_sources::{
 };
 use crate::storage_api::pool_reload::{
     CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, EndpointServerPools, NotificationSys, PeerRestClient,
-    PoolGeometrySummary, SetupType, StorageError, TopologyDiff, TopologyReloadMode, TopologyTransitionKind,
+    PoolGeometrySummary, SetupType, StorageError, StorageObjectOptions, TopologyDiff, TopologyReloadMode, TopologyTransitionKind,
     analyze_topology_transition, compute_heal_topology_fingerprint, current_ctx, get_global_notification_sys,
-    has_decommission_target_fence_fleet_proof, read_config, save_config, storageclass, summarize_endpoint_pools,
-    trigger_fleet_capability_probe_refresh,
+    has_decommission_target_fence_fleet_proof, read_config, read_config_limited_preserve_empty_with_metadata_opts, save_config,
+    storageclass, summarize_endpoint_pools, trigger_fleet_capability_probe_refresh,
 };
 use futures::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
@@ -2237,6 +2237,50 @@ fn active_volumes_from_runtime(runtime: &PoolReloadRuntime, endpoints: &Endpoint
         return vols;
     }
     endpoints.as_ref().iter().map(|pool| pool.cmd_line.clone()).collect()
+}
+
+/// Observe the durable window without reconciling fences, acquiring config file locks or contacting peers.
+pub(crate) async fn read_maintenance_snapshot(
+    store: Arc<ECStore>,
+) -> Result<Option<(PoolMaintenanceState, uuid::Uuid)>, StorageError> {
+    // The record can also contain the locked topology and a pending commit's peer list.
+    const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
+    let options = StorageObjectOptions {
+        suppress_read_repair: true,
+        ..Default::default()
+    };
+    let (bytes, info) = match read_config_limited_preserve_empty_with_metadata_opts(
+        store,
+        POOL_MAINTENANCE_CONFIG_FILE,
+        &options,
+        MAX_RECORD_BYTES,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(StorageError::ConfigNotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if usize::try_from(info.size).ok() != Some(bytes.len()) {
+        return Err(StorageError::CorruptedFormat);
+    }
+    let generation = info.data_dir.filter(|id| !id.is_nil()).ok_or(StorageError::CorruptedFormat)?;
+    Ok(Some((decode_maintenance_snapshot(&bytes)?, generation)))
+}
+
+fn decode_maintenance_snapshot(bytes: &[u8]) -> Result<PoolMaintenanceState, StorageError> {
+    let record = serde_json::from_slice::<PersistedMaintenanceRecord>(bytes).map_err(|_| StorageError::CorruptedFormat)?;
+    let state = PoolMaintenanceState::from(record);
+    if state.epoch == 0
+        || state.active != state.mode.is_some()
+        || (!state.active && state.config_locked)
+        || state.pending_commit.as_ref().is_some_and(|pending| {
+            Some(pending.mode) != state.mode || pending.target_generation == 0 || pending.target_volumes.is_empty()
+        })
+    {
+        return Err(StorageError::CorruptedFormat);
+    }
+    Ok(state)
 }
 
 fn load_persisted_maintenance_state(store: &Arc<ECStore>) -> BoxFuture<'_, Option<PoolMaintenanceState>> {
@@ -6987,6 +7031,40 @@ RUSTFS_REGION="us-west-2"
             MaintenanceConfigFileLock::acquire(&cfg).is_some(),
             "sidecar lock must be re-acquirable after drop"
         );
+    }
+
+    #[test]
+    fn maintenance_snapshot_distinguishes_legacy_windows_tombstones_and_invalid_data() {
+        let legacy = decode_maintenance_snapshot(br#"{"mode":"expand","configLocked":true}"#).expect("legacy window");
+        assert!(legacy.active);
+        assert_eq!(legacy.epoch, 1);
+        assert_eq!(legacy.mode, Some(TopologyReloadMode::Expand));
+        let tombstone = decode_maintenance_snapshot(br#"{"epoch":2,"active":false}"#).expect("inactive tombstone");
+        assert!(!tombstone.active);
+        for invalid in [
+            "",
+            "{",
+            "{}",
+            r#"{"active":false}"#,
+            r#"{"active":true,"epoch":1}"#,
+            r#"{"active":false,"epoch":2,"mode":"expand"}"#,
+            r#"{"active":false,"epoch":2,"configLocked":true}"#,
+            r#"{"mode":"expand","pendingCommit":{"mode":"decommission","targetGeneration":1,"targetVolumes":["a"],"unacknowledgedPeers":[],"startedAt":"t"}}"#,
+        ] {
+            assert!(matches!(
+                decode_maintenance_snapshot(invalid.as_bytes()),
+                Err(StorageError::CorruptedFormat)
+            ));
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn maintenance_snapshot_rejects_truncated_records(size in 0usize..256) {
+            let record = br#"{"epoch":11,"active":true,"mode":"expand","configLocked":true}"#;
+            let truncated = &record[..size % record.len()];
+            proptest::prop_assert!(decode_maintenance_snapshot(truncated).is_err());
+        }
     }
 
     #[test]

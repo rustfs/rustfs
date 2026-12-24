@@ -39,7 +39,7 @@ pub use descriptor::{
 };
 pub use engine::{
     BucketContext, BucketEngine, ByteRange, CustomRequest, CustomResponse, EngineObject, EngineObjectInfo, ObjectWriteMeta,
-    RdmaTransfer,
+    RdmaTransfer, ReadVerification,
 };
 pub use environment::{ENGINES_DIR, NodeEnvironment, SYSTEM_DIR, engine_dir};
 pub use error::{EngineError, EngineResult};

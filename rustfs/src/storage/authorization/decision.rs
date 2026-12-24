@@ -348,6 +348,7 @@ pub(crate) async fn authorize_bucket_setting_read(
             | S3Action::GetBucketCorsAction
             | S3Action::GetBucketTaggingAction
             | S3Action::GetBucketObjectLockConfigurationAction
+            | S3Action::GetBucketNotificationAction
             | S3Action::GetBucketVersioningAction
     ) || req.server_context().is_none()
         || req.internal_object_authorization()

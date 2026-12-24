@@ -65,6 +65,15 @@ pub struct EngineObject {
     pub rdma_bytes: Option<u64>,
 }
 
+/// Result of checking a whole object without returning its contents.
+/// A transport, storage or integrity failure is an engine error, never a miss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ReadVerification {
+    Readable(u64),
+    Missing,
+    Exhausted,
+}
+
 /// How a PUT delivers its value: inline in `body`, or by RDMA from the
 /// client's buffer when `rdma` is set (then `body` is empty and
 /// `content_length` is the size to pull).
@@ -137,6 +146,11 @@ pub trait BucketEngine: Send + Sync + 'static {
 
     async fn head_object(&self, _bucket: &BucketContext, _key: &str) -> EngineResult<EngineObjectInfo> {
         Err(self.unsupported("HeadObject"))
+    }
+
+    /// Verify the complete stored value without warming a cache or modifying the index.
+    async fn verify_object_read(&self, _bucket: &BucketContext, _key: &str) -> EngineResult<ReadVerification> {
+        Err(self.unsupported("VerifyObjectRead"))
     }
 
     async fn put_object(
@@ -245,6 +259,10 @@ mod tests {
             Err(EngineError::Unsupported { ref operation, .. }) if operation == "GetObject"
         ));
         assert!(matches!(engine.head_object(&bucket, "k").await, Err(EngineError::Unsupported { .. })));
+        assert!(matches!(
+            engine.verify_object_read(&bucket, "k").await,
+            Err(EngineError::Unsupported { ref operation, .. }) if operation == "VerifyObjectRead"
+        ));
         assert!(matches!(
             engine
                 .put_object(&bucket, "k", Bytes::new(), ObjectWriteMeta::default())

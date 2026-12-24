@@ -214,6 +214,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/cluster", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/rebalance", REBALANCE, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/storage", STORAGE_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/healthReport", HEALTH_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v3/is-admin", ALL_ADMIN, RouteRiskLevel::Sensitive),
@@ -2011,10 +2012,25 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
 ];
 
 pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
     deferred(HttpMethod::Get, "/rustfs/admin/v5/bucketSummaries", DeferredRoutePolicyReason::S3Action),
     deferred(
         HttpMethod::Get,
         "/rustfs/admin/v5/buckets/{bucket}/settings",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/buckets/{bucket}/notifications",
         DeferredRoutePolicyReason::MultipleActions,
     ),
     deferred(
@@ -2048,6 +2064,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         DeferredRoutePolicyReason::S3Action,
     ),
     deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/buckets/{bucket}/kvEntries:verifyRead",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
         HttpMethod::Get,
         "/rustfs/admin/v5/buckets/{bucket}/quotaStats",
         DeferredRoutePolicyReason::S3Action,
@@ -2076,6 +2097,22 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         DeferredRoutePolicyReason::MultipleActions,
     ),
     deferred(HttpMethod::Get, "/rustfs/admin/v5/dataUsage", DeferredRoutePolicyReason::MultipleActions),
+    deferred(HttpMethod::Get, "/rustfs/admin/v5/pools", DeferredRoutePolicyReason::MultipleActions),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/pools/{pool}",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/poolMaintenance",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/decommissions",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
     deferred(
         HttpMethod::Get,
         "/rustfs/admin/v5/storageUnits",

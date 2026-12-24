@@ -6,12 +6,14 @@ use super::{
     RebalSaveOpt, RebalStatus, RebalanceCleanupWarningEntry, RebalanceCleanupWarnings, RebalanceMeta, RebalanceStats,
     RebalanceStopPropagationRecord, Result,
 };
-use crate::config::com::{read_config_with_metadata, save_config_with_opts};
+use crate::config::com::{
+    read_config_limited_preserve_empty_with_metadata_opts, read_config_with_metadata, save_config_with_opts,
+};
 use crate::error::is_err_operation_canceled;
 use crate::storage_api_contracts::{object::ObjectIO, range::HTTPRangeSpec};
 use http::HeaderMap;
 use rustfs_filemeta::FileInfo;
-use std::{collections::HashSet, fmt, io::Cursor, sync::Arc};
+use std::{collections::HashSet, fmt, sync::Arc};
 use time::OffsetDateTime;
 use tracing::{debug, info};
 
@@ -140,23 +142,7 @@ impl RebalanceMeta {
             );
             return Ok(());
         }
-        if data.len() <= 4 {
-            return Err(rebalance_meta_load_no_data_error());
-        }
-
-        // Read header
-        match u16::from_le_bytes([data[0], data[1]]) {
-            REBAL_META_FMT => {}
-            fmt => return Err(rebalance_meta_load_unknown_format_error(fmt)),
-        }
-        match u16::from_le_bytes([data[2], data[3]]) {
-            REBAL_META_VER => {}
-            ver => return Err(rebalance_meta_load_unknown_version_error(ver)),
-        }
-
-        let meta: Self = rmp_serde::from_read(Cursor::new(&data[4..]))
-            .map_err(|source| Error::other(RebalanceMetadataLoadError::Decode(source)))?;
-        *self = meta;
+        *self = Self::decode_record(&data)?.0;
 
         self.last_refreshed_at = Some(OffsetDateTime::now_utc());
 
@@ -168,6 +154,91 @@ impl RebalanceMeta {
             "Loaded rebalance metadata"
         );
         Ok(())
+    }
+
+    fn decode_record(data: &[u8]) -> Result<(Self, &[u8])> {
+        if data.len() <= 4 {
+            return Err(rebalance_meta_load_no_data_error());
+        }
+        match u16::from_le_bytes([data[0], data[1]]) {
+            REBAL_META_FMT => {}
+            fmt => return Err(rebalance_meta_load_unknown_format_error(fmt)),
+        }
+        match u16::from_le_bytes([data[2], data[3]]) {
+            REBAL_META_VER => {}
+            ver => return Err(rebalance_meta_load_unknown_version_error(ver)),
+        }
+
+        let mut payload = &data[4..];
+        let meta =
+            rmp_serde::from_read(&mut payload).map_err(|source| Error::other(RebalanceMetadataLoadError::Decode(source)))?;
+        Ok((meta, payload))
+    }
+
+    /// Read pool zero's durable run without activating workers, repairing data or updating the status cache.
+    ///
+    /// # Errors
+    /// Fails on a concurrent control transition, corrupt or oversized metadata, or a storage failure.
+    /// Only a missing object with no conflicting local run yields `None`.
+    pub async fn read_admin_snapshot(store: &crate::store::ECStore) -> Result<Option<Self>> {
+        const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+        let pool = store.pools.first().ok_or(Error::CorruptedFormat)?;
+        let epoch = store.ctx.data_movement_operation_epoch();
+        let fence = store.ctx.rebalance_status_fence_gen();
+        let options = ObjectOptions {
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        let record =
+            read_config_limited_preserve_empty_with_metadata_opts(Arc::clone(pool), REBAL_META_NAME, &options, MAX_RECORD_BYTES)
+                .await;
+        let mut persisted = match record {
+            Ok((data, info)) if usize::try_from(info.size).ok() == Some(data.len()) => {
+                let (meta, trailing) = Self::decode_record(&data)?;
+                if !trailing.is_empty() || meta.id.trim().is_empty() || meta.pool_stats.is_empty() {
+                    return Err(Error::CorruptedFormat);
+                }
+                Some(meta)
+            }
+            Ok(_) => return Err(Error::CorruptedFormat),
+            Err(Error::ConfigNotFound) => None,
+            Err(error) => return Err(error),
+        };
+
+        let local = store.rebalance_meta.try_read().map_err(|_| Error::SlowDown)?;
+        if store.ctx.data_movement_operation_epoch_exhausted()
+            || store.ctx.data_movement_operation_epoch() != epoch
+            || store.ctx.rebalance_status_fence_gen() != fence
+            || (persisted.is_none()
+                && local
+                    .as_ref()
+                    .is_some_and(|run| !run.id.is_empty() || !run.pool_stats.is_empty()))
+        {
+            return Err(Error::SlowDown);
+        }
+        if let Some(current) = local.as_ref().filter(|run| is_rebalance_in_progress(run)) {
+            let observed = persisted.as_mut().filter(|run| run.id == current.id).ok_or(Error::SlowDown)?;
+            observed.stop_requested = current.stop_requested || current.pool_stats.iter().any(|pool| pool.info.stopping);
+        }
+        Ok(persisted)
+    }
+
+    /// Return the run-wide stop acknowledgement retained on participating pools.
+    ///
+    /// # Errors
+    /// Conflicting or unreadable records cannot establish a terminal outcome.
+    pub fn stop_propagation_snapshot(&self) -> Result<Option<RebalanceStopPropagationRecord>> {
+        let mut result = None;
+        for message in self.pool_stats.iter().filter_map(|pool| pool.info.last_error.as_deref()) {
+            if is_rebalance_stop_propagation_error(Some(message)) {
+                let record = decode_rebalance_stop_propagation_record(message).ok_or(Error::CorruptedFormat)?;
+                if result.as_ref().is_some_and(|prior| prior != &record) || record == RebalanceStopPropagationRecord::default() {
+                    return Err(Error::CorruptedFormat);
+                }
+                result = Some(record);
+            }
+        }
+        Ok(result)
     }
 
     pub async fn save<S>(&self, store: Arc<S>) -> Result<()>
@@ -1082,4 +1153,80 @@ pub(super) fn record_rebalance_stop_propagation_snapshot(
         meta.last_refreshed_at = Some(now);
         meta.clone()
     })
+}
+
+#[cfg(test)]
+mod admin_rebalance_snapshot_tests {
+    use super::*;
+    use crate::config::com::save_config;
+    use crate::services::rebalance::test_store_with_persisted_rebalance_meta;
+
+    #[tokio::test]
+    async fn admin_rebalance_snapshot_preserves_absence_corruption_and_the_local_cache() {
+        let (_dirs, store) = test_store_with_persisted_rebalance_meta(RebalanceMeta::new()).await;
+        // Native save skips an uninitialized record.
+        *store.rebalance_meta.write().await = Some(RebalanceMeta {
+            id: "local-run".into(),
+            ..Default::default()
+        });
+        assert!(matches!(RebalanceMeta::read_admin_snapshot(&store).await, Err(Error::SlowDown)));
+        *store.rebalance_meta.write().await = None;
+        assert!(RebalanceMeta::read_admin_snapshot(&store).await.expect("no run").is_none());
+        let pool = &store.pools[0];
+        save_config(pool.clone(), REBAL_META_NAME, Vec::new())
+            .await
+            .expect("persist empty object");
+        assert!(RebalanceMeta::read_admin_snapshot(&store).await.is_err());
+        assert_eq!(
+            RebalanceMeta::new()
+                .load(pool.clone())
+                .await
+                .expect_err("legacy empty behavior"),
+            Error::ConfigNotFound
+        );
+
+        let run = RebalanceMeta {
+            id: "first-run".into(),
+            pool_stats: vec![RebalanceStats::default()],
+            ..Default::default()
+        };
+        run.save(pool.clone()).await.expect("persist native record");
+        let observed = RebalanceMeta::read_admin_snapshot(&store)
+            .await
+            .expect("read run")
+            .expect("run exists");
+        assert_eq!(observed.id, run.id);
+        assert!(store.rebalance_meta.read().await.is_none(), "read must not publish the stored run");
+
+        let mut data = REBAL_META_FMT.to_le_bytes().to_vec();
+        data.extend(REBAL_META_VER.to_le_bytes());
+        data.extend(rmp_serde::to_vec(&run).expect("native payload"));
+        data.push(0);
+        save_config(pool.clone(), REBAL_META_NAME, data)
+            .await
+            .expect("persist trailing bytes");
+        assert!(matches!(RebalanceMeta::read_admin_snapshot(&store).await, Err(Error::CorruptedFormat)));
+    }
+
+    #[test]
+    fn admin_rebalance_snapshot_rejects_damaged_stop_acknowledgements() {
+        let mut run = RebalanceMeta {
+            pool_stats: vec![RebalanceStats::default()],
+            ..Default::default()
+        };
+        for suffix in ["", "{}", "{", r#"{"stopFailures":true}"#] {
+            run.pool_stats[0].info.last_error = Some(format!("{REBALANCE_STOP_PROPAGATION_ERROR_PREFIX}{suffix}"));
+            assert!(matches!(run.stop_propagation_snapshot(), Err(Error::CorruptedFormat)));
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn admin_rebalance_snapshot_rejects_truncated_metadata(size in 0usize..256) {
+            let mut data = REBAL_META_FMT.to_le_bytes().to_vec();
+            data.extend(REBAL_META_VER.to_le_bytes());
+            data.extend(rmp_serde::to_vec(&RebalanceMeta::new()).expect("native payload"));
+            proptest::prop_assert!(RebalanceMeta::decode_record(&data[..size % data.len()]).is_err());
+        }
+    }
 }

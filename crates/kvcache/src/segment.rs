@@ -150,6 +150,43 @@ impl SegmentFile {
         }
         Ok(buf)
     }
+
+    /// Verify a pinned entry without allocating its value or retaining its bytes.
+    pub(crate) fn verify_entry(&self, offset: u64, expected: &EntryMeta, cancelled: impl Fn() -> bool) -> KvResult<()> {
+        const CHUNK: usize = 64 * 1024;
+        let check_cancelled = || {
+            if cancelled() {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
+        let mut buf = AlignedBuf::zeroed(CHUNK);
+        read_exact_at(&self.file, &mut buf[..BLOCK_SIZE], offset)?;
+        if decode_entry_header(&buf[..BLOCK_SIZE])? != *expected {
+            return Err(KvError::Corrupt("entry differs from the index".into()));
+        }
+        let mut digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
+        let mut verified = 0;
+        while verified < expected.value_len {
+            check_cancelled()?;
+            let len = (expected.value_len - verified).min(CHUNK as u64) as usize;
+            let pos = offset
+                .checked_add(BLOCK)
+                .and_then(|start| start.checked_add(verified))
+                .ok_or_else(|| KvError::Corrupt("entry offset".into()))?;
+            // Direct I/O reads whole blocks. Padding is outside the checksum.
+            read_exact_at(&self.file, &mut buf[..round_up(len)], pos)?;
+            digest.update(&buf[..len]);
+            verified += len as u64;
+        }
+        check_cancelled()?;
+        if digest.finalize() as u32 != expected.value_crc {
+            return Err(KvError::ChecksumMismatch);
+        }
+        Ok(())
+    }
 }
 
 /// The single writer of an open segment.

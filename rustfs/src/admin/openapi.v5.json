@@ -359,6 +359,376 @@
         }
       }
     },
+      "/vectorBuckets/{vectorBucket}/indexes/{index}/vectors:checkKeys": {
+        "post": {
+          "operationId": "CheckVectorKeys",
+          "description": "Preview key existence in one index. Requires s3vectors:GetVectors on that index. The signed JSON request is limited to 8 MiB. The result does not reserve keys or authorize an overwrite. Writes use the native vector protocol.",
+          "parameters": [
+            {
+              "name": "vectorBucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 63,
+                "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
+              }
+            },
+            {
+              "name": "index",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 63,
+                "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckVectorKeysRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "One presence flag per input key in the original order. No vector values or metadata.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/VectorKeyCheck"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/vectorBuckets/{vectorBucket}/indexes/{index}/vectors:queryByKey": {
+        "post": {
+          "operationId": "QueryVectorsByKey",
+          "description": "Search an index using a key in that same index. Requires s3vectors:GetVectors and s3vectors:QueryVectors before reading the source and again on each page. A changed index or source invalidates continuation. The signed JSON body is limited to 1 MiB. Raw vectors are never returned.",
+          "parameters": [
+            {
+              "name": "vectorBucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 63,
+                "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
+              }
+            },
+            {
+              "name": "index",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 63,
+                "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryVectorsByKeyRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Ranked matches in the same index. Scores are optional. A distance above the native float range is the string Infinity.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/VectorMatches"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/buckets/{bucket}/kvEntries:verifyRead": {
+        "post": {
+          "operationId": "VerifyKvEntryRead",
+          "description": "Verify one literal key under an existing KV binding with s3:GetObject. The signed request body is limited to 16 KiB. Reads bypass cached values and verify length and checksum on the owning node, up to 256 MiB in 30 seconds. No value or entry metadata is returned. A stale binding fails with ABORTED. Only a confirmed missing entry returns MISSING.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyKvEntryReadRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Complete verified byte count or a confirmed missing entry.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/KvReadResult"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/buckets/{bucket}/notifications": {
+        "get": {
+          "operationId": "GetBucketNotifications",
+          "description": "Read the notification rules of one bucket with s3:GetBucketNotification. Module state and target choices require admin:ServerInfo and admin:GetBucketTarget independently. Only AVAILABLE sections include their values. The rules are read-only during rollout. An unavailable or unsupported section never implies an empty configuration.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Notification settings and authorized optional sections.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/BucketNotifications"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pools": {
+        "get": {
+          "operationId": "ListPools",
+          "description": "Requires admin:ServerInfo or admin:Decommission. List by stable pool name. OPERATIONS includes a topology revision, maintenance, this page's decommissions and separately authorized rebalance progress. Progress changes do not invalidate the topology cursor. Only AVAILABLE sections provide data.",
+          "parameters": [
+            {
+              "name": "filter",
+              "in": "query",
+              "description": "Use name = \"pools/<id>\" for an exact resource or name : \"text\" for an ASCII case-insensitive substring of the pool ID.",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "view",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "BASIC",
+                  "OPERATIONS"
+                ],
+                "default": "BASIC"
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 50
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "description": "Opaque token from the previous page. Page size may change.",
+              "schema": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized snapshot.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListPoolsResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pools/{pool}": {
+        "get": {
+          "operationId": "GetPool",
+          "description": "Requires admin:ServerInfo or admin:Decommission. Read a pool using its persistent layout identity. A table row number is not a pool ID.",
+          "parameters": [
+            {
+              "name": "pool",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized snapshot.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Pool"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/poolMaintenance": {
+        "get": {
+          "operationId": "GetPoolMaintenance",
+          "description": "Requires admin:ServerInfo or admin:Decommission. Read the persisted maintenance window and its affected pools. Owner information is redacted.",
+          "responses": {
+            "200": {
+              "description": "Authorized snapshot.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/PoolMaintenance"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/decommissions": {
+        "get": {
+          "operationId": "ListDecommissions",
+          "description": "Requires admin:ServerInfo or admin:Decommission. Read per-pool records by stable name. The cursor is bound to the topology and matching record identities, independent of progress.",
+          "parameters": [
+            {
+              "name": "pool",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "pattern": "^pools/[0-9a-f]{64}$"
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 50
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "description": "Opaque token from the previous page. Page size may change.",
+              "schema": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized snapshot.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListDecommissionsResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/rebalance": {
+        "get": {
+          "operationId": "GetRebalance",
+          "description": "Requires admin:Rebalance independently of the pool inventory. A historical pool reference is local to that run and never identifies a current pool.",
+          "responses": {
+            "200": {
+              "description": "Authorized snapshot.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Rebalance"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
     "/account": {
       "get": {
         "operationId": "GetAccount",
@@ -959,6 +1329,719 @@
           "nextPageToken": {"type": "string", "minLength": 1}
         }
       },
+        "CheckVectorKeysRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "keys"
+          ],
+          "properties": {
+            "keys": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 500,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "description": "Literal, case-sensitive keys. No URL decoding or normalization."
+            }
+          }
+        },
+        "VectorKeyCheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "present"
+          ],
+          "properties": {
+            "present": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 500,
+              "items": {
+                "type": "boolean"
+              },
+              "description": "The i-th item reports whether the i-th requested key was present in the snapshot."
+            }
+          }
+        },
+        "QueryVectorsByKeyRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "topK"
+          ],
+          "properties": {
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "topK": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000
+            },
+            "filter": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": true,
+              "description": "Native S3 Vectors metadata filter. Members must be unique. Filter values may be nested at most 32 levels below the filter root."
+            },
+            "text": {
+              "$ref": "#/components/schemas/TextClause"
+            },
+            "returnMetadata": {
+              "type": "boolean",
+              "default": false
+            },
+            "pageSize": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "default": 50,
+              "description": "Zero or omitted selects 50. Values above 500 are limited to 500."
+            },
+            "pageToken": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16384,
+              "description": "Opaque continuation for the caller, resource and original query. Only pageSize may change."
+            }
+          }
+        },
+        "TextClause": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "metadataKey",
+            "text"
+          ],
+          "properties": {
+            "metadataKey": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            }
+          }
+        },
+        "VectorMatch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key"
+          ],
+          "properties": {
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "distance": {
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string",
+                  "enum": [
+                    "Infinity"
+                  ]
+                }
+              ]
+            },
+            "metadata": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "bm25": {
+              "type": "number"
+            },
+            "fused": {
+              "type": "number"
+            }
+          }
+        },
+        "VectorMatches": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "matches",
+            "distanceMetric"
+          ],
+          "properties": {
+            "matches": {
+              "type": "array",
+              "maxItems": 500,
+              "items": {
+                "$ref": "#/components/schemas/VectorMatch"
+              }
+            },
+            "distanceMetric": {
+              "type": "string",
+              "enum": [
+                "cosine",
+                "euclidean"
+              ]
+            },
+            "nextPageToken": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16384
+            }
+          }
+        },
+        "VerifyKvEntryReadRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "bindingEtag"
+          ],
+          "properties": {
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "A single KV key, up to 1024 UTF-8 bytes."
+            },
+            "bindingEtag": {
+              "$ref": "#/components/schemas/Etag"
+            }
+          }
+        },
+        "KvReadResult": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state",
+                "bytesVerified"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "READABLE"
+                  ]
+                },
+                "bytesVerified": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]{0,19})$"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "MISSING"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "BucketNotifications": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "rules",
+            "module",
+            "targets"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^buckets/[^/]+/notifications$"
+            },
+            "rules": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "module": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "targets": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "subscriptions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/SubscriptionRule"
+              }
+            },
+            "notifyEnabled": {
+              "type": "boolean"
+            },
+            "targetChoices": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/TargetChoice"
+              },
+              "maxItems": 50
+            },
+            "nextTargetPageToken": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Continue with ListNotificationTargets, view ARN, no filter or module state."
+            }
+          }
+        },
+        "SubscriptionRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ruleId",
+            "rule",
+            "readOnly"
+          ],
+          "properties": {
+            "ruleId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "rule": {
+              "$ref": "#/components/schemas/NotificationRule"
+            },
+            "readOnly": {
+              "type": "boolean",
+              "const": true
+            }
+          }
+        },
+        "NotificationRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "target",
+            "events",
+            "kind"
+          ],
+          "properties": {
+            "target": {
+              "type": "string",
+              "minLength": 1
+            },
+            "events": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1
+            },
+            "prefix": {
+              "type": "string"
+            },
+            "suffix": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "QUEUE",
+                "TOPIC",
+                "LAMBDA"
+              ]
+            }
+          }
+        },
+        "TargetChoice": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "arn",
+            "selectable"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "arn": {
+              "type": "string",
+              "minLength": 1
+            },
+            "selectable": {
+              "type": "boolean"
+            }
+          }
+        },
+        "Pool": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "state",
+            "erasureSets",
+            "stripeWidth",
+            "standardParity",
+            "rrsParity",
+            "etag"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^pools/[0-9a-f]{64}$"
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "CONFIGURED",
+                "DECOMMISSIONING",
+                "DECOMMISSIONED",
+                "BLOCKED",
+                "UNKNOWN"
+              ]
+            },
+            "totalBytes": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            },
+            "usedBytes": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            },
+            "erasureSets": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "stripeWidth": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "standardParity": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "rrsParity": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "etag": {
+              "$ref": "#/components/schemas/Etag"
+            },
+            "decommission": {
+              "$ref": "#/components/schemas/Decommission"
+            },
+            "rebalanceProgress": {
+              "$ref": "#/components/schemas/PoolProgress"
+            }
+          }
+        },
+        "ListPoolsResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pools"
+          ],
+          "properties": {
+            "pools": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Pool"
+              }
+            },
+            "nextPageToken": {
+              "type": "string",
+              "minLength": 1
+            },
+            "snapshotEtag": {
+              "$ref": "#/components/schemas/Etag"
+            },
+            "maintenanceStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "maintenance": {
+              "$ref": "#/components/schemas/PoolMaintenance"
+            },
+            "rebalanceStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "rebalance": {
+              "$ref": "#/components/schemas/RebalanceSummary"
+            },
+            "decommissionStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            }
+          }
+        },
+        "PoolMaintenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "active",
+            "pools",
+            "etag",
+            "pendingCommit"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "poolMaintenance"
+            },
+            "active": {
+              "type": "boolean"
+            },
+            "pools": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^pools/[0-9a-f]{64}$"
+              }
+            },
+            "etag": {
+              "$ref": "#/components/schemas/Etag"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "EXPAND",
+                "DECOMMISSION"
+              ]
+            },
+            "owner": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pendingCommit": {
+              "type": "boolean"
+            }
+          }
+        },
+        "Decommission": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "pools",
+            "progress",
+            "etag"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^decommissions/[0-9a-f]{64}$"
+            },
+            "pools": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^pools/[0-9a-f]{64}$"
+              },
+              "minItems": 1
+            },
+            "progress": {
+              "$ref": "#/components/schemas/DecommissionProgress"
+            },
+            "etag": {
+              "$ref": "#/components/schemas/Etag"
+            }
+          }
+        },
+        "DecommissionProgress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "QUEUED",
+                "RUNNING",
+                "COMPLETE",
+                "FAILED",
+                "CANCELLED"
+              ]
+            },
+            "completed": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            },
+            "total": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            },
+            "lastError": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "updateTime": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "ListDecommissionsResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "decommissions"
+          ],
+          "properties": {
+            "decommissions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Decommission"
+              }
+            },
+            "nextPageToken": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "PoolProgress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pool",
+            "state"
+          ],
+          "properties": {
+            "pool": {
+              "type": "string",
+              "pattern": "^pools/(history-)?[0-9a-f]{64}$"
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "NOT_PARTICIPATING",
+                "RUNNING",
+                "STOPPING",
+                "STOPPED",
+                "FAILED",
+                "COMPLETED",
+                "UNKNOWN"
+              ]
+            },
+            "movedBytes": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,19})$"
+            },
+            "lastError": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          }
+        },
+        "RebalanceSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "pendingTerminalReload"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "NOT_STARTED",
+                "RUNNING",
+                "STOPPING",
+                "STOPPED",
+                "COMPLETED",
+                "FAILED",
+                "UNKNOWN"
+              ]
+            },
+            "pendingTerminalReload": {
+              "type": "boolean"
+            }
+          }
+        },
+        "Rebalance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "state",
+            "pools",
+            "pendingTerminalReload"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "rebalance"
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "NOT_STARTED",
+                "RUNNING",
+                "STOPPING",
+                "STOPPED",
+                "COMPLETED",
+                "FAILED",
+                "UNKNOWN"
+              ]
+            },
+            "pendingTerminalReload": {
+              "type": "boolean"
+            },
+            "pools": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/PoolProgress"
+              }
+            },
+            "poolBinding": {
+              "type": "string",
+              "enum": [
+                "CURRENT",
+                "HISTORICAL"
+              ]
+            },
+            "stopPropagation": {
+              "$ref": "#/components/schemas/StopPropagation"
+            }
+          }
+        },
+        "StopPropagation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stopFailureCount",
+            "terminalReloadFailureCount"
+          ],
+          "properties": {
+            "stopFailureCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "terminalReloadFailureCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "stopAttemptTime": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "terminalReloadAttemptTime": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
       "Account": {
         "type": "object",
         "required": ["name", "accessKey", "identityType", "credentialsSource", "status", "isOwner", "isAdmin", "memberOf", "mutable", "mfa"],

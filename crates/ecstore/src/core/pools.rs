@@ -17365,6 +17365,21 @@ impl ECStore {
         self.try_refresh_pool_status_meta().await.map(|(snapshot, _)| snapshot)
     }
 
+    /// Read the committed pool records without publishing them to workers or
+    /// latching the writer on a transient read failure. Dropping the future
+    /// releases both read guards and never starts a repair.
+    ///
+    /// # Errors
+    /// Returns an error if the metadata authority, replicas or fence cannot be verified.
+    pub async fn admin_pool_meta_read_snapshot(&self) -> Result<PoolMeta> {
+        const OPERATION: &str = "read admin pool inventory";
+        // As in capacity admission, acquire the save gate before the namespace lock.
+        let save_guard = self.pool_meta_save_gate.read().await;
+        let (guard, snapshot) = self.acquire_pool_meta_read_guard(&save_guard, OPERATION).await?;
+        ensure_pool_meta_write_fence(&guard, OPERATION)?;
+        Ok(snapshot)
+    }
+
     /// Admin-only diagnostic snapshot. A transient metadata read failure is
     /// reported as stale without publishing the fallback or relaxing any
     /// mutation/recovery path.
@@ -24720,6 +24735,28 @@ mod tests {
             }
         );
         assert_eq!(pool_diagnostic_status(&online, 0, 0, 2, 1).availability, PoolAvailability::Unknown);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn admin_pool_meta_read_snapshot_never_publishes_or_latches_on_read_failure() {
+        let (_dirs, store, _peer) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
+        let baseline = store.admin_pool_meta_read_snapshot().await.expect("committed pool inventory");
+        assert_eq!(baseline.pools.len(), 2);
+        store.pool_meta.write().await.pools[0].cmd_line = "worker-only".to_owned();
+        let observed = store.admin_pool_meta_read_snapshot().await.expect("independent inventory");
+        assert_eq!(observed.pools[0].cmd_line, baseline.pools[0].cmd_line);
+        assert_eq!(store.pool_meta.read().await.pools[0].cmd_line, "worker-only");
+
+        for set in &store.pools[1].disk_set {
+            set.disks.write().await.fill(None);
+        }
+        assert!(store.admin_pool_meta_read_snapshot().await.is_err());
+        store
+            .pool_meta_write_status()
+            .await
+            .expect("read-only failures must not latch the writer");
+        assert_eq!(store.pool_meta.read().await.pools[0].cmd_line, "worker-only");
     }
 
     #[tokio::test]

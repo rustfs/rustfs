@@ -16,6 +16,7 @@ mod target;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use crate::vector::service::by_key::{QueryByKey, QueryByKeyPage, QueryCursor, TextClause};
 use crate::{
     app::{
         RequestEnvelope,
@@ -39,6 +40,7 @@ use crate::{
     },
 };
 use admission::VerifiedVectorRequest;
+pub(crate) use admission::{QueryByKeyError, check_vector_keys, query_vectors_by_key};
 use futures::{FutureExt as _, future::BoxFuture};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 use target::RequestTarget;
@@ -47,6 +49,12 @@ use uuid::Uuid;
 pub(crate) fn s3vectors_enabled_from_env() -> bool {
     rustfs_utils::get_env_bool(rustfs_config::ENV_S3VECTORS_ENABLE, rustfs_config::DEFAULT_S3VECTORS_ENABLE)
 }
+
+pub(crate) const VECTOR_MANIFEST_LIMITS: ManifestIoLimits = ManifestIoLimits {
+    max_manifest_bytes: std::num::NonZeroU64::new(64 * 1024 * 1024).expect("positive manifest read limit"),
+    max_concurrent_reads: NonZeroUsize::new(4).expect("positive manifest concurrency"),
+};
+pub(crate) const VECTOR_WRITE_ATTEMPTS: NonZeroUsize = NonZeroUsize::new(3).expect("positive Vector write attempt limit");
 
 type Backend = EcStoreTableCatalogObjectBackend<crate::app::storage_api::bucket_usecase::ECStore>;
 type Catalog = ObjectTableCatalogStore<Backend>;
@@ -503,7 +511,7 @@ impl DefaultVectorUsecase {
             // retains `run_owned_mutation` for any already-started session object write.
             return async move {
                 let helper = authorization.audit.take().ok_or_else(unavailable)?;
-                let result = self.execute_owned_with_permit(authorization, request).await;
+                let result = self.execute_owned_with_permit(authorization, &request).await;
                 complete_audit(helper, result.as_ref().err());
                 result
             }
@@ -513,7 +521,7 @@ impl DefaultVectorUsecase {
             let owner = self.clone();
             crate::app::storage_api::vector_usecase::run_owned_mutation(async move {
                 let helper = authorization.audit.take().ok_or_else(|| OwnedExecutionError(unavailable()))?;
-                let result = owner.execute_owned_with_permit(authorization, request).await;
+                let result = owner.execute_owned_with_permit(authorization, &request).await;
                 complete_audit(helper, result.as_ref().err());
                 result.map_err(OwnedExecutionError)
             })
@@ -530,27 +538,34 @@ impl DefaultVectorUsecase {
         request: Request,
     ) -> BoxFuture<'_, Result<Response, ProtocolError>> {
         async move {
-            let (response, _permit) = self.execute_owned_with_permit(authorization, request).await?;
+            let (response, _permit) = self.execute_owned_with_permit(authorization, &request).await?;
             Ok(response)
         }
         .boxed()
     }
 
-    fn execute_owned_with_permit(
-        &self,
+    fn index_service(&self, authorization: &AuthorizedVectorRequest) -> Result<VectorService<Backend>, ProtocolError> {
+        let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?.clone();
+        Ok(VectorService::new(catalog, self.limits, self.max_write_attempts)
+            .with_numeric_proof_cache(self.numeric_proof_cache.clone())
+            .with_diagnostics(self.diagnostics.clone()))
+    }
+
+    fn execute_owned_with_permit<'a>(
+        &'a self,
         authorization: AuthorizedVectorRequest,
-        request: Request,
-    ) -> BoxFuture<'_, Result<(Response, Option<crate::vector::engine::ListVectorsPagePermit>), ProtocolError>> {
+        request: &'a Request,
+    ) -> BoxFuture<'a, Result<(Response, Option<crate::vector::engine::ListVectorsPagePermit>), ProtocolError>> {
         async move {
             let operation = request.operation();
             let result = async {
                 authorization
                     .bound
-                    .require_same(&request, authorization.resource.as_ref())
+                    .require_same(request, authorization.resource.as_ref())
                     .map_err(access_error)?;
                 match &authorization.target {
                     RequestTarget::Index { index, .. } | RequestTarget::NewIndex { index, .. } => {
-                        let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?.clone();
+                        let service = self.index_service(&authorization)?;
                         if matches!(request, Request::CreateIndex(_)) {
                             self.initialize_index_catalog(&authorization, index).await?;
                         }
@@ -559,11 +574,7 @@ impl DefaultVectorUsecase {
                             authorization: &authorization,
                             index,
                         };
-                        let execution = VectorService::new(catalog, self.limits, self.max_write_attempts)
-                            .with_numeric_proof_cache(self.numeric_proof_cache.clone())
-                            .with_diagnostics(self.diagnostics.clone())
-                            .execute_with_permit(&context)
-                            .await;
+                        let execution = service.execute_with_permit(&context).await;
                         #[cfg(test)]
                         if let Err(error) = &execution {
                             crate::vector::fault_test::observe_sdk_request_failure(
@@ -588,7 +599,7 @@ impl DefaultVectorUsecase {
                         };
                         Ok((response, permit))
                     }
-                    _ => Ok((self.execute_bucket(authorization, &request).await?, None)),
+                    _ => Ok((self.execute_bucket(authorization, request).await?, None)),
                 }
             }
             .await;

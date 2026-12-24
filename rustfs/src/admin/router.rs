@@ -1020,6 +1020,11 @@ impl<T> S3Router<T> {
         let mut disabled = methods.to_vec();
         if !cfg!(feature = "bucket-engines") {
             disabled.push("GetKvOverview".into());
+            disabled.push("VerifyKvEntryRead".into());
+        }
+        if !crate::app::vector_usecase::s3vectors_enabled_from_env() {
+            disabled.push("CheckVectorKeys".into());
+            disabled.push("QueryVectorsByKey".into());
         }
         if disabled.is_empty() {
             return Ok(());
@@ -1044,6 +1049,9 @@ impl<T> S3Router<T> {
                         .map(|(_, verb)| (path, verb))
                 })
                 .ok_or_else(|| std::io::Error::other(format!("unknown Admin v5 method {method}")))?;
+            // Gateway uses lower-case parameter identifiers. Matchit requires
+            // the original identifier, even when removing a route by template.
+            let path = path.replace("{vectorBucket}", "{vector_bucket}");
             if !self.table.remove(&verb, &format!("/rustfs/admin/v5{path}")) {
                 return Err(std::io::Error::other(format!("unregistered Admin v5 method {method}")));
             }

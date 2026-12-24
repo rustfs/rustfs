@@ -143,6 +143,106 @@ async fn populated() -> (CatalogFixture, ServiceRequestFixture) {
     (fixture, context)
 }
 
+fn key_query() -> Request {
+    let Request::QueryVectors(mut input) = query(None) else { unreachable!() };
+    input.query_vector = None;
+    Request::QueryVectors(input)
+}
+
+#[tokio::test]
+async fn query_by_key_reopens_the_current_snapshot_and_rejects_stale_continuations() {
+    use crate::vector::pagination::PaginationError;
+    let (fixture, mut context) = populated().await;
+    context.request = key_query();
+    let source = "row-000";
+    let first = index_service(&fixture)
+        .query_by_key(&context, source.into(), 1, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&first).unwrap(),
+        serde_json::json!({
+            "distanceMetric": "euclidean",
+            "matches": [{"key": source, "distance": 0.0, "metadata": {"value": 0.0}}]
+        })
+    );
+    let encoded = serde_json::to_string(&first.next.unwrap()).unwrap();
+    assert!(!encoded.contains(source));
+    let cursor: crate::vector::service::by_key::QueryCursor = serde_json::from_str(&encoded).unwrap();
+    let service = index_service(&fixture);
+    let second = service
+        .query_by_key(&context, source.into(), 500, Some(cursor.clone()))
+        .await
+        .unwrap();
+    assert!(second.next.is_none());
+    assert_eq!(second.matches.len(), 204);
+    let rows = serde_json::to_value(&second.matches).unwrap();
+    for i in 1..=204_usize {
+        assert_eq!(rows[i - 1]["key"], format!("row-{i:03}"));
+    }
+
+    for size in [0, 501, usize::MAX] {
+        assert!(matches!(service.query_by_key(&context, source.into(), size, None).await,
+            Err(VectorServiceError::Protocol(error)) if error.code() == ErrorCode::Validation));
+    }
+    let calls = context.managed_calls.load(AllocOrdering::SeqCst);
+    context.deny = true;
+    assert!(matches!(service.query_by_key(&context, source.into(), 10, Some(cursor.clone())).await,
+        Err(VectorServiceError::Protocol(error)) if error.code() == ErrorCode::AccessDenied));
+    assert_eq!(context.managed_calls.load(AllocOrdering::SeqCst), calls);
+    context.deny = false;
+    assert!(matches!(
+        service
+            .query_by_key(&context, "row-001".into(), 10, Some(cursor.clone()))
+            .await,
+        Err(VectorServiceError::Pagination(PaginationError::InvalidToken))
+    ));
+    let mut changed = context.clone();
+    changed.pagination_principal = "another-user".into();
+    assert!(matches!(
+        service.query_by_key(&changed, source.into(), 10, Some(cursor.clone())).await,
+        Err(VectorServiceError::Pagination(PaginationError::InvalidToken))
+    ));
+
+    // Even an overwrite restoring identical values advances the persisted revision.
+    context.request = put([(0, 0.0)]);
+    execute(&fixture, &context).await.unwrap();
+    context.request = key_query();
+    assert!(matches!(
+        service.query_by_key(&context, source.into(), 10, Some(cursor)).await,
+        Err(VectorServiceError::Pagination(PaginationError::InvalidToken))
+    ));
+}
+
+#[tokio::test]
+async fn query_by_key_cannot_resume_after_an_unrelated_write_or_same_name_recreation() {
+    use crate::vector::pagination::PaginationError;
+    let (fixture, mut context) = populated().await;
+    let service = index_service(&fixture);
+    for recreate in [false, true] {
+        context.request = key_query();
+        let first = service.query_by_key(&context, "row-000".into(), 10, None).await.unwrap();
+        let cursor = first.next.unwrap();
+        if recreate {
+            context.request = Request::DeleteIndex(dto::DeleteIndexInput {
+                vector_bucket_name: Some("vectors".into()),
+                index_name: Some("service-index".into()),
+                index_arn: None,
+            });
+            execute(&fixture, &context).await.unwrap();
+            execute(&fixture, &service_request(&fixture)).await.unwrap();
+        } else {
+            context.request = put([(250, 250.0)]);
+            execute(&fixture, &context).await.unwrap();
+        }
+        context.request = key_query();
+        assert!(matches!(
+            service.query_by_key(&context, "row-000".into(), 100, Some(cursor)).await,
+            Err(VectorServiceError::Pagination(PaginationError::InvalidToken))
+        ));
+    }
+}
+
 // Reuse the boxed request boundary to bound the multi-page orchestration poll frame.
 async fn execute(
     fixture: &CatalogFixture,

@@ -30,7 +30,7 @@ fn admin_v5_kv_overview_scopes_placement_and_each_optional_sample() {
         }
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
         config.console_enable = true;
-        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let edge = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
         let get = |key, query| answer(edge.clone(), signed(PATH, query, "localhost:9001", key, USER_SECRET, Signed::Header));
         v5_json(get("list-allowed", "").await, StatusCode::FORBIDDEN);
         v5_json(get("info-no-policy", "").await, StatusCode::BAD_REQUEST);
@@ -117,10 +117,15 @@ fn admin_v5_kv_overview_scopes_placement_and_each_optional_sample() {
         assert_eq!(restricted["sampleState"], "PERMISSION_DENIED");
         assert!(restricted.get("sample").is_none());
         v5_json(get("list-allowed", "includeSample=true").await, StatusCode::FORBIDDEN);
+        // Engine registration is process-wide. Exercise both methods on the same temporary drive.
+        let etag = bare["bindingEtag"].as_str().unwrap();
+        super::admin_v5_kv_verify::verify_bound_reads(slot, &bound, temp.path(), etag).await;
         if let Some(task) = registry.publish(BUCKET, Some((binding, incarnation ^ 1))) {
             task.await.unwrap();
         }
         v5_json(get("info-no-policy", "includeSample=true").await, StatusCode::SERVICE_UNAVAILABLE);
+        let verify = super::admin_v5_kv_verify::signed_verify(ROOT, "nested/entry0", etag);
+        v5_json(answer(edge.clone(), verify).await, StatusCode::SERVICE_UNAVAILABLE);
         let changed = v5_json(settings(ROOT, ROOT_SECRET, "sections=tags").await, StatusCode::OK);
         assert!(changed.get("bindingEtag").is_none());
         if let Some(task) = registry.publish(BUCKET, None) {

@@ -12,7 +12,7 @@ use rustfs_config::audit::AUDIT_ROUTE_PREFIX;
 use rustfs_config::notify::NOTIFY_ROUTE_PREFIX;
 use rustfs_config::server_config::Config;
 use rustfs_config::{DEFAULT_DELIMITER, ENABLE_KEY, ENV_PREFIX, EnableState};
-use rustfs_s3_types::{Region, S3Result, s3_error};
+use rustfs_s3_types::{Region, S3Error, S3Result, s3_error};
 use rustfs_targets::TargetDomain;
 use rustfs_targets::arn::TargetID;
 use rustfs_targets::catalog::builtin::{builtin_audit_target_admin_descriptors, builtin_notify_target_admin_descriptors};
@@ -33,6 +33,32 @@ pub(super) struct Target {
     source: &'static str,
     #[serde(rename = "lastError", skip_serializing_if = "Option::is_none")]
     last_error: Option<Finding>,
+}
+
+#[derive(Serialize)]
+pub(super) struct TargetChoice {
+    name: String,
+    arn: String,
+    selectable: bool,
+}
+
+impl TryFrom<Target> for TargetChoice {
+    type Error = S3Error;
+
+    fn try_from(target: Target) -> S3Result<Self> {
+        if !target.enabled || target.state != "ONLINE" || target.last_error.is_some() {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        let arn = target
+            .arn
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        Ok(Self {
+            name: target.name,
+            arn,
+            selectable: true,
+        })
+    }
 }
 
 // Never serialize a KVS or a provider-specific descriptor. No provider setting
@@ -212,6 +238,27 @@ fn project(
 }
 
 #[cfg(test)]
+pub(super) fn synthetic_online_directory(count: usize) -> BTreeMap<String, Target> {
+    (0..count)
+        .map(|i| {
+            let id = format!("target-{i:03}");
+            let key = format!("webhook:{id}");
+            let target = Target {
+                name: format!("notificationTargets/{key}"),
+                arn: Some(TargetID::new(id, "webhook".to_owned()).to_arn("eu-west-2").to_string()),
+                kind: "webhook",
+                settings: Settings {},
+                state: "ONLINE",
+                enabled: true,
+                source: "CONFIG",
+                last_error: None,
+            };
+            (key, target)
+        })
+        .collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
@@ -336,6 +383,22 @@ mod tests {
             };
             assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
         }
+    }
+
+    #[test]
+    fn configured_notification_rows_are_never_selectable_without_online_evidence() {
+        let mut config = Config::new();
+        for (id, flag) in [("enabled", "on"), ("disabled", "off"), ("invalid", "invalid")] {
+            add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, id, flag);
+        }
+        let targets = project(notifications(false), config, []).unwrap();
+        assert_eq!(targets.len(), 3);
+        for row in targets.into_values() {
+            assert!(TargetChoice::try_from(row).is_err());
+        }
+        let mut missing = synthetic_online_directory(1).pop_first().unwrap().1;
+        missing.arn = None;
+        assert!(TargetChoice::try_from(missing).is_err());
     }
 
     #[test]

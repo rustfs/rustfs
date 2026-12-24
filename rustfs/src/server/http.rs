@@ -2829,11 +2829,8 @@ async fn start_http_server_inner(
             region: config.region.clone(),
             body_read_timeout: http_request_body_read_timeout,
         },
-        crate::vector::lance::ManifestIoLimits {
-            max_manifest_bytes: std::num::NonZeroU64::new(64 * 1024 * 1024).expect("positive manifest read limit"),
-            max_concurrent_reads: std::num::NonZeroUsize::new(4).expect("positive manifest concurrency"),
-        },
-        std::num::NonZeroUsize::new(3).expect("positive Vector write attempt limit"),
+        crate::app::vector_usecase::VECTOR_MANIFEST_LIMITS,
+        crate::app::vector_usecase::VECTOR_WRITE_ATTEMPTS,
     );
     let s3_service = super::vector::VectorDispatch::new(s3_service, vector_service);
     let tables_service = super::s3tables::assemble(super::s3tables::TablesAssembly {
@@ -5766,10 +5763,16 @@ mod tests {
         #[cfg(feature = "bucket-engines")]
         #[path = "../admin_v5_kv.rs"]
         mod admin_v5_kv;
+        #[path = "../admin_v5_kv_verify.rs"]
+        mod admin_v5_kv_verify;
+        #[path = "../admin_v5_notifications.rs"]
+        mod admin_v5_notifications;
         #[path = "../admin_v5_permissions.rs"]
         mod admin_v5_permissions;
         #[path = "../admin_v5_policies.rs"]
         mod admin_v5_policies;
+        #[path = "../admin_v5_pools.rs"]
+        mod admin_v5_pools;
         #[path = "../admin_v5_providers.rs"]
         mod admin_v5_providers;
         #[path = "../admin_v5_quota_stats.rs"]
@@ -5790,6 +5793,10 @@ mod tests {
         mod admin_v5_user_detail;
         #[path = "../admin_v5_users.rs"]
         mod admin_v5_users;
+        #[path = "../admin_v5_vector_keys.rs"]
+        mod admin_v5_vector_keys;
+        #[path = "../admin_v5_vector_query.rs"]
+        mod admin_v5_vector_query;
         #[path = "../admin_v5_versions.rs"]
         mod admin_v5_versions;
         #[path = "control_plane_tests.rs"]

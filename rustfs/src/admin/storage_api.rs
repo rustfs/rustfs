@@ -155,7 +155,6 @@ pub(crate) type Endpoint = ecstore_disk::endpoint::Endpoint;
 pub(crate) type Endpoints = ecstore_layout::Endpoints;
 #[cfg(test)]
 pub(crate) type PoolEndpoints = ecstore_layout::PoolEndpoints;
-#[cfg(test)]
 pub(crate) type RebalStatus = ecstore_rebalance::RebalStatus;
 #[cfg(test)]
 pub(crate) type RebalanceCleanupWarningEntry = ecstore_rebalance::RebalanceCleanupWarningEntry;
@@ -1154,12 +1153,12 @@ pub(crate) mod rebalance {
     #[cfg(test)]
     pub(crate) use super::RebalSaveOpt;
     pub(crate) use super::{
-        DiskStat, RebalanceCleanupWarnings, RebalanceMeta, RebalanceStats, RebalanceStopPropagationRecord,
+        DiskStat, RebalStatus, RebalanceCleanupWarnings, RebalanceMeta, RebalanceStats, RebalanceStopPropagationRecord,
         decode_rebalance_stop_propagation_record,
     };
 
     #[cfg(test)]
-    pub(crate) use super::{RebalStatus, RebalanceCleanupWarningEntry, RebalanceInfo, encode_rebalance_stop_propagation_record};
+    pub(crate) use super::{RebalanceCleanupWarningEntry, RebalanceInfo, encode_rebalance_stop_propagation_record};
 }
 
 pub(crate) mod runtime {

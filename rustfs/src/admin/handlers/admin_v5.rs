@@ -7,6 +7,7 @@ use super::{
     account::{GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
+    bucket_notifications_v5::GetBucketNotificationsV5Handler,
     bucket_settings_v5::GetBucketSettingsV5Handler,
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
@@ -15,16 +16,20 @@ use super::{
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     inspection_v5::InspectObjectV5Handler,
     kv_overview::GetKvOverviewV5Handler,
+    kv_verify_v5::VerifyKvEntryReadV5Handler,
     module_switch::GetModuleSwitchesV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
+    pools_v5::PoolRead,
     quota::{GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     storage_units::GetStorageUnitsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     usage_v5::GetDataUsageV5Handler,
     users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler},
+    vector_keys_v5::CheckVectorKeysV5Handler,
+    vector_query_v5::QueryVectorsByKeyV5Handler,
 };
 use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -95,6 +100,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetKvOverviewV5Handler),
     )?;
     router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/kvEntries:verifyRead",
+        AdminOperation(&VerifyKvEntryReadV5Handler),
+    )?;
+    router.insert(
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/quotaStats",
         AdminOperation(&GetBucketQuotaStatsV5Handler),
@@ -106,6 +116,19 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/releaseInfo", AdminOperation(&GetReleaseInfoV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/cluster", AdminOperation(&GetClusterV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/pools", AdminOperation(&PoolRead::ListPools))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/pools/{pool}", AdminOperation(&PoolRead::GetPool))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/poolMaintenance",
+        AdminOperation(&PoolRead::GetPoolMaintenance),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/decommissions",
+        AdminOperation(&PoolRead::ListDecommissions),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/rebalance", AdminOperation(&PoolRead::GetRebalance))?;
     router.insert(Method::GET, "/rustfs/admin/v5/storage", AdminOperation(&GetStorageV5Handler))?;
     router.insert(
         Method::GET,
@@ -130,6 +153,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetBucketSettingsV5Handler),
     )?;
     router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/notifications",
+        AdminOperation(&GetBucketNotificationsV5Handler),
+    )?;
+    router.insert(
         Method::POST,
         "/rustfs/admin/v5/buckets/{bucket}/objectVersions:search",
         AdminOperation(&SearchObjectVersionsV5Handler),
@@ -138,6 +166,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/buckets/{bucket}/objects:inspect",
         AdminOperation(&InspectObjectV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys",
+        AdminOperation(&CheckVectorKeysV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey",
+        AdminOperation(&QueryVectorsByKeyV5Handler),
     )
 }
 
@@ -146,6 +184,14 @@ struct GetApiCapabilitiesHandler;
 /// The edge verifies the signed payload before dispatch. Read-only POST
 /// methods accept a single, bounded JSON object and no query overrides.
 pub(super) async fn read_json_body<T: serde::de::DeserializeOwned>(req: &mut AdminRequest) -> S3Result<T> {
+    let limit = match req.uri().path() {
+        "/rustfs/admin/v5/account:checkPermissions" => super::account_permissions::MAX_BODY_SIZE,
+        _ => 16 * 1024,
+    };
+    read_limited_json_body(req, limit).await
+}
+
+pub(super) async fn read_limited_json_body<T: serde::de::DeserializeOwned>(req: &mut AdminRequest, limit: usize) -> S3Result<T> {
     let mut types = req.headers().get_all(header::CONTENT_TYPE).iter();
     let media_type = types.next().and_then(|value| value.to_str().ok()).unwrap_or_default();
     let mut parts = media_type.split(';').map(str::trim);
@@ -160,10 +206,6 @@ pub(super) async fn read_json_body<T: serde::de::DeserializeOwned>(req: &mut Adm
     {
         return Err(s3_error!(InvalidRequest));
     }
-    let limit = match req.uri().path() {
-        "/rustfs/admin/v5/account:checkPermissions" => super::account_permissions::MAX_BODY_SIZE,
-        _ => 16 * 1024,
-    };
     let body = req
         .take_body()
         .store_all_limited(limit)
@@ -214,6 +256,15 @@ fn error_details(code: StatusCode, status: &str, reason: &str, message: &str) ->
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::CONFLICT && error.code().as_str() == "KvBindingChanged" {
+        let body = error_details(
+            status,
+            "ABORTED",
+            "KV_BINDING_CHANGED",
+            "The KV binding changed. Refresh the bucket before verifying.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::BAD_REQUEST && error.code().as_str() == "InvalidPageToken" {
         let body = error_details(status, "INVALID_ARGUMENT", "INVALID_PAGE_TOKEN", "The page token is invalid.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -286,10 +337,16 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "ListAuditTargets",
         "ListNotificationTargets",
         "GetKvOverview",
+        "VerifyKvEntryRead",
         "GetBucketQuotaStats",
         "GetRuntimeCapabilities",
         "GetReleaseInfo",
         "GetCluster",
+        "ListPools",
+        "GetPool",
+        "GetPoolMaintenance",
+        "ListDecommissions",
+        "GetRebalance",
         "GetStorage",
         "GetClusterSnapshot",
         "GetDataUsage",
@@ -297,15 +354,18 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "ListBucketSummaries",
         "ListObjectEntries",
         "GetBucketSettings",
+        "GetBucketNotifications",
         "SearchObjectVersions",
         "InspectObject",
+        "CheckVectorKeys",
+        "QueryVectorsByKey",
     ];
     let supports_section = ["GetCluster", "GetStorage", "GetDataUsage"]
         .iter()
         .any(|name| !disabled.iter().any(|disabled| disabled == name));
     let enabled: Vec<_> = methods
         .into_iter()
-        .filter(|name| *name != "GetKvOverview" || cfg!(feature = "bucket-engines"))
+        .filter(|name| !matches!(*name, "GetKvOverview" | "VerifyKvEntryRead") || cfg!(feature = "bucket-engines"))
         .filter(|name| *name != "GetClusterSnapshot" || supports_section)
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
         .collect();
@@ -321,6 +381,9 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     }
     if enabled.contains(&"ListNotificationTargets") {
         views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN"]}));
+    }
+    if enabled.contains(&"ListPools") {
+        views.push(json!({"method": "ListPools", "views": ["BASIC", "OPERATIONS"]}));
     }
     if enabled.contains(&"GetAccountUsage") {
         views.push(json!({"method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot"]}));
@@ -427,6 +490,7 @@ mod tests {
         assert_eq!(declared.len(), paths.len());
         if !cfg!(feature = "bucket-engines") {
             assert!(declared.remove("GetKvOverview"));
+            assert!(declared.remove("VerifyKvEntryRead"));
         }
         assert_eq!(declared.len(), methods.len());
         assert_eq!(declared, methods.iter().map(|method| method.as_str().unwrap()).collect());

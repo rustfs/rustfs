@@ -7,6 +7,7 @@ mod compat_harness;
 mod delete_bucket;
 mod http_socket;
 mod index_metadata;
+mod key_check;
 mod list_indexes_prefix;
 mod observability_acceptance;
 mod request_context;

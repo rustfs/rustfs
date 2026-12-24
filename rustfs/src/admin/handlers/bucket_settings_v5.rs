@@ -60,7 +60,7 @@ fn sections(query: Option<&str>) -> S3Result<Vec<Section>> {
     Ok(selected)
 }
 
-async fn iam_access(req: &AdminRequest, bucket: &str, actions: Vec<Action>) -> S3Result<()> {
+pub(super) async fn iam_access(req: &AdminRequest, bucket: &str, actions: Vec<Action>) -> S3Result<()> {
     let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
     let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
     authorize_authenticated_admin_envelope_with_context_and_scope(

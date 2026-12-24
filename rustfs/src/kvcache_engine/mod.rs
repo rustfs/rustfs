@@ -22,6 +22,7 @@ mod batch;
 mod config;
 #[cfg(all(feature = "nixl", target_os = "linux"))]
 mod rdma;
+mod verification;
 mod wire;
 
 use std::collections::HashMap;
@@ -35,7 +36,7 @@ use rustfs_bucket_engine::{
     BucketContext, BucketEngine, BucketEngineBinding, BucketFeature, ByteRange, CustomOperationSpec, CustomRequest,
     CustomResponse, EngineCapabilities, EngineDescriptor, EngineError, EngineName, EngineObject, EngineObjectInfo,
     EngineObjectOperation, EngineResult, ListPage, ListPageBuilder, ListQuery, NodeEnvironment, ObjectWriteMeta, OperationAction,
-    OperationName, RdmaTransfer,
+    OperationName, RdmaTransfer, ReadVerification,
 };
 use rustfs_kvcache::{EntryInfo, KvError, KvStore, ListItem, PutOutcome, StatvfsFs};
 use tokio_util::sync::CancellationToken;
@@ -175,6 +176,8 @@ struct Grouped {
 struct BucketStore {
     store: Arc<KvStore>,
     maintenance: CancellationToken,
+    // Pin a specific binding across a verification, including reconfiguration in place.
+    context: RwLock<Arc<BucketContext>>,
 }
 
 impl Drop for BucketStore {
@@ -193,6 +196,7 @@ pub struct KvCacheEngine {
     descriptor: EngineDescriptor,
     environment: Arc<NodeEnvironment>,
     buckets: RwLock<HashMap<u128, Arc<BucketStore>>>,
+    verification_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl KvCacheEngine {
@@ -225,6 +229,7 @@ impl KvCacheEngine {
             },
             environment,
             buckets: RwLock::new(HashMap::new()),
+            verification_slots: Arc::new(tokio::sync::Semaphore::new(verification::MAX_CONCURRENT_READS)),
         }
     }
 
@@ -666,16 +671,28 @@ impl BucketEngine for KvCacheEngine {
             .map_err(store_error)?;
         let store = Arc::new(store);
         let maintenance = self.spawn_maintenance(bucket, Arc::clone(&store), &config);
-        self.buckets
-            .write()
-            .insert(bucket.incarnation, Arc::new(BucketStore { store, maintenance }));
+        self.buckets.write().insert(
+            bucket.incarnation,
+            Arc::new(BucketStore {
+                store,
+                maintenance,
+                context: RwLock::new(Arc::new(bucket.clone())),
+            }),
+        );
         Ok(())
     }
 
-    async fn reconfigure(&self, bucket: &BucketContext, _previous: &BucketEngineBinding) -> EngineResult<()> {
+    async fn reconfigure(&self, bucket: &BucketContext, previous: &BucketEngineBinding) -> EngineResult<()> {
         // Capacity settings take effect on the next attach; segment layout
         // changes apply to new segments only.
-        KvCacheConfig::from_binding(&bucket.binding).map(|_| ())
+        KvCacheConfig::from_binding(&bucket.binding)?;
+        let state = self.bucket(bucket)?;
+        let mut current = state.context.write();
+        if current.bucket != bucket.bucket || &current.binding != previous || previous.engine != bucket.binding.engine {
+            return Err(EngineError::Unavailable("kv-cache binding changed".into()));
+        }
+        *current = Arc::new(bucket.clone());
+        Ok(())
     }
 
     async fn detach(&self, bucket: &BucketContext) -> EngineResult<()> {
@@ -773,6 +790,10 @@ impl BucketEngine for KvCacheEngine {
             body,
             rdma_bytes: None,
         })
+    }
+
+    async fn verify_object_read(&self, bucket: &BucketContext, key: &str) -> EngineResult<ReadVerification> {
+        self.verify_read(bucket, key).await
     }
 
     async fn head_object(&self, bucket: &BucketContext, key: &str) -> EngineResult<EngineObjectInfo> {
@@ -921,6 +942,7 @@ impl BucketEngine for KvCacheEngine {
 
     async fn handle_peer_call(&self, bucket: &BucketContext, operation: &OperationName, body: Bytes) -> EngineResult<Bytes> {
         match operation.as_str() {
+            wire::PEER_VERIFY_READ => self.verify_peer_read(bucket, body).await,
             PEER_CONTAINS => {
                 let (request, _): (PeerKeys, Bytes) = wire::decode(body)?;
                 let keys: Vec<&str> = request.keys.iter().map(String::as_str).collect();
@@ -1068,7 +1090,7 @@ mod tests {
     use rustfs_bucket_engine::{NodeTargets, PlacementView};
     use std::path::Path;
 
-    fn environment(root: &Path, nodes: &[&str]) -> Arc<NodeEnvironment> {
+    pub(super) fn environment(root: &Path, nodes: &[&str]) -> Arc<NodeEnvironment> {
         let drives = (0..2).map(|i| root.join(format!("d{i}"))).collect();
         let view = PlacementView::from_nodes(
             nodes
@@ -1083,7 +1105,7 @@ mod tests {
         Arc::new(NodeEnvironment::new(nodes[0].to_owned(), drives, view))
     }
 
-    fn bucket(config: serde_json::Value) -> BucketContext {
+    pub(super) fn bucket(config: serde_json::Value) -> BucketContext {
         BucketContext {
             bucket: "kv".to_owned(),
             incarnation: 7,
@@ -1095,12 +1117,12 @@ mod tests {
         }
     }
 
-    fn small_segments() -> serde_json::Value {
+    pub(super) fn small_segments() -> serde_json::Value {
         // Buffered I/O: test temp directories may not support O_DIRECT.
         serde_json::json!({ "segment_mib": 16, "direct_io": false, "spare_segments": 0 })
     }
 
-    fn key_owned_by(engine: &KvCacheEngine, local: bool) -> String {
+    pub(super) fn key_owned_by(engine: &KvCacheEngine, local: bool) -> String {
         (0..10_000)
             .map(|i| format!("hicache/{i:08x}"))
             .find(|key| matches!(engine.owner(key), Ok(Owner::Local(_))) == local)
@@ -1186,7 +1208,7 @@ mod tests {
         assert!(engine.holds_data(&bucket).await.expect("holds data"));
     }
 
-    fn custom(name: &str, body: Bytes) -> CustomRequest {
+    pub(super) fn custom(name: &str, body: Bytes) -> CustomRequest {
         CustomRequest {
             operation: OperationName::new(name).expect("valid operation name"),
             body,

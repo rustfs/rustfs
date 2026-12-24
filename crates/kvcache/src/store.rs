@@ -575,6 +575,33 @@ impl KvStore {
         }
     }
 
+    /// Verify the indexed entry on disk, returning its exact length or a confirmed miss.
+    /// Unlike a cache GET, verification never evicts or hides a damaged entry.
+    ///
+    /// # Errors
+    /// Fails on an invalid key, an over-budget read, cancellation, I/O or corrupted data.
+    pub fn verify_read(&self, key: &str, max_bytes: u64, cancelled: impl Fn() -> bool) -> KvResult<Option<u64>> {
+        check_key(key)?;
+        let Some(location) = self.locate(key) else {
+            return Ok(None);
+        };
+        if location.value_len > max_bytes {
+            return Err(KvError::ValueTooLarge {
+                len: location.value_len,
+                segment_bytes: max_bytes,
+            });
+        }
+        let expected = crate::format::EntryMeta {
+            key: key.to_owned(),
+            value_len: location.value_len,
+            value_crc: location.value_crc,
+            write_time_ms: location.write_time_ms,
+            tombstone: false,
+        };
+        location.segment.verify_entry(location.offset, &expected, cancelled)?;
+        Ok(Some(location.value_len))
+    }
+
     fn forget(&self, key: &str, location: &Location) {
         let mut shard = self.index[shard_of(key)].write();
         if shard
@@ -925,6 +952,51 @@ mod tests {
     }
 
     #[test]
+    fn verify_read_is_bounded_cancellable_and_checks_the_final_partial_block() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, _) = open(&drives(root.path(), 1));
+        assert_eq!(store.verify_read("absent", 1, || false).unwrap(), None);
+        assert!(store.verify_read("", 0, || false).is_err());
+        store.put(0, "empty", b"", 1).unwrap();
+        assert_eq!(store.verify_read("empty", 0, || false).unwrap(), Some(0));
+        let key = "nested/数据 +%";
+        let len = 2 * 65536 + 7;
+        store.put(0, key, &value(8, len), 2).unwrap();
+        assert!(matches!(
+            store.verify_read(key, len as u64 - 1, || false),
+            Err(KvError::ValueTooLarge { .. })
+        ));
+        let checks = std::cell::Cell::new(0);
+        let cancelled = store.verify_read(key, len as u64, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        });
+        assert!(matches!(cancelled, Err(KvError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted));
+        assert_eq!(store.verify_read(key, len as u64, || false).unwrap(), Some(len as u64));
+        let location = store.locate(key).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(location.segment.path()).unwrap();
+        file.set_len(location.offset + crate::BLOCK_SIZE as u64 + len as u64 - 1)
+            .unwrap();
+        assert!(matches!(
+            store.verify_read(key, len as u64, || false),
+            Err(KvError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        assert!(store.contains(key));
+    }
+
+    #[test]
+    fn verify_read_rejects_a_damaged_empty_value_header() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, _) = open(&drives(root.path(), 1));
+        store.put(0, "empty", b"", 1).unwrap();
+        let location = store.locate("empty").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(location.segment.path()).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, b"!", location.offset).unwrap();
+        assert!(matches!(store.verify_read("empty", 0, || false), Err(KvError::Corrupt(_))));
+        assert!(store.contains("empty"));
+    }
+
+    #[test]
     fn a_corrupt_value_becomes_a_miss_and_leaves_the_index() {
         let root = tempfile::tempdir().expect("tempdir");
         let (store, _) = open(&drives(root.path(), 1));
@@ -936,6 +1008,10 @@ mod tests {
             .expect("open");
         std::os::unix::fs::FileExt::write_all_at(&file, &[0x11], location.offset + 4096 + 777).expect("flip");
 
+        for _ in 0..2 {
+            assert!(matches!(store.verify_read("k", 20_000, || false), Err(KvError::ChecksumMismatch)));
+            assert!(store.contains("k"));
+        }
         assert!(store.get("k").expect("get").is_none());
         assert!(!store.contains("k"));
     }
