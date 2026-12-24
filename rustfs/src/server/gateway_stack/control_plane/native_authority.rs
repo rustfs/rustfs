@@ -100,6 +100,7 @@ pub(super) async fn authorize(
             | ops::post_v5_access_keys_search::NAME
             | ops::post_v5_account_begin_mfa_challenge::NAME
             | ops::post_v5_account_check_permissions::NAME
+            | ops::post_v5_buckets_by_bucket_backfill_cancel::NAME
             | ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_save_rule::NAME
@@ -379,6 +380,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_buckets_by_bucket_settings::NAME => Some(ops::get_v5_buckets_by_bucket_settings::AUTH),
         ops::patch_v5_buckets_by_bucket_quota::NAME => Some(ops::patch_v5_buckets_by_bucket_quota::AUTH),
         ops::patch_v5_buckets_by_bucket_settings::NAME => Some(ops::patch_v5_buckets_by_bucket_settings::AUTH),
+        ops::post_v5_buckets_by_bucket_backfill_cancel::NAME => Some(ops::post_v5_buckets_by_bucket_backfill_cancel::AUTH),
         ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME => {
             Some(ops::post_v5_buckets_by_bucket_kv_entries_verify_read::AUTH)
         }
@@ -767,6 +769,21 @@ mod tests {
             request.action = "admin:SetBucketOnDemandMigration";
             assert!(permission(&request).is_err());
         }
+    }
+
+    #[test]
+    fn v5_backfill_cancel_requires_the_existing_global_write_action_and_bound_bucket() {
+        use ops::post_v5_buckets_by_bucket_backfill_cancel as cancel;
+        let bucket = BucketName::new("photos").unwrap();
+        let other = BucketName::new("different").unwrap();
+        let mut request = route(cancel::NAME, cancel::AUTH, Some(&bucket));
+        assert_eq!(cancel::AUTH.actions(), &["admin:SetBucketOnDemandMigration"]);
+        assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
+        request.route_bucket = Some(&other);
+        assert!(permission(&request).is_err());
+        request.route_bucket = Some(&bucket);
+        request.action = "admin:GetBucketOnDemandMigration";
+        assert!(permission(&request).is_err());
     }
 
     #[test]

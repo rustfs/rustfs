@@ -142,6 +142,7 @@ native_routes!(
     post_v5_access_keys_search::PostV5AccessKeysSearch,
     post_v5_account_begin_mfa_challenge::PostV5AccountBeginMfaChallenge,
     post_v5_account_check_permissions::PostV5AccountCheckPermissions,
+    post_v5_buckets_by_bucket_backfill_cancel::PostV5BucketsByBucketBackfillCancel,
     post_v5_buckets_by_bucket_kv_entries_verify_read::PostV5BucketsByBucketKvEntriesVerifyRead,
     post_v5_buckets_by_bucket_lifecycle_remove_rule::PostV5BucketsByBucketLifecycleRemoveRule,
     post_v5_buckets_by_bucket_lifecycle_save_rule::PostV5BucketsByBucketLifecycleSaveRule,

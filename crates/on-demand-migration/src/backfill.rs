@@ -2134,13 +2134,13 @@ mod tests {
         node: &str,
         bucket: &str,
         context: Arc<MockContext>,
-    ) -> ((), Arc<dyn BackfillStorage>, Arc<BackfillRunner>) {
+    ) -> (Arc<MockBackfillStorage>, Arc<dyn BackfillStorage>, Arc<BackfillRunner>) {
         let store = MockBackfillStorage::new();
         let incarnation = store.create_bucket(bucket);
         *context.incarnation_id.lock() = Some(incarnation);
-        let store: Arc<dyn BackfillStorage> = store;
-        let runner = runner_on(node, bucket, context, Arc::clone(&store));
-        ((), store, runner)
+        let storage: Arc<dyn BackfillStorage> = store.clone();
+        let runner = runner_on(node, bucket, context, Arc::clone(&storage));
+        (store, storage, runner)
     }
 
     fn runner_on(node: &str, bucket: &str, context: Arc<MockContext>, store: Arc<dyn BackfillStorage>) -> Arc<BackfillRunner> {
@@ -2152,7 +2152,7 @@ mod tests {
     async fn full_backfill_lists_pages_and_counts_every_key() {
         let bucket = "backfill-full";
         let context = MockContext::new(2500, 1000);
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
 
         let started = runner.start(bucket, BackfillRequest::default()).await.expect("start");
         assert_eq!(started.state, BackfillState::Running);
@@ -2179,7 +2179,7 @@ mod tests {
     async fn dry_run_lists_without_enqueueing_and_prefix_scopes_the_listing() {
         let bucket = "backfill-dry";
         let context = MockContext::new(300, 1000);
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         runner
             .start(
                 bucket,
@@ -2229,7 +2229,7 @@ mod tests {
                 source_etag: Some("etag-2".to_string()),
             },
         );
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
 
         runner.start(bucket, BackfillRequest::default()).await.expect("start");
         runner.wait_until_idle(bucket).await;
@@ -2274,7 +2274,7 @@ mod tests {
             .expect("unshared")
             .fail_keys
             .insert("k/00002".to_string());
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         runner.start(bucket, BackfillRequest::default()).await.expect("start");
         runner.wait_until_idle(bucket).await;
         let cp = read_checkpoint(store.as_ref(), bucket)
@@ -2301,7 +2301,7 @@ mod tests {
             ctx.auto_complete = AtomicBool::new(false);
             ctx.fail_keys.insert("k/00000".to_string());
         }
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         runner.start(bucket, BackfillRequest::default()).await.expect("start");
         tokio::time::timeout(Duration::from_secs(10), async {
             while context.pending.lock().is_empty() {
@@ -2335,7 +2335,7 @@ mod tests {
         let bucket = "backfill-list-error";
         let context = MockContext::new(5, 1000);
         *context.list_error.lock() = Some(SourceError::AccessDenied);
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         runner.start(bucket, BackfillRequest::default()).await.expect("start");
         runner.wait_until_idle(bucket).await;
         let cp = read_checkpoint(store.as_ref(), bucket)
@@ -2356,7 +2356,7 @@ mod tests {
             ctx.queue_capacity = 2;
             ctx.auto_complete = AtomicBool::new(false);
         }
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         runner.start(bucket, BackfillRequest::default()).await.expect("start");
 
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2385,7 +2385,7 @@ mod tests {
             ctx.queue_capacity = 3;
             ctx.auto_complete = AtomicBool::new(false);
         }
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         let first = runner.start(bucket, BackfillRequest::default()).await.expect("start");
         tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -2429,7 +2429,7 @@ mod tests {
             ctx.queue_capacity = 2;
             ctx.auto_complete = AtomicBool::new(false);
         }
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         runner.start(bucket, BackfillRequest::default()).await.expect("start");
         tokio::time::sleep(Duration::from_millis(200)).await;
         context.cancel.cancel();
@@ -2452,7 +2452,7 @@ mod tests {
             ctx.queue_capacity = 1;
             ctx.auto_complete = AtomicBool::new(false);
         }
-        let (_dirs, store, runner_a) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner_a) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         let runner_b = runner_on("node-b", bucket, Arc::clone(&context), Arc::clone(&store));
 
         let (a, b) = tokio::join!(
@@ -2476,7 +2476,7 @@ mod tests {
     async fn recovery_takes_over_an_expired_lease_and_resumes_from_the_cursor() {
         let bucket = "backfill-takeover";
         let context = MockContext::new(2500, 1000);
-        let (_dirs, store, runner) = runner_with("node-b", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-b", bucket, Arc::clone(&context)).await;
 
         // A crashed node-a left a running checkpoint: one page done, lease expired.
         let now = OffsetDateTime::now_utc();
@@ -2551,7 +2551,7 @@ mod tests {
             ctx.auto_complete = AtomicBool::new(false);
             ctx.fail_keys.insert("k/00004".to_string());
         }
-        let (_dirs, store, runner) = runner_with("node-b", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-b", bucket, Arc::clone(&context)).await;
         let crashed_at = OffsetDateTime::now_utc() - Duration::from_secs(300);
         let mut crashed = BackfillCheckpoint::new(&BackfillRequest::default(), ts(1_700_000_000), "node-a", crashed_at);
         crashed.continuation_token = Some("2".to_string());
@@ -2608,7 +2608,7 @@ mod tests {
     async fn recovery_cancels_a_job_whose_config_changed_and_reclaims_own_node_jobs() {
         let bucket = "backfill-recovery-config";
         let context = MockContext::new(10, 1000);
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         let now = OffsetDateTime::now_utc();
 
         // Same node name, unexpired lease: only a restart can produce this.
@@ -2660,7 +2660,7 @@ mod tests {
             ctx.queue_capacity = 4;
             ctx.auto_complete = AtomicBool::new(false);
         }
-        let (_dirs, store, owner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, owner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         let other = runner_on("node-b", bucket, Arc::clone(&context), Arc::clone(&store));
         owner.start(bucket, BackfillRequest::default()).await.expect("start");
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2756,7 +2756,7 @@ mod tests {
     async fn cancel_transitions_paused_backfill_checkpoint_to_cancelled() {
         let bucket = "backfill-cancel-paused";
         let context = MockContext::new(5, 1000);
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (_, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         let mut paused = BackfillCheckpoint::new(&BackfillRequest::default(), ts(1_700_000_000), "node-a", ts(1_700_000_000));
         paused.state = BackfillState::Paused;
         write_checkpoint(&store, bucket, context.incarnation_id(), &paused, None)
@@ -2780,7 +2780,7 @@ mod tests {
     async fn cancel_run_leaves_a_replacement_checkpoint_untouched() {
         let bucket = "backfill-cancel-run";
         let context = MockContext::new(5, 1000);
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (mock, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         let incarnation = context.incarnation_id();
         let config_at = ts(1_700_000_000);
         let mut original = BackfillCheckpoint::new(&BackfillRequest::default(), config_at, "node-b", config_at);
@@ -2801,8 +2801,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        store
-            .state
+        mock.state
             .config_revisions
             .lock()
             .insert(bucket.to_string(), ts(1_700_000_001));
@@ -2810,7 +2809,7 @@ mod tests {
             runner.cancel_run(bucket, incarnation, original.job_id, config_at).await,
             Err(BackfillError::Conflict(_))
         ));
-        store.state.config_revisions.lock().insert(bucket.to_string(), config_at);
+        mock.state.config_revisions.lock().insert(bucket.to_string(), config_at);
         assert_eq!(
             runner
                 .status(bucket)
@@ -2861,7 +2860,7 @@ mod tests {
         let mut context = MockContext::new(50, 1000);
         let mock = Arc::get_mut(&mut context).expect("unshared");
         mock.auto_complete.store(false, Ordering::SeqCst);
-        let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
+        let (mock_store, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         let active = runner
             .start(bucket, BackfillRequest::default())
             .await
@@ -2874,7 +2873,7 @@ mod tests {
                 .await,
             Err(BackfillError::NotFound(_))
         ));
-        store.set_fail_writes(true);
+        mock_store.set_fail_writes(true);
         assert!(
             runner
                 .cancel_run(bucket, incarnation, active.job_id, active.config_updated_at)
@@ -2884,7 +2883,7 @@ mod tests {
         );
         assert!(!handle.cancel.is_cancelled(), "failed cancellations must leave the job running");
 
-        store.set_fail_writes(false);
+        mock_store.set_fail_writes(false);
         let cancelled = runner
             .cancel_run(bucket, incarnation, active.job_id, active.config_updated_at)
             .await
