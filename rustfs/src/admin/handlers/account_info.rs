@@ -128,6 +128,38 @@ async fn bucket_action_allowed(
     .unwrap_or(false)
 }
 
+/// AccountInfo has one boolean write summary per bucket, so it reports whether
+/// the principal may write at least one object in the bucket, including a
+/// prefix-scoped `s3:PutObject` grant; exact object authorization still runs on
+/// every write.
+async fn bucket_write_potential(
+    iam: &IamSys<ObjectStore>,
+    cred: &Credentials,
+    conditions: &HashMap<String, Vec<String>>,
+    owner: bool,
+    bucket: &str,
+    resource_policy: Option<&BucketPolicy>,
+) -> bool {
+    let default_claims = HashMap::new();
+    let claims = cred.claims.as_ref().unwrap_or(&default_claims);
+    iam.is_allowed_potential_with_resource_policy(
+        &Args {
+            account: &cred.access_key,
+            groups: &cred.groups,
+            action: Action::S3Action(S3Action::PutObjectAction),
+            bucket,
+            conditions,
+            is_owner: owner,
+            object: "",
+            claims,
+            deny_only: false,
+        },
+        resource_policy,
+    )
+    .await
+    .unwrap_or(false)
+}
+
 fn apply_usage_to_bucket_access_info(bucket_info: &mut rustfs_madmin::BucketAccessInfo, usage: Option<&BucketUsageInfo>) {
     // No snapshot coverage for this bucket: leave the stats absent so clients
     // render "unknown" instead of confirmed zeros (rustfs/backlog#1306).
@@ -346,7 +378,9 @@ impl Operation for AccountInfoHandler {
                         resource_policy.as_ref(),
                         S3Action::PutObjectAction,
                     )
-                    .await;
+                    .await
+                        || bucket_write_potential(&iam_clone, &cred_clone, &conditions, owner, &name, resource_policy.as_ref())
+                            .await;
 
                     resolve_bucket_access(can_list_bucket, can_get_bucket_location, can_put_object)
                 }
@@ -1201,6 +1235,102 @@ mod tests {
                 bucket_action_allowed(&iam, &cred, &conditions, false, &bucket, Some(&policy), S3Action::PutObjectAction).await,
                 "the unrelated identity grant must remain visible"
             );
+        });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn accountinfo_reports_prefix_scoped_write_grant() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, IamInterface};
+        use crate::admin::storage_api::contract::bucket::BucketOperations as _;
+        use crate::runtime_sources::ServerContextSlot;
+
+        struct ReadyIam(Arc<IamSys<ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<IamSys<ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+
+        crate::app::gating_test_env::run_large_stack_test("account-info-prefix-write", || async {
+            let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed isolated IAM format");
+            let iam = rustfs_iam::build_iam_sys(store.clone())
+                .await
+                .expect("initialize isolated IAM");
+            iam.create_user(
+                "account-info-prefix-writer",
+                &AddOrUpdateUserReq {
+                    secret_key: "account-info-prefix-secret".to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create prefix writer");
+            let bucket = format!("account-info-prefix-{}", uuid::Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let prefix_policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": "account-info-prefix-writer"},
+                    "Action": "s3:PutObject",
+                    "Resource": format!("arn:aws:s3:::{bucket}/logs/*")
+                }]
+            });
+            store
+                .update_bucket_metadata_config(
+                    &bucket,
+                    crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&prefix_policy).expect("serialize prefix bucket policy"),
+                )
+                .await
+                .expect("store prefix bucket policy");
+            let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+            let context = Arc::new(AppContext::new(store.clone(), Arc::new(ReadyIam(Arc::clone(&iam))), ambient.kms()));
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "account-info-prefix-root".to_owned(),
+                secret_key: "account-info-prefix-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(context));
+            let response = AccountInfoHandler {}
+                .call(
+                    TestRequest::new(Method::GET, "/rustfs/admin/v3/accountinfo")
+                        .extension(Arc::clone(&slot))
+                        .credentials("account-info-prefix-writer", "account-info-prefix-secret", None)
+                        .build(),
+                    Params::new(),
+                )
+                .await
+                .expect("account info response");
+            let (status, _headers, mut body) = response.into_parts();
+            assert_eq!(status, StatusCode::OK);
+            let payload = body.store_all_limited(1 << 20).await.expect("account info body");
+            let info: rustfs_madmin::AccountInfo = serde_json::from_slice(&payload).expect("decode account info");
+            let access = info
+                .buckets
+                .iter()
+                .find(|entry| entry.name == bucket)
+                .unwrap_or_else(|| panic!("prefix-scoped write bucket must be listed"));
+            assert!(access.access.write, "prefix-scoped PutObject must set the write summary");
+            assert!(!access.access.read, "no bucket read grant is present");
         });
     }
 }

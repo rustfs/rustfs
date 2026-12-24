@@ -3060,7 +3060,29 @@ where
         args: &Args<'_>,
         resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
     ) -> Result<bool> {
+        self.evaluate_with_resource_policy(args, resource_policy, false).await
+    }
+
+    /// Reports whether one concrete action might be allowed somewhere in the
+    /// bucket, including prefix-scoped object grants, while retaining explicit
+    /// bucket-wide denies and identity/bucket-policy boundaries. Callers must
+    /// still authorize an exact target before executing an operation.
+    pub async fn is_allowed_potential_with_resource_policy(
+        &self,
+        args: &Args<'_>,
+        resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
+    ) -> Result<bool> {
+        self.evaluate_with_resource_policy(args, resource_policy, true).await
+    }
+
+    async fn evaluate_with_resource_policy(
+        &self,
+        args: &Args<'_>,
+        resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
+        potential: bool,
+    ) -> Result<bool> {
         use rustfs_policy::policy::action::{Action, S3Action, S3VectorsAction};
+        use rustfs_policy::policy::probe::{bucket_policy_action_potential, policy_action_potential};
         use rustfs_policy::policy::{BucketPolicyArgs, Validator};
 
         let concrete_action = match args.action {
@@ -3124,7 +3146,12 @@ where
             }
         }
         for boundary in &auth.boundaries {
-            if !boundary.is_allowed(&effective_args).await {
+            let boundary_allowed = if potential {
+                policy_action_potential(boundary, &effective_args).await
+            } else {
+                boundary.is_allowed(&effective_args).await
+            };
+            if !boundary_allowed {
                 return if marked {
                     Err(IamError::IAMActionNotAllowed)
                 } else {
@@ -3159,7 +3186,12 @@ where
                 Ok(false)
             };
         }
-        let identity_allowed = auth.owner || auth.identity_policy.is_allowed(&identity_args).await;
+        let identity_allowed = auth.owner
+            || if potential {
+                policy_action_potential(&auth.identity_policy, &identity_args).await
+            } else {
+                auth.identity_policy.is_allowed(&identity_args).await
+            };
         if marked && !identity_allowed {
             return Err(IamError::IAMActionNotAllowed);
         }
@@ -3168,22 +3200,36 @@ where
         }
         let resource_allowed = match resource_policy {
             Some(policy) => {
-                if policy
-                    .is_allowed(&BucketPolicyArgs {
-                        is_owner: false,
-                        ..bucket_args
-                    })
+                let allowed = if potential {
+                    bucket_policy_action_potential(
+                        policy,
+                        &BucketPolicyArgs {
+                            is_owner: false,
+                            ..bucket_args.clone()
+                        },
+                    )
                     .await
-                {
-                    true
-                } else if let Some(parent) = auth.resource_allow_parent.as_deref() {
+                } else {
                     policy
                         .is_allowed(&BucketPolicyArgs {
-                            account: parent,
                             is_owner: false,
-                            ..bucket_args
+                            ..bucket_args.clone()
                         })
                         .await
+                };
+                if allowed {
+                    true
+                } else if let Some(parent) = auth.resource_allow_parent.as_deref() {
+                    let parent_args = BucketPolicyArgs {
+                        account: parent,
+                        is_owner: false,
+                        ..bucket_args
+                    };
+                    if potential {
+                        bucket_policy_action_potential(policy, &parent_args).await
+                    } else {
+                        policy.is_allowed(&parent_args).await
+                    }
                 } else {
                     false
                 }
