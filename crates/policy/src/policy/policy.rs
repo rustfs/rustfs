@@ -2201,7 +2201,46 @@ mod test {
                 ("warehouse-b", AdminAction::MigrateTableCatalogAction, false),
                 ("", AdminAction::MigrateTableCatalogAction, false),
                 ("warehouse-b", AdminAction::ServerInfoAdminAction, true),
-                ("", AdminAction::GetTableCatalogAction, true),
+                ("", AdminAction::GetTableCatalogAction, false),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn get_table_catalog_allow_resource_is_limited_to_the_requested_warehouse() -> Result<()> {
+        assert_catalog_migration_policy_matrix(
+            br#"{
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": "admin:GetTableCatalog",
+                    "Resource": "arn:aws:s3:::warehouse-a"
+                }]
+            }"#,
+            &[
+                ("warehouse-a", AdminAction::GetTableCatalogAction, true),
+                ("warehouse-b", AdminAction::GetTableCatalogAction, false),
+                ("", AdminAction::GetTableCatalogAction, false),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn get_table_catalog_explicit_deny_resource_blocks_only_that_warehouse() -> Result<()> {
+        assert_catalog_migration_policy_matrix(
+            br#"{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "admin:GetTableCatalog", "Resource": "*"},
+                    {"Effect": "Deny", "Action": "admin:GetTableCatalog", "Resource": "arn:aws:s3:::warehouse-b"}
+                ]
+            }"#,
+            &[
+                ("warehouse-a", AdminAction::GetTableCatalogAction, true),
+                ("warehouse-b", AdminAction::GetTableCatalogAction, false),
+                ("warehouse-c", AdminAction::GetTableCatalogAction, true),
             ],
         )
         .await

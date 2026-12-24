@@ -313,10 +313,10 @@ impl SiteReplicationLifecycleGuard {
         .boxed()
     }
 
-    /// Non-blocking variant for background work that must never interleave with an
-    /// add/remove/endpoint-refresh: those run in phases, and rebuilding rules between two of
-    /// them would resurrect exactly what the operation just tore down. Skipping a round is
-    /// free — the next tick picks it up.
+    /// Non-blocking variant for the 30-second retry drain, which must never interleave with
+    /// an add/remove/endpoint-refresh. Skipping one of its rounds is free: the next one is
+    /// 30 seconds away. The 600-second reconciler must not use it, see
+    /// [`reconcile_site_replication_wiring`].
     fn try_acquire() -> Option<Self> {
         SITE_REPLICATION_LIFECYCLE_LOCK
             .try_lock()
@@ -2145,12 +2145,16 @@ fn reconcile_site_replication_buckets() -> BoxFuture<'static, S3Result<()>> {
 /// Registered into the infra-layer scheduler (`site_replication_reconcile`) rather than
 /// called from it, so startup never has to reach up into this layer.
 ///
-/// Gives up the whole round rather than racing a multi-phase operation. Two mechanisms are
-/// needed: the lifecycle lock covers add and remove, while an endpoint refresh commits
-/// bucket targets and peer state in separate steps *without* holding that lock
-/// (`SiteReplicationEditHandler`), so a tick landing between them would rewrite the targets
-/// from the stale endpoint. The pending marker in the persisted state closes that window.
-/// Skipping costs nothing — the timer comes back.
+/// Never runs inside a multi-phase operation. Two mechanisms are needed: the lifecycle lock
+/// covers add and remove, while an endpoint refresh commits bucket targets and peer state in
+/// separate steps *without* holding that lock (`SiteReplicationEditHandler`), so a tick
+/// landing between them would rewrite the targets from the stale endpoint. The pending marker
+/// in the persisted state, read after the lock is held, closes that window.
+///
+/// Waits for the lock instead of trying it once. The retry drain's period divides this one's
+/// and both timers start together, so every tick of this pass coincides with a drain that is
+/// holding the lock for its admission check. Giving up there skipped every pass after startup,
+/// and only this pass replays IAM and bucket-metadata snapshots to a peer that came back.
 fn site_replication_reconcile_prerequisites_ready() -> BoxFuture<'static, bool> {
     Box::pin(async move {
         if current_iam_handle().is_none() || current_object_store_handle().is_none() {
@@ -2201,8 +2205,9 @@ fn reconcile_site_replication_wiring() -> std::pin::Pin<Box<dyn std::future::Fut
     Box::pin(async {
         // The scheduler starts before IAM and the object store are guaranteed ready (IAM
         // bootstrap may still be recovering), so an early tick returns quietly instead of
-        // logging a failure for every reconciler.
-        let Some(lifecycle) = SiteReplicationLifecycleGuard::try_acquire() else {
+        // logging a failure for every reconciler. An operation that outlasts the bounded wait
+        // still costs this round only.
+        let Ok(lifecycle) = SiteReplicationLifecycleGuard::acquire().await else {
             return;
         };
 

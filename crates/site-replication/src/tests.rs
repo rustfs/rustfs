@@ -589,6 +589,37 @@ async fn peer_http_error_body_cannot_spoof_an_unreachable_peer() {
     assert!(server.await.expect("HTTP error TLS server task"));
 }
 
+/// A load balancer in front of a stopped site accepts the connection and closes
+/// it. No peer answered, so recovery must not wait out the replay backoff.
+#[tokio::test]
+async fn a_connection_closed_without_a_response_marks_the_peer_unreachable() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind balancer without a live server");
+    let endpoint = format!("http://{}", listener.local_addr().expect("balancer address"));
+    let server = tokio::spawn(async move {
+        // The client may retry on a fresh connection.
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await;
+        }
+    });
+    let connection = validate_peer_connection_inner(&endpoint, false, "", true).expect("peer connection");
+    let client = build_site_replication_peer_client(&empty_outbound_tls_state()).expect("default peer client");
+    let err = PeerAdminRequest::post(&TEST_HOST, &connection, SITE_REPLICATION_PEER_DEVNULL_PATH, "access-key")
+        .with_client(&client)
+        .send("secret-key", &serde_json::json!({}))
+        .await
+        .expect_err("a closed connection must fail");
+    server.abort();
+
+    let detail = err.to_string();
+    assert!(
+        retry_error_indicates_peer_unreachable(&detail),
+        "no response was received from the peer: {detail}"
+    );
+}
+
 fn peer(name: &str, endpoint: &str) -> PeerInfo {
     PeerInfo {
         name: name.to_string(),

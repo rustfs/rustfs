@@ -32,7 +32,7 @@ use rustfs_config::{MAX_ADMIN_REQUEST_BODY_SIZE, MAX_IAM_IMPORT_EXPANDED_SIZE, M
 use rustfs_credentials::Credentials;
 use rustfs_iam::{
     store::{GroupInfo, MappedPolicy, UserType},
-    sys::{NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UpdateServiceAccountOpts},
+    sys::{NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UpdateServiceAccountOpts, claims_have_policy_boundary},
 };
 use rustfs_madmin::{
     AccountStatus, AddOrUpdateUserReq, IAMEntities, IAMErrEntities, IAMErrEntity, IAMErrPolicyEntity, SITE_REPL_API_VERSION,
@@ -102,17 +102,19 @@ fn parent_identity_source(requester: &Credentials) -> &'static str {
 ///
 /// Eligible cases:
 /// - **Long-term credentials**: target is the requester's own `access_key` and there is no `parent_user`.
-/// - **Console/STS session (temp)**: target equals the IAM user this session represents, resolved via
-///   [`temp_identity_parent`] as `parent_user` when set, else the JWT claim `parent` (some stores
-///   persist only the token).
+/// - **Unrestricted Console/STS session (temp)**: target equals the IAM user this session represents,
+///   resolved via [`temp_identity_parent`] as `parent_user` when set, else the JWT claim `parent`
+///   (some stores persist only the token), and the session carries no session policy or federated
+///   policy boundary.
 ///
-/// Service accounts always use full Allow/Deny evaluation.
+/// Service accounts and policy-bounded sessions always use full Allow/Deny evaluation.
 fn should_check_deny_only(target_access_key: &str, requester: &Credentials) -> bool {
     if requester.is_service_account() {
         return false;
     }
     if requester.is_temp() {
-        return temp_identity_parent(requester).is_some_and(|p| p == target_access_key);
+        return !claims_have_policy_boundary(requester.claims_or_empty())
+            && temp_identity_parent(requester).is_some_and(|p| p == target_access_key);
     }
     target_access_key == requester.access_key && requester.parent_user.is_empty()
 }
@@ -1788,6 +1790,29 @@ mod tests {
     }
 
     #[test]
+    fn test_should_not_check_deny_only_for_session_policy_restricted_temp_session() {
+        for claim_key in [
+            rustfs_iam::sys::SESSION_POLICY_NAME,
+            rustfs_iam::sys::SESSION_POLICY_NAME_EXTRACTED,
+        ] {
+            let mut claims = HashMap::new();
+            claims.insert("parent".to_string(), Value::String("1923".to_string()));
+            claims.insert(claim_key.to_string(), Value::String("e30".to_string()));
+            let cred = Credentials {
+                access_key: "39KNO04Z34D6T4AGL6E6".to_string(),
+                session_token: "jwt-session-token".to_string(),
+                parent_user: "1923".to_string(),
+                claims: Some(claims),
+                ..Default::default()
+            };
+            assert!(
+                !should_check_deny_only("1923", &cred),
+                "a session carrying {claim_key} must not use the deny-only self lookup"
+            );
+        }
+    }
+
+    #[test]
     fn test_should_not_check_deny_only_for_service_account_credentials() {
         let mut claims = HashMap::new();
         claims.insert(IAM_POLICY_CLAIM_NAME_SA.to_string(), Value::String("policy".to_string()));
@@ -2723,5 +2748,101 @@ mod tests {
             &S3ErrorCode::InternalError,
             "NoSuchUser must be mapped via iam_error_to_s3_error instead of 500 InternalError"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn restricted_sts_session_cannot_read_parent_user_info() {
+        crate::app::gating_test_env::run_large_stack_test("get-user-info-restricted-sts", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use http::StatusCode;
+            use rustfs_iam::sys::SESSION_POLICY_NAME;
+            use rustfs_policy::auth::get_new_credentials_with_metadata;
+            use rustfs_policy::policy::Policy;
+            use time::OffsetDateTime;
+
+            let root_cred = rustfs_credentials::get_global_action_cred().unwrap_or_else(|| {
+                let _ = rustfs_credentials::init_global_action_credentials(
+                    Some("root-getuser-sts".to_owned()),
+                    Some("root-secret-getuser-sts".to_owned()),
+                );
+                rustfs_credentials::get_global_action_cred().expect("global action credentials initialized")
+            });
+            let canonical = crate::app::gating_test_env::shared_gating_ambient().await;
+            if canonical.action_credentials().get().is_none() {
+                let _ = canonical.publish_action_credentials(root_cred.clone());
+            }
+            let iam = canonical.iam().handle();
+            let active_root = canonical
+                .action_credentials()
+                .get()
+                .expect("canonical AppContext must expose action credentials");
+
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let user_name = format!("alice-getuser-{suffix}");
+            let policy_name = format!("getuser-parent-{suffix}");
+            let secret = "alice-getuser-secret-0123456789";
+            let bucket_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket-a/*"]}]}"#;
+            iam.set_policy(&policy_name, Policy::parse_config(bucket_policy.as_bytes()).expect("parent policy"))
+                .await
+                .expect("save parent policy");
+            iam.create_user(
+                &user_name,
+                &AddOrUpdateUserReq {
+                    secret_key: secret.to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create parent user");
+            iam.policy_db_set(&user_name, UserType::Reg, false, &policy_name)
+                .await
+                .expect("attach parent policy");
+            let parent_cred = iam.get_user(&user_name).await.expect("parent exists").credentials;
+            let session_exp = OffsetDateTime::now_utc() + time::Duration::minutes(15);
+            let base_claims = HashMap::from([
+                ("parent".to_owned(), serde_json::json!(user_name)),
+                ("exp".to_owned(), serde_json::json!(session_exp.unix_timestamp())),
+            ]);
+
+            let mut unrestricted =
+                get_new_credentials_with_metadata(&base_claims, &active_root.secret_key).expect("mint unrestricted sts");
+            unrestricted.parent_user = user_name.clone();
+            iam.set_temp_user_from_parent(&unrestricted, &parent_cred)
+                .await
+                .expect("persist unrestricted sts");
+
+            let session_policy_b64 = base64_simd::URL_SAFE_NO_PAD.encode_to_string(bucket_policy.as_bytes());
+            let mut restricted_claims = base_claims;
+            restricted_claims.insert(SESSION_POLICY_NAME.to_owned(), serde_json::json!(session_policy_b64));
+            let mut restricted =
+                get_new_credentials_with_metadata(&restricted_claims, &active_root.secret_key).expect("mint restricted sts");
+            restricted.parent_user = user_name.clone();
+            iam.set_temp_user_from_parent(&restricted, &parent_cred)
+                .await
+                .expect("persist restricted sts");
+
+            let user_info_uri = format!("/rustfs/admin/v3/user-info?accessKey={user_name}");
+            let unrestricted_req = TestRequest::new(Method::GET, user_info_uri.as_str())
+                .header("x-amz-security-token", &unrestricted.session_token)
+                .credentials(&unrestricted.access_key, &unrestricted.secret_key, Some(&unrestricted.session_token))
+                .build();
+            let resp = super::GetUserInfo {}
+                .call(unrestricted_req, Params::new())
+                .await
+                .expect("unrestricted self session keeps reading its parent info");
+            assert_eq!(resp.into_parts().0, StatusCode::OK);
+
+            let restricted_req = TestRequest::new(Method::GET, user_info_uri.as_str())
+                .header("x-amz-security-token", &restricted.session_token)
+                .credentials(&restricted.access_key, &restricted.secret_key, Some(&restricted.session_token))
+                .build();
+            let err = super::GetUserInfo {}
+                .call(restricted_req, Params::new())
+                .await
+                .expect_err("bucket-restricted STS session must not read its parent user info");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        });
     }
 }
