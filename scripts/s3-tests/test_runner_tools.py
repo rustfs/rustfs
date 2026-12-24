@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 SOURCE = Path(__file__).with_name("run.sh").read_text()
@@ -206,7 +209,26 @@ log_error() { printf '%s\n' "$*" >&2; }
                 self.assertEqual(dependencies.count("tox==4.60.0"), 1)
                 self.assertEqual(dependencies.count("pytest-timeout==2.4.0"), 1)
                 self.assertEqual(dependencies.count("pytest-xdist==3.8.0"), int(workers != "0"))
-                self.assertEqual(result.stdout, "" if workers == "0" else "-n 2 --dist=loadgroup")
+                expected = "" if workers == "0" else (
+                    "-n 2 --dist=loadgroup -o pythonpath=../scripts/s3-tests -p rustfs_s3_scheduler"
+                )
+                self.assertEqual(result.stdout, expected)
+
+    def test_only_form_posts_share_a_scope(self) -> None:
+        # Exercise the scheduler without installing tox dependencies in the host Python.
+        class DefaultScheduler:
+            def _split_scope(self, nodeid: str) -> str:
+                return "default:" + nodeid
+
+        module = SimpleNamespace(LoadGroupScheduling=DefaultScheduler)
+        with patch.dict("sys.modules", {"xdist.scheduler": module}):
+            plugin = runpy.run_path(str(Path(__file__).with_name("rustfs_s3_scheduler.py")))
+        scope = plugin["RustFSGroupScheduling"]()._split_scope
+        prefix = "s3tests/functional/test_s3.py::"
+        post = scope(prefix + "test_post_object_authenticated_request")
+        self.assertEqual(post, scope(prefix + "test_post_object_upload_size_below_minimum"))
+        for nodeid in (prefix + "test_put_object", prefix + "test_post_bucket", "other.py::test_post_object_a"):
+            self.assertEqual(scope(nodeid), "default:" + nodeid)
 
     def test_alt_user_provisioning_encodes_credentials_and_stops_on_errors(self) -> None:
         stubs = r'''

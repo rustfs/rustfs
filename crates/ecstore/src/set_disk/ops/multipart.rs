@@ -6342,7 +6342,7 @@ impl SetDisks {
             Some(store) if opts.http_preconditions.is_some() => store.read_current_for_put(bucket, object, opts).boxed().await?,
             Some(_) => None,
             None if order_single_pool && opts.http_preconditions.is_some() => {
-                conditional_local_head = Some(self.single_pool_put_predecessor(bucket, object, opts).boxed().await?);
+                conditional_local_head = Some(self.single_pool_put_predecessor(bucket, object, opts, None).boxed().await?);
                 None
             }
             None => {
@@ -7135,7 +7135,7 @@ impl SetDisks {
                     // lock still protects any head read for a conditional completion.
                     let head = match conditional_local_head {
                         Some(head) => head,
-                        None => self.single_pool_put_predecessor(bucket, object, opts).boxed().await?,
+                        None => self.single_pool_put_predecessor(bucket, object, opts, None).boxed().await?,
                     };
                     // Only Create may have named a historical UUID. A legacy upload
                     // can also lack the generation marker, so check that exact slot.

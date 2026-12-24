@@ -1521,4 +1521,34 @@ mod tests {
         let svc: SRSvcAccCreate = serde_json::from_str(payload).unwrap();
         assert_eq!(svc.expiration, Some(datetime!(9999-01-01 00:00:00 UTC)));
     }
+
+    #[test]
+    fn test_add_service_account_req_rejects_epoch_zero_expiration() {
+        let req: AddServiceAccountReq = serde_json::from_str(
+            r#"{
+                "accessKey":"AKIAIOSFODNN7EXAMPLE",
+                "secretKey":"secretKey12345",
+                "expiration":"1970-01-01T00:00:00Z"
+            }"#,
+        )
+        .expect("epoch-0 timestamp should deserialize for validation");
+
+        assert_eq!(req.expiration, Some(OffsetDateTime::UNIX_EPOCH));
+        assert!(
+            req.validate().is_err(),
+            "create request must reject UNIX_EPOCH expiration rather than silently clearing it"
+        );
+    }
+
+    #[test]
+    fn test_update_service_account_req_accepts_epoch_zero_clear_sentinel() {
+        let clear_req: UpdateServiceAccountReq = serde_json::from_str(
+            r#"{
+                "newExpiration":"1970-01-01T00:00:00Z"
+            }"#,
+        )
+        .expect("epoch-0 clear sentinel should deserialize");
+        assert_eq!(clear_req.new_expiration, Some(OffsetDateTime::UNIX_EPOCH));
+        assert!(clear_req.validate().is_ok());
+    }
 }

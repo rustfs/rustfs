@@ -562,6 +562,18 @@ impl ApiError {
     }
 }
 
+// A peer reset may arrive as Unknown with a typed transport error below it.
+// Neither Unknown alone nor a reset on the incoming client stream suffices.
+fn rpc_transport_reset(error: &(dyn std::error::Error + 'static), inside_unknown: &mut bool) -> bool {
+    if let Some(status) = error.downcast_ref::<tonic::Status>() {
+        *inside_unknown = status.code() == tonic::Code::Unknown;
+    }
+    *inside_unknown
+        && error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset)
+}
+
 /// Classify body failures in one bounded pass, retaining precedence across wrappers.
 /// A digest failure wins immediately; other markers must wait for deeper causes.
 fn body_read_error_code(err: &(dyn std::error::Error + 'static)) -> Option<S3ErrorCode> {
@@ -571,6 +583,7 @@ fn body_read_error_code(err: &(dyn std::error::Error + 'static)) -> Option<S3Err
     let mut body_size_exceeded = false;
     let mut incomplete_body = false;
     let mut rpc_unavailable = false;
+    let mut inside_unknown_rpc = false;
     let mut inside_internode_http_error = false;
     let digest = error_chain_find(err, |error| {
         if error.is::<rustfs_rio::Sha256Mismatch>() {
@@ -580,6 +593,8 @@ fn body_read_error_code(err: &(dyn std::error::Error + 'static)) -> Option<S3Err
             return Some(S3ErrorCode::BadDigest);
         }
 
+        rpc_unavailable |= rpc_transport_reset(error, &mut inside_unknown_rpc)
+            || matches!(error.downcast_ref::<StorageError>(), Some(StorageError::RemoteClientUnavailable(_)));
         rpc_unavailable |= error.downcast_ref::<tonic::Status>().is_some_and(|status| {
             status.code() == tonic::Code::Unavailable
                 || (status.code() == tonic::Code::ResourceExhausted
@@ -824,7 +839,11 @@ fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Opti
     }) {
         return Some(admission_subcause);
     }
+    let mut inside_unknown_rpc = false;
     error_chain_find(source, |error| {
+        if rpc_transport_reset(error, &mut inside_unknown_rpc) {
+            return Some("internode_rpc_unavailable");
+        }
         if let Some(status) = error.downcast_ref::<tonic::Status>() {
             if status.code() == tonic::Code::ResourceExhausted
                 && status
@@ -862,6 +881,7 @@ fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Opti
             return match storage_err {
                 StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(_, _) => Some("storage_read_quorum"),
                 StorageError::PartMissingOrCorrupt => Some("storage_part_unavailable"),
+                StorageError::RemoteClientUnavailable(_) => Some("internode_rpc_unavailable"),
                 StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(_, _) => Some("storage_write_quorum"),
                 StorageError::DiskFull | StorageError::StorageFull => Some("disk_full"),
                 StorageError::TooManyOpenFiles => Some("too_many_open_files"),
@@ -2230,6 +2250,41 @@ mod tests {
             ApiError::from(IoError::other("status: Unavailable")),
         ] {
             assert_eq!(error.code, S3ErrorCode::InternalError);
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_unavailable_during_expansion_preserves_source_and_redacts_peer_details() {
+        use http_body_util::BodyExt as _;
+
+        let reset = || IoError::new(ErrorKind::ConnectionReset, "private-peer");
+        let mut status = tonic::Status::unknown("private-peer");
+        status.set_source(std::sync::Arc::new(IoError::other(reset())));
+        for failure in [
+            StorageError::RemoteClientUnavailable("private-peer".into()),
+            StorageError::Io(IoError::other(StorageError::RemoteClientUnavailable("private-peer".into()))),
+            StorageError::from(status),
+        ] {
+            let api = ApiError::from(failure);
+            let source = api.source.as_deref().expect("retain the typed cause");
+            assert_eq!(classify_503_source_chain(source), Some("internode_rpc_unavailable"));
+            let error = S3Error::from(api);
+            assert_eq!(error.code(), &LegacyS3ErrorCode::ServiceUnavailable);
+            let response = error.to_http_response().expect("serialize S3 response");
+            assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key("x-rustfs-error-cause"));
+            let xml = response.into_body().collect().await.expect("read error XML").to_bytes();
+            assert!(!std::str::from_utf8(&xml).expect("S3 XML").contains("private-peer"));
+        }
+
+        let mut denied = tonic::Status::permission_denied("permission denied");
+        denied.set_source(std::sync::Arc::new(reset()));
+        for failure in [
+            StorageError::Io(reset()),
+            StorageError::from(denied),
+            StorageError::from(tonic::Status::unknown("connection reset by peer")),
+        ] {
+            assert_eq!(ApiError::from(failure).code, S3ErrorCode::InternalError);
         }
     }
 

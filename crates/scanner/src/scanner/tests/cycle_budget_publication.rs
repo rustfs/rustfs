@@ -873,7 +873,7 @@ async fn issue_9629_cycle_deadline_with_unstopped_worker_records_runtime_partial
     // the worker did not stop before drain expired (`worker_stopped = false`).
     global_metrics().record_scan_cycle_complete(true, Duration::from_secs(1));
     let service_cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
-    let continuation = handle_scanner_cycle_deadline(
+    let (continuation, outcome) = handle_scanner_cycle_deadline(
         &ctx,
         store.clone(),
         ScannerCycleDeadlineState {
@@ -888,6 +888,7 @@ async fn issue_9629_cycle_deadline_with_unstopped_worker_records_runtime_partial
         &mut guard,
     )
     .await;
+    assert_eq!(outcome, ScannerIterationOutcome::Stopped);
     assert!(continuation.is_none(), "unstopped worker deadline requires recovery");
     let report = global_metrics().report().await;
     assert_eq!(report.last_cycle_result, "partial");

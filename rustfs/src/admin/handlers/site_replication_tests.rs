@@ -2704,6 +2704,28 @@ async fn durable_iam_state_reconcile_grants_object_lock_configuration_read_to_a_
 }
 
 #[test]
+fn peer_idp_settings_requires_owner_replicator_or_server_info_access() {
+    assert!(
+        peer_idp_settings_caller_allowed(false, SITE_REPLICATOR_SERVICE_ACCOUNT),
+        "the site replicator service account must remain able to read peer IDP settings"
+    );
+    assert!(peer_idp_settings_caller_allowed(true, "owner-or-admin"));
+    assert!(
+        !peer_idp_settings_caller_allowed(false, "delegated-site-replication-add"),
+        "a delegated SiteReplicationAdd principal must not read IDP settings without an IDP/admin read grant"
+    );
+
+    let src = include_str!("site_replication.rs");
+    let handler_block = src
+        .split("impl Operation for SRPeerGetIDPSettingsHandler")
+        .nth(1)
+        .and_then(|rest| rest.split("pub struct SiteReplicationEditHandler").next())
+        .expect("SRPeerGetIDPSettingsHandler block should exist");
+    assert!(handler_block.contains("authorize_peer_idp_settings_request(&req, &cred).await?;"));
+    assert!(src.contains("validate_site_replication_admin_request(req, AdminAction::ServerInfoAdminAction).await?;"));
+}
+
+#[test]
 fn test_sr_peer_edit_handler_uses_site_replication_operation_action() {
     let src = include_str!("site_replication.rs");
     let handler_block = src
@@ -3512,6 +3534,30 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
         .await
         .expect("acquire after release must not wait")
         .expect("acquire after release");
+}
+
+/// The 30-second retry drain holds the lifecycle lock for its admission check
+/// at every instant the 600-second reconciler fires. The reconciler must wait
+/// that out; giving up skipped every pass after startup, so IAM and
+/// bucket-metadata changes made while a peer was down never reached it.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn heavyweight_reconcile_waits_out_a_concurrent_retry_drain() {
+    let drain = SiteReplicationLifecycleGuard::try_acquire().expect("the retry drain takes the lock first");
+    let mut reconcile = reconcile_site_replication_wiring();
+    assert!(
+        futures::poll!(reconcile.as_mut()).is_pending(),
+        "a held lifecycle lock must delay the heavyweight pass, not cancel it"
+    );
+
+    drop(drain);
+    tokio::time::timeout(SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT, reconcile)
+        .await
+        .expect("the pass proceeds once the drain released the lock");
+    assert!(
+        SiteReplicationLifecycleGuard::try_acquire().is_some(),
+        "the finished pass released the lock"
+    );
 }
 
 #[derive(Clone)]

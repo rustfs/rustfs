@@ -25,7 +25,7 @@ use crate::storage_api::server::http::access::access_owned::object_meta::{
     authorize_object_tagging_request, authorize_put_object_acl, authorize_put_object_legal_hold, authorize_put_object_retention,
     authorize_put_object_tagging,
 };
-use crate::storage_api::server::http::access::authorize_object_request;
+use crate::storage_api::server::http::access::{authorize_object_request, versioned_acl_action};
 use futures::future::BoxFuture;
 use rustfs_gateway::{Req, Resp, dto};
 use rustfs_gateway_types::{BucketName, ObjectKey};
@@ -48,15 +48,13 @@ pub(super) const ROWS: &[OpRow] = &[
 ];
 
 /// What the legacy hooks of the ACL, legal-hold and retention reads make: the decoded object, its
-/// named version, and one action with no version swap.
+/// named version, and the selected action.
 fn authorize_object<'a>(
     envelope: &'a mut RequestEnvelope,
     (bucket, key, version_id): (&'a BucketName, &'a ObjectKey, Option<&'a str>),
-    action: S3Action,
+    action: Action,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move {
-        authorize_object_request(envelope, bucket.as_str(), key.as_str(), version_id, Action::S3Action(action)).await
-    })
+    Box::pin(async move { authorize_object_request(envelope, bucket.as_str(), key.as_str(), version_id, action).await })
 }
 
 impl Served for dto::GetObjectTorrent {
@@ -83,7 +81,7 @@ impl Served for dto::GetObjectAcl {
         Box::pin(async move {
             let input = request.input();
             let object = (&input.bucket, &input.key, input.version_id.as_deref());
-            authorize_object(envelope, object, S3Action::GetObjectAclAction).await
+            authorize_object(envelope, object, versioned_acl_action(input.version_id.as_deref())).await
         })
     }
 
@@ -148,7 +146,7 @@ impl Served for dto::GetObjectLegalHold {
         Box::pin(async move {
             let input = request.input();
             let object = (&input.bucket, &input.key, input.version_id.as_deref());
-            authorize_object(envelope, object, S3Action::GetObjectLegalHoldAction).await
+            authorize_object(envelope, object, Action::S3Action(S3Action::GetObjectLegalHoldAction)).await
         })
     }
 
@@ -175,7 +173,7 @@ impl Served for dto::GetObjectRetention {
         Box::pin(async move {
             let input = request.input();
             let object = (&input.bucket, &input.key, input.version_id.as_deref());
-            authorize_object(envelope, object, S3Action::GetObjectRetentionAction).await
+            authorize_object(envelope, object, Action::S3Action(S3Action::GetObjectRetentionAction)).await
         })
     }
 

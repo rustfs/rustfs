@@ -1741,40 +1741,75 @@ async fn test_anonymous_post_object_rejects_sse_kms() -> Result<(), Box<dyn std:
     env.start_rustfs_server(vec![]).await?;
 
     let bucket = "anon-post-sse-kms";
-    let object_key = "post-sse-kms-object.txt";
-
     let admin_client = env.create_s3_client();
     admin_client.create_bucket().bucket(bucket).send().await?;
     allow_anonymous_put_object(&admin_client, bucket).await?;
 
-    let post_form = reqwest::multipart::Form::new()
-        .text("key", object_key.to_string())
-        .text("x-amz-server-side-encryption", "aws:kms")
-        .part(
+    const ALGORITHM: &str = "x-amz-server-side-encryption";
+    const KEY_ID: &str = "x-amz-server-side-encryption-aws-kms-key-id";
+    const CONTEXT: &str = "x-amz-server-side-encryption-context";
+    const BUCKET_KEY: &str = "x-amz-server-side-encryption-bucket-key-enabled";
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], reqwest::StatusCode);
+    let cases: &[Case<'_>] = &[
+        ("post-sse-kms-object.txt", &[(ALGORITHM, "aws:kms")], reqwest::StatusCode::NOT_IMPLEMENTED),
+        (
+            "valid-context",
+            &[(ALGORITHM, "aws:kms"), (CONTEXT, "e30=")],
+            reqwest::StatusCode::NOT_IMPLEMENTED,
+        ),
+        ("dsse", &[(ALGORITHM, "aws:kms:dsse")], reqwest::StatusCode::NOT_IMPLEMENTED),
+        (
+            "dsse-context",
+            &[(ALGORITHM, "aws:kms:dsse"), (CONTEXT, "e30=")],
+            reqwest::StatusCode::NOT_IMPLEMENTED,
+        ),
+        ("empty-key", &[(ALGORITHM, "aws:kms"), (KEY_ID, "")], reqwest::StatusCode::BAD_REQUEST),
+        ("uppercase", &[(ALGORITHM, "AWS:KMS")], reqwest::StatusCode::BAD_REQUEST),
+        ("key-only", &[(KEY_ID, "test-key")], reqwest::StatusCode::BAD_REQUEST),
+        ("context-only", &[(CONTEXT, "e30=")], reqwest::StatusCode::BAD_REQUEST),
+        ("bucket-key-only", &[(BUCKET_KEY, "true")], reqwest::StatusCode::BAD_REQUEST),
+        (
+            "wrong-algorithm",
+            &[(ALGORITHM, "AES256"), (KEY_ID, "test-key")],
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        (
+            "context-with-aes",
+            &[(ALGORITHM, "AES256"), (CONTEXT, "e30=")],
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        ("bad-base64", &[(ALGORITHM, "aws:kms"), (CONTEXT, "!")], reqwest::StatusCode::BAD_REQUEST),
+        ("bad-json", &[(ALGORITHM, "aws:kms"), (CONTEXT, "W10=")], reqwest::StatusCode::BAD_REQUEST),
+    ];
+    let client = local_http_client();
+    for &(key, fields, expected) in cases {
+        let mut form = reqwest::multipart::Form::new().text("key", key);
+        for &(name, value) in fields {
+            form = form.text(name.to_owned(), value.to_owned());
+        }
+        let form = form.part(
             "file",
             reqwest::multipart::Part::bytes(b"post-sse-kms-body".to_vec())
                 .file_name("upload.txt")
                 .mime_str("text/plain")?,
         );
-
-    let post_resp = local_http_client()
-        .post(format!("{}/{}", env.url, bucket))
-        .multipart(post_form)
-        .send()
-        .await?;
-
-    let status = post_resp.status();
-    let response_body = post_resp.text().await?;
-
-    assert_eq!(
-        status,
-        reqwest::StatusCode::NOT_IMPLEMENTED,
-        "PostObject should reject SSE-KMS form uploads"
-    );
-    assert!(
-        response_body.contains("<Code>NotImplemented</Code>"),
-        "response should contain NotImplemented code, got: {response_body}"
-    );
+        let response = client.post(format!("{}/{}", env.url, bucket)).multipart(form).send().await?;
+        assert_eq!(response.status(), expected, "{key}");
+        let code = if expected == reqwest::StatusCode::NOT_IMPLEMENTED {
+            "NotImplemented"
+        } else {
+            "InvalidArgument"
+        };
+        assert!(response.text().await?.contains(&format!("<Code>{code}</Code>")), "{key}");
+        let missing = admin_client
+            .head_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .expect_err("rejected upload must not create an object");
+        assert!(missing.as_service_error().is_some_and(|error| error.is_not_found()), "{key}");
+    }
 
     Ok(())
 }
