@@ -293,7 +293,7 @@ async fn unavailable(req: &AdminRequest, bucket: &str, failed: &[Section]) -> S3
     Err(s3_error!(ServiceUnavailable, "bucket settings unavailable"))
 }
 
-fn without_nulls(mut value: Value) -> Value {
+pub(super) fn without_nulls(mut value: Value) -> Value {
     if let Some(fields) = value.as_object_mut() {
         fields.retain(|_, value| !value.is_null());
     }
@@ -352,7 +352,7 @@ fn object_lock(snapshot: &BucketSettingsSnapshot) -> Result<Value, &'static str>
     Ok(value)
 }
 
-fn config_section(
+pub(super) fn config_section(
     snapshot: &BucketSettingsSnapshot,
     row: &BucketMetadata,
     section: &str,
@@ -510,7 +510,9 @@ impl Operation for GetBucketSettingsV5Handler {
     }
 }
 
-async fn authenticate_settings_request(req: &mut AdminRequest) -> S3Result<Arc<crate::admin::storage_api::runtime::ECStore>> {
+pub(super) async fn authenticate_settings_request(
+    req: &mut AdminRequest,
+) -> S3Result<Arc<crate::admin::storage_api::runtime::ECStore>> {
     if req.envelope().server_context().is_none() {
         return Err(s3_error!(ServiceUnavailable, "request context unavailable"));
     }

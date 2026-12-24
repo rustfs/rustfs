@@ -175,6 +175,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::PATCH, "/v5/buckets/{bucket}/settings"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/settings:clear"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/notifications"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/lifecycle"),
+        admin_route(Method::GET, "/v5/tiers"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/objectVersions:search"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/objects:inspect"),
         admin_route_sample(

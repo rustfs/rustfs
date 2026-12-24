@@ -329,6 +329,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "UpdateBucketSettings",
             "ClearBucketSetting",
             "GetBucketNotifications",
+            "GetBucketLifecycle",
+            "ListTiers",
             "SearchObjectVersions",
             "InspectObject",
             "CheckVectorKeys",
@@ -361,6 +363,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         );
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListNotificationTargets", "views": ["FULL", "ARN"]
+        })));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "ListTiers", "views": ["BASIC"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListPools", "views": ["BASIC", "OPERATIONS"]

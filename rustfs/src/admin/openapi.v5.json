@@ -552,6 +552,93 @@
           }
         }
       },
+        "/buckets/{bucket}/lifecycle": {
+          "get": {
+            "operationId": "GetBucketLifecycle",
+            "description": "Read standard and hourly lifecycle rules with s3:GetBucketLifecycle. Versioning requires s3:GetBucketVersioning. The first tier page and referenced tiers require admin:ListTier independently. A missing hourly configuration still returns the current revision and an empty rule set. Use ListTiers BASIC to continue paging.",
+            "parameters": [
+              {
+                "name": "bucket",
+                "in": "path",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[^/]+$"
+                },
+                "required": true
+              }
+            ],
+            "responses": {
+              "200": {
+                "description": "Lifecycle rules and authorized optional sections.",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/BucketLifecycle"
+                    }
+                  }
+                }
+              },
+              "default": {
+                "$ref": "#/components/responses/Error"
+              }
+            }
+          }
+        },
+        "/tiers": {
+          "get": {
+            "operationId": "ListTiers",
+            "description": "List tier names and provider types with admin:ListTier. BASIC is the only supported view.",
+            "parameters": [
+              {
+                "name": "filter",
+                "in": "query",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              {
+                "name": "view",
+                "in": "query",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "BASIC"
+                  ]
+                }
+              },
+              {
+                "name": "pageSize",
+                "in": "query",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              {
+                "name": "pageToken",
+                "in": "query",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            ],
+            "responses": {
+              "200": {
+                "description": "A page of tier selectors.",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/TierList"
+                    }
+                  }
+                }
+              },
+              "default": {
+                "$ref": "#/components/responses/Error"
+              }
+            }
+          }
+        },
       "/buckets/{bucket}/notifications": {
         "get": {
           "operationId": "GetBucketNotifications",
@@ -1860,6 +1947,383 @@
             }
           ]
         },
+          "BucketLifecycle": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "sections": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "standard": {
+                    "$ref": "#/components/schemas/LifecycleSection"
+                  },
+                  "hourly": {
+                    "$ref": "#/components/schemas/LifecycleSection"
+                  },
+                  "versioning": {
+                    "$ref": "#/components/schemas/LifecycleSection"
+                  },
+                  "tiers": {
+                    "$ref": "#/components/schemas/LifecycleSection"
+                  }
+                },
+                "required": [
+                  "standard",
+                  "hourly",
+                  "versioning",
+                  "tiers"
+                ]
+              },
+              "standardRules": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/StandardLifecycleRule"
+                }
+              },
+              "transitionDefaultMinimumObjectSize": {
+                "type": "string"
+              },
+              "hourly": {
+                "$ref": "#/components/schemas/HourlyLifecycle"
+              },
+              "versioning": {
+                "type": "string",
+                "enum": [
+                  "ENABLED",
+                  "SUSPENDED"
+                ]
+              },
+              "tierChoices": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TierChoice"
+                },
+                "maxItems": 50
+              },
+              "referencedTiers": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TierChoice"
+                }
+              },
+              "nextTierPageToken": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "sections"
+            ]
+          },
+          "LifecycleSection": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "AVAILABLE",
+                  "NOT_CONFIGURED",
+                  "PERMISSION_DENIED",
+                  "UNAVAILABLE",
+                  "UNSUPPORTED"
+                ]
+              },
+              "etag": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "StandardLifecycleRule": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "prefix": {
+                "type": "string"
+              },
+              "filter": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "prefix": {
+                    "type": "string"
+                  },
+                  "tag": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "key": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "and": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "prefix": {
+                        "type": "string"
+                      },
+                      "tags": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "key": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      },
+                      "objectSizeGreaterThan": {
+                        "type": "string",
+                        "pattern": "^-?[0-9]+$"
+                      },
+                      "objectSizeLessThan": {
+                        "type": "string",
+                        "pattern": "^-?[0-9]+$"
+                      }
+                    }
+                  },
+                  "objectSizeGreaterThan": {
+                    "type": "string",
+                    "pattern": "^-?[0-9]+$"
+                  },
+                  "objectSizeLessThan": {
+                    "type": "string",
+                    "pattern": "^-?[0-9]+$"
+                  }
+                }
+              },
+              "expiration": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "date": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "days": {
+                    "type": "integer"
+                  },
+                  "expiredObjectAllVersions": {
+                    "type": "boolean"
+                  },
+                  "expiredObjectDeleteMarker": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "noncurrentVersionExpiration": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "noncurrentDays": {
+                    "type": "integer"
+                  },
+                  "newerNoncurrentVersions": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "transitions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "date": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "days": {
+                      "type": "integer"
+                    },
+                    "storageClass": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "noncurrentVersionTransitions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "noncurrentDays": {
+                      "type": "integer"
+                    },
+                    "newerNoncurrentVersions": {
+                      "type": "integer"
+                    },
+                    "storageClass": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "abortIncompleteMultipartUpload": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "daysAfterInitiation": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "delMarkerExpiration": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "days": {
+                    "type": "integer"
+                  }
+                }
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "HourlyLifecycle": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "version": {
+                "type": "integer",
+                "enum": [
+                  1
+                ]
+              },
+              "revision": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "rules": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "Enabled",
+                        "Disabled"
+                      ]
+                    },
+                    "hours": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "filter": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "prefix": {
+                          "type": "string"
+                        },
+                        "tags": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "key": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "key",
+                              "value"
+                            ]
+                          }
+                        },
+                        "objectSizeGreaterThan": {
+                          "type": "integer"
+                        },
+                        "objectSizeLessThan": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status",
+                    "hours",
+                    "filter"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "version",
+              "revision",
+              "rules"
+            ]
+          },
+          "TierChoice": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "provider"
+            ]
+          },
+          "TierList": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "tiers": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TierChoice"
+                }
+              },
+              "nextPageToken": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tiers"
+            ]
+          },
         "BucketNotifications": {
           "type": "object",
           "additionalProperties": false,

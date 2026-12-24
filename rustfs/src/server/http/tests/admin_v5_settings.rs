@@ -815,3 +815,108 @@ fn admin_v5_bucket_versioning_writes_require_the_current_settings_revision() {
         assert_eq!(v5_json(read().await, StatusCode::OK), current);
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_lifecycle_keeps_rule_versioning_and_tier_grants_independent() {
+    use crate::admin::storage_api::bucket::metadata::{BUCKET_LIFECYCLE_CONFIG, BUCKET_VERSIONING_CONFIG};
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-bucket-lifecycle", || async {
+        const PATH: &str = "/rustfs/admin/v5/buckets/settings-test/lifecycle";
+        const TIERS: &str = "/rustfs/admin/v5/tiers";
+        const VERSIONS: &str = "storage-allowed";
+        const TIER_READER: &str = "info-unrelated";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let rule = json!({"Effect":"Allow", "Action":"s3:GetBucketLifecycle", "Resource":"arn:aws:s3:::settings-test"});
+        let version = json!({"Effect":"Allow", "Action":"s3:GetBucketVersioning", "Resource":"arn:aws:s3:::settings-test"});
+        let tiers = json!({"Effect":"Allow", "Action":"admin:ListTier"});
+        for (key, statements) in [
+            (READER, json!([rule])),
+            (VERSIONS, json!([version])),
+            (TIER_READER, json!([rule, tiers])),
+        ] {
+            iam.set_policy(key, super::admin_v5_users::policy(statements)).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, key).await.unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
+        let get = |key: &str, path: &str, query: &str| {
+            let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+            answer(edge.clone(), signed(path, query, AUTHORITY, key, secret, Signed::Header))
+        };
+
+        v5_json(get("info-allowed", PATH, "").await, StatusCode::FORBIDDEN);
+        v5_json(get(READER, TIERS, "view=BASIC").await, StatusCode::FORBIDDEN);
+        v5_json(get(TIER_READER, TIERS, "view=WITH_STATS").await, StatusCode::BAD_REQUEST);
+        let empty = v5_json(get(READER, PATH, "").await, StatusCode::OK);
+        assert_eq!(empty["sections"]["standard"]["state"], "NOT_CONFIGURED");
+        assert_eq!(empty["sections"]["hourly"]["state"], "NOT_CONFIGURED");
+        assert_eq!(empty["hourly"]["rules"], json!([]));
+        assert_eq!(
+            empty["sections"]["hourly"]["etag"],
+            format!("\"{}\"", empty["hourly"]["revision"].as_str().unwrap())
+        );
+
+        let standard = br#"<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status>
+          <Filter><And><Prefix>logs/</Prefix><Tag><Key>owner</Key><Value>team</Value></Tag>
+          <ObjectSizeGreaterThan>9007199254740993</ObjectSizeGreaterThan></And></Filter>
+          <Expiration><Days>30</Days></Expiration>
+          <NoncurrentVersionExpiration><NoncurrentDays>7</NoncurrentDays><NewerNoncurrentVersions>2</NewerNoncurrentVersions></NoncurrentVersionExpiration>
+          <AbortIncompleteMultipartUpload><DaysAfterInitiation>2</DaysAfterInitiation></AbortIncompleteMultipartUpload>
+        </Rule></LifecycleConfiguration>"#;
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_LIFECYCLE_CONFIG, standard.to_vec())
+            .await
+            .unwrap();
+        env.ecstore
+            .update_bucket_metadata_config(
+                BUCKET,
+                BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+
+        let rules = v5_json(get(READER, PATH, "").await, StatusCode::OK);
+        assert_ne!(rules["sections"]["standard"]["etag"], empty["sections"]["standard"]["etag"]);
+        assert_eq!(
+            rules["standardRules"],
+            json!([{
+                "id":"expire", "status":"Enabled", "filter":{"and":{
+                    "prefix":"logs/", "tags":[{"key":"owner","value":"team"}], "objectSizeGreaterThan":"9007199254740993"
+                }},
+                "expiration":{"days":30}, "noncurrentVersionExpiration":{"noncurrentDays":7,"newerNoncurrentVersions":2},
+                "abortIncompleteMultipartUpload":{"daysAfterInitiation":2}
+            }])
+        );
+        assert_eq!(rules["sections"]["versioning"]["state"], "PERMISSION_DENIED");
+        assert_eq!(rules["sections"]["tiers"]["state"], "PERMISSION_DENIED");
+        assert!(rules.get("versioning").is_none() && rules.get("tierChoices").is_none());
+
+        let versions = v5_json(get(VERSIONS, PATH, "").await, StatusCode::OK);
+        assert_eq!(versions["sections"]["standard"]["state"], "PERMISSION_DENIED");
+        assert_eq!(versions["sections"]["hourly"]["state"], "PERMISSION_DENIED");
+        assert!(versions.get("standardRules").is_none() && versions.get("hourly").is_none());
+        assert_eq!(versions["versioning"], "ENABLED");
+
+        let basic = v5_json(get(TIER_READER, TIERS, "view=BASIC").await, StatusCode::OK);
+        let with_tiers = v5_json(get(TIER_READER, PATH, "").await, StatusCode::OK);
+        assert_eq!(with_tiers["sections"]["tiers"]["state"], "AVAILABLE");
+        assert_eq!(basic["tiers"], with_tiers["tierChoices"]);
+        assert_eq!(with_tiers["referencedTiers"], json!([]));
+
+        config.admin_v5_disabled_methods = vec!["ListTiers".into()];
+        let reduced = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let reduced = v5_json(
+            answer(reduced, signed(PATH, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header)).await,
+            StatusCode::OK,
+        );
+        assert_eq!(reduced["sections"]["tiers"], json!({"state":"UNSUPPORTED"}));
+        assert!(reduced.get("tierChoices").is_none());
+    });
+}

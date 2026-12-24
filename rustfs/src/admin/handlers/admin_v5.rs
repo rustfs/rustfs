@@ -8,6 +8,7 @@ use super::{
     account::{GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
+    bucket_lifecycle_v5::GetBucketLifecycleV5Handler,
     bucket_notifications_v5::GetBucketNotificationsV5Handler,
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
@@ -30,6 +31,7 @@ use super::{
     storage_units::GetStorageUnitsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     temporary_accounts_v5::GetTemporaryAccountV5Handler,
+    tier_lists_v5::ListTiersV5Handler,
     usage_v5::GetDataUsageV5Handler,
     users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler},
     vector_keys_v5::CheckVectorKeysV5Handler,
@@ -208,6 +210,12 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/buckets/{bucket}/notifications",
         AdminOperation(&GetBucketNotificationsV5Handler),
     )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/lifecycle",
+        AdminOperation(&GetBucketLifecycleV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/tiers", AdminOperation(&ListTiersV5Handler))?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/buckets/{bucket}/objectVersions:search",
@@ -451,6 +459,8 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "UpdateBucketSettings",
         "ClearBucketSetting",
         "GetBucketNotifications",
+        "GetBucketLifecycle",
+        "ListTiers",
         "SearchObjectVersions",
         "InspectObject",
         "CheckVectorKeys",
@@ -480,6 +490,9 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     }
     if enabled.contains(&"ListNotificationTargets") {
         views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN"]}));
+    }
+    if enabled.contains(&"ListTiers") {
+        views.push(json!({"method": "ListTiers", "views": ["BASIC"]}));
     }
     if enabled.contains(&"ListPools") {
         views.push(json!({"method": "ListPools", "views": ["BASIC", "OPERATIONS"]}));
