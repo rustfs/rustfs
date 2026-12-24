@@ -254,8 +254,8 @@ pub(crate) mod server {
                 TableDataPlanePublicationGuards, authorize_replication_only_put_headers, authorize_request,
                 authorize_staged_multipart_part, authorize_write_etag_condition, destination_version_id,
                 has_write_offset_bytes_header, load_bucket_generation, missing_req_info_error,
-                set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_read_action,
-                versioned_tagging_action,
+                set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_acl_action,
+                versioned_read_action, versioned_tagging_action,
             };
 
             #[cfg(test)]
