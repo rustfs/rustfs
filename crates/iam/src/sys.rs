@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::federation::OIDC_VIRTUAL_PARENT_CLAIM;
 use crate::manager::extract_jwt_claims;
 use crate::manager::get_default_policies;
-use crate::manager::{IamCache, IamSyncMetricsSnapshot};
+use crate::manager::{IamCache, IamSyncMetricsSnapshot, UserPolicySnapshot};
 use crate::store::GroupInfo;
 use crate::store::MappedPolicy;
 use crate::store::Store;
@@ -1208,6 +1208,15 @@ where
 
     pub fn get_user_info<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<rustfs_madmin::UserInfo>> {
         Box::pin(async move { self.store.get_user_info(name).await })
+    }
+
+    /// Capture a regular IAM user's policy sources from one published cache state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target is absent or is not a regular IAM user.
+    pub fn user_policy_snapshot(&self, name: &str) -> Result<UserPolicySnapshot> {
+        self.store.user_policy_snapshot(name)
     }
 
     pub fn set_user_status<'a>(

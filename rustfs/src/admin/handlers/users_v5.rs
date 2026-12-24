@@ -6,6 +6,7 @@
 
 use super::iam_directory_v5::{self, DirectoryRequest, UserView};
 use super::pagination_v5::valid_id;
+use super::policy_preview_v5;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::utils::owned_json_response;
 use http::StatusCode;
@@ -80,6 +81,16 @@ struct UserMfa {
 #[derive(Serialize)]
 struct SectionStatus {
     state: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserAccess {
+    #[serde(flatten)]
+    user: User,
+    policy_status: policy_preview_v5::Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_preview: Option<policy_preview_v5::PolicyPreview>,
 }
 
 #[derive(Serialize)]
@@ -179,6 +190,19 @@ impl Operation for GetUserV5Handler {
         let (id, view) = iam_directory_v5::user(&req)?;
         let directory = DirectoryRequest::resolve(&req).await?;
         directory.require(AdminAction::GetUserAdminAction, Some(&id)).await?;
+        if view == UserView::Access {
+            let snapshot = policy_preview_v5::user_snapshot(&directory, &id)?;
+            let (policy_status, policy_preview) = policy_preview_v5::user_preview(&directory, &id, &snapshot).await;
+            directory.context()?;
+            return owned_json_response(
+                StatusCode::OK,
+                &UserAccess {
+                    user: User::basic(id, snapshot.info.status),
+                    policy_status,
+                    policy_preview,
+                },
+            );
+        }
         let info = user_info(&directory, &id).await?;
         if view == UserView::Basic {
             directory.context()?;

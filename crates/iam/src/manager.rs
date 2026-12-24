@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod policy_snapshot;
+
+pub use policy_snapshot::UserPolicySnapshot;
+
 use crate::error::{Error, Result, is_err_config_not_found};
 use crate::is_iam_first_cluster_node_local;
 use crate::sys::{
@@ -1546,40 +1550,7 @@ where
     }
 
     pub async fn get_user_info(&self, name: &str) -> Result<rustfs_madmin::UserInfo> {
-        let cache = self.cache.snapshot();
-        let users = Arc::clone(&cache.users);
-        let policies = Arc::clone(&cache.user_policies);
-        let group_members = Arc::clone(&cache.user_group_memberships);
-
-        let u = match users.get(name) {
-            Some(u) => u,
-            None => return Err(Error::NoSuchUser(name.to_string())),
-        };
-
-        if u.credentials.is_temp() || u.credentials.is_service_account() {
-            return Err(Error::IAMActionNotAllowed);
-        }
-
-        let mut uinfo = rustfs_madmin::UserInfo {
-            status: if u.credentials.is_valid() {
-                AccountStatus::Enabled
-            } else {
-                AccountStatus::Disabled
-            },
-            updated_at: u.update_at,
-            ..Default::default()
-        };
-
-        if let Some(p) = policies.get(name) {
-            uinfo.policy_name = Some(p.policies.clone());
-            uinfo.updated_at = Some(p.update_at);
-        }
-
-        if let Some(members) = group_members.get(name) {
-            uinfo.member_of = Some(members.iter().cloned().collect());
-        }
-
-        Ok(uinfo)
+        policy_snapshot::user_info(&self.cache.snapshot(), name)
     }
 
     // returns all users (not STS or service accounts)
@@ -3424,6 +3395,51 @@ mod tests {
         ] {
             assert!(!captured.contains(forbidden), "credential material must not appear in logs: {forbidden}");
         }
+    }
+
+    #[tokio::test]
+    async fn user_policy_snapshot_keeps_one_publication() {
+        let iam = build_test_iam_cache(FailingInitialLoadStore);
+        let user = UserIdentity::new(Credentials {
+            access_key: "alice".to_owned(),
+            secret_key: "alice-fixture-secret".to_owned(),
+            status: STATUS_ENABLED.to_owned(),
+            ..Default::default()
+        });
+        let now = OffsetDateTime::now_utc();
+        let mut group = GroupInfo::new(vec!["alice".to_owned()]);
+        let policy = PolicyDoc::new(Policy {
+            version: "old".into(),
+            ..Policy::default()
+        });
+        iam.cache.with_write_lock(|cache| {
+            cache.add_or_update_user("alice", &user, now);
+            cache.add_or_update_user_policy("alice", &MappedPolicy::new("direct"), now);
+            cache.add_or_update_user_group_membership("alice", &HashSet::from(["team".to_owned()]), now);
+            cache.add_or_update_group("team", &group, now);
+            cache.add_or_update_group_policy("team", &MappedPolicy::new("shared"), now);
+            cache.add_or_update_policy_doc("shared", &policy, now);
+        });
+
+        let before = iam.user_policy_snapshot("alice").expect("initial publication");
+        group.status = STATUS_DISABLED.to_owned();
+        let updated = PolicyDoc::new(Policy {
+            version: "new".into(),
+            ..Policy::default()
+        });
+        iam.cache.with_write_lock(|cache| {
+            cache.add_or_update_user_policy("alice", &MappedPolicy::new("updated"), now);
+            cache.add_or_update_group("team", &group, now);
+            cache.add_or_update_policy_doc("shared", &updated, now);
+        });
+        let after = iam.user_policy_snapshot("alice").expect("new publication");
+
+        assert_eq!(before.info.policy_name.as_deref(), Some("direct"));
+        assert_eq!(before.active_group_policies("team").expect("enabled group"), ["shared"]);
+        assert_eq!(before.policy_doc("shared").expect("original document").policy.version, "old");
+        assert_eq!(after.info.policy_name.as_deref(), Some("updated"));
+        assert!(after.active_group_policies("team").expect("disabled group").is_empty());
+        assert_eq!(after.policy_doc("shared").expect("updated document").policy.version, "new");
     }
 
     #[tokio::test]

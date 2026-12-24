@@ -83,13 +83,39 @@ fn admin_v5_service_accounts_keep_owner_delegation_and_pagination_scoped() {
         let revision = detail.remove("etag").unwrap();
         let revision = revision.as_str().unwrap();
         assert!(revision.starts_with('"') && revision.ends_with('"') && revision.len() > 2);
-        assert_eq!(detail.remove("policy").unwrap(), serde_json::to_value(own_policy).unwrap());
+        assert_eq!(detail.remove("policy").unwrap(), serde_json::to_value(&own_policy).unwrap());
         assert_eq!(json!(detail), summary);
         let inherited = v5_json(get(DELEGATE, OTHER_ACCOUNT, "").await, StatusCode::OK);
         assert_eq!(inherited["impliedPolicy"], true);
         assert!(inherited.get("policy").is_none());
+        assert!(inherited.get("parentPolicyStatus").is_none());
+
+        let parent_view = "view=WITH_PARENT_POLICY";
+        let delegated = v5_json(get(DELEGATE, OTHER_ACCOUNT, parent_view).await, StatusCode::OK);
+        assert_eq!(delegated["parentPolicyStatus"], json!({"state":"PERMISSION_DENIED"}));
+        assert!(delegated.get("parentPolicy").is_none());
+        iam.set_policy("fixture-parent-preview", own_policy).await.unwrap();
+        iam.policy_db_set(OTHER, UserType::Reg, false, "fixture-parent-preview")
+            .await
+            .unwrap();
+        let delegated_actions = policy(json!([
+            read_action,
+            {"Effect":"Allow","Action":"admin:GetUser"},
+            {"Effect":"Allow","Action":"admin:GetPolicy"}
+        ]));
+        iam.set_policy(DELEGATE, delegated_actions).await.unwrap();
+        let delegated = v5_json(get(DELEGATE, OTHER_ACCOUNT, parent_view).await, StatusCode::OK);
+        let access = v5_json(get(DELEGATE, "/rustfs/admin/v5/users/info-allowed", "view=ACCESS").await, StatusCode::OK);
+        assert_eq!(delegated["parent"], "users/info-allowed");
+        assert_eq!(delegated["parentPolicyStatus"], json!({"state":"AVAILABLE"}));
+        assert_eq!(delegated["parentPolicy"], access["policyPreview"]);
+        assert_eq!(delegated["parentPolicy"]["direct"], json!(["policies/fixture-parent-preview"]));
+        assert_eq!(delegated["parentPolicy"]["document"]["Statement"][0]["Sid"], "fixture-parent-preview");
+
         for path in [OTHER_ACCOUNT, MISSING_ACCOUNT] {
-            v5_json(get(OWNER, path, "").await, StatusCode::FORBIDDEN);
+            for query in ["", parent_view] {
+                v5_json(get(OWNER, path, query).await, StatusCode::FORBIDDEN);
+            }
         }
         v5_json(get(DELEGATE, MISSING_ACCOUNT, "").await, StatusCode::NOT_FOUND);
         v5_json(get(DELEGATE, OWN_ACCOUNT, "view=DETAIL").await, StatusCode::BAD_REQUEST);

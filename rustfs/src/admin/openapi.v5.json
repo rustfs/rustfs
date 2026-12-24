@@ -89,14 +89,14 @@
     "/users/{user}": {
       "get": {
         "operationId": "GetUser",
-        "description": "Read an IAM user with admin:GetUser or the applicable self-service rule. DETAIL separately checks MFA, service account count, groups and policy references. Absent values are not empty results.",
+        "description": "Read an IAM user with admin:GetUser or the applicable self-service rule. DETAIL separately checks MFA, service account count, groups and policy references. ACCESS returns an all-or-nothing policy preview. Sources require the original group and policy reads when present.",
         "parameters": [
           {"name": "user", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}},
           {
             "name": "view",
             "in": "query",
-            "description": "BASIC returns identity and status. DETAIL adds individually authorized sections without credentials or per-key details.",
-            "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}
+            "description": "BASIC returns identity and status. DETAIL adds individually authorized sections. ACCESS returns policyStatus and includes policyPreview only when available.",
+            "schema": {"type": "string", "enum": ["BASIC", "DETAIL", "ACCESS"], "default": "BASIC"}
           }
         ],
         "responses": {
@@ -790,7 +790,7 @@
       "/serviceAccounts/{serviceAccount}": {
         "get": {
           "operationId": "GetServiceAccount",
-          "description": "Read one authorized service account. An eligible caller may read its own accounts unless explicitly denied. Only an embedded restriction may be included. An inherited policy is never expanded in this view. The quoted revision describes the observed record and does not enable mutations.",
+          "description": "Read one authorized service account. An eligible caller may read its own accounts unless explicitly denied. BASIC can include an embedded restriction. WITH_PARENT_POLICY also checks whether the caller can read the stored parent and its policy sources, independently of the service account read. The quoted revision describes the observed record and does not enable mutations.",
           "parameters": [
             {
               "name": "serviceAccount",
@@ -808,7 +808,8 @@
               "schema": {
                 "type": "string",
                 "enum": [
-                  "BASIC"
+                  "BASIC",
+                  "WITH_PARENT_POLICY"
                 ],
                 "default": "BASIC"
               }
@@ -1270,6 +1271,7 @@
           "groupStatus": {"$ref": "#/components/schemas/SectionStatus"},
           "groupNames": {"type": "array", "items": {"type": "string", "pattern": "^groups/.+$"}},
           "policyStatus": {"$ref": "#/components/schemas/SectionStatus"},
+          "policyPreview": {"$ref": "#/components/schemas/PolicyPreview"},
           "policies": {"type": "array", "items": {"type": "string", "pattern": "^policies/.+$"}}
         }
       },
@@ -2249,6 +2251,12 @@
             "etag": {
               "$ref": "#/components/schemas/Etag"
             },
+            "parentPolicyStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "parentPolicy": {
+              "$ref": "#/components/schemas/PolicyPreview"
+            },
             "policy": {
               "type": "object",
               "additionalProperties": true
@@ -2537,6 +2545,27 @@
           "nodes":{"type":"array","items":{"$ref":"#/components/schemas/ResourceRef"}},
           "etag":{"$ref":"#/components/schemas/Etag"}
         }
+      },
+      "InheritedPolicy": {
+        "type": "object",
+        "required": ["group", "policies"],
+        "properties": {
+          "group": {"type": "string", "pattern": "^groups/.+$"},
+          "policies": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^policies/.+$"}}
+        },
+        "additionalProperties": false
+      },
+      "PolicyPreview": {
+        "type": "object",
+        "description": "Direct and active group policy bindings from one serving-node IAM publication. Each referenced policy contributes its document once. The revision identifies the preview contents for this user and is read-only.",
+        "required": ["direct", "inherited", "document", "revision"],
+        "properties": {
+          "direct": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^policies/.+$"}},
+          "inherited": {"type": "array", "items": {"$ref": "#/components/schemas/InheritedPolicy"}},
+          "document": {"type": "object", "additionalProperties": true},
+          "revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        },
+        "additionalProperties": false
       },
       "SectionStatus": {
         "type":"object","required":["state"],

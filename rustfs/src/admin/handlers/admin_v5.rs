@@ -390,10 +390,10 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         views.push(json!({"method": "GetAccount", "views": ["BASIC", "SESSION"]}));
     }
     if enabled.contains(&"GetUser") {
-        views.push(json!({"method": "GetUser", "views": ["BASIC", "DETAIL"]}));
+        views.push(json!({"method": "GetUser", "views": ["BASIC", "DETAIL", "ACCESS"]}));
     }
     if enabled.contains(&"GetServiceAccount") {
-        views.push(json!({"method": "GetServiceAccount", "views": ["BASIC"]}));
+        views.push(json!({"method": "GetServiceAccount", "views": ["BASIC", "WITH_PARENT_POLICY"]}));
     }
     if enabled.contains(&"ListNotificationTargets") {
         views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN"]}));

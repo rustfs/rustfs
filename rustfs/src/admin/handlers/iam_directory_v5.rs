@@ -121,6 +121,8 @@ pub(super) enum UserView {
     #[default]
     Basic,
     Detail,
+    Access,
+    WithParentPolicy,
 }
 
 #[derive(Deserialize)]
@@ -133,7 +135,9 @@ fn parse_member(path: &str, query: Option<&str>, collection: &str) -> S3Result<(
     let invalid = || s3_error!(InvalidArgument, "invalid directory resource");
     let detail: Detail = parse_query(query)?;
     match (collection, &detail.view) {
-        (_, None) | ("users", _) | ("serviceAccounts", Some(UserView::Basic)) => {}
+        (_, None)
+        | ("users", Some(UserView::Basic | UserView::Detail | UserView::Access))
+        | ("serviceAccounts", Some(UserView::Basic | UserView::WithParentPolicy)) => {}
         _ => return Err(invalid()),
     }
     let raw = path
@@ -152,6 +156,11 @@ fn parse_member(path: &str, query: Option<&str>, collection: &str) -> S3Result<(
 
 pub(super) fn member(req: &AdminRequest, collection: &str) -> S3Result<String> {
     parse_member(req.uri().path(), req.uri().query(), collection).map(|(id, _)| id)
+}
+
+pub(super) fn service_account(req: &AdminRequest) -> S3Result<(String, bool)> {
+    let (id, view) = parse_member(req.uri().path(), req.uri().query(), "serviceAccounts")?;
+    Ok((id, view == UserView::WithParentPolicy))
 }
 
 pub(super) fn user(req: &AdminRequest) -> S3Result<(String, UserView)> {
@@ -230,8 +239,17 @@ mod tests {
         assert!(parse_mfa_user(&format!("{user}%2Fmfa"), None).is_err());
         assert_eq!(parse_member("/rustfs/admin/v5/users/%252F", None, "users").unwrap().0, "%2F");
         assert!(parse_member(user, None, "groups").is_err());
+        assert_eq!(parse_member(user, Some("view=ACCESS"), "users").unwrap().1, UserView::Access);
+        let account = "/rustfs/admin/v5/serviceAccounts/key";
+        assert_eq!(
+            parse_member(account, Some("view=WITH_PARENT_POLICY"), "serviceAccounts")
+                .unwrap()
+                .1,
+            UserView::WithParentPolicy
+        );
+        assert!(parse_member(account, Some("view=ACCESS"), "serviceAccounts").is_err());
         for query in [
-            "view=ACCESS",
+            "view=WITH_PARENT_POLICY",
             "view=BASIC&view=DETAIL",
             "accessKey=bob",
             "view=BASIC&",
@@ -297,7 +315,7 @@ mod tests {
             let path = "/rustfs/admin/v5/users/test";
             let raw = percent_encoding::utf8_percent_encode(&value, percent_encoding::NON_ALPHANUMERIC);
             let query = format!("view={raw}");
-            prop_assert_eq!(parse_member(path, Some(&query), "users").is_ok(), matches!(value.as_str(), "BASIC" | "DETAIL"));
+            prop_assert_eq!(parse_member(path, Some(&query), "users").is_ok(), matches!(value.as_str(), "BASIC" | "DETAIL" | "ACCESS"));
             let duplicate = format!("{query}&view=DETAIL");
             prop_assert!(parse_member(path, Some(&duplicate), "users").is_err());
         }

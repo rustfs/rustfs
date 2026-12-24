@@ -3,8 +3,9 @@
 
 //! Service account snapshots using the existing IAM directory and self-service rules.
 
-use super::iam_directory_v5::{DirectoryRequest, member, name};
+use super::iam_directory_v5::{DirectoryRequest, name, service_account};
 use super::pagination_v5::{DirectoryPage, parse_query, valid_id};
+use super::policy_preview_v5;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::utils::owned_json_response;
 use http::StatusCode;
@@ -81,12 +82,17 @@ struct ListResponse {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Detail {
     #[serde(flatten)]
     summary: Summary,
     etag: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<Policy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_policy_status: Option<policy_preview_v5::Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_policy: Option<policy_preview_v5::PolicyPreview>,
 }
 
 #[async_trait::async_trait]
@@ -143,7 +149,7 @@ impl Operation for ListServiceAccountsV5Handler {
 impl Operation for GetServiceAccountV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let directory = DirectoryRequest::resolve(&req).await?;
-        let id = member(&req, COLLECTION)?;
+        let (id, with_parent_policy) = service_account(&req)?;
         let owned_only = match directory.require(LIST_ACTION, None).await {
             Ok(()) => false,
             Err(error) if error.code() == &S3ErrorCode::AccessDenied => {
@@ -174,12 +180,21 @@ impl Operation for GetServiceAccountV5Handler {
         if !revision.bytes().all(|b| b.is_ascii_graphic() && b != b'"') {
             return Err(s3_error!(ServiceUnavailable));
         }
+        let (parent_policy_status, parent_policy) = if with_parent_policy {
+            let (status, preview) = policy_preview_v5::parent_preview(&directory, &account.parent_user).await;
+            (Some(status), preview)
+        } else {
+            (None, None)
+        };
+        directory.context()?;
         owned_json_response(
             StatusCode::OK,
             &Detail {
                 summary: account.try_into()?,
                 etag: format!("\"{revision}\""),
                 policy,
+                parent_policy_status,
+                parent_policy,
             },
         )
     }

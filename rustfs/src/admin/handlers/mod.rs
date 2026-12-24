@@ -78,6 +78,7 @@ pub mod plugins_catalog;
 pub mod plugins_instances;
 pub mod policies;
 pub(crate) mod policies_v5;
+mod policy_preview_v5;
 mod pool_inventory_v5;
 mod pool_operations_v5;
 pub mod pools;
