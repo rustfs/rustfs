@@ -97,6 +97,8 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_save_rule::NAME
+            | ops::post_v5_buckets_by_bucket_notifications_remove_rule::NAME
+            | ops::post_v5_buckets_by_bucket_notifications_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
             | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
             | ops::post_v5_buckets_by_bucket_quota_clear::NAME
@@ -370,6 +372,12 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::post_v5_buckets_by_bucket_lifecycle_save_rule::NAME => {
             Some(ops::post_v5_buckets_by_bucket_lifecycle_save_rule::AUTH)
+        }
+        ops::post_v5_buckets_by_bucket_notifications_remove_rule::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_notifications_remove_rule::AUTH)
+        }
+        ops::post_v5_buckets_by_bucket_notifications_save_rule::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_notifications_save_rule::AUTH)
         }
         ops::post_v5_buckets_by_bucket_object_versions_search::NAME => {
             Some(ops::post_v5_buckets_by_bucket_object_versions_search::AUTH)
