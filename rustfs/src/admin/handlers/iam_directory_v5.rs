@@ -6,6 +6,7 @@
 use super::pagination_v5::{DirectoryPage, parse_query, valid_escapes, valid_id};
 use super::service_account::{can_fallback_view_access_key_info, may_use_owner_self_service_fallback, request_user_name};
 use super::user::should_check_deny_only;
+use crate::admin::access_key_identity::guess_user_provider;
 use crate::admin::auth::{AdminRequestOrigin, validate_admin_request};
 use crate::admin::operation::AdminRequest;
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
@@ -75,6 +76,10 @@ impl<'a> DirectoryRequest<'a> {
 
     pub(super) fn parent_key(&self) -> &str {
         request_user_name(&self.caller.credentials)
+    }
+
+    pub(super) fn access_key_provider(&self) -> &'static str {
+        guess_user_provider(&self.caller.credentials)
     }
 
     fn permits_self_service(&self) -> bool {

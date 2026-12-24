@@ -848,6 +848,22 @@
         }
       }
     },
+    "/accessKeys": {
+      "get": {
+        "operationId": "ListAccessKeys",
+        "description": "List service-account and STS metadata for one IAM parent. The provider and parent default to the caller's provider and parent. Reading across providers or parents requires admin:ListUsers in addition to admin:ListServiceAccounts. Eligible builtin owners can use the original self-service rule unless explicitly denied.",
+        "parameters": [
+          {"name": "provider", "in": "query", "schema": {"type": "string", "enum": ["builtin", "ldap", "openid"]}},
+          {"name": "parent", "in": "query", "schema": {"type": "string", "minLength": 1}},
+          {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
+          {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Authorized access keys.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccessKeyList"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/accessKeys/{key}": {
       "get": {
         "operationId": "GetAccessKey",
@@ -2299,6 +2315,15 @@
           "provider": {"type": "string", "enum": ["builtin", "ldap", "openid"]},
           "kind": {"type": "string", "enum": ["USER", "SERVICE_ACCOUNT", "STS"]},
           "expireTime": {"type": "string", "format": "date-time"}
+        },
+        "additionalProperties": false
+      },
+      "AccessKeyList": {
+        "type": "object",
+        "required": ["accessKeys"],
+        "properties": {
+          "accessKeys": {"type": "array", "items": {"$ref": "#/components/schemas/AccessKey"}},
+          "nextPageToken": {"type": "string"}
         },
         "additionalProperties": false
       },
