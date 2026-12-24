@@ -5898,15 +5898,16 @@ mod tests {
         }
     }
 
+    fn drive_metadata_prefix(root: &std::path::Path, drive: usize, bucket: &str) -> std::path::PathBuf {
+        root.join(format!("pool0-disk{drive}"))
+            .join(RUSTFS_META_BUCKET)
+            .join(BUCKET_META_PREFIX)
+            .join(bucket)
+    }
+
     fn drives_with_metadata_prefix(root: &std::path::Path, bucket: &str) -> usize {
         (0..4)
-            .filter(|drive| {
-                root.join(format!("pool0-disk{drive}"))
-                    .join(RUSTFS_META_BUCKET)
-                    .join(BUCKET_META_PREFIX)
-                    .join(bucket)
-                    .exists()
-            })
+            .filter(|drive| drive_metadata_prefix(root, *drive, bucket).exists())
             .count()
     }
 
@@ -5976,11 +5977,29 @@ mod tests {
         assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
     }
 
+    fn identity_object(bucket: &str) -> String {
+        format!("{BUCKET_META_PREFIX}/{bucket}/{}", crate::bucket::metadata::BUCKET_INCARNATION_FILE)
+    }
+
     async fn bucket_identity(store: &Arc<ECStore>, bucket: &str) -> Uuid {
         crate::bucket::metadata::load_bucket_incarnation(store.clone(), bucket)
             .await
             .expect("identity read")
             .expect("identity")
+    }
+
+    async fn repair_identity(store: &Arc<ECStore>, bucket: &str) -> Option<StorageError> {
+        let opts = rustfs_heal_contracts::heal_channel::HealOpts {
+            read_repair: true,
+            pool: Some(0),
+            set: Some(0),
+            ..Default::default()
+        };
+        store
+            .heal_object_with_proof(RUSTFS_META_BUCKET, &identity_object(bucket), "", &opts)
+            .await
+            .expect("repair result")
+            .error
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6041,6 +6060,154 @@ mod tests {
             .await
             .expect("deletion");
         assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+    }
+
+    // Prefix removal cannot be paused on Windows; see `prepared_publication_test_hooks`.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn identity_repair_cannot_outlive_bucket_deletion() {
+        use crate::disk::os::prepared_publication_test_hooks::{Stage, install_at};
+        const FINISHED: [usize; 2] = [2, 3];
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+
+        // Two drives stop just before they drop the prefix, the other two drop it.
+        let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+        let mut hooks = Vec::new();
+        let mut releases = Vec::new();
+        for (index, disk) in store.pools[0].disk_set[0].disks.read().await.iter().enumerate() {
+            if FINISHED.contains(&index) {
+                continue;
+            }
+            let prefix = disk
+                .as_ref()
+                .expect("disk")
+                .path()
+                .join(RUSTFS_META_BUCKET)
+                .join(BUCKET_META_PREFIX)
+                .join(DELETED_BUCKET);
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let arrived_tx = arrived_tx.clone();
+            hooks.push(install_at(Stage::Rename, &prefix, move || {
+                let _ = arrived_tx.send(());
+                let _ = released.recv();
+            }));
+            releases.push(release);
+        }
+        let deletion = tokio::spawn({
+            let store = store.clone();
+            async move { store.delete_bucket(DELETED_BUCKET, &DeleteBucketOptions::default()).await }
+        });
+        let bound = std::time::Duration::from_secs(20);
+        for _ in 0..releases.len() {
+            tokio::time::timeout(bound, arrived.recv())
+                .await
+                .expect("the slower drives reach their prefix removal");
+        }
+        tokio::time::timeout(bound, async {
+            while drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET) > releases.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the faster drives drop their prefix");
+
+        let mut repair = tokio::spawn({
+            let store = store.clone();
+            async move { repair_identity(&store, DELETED_BUCKET).await }
+        });
+        // An unfenced repair ends here and has already restored the identity.
+        let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut repair).await;
+        drop(releases);
+        tokio::time::timeout(bound, deletion)
+            .await
+            .expect("deletion ends")
+            .expect("deletion task")
+            .expect("deletion");
+        let repaired = match early {
+            Ok(repaired) => repaired,
+            Err(_) => tokio::time::timeout(bound, repair)
+                .await
+                .expect("the repair ends after the deletion"),
+        }
+        .expect("repair task");
+
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0, "{repaired:?}");
+        assert!(repaired.as_ref().is_some_and(crate::error::is_err_object_not_found), "{repaired:?}");
+        store
+            .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+            .await
+            .expect("the name can be used again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn cancelled_identity_repair_excludes_bucket_deletion_until_it_ends() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "repaired-bucket";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let lost = drive_metadata_prefix(dirs.path(), 3, bucket).join(crate::bucket::metadata::BUCKET_INCARNATION_FILE);
+        std::fs::remove_dir_all(&lost).expect("lose one identity copy");
+
+        let object = identity_object(bucket);
+        let (_pause, arrived, release) = crate::set_disk::ReadRepairPauseScope::install(RUSTFS_META_BUCKET, &object);
+        let caller = tokio::spawn({
+            let store = store.clone();
+            async move { repair_identity(&store, bucket).await }
+        });
+        let bound = std::time::Duration::from_secs(20);
+        tokio::time::timeout(bound, arrived.notified())
+            .await
+            .expect("the repair reaches its commit");
+        caller.abort();
+        assert!(caller.await.expect_err("the caller is gone").is_cancelled());
+
+        let mut writer = Box::pin(store.acquire_bucket_lifecycle_write_lock(bucket));
+        assert!(futures::poll!(&mut writer).is_pending(), "deletion must wait for the repair");
+        assert!(!lost.exists());
+        release.notify_one();
+        let _writer = tokio::time::timeout(bound, writer)
+            .await
+            .expect("the repair ends")
+            .expect("lifecycle writer");
+        assert!(lost.exists(), "the copy of a live bucket is repaired");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn identity_repair_reuses_the_lifecycle_lock_of_its_bucket_heal() {
+        let (_dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "repaired-bucket";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let identity = bucket_identity(&store, bucket).await;
+
+        let opts = Default::default();
+        let heal = store.run_bucket_heal_at_incarnation(bucket, identity, &opts, |store, bucket, _| async move {
+            let mut writer = Box::pin(store.acquire_bucket_lifecycle_write_lock(&bucket));
+            assert!(futures::poll!(&mut writer).is_pending(), "the bucket heal holds the reader");
+            let reader = store.acquire_bucket_lifecycle_read_lock(&bucket);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), reader)
+                    .await
+                    .is_err(),
+                "a new reader waits behind the queued writer until it times out"
+            );
+            Ok(repair_identity(&store, &bucket).await)
+        });
+        assert!(heal.await.expect("bucket heal").is_none());
     }
 
     async fn take_set_disks_offline(
