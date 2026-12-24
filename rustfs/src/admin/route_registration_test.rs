@@ -1079,7 +1079,7 @@ fn v5_openapi_matches_registered_methods_and_paths() {
             declared.insert(format!("{}|{base}{path}", verb.to_ascii_uppercase()));
         }
     }
-    let router = registered_admin_router();
+    let mut router = registered_admin_router();
     let registered = router
         .registered_routes()
         .iter()
@@ -1098,6 +1098,9 @@ fn v5_openapi_matches_registered_methods_and_paths() {
         let (method, path) = key.split_once('|').unwrap();
         assert!(!router.contains_compatible_route(method.parse().unwrap(), path), "{key}");
     }
+    router.disable_v5_methods(&["GetServiceAccount".into()]).unwrap();
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts/example"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts"));
 }
 
 #[test]

@@ -1049,9 +1049,10 @@ impl<T> S3Router<T> {
                         .map(|(_, verb)| (path, verb))
                 })
                 .ok_or_else(|| std::io::Error::other(format!("unknown Admin v5 method {method}")))?;
-            // Gateway uses lower-case parameter identifiers. Matchit requires
-            // the original identifier, even when removing a route by template.
-            let path = path.replace("{vectorBucket}", "{vector_bucket}");
+            // Matchit requires the registered parameter names when removing a route.
+            let path = path
+                .replace("{vectorBucket}", "{vector_bucket}")
+                .replace("{serviceAccount}", "{service_account}");
             if !self.table.remove(&verb, &format!("/rustfs/admin/v5{path}")) {
                 return Err(std::io::Error::other(format!("unregistered Admin v5 method {method}")));
             }
