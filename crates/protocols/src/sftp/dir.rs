@@ -318,18 +318,25 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
 
         // Reject an existing file, marker, or implicit directory before
         // overwriting the marker. Callers without read visibility keep the
-        // historical write path and do not gain an existence probe.
-        if self.is_authorized(&S3Action::HeadObject, bucket, Some(object_key)).await? {
-            for key in [object_key, dir_key.as_str()] {
-                match self
-                    .run_backend_with_err("head_object", self.storage.head_object(bucket, key, self.credentials()))
-                    .await?
-                {
-                    Ok(_) => return Err(SftpError::code(StatusCode::Failure)),
-                    Err(error) if is_not_found_error(&error) => {}
-                    Err(error) => return Err(s3_error_to_sftp("head_object", error)),
-                }
+        // historical write path and do not gain an existence probe. The file
+        // key and the trailing-slash marker key can carry different policies,
+        // so each probe is authorized against its exact key.
+        let mut can_head_object = false;
+        for key in [object_key, dir_key.as_str()] {
+            if !self.is_authorized(&S3Action::HeadObject, bucket, Some(key)).await? {
+                continue;
             }
+            can_head_object |= key == object_key;
+            match self
+                .run_backend_with_err("head_object", self.storage.head_object(bucket, key, self.credentials()))
+                .await?
+            {
+                Ok(_) => return Err(SftpError::code(StatusCode::Failure)),
+                Err(error) if is_not_found_error(&error) => {}
+                Err(error) => return Err(s3_error_to_sftp("head_object", error)),
+            }
+        }
+        if can_head_object {
             let list_input = ListObjectsV2Input::builder()
                 .bucket(BucketName::new(bucket.to_owned()).map_err(|e| s3_error_to_sftp("build_list_objects", e))?)
                 .prefix(dir_key.clone())
@@ -499,7 +506,7 @@ mod tests {
     use super::super::state::{DirCursor, HandleState, ListingContinuation};
     use super::super::test_support::{TEST_PART_SIZE, build_driver, build_driver_with_timeout, capture_tracing_at};
     use crate::common::dummy_storage::{DummyBackend, DummyError};
-    use crate::common::gateway::{with_test_auth_override, with_test_iam_unavailable};
+    use crate::common::gateway::{S3Action, with_test_auth_override, with_test_iam_unavailable};
     use russh_sftp::protocol::StatusCode;
     use russh_sftp::server::Handler;
     use std::sync::Arc;
@@ -910,10 +917,36 @@ mod tests {
             auth.as_slice(),
             [
                 ("s3:PutObject", "bucket".to_string(), Some("photos/2024/".to_string())),
-                ("s3:HeadObject", "bucket".to_string(), Some("photos/2024".to_string())),
+                ("s3:GetObject", "bucket".to_string(), Some("photos/2024".to_string())),
+                ("s3:GetObject", "bucket".to_string(), Some("photos/2024/".to_string())),
                 ("s3:ListBucket", "bucket".to_string(), Some("photos/2024/".to_string())),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn mkdir_skips_marker_probe_when_head_denied_on_marker_key() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_head_object_not_found();
+        backend.queue_put_object_ok();
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+
+        let status = with_test_auth_override(
+            |action, _, key| match action {
+                S3Action::PutObject => true,
+                S3Action::HeadObject => key == Some("photos/2024"),
+                _ => false,
+            },
+            driver.mkdir(7, "/bucket/photos/2024".to_string(), russh_sftp::protocol::FileAttributes::default()),
+        )
+        .await
+        .expect("HEAD allowed on the file key must not authorize probing the marker key");
+
+        assert!(matches!(status.status_code, StatusCode::Ok));
+        let head_calls = backend.head_object_calls();
+        assert_eq!(head_calls.len(), 1, "only the authorized file key may be probed");
+        assert_eq!(head_calls[0].key, "photos/2024");
+        assert_eq!(backend.put_object_calls().len(), 1);
     }
 
     #[tokio::test]
