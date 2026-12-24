@@ -5976,6 +5976,73 @@ mod tests {
         assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
     }
 
+    async fn bucket_identity(store: &Arc<ECStore>, bucket: &str) -> Uuid {
+        crate::bucket::metadata::load_bucket_incarnation(store.clone(), bucket)
+            .await
+            .expect("identity read")
+            .expect("identity")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn fenced_metadata_write_excludes_bucket_deletion_until_its_slowest_drive_ends() {
+        use crate::set_disk::rename_fanout_barrier::{PHASE_RENAME, arm};
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let identity = bucket_identity(&store, DELETED_BUCKET).await;
+        let object = format!("{BUCKET_META_PREFIX}/{DELETED_BUCKET}/.usage-cache.bin");
+        let slow_drive = arm(&object, 0, PHASE_RENAME);
+        let write = tokio::spawn({
+            let store = store.clone();
+            let object = object.clone();
+            async move {
+                let fence = store
+                    .acquire_bucket_metadata_write_fence(DELETED_BUCKET, Some(identity))
+                    .await?;
+                let mut opts = ObjectOptions {
+                    max_parity: true,
+                    ..Default::default()
+                };
+                Arc::new(fence).attach_owner_to_object_options(&mut opts);
+                crate::config::com::save_config_with_opts(store, &object, b"cache".to_vec(), &opts).await
+            }
+        });
+        let bound = std::time::Duration::from_secs(20);
+        tokio::time::timeout(bound, slow_drive.wait_until_paused())
+            .await
+            .expect("one drive is about to publish");
+        tokio::time::timeout(bound, write)
+            .await
+            .expect("a write quorum acknowledges the write")
+            .expect("write task")
+            .expect("write");
+
+        // The coordinator stops waiting for that drive soon after the acknowledgement.
+        let mut writer = Box::pin(store.acquire_bucket_lifecycle_write_lock(DELETED_BUCKET));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer)
+                .await
+                .is_err(),
+            "deletion must wait for a drive that can still publish"
+        );
+        slow_drive.release();
+        drop(
+            tokio::time::timeout(bound, writer)
+                .await
+                .expect("the write ends")
+                .expect("lifecycle writer"),
+        );
+        store
+            .delete_bucket(DELETED_BUCKET, &DeleteBucketOptions::default())
+            .await
+            .expect("deletion");
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+    }
+
     async fn take_set_disks_offline(
         ecstore: &ECStore,
         set: &Arc<crate::set_disk::SetDisks>,

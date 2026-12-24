@@ -7492,7 +7492,12 @@ impl SetDisks {
             let commit_decommission_object_lock_guard = std::mem::take(&mut decommission_object_lock_guard);
             let commit_publication_guard = publication_commit_guard.take();
             // A caller that fences another bucket's lifecycle, such as a write below
-            // that bucket's metadata prefix, lends its guard until the tail drains.
+            // that bucket's metadata prefix, lends its guard until the last drive ends.
+            // The tail alone would drop it with a slow drive still able to publish.
+            let commit_lent_fence = opts
+                .bucket_lifecycle_lock_owner
+                .clone()
+                .map(|owner| owner as Arc<dyn Send + Sync>);
             let commit_bucket_lifecycle_guard = bucket_lifecycle_guard
                 .take()
                 .map(Arc::new)
@@ -7855,6 +7860,7 @@ impl SetDisks {
                     .with_quorum_bounded_dispatch(bound_rename_dispatch)
                     .with_required_tail_drain(commit_write_completion != crate::object_api::WriteCompletion::Quorum)
                     .with_rollback_receipt(commit_rollback_receipt.clone())
+                    .with_lent_fence(commit_lent_fence)
                     .with_namespace_commit_guard(
                         (!is_meta_bucketname(&commit_bucket))
                             .then(|| commit_set.ctx.begin_namespace_commit_for_bucket(&commit_bucket)),
