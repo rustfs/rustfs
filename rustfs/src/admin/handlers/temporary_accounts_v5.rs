@@ -64,6 +64,6 @@ impl Operation for GetTemporaryAccountV5Handler {
         };
         let (status, mut headers, body) = owned_json_response(StatusCode::OK, &response)?.into_parts();
         json_headers(&mut headers);
-        Ok(AdminResponse::with_headers(status, headers, body))
+        Ok(AdminResponse::with_headers(status, body, headers))
     }
 }

@@ -80,6 +80,7 @@ pub(super) async fn authorize(
             | ops::get_v5_service_accounts_by_service_account::NAME
             | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
+            | ops::get_v5_temporary_accounts_by_temporary_account::NAME
             | ops::get_v5_users::NAME
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
@@ -281,6 +282,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::ListServiceAccountsAdminAction),
         )),
         ops::get_v5_storage::NAME => Some((ops::get_v5_storage::AUTH, Some(AdminAction::StorageInfoAdminAction))),
+        ops::get_v5_temporary_accounts_by_temporary_account::NAME => Some((
+            ops::get_v5_temporary_accounts_by_temporary_account::AUTH,
+            Some(AdminAction::ListTemporaryAccountsAdminAction),
+        )),
         ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
         ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::get_v5_users_by_user_mfa::NAME => Some((ops::get_v5_users_by_user_mfa::AUTH, Some(AdminAction::GetUserAdminAction))),

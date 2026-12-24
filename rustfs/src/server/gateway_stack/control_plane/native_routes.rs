@@ -107,6 +107,7 @@ native_routes!(
     get_v5_service_accounts_by_service_account::GetV5ServiceAccountsByServiceAccount,
     get_v5_storage::GetV5Storage,
     get_v5_storage_units::GetV5StorageUnits,
+    get_v5_temporary_accounts_by_temporary_account::GetV5TemporaryAccountsByTemporaryAccount,
     get_v5_users::GetV5Users,
     get_v5_users_by_user::GetV5UsersByUser,
     get_v5_users_by_user_mfa::GetV5UsersByUserMfa,
