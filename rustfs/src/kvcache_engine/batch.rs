@@ -268,6 +268,45 @@ pub(crate) fn unjoin_values(header: &ValuesHeader, payload: &Bytes) -> EngineRes
     Ok(values)
 }
 
+/// Splits a reply from a pre-limit peer while retaining only hits that fit the
+/// planned reservation for each key. A value that grew after the size query is
+/// skipped without discarding unchanged hits or exceeding the reserved total.
+pub(crate) fn unjoin_values_within_reservation(
+    header: &ValuesHeader,
+    payload: &Bytes,
+    planned: &[Option<u64>],
+) -> EngineResult<Vec<Option<Bytes>>> {
+    if planned.len() != header.sizes.len() {
+        return Err(EngineError::InvalidRequest("planned sizes do not match reply".to_owned()));
+    }
+    let mut values = Vec::with_capacity(header.sizes.len());
+    let mut at = 0usize;
+    for (size, planned_size) in header.sizes.iter().zip(planned) {
+        match size {
+            None => values.push(None),
+            Some(size) => {
+                let value_size = *size;
+                let size = usize::try_from(value_size).map_err(|_| EngineError::InvalidRequest("value size".to_owned()))?;
+                let end = at
+                    .checked_add(size)
+                    .filter(|end| *end <= payload.len())
+                    .ok_or_else(|| EngineError::InvalidRequest("values are shorter than their sizes".to_owned()))?;
+                let value = payload.slice(at..end);
+                at = end;
+                if planned_size.is_some_and(|planned| value_size <= planned) {
+                    values.push(Some(value));
+                } else {
+                    values.push(None);
+                }
+            }
+        }
+    }
+    if at != payload.len() {
+        return Err(EngineError::InvalidRequest("bytes after the last value".to_owned()));
+    }
+    Ok(values)
+}
+
 /// Number of leading `true`s.
 pub(crate) fn longest_prefix(present: &[bool]) -> usize {
     present.iter().take_while(|present| **present).count()

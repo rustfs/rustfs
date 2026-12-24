@@ -196,6 +196,30 @@ impl Grouped {
     }
 }
 
+fn decode_owner_reply(
+    indices: &[usize],
+    plan: Option<&ReadPlan>,
+    limit: u64,
+    legacy: bool,
+    header: &ValuesHeader,
+    payload: &Bytes,
+) -> EngineResult<Vec<Option<Bytes>>> {
+    if header.sizes.len() != indices.len() {
+        return Err(EngineError::InvalidRequest("invalid batch reply".to_owned()));
+    }
+    if legacy {
+        let planned: Vec<Option<u64>> = indices
+            .iter()
+            .map(|&index| plan.and_then(|plan| plan.sizes.get(index).copied().flatten()))
+            .collect();
+        return batch::unjoin_values_within_reservation(header, payload, &planned);
+    }
+    if payload.len() as u64 > limit {
+        return Err(EngineError::InvalidRequest("invalid batch reply".to_owned()));
+    }
+    batch::unjoin_values(header, payload)
+}
+
 /// A bound bucket incarnation on this node.
 struct BucketStore {
     store: Arc<KvStore>,
@@ -552,6 +576,7 @@ impl KvCacheEngine {
         };
         let plan = plan.as_ref();
         let remote = futures::future::join_all(grouped.remote.iter().map(|(node, indices)| async move {
+            let legacy_peer = plan.is_some_and(|p| p.legacy.contains(node));
             let limit = plan.map_or(batch::MAX_READ_RESPONSE_BYTES, |p| {
                 indices.iter().filter_map(|&index| p.sizes[index]).sum()
             });
@@ -560,20 +585,17 @@ impl KvCacheEngine {
                 view,
                 limit: plan.filter(|p| !p.legacy.contains(node)).map(|_| limit),
             };
+            let reply_limit = if legacy_peer {
+                batch_reply_limit(indices.len(), batch::MAX_READ_RESPONSE_BYTES)
+            } else {
+                batch_reply_limit(indices.len(), limit)
+            };
             let reply = self
-                .forward_bounded(
-                    bucket,
-                    node.clone(),
-                    PEER_GET_BATCH,
-                    wire::encode(&request, &[])?,
-                    Some(batch_reply_limit(indices.len(), limit)),
-                )
+                .forward_bounded(bucket, node.clone(), PEER_GET_BATCH, wire::encode(&request, &[])?, Some(reply_limit))
                 .await?;
             let (header, payload): (ValuesHeader, Bytes) = wire::decode(reply)?;
-            if payload.len() as u64 > limit || header.sizes.len() != indices.len() {
-                return Err(EngineError::InvalidRequest("invalid batch reply".to_owned()));
-            }
-            Ok::<_, EngineError>((indices, batch::unjoin_values(&header, &payload)?))
+            let read = decode_owner_reply(indices, plan, limit, legacy_peer, &header, &payload)?;
+            Ok::<_, EngineError>((indices, read))
         }));
         let (local, remote) = tokio::join!(local, remote);
         for (index, value) in local? {
@@ -1455,6 +1477,32 @@ mod tests {
         assert!(!grouped.remote.contains_key("d"));
         assert_eq!(plan.sizes.iter().flatten().sum::<u64>(), limit);
         assert_eq!(plan.sizes, [Some(limit - 6), Some(4), None, None, Some(1), Some(1), Some(0), None]);
+    }
+
+    #[test]
+    fn legacy_peer_reply_preserves_unchanged_hits_within_reservation() {
+        let plan = ReadPlan {
+            local: 0,
+            sizes: vec![Some(4), Some(4), Some(4)],
+            legacy: std::collections::HashSet::from(["old-peer".to_owned()]),
+        };
+        let limit = 8;
+        // The old peer ignored the per-owner limit and returned a value that grew
+        // from 4 to 8 bytes plus an unchanged 4-byte hit; the reply exceeds the
+        // owner's planned 8-byte reservation (12 bytes total).
+        let header = ValuesHeader {
+            sizes: vec![Some(8), Some(4), None],
+        };
+        let payload = Bytes::from_static(b"12345678abcd");
+        let values = decode_owner_reply(&[0, 1, 2], Some(&plan), limit, true, &header, &payload)
+            .expect("legacy peer reply within transport bound");
+        assert_eq!(values, vec![None, Some(Bytes::from_static(b"abcd")), None]);
+        let retained: usize = values.iter().flatten().map(Bytes::len).sum();
+        assert!(u64::try_from(retained).unwrap_or_default() <= limit);
+        assert!(
+            decode_owner_reply(&[0, 1, 2], Some(&plan), limit, false, &header, &payload).is_err(),
+            "a new peer that exceeds the granted limit is still rejected"
+        );
     }
 
     #[tokio::test]
