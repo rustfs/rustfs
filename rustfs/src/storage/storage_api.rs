@@ -2621,6 +2621,16 @@ pub(crate) fn update_bucket_metadata_config_if_incarnation<'a>(
     })
 }
 
+pub(crate) async fn update_versioned_bucket_replication(
+    bucket: &str,
+    data: Vec<u8>,
+    expected_incarnation: Option<uuid::Uuid>,
+) -> Result<time::OffsetDateTime> {
+    let updated = ecstore_bucket::metadata_sys::update_versioned_bucket_replication(bucket, data, expected_incarnation).await?;
+    record_scanner_maintenance_config_change(bucket, ecstore_bucket::metadata::BUCKET_REPLICATION_CONFIG);
+    Ok(updated)
+}
+
 pub(crate) fn acquire_bucket_metadata_transaction_lock<'a>(
     bucket: &'a str,
 ) -> BoxFuture<'a, Result<ecstore_bucket::metadata_sys::BucketMetadataMutationGuard>> {

@@ -17,7 +17,7 @@ use crate::admin::storage_api::bucket::{
 use crate::admin::utils::owned_json_response;
 use crate::app::bucket_usecase::{
     replace_bucket_cors, replace_bucket_encryption, replace_bucket_object_lock_retention, replace_bucket_policy,
-    replace_bucket_tags,
+    replace_bucket_tags, replace_bucket_versioning_status,
 };
 use crate::storage::authorization::{authorize_bucket_setting_read, authorize_bucket_setting_write};
 use crate::storage::req_info::ReqInfo;
@@ -161,12 +161,37 @@ enum RetentionMode {
     Compliance,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateVersioningRequest {
+    name: String,
+    etag: String,
+    versioning: VersioningStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum VersioningStatus {
+    Enabled,
+    Suspended,
+}
+
+impl VersioningStatus {
+    fn as_s3(&self) -> &'static str {
+        match self {
+            Self::Enabled => "Enabled",
+            Self::Suspended => "Suspended",
+        }
+    }
+}
+
 enum SettingsMutation {
     Tags(Option<PersistedTagging>),
     Cors(Option<CorsConfiguration>),
     Encryption(Option<PersistedBucketEncryptionConfiguration>),
     Policy(Option<Box<RawValue>>),
     ObjectLock(PersistedObjectLockConfiguration),
+    Versioning(VersioningStatus),
 }
 
 #[derive(Deserialize)]
@@ -377,7 +402,7 @@ fn config_section(
             Some("Enabled") => json!("ENABLED"),
             Some("Suspended") => json!("SUSPENDED"),
             Some(_) => return Err(UNSUPPORTED),
-            None => return Err(UNAVAILABLE),
+            None => return Ok((json!({"state":"NOT_CONFIGURED", "etag":etag}), None)),
         },
         _ => return Err(UNSUPPORTED),
     };
@@ -507,9 +532,10 @@ fn update_settings_section(query: Option<&str>) -> S3Result<&'static str> {
         Some("updateMask=encryption") => Ok("encryption"),
         Some("updateMask=policy") => Ok("policy"),
         Some("updateMask=objectLock") => Ok("objectLock"),
+        Some("updateMask=versioning") => Ok("versioning"),
         _ => Err(s3_error!(
             InvalidArgument,
-            "updateMask must select tags, cors, encryption, policy or objectLock"
+            "updateMask must select tags, cors, encryption, policy, objectLock or versioning"
         )),
     }
 }
@@ -632,7 +658,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 return Err(s3_error!(InvalidArgument, "a matching settings name and a policy object are required"));
             }
             (body.etag, body.binding_etag, SettingsMutation::Policy(Some(body.policy)))
-        } else {
+        } else if section == "objectLock" {
             let body: UpdateObjectLockRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
             if body.name != expected_name || !body.object_lock.enabled {
                 return Err(s3_error!(
@@ -661,6 +687,12 @@ impl Operation for UpdateBucketSettingsV5Handler {
                     rule,
                 }),
             )
+        } else {
+            let body: UpdateVersioningRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
+            if body.name != expected_name {
+                return Err(s3_error!(InvalidArgument, "a matching settings name is required"));
+            }
+            (body.etag, None, SettingsMutation::Versioning(body.versioning))
         };
         mutate_bucket_settings(&mut req, store, bucket, &etag, binding.as_deref(), mutation).await
     }
@@ -710,6 +742,9 @@ async fn mutate_bucket_settings(
             S3Action::PutBucketObjectLockConfigurationAction,
             S3Action::GetBucketObjectLockConfigurationAction,
         ),
+        SettingsMutation::Versioning(_) => {
+            ("versioning", S3Action::PutBucketVersioningAction, S3Action::GetBucketVersioningAction)
+        }
     };
     let Ok(snapshot) = BucketSettingsSnapshot::read(store.clone(), bucket).await else {
         return unavailable(req, bucket, &[(section, write_action)]).await;
@@ -747,6 +782,10 @@ async fn mutate_bucket_settings(
         SettingsMutation::ObjectLock(config) => (
             replace_bucket_object_lock_retention(req.envelope(), bucket, &snapshot, &config).await?,
             |row| row.object_lock_config_updated_at,
+        ),
+        SettingsMutation::Versioning(status) => (
+            replace_bucket_versioning_status(req.envelope(), bucket, &snapshot, status.as_s3()).await?,
+            |row| row.versioning_config_updated_at,
         ),
     };
 
@@ -808,7 +847,7 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn bucket_settings_update_mask_rejects_additional_query_pairs(extra in ".{0,128}") {
-            for section in ["tags", "cors", "encryption", "policy", "objectLock"] {
+            for section in ["tags", "cors", "encryption", "policy", "objectLock", "versioning"] {
                 let valid = format!("updateMask={section}");
                 let invalid = format!("{valid}&{extra}");
                 proptest::prop_assert_eq!(update_settings_section(Some(&valid)).unwrap(), section);
@@ -827,6 +866,19 @@ mod tests {
             proptest::prop_assert!(serde_json::from_str::<UpdatePolicyRequest>(&duplicate).is_err());
             let absent = format!("{{{base}}}");
             proptest::prop_assert!(serde_json::from_str::<UpdatePolicyRequest>(&absent).is_err());
+        }
+
+        #[test]
+        fn bucket_versioning_requests_only_accept_a_status(unknown in "[a-z]{1,32}") {
+            let mut input = json!({
+                "name":"buckets/photos/settings", "etag":"revision", "versioning":"ENABLED"
+            });
+            let request: UpdateVersioningRequest = serde_json::from_value(input.clone()).unwrap();
+            proptest::prop_assert_eq!(request.versioning.as_s3(), "Enabled");
+            input["versioning"] = Value::String(unknown);
+            proptest::prop_assert!(serde_json::from_value::<UpdateVersioningRequest>(input.clone()).is_err());
+            input["versioning"] = json!({"status":"SUSPENDED", "mfaDelete":"Disabled"});
+            proptest::prop_assert!(serde_json::from_value::<UpdateVersioningRequest>(input).is_err());
         }
 
         #[test]

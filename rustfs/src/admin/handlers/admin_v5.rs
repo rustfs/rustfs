@@ -338,6 +338,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "VersioningPrecondition" {
+        let body = error_details(
+            status,
+            "FAILED_PRECONDITION",
+            "VERSIONING_PRECONDITION",
+            "The bucket configuration does not permit the requested versioning state.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::BAD_REQUEST && error.code().as_str() == "InvalidPageToken" {
         let body = error_details(status, "INVALID_ARGUMENT", "INVALID_PAGE_TOKEN", "The page token is invalid.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -493,6 +502,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     }
     if has_settings_write {
         features.push("BUCKET_SETTINGS_OBJECT_LOCK_WRITE");
+        features.push("BUCKET_SETTINGS_VERSIONING_WRITE");
     }
     let mut result = json!({
         "name": "apiCapabilities",
@@ -576,7 +586,8 @@ mod tests {
                     "BUCKET_SETTINGS_CORS_WRITE",
                     "BUCKET_SETTINGS_ENCRYPTION_WRITE",
                     "BUCKET_SETTINGS_POLICY_WRITE",
-                    "BUCKET_SETTINGS_OBJECT_LOCK_WRITE"
+                    "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
+                    "BUCKET_SETTINGS_VERSIONING_WRITE"
                 ])
             );
         }
@@ -587,7 +598,8 @@ mod tests {
                 "BUCKET_SETTINGS_CORS_WRITE",
                 "BUCKET_SETTINGS_ENCRYPTION_WRITE",
                 "BUCKET_SETTINGS_POLICY_WRITE",
-                "BUCKET_SETTINGS_OBJECT_LOCK_WRITE"
+                "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
+                "BUCKET_SETTINGS_VERSIONING_WRITE"
             ]),
         );
     }
@@ -599,7 +611,11 @@ mod tests {
         }
         assert_eq!(
             capabilities(true, &["ClearBucketSetting".to_owned()])["features"],
-            json!(["CLUSTER_SECTIONS", "BUCKET_SETTINGS_OBJECT_LOCK_WRITE"])
+            json!([
+                "CLUSTER_SECTIONS",
+                "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
+                "BUCKET_SETTINGS_VERSIONING_WRITE"
+            ])
         );
     }
 

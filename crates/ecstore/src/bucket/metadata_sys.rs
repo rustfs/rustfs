@@ -1742,6 +1742,34 @@ where
     Box::pin(async move { update_config_with_expected(bucket, config_file, None, mutate).await })
 }
 
+/// Write a replication configuration while versioning is still enabled.
+///
+/// # Errors
+/// Returns `ConfigNotFound` if versioning is no longer enabled, or the storage
+/// error from reading or writing the bucket generation.
+pub async fn update_versioned_bucket_replication(
+    bucket: &str,
+    data: Vec<u8>,
+    expected_incarnation: Option<Uuid>,
+) -> Result<OffsetDateTime> {
+    use super::metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_VERSIONING_CONFIG};
+
+    update_config_with_expected(bucket, BUCKET_REPLICATION_CONFIG, expected_incarnation, |current| {
+        if let Some(raw_len) = current.xml_config_unreadable_len(BUCKET_VERSIONING_CONFIG) {
+            return Err(unreadable_config_error(bucket, BUCKET_VERSIONING_CONFIG, raw_len));
+        }
+        if !current
+            .versioning_config
+            .as_ref()
+            .is_some_and(|config| config.status.as_deref() == Some("Enabled"))
+        {
+            return Err(Error::ConfigNotFound);
+        }
+        Ok(data)
+    })
+    .await
+}
+
 #[cfg(test)]
 pub(crate) async fn mutate_managed_bucket_config_in(
     ctx: &crate::runtime::instance::InstanceContext,
@@ -2607,6 +2635,61 @@ pub(crate) fn read_scoped_quota_snapshot<'a>(
     })
 }
 
+// The caller has decoded the persisted document. Edit the Status element in
+// place so even fields the persistence decoder skips survive the write.
+fn replace_versioning_xml_status(raw: &[u8], status: &str) -> Option<Vec<u8>> {
+    use quick_xml::events::Event;
+
+    let status_element = |root: &[u8]| {
+        let prefix = root.strip_suffix(b"VersioningConfiguration")?;
+        Some([b"<", prefix, b"Status>", status.as_bytes(), b"</", prefix, b"Status>"].concat())
+    };
+    let mut reader = quick_xml::Reader::from_reader(raw);
+    let mut depth = 0usize;
+    loop {
+        let offset = usize::try_from(reader.buffer_position()).ok()?;
+        match reader.read_event().ok()? {
+            Event::Empty(element) if depth == 0 => {
+                let end = usize::try_from(reader.buffer_position()).ok()?;
+                let name = element.name();
+                let root = name.as_ref();
+                return Some(
+                    [
+                        raw.get(..end.checked_sub(2)?)?,
+                        b">",
+                        &status_element(root)?,
+                        b"</",
+                        root,
+                        b">",
+                        raw.get(end..)?,
+                    ]
+                    .concat(),
+                );
+            }
+            Event::Start(element) if depth == 1 && element.local_name().as_ref() == b"Status" => {
+                let span = reader.read_to_end(element.name()).ok()?;
+                let start = usize::try_from(span.start).ok()?;
+                let end = usize::try_from(span.end).ok()?;
+                return Some([raw.get(..start)?, status.as_bytes(), raw.get(end..)?].concat());
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(element) if depth == 1 => {
+                return Some(
+                    [
+                        raw.get(..offset)?,
+                        &status_element(element.name().as_ref())?,
+                        raw.get(offset..)?,
+                    ]
+                    .concat(),
+                );
+            }
+            Event::End(_) => depth = depth.checked_sub(1)?,
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
 /// One immutable settings revision. A confirmed missing bucket is retained so
 /// its existence is disclosed only after the same bucket-level IAM decision.
 pub struct BucketSettingsSnapshot {
@@ -2770,6 +2853,65 @@ impl BucketSettingsSnapshot {
             Ok(data)
         })
         .await
+    }
+
+    /// Changes only the bucket versioning status from the authorized snapshot.
+    ///
+    /// # Errors
+    /// Returns `ConfigNotFound` for an incompatible bucket, `PreconditionFailed`
+    /// if the revision changed, or a storage error if the setting cannot be read or written.
+    pub async fn replace_versioning_status(&self, status: &str) -> Result<(OffsetDateTime, String)> {
+        use super::metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_VERSIONING_CONFIG};
+
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        if !matches!(status, "Enabled" | "Suspended") {
+            return Err(Error::other("invalid versioning status"));
+        }
+        let versioning = versioning_from_metadata_xml(row)?;
+        let suspended = status == "Suspended";
+        let has_replication = suspended && !row.replication_config_xml.is_empty();
+        if has_replication {
+            let raw = &row.replication_config_xml;
+            super::utils::deserialize::<PersistedReplicationConfiguration>(raw)
+                .map_err(|_| unreadable_config_error(&self.bucket, BUCKET_REPLICATION_CONFIG, raw.len()))?;
+        }
+        let excludes_keys = versioning.is_some_and(|versioning| {
+            versioning.exclude_folders.unwrap_or(false)
+                || versioning
+                    .excluded_prefixes
+                    .as_ref()
+                    .is_some_and(|prefixes| !prefixes.is_empty())
+        });
+        if row.engine_config().is_some() || has_replication || ((suspended || excludes_keys) && self.object_lock()?.is_some()) {
+            return Err(Error::ConfigNotFound);
+        }
+
+        let data = if row.versioning_config_xml.is_empty() {
+            super::utils::serialize(&VersioningConfiguration {
+                status: Some(status.to_owned()),
+                ..Default::default()
+            })
+            .map_err(Error::other)?
+        } else {
+            replace_versioning_xml_status(&row.versioning_config_xml, status)
+                .ok_or_else(|| unreadable_config_error(&self.bucket, BUCKET_VERSIONING_CONFIG, row.versioning_config_xml.len()))?
+        };
+        let xml = std::str::from_utf8(&data).map_err(Error::other)?.to_owned();
+        let updated = self
+            .replace_config(BUCKET_VERSIONING_CONFIG, |current, expected| {
+                if current.versioning_config_updated_at != expected.versioning_config_updated_at
+                    || current.versioning_config_xml != expected.versioning_config_xml
+                    || current.tagging_config_xml != expected.tagging_config_xml
+                    || current.object_lock_config_xml != expected.object_lock_config_xml
+                    || current.lock_enabled != expected.lock_enabled
+                    || (suspended && current.replication_config_xml != expected.replication_config_xml)
+                {
+                    return Err(Error::PreconditionFailed);
+                }
+                Ok(data)
+            })
+            .await?;
+        Ok((updated, xml))
     }
 
     /// Replaces the default retention of a bucket with active Object Lock and versioning.
@@ -6358,6 +6500,78 @@ mod tests {
         let current = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
         assert!(current.blocks_public_policy().unwrap());
         assert!(current.metadata().unwrap().policy_config_json.is_empty());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn versioning_status_edit_preserves_non_status_xml(extension in "[A-Za-z0-9]{1,40}") {
+            let xml = format!(
+                r#"<v:VersioningConfiguration xmlns:v="versioning" xmlns:f="future"><f:Options><f:Status>{extension}</f:Status></f:Options><v:MfaDelete>Enabled</v:MfaDelete><v:Status>Enabled</v:Status></v:VersioningConfiguration>"#
+            );
+            let updated = replace_versioning_xml_status(xml.as_bytes(), "Suspended").unwrap();
+            let expected = xml.replace("<v:Status>Enabled", "<v:Status>Suspended");
+            proptest::prop_assert_eq!(updated.as_slice(), expected.as_bytes());
+
+            let nested_only = xml.replace("<v:Status>Enabled</v:Status>", "");
+            let updated = replace_versioning_xml_status(nested_only.as_bytes(), "Suspended").unwrap();
+            proptest::prop_assert_eq!(updated.as_slice(), expected.as_bytes());
+            let malformed = xml.replace("</v:Status>", "");
+            proptest::prop_assert!(replace_versioning_xml_status(malformed.as_bytes(), "Suspended").is_none());
+        }
+    }
+
+    #[test]
+    fn versioning_status_edit_expands_an_empty_document() {
+        let xml = br#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>"#;
+        let updated = replace_versioning_xml_status(xml, "Enabled").unwrap();
+        assert_eq!(
+            updated,
+            br#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>"#
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_versioning_snapshot_preserves_extensions_and_fences_object_lock() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-versioning";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let original = b"<VersioningConfiguration><ExcludeFolders>true</ExcludeFolders><ExcludedPrefixes><Prefix>tmp/</Prefix></ExcludedPrefixes><MfaDelete>Enabled</MfaDelete><Status>Enabled</Status></VersioningConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, original.to_vec())
+            .await
+            .unwrap();
+
+        let previous = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let (_, xml) = previous.replace_versioning_status("Suspended").await.unwrap();
+        assert_eq!(
+            xml,
+            std::str::from_utf8(original)
+                .unwrap()
+                .replace("<Status>Enabled", "<Status>Suspended")
+        );
+        assert!(matches!(
+            previous.replace_versioning_status("Enabled").await,
+            Err(Error::PreconditionFailed)
+        ));
+
+        let current = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                OBJECT_LOCK_CONFIG,
+                b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            current.replace_versioning_status("Enabled").await,
+            Err(Error::PreconditionFailed)
+        ));
+        let locked = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert!(matches!(locked.replace_versioning_status("Enabled").await, Err(Error::ConfigNotFound)));
+        assert!(matches!(locked.replace_versioning_status("Suspended").await, Err(Error::ConfigNotFound)));
     }
 
     #[tokio::test]

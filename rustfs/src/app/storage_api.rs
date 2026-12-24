@@ -888,6 +888,7 @@ pub(crate) mod bucket {
         pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
             BucketSettingsSnapshot, get_accelerate_config, get_logging_config, get_request_payment_config, get_website_config,
         };
+        pub(crate) use crate::storage::storage_api::update_versioned_bucket_replication;
         use std::sync::Arc;
 
         use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};

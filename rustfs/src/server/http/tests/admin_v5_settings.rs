@@ -713,3 +713,105 @@ fn admin_v5_object_lock_retention_is_conditional_and_keeps_object_lock_enabled()
         assert_eq!(v5_json(versioning, StatusCode::OK)["versioning"], "ENABLED");
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_versioning_writes_require_the_current_settings_revision() {
+    use crate::app::storage_api::bucket_usecase::bucket::metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_VERSIONING_CONFIG};
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+    use http::header::CONTENT_TYPE;
+    use serde_json::Value;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-versioning-write", || async {
+        const WRITER: &str = "list-allowed";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, label, action) in [
+            (READER, "settings-versioning-reader", "s3:GetBucketVersioning"),
+            (WRITER, "settings-versioning-writer", "s3:PutBucketVersioning"),
+        ] {
+            let rules = super::admin_v5_users::policy(json!([
+                {"Effect":"Allow","Action":action,"Resource":"arn:aws:s3:::settings-test"}
+            ]));
+            iam.set_policy(label, rules).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, label).await.unwrap();
+        }
+
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let read = || {
+            answer(
+                edge.clone(),
+                signed(SETTINGS, "sections=versioning", AUTHORITY, READER, USER_SECRET, Signed::Header),
+            )
+        };
+        let patch = |key: &str, body: Value| {
+            let mut request = signed_body_request(
+                Method::PATCH,
+                SETTINGS,
+                "updateMask=versioning",
+                key,
+                USER_SECRET,
+                Bytes::from(body.to_string()),
+            );
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            answer(edge.clone(), request)
+        };
+
+        let virgin = v5_json(read().await, StatusCode::OK);
+        env.ecstore
+            .update_bucket_metadata_config(
+                BUCKET,
+                BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><MfaDelete>Disabled</MfaDelete><FutureExtension/></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+        let initial = v5_json(read().await, StatusCode::OK);
+        assert_eq!(initial["sections"]["versioning"]["state"], "NOT_CONFIGURED");
+        assert_ne!(initial["sections"]["versioning"]["etag"], virgin["sections"]["versioning"]["etag"]);
+        let mut update = json!({
+            "name":"buckets/settings-test/settings",
+            "etag":initial["sections"]["versioning"]["etag"],
+            "versioning":"ENABLED"
+        });
+        v5_json(patch(READER, update.clone()).await, StatusCode::FORBIDDEN);
+        let saved = v5_json(patch(WRITER, update.clone()).await, StatusCode::OK);
+        assert_eq!(saved["sections"], json!({"versioning":{"state":"PERMISSION_DENIED"}}));
+        assert!(saved.get("versioning").is_none());
+        v5_json(patch(WRITER, update.clone()).await, StatusCode::CONFLICT);
+
+        let current = v5_json(read().await, StatusCode::OK);
+        assert_eq!(current["versioning"], "ENABLED");
+        let s3 = answer(
+            edge.clone(),
+            signed("/settings-test", "versioning=", AUTHORITY, READER, USER_SECRET, Signed::Header),
+        )
+        .await;
+        assert_eq!(s3.0, StatusCode::OK);
+        assert!(std::str::from_utf8(&s3.2).unwrap().contains("<Status>Enabled</Status>"));
+        let committed = metadata_sys::BucketSettingsSnapshot::read(env.ecstore.clone(), BUCKET)
+            .await
+            .unwrap();
+        let xml = std::str::from_utf8(&committed.metadata().unwrap().versioning_config_xml).unwrap();
+        assert!(xml.contains("<MfaDelete>Disabled</MfaDelete>"));
+        assert!(xml.contains("<FutureExtension/>"));
+
+        let replication = b"<ReplicationConfiguration><Role>arn:aws:iam::123456789012:role/replication</Role><Rule><ID>primary</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:aws:s3:::target</Bucket></Destination></Rule></ReplicationConfiguration>";
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_REPLICATION_CONFIG, replication.to_vec())
+            .await
+            .unwrap();
+        update["etag"] = current["sections"]["versioning"]["etag"].clone();
+        update["versioning"] = json!("SUSPENDED");
+        let rejected = v5_json(patch(WRITER, update).await, StatusCode::CONFLICT);
+        assert_eq!(rejected["error"]["status"], "FAILED_PRECONDITION");
+        assert_eq!(rejected["error"]["details"][0]["reason"], "VERSIONING_PRECONDITION");
+        assert_eq!(v5_json(read().await, StatusCode::OK), current);
+    });
+}
