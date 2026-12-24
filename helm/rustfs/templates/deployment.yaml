@@ -43,6 +43,7 @@ spec:
         {{- include "rustfs.podAnnotations" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "rustfs.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
       {{- with include "chart.imagePullSecrets" . }}
       imagePullSecrets:
         {{- . | nindent 8 }}

@@ -71,7 +71,7 @@ pub(crate) use super::storage_api::object_usecase::concurrency::{
 use super::storage_api::object_usecase::contract::http::HTTPPreconditions;
 use super::storage_api::object_usecase::contract::namespace::NamespaceLocking;
 use super::storage_api::object_usecase::contract::object::{ListOperations as _, ObjectIO as _, ObjectOperations as _};
-use super::storage_api::object_usecase::contract::range::HTTPRangeSpec;
+use super::storage_api::object_usecase::contract::range::{HTTPRangeSpec, PartSlice};
 use super::storage_api::object_usecase::data_usage::{
     quota_object_size, record_bucket_delete_marker_memory, record_bucket_object_delete_memory,
     record_bucket_object_version_write_memory, record_bucket_object_write_memory,
@@ -83,7 +83,8 @@ use super::storage_api::object_usecase::error::{
 };
 use super::storage_api::object_usecase::head_prefix::{head_prefix_not_found_message, probe_prefix_has_children};
 use super::storage_api::object_usecase::helper::{
-    OperationHelper, build_owned_event_resp_elements, run_owned_mutation, spawn_background_with_context,
+    DetachedMutationOwnerGuard, OperationHelper, build_owned_event_resp_elements, run_owned_mutation,
+    spawn_background_with_context, spawn_delivery_with_context, spawn_detached_mutation_owner,
 };
 use super::storage_api::object_usecase::io::{
     DynReader, EtagAlgorithm, HashReader, WritePlan, compression_metadata_value, wrap_reader,
@@ -121,11 +122,11 @@ use super::storage_api::object_usecase::sse::{
 };
 use super::storage_api::object_usecase::storage_class as storageclass;
 use super::storage_api::object_usecase::timeout_wrapper::{GetObjectTimeoutPolicy, RequestTimeoutWrapper};
+use super::storage_api::object_usecase::{CurrentObjectSnapshot, ECStore, OldCurrentSize};
 pub(crate) use super::storage_api::object_usecase::{
     DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER,
     EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
 };
-use super::storage_api::object_usecase::{ECStore, OldCurrentSize};
 use super::storage_api::object_usecase::{
     RFC1123, check_preconditions, check_preconditions_with_etag, parse_object_lock_legal_hold_native,
     parse_object_lock_retention_native, parse_part_number_i32_to_usize, remove_object_lock_metadata_for_copy,
@@ -296,6 +297,11 @@ use crate::app::object_data_cache::{
 #[cfg(test)]
 use crate::app::object_data_cache::{ColdFillRole, ColdFillWaitOutcome, scope_cold_fill_disk_permit_owner_for_test};
 use crate::app::object_traffic_health::ObjectTrafficHealth;
+
+struct RenameSource {
+    bucket_incarnation: Uuid,
+    snapshot: Arc<CurrentObjectSnapshot>,
+}
 
 #[derive(Clone, Default)]
 pub struct DefaultObjectUsecase {

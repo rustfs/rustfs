@@ -208,6 +208,9 @@ grep -q 'RUSTFS_SCANNER_ALERT_EXCESS_FOLDERS: "65538"' <<<"$scanner_config_outpu
 
 replication_upload_output=$(render_chart --set-string config.rustfs.replication.max_uploads_per_endpoint=4)
 grep -q 'RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT: "4"' <<<"$replication_upload_output"
+# 0 turns the adaptive limit off, so it must reach the server, unlike an empty value.
+replication_upload_output=$(render_chart --set config.rustfs.replication.max_uploads_per_endpoint=0)
+grep -q 'RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT: "0"' <<<"$replication_upload_output"
 if grep -q 'RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT' <<<"$(render_chart)"; then
   echo "RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT must not be rendered by default" >&2
   exit 1
@@ -1126,3 +1129,12 @@ if [[ "$default_containers" != "rustfs" || "$default_service_ports" != "endpoint
   echo "Without extraContainers/extraPorts the pod must keep only rustfs and rustfs-svc only endpoint/console" >&2
   exit 1
 fi
+
+# Pod Security Standards restricted requires RuntimeDefault seccomp on the pod.
+for renderer in render_standalone_deployment render_distributed_statefulset; do
+  security_context_output=$("$renderer")
+  if [[ "$(yq eval '.spec.template.spec.securityContext.seccompProfile.type' - <<<"$security_context_output")" != "RuntimeDefault" ]]; then
+    echo "$renderer must set podSecurityContext.seccompProfile.type=RuntimeDefault" >&2
+    exit 1
+  fi
+done

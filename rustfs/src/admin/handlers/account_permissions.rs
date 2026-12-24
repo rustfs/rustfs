@@ -384,6 +384,7 @@ fn s3_object_target(action: S3Action) -> bool {
             | S3Action::GetObjectAction
             | S3Action::GetIncompleteUploadAction
             | S3Action::GetObjectAclAction
+            | S3Action::GetObjectVersionAclAction
             | S3Action::GetObjectAttributesAction
             | S3Action::ListMultipartUploadPartsAction
             | S3Action::PutObjectAction
@@ -431,6 +432,7 @@ fn missing_target(check: &PermissionCheck, action: Action) -> bool {
                 || matches!(
                     s3_action,
                     S3Action::GetObjectVersionAction
+                        | S3Action::GetObjectVersionAclAction
                         | S3Action::GetObjectVersionAttributesAction
                         | S3Action::DeleteObjectVersionAction
                         | S3Action::GetObjectVersionTaggingAction

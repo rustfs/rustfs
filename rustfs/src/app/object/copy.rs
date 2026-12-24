@@ -347,14 +347,48 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: CopyObjectWriteInput,
     ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
-        self.execute_copy_object_body(envelope, input)
+        self.execute_copy_object_body(envelope, input, None)
     }
-    #[inline(never)]
-    fn execute_copy_object_body(
+
+    #[cfg(feature = "ftps")]
+    pub(crate) async fn execute_rename_object(
         &self,
+        copy: RequestEnvelope,
+        input: CopyObjectWriteInput,
+        delete: RequestEnvelope,
+    ) -> S3Result<()> {
+        let Some(CopySourceValue::Bucket {
+            bucket,
+            key,
+            version_id: None,
+        }) = &input.copy_source
+        else {
+            return Err(s3_error!(InvalidRequest, "Rename requires a current source object"));
+        };
+        let (bucket, key) = (bucket.clone(), key.clone());
+        let mut observed = None;
+        self.execute_copy_object_body(copy, input, Some(&mut observed)).await?;
+        let source = observed.ok_or_else(|| s3_error!(PreconditionFailed))?;
+        // Release the copy's source reader and bucket fences before acquiring
+        // delete locks. The snapshot is revalidated under the write lock.
+        let owner = self.clone();
+        rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::DeleteObject);
+        run_owned_mutation(async move {
+            owner
+                .execute_delete_object_owned(delete, bucket, key, None, Some(source))
+                .await
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn execute_copy_object_body<'a>(
+        &'a self,
         mut envelope: RequestEnvelope,
         mut input: CopyObjectWriteInput,
-    ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
+        rename_source: Option<&'a mut Option<RenameSource>>,
+    ) -> futures::future::BoxFuture<'a, S3Result<CopyObjectWriteOutput>> {
         async move {
         reject_presigned_put_max_content_length_for_other_operation(
             envelope.headers(),
@@ -560,6 +594,9 @@ impl DefaultObjectUsecase {
         let dst_lock_object = copy_namespace_lock_object(&key, backslash_is_separator);
         let self_copy_lock = cp_src_dst_same
             || (src_bucket == bucket && copy_namespace_lock_object(&src_key, backslash_is_separator) == dst_lock_object);
+        if rename_source.is_some() && self_copy_lock {
+            return Err(s3_error!(InvalidRequest, "Rename requires distinct objects"));
+        }
         let expected_current_version_id = expected_current_version_id(envelope.headers())?;
         if expected_current_version_id.is_some()
             && (!cp_src_dst_same || version_id.is_none() || dest_version_id.is_some() || !dst_opts.versioned)
@@ -746,6 +783,12 @@ impl DefaultObjectUsecase {
         .await?;
 
         let mut src_info = gr.object_info;
+        if let Some(receipt) = rename_source {
+            *receipt = Some(RenameSource {
+                bucket_incarnation: current_source_incarnation_id,
+                snapshot: store.capture_rename_source(&src_info).map_err(ApiError::from)?,
+            });
+        }
 
         // Capture the version actually read from the source before src_info is mutated/consumed
         // below. This is the exact source version copied (issue #4976): the response must echo it
@@ -1036,8 +1079,11 @@ impl DefaultObjectUsecase {
         let cache_adapter = self.object_data_cache();
         let _ = invalidate_object_data_cache_before_mutation(&cache_adapter, &bucket, &key).await;
         let table_data_plane_publication_guards = retained_table_data_plane_publication_guards(&envelope);
+        helper = helper.with_detached_mutation_owner(DetachedMutationOwnerGuard::acquire());
+        #[cfg(test)]
+        let pause_bucket = bucket.clone();
 
-        let copy_commit = spawn_traced_join({
+        let copy_commit = spawn_detached_mutation_owner({
             let store = Arc::clone(&store);
             let table_data_plane_publication_guards = table_data_plane_publication_guards;
             Box::pin(async move {
@@ -1104,6 +1150,9 @@ impl DefaultObjectUsecase {
         let (oi, dest_versioned) = copy_commit.await.map_err(|err| {
             S3Error::with_message(S3ErrorCode::InternalError, format!("copy object commit owner task failed: {err}"))
         })??;
+
+        #[cfg(test)]
+        super::super::storage_api::object_usecase::helper::pause_committed_mutation_for_test(&pause_bucket).await;
 
         let raw_dest_version = s3_response_version_id(oi.version_id);
         let dest_version = if dest_versioned { raw_dest_version } else { None };
@@ -1635,6 +1684,93 @@ mod tests {
             )
             .await
             .expect("expected-current copy test bucket should be removed");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn copy_commit_guard_keeps_shutdown_waiting_until_delivery_is_enqueued() {
+        use crate::app::storage_api::object_usecase::helper::MutationCompletionProbe;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+        use crate::storage_api::startup::shutdown::{drain_background_deliveries, wait_for_detached_mutations};
+
+        assert!(
+            drain_background_deliveries(Duration::from_secs(5)).await,
+            "prior serial deliveries must drain before the test starts"
+        );
+        assert!(
+            wait_for_detached_mutations(Duration::from_secs(5)).await,
+            "prior serial mutation owners must drain before the test starts"
+        );
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        if current_app_context().is_none() {
+            crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+        }
+        let ambient = current_app_context().expect("copy shutdown test requires an AppContext");
+        let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+        let bucket = format!("copy-shutdown-drain-{}", Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("copy shutdown test bucket should be created");
+        let mut source = PutObjReader::from_vec(b"committed copy payload".to_vec());
+        store
+            .put_object(&bucket, "source.bin", &mut source, &ObjectOptions::default())
+            .await
+            .expect("copy shutdown source object should be written");
+
+        let probe = MutationCompletionProbe::install(&bucket);
+        let (entered, resume) = probe.pause_after_commit();
+        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        let mut envelope = copy_envelope(HeaderMap::new());
+        *envelope.uri_mut() = format!("/{bucket}/destination.bin")
+            .parse()
+            .expect("copy destination URI should parse");
+        envelope.install_req_info(crate::storage::req_info::ReqInfo {
+            bucket: Some(bucket.clone()),
+            object: Some("destination.bin".to_owned()),
+            ..Default::default()
+        });
+        let input = copy_input(&bucket, "source.bin", "destination.bin", None);
+        let copy = tokio::spawn(async move { usecase.execute_copy_object_owned(envelope, input).await });
+        tokio::time::timeout(Duration::from_secs(10), entered.wait())
+            .await
+            .expect("copy storage commit should reach the post-commit pause");
+        assert!(
+            !wait_for_detached_mutations(Duration::from_millis(50)).await,
+            "shutdown must wait while the committed copy can still enqueue its completion delivery"
+        );
+
+        let mut shutdown = tokio::spawn(async move {
+            let mutations = wait_for_detached_mutations(Duration::from_secs(5)).await;
+            let deliveries = drain_background_deliveries(Duration::from_secs(5)).await;
+            (mutations, deliveries)
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut shutdown).await.is_err(),
+            "shutdown must wait for the paused copy owner"
+        );
+        resume.wait().await;
+        let output = copy.await.expect("copy task should join").expect("copy should succeed");
+        assert!(output.e_tag.is_some());
+        let (mutations, deliveries) = tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown waiter should finish after the copy completes")
+            .expect("shutdown waiter should not panic");
+        assert!(mutations, "the detached mutation drain must complete before targets close");
+        assert!(deliveries, "the completion delivery must drain after the mutation enqueues it");
+        probe.wait_for(1, 1).await;
+
+        store
+            .delete_bucket(
+                &bucket,
+                &DeleteBucketOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("copy shutdown test bucket should be removed");
     }
 
     #[tokio::test]

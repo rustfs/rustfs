@@ -32,6 +32,79 @@ fn input() -> gateway_dto::CopyObjectInput {
     .build()
 }
 
+#[cfg(feature = "ftps")]
+#[test]
+#[serial_test::serial]
+fn ftps_rename_retains_same_etag_replacement_between_copy_and_delete() {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    use tokio::time::{Duration, timeout};
+
+    crate::app::gating_test_env::run_large_stack_test("ftps-rename-replacement", || async {
+        let root = rustfs_credentials::Credentials {
+            access_key: "rename-root".into(),
+            secret_key: "rename-secret".into(),
+            status: "on".into(),
+            ..Default::default()
+        };
+        let (_temp, context, _iam) = crate::protocols::policy_test::protocol_test_context(root.clone()).await;
+        let store = context.object_store();
+        for bucket in ["copy-source", "copy-target"] {
+            store
+                .make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("bucket");
+        }
+        let slot = crate::runtime_sources::ServerContextSlot::new();
+        assert!(slot.install(context));
+        let client = ProtocolStorageClient::new(slot);
+        let write = || async {
+            store
+                .put_object(
+                    "copy-source",
+                    "a ?&/%é",
+                    &mut StoragePutObjReader::from_vec(b"same content".to_vec()),
+                    &StorageObjectOptions::default(),
+                )
+                .await
+                .expect("write source")
+        };
+        let original = write().await;
+        let loaded = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        crate::app::object_usecase::install_delete_snapshot_test_hook("copy-source".to_owned(), loaded.clone(), resume.clone());
+        let mut rename = client.rename_object(input(), &root);
+        timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                result = &mut rename => panic!("rename finished before source cleanup: {result:?}"),
+                _ = loaded.wait() => {}
+            }
+            client
+                .head_object("copy-target", "destination", &root)
+                .await
+                .expect("copy committed");
+            let replacement = write().await;
+            assert_eq!(original.etag, replacement.etag);
+            assert_ne!(original.data_dir, replacement.data_dir);
+            resume.wait().await;
+            let err = rename.await.expect_err("replaced source must survive");
+            assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::PreconditionFailed);
+            client
+                .head_object("copy-source", "a ?&/%é", &root)
+                .await
+                .expect("replacement still present");
+            client.rename_object(input(), &root).await.expect("rename unchanged source");
+            let missing = client
+                .head_object("copy-source", "a ?&/%é", &root)
+                .await
+                .expect_err("source removed");
+            assert_eq!(missing.code(), &rustfs_s3_types::S3ErrorCode::NoSuchKey);
+        })
+        .await
+        .expect("bounded rename race");
+    });
+}
+
 fn count() -> u64 {
     rustfs_io_metrics::s3_op_metrics_snapshot()
         .into_iter()

@@ -25,12 +25,19 @@ pub enum SystemStage {
     FullReady = 3,    // System ready to serve all traffic
 }
 
+#[derive(Clone, Copy)]
+enum StartupHold {
+    Inactive,
+    Active(Instant),
+    DeferredUntilStorage(Duration),
+}
+
 /// Global readiness tracker for the service
 /// This struct uses atomic operations to track the readiness status of various components
 /// of the service in a thread-safe manner.
 pub struct GlobalReadiness {
     status: AtomicU8,
-    startup_hold: watch::Sender<Option<Instant>>,
+    startup_hold: watch::Sender<StartupHold>,
 }
 
 impl Default for GlobalReadiness {
@@ -46,7 +53,7 @@ impl GlobalReadiness {
     pub fn new() -> Self {
         Self {
             status: AtomicU8::new(SystemStage::Booting as u8),
-            startup_hold: watch::Sender::new(None),
+            startup_hold: watch::Sender::new(StartupHold::Inactive),
         }
     }
 
@@ -59,6 +66,16 @@ impl GlobalReadiness {
         self.status.fetch_max(stage, Ordering::SeqCst);
         if stage == SystemStage::FullReady as u8 {
             self.disarm_startup_hold();
+        } else if stage >= SystemStage::StorageReady as u8 {
+            self.startup_hold.send_if_modified(|hold| {
+                let StartupHold::DeferredUntilStorage(remaining) = *hold else {
+                    return false;
+                };
+                *hold = Instant::now()
+                    .checked_add(remaining)
+                    .map_or(StartupHold::Inactive, StartupHold::Active);
+                true
+            });
         }
     }
 
@@ -67,16 +84,41 @@ impl GlobalReadiness {
     pub fn arm_startup_hold(&self, duration: Duration) {
         let deadline = Instant::now().checked_add(duration).filter(|_| !duration.is_zero());
         self.startup_hold.send_if_modified(|hold| {
-            let next = if self.is_ready() { None } else { deadline };
-            let changed = hold.is_some() || next.is_some();
-            *hold = next;
+            let next = deadline.filter(|_| !self.is_ready());
+            let changed = !matches!(hold, StartupHold::Inactive) || next.is_some();
+            *hold = next.map_or(StartupHold::Inactive, StartupHold::Active);
             changed
+        });
+    }
+
+    /// An external commit may be required before storage can boot. Release
+    /// current waiters and reject new traffic promptly during that interval.
+    /// Only the unused startup budget resumes when storage becomes ready.
+    pub fn defer_startup_hold_until_storage_ready(&self) {
+        self.startup_hold.send_if_modified(|hold| {
+            let StartupHold::Active(deadline) = *hold else {
+                return false;
+            };
+            if !matches!(self.current_stage(), SystemStage::Booting) {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            *hold = if remaining.is_zero() {
+                StartupHold::Inactive
+            } else {
+                StartupHold::DeferredUntilStorage(remaining)
+            };
+            true
         });
     }
 
     /// Release requests still waiting on this instance's startup hold.
     pub fn disarm_startup_hold(&self) {
-        self.startup_hold.send_if_modified(|hold| hold.take().is_some());
+        self.startup_hold.send_if_modified(|hold| {
+            let changed = !matches!(hold, StartupHold::Inactive);
+            *hold = StartupHold::Inactive;
+            changed
+        });
     }
 
     /// Wait until the current hold is released or its deadline expires.
@@ -86,8 +128,8 @@ impl GlobalReadiness {
             return;
         }
         let mut hold = self.startup_hold.subscribe();
-        let deadline = *hold.borrow_and_update();
-        if let Some(deadline) = deadline
+        let state = *hold.borrow_and_update();
+        if let StartupHold::Active(deadline) = state
             && deadline > Instant::now()
         {
             tokio::select! {
@@ -226,6 +268,51 @@ mod tests {
         assert!(other_wait.as_mut().poll(&mut cx).is_pending());
         other.disarm_startup_hold();
         assert!(other_wait.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn external_commit_wait_releases_requests_and_preserves_only_unused_budget() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let readiness = GlobalReadiness::new();
+        readiness.arm_startup_hold(Duration::from_secs(5));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = std::pin::pin!(readiness.wait_until_ready_or_disarmed());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        readiness.defer_startup_hold_until_storage_ready();
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let resumed = Instant::now();
+        readiness.defer_startup_hold_until_storage_ready();
+        readiness.wait_until_ready_or_disarmed().await;
+        assert_eq!(Instant::now(), resumed);
+        assert!(!readiness.is_ready());
+        readiness.mark_stage(SystemStage::StorageReady);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        readiness.mark_stage(SystemStage::IamReady);
+        readiness.defer_startup_hold_until_storage_ready();
+        readiness.wait_until_ready_or_disarmed().await;
+        assert_eq!(resumed.elapsed(), Duration::from_secs(3));
+        assert!(!readiness.is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_hold_cannot_revive_disabled_expired_or_cancelled_waits() {
+        for duration in [0, 1, 5] {
+            let readiness = GlobalReadiness::new();
+            readiness.arm_startup_hold(Duration::from_secs(duration));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            readiness.defer_startup_hold_until_storage_ready();
+            if duration == 5 {
+                readiness.disarm_startup_hold();
+            }
+            readiness.mark_stage(SystemStage::StorageReady);
+            let now = Instant::now();
+            readiness.wait_until_ready_or_disarmed().await;
+            assert_eq!(Instant::now(), now);
+        }
     }
 
     #[tokio::test(start_paused = true)]

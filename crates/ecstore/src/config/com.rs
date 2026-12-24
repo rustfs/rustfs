@@ -3152,7 +3152,7 @@ mod tests {
     }
 
     #[test]
-    fn vector_maintenance_config_accepts_canonical_kvs_and_disabled_defaults() {
+    fn vector_maintenance_config_accepts_canonical_kvs_and_enabled_defaults() {
         let input =
             br#"{"s3vectors_maintenance":{"_":[{"key":"enable","value":"on"},{"key":"execution_account","value":"worker"}]}}"#;
         let config = decode_server_config_blob(input).expect("canonical KVS must decode");
@@ -3168,17 +3168,17 @@ mod tests {
         let defaults = config
             .get_value("s3vectors_maintenance", "_")
             .expect("maintenance defaults must be registered");
-        assert_eq!(defaults.get("enable"), "off");
+        assert_eq!(defaults.get("enable"), "on");
         assert_eq!(defaults.get("execution_account"), "");
-        for input in [
-            r#"{"version":"1"}"#,
-            r#"{"s3vectors_maintenance":{}}"#,
-            r#"{"s3vectors_maintenance":{"execution_account":"worker"}}"#,
-            r#"{"s3vectors_maintenance":{"enable":"off"}}"#,
+        for (input, expected_enable) in [
+            (r#"{"version":"1"}"#, "on"),
+            (r#"{"s3vectors_maintenance":{}}"#, "on"),
+            (r#"{"s3vectors_maintenance":{"execution_account":"worker"}}"#, "on"),
+            (r#"{"s3vectors_maintenance":{"enable":"off"}}"#, "off"),
         ] {
             let config = decode_server_config_blob(input.as_bytes()).expect("decode maintenance configuration");
             let kvs = config.get_value("s3vectors_maintenance", "_").expect("maintenance target");
-            assert_eq!(kvs.get(ENABLE_KEY), "off", "unexpected maintenance opt-in for {input}");
+            assert_eq!(kvs.get(ENABLE_KEY), expected_enable, "unexpected maintenance enable state for {input}");
         }
     }
 
@@ -6489,32 +6489,33 @@ mod tests {
             "unrelated config saves must not inject default s3vectors_maintenance"
         );
 
-        let mut enabled_cfg = Config::new();
+        let mut disabled_cfg = Config::new();
         let mut kvs = super::super::vector_maintenance::DEFAULT_KVS.clone();
-        kvs.insert(rustfs_config::ENABLE_KEY.into(), "on".into());
+        kvs.insert(rustfs_config::ENABLE_KEY.into(), "off".into());
         kvs.insert(rustfs_config::S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT.into(), "vec-maint-user".into());
-        super::super::vector_maintenance::install(&mut enabled_cfg, kvs);
+        super::super::vector_maintenance::install(&mut disabled_cfg, kvs);
 
-        let enabled_blob = encode_server_config_blob(&enabled_cfg, None).expect("encode enabled vector maintenance");
-        let enabled_parsed: serde_json::Map<String, Value> = serde_json::from_slice(&enabled_blob).expect("parse enabled config");
+        let disabled_blob = encode_server_config_blob(&disabled_cfg, None).expect("encode disabled vector maintenance");
+        let disabled_parsed: serde_json::Map<String, Value> =
+            serde_json::from_slice(&disabled_blob).expect("parse disabled config");
         assert_eq!(
-            enabled_parsed[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS]["enable"],
-            Value::String("on".into())
+            disabled_parsed[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS]["enable"],
+            Value::String("off".into())
         );
 
-        let reset_blob = encode_server_config_blob(&default_cfg, Some(&enabled_blob)).expect("reset configured maintenance");
+        let reset_blob = encode_server_config_blob(&default_cfg, Some(&disabled_blob)).expect("reset configured maintenance");
         let reset: Value = serde_json::from_slice(&reset_blob).expect("parse reset config");
         assert_eq!(
             reset[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS],
-            serde_json::json!({"enable": "off", "execution_account": ""})
+            serde_json::json!({"enable": "on", "execution_account": ""})
         );
-        let decoded = decode_server_config_blob(&reset_blob).expect("decode disabled vector maintenance");
+        let decoded = decode_server_config_blob(&reset_blob).expect("decode reset vector maintenance");
         assert_eq!(
             decoded
                 .get_value(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS, DEFAULT_DELIMITER)
                 .expect("explicit maintenance configuration")
                 .get(ENABLE_KEY),
-            "off"
+            "on"
         );
     }
 }

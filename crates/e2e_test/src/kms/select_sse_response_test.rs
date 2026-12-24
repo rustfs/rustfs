@@ -15,7 +15,6 @@
 //! SelectObjectContent SSE response-header compatibility (backlog#1625).
 
 use super::common::{LocalKMSTestEnvironment, sse_customer_key_md5_base64, start_kms};
-use crate::common::signed_s3_request_with_headers;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::ServerSideEncryption;
 use base64_simd::STANDARD as BASE64;
@@ -48,13 +47,11 @@ async fn raw_select(
     request_headers: &HeaderMap,
 ) -> TestResult<reqwest::Response> {
     let url = format!("{}/{bucket}/{object}?select&select-type=2", env.url);
-    signed_s3_request_with_headers(
+    env.signed_s3_request(
         Method::POST,
         &url,
         Some(SELECT_BODY.to_string()),
         Some("application/xml"),
-        &env.access_key,
-        &env.secret_key,
         request_headers,
     )
     .await
@@ -110,14 +107,14 @@ fn put_object(
 
 #[tokio::test]
 async fn select_projects_encryption_headers_and_rejects_invalid_sse_c_before_streaming() -> TestResult {
-    let mut kms = LocalKMSTestEnvironment::new().await?;
+    let mut kms = LocalKMSTestEnvironment::new_https().await?;
     let log_path = format!("{}/server.log", kms.base_env.temp_dir);
     kms.base_env.capture_log_path = Some(log_path.clone());
     kms.base_env
         .start_rustfs_server_with_env(Vec::new(), &[("RUST_LOG", "rustfs_gateway=debug,rustfs=info")])
         .await?;
     let key_id = kms.configure_local_kms().await?;
-    start_kms(&kms.base_env.url, &kms.base_env.access_key, &kms.base_env.secret_key).await?;
+    start_kms(&kms.base_env).await?;
 
     let client = kms.base_env.create_s3_client();
     let bucket = format!("select-sse-{}", Uuid::new_v4().simple());

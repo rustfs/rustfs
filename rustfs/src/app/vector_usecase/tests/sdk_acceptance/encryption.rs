@@ -1794,7 +1794,6 @@ async fn empty_bucket_case(fixture: &EncryptionFixture, server: &SdkServer) {
     put_and_read(server, index_arn).await;
     assert_snapshot_encryption(&snapshot(fixture, index_arn, true).await, &aes());
     assert_configuration_stability(fixture, server, index_arn).await;
-    server.client.delete_index().index_arn(index_arn).send().await.unwrap();
     sdk_error!(
         server.client.delete_vector_bucket().vector_bucket_name(&bucket).send().await,
         "ConflictException",
@@ -1808,6 +1807,14 @@ async fn empty_bucket_case(fixture: &EncryptionFixture, server: &SdkServer) {
         .await
         .unwrap();
     assert_eq!(retained.vector_bucket().unwrap().encryption_configuration(), Some(&aes()));
+    server.client.delete_index().index_arn(index_arn).send().await.unwrap();
+    server
+        .client
+        .delete_vector_bucket()
+        .vector_bucket_name(&bucket)
+        .send()
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -2004,7 +2011,6 @@ fn vector_aws_sdk_unencrypted_index_ignores_cached_s3_default_encryption() {
             assert!(fixture.app.kms().handle().get_encryption_service().await.is_none());
             let (storage_id, original) = restore.take().unwrap();
             set_bucket_metadata(storage_id, original).await.unwrap();
-            server.client.delete_index().index_arn(index_arn).send().await.unwrap();
             sdk_error!(
                 server.client.delete_vector_bucket().vector_bucket_name(&bucket).send().await,
                 "ConflictException",
@@ -2018,6 +2024,14 @@ fn vector_aws_sdk_unencrypted_index_ignores_cached_s3_default_encryption() {
                 .await
                 .unwrap();
             assert!(retained.vector_bucket().unwrap().encryption_configuration().is_none());
+            server.client.delete_index().index_arn(index_arn).send().await.unwrap();
+            server
+                .client
+                .delete_vector_bucket()
+                .vector_bucket_name(&bucket)
+                .send()
+                .await
+                .unwrap();
         })
         .catch_unwind()
         .await;

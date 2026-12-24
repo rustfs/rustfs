@@ -20,6 +20,8 @@ use rustfs_config::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use snap::raw::{Decoder, Encoder};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -136,10 +138,56 @@ fn write_temp_then_rename(temp_path: &Path, final_path: &Path, payload: &[u8]) -
     Ok(())
 }
 
+/// Creates a queue directory tree with owner-only permissions on Unix, tightening an existing
+/// queue root as well as new directories. Other platforms keep the default ACL behavior.
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+/// Creates an owner-only queue payload file on Unix. Other platforms keep the default ACL behavior.
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        File::create(path)
+    }
+}
+
+/// Tightens an already-created queue payload file to owner-only permissions on Unix. Best effort:
+/// an existing read-only or foreign-owned file must not stop the queue from opening.
+fn tighten_private_file(path: &Path, metadata: &std::fs::Metadata) {
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o077 != 0 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, metadata);
+}
+
 /// Writes payload to path and flushes the file to disk before returning, so the bytes are durable
 /// before the caller renames the file into place.
 fn write_and_sync_temp(path: &Path, payload: &[u8]) -> Result<(), StoreError> {
-    let mut file = std::fs::File::create(path).map_err(StoreError::Io)?;
+    let mut file = create_private_file(path).map_err(StoreError::Io)?;
     file.write_all(payload).map_err(StoreError::Io)?;
     file.sync_all().map_err(StoreError::Io)?;
     Ok(())
@@ -705,7 +753,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> QueueStore<T> {
         let parent = path
             .parent()
             .ok_or_else(|| StoreError::Internal(format!("store entry path {} has no parent directory", path.display())))?;
-        std::fs::create_dir_all(parent).map_err(StoreError::Io)?;
+        create_private_dir_all(parent).map_err(StoreError::Io)?;
 
         let payload: std::borrow::Cow<'_, [u8]> = if key.compress {
             let mut encoder = Encoder::new();
@@ -806,6 +854,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> QueueStore<T> {
                 std::fs::remove_file(entry.path()).map_err(StoreError::Io)?;
                 continue;
             }
+            tighten_private_file(&entry.path(), &metadata);
             count += 1;
             bytes = bytes.checked_add(metadata.len()).ok_or(StoreError::LimitExceeded)?;
         }
@@ -922,7 +971,7 @@ where
             .fs_guard
             .write()
             .map_err(|_| StoreError::Internal("Failed to acquire write lock on store filesystem".to_string()))?;
-        std::fs::create_dir_all(&self.directory).map_err(|error| io_error_with_path(&self.directory, error))?;
+        create_private_dir_all(&self.directory).map_err(|error| io_error_with_path(&self.directory, error))?;
 
         let dir_entries = std::fs::read_dir(&self.directory).map_err(|error| io_error_with_path(&self.directory, error))?;
         let mut entries_map = self
@@ -968,6 +1017,7 @@ where
                 continue;
             }
 
+            tighten_private_file(&entry_path, &metadata);
             live_bytes = live_bytes.checked_add(metadata.len()).ok_or(StoreError::LimitExceeded)?;
             entries_map.insert(file_name, metadata.len());
         }
@@ -1311,7 +1361,7 @@ where
 
         let failed_dir = self.failed_dir();
         if !failed_dir.exists() {
-            std::fs::create_dir_all(&failed_dir).map_err(StoreError::Io)?;
+            create_private_dir_all(&failed_dir).map_err(StoreError::Io)?;
             // Best-effort: persist the lazily created directory entry in the queue directory, the
             // same durability discipline the live write path applies after its rename.
             Self::fsync_dir(&self.directory);
@@ -2001,6 +2051,32 @@ mod tests {
         let order_after: Vec<String> = reopened.list().iter().map(|k| k.to_key_string()).collect();
 
         assert_eq!(order_before, order_after);
+
+        let _ = store.delete();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_store_uses_private_permissions_on_new_and_existing_roots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_store_dir("private-perms");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = QueueStore::<String>::new_with_compression(&dir, 32, ".test", false);
+        store.open().unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+        store.put(Arc::new("secret-event".to_string())).unwrap();
+        let entry_path = dir.join(store.list()[0].to_key_string());
+        assert_eq!(std::fs::metadata(&entry_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        store.put_failed_raw("failed-event", b"secret-failed-payload").unwrap();
+        let failed_dir = store.failed_dir();
+        assert_eq!(std::fs::metadata(&failed_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let failed_path = failed_dir.join("failed-event");
+        assert_eq!(std::fs::metadata(&failed_path).unwrap().permissions().mode() & 0o777, 0o600);
 
         let _ = store.delete();
     }
