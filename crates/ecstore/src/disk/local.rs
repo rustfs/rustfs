@@ -42,6 +42,8 @@ mod multipart_staging;
 mod placement_claim;
 pub(crate) mod pool_meta_native;
 mod replacement_lease;
+#[cfg(target_os = "linux")]
+mod shard;
 #[cfg(any(target_os = "linux", test))]
 #[path = "uring_driver_budget.rs"]
 mod uring_driver_budget;
@@ -11091,6 +11093,16 @@ impl LocalDisk {
     // Get the absolute path of a bucket
     pub fn get_bucket_path(&self, bucket: &str) -> Result<PathBuf> {
         local_disk_bucket_path(&self.root, bucket)
+    }
+
+    /// Open a shard relative to this disk's mount lease and a pinned volume.
+    /// The caller must run the open and subsequent reads on a blocking thread.
+    ///
+    /// # Errors
+    /// Rejects noncanonical paths, symlinks and escapes, and propagates I/O errors.
+    #[cfg(target_os = "linux")]
+    pub fn open_shard_for_read(&self, volume: &str, key: &str) -> std::io::Result<std::fs::File> {
+        shard::open(&self.mount_lease, volume, key)
     }
 
     #[cfg(any(unix, test, feature = "test-util"))]

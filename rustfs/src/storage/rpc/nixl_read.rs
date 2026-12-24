@@ -234,28 +234,18 @@ pub(crate) fn handle_read_file_nixl(req: Request<Incoming>) -> BoxFuture<'static
         let Disk::Local(local) = disk.as_ref() else {
             return refuse(StatusCode::BAD_REQUEST, "disk_not_local", &query.disk);
         };
-        if !super::is_canonical_shard_key(&query.path) {
-            return refuse(StatusCode::BAD_REQUEST, "bad_path", "shard path is not canonical");
-        }
-        let volume_root = match disk.get_bucket_path_if_local(&query.volume) {
-            Some(Ok(path)) => path,
-            Some(Err(error)) => return refuse(StatusCode::BAD_REQUEST, "bad_path", error),
-            None => return refuse(StatusCode::BAD_REQUEST, "disk_not_local", &query.disk),
-        };
-        let path = match local.get_object_path_if_local(&query.volume, &query.path) {
-            Ok(path) => path,
-            Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_path", error),
-        };
+        let local = local.get_disk();
 
         let chunk = match server.reserve(STAGING_WAIT).await {
             Ok(chunk) => chunk,
             Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "staging_exhausted", error),
         };
         let (offset, length) = (query.offset, query.length);
+        let path = query.path.clone();
         let read = tokio::task::spawn_blocking(move || -> std::io::Result<rustfs_nixl::StagingChunk> {
             use std::os::unix::fs::FileExt;
             let mut chunk = chunk;
-            let file = super::open_shard_contained(&path, &volume_root)?;
+            let file = local.open_shard_for_read(&query.volume, &path)?;
             let spare = chunk.spare_mut().map_err(std::io::Error::other)?;
             let dst = &mut spare[..length];
             let mut filled = 0;
@@ -279,6 +269,9 @@ pub(crate) fn handle_read_file_nixl(req: Request<Incoming>) -> BoxFuture<'static
                     HeaderValue::from_static(rustfs_rio::INTERNODE_FILE_NOT_FOUND),
                 );
                 return response;
+            }
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                return refuse(StatusCode::BAD_REQUEST, "bad_path", error);
             }
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 return refuse(StatusCode::FORBIDDEN, "path_outside_volume", error);

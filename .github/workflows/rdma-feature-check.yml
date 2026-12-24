@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - "crates/nixl/**"
+      - "crates/ecstore/src/disk/local/shard.rs"
       - "crates/cuobject/**"
       - "crates/cuobject-sys/**"
       - "rustfs/src/storage/rpc/nixl*"
