@@ -140,6 +140,65 @@ fn admin_v5_login_challenge_is_signed_and_has_no_account_selector() {
 
 #[test]
 #[serial_test::serial]
+fn legacy_mfa_mutations_reach_their_handlers_and_enforce_explicit_deny() {
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+    use rustfs_iam::mfa::TotpSecret;
+    use rustfs_madmin::account::{MfaEnrollResponse, RecoveryCodesResponse};
+    use time::OffsetDateTime;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v3-mfa-mutations", || async {
+        temp_env::async_with_vars([("RUSTFS_IAM_MASTER_KEY", Some("fixture-only-mfa-master-key"))], async {
+            const ENROLL: &str = "/rustfs/admin/v3/account/mfa/enroll";
+            const ACTIVATE: &str = "/rustfs/admin/v3/account/mfa/activate";
+            const REGENERATE: &str = "/rustfs/admin/v3/account/mfa/recovery-codes";
+            const DISABLE: &str = "/rustfs/admin/v3/account/mfa/disable";
+            const CHALLENGE: &str = "/rustfs/admin/v5/account:beginMfaChallenge";
+
+            let (_env, slot, _legacy) = admin_fixture().await;
+            let iam = slot.installed_app_context().unwrap().iam().handle();
+            let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+            config.console_enable = true;
+            let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+            let post =
+                |path, payload: Value| answer(edge.clone(), signed_json(path, READER, &serde_json::to_vec(&payload).unwrap()));
+            let challenge = || {
+                answer(
+                    edge.clone(),
+                    signed_body_request(Method::POST, CHALLENGE, "", READER, USER_SECRET, Bytes::new()),
+                )
+            };
+
+            let (status, _, body) = post(ENROLL, json!({})).await;
+            assert_eq!(status, StatusCode::OK);
+            let enrollment: MfaEnrollResponse = serde_json::from_slice(&body).unwrap();
+            let factor = TotpSecret::from_base32(&enrollment.secret_base32).unwrap();
+            let code = factor.code_at(OffsetDateTime::now_utc().unix_timestamp() as u64);
+            let (status, _, body) = post(ACTIVATE, json!({"code": code})).await;
+            assert_eq!(status, StatusCode::OK);
+            let active: RecoveryCodesResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v5_json(challenge().await, StatusCode::OK)["required"], true);
+
+            let (status, _, body) = post(REGENERATE, json!({"code": active.recovery_codes[0]})).await;
+            assert_eq!(status, StatusCode::OK);
+            let replacement: RecoveryCodesResponse = serde_json::from_slice(&body).unwrap();
+            let proof = json!({"code": replacement.recovery_codes[0], "current_secret_key": USER_SECRET});
+            assert!(post(DISABLE, proof).await.0.is_success());
+            assert_eq!(v5_json(challenge().await, StatusCode::OK), json!({"required": false}));
+
+            let deny = json!({"Effect":"Deny", "Action":"admin:ManageOwnMFA"});
+            iam.set_policy(READER, super::admin_v5_users::policy(json!([deny])))
+                .await
+                .unwrap();
+            for path in [ENROLL, ACTIVATE, REGENERATE, DISABLE] {
+                assert_eq!(post(path, json!({})).await.0, StatusCode::FORBIDDEN);
+            }
+        })
+        .await;
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_federated_service_account_uses_its_virtual_parent() {
     use rustfs_iam::federation::OIDC_VIRTUAL_PARENT_CLAIM;
     use rustfs_iam::sys::{NewServiceAccountOpts, POLICYNAME};

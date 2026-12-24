@@ -219,7 +219,11 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         return Err(s3_error!(AccessDenied, "permission queries require the caller subject"));
     }
-    let v5_caller = match request.operation {
+    let caller_action = match request.operation {
+        ops::post_v3_account_mfa_activate::NAME => Some(ops::post_v3_account_mfa_activate::AUTH.action),
+        ops::post_v3_account_mfa_disable::NAME => Some(ops::post_v3_account_mfa_disable::AUTH.action),
+        ops::post_v3_account_mfa_enroll::NAME => Some(ops::post_v3_account_mfa_enroll::AUTH.action),
+        ops::post_v3_account_mfa_recovery_codes::NAME => Some(ops::post_v3_account_mfa_recovery_codes::AUTH.action),
         ops::get_v5_account::NAME => Some(ops::get_v5_account::AUTH.action),
         ops::get_v5_api_capabilities::NAME => Some(ops::get_v5_api_capabilities::AUTH.action),
         ops::get_v5_storage_units::NAME => Some(ops::get_v5_storage_units::AUTH.action),
@@ -230,7 +234,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_account_begin_mfa_challenge::NAME => Some(ops::post_v5_account_begin_mfa_challenge::AUTH.action),
         _ => None,
     };
-    if let Some(action) = v5_caller {
+    if let Some(action) = caller_action {
         if request.action == action
             && request.resource == ResourceShape::Service
             && matches!(request.subject, Some(Subject::Caller))
@@ -243,7 +247,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         {
             return Ok(Permission::Caller);
         }
-        return Err(s3_error!(AccessDenied, "v5 service reads require the caller subject"));
+        return Err(s3_error!(AccessDenied, "admin operation requires the caller subject"));
     }
     // Aggregate operations authorize the individual sections and their visible buckets in
     // the handler. A successful check for one action never grants another section.
