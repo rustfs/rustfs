@@ -2020,6 +2020,11 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
 pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     deferred(
         HttpMethod::Get,
+        "/rustfs/admin/v5/accessKeys",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Get,
         "/rustfs/admin/v5/accessKeys/{key}",
         DeferredRoutePolicyReason::ContextualAuthorization,
     ),
