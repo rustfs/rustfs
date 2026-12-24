@@ -54,6 +54,7 @@ pub(super) async fn authorize(
             | ops::get_v5_audit_targets::NAME
             | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_kv_overview::NAME
+            | ops::get_v5_buckets_by_bucket_lifecycle::NAME
             | ops::get_v5_buckets_by_bucket_notifications::NAME
             | ops::get_v5_buckets_by_bucket_object_entries::NAME
             | ops::get_v5_buckets_by_bucket_quota::NAME
@@ -83,6 +84,7 @@ pub(super) async fn authorize(
             | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
             | ops::get_v5_temporary_accounts_by_temporary_account::NAME
+            | ops::get_v5_tiers::NAME
             | ops::get_v5_users::NAME
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
@@ -303,6 +305,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             ops::get_v5_temporary_accounts_by_temporary_account::AUTH,
             Some(AdminAction::ListTemporaryAccountsAdminAction),
         )),
+        ops::get_v5_tiers::NAME => Some((ops::get_v5_tiers::AUTH, Some(AdminAction::ListTierAction))),
         ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
         ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::get_v5_users_by_user_mfa::NAME => Some((ops::get_v5_users_by_user_mfa::AUTH, Some(AdminAction::GetUserAdminAction))),
@@ -345,6 +348,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     }
     let v5_bucket = match request.operation {
         ops::get_v5_buckets_by_bucket_kv_overview::NAME => Some(ops::get_v5_buckets_by_bucket_kv_overview::AUTH),
+        ops::get_v5_buckets_by_bucket_lifecycle::NAME => Some(ops::get_v5_buckets_by_bucket_lifecycle::AUTH),
         ops::get_v5_buckets_by_bucket_notifications::NAME => Some(ops::get_v5_buckets_by_bucket_notifications::AUTH),
         ops::get_v5_buckets_by_bucket_object_entries::NAME => Some(ops::get_v5_buckets_by_bucket_object_entries::AUTH),
         ops::get_v5_buckets_by_bucket_quota::NAME => Some(ops::get_v5_buckets_by_bucket_quota::AUTH),
@@ -649,6 +653,10 @@ mod tests {
         for (name, auth) in [
             (settings::NAME, settings::AUTH),
             (
+                ops::get_v5_buckets_by_bucket_lifecycle::NAME,
+                ops::get_v5_buckets_by_bucket_lifecycle::AUTH,
+            ),
+            (
                 ops::get_v5_buckets_by_bucket_notifications::NAME,
                 ops::get_v5_buckets_by_bucket_notifications::AUTH,
             ),
@@ -664,6 +672,25 @@ mod tests {
             request.action = "s3:PutObject";
             assert!(permission(&request).is_err());
         }
+    }
+
+    #[test]
+    fn v5_tier_directory_requires_the_service_scoped_list_action() {
+        use ops::get_v5_tiers as tiers;
+        let bucket = BucketName::new("photos").unwrap();
+        let mut request = route(tiers::NAME, tiers::AUTH, None);
+        assert_eq!(
+            permission(&request).unwrap(),
+            Permission::Admin {
+                action: Action::AdminAction(AdminAction::ListTierAction),
+                bucket: None
+            }
+        );
+        request.route_bucket = Some(&bucket);
+        assert!(permission(&request).is_err());
+        request.route_bucket = None;
+        request.action = "admin:SetTier";
+        assert!(permission(&request).is_err());
     }
 
     #[test]
