@@ -53,6 +53,8 @@ use rustfs_gateway_core::registry::{HandlerDeadlineClass, OperationSpec};
 use rustfs_gateway_core::route::{FormClaim, ShadowingDecl};
 use rustfs_gateway_core::{DerivedResourceError, NoDerived};
 use rustfs_gateway_dialect_rustfs_admin::native::extensions::control_plane;
+use rustfs_gateway_dialect_rustfs_admin::native::ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys;
+use rustfs_gateway_dialect_rustfs_admin::native::ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key as vector_query;
 // Keep codec-only operations out of the grouped `ops::{...}` import: the pinned gateway
 // admin-route inventory collector reads that group as the borrowed control-plane table.
 use rustfs_gateway_dialect_rustfs_admin::ops::sts_form_post::StsFormPost;
@@ -690,9 +692,15 @@ where
 {
     async fn call(&self, request: Req<O>) -> HandlerResult<O> {
         let router = &self.router;
-        // The legacy stack marks no custom-route request as SigV4-verified, so neither does this.
-        let mut envelope = RequestEnvelope::from_gateway(request.context(), &self.server_ctx, VerifiedSignature::default())
-            .map_err(handler_error)?;
+        // Preserve legacy custom-route semantics. Only the signed vector reads
+        // carry Gateway's verification evidence into native vector admission.
+        let signature = if matches!(O::NAME, vector_keys::NAME | vector_query::NAME) {
+            super::super::gateway_handlers::verified_signature(request.context())
+        } else {
+            VerifiedSignature::default()
+        };
+        let mut envelope =
+            RequestEnvelope::from_gateway(request.context(), &self.server_ctx, signature).map_err(handler_error)?;
         if let Some(info) = request.context().transport_extensions().get::<ReqInfo>() {
             envelope.install_req_info(info.clone());
         }

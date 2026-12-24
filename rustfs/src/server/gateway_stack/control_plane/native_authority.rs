@@ -52,6 +52,7 @@ pub(super) async fn authorize(
             | ops::get_v5_audit_targets::NAME
             | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_kv_overview::NAME
+            | ops::get_v5_buckets_by_bucket_notifications::NAME
             | ops::get_v5_buckets_by_bucket_object_entries::NAME
             | ops::get_v5_buckets_by_bucket_quota::NAME
             | ops::get_v5_buckets_by_bucket_quota_stats::NAME
@@ -59,6 +60,7 @@ pub(super) async fn authorize(
             | ops::get_v5_cluster::NAME
             | ops::get_v5_cluster_snapshot::NAME
             | ops::get_v5_data_usage::NAME
+            | ops::get_v5_decommissions::NAME
             | ops::get_v5_groups::NAME
             | ops::get_v5_groups_by_group::NAME
             | ops::get_v5_health_report::NAME
@@ -68,6 +70,10 @@ pub(super) async fn authorize(
             | ops::get_v5_notification_targets::NAME
             | ops::get_v5_policies::NAME
             | ops::get_v5_policies_by_policy::NAME
+            | ops::get_v5_pool_maintenance::NAME
+            | ops::get_v5_pools::NAME
+            | ops::get_v5_pools_by_pool::NAME
+            | ops::get_v5_rebalance::NAME
             | ops::get_v5_release_info::NAME
             | ops::get_v5_runtime_capabilities::NAME
             | ops::get_v5_storage::NAME
@@ -76,8 +82,11 @@ pub(super) async fn authorize(
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
             | ops::post_v5_account_check_permissions::NAME
+            | ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME
             | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
             | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
+            | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
+            | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
     ) {
         // After checking the edge binding, the serving instance evaluates
         // each read against the actual section, object key and version.
@@ -231,9 +240,12 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     let v5_service = match request.operation {
         ops::get_v5_audit_targets::NAME => Some((ops::get_v5_audit_targets::AUTH, Some(AdminAction::GetBucketTargetAction))),
         ops::get_v5_bucket_summaries::NAME => Some((ops::get_v5_bucket_summaries::AUTH, None)),
+        // Vector bucket and index names are not S3 resources. The handler binds
+        // the native vector actions to the live index and bucket incarnation.
         ops::get_v5_cluster::NAME => Some((ops::get_v5_cluster::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_cluster_snapshot::NAME => Some((ops::get_v5_cluster_snapshot::AUTH, None)),
         ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
+        ops::get_v5_decommissions::NAME => Some((ops::get_v5_decommissions::AUTH, None)),
         ops::get_v5_groups::NAME => Some((ops::get_v5_groups::AUTH, Some(AdminAction::ListGroupsAdminAction))),
         ops::get_v5_groups_by_group::NAME => Some((ops::get_v5_groups_by_group::AUTH, Some(AdminAction::GetGroupAdminAction))),
         ops::get_v5_health_report::NAME => Some((ops::get_v5_health_report::AUTH, Some(AdminAction::HealthInfoAdminAction))),
@@ -251,6 +263,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_policies_by_policy::NAME => {
             Some((ops::get_v5_policies_by_policy::AUTH, Some(AdminAction::GetPolicyAdminAction)))
         }
+        ops::get_v5_pool_maintenance::NAME => Some((ops::get_v5_pool_maintenance::AUTH, None)),
+        ops::get_v5_pools::NAME => Some((ops::get_v5_pools::AUTH, None)),
+        ops::get_v5_pools_by_pool::NAME => Some((ops::get_v5_pools_by_pool::AUTH, None)),
+        ops::get_v5_rebalance::NAME => Some((ops::get_v5_rebalance::AUTH, Some(AdminAction::RebalanceAdminAction))),
         ops::get_v5_release_info::NAME => Some((ops::get_v5_release_info::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_runtime_capabilities::NAME => {
             Some((ops::get_v5_runtime_capabilities::AUTH, Some(AdminAction::ServerInfoAdminAction)))
@@ -259,6 +275,14 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
         ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::get_v5_users_by_user_mfa::NAME => Some((ops::get_v5_users_by_user_mfa::AUTH, Some(AdminAction::GetUserAdminAction))),
+        ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME => Some((
+            ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::AUTH,
+            None,
+        )),
+        ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME => Some((
+            ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::AUTH,
+            None,
+        )),
         _ => None,
     };
     if let Some((auth, required)) = v5_service {
@@ -287,10 +311,14 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     }
     let v5_bucket = match request.operation {
         ops::get_v5_buckets_by_bucket_kv_overview::NAME => Some(ops::get_v5_buckets_by_bucket_kv_overview::AUTH),
+        ops::get_v5_buckets_by_bucket_notifications::NAME => Some(ops::get_v5_buckets_by_bucket_notifications::AUTH),
         ops::get_v5_buckets_by_bucket_object_entries::NAME => Some(ops::get_v5_buckets_by_bucket_object_entries::AUTH),
         ops::get_v5_buckets_by_bucket_quota::NAME => Some(ops::get_v5_buckets_by_bucket_quota::AUTH),
         ops::get_v5_buckets_by_bucket_quota_stats::NAME => Some(ops::get_v5_buckets_by_bucket_quota_stats::AUTH),
         ops::get_v5_buckets_by_bucket_settings::NAME => Some(ops::get_v5_buckets_by_bucket_settings::AUTH),
+        ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_kv_entries_verify_read::AUTH)
+        }
         ops::post_v5_buckets_by_bucket_object_versions_search::NAME => {
             Some(ops::post_v5_buckets_by_bucket_object_versions_search::AUTH)
         }
@@ -571,14 +599,19 @@ mod tests {
     #[test]
     fn v5_settings_and_signed_object_reads_are_bound_to_the_path_bucket() {
         use ops::{
-            get_v5_buckets_by_bucket_settings as settings, post_v5_buckets_by_bucket_object_versions_search as versions,
-            post_v5_buckets_by_bucket_objects_inspect as inspect,
+            get_v5_buckets_by_bucket_settings as settings, post_v5_buckets_by_bucket_kv_entries_verify_read as verify,
+            post_v5_buckets_by_bucket_object_versions_search as versions, post_v5_buckets_by_bucket_objects_inspect as inspect,
         };
         let bucket = BucketName::new("photos").unwrap();
         let other = BucketName::new("different").unwrap();
         for (name, auth) in [
             (settings::NAME, settings::AUTH),
+            (
+                ops::get_v5_buckets_by_bucket_notifications::NAME,
+                ops::get_v5_buckets_by_bucket_notifications::AUTH,
+            ),
             (inspect::NAME, inspect::AUTH),
+            (verify::NAME, verify::AUTH),
             (versions::NAME, versions::AUTH),
         ] {
             let mut request = route(name, auth, Some(&bucket));
@@ -596,6 +629,8 @@ mod tests {
         use ops::{
             get_v5_cluster as cluster, get_v5_cluster_snapshot as snapshot, get_v5_data_usage as usage,
             get_v5_health_report as health, get_v5_storage as storage,
+            post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys,
+            post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key as vector_query,
         };
         let bucket = BucketName::new("other-bucket").unwrap();
         for (name, auth, expected) in [
@@ -604,6 +639,8 @@ mod tests {
             (health::NAME, health::AUTH, Some(AdminAction::HealthInfoAdminAction)),
             (snapshot::NAME, snapshot::AUTH, None),
             (usage::NAME, usage::AUTH, None),
+            (vector_keys::NAME, vector_keys::AUTH, None),
+            (vector_query::NAME, vector_query::AUTH, None),
         ] {
             let mut read = route(name, auth, None);
             let expected = expected.map_or(Permission::SectionRead, |action| Permission::Admin {
