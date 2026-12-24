@@ -19,7 +19,7 @@
 use super::attrs::{generate_longname, s3_attrs_to_sftp, timestamp_to_mtime};
 use super::constants::limits::{READDIR_PAGE_MAX_KEYS, ROOT_LISTING_MAX_ENTRIES};
 use super::driver::SftpDriver;
-use super::errors::{SftpError, s3_error_to_sftp};
+use super::errors::{SftpError, is_not_found_error, s3_error_to_sftp};
 use super::paths::{last_path_component, parse_s3_path, relative_filename};
 use super::state::{DirCursor, HandleState, ListingContinuation};
 use crate::common::client::s3::StorageBackend;
@@ -293,6 +293,16 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
     /// MKDIR for a bucket-level path: authorise and issue CreateBucket.
     pub(super) async fn mkdir_bucket(&self, bucket: &str) -> Result<(), SftpError> {
         self.authorize(&S3Action::CreateBucket, bucket, None).await?;
+        if self.is_authorized(&S3Action::HeadBucket, bucket, None).await? {
+            match self
+                .run_backend_with_err("head_bucket", self.storage.head_bucket(bucket, self.credentials()))
+                .await?
+            {
+                Ok(_) => return Err(SftpError::code(StatusCode::Failure)),
+                Err(error) if is_not_found_error(&error) => {}
+                Err(error) => return Err(s3_error_to_sftp("head_bucket", error)),
+            }
+        }
         self.run_backend("create_bucket", self.storage.create_bucket(bucket, self.credentials()))
             .await?;
         Ok(())
@@ -305,6 +315,35 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
     pub(super) async fn mkdir_subdir_marker(&self, bucket: &str, object_key: &str) -> Result<(), SftpError> {
         let dir_key = directory_client_key(object_key);
         self.authorize(&S3Action::PutObject, bucket, Some(&dir_key)).await?;
+
+        // Reject an existing file, marker, or implicit directory before
+        // overwriting the marker. Callers without read visibility keep the
+        // historical write path and do not gain an existence probe.
+        if self.is_authorized(&S3Action::HeadObject, bucket, Some(object_key)).await? {
+            for key in [object_key, dir_key.as_str()] {
+                match self
+                    .run_backend_with_err("head_object", self.storage.head_object(bucket, key, self.credentials()))
+                    .await?
+                {
+                    Ok(_) => return Err(SftpError::code(StatusCode::Failure)),
+                    Err(error) if is_not_found_error(&error) => {}
+                    Err(error) => return Err(s3_error_to_sftp("head_object", error)),
+                }
+            }
+            let list_input = ListObjectsV2Input::builder()
+                .bucket(BucketName::new(bucket.to_owned()).map_err(|e| s3_error_to_sftp("build_list_objects", e))?)
+                .prefix(dir_key.clone())
+                .max_keys(1)
+                .build();
+            if self.authorize_list_objects(&list_input).await.is_ok() {
+                let out = self
+                    .run_backend("list_objects_v2", self.storage.list_objects_v2(&self.session_context, list_input))
+                    .await?;
+                if !out.contents.is_empty() || !out.common_prefixes.is_empty() {
+                    return Err(SftpError::code(StatusCode::Failure));
+                }
+            }
+        }
 
         let streaming = ByteStream::from_bytes(Bytes::new());
         let input = PutObjectInput::builder()
@@ -869,8 +908,59 @@ mod tests {
         let auth = authorized.lock().expect("auth log");
         assert_eq!(
             auth.as_slice(),
-            [("s3:PutObject", "bucket".to_string(), Some("photos/2024/".to_string()))]
+            [
+                ("s3:PutObject", "bucket".to_string(), Some("photos/2024/".to_string())),
+                ("s3:HeadObject", "bucket".to_string(), Some("photos/2024".to_string())),
+                ("s3:ListBucket", "bucket".to_string(), Some("photos/2024/".to_string())),
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn mkdir_existing_marker_file_and_implicit_directory_fail() {
+        for (label, queues) in [("marker", "marker"), ("file", "file"), ("implicit", "implicit")] {
+            let backend = Arc::new(DummyBackend::new());
+            match queues {
+                "marker" => {
+                    backend.queue_head_object_not_found();
+                    backend.queue_head_object_ok(0, None);
+                }
+                "file" => {
+                    backend.queue_head_object_ok(0, None);
+                }
+                _ => {
+                    backend.queue_head_object_not_found();
+                    backend.queue_head_object_not_found();
+                    backend.queue_list_objects_v2_ok_with_keys(&["photos/2024/file"]);
+                }
+            }
+            let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+            let error = with_test_auth_override(
+                |_, _, _| true,
+                driver.mkdir(5, "/bucket/photos/2024".to_string(), russh_sftp::protocol::FileAttributes::default()),
+            )
+            .await
+            .expect_err("MKDIR on an existing path must fail");
+            assert!(matches!(StatusCode::from(error), StatusCode::Failure), "{label}");
+            assert!(backend.put_object_calls().is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mkdir_existing_bucket_fails() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_head_bucket_ok();
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+
+        let error = with_test_auth_override(
+            |_, _, _| true,
+            driver.mkdir(6, "/bucket".to_string(), russh_sftp::protocol::FileAttributes::default()),
+        )
+        .await
+        .expect_err("MKDIR on an existing bucket must fail");
+
+        assert!(matches!(StatusCode::from(error), StatusCode::Failure));
+        assert!(backend.create_bucket_calls().is_empty());
     }
 
     #[tokio::test]
