@@ -10650,6 +10650,42 @@ async fn test_delete_version_undo_restores_backup_when_other_versions_remain() {
 }
 
 #[tokio::test]
+async fn delete_version_accepts_v1_4_and_preserves_corrupt_metadata() {
+    let dir = tempfile::tempdir().expect("create disk root");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("disk root")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "bucket";
+    let object = "v14-object";
+    ensure_test_volume(&disk, bucket).await;
+    let data_dir = Uuid::new_v4();
+    let fi = test_file_info(object, Uuid::new_v4(), Some(data_dir), None);
+    let root = dir.path().join(bucket).join(object);
+    let path = root.join(STORAGE_FORMAT_FILE);
+    let payload = root.join(data_dir.to_string());
+    fs::create_dir_all(&payload).await.expect("create data directory");
+    fs::write(payload.join("part.1"), [42]).await.expect("write part");
+    let mut bytes = test_meta(fi.clone());
+    bytes[6..8].copy_from_slice(&4u16.to_le_bytes());
+    let mut corrupt = bytes.clone();
+    *corrupt.last_mut().expect("CRC trailer") ^= 1;
+    fs::write(&path, &corrupt).await.expect("write bad CRC");
+    let err = disk
+        .delete_version(bucket, object, fi.clone(), false, DeleteOptions::default())
+        .await
+        .expect_err("corrupt metadata must block deletion");
+    assert!(matches!(err, DiskError::FileCorrupt), "unexpected error: {err:?}");
+    assert_eq!(fs::read(&path).await.expect("preserved metadata"), corrupt);
+    assert_eq!(fs::read(payload.join("part.1")).await.expect("preserved part"), [42]);
+
+    fs::write(&path, bytes).await.expect("write valid v1.4 metadata");
+    disk.delete_version(bucket, object, fi, false, DeleteOptions::default())
+        .await
+        .expect("delete v1.4 object");
+    assert!(!path.exists());
+    assert!(!payload.exists());
+}
+
+#[tokio::test]
 async fn test_delete_versions_ignores_missing_non_deleted_version_and_deletes_existing() {
     use tempfile::tempdir;
 
@@ -14134,6 +14170,17 @@ async fn read_listing_metadata_bytes_covers_large_envelope_versions_and_non_recu
     assert_eq!(decoded_large.versions.len(), 48);
     assert!(decoded_large.data.as_slice().is_empty());
 
+    let mut later = full_large.clone();
+    later[6..8].copy_from_slice(&4u16.to_le_bytes());
+    let later_path = dir.path().join("v14-meta");
+    fs::write(&later_path, &later).await.expect("write v1.4 file");
+    let (envelope, _) = read_listing_metadata_bytes_std(std::fs::File::open(&later_path))
+        .ok()
+        .expect("read v1.4 listing envelope");
+    assert_eq!(envelope.len(), expected_envelope.len(), "listing must omit the 32 KiB inline body");
+    assert_eq!(envelope, later[..expected_envelope.len()]);
+    assert_eq!(FileMeta::load(&envelope).expect("decode v1.4").versions.len(), 48);
+
     // 4. Legacy v1.0 (> 4 KiB whole-file continuation), v1.1 (minor < 2, no CRC),
     // v1.2 (minor == 2, 5-byte CRC retained), and truncated header (want > size fallback).
     let mut v10_buf = b"XL2 ".to_vec();
@@ -14175,6 +14222,13 @@ async fn read_listing_metadata_bytes_covers_large_envelope_versions_and_non_recu
         .ok()
         .expect("read v1.2");
     assert_eq!(v12_got, &v12_buf[..8 + 5 + 10 + 5]);
+
+    v12_buf[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
+    fs::write(&later_path, &v12_buf).await.expect("write later minor");
+    let (later_small, _) = read_listing_metadata_bytes_std(std::fs::File::open(&later_path))
+        .ok()
+        .expect("read small envelope with later minor");
+    assert_eq!(later_small, v12_buf[..8 + 5 + 10 + 5]);
 
     let mut claimed_oversize = b"XL2 ".to_vec();
     claimed_oversize.extend_from_slice(&1u16.to_le_bytes());
@@ -27715,6 +27769,13 @@ fn read_metadata_only_from_reader_handles_short_reads_large_envelopes_and_errors
     .expect("read_metadata_only_from_reader on small meta");
     assert!(!size_fn_called, "small (<4 KiB) envelope must not call size_fn / fstat");
     assert_eq!(actual_small, expected_small);
+
+    let mut later = small_full.clone();
+    later[6..8].copy_from_slice(&4u16.to_le_bytes());
+    let mut reader = std::io::Cursor::new(&later);
+    let envelope = read_metadata_only_from_reader(&mut reader, |_| panic!("v1.4 small envelope should skip fstat"))
+        .expect("read v1.4 small envelope");
+    assert_eq!(envelope, later[..expected_small.len()]);
 
     // 2. Large (> 4 KiB) envelope with 48 versions + trailing 8 KiB inline payload across 512-byte short reads:
     // must call size_fn once and match read_xl_meta_no_data_sync byte-for-byte.
