@@ -124,6 +124,7 @@ native_routes!(
     post_v4_account_permissions::PostV4AccountPermissions,
     post_v4_heal_delete_residue_discard::PostV4HealDeleteResidueDiscard,
     post_v4_heal_mrf_cluster_responsibilities_actions::PostV4HealMrfClusterResponsibilitiesActions,
+    post_v5_access_keys_search::PostV5AccessKeysSearch,
     post_v5_account_check_permissions::PostV5AccountCheckPermissions,
     post_v5_buckets_by_bucket_kv_entries_verify_read::PostV5BucketsByBucketKvEntriesVerifyRead,
     post_v5_buckets_by_bucket_object_versions_search::PostV5BucketsByBucketObjectVersionsSearch,
