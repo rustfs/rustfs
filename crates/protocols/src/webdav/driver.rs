@@ -1807,6 +1807,16 @@ where
             }
 
             if let Some(key_str) = key {
+                // MKCOL on an existing file or collection must fail with 405
+                // instead of overwriting the directory marker. A caller with
+                // no read visibility cannot probe and keeps the write path.
+                let lookup_key = key_str.trim_end_matches('/');
+                match self.resolve_path(&bucket, lookup_key).await {
+                    Ok(_) => return Err(FsError::Exists),
+                    Err(FsError::NotFound | FsError::Forbidden) => {}
+                    Err(error) => return Err(error),
+                }
+
                 // Creating a "directory" in S3 by creating a zero-byte object with trailing slash
                 let dir_key = if key_str.ends_with('/') {
                     key_str.to_string()
@@ -1857,6 +1867,18 @@ where
                         return Err(FsError::GeneralFailure);
                     }
                 }
+            }
+
+            // MKCOL on an existing bucket must report Exists rather than
+            // silently succeeding through the idempotent CreateBucket path.
+            if self
+                .storage
+                .authorize_operation(&self.session_context, &S3Action::HeadBucket, &bucket, None)
+                .await
+                .is_ok()
+                && self.storage.head_bucket(&bucket, self.credentials()).await.is_ok()
+            {
+                return Err(FsError::Exists);
             }
 
             // Create bucket
@@ -2796,6 +2818,64 @@ mod tests {
             matches!(result, Err(FsError::Forbidden)),
             "backend policy deny must override identity allow"
         );
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_existing_file_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(0, None);
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/file.txt").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a file must fail with 405");
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_existing_directory_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_ok(0, None);
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/existing-dir/").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a directory must fail with 405");
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_existing_bucket_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_bucket_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a bucket must fail with 405");
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_creates_missing_directory_marker() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_not_found();
+        backend.queue_put_object_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/new-dir").expect("path");
+
+        with_test_auth_override(|_, _, _| true, driver.create_dir(&path))
+            .await
+            .expect("MKCOL on a missing path creates the marker");
+
+        let puts = backend.put_object_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].key, "new-dir/");
     }
 
     #[derive(Clone)]
