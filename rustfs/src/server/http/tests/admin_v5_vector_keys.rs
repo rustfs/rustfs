@@ -59,7 +59,7 @@ fn admin_v5_vector_keys_authorize_the_exact_native_index_before_disclosing_absen
             assert_eq!(v5_json(check(READER, &path).await, StatusCode::FORBIDDEN), denied);
         }
         v5_json(check(READER, CHECK).await, StatusCode::NOT_FOUND);
-        let (_peer_env, peer_slot, _peer_legacy) = admin_fixture().await;
+        let (_peer_dir, _peer_store, peer_slot) = isolated_admin_peer().await;
         let peer = assemble_s3_stack(&config, None, assembly(peer_slot)).unwrap();
         assert_eq!(
             v5_json(answer(peer, signed_json(CHECK, READER, BODY)).await, StatusCode::FORBIDDEN),

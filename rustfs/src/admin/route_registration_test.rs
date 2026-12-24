@@ -1070,6 +1070,7 @@ fn v5_openapi_matches_registered_methods_and_paths() {
     assert_eq!(base, "/rustfs/admin/v5");
     let mut declared = BTreeSet::new();
     for (path, operations) in spec["paths"].as_object().unwrap() {
+        let path = path.replace("{vectorBucket}", "{vector_bucket}");
         for verb in operations.as_object().unwrap().keys() {
             declared.insert(format!("{}|{base}{path}", verb.to_ascii_uppercase()));
         }
