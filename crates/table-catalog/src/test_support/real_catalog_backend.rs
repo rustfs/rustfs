@@ -766,6 +766,10 @@ impl<B: TableCatalogObjectBackend> TableCatalogObjectBackend for RealCatalogBack
         self.inner.authorize_table_warehouse_location(table_bucket, location).await
     }
 
+    async fn authorize_view_warehouse_location(&self, table_bucket: &str, location: &str) -> TableCatalogStoreResult<()> {
+        self.inner.authorize_view_warehouse_location(table_bucket, location).await
+    }
+
     fn table_publication_preparation_budget(&self) -> Arc<TablePublicationPreparation> {
         self.inner.table_publication_preparation_budget()
     }
