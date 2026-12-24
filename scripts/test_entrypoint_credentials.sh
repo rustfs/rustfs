@@ -183,6 +183,32 @@ run_expect_start \
   RUSTFS_SECRET_KEY=custom-secret
 assert_lacks "$TMP_DIR/proper-creds.log" "WARNING:"
 
+# CLI credential values must never appear in the startup log, in either the
+# separate-argument or the --flag=value form.
+run_cli_expect_start \
+  "redacted-cli-access" \
+  "Starting: /usr/bin/rustfs --access-key <redacted>" \
+  --access-key custom-access
+assert_lacks "$TMP_DIR/redacted-cli-access.log" "custom-access"
+
+run_cli_expect_start \
+  "redacted-cli-access-equals" \
+  "Starting: /usr/bin/rustfs --access-key=<redacted>" \
+  --access-key=custom-access
+assert_lacks "$TMP_DIR/redacted-cli-access-equals.log" "custom-access"
+
+secret_cli_log="$TMP_DIR/redacted-cli-secret.log"
+env -i PATH="$PATH" RUSTFS_BOOTSTRAP_DIR="$ROOT_DIR/bootstrap" RUSTFS_VOLUMES="$TMP_DIR/data" RUSTFS_OBS_LOG_DIRECTORY= \
+  sh "$ENTRYPOINT" rustfs --secret-key custom-secret >"$secret_cli_log" 2>&1 || true
+assert_contains "$secret_cli_log" "Starting: /usr/bin/rustfs --secret-key <redacted>"
+assert_lacks "$secret_cli_log" "custom-secret"
+
+secret_cli_equals_log="$TMP_DIR/redacted-cli-secret-equals.log"
+env -i PATH="$PATH" RUSTFS_BOOTSTRAP_DIR="$ROOT_DIR/bootstrap" RUSTFS_VOLUMES="$TMP_DIR/data" RUSTFS_OBS_LOG_DIRECTORY= \
+  sh "$ENTRYPOINT" rustfs --secret-key=custom-secret >"$secret_cli_equals_log" 2>&1 || true
+assert_contains "$secret_cli_equals_log" "Starting: /usr/bin/rustfs --secret-key=<redacted>"
+assert_lacks "$secret_cli_equals_log" "custom-secret"
+
 # Malformed configuration still fails hard: conflicting sources, unreadable
 # credential files, empty values, and flags missing their argument must stop
 # the container before startup.
