@@ -1871,14 +1871,31 @@ where
 
             // MKCOL on an existing bucket must report Exists rather than
             // silently succeeding through the idempotent CreateBucket path.
-            if self
+            match self
                 .storage
                 .authorize_operation(&self.session_context, &S3Action::HeadBucket, &bucket, None)
                 .await
-                .is_ok()
-                && self.storage.head_bucket(&bucket, self.credentials()).await.is_ok()
             {
-                return Err(FsError::Exists);
+                Ok(()) => match self.storage.head_bucket(&bucket, self.credentials()).await {
+                    Ok(_) => return Err(FsError::Exists),
+                    Err(error) => {
+                        let error = &error as &dyn std::any::Any;
+                        let missing = error
+                            .downcast_ref::<rustfs_s3_types::S3Error>()
+                            .is_some_and(|err| matches!(err.code(), S3ErrorCode::NoSuchBucket));
+                        #[cfg(test)]
+                        let missing = missing
+                            || matches!(
+                                error.downcast_ref::<crate::common::dummy_storage::DummyError>(),
+                                Some(crate::common::dummy_storage::DummyError::NoSuchBucket(_))
+                            );
+                        if !missing {
+                            return Err(FsError::GeneralFailure);
+                        }
+                    }
+                },
+                Err(AuthorizationError::AccessDenied) => {}
+                Err(AuthorizationError::IamUnavailable) => return Err(FsError::GeneralFailure),
             }
 
             // Create bucket
@@ -2858,6 +2875,23 @@ mod tests {
 
         assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a bucket must fail with 405");
         assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_creates_a_bucket_only_after_confirmed_absence() {
+        let backend = DummyBackend::new();
+        backend.queue_head_bucket_err(DummyError::Injected("NoSuchBucket lookup timed out".to_string()));
+        backend.queue_create_bucket_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/").expect("path");
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+        assert!(matches!(result, Err(FsError::GeneralFailure)));
+        assert!(backend.create_bucket_calls().is_empty());
+
+        with_test_auth_override(|_, _, _| true, driver.create_dir(&path))
+            .await
+            .expect("missing bucket may be created");
+        assert_eq!(backend.create_bucket_calls(), ["bucket"]);
     }
 
     #[tokio::test]
