@@ -32,3 +32,11 @@ impl TryFrom<&str> for ServiceType {
         Ok(service_type)
     }
 }
+
+impl std::str::FromStr for ServiceType {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
