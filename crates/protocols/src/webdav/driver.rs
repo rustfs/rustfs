@@ -1993,6 +1993,11 @@ where
                 .await
                 .map_err(|_| FsError::Forbidden)?;
 
+            match self.probe_head_object(&bucket, &key).await? {
+                HeadObjectProbe::Missing => return Err(FsError::NotFound),
+                HeadObjectProbe::Found(_) | HeadObjectProbe::Forbidden => {}
+            }
+
             match self.storage.delete_object(&bucket, &key, self.credentials()).await {
                 Ok(_) => {
                     debug!(
@@ -2796,6 +2801,30 @@ mod tests {
             matches!(result, Err(FsError::Forbidden)),
             "backend policy deny must override identity allow"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_missing_object_returns_not_found() {
+        let backend = DummyBackend::new();
+        let driver = WebDavDriver::new(backend, Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/missing.txt").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.remove_file(&path)).await;
+
+        assert!(matches!(result, Err(FsError::NotFound)), "missing object DELETE must be 404");
+    }
+
+    #[tokio::test]
+    async fn delete_without_read_visibility_remains_idempotent() {
+        let backend = DummyBackend::new();
+        backend.queue_delete_object_ok();
+        let driver = WebDavDriver::new(backend, Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/delete-only.txt").expect("path");
+
+        let result =
+            with_test_auth_override(|action, _, _| !matches!(action, S3Action::HeadObject), driver.remove_file(&path)).await;
+
+        assert!(result.is_ok(), "delete-only callers must not lose idempotent DELETE");
     }
 
     #[derive(Clone)]
