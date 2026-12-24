@@ -4,6 +4,7 @@
 //! Read-only Admin v5 operations. Legacy clients retain their own wire formats.
 
 use super::{
+    access_keys_v5::GetAccessKeyV5Handler,
     account::{GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
@@ -80,6 +81,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/serviceAccounts/{service_account}",
         AdminOperation(&GetServiceAccountV5Handler),
     )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/accessKeys/{key}", AdminOperation(&GetAccessKeyV5Handler))?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/temporaryAccounts/{temporary_account}",
@@ -345,6 +347,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetUserMfa",
         "ListServiceAccounts",
         "GetServiceAccount",
+        "GetAccessKey",
         "GetTemporaryAccount",
         "ListIdentityProviders",
         "GetIdentityProvider",

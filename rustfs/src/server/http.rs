@@ -5748,6 +5748,8 @@ mod tests {
 
         #[path = "../admin_v5.rs"]
         mod admin_v5;
+        #[path = "../admin_v5_access_keys.rs"]
+        mod admin_v5_access_keys;
         #[path = "../admin_v5_account_usage.rs"]
         mod admin_v5_account_usage;
         #[path = "../admin_v5_cluster.rs"]

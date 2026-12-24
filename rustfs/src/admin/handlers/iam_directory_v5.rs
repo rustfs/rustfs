@@ -4,7 +4,7 @@
 //! Shared selectors and request-scoped authorization for the read-only IAM directory.
 
 use super::pagination_v5::{DirectoryPage, parse_query, valid_escapes, valid_id};
-use super::service_account::{may_use_owner_self_service_fallback, request_user_name};
+use super::service_account::{can_fallback_view_access_key_info, may_use_owner_self_service_fallback, request_user_name};
 use super::user::should_check_deny_only;
 use crate::admin::auth::{AdminRequestOrigin, validate_admin_request};
 use crate::admin::operation::AdminRequest;
@@ -63,6 +63,10 @@ impl<'a> DirectoryRequest<'a> {
             .unwrap_or_default()
             .iter()
             .any(|item| item == method)
+    }
+
+    pub(super) fn owns_access_key(&self, account: &rustfs_credentials::Credentials) -> bool {
+        can_fallback_view_access_key_info(&self.caller.credentials, account)
     }
 
     pub(super) fn signing_key(&self) -> &str {
