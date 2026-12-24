@@ -1,7 +1,7 @@
 // Copyright 2024 RustFS Team
 // Licensed under the Apache License, Version 2.0.
 
-//! Read-only Admin v5 operations. Legacy clients retain their own wire formats.
+//! Admin v5 operations. Legacy clients retain their own wire formats.
 
 use super::{
     access_keys_v5::{GetAccessKeyV5Handler, ListAccessKeysV5Handler, SearchAccessKeysV5Handler},
@@ -18,6 +18,7 @@ use super::{
     inspection_v5::InspectObjectV5Handler,
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
+    mfa::BeginMfaChallengeV5Handler,
     module_switch::GetModuleSwitchesV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
@@ -63,6 +64,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetAccountAdminStatusV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/account/mfa", AdminOperation(&GetAccountMfaV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/account:beginMfaChallenge",
+        AdminOperation(&BeginMfaChallengeV5Handler),
+    )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/account:checkPermissions",
@@ -347,6 +353,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetAccountUsage",
         "GetAccountAdminStatus",
         "GetAccountMfa",
+        "BeginMfaChallenge",
         "CheckAccountPermissions",
         "ListUsers",
         "GetUser",
