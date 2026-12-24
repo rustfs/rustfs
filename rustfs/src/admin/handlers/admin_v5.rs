@@ -13,7 +13,8 @@ use super::{
         GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
     },
     bucket_replication_v5::{
-        GetBucketReplicationV5Handler, ListReplicationTargetsV5Handler, RemoveBucketReplicationRuleV5Handler,
+        DeleteReplicationTargetV5Handler, GetBucketReplicationV5Handler, ListReplicationTargetsV5Handler,
+        RemoveBucketReplicationRuleV5Handler,
     },
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
@@ -250,6 +251,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/replicationTargets",
         AdminOperation(&ListReplicationTargetsV5Handler),
+    )?;
+    router.insert(
+        Method::DELETE,
+        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets/{target}",
+        AdminOperation(&DeleteReplicationTargetV5Handler),
     )?;
     router.insert(
         Method::POST,
@@ -507,6 +513,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetBucketNotifications",
         "GetBucketReplication",
         "ListReplicationTargets",
+        "DeleteReplicationTarget",
         "RemoveBucketReplicationRule",
         "SaveBucketNotificationRule",
         "RemoveBucketNotificationRule",

@@ -22,7 +22,7 @@ use crate::admin::runtime_sources::{
     AppContext, app_context_from_envelope, current_notification_system_for_context, current_replication_pool_handle,
     current_replication_stats_handle_for_context, current_runtime_port, object_store_from_envelope,
 };
-use crate::admin::storage_api::bucket::metadata::BUCKET_TARGETS_FILE;
+use crate::admin::storage_api::bucket::metadata::{BUCKET_TARGETS_FILE, BucketMetadata};
 use crate::admin::storage_api::bucket::metadata_sys;
 use crate::admin::storage_api::bucket::metadata_sys::get_replication_config;
 use crate::admin::storage_api::bucket::replication::REMOTE_TARGET_UNSUPPORTED_FIELDS;
@@ -1141,80 +1141,90 @@ impl Operation for RemoveRemoteTargetHandler {
             .await
             .map_err(ApiError::from)?;
 
-        let arn = ARN::from_str(arn_str).map_err(|_| {
-            map_bucket_target_error(BucketTargetError::BucketRemoteArnInvalid {
-                bucket: bucket.to_string(),
-            })
-        })?;
-        let incarnation = metadata_sys::capture_bucket_metadata_incarnation(bucket)
-            .await
-            .map_err(ApiError::from)?;
-        let targets_guard = lock_bucket_targets_metadata(bucket).await;
-        // Match resync start: local targets -> lifecycle -> metadata transaction
-        // -> resync admission -> resync status CAS. Keep the transaction through
-        // cancellation and target persistence so another start cannot interleave.
-        let transaction_guard = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, incarnation)
-            .await
-            .map_err(ApiError::from)?;
-        let metadata = metadata_sys::get_config_from_disk(bucket).await.map_err(ApiError::from)?;
-        if metadata.bucket_targets_unreadable() {
-            return Err(map_bucket_target_error(BucketTargetError::BucketRemoteTargetsUnreadable {
-                bucket: bucket.to_string(),
-            }));
-        }
-        if arn.arn_type == BucketTargetType::ReplicationService {
-            if !metadata.replication_config_xml.is_empty() && metadata.replication_config.is_none() {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::InternalError,
-                    "persisted replication rules cannot be decoded",
-                ));
-            }
-            if metadata.replication_config.as_ref().is_some_and(|config| {
-                config
-                    .filter_all_replication_target_arns()
-                    .iter()
-                    .any(|target| target == arn_str)
-            }) {
-                return Err(map_bucket_target_error(BucketTargetError::BucketRemoteRemoveDisallowed {
-                    bucket: bucket.to_string(),
-                }));
-            }
-        }
-        let mut targets = metadata.bucket_target_config.unwrap_or_default();
-        let previous_len = targets.targets.len();
-        targets.targets.retain(|target| target.arn != *arn_str);
-        if targets.targets.len() == previous_len {
-            return Err(map_bucket_target_error(BucketTargetError::BucketRemoteTargetNotFound {
-                bucket: bucket.to_string(),
-            }));
-        }
-        let json_targets = serde_json::to_vec(&targets)
-            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Failed to serialize targets"))?;
-        let notification_bucket = bucket.clone();
-        let bucket = bucket.clone();
-        let arn = arn_str.clone();
-        // The pool cancellation owns a detached task. Both outer guards must
-        // outlive it, even when the HTTP future is dropped while awaiting it.
-        tokio::spawn(async move {
-            let _targets_guard = targets_guard;
-            #[cfg(test)]
-            target_repair_tests::pause_target_removal(&bucket).await;
-            transaction_guard.checked_bucket_incarnation().map_err(ApiError::from)?;
-            cancel_active_resync_intent(&bucket, &arn).await?;
-            metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, &bucket, json_targets)
-                .await
-                .map_err(ApiError::from)?;
-            Ok::<(), S3Error>(())
-        })
-        .await
-        .map_err(|error| {
-            S3Error::with_message(S3ErrorCode::InternalError, format!("remote target removal task failed: {error}"))
-        })??;
-
-        notify_remote_target_metadata_reload(&notification_bucket, app_context, "remove_remote_target").await;
-
+        remove_remote_target(bucket, arn_str, app_context, |_| Ok(())).await?;
         Ok(AdminResponse::new(StatusCode::NO_CONTENT, Body::from("".to_string())))
     }
+}
+
+pub(super) async fn remove_remote_target(
+    bucket: &str,
+    arn_str: &str,
+    app_context: Option<Arc<AppContext>>,
+    check: impl FnOnce(&BucketMetadata) -> S3Result<()> + Send,
+) -> S3Result<()> {
+    let arn = ARN::from_str(arn_str).map_err(|_| {
+        map_bucket_target_error(BucketTargetError::BucketRemoteArnInvalid {
+            bucket: bucket.to_string(),
+        })
+    })?;
+    let incarnation = metadata_sys::capture_bucket_metadata_incarnation(bucket)
+        .await
+        .map_err(ApiError::from)?;
+    let targets_guard = lock_bucket_targets_metadata(bucket).await;
+    // Match resync start: local targets -> lifecycle -> metadata transaction
+    // -> resync admission -> resync status CAS. Keep the transaction through
+    // cancellation and target persistence so another start cannot interleave.
+    let transaction_guard = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, incarnation)
+        .await
+        .map_err(ApiError::from)?;
+    let metadata = metadata_sys::get_config_from_disk(bucket).await.map_err(ApiError::from)?;
+    if metadata.bucket_targets_unreadable() {
+        return Err(map_bucket_target_error(BucketTargetError::BucketRemoteTargetsUnreadable {
+            bucket: bucket.to_string(),
+        }));
+    }
+    check(&metadata)?;
+    if arn.arn_type == BucketTargetType::ReplicationService {
+        if !metadata.replication_config_xml.is_empty() && metadata.replication_config.is_none() {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InternalError,
+                "persisted replication rules cannot be decoded",
+            ));
+        }
+        if metadata.replication_config.as_ref().is_some_and(|config| {
+            config
+                .filter_all_replication_target_arns()
+                .iter()
+                .any(|target| target == arn_str)
+        }) {
+            return Err(map_bucket_target_error(BucketTargetError::BucketRemoteRemoveDisallowed {
+                bucket: bucket.to_string(),
+            }));
+        }
+    }
+    let mut targets = metadata.bucket_target_config.unwrap_or_default();
+    let previous_len = targets.targets.len();
+    targets.targets.retain(|target| target.arn != arn_str);
+    if targets.targets.len() == previous_len {
+        return Err(map_bucket_target_error(BucketTargetError::BucketRemoteTargetNotFound {
+            bucket: bucket.to_string(),
+        }));
+    }
+    let json_targets = serde_json::to_vec(&targets)
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Failed to serialize targets"))?;
+    let notification_bucket = bucket;
+    let bucket = bucket.to_owned();
+    let arn = arn_str.to_owned();
+    // The pool cancellation owns a detached task. Both outer guards must
+    // outlive it, even when the HTTP future is dropped while awaiting it.
+    tokio::spawn(async move {
+        let _targets_guard = targets_guard;
+        #[cfg(test)]
+        target_repair_tests::pause_target_removal(&bucket).await;
+        transaction_guard.checked_bucket_incarnation().map_err(ApiError::from)?;
+        cancel_active_resync_intent(&bucket, &arn).await?;
+        metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, &bucket, json_targets)
+            .await
+            .map_err(ApiError::from)?;
+        Ok::<(), S3Error>(())
+    })
+    .await
+    .map_err(|error| {
+        S3Error::with_message(S3ErrorCode::InternalError, format!("remote target removal task failed: {error}"))
+    })??;
+
+    notify_remote_target_metadata_reload(notification_bucket, app_context, "remove_remote_target").await;
+    Ok(())
 }
 
 /// Cancel a pending/started resync intent recorded for `arn` before the target

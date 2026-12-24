@@ -865,6 +865,25 @@
           }
         }
       },
+      "/buckets/{bucket}/replicationTargets/{target}": {
+        "delete": {
+          "operationId": "DeleteReplicationTarget",
+          "description": "Remove one unused replication target with admin:SetBucketTarget on the source bucket. Checks the target etag and all rule references under the same metadata transaction, including disabled rules and legacy Role.",
+          "parameters": [
+            {"name": "bucket", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}},
+            {"name": "target", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}},
+            {"name": "etag", "in": "query", "required": true, "schema": {"type": "string"}}
+          ],
+          "responses": {
+            "200": {
+              "description": "Target removed.",
+              "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}
+            },
+            "409": {"$ref": "#/components/responses/Error"},
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/buckets/{bucket}/notifications": {
         "get": {
           "operationId": "GetBucketNotifications",

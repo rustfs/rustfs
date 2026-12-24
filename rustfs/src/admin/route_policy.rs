@@ -951,6 +951,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(
+        HttpMethod::Delete,
+        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets/{target}",
+        SET_BUCKET_TARGET,
+        RouteRiskLevel::High,
+    ),
+    admin(
         HttpMethod::Put,
         "/rustfs/admin/v3/site-replication/add",
         SITE_REPLICATION_ADD,

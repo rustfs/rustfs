@@ -1,13 +1,14 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Read replication settings and conditionally remove individual bucket rules.
+//! Read replication settings and conditionally remove individual rules and unused targets.
 
 use super::admin_v5::read_json_body;
 use super::bucket_settings_v5::{
     authenticate_settings_request, iam_access, settings_etag_mismatch, valid_settings_etag, without_nulls,
 };
 use super::pagination_v5::{DirectoryPage, parse_query, valid_id};
+use super::replication::remove_remote_target;
 use super::system::ReplicationCapabilities;
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -29,6 +30,7 @@ use crate::storage::authorization::{authorize_bucket_setting_read, authorize_buc
 use crate::storage::storage_api::lock_bucket_targets_metadata;
 use http::StatusCode;
 use matchit::Params;
+use percent_encoding::percent_decode_str;
 use rustfs_gateway_types::persistence::{
     PersistedReplicationConfiguration, PersistedReplicationRule, PersistedReplicationTag, parse_replication,
 };
@@ -42,6 +44,7 @@ use time::OffsetDateTime;
 
 pub(super) struct GetBucketReplicationV5Handler;
 pub(super) struct ListReplicationTargetsV5Handler;
+pub(super) struct DeleteReplicationTargetV5Handler;
 pub(super) struct RemoveBucketReplicationRuleV5Handler;
 
 const READ_RULES: S3Action = S3Action::GetReplicationConfigurationAction;
@@ -61,6 +64,12 @@ struct ListQuery {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RemoveRequest {
     rule_id: String,
+    etag: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteTargetQuery {
     etag: String,
 }
 
@@ -273,9 +282,14 @@ fn remove_rule_xml(raw: &[u8], config: &PersistedReplicationConfiguration, index
     (parse_replication(&edited).ok()? == expected).then_some(edited)
 }
 
+fn target_etag(row: &BucketMetadata, arn: &str) -> String {
+    let name = format!("buckets/{}/replicationTargets/{arn}", row.name);
+    revision(row, &name, row.bucket_targets_config_updated_at, &[])
+}
+
 fn target(row: &BucketMetadata, target: &BucketTarget) -> Value {
     let name = format!("buckets/{}/replicationTargets/{}", row.name, target.arn);
-    let etag = revision(row, &name, row.bucket_targets_config_updated_at, &[]);
+    let etag = target_etag(row, &target.arn);
     let endpoint = target.url().ok().map(|url| url.origin().ascii_serialization());
     without_nulls(json!({
         "name": name,
@@ -530,6 +544,71 @@ impl Operation for RemoveBucketReplicationRuleV5Handler {
     }
 }
 
+fn check_target_deletion(row: &BucketMetadata, arn: &str, etag: &str) -> S3Result<()> {
+    if target_etag(row, arn) != etag {
+        return Err(settings_etag_mismatch());
+    }
+    let mut entries = row
+        .bucket_target_config
+        .iter()
+        .flat_map(|config| &config.targets)
+        .filter(|entry| entry.arn == arn);
+    let entry = entries
+        .next()
+        .ok_or_else(|| s3_error!(NoSuchKey, "replication target not found"))?;
+    if entries.next().is_some() {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    if entry.target_type != BucketTargetType::ReplicationService {
+        return Err(s3_error!(NoSuchKey, "replication target not found"));
+    }
+    if !row.replication_config_xml.is_empty() && row.replication_config.is_none() {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    // Disabled rules and explicit legacy destinations still hold references.
+    if row
+        .replication_config
+        .as_ref()
+        .is_some_and(|config| config.role.trim() == arn || config.rules.iter().any(|rule| rule.destination.bucket.trim() == arn))
+    {
+        let mut error = S3Error::new(S3ErrorCode::Custom("ReplicationTargetInUse".into()));
+        error.set_status_code(StatusCode::CONFLICT);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[async_trait::async_trait]
+impl Operation for DeleteReplicationTargetV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
+        authenticate_settings_request(&mut req).await?;
+        valid_bucket(bucket)?;
+        authorize_admin(&req, AdminResourceScope::bucket(bucket), AdminAction::SetBucketTargetAction).await?;
+        let arn = percent_decode_str(params.get("target").unwrap_or_default())
+            .decode_utf8()
+            .map_err(|_| s3_error!(InvalidArgument, "invalid replication target identifier"))?;
+        if !valid_id(&arn) {
+            return Err(s3_error!(InvalidArgument, "invalid replication target identifier"));
+        }
+        let query: DeleteTargetQuery = parse_query(req.uri().query())?;
+        if !valid_settings_etag(&query.etag) {
+            return Err(s3_error!(InvalidArgument, "a valid etag is required"));
+        }
+        let app = app_context_from_envelope(req.envelope());
+        remove_remote_target(bucket, &arn, app, |row| check_target_deletion(row, &arn, &query.etag))
+            .await
+            .map_err(|error| {
+                if error.code() == &S3ErrorCode::PreconditionFailed {
+                    settings_etag_mismatch()
+                } else {
+                    error
+                }
+            })?;
+        owned_json_response(StatusCode::OK, &json!({}))
+    }
+}
+
 #[async_trait::async_trait]
 impl Operation for ListReplicationTargetsV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -621,6 +700,41 @@ mod tests {
             let shortened = &raw.as_bytes()[..truncate % raw.len()];
             prop_assert!(remove_rule_xml(shortened, &config, index).is_none());
         }
+    }
+
+    #[test]
+    fn target_deletion_checks_disabled_rules_legacy_role_and_current_revision() {
+        let arn = "arn:rustfs:replication::id:destination";
+        let mut row = BucketMetadata::new("replicated");
+        row.bucket_target_config = Some(BucketTargets {
+            targets: vec![BucketTarget {
+                arn: arn.to_owned(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            }],
+        });
+        let etag = target_etag(&row, arn);
+        assert!(check_target_deletion(&row, arn, &etag).is_ok());
+
+        let disabled = rule_xml("disabled", arn).replace(">Enabled<", ">Disabled<");
+        let role = format!("<Role>{arn}</Role>{}", rule_xml("legacy", "arn:aws:s3:::destination"));
+        for referenced in [disabled, role] {
+            row.replication_config_xml =
+                format!("<ReplicationConfiguration>{referenced}</ReplicationConfiguration>").into_bytes();
+            row.replication_config = Some(parse_replication(&row.replication_config_xml).unwrap());
+            assert_eq!(
+                check_target_deletion(&row, arn, &etag).unwrap_err().code().as_str(),
+                "ReplicationTargetInUse"
+            );
+        }
+
+        row.replication_config = None;
+        assert_eq!(
+            check_target_deletion(&row, arn, &etag).unwrap_err().code(),
+            &S3ErrorCode::ServiceUnavailable
+        );
+        row.bucket_targets_config_updated_at += time::Duration::nanoseconds(1);
+        assert_eq!(check_target_deletion(&row, arn, &etag).unwrap_err().code().as_str(), "EtagMismatch");
     }
 
     #[test]
