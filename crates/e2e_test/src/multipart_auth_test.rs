@@ -1377,11 +1377,12 @@ async fn test_object_creation_operation_in_sts_session_policy() -> Result<(), Bo
     Ok(())
 }
 
-/// Regression for #10519: SSE-S3 is authenticated at multipart initiation;
-/// later parts and completion have no SSE request header to repeat.
+/// Regression for #10519 on an unversioned bucket. The bucket default must
+/// not satisfy the header condition at initiation. Later requests rely on
+/// the upload's stored SSE-S3 metadata, and the writer reads the whole object.
 #[tokio::test]
 async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Box<dyn Error + Send + Sync>> {
-    use crate::common::{AdminTransport, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user_via};
+    use crate::common::{AdminTransport, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user};
     use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 
     init_logging();
@@ -1410,9 +1411,11 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
         .send()
         .await?;
 
-    let (user, secret, policy_name) = ("sse-multipart-writer", "sse-multipart-writer-secret", "sse-multipart-writer-policy");
+    let user = "sse-multipart-writer";
+    let secret = &Uuid::new_v4().to_string();
+    let policy_name = "sse-multipart-writer-policy";
     let (url, access_key, secret_key) = (env.url.as_str(), env.access_key.as_str(), env.secret_key.as_str());
-    admin_create_user_via(AdminTransport::Signed, url, access_key, secret_key, user, secret).await?;
+    admin_create_user(&env, user, secret).await?;
     let objects = format!("arn:aws:s3:::{bucket}/*");
     let policy = serde_json::json!({
         "Version": "2012-10-17",
@@ -1426,7 +1429,7 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
     .to_string();
     admin_add_canned_policy_via(AdminTransport::Signed, url, access_key, secret_key, policy_name, &policy).await?;
     admin_attach_user_policy_via(AdminTransport::Signed, url, access_key, secret_key, policy_name, user).await?;
-    let writer = restricted_user_client(&env, user, secret);
+    let writer = env.create_s3_client_with_credentials(user, secret);
 
     let plain_put = writer
         .put_object()
@@ -1463,7 +1466,8 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
         .part_number(1)
         .body(ByteStream::from(content.clone()))
         .send()
-        .await?;
+        .await
+        .expect("headerless UploadPart must succeed after AES256 initiation");
     let completed = CompletedMultipartUpload::builder()
         .parts(
             CompletedPart::builder()
@@ -1479,7 +1483,8 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
         .upload_id(upload_id)
         .multipart_upload(completed)
         .send()
-        .await?;
+        .await
+        .expect("headerless CompleteMultipartUpload must succeed after AES256 initiation");
     let head = writer.head_object().bucket(bucket).key("encrypted").send().await?;
     assert_eq!(head.server_side_encryption().map(|value| value.as_str()), Some("AES256"));
     let body = writer
@@ -1492,7 +1497,8 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
         .collect()
         .await?
         .into_bytes();
-    assert_eq!(body.as_ref(), content.as_slice());
+    assert_eq!(body.len(), content.len());
+    assert!(body.as_ref() == content.as_slice(), "writer must read back the original part bytes");
     Ok(())
 }
 
