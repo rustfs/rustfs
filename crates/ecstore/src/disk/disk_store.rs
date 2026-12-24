@@ -2499,6 +2499,11 @@ impl LocalDiskWrapper {
         self.disk.get_object_path(volume, path)
     }
 
+    /// Returns the absolute filesystem path of a volume on this local disk.
+    pub fn get_bucket_path_if_local(&self, volume: &str) -> crate::disk::error::Result<std::path::PathBuf> {
+        self.disk.get_bucket_path(volume)
+    }
+
     #[cfg(any(unix, feature = "test-util"))]
     pub(crate) fn get_object_path_for_io(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
         self.disk.get_object_path_for_io(volume, path)

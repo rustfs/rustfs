@@ -2395,6 +2395,17 @@ impl Disk {
         }
     }
 
+    /// Returns the absolute filesystem path of a volume if this disk is local,
+    /// or `None` if it is a remote disk.
+    pub fn get_bucket_path_if_local(&self, volume: &str) -> Option<crate::disk::error::Result<std::path::PathBuf>> {
+        match self {
+            Disk::Local(w) => Some(w.get_bucket_path_if_local(volume)),
+            Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
+        }
+    }
+
     #[cfg(any(unix, feature = "test-util"))]
     pub(crate) fn get_object_path_for_io_if_local(
         &self,

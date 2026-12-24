@@ -33,31 +33,58 @@ use serde::Serialize;
 /// Uses `.with_struct_map()` so structs are serialized with named fields
 /// (msgpack map) instead of positional arrays. This matches what the
 /// client-side `Deserializer::new()` expects.
-/// Opens a shard file for positional reads (the NIXL serve path) and
-/// refuses it unless the opened file lies inside its volume directory: `path`
-/// passed the string-level containment check, but a symlink inside the volume
-/// could still point elsewhere. The check reads the opened descriptor's real
-/// path, so nothing can change between the check and the use.
+/// Returns whether `key` is a canonical relative storage path (no absolute or
+/// empty components and no `.`/`..` traversal segments).
 #[cfg(all(feature = "nixl", target_os = "linux"))]
-pub(crate) fn open_shard_contained(path: &std::path::Path, key: &str) -> std::io::Result<std::fs::File> {
-    let file = std::fs::File::open(path)?;
-    #[cfg(target_os = "linux")]
+pub(crate) fn is_canonical_shard_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with('/')
+        && key
+            .split('/')
+            .all(|component| !component.is_empty() && component != "." && component != "..")
+}
+
+/// Opens a shard file for positional reads (the NIXL serve path) inside the
+/// supplied volume directory, refusing symlinks and path escapes.
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+pub(crate) fn open_shard_contained(path: &std::path::Path, volume_root: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2};
+    use rustix::io::Errno;
+
+    let relative = path
+        .strip_prefix(volume_root)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "shard path resolves outside its volume"))?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
-        use std::os::fd::AsRawFd;
-        let mut volume = path.to_path_buf();
-        for _ in std::path::Path::new(key).components() {
-            volume.pop();
-        }
-        let volume = std::fs::canonicalize(&volume)?;
-        let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-        if !opened.starts_with(&volume) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "shard path resolves outside its volume",
-            ));
-        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "shard path is not relative to its volume",
+        ));
     }
-    Ok(file)
+
+    let volume = std::fs::canonicalize(volume_root)?;
+    let directory = open(
+        &volume,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    match openat2(
+        &directory,
+        relative,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => Ok(fd.into()),
+        Err(Errno::LOOP | Errno::XDEV) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "shard path resolves outside its volume",
+        )),
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub(crate) fn encode_msgpack_map<T: Serialize>(value: &T) -> Result<Vec<u8>, rmp_serde::encode::Error> {
@@ -79,10 +106,21 @@ mod tests {
         std::fs::write(base.join("outside").join("secret"), b"secret").expect("secret");
         std::os::unix::fs::symlink(base.join("outside"), volume.join("link")).expect("symlink");
 
-        assert!(super::open_shard_contained(&volume.join("obj").join("part.1"), "obj/part.1").is_ok());
-        let escaped = super::open_shard_contained(&volume.join("link").join("secret"), "link/secret");
+        assert!(super::open_shard_contained(&volume.join("obj").join("part.1"), &volume).is_ok());
+        let escaped = super::open_shard_contained(&volume.join("link").join("secret"), &volume);
         assert_eq!(escaped.expect_err("symlink escape").kind(), std::io::ErrorKind::PermissionDenied);
+        let outside = super::open_shard_contained(&base.join("outside").join("secret"), &volume);
+        assert_eq!(outside.expect_err("outside volume").kind(), std::io::ErrorKind::PermissionDenied);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "nixl"))]
+    #[test]
+    fn shard_keys_reject_traversal_and_noncanonical_paths() {
+        assert!(super::is_canonical_shard_key("obj/part.1"));
+        for key in ["", "/obj/part.1", "obj//part.1", "obj/./part.1", "a/b/../../e", "obj/part.1/"] {
+            assert!(!super::is_canonical_shard_key(key), "key must be rejected: {key:?}");
+        }
     }
 
     use super::encode_msgpack_map;
