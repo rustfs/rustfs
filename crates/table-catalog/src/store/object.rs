@@ -5796,9 +5796,21 @@ where
         &self,
         table_bucket: &str,
         expected_version: Option<&str>,
+        publication: Option<&dyn TableCommitPublication>,
     ) -> TableCatalogStoreResult<bool> {
-        let _registry_guard = self.acquire_table_bucket_registry_write_permit().await?;
-        let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+        let mut fence = publication
+            .and_then(|publication| publication.object_mutation_fence())
+            .unwrap_or_default();
+        let mut permits = Vec::new();
+        if publication.is_some_and(|publication| publication.catalog_migration_read_permit_status() == Some(true)) {
+            self.reject_legacy_catalog_global_state().await?;
+            self.ensure_object_backed_catalog_write_permit_after_lock(table_bucket)
+                .await?;
+        } else {
+            permits.push(self.acquire_table_bucket_registry_write_permit().await?);
+            permits.push(self.acquire_object_backed_catalog_write_permit(table_bucket).await?);
+        }
+        fence.extend_signals(permits.iter().map(TableCatalogLockGuard::lock_lost_signal));
         let object = self.paths.table_bucket_entry_path(table_bucket);
         // Enablement, disablement and a re-enablement write the entry under this same lock, so
         // an entry written again after `expected_version` was read stays as it is.
@@ -5811,12 +5823,13 @@ where
         }
         entry.state = TableCatalogEntryState::Active;
         entry.updated_at = Some(next_table_catalog_update_time(entry.updated_at.as_deref()));
-        self.write_entry_unlocked(
+        self.write_entry_unlocked_with_fence(
             self.catalog_bucket(),
             &object,
             &entry,
             TableCatalogPutPrecondition::IfMatch(etag),
             _guard.write_commit_guards(),
+            Some(&fence),
         )
         .await?;
         Ok(true)

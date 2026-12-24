@@ -571,6 +571,7 @@ impl TableCatalogStore for TestTableCatalogStore {
         &self,
         table_bucket: &str,
         expected_version: Option<&str>,
+        _publication: Option<&dyn TableCommitPublication>,
     ) -> TableCatalogStoreResult<bool> {
         let mut table_buckets = self.table_buckets.lock().await;
         let Some(entry) = table_buckets.iter_mut().find(|entry| entry.table_bucket == table_bucket) else {

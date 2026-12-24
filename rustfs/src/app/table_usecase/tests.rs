@@ -1268,8 +1268,8 @@ fn enable_table_bucket_response_publishes_the_marker_before_the_enabling_entry()
         .find("enable_table_bucket_marker(object_store, bucket).await?;")
         .expect("enable should write the metadata marker");
     let enabling_entry = block
-        .find(".ensure_table_bucket(enabling_table_bucket_entry(bucket))")
-        .expect("enable should store a new entry as enabling");
+        .find("entry.state = Enabling;")
+        .expect("enable should store the entry as enabling");
     assert!(
         publication_fence < marker_write && marker_write < enabling_entry,
         "the marker must be published under the fence before the entry turns enabling"

@@ -64,6 +64,19 @@ pub(crate) fn enable_table_bucket_marker<'a>(store: &'a ECStore, bucket: &'a str
     })
 }
 
+/// Whether the persisted metadata of `bucket` has the table marker. A node's cached metadata can
+/// miss a change that another node made.
+async fn table_bucket_marker_persisted(
+    store: &ECStore,
+    bucket: &str,
+) -> Result<bool, crate::app::storage_api::table_usecase::StorageError> {
+    match store.get_bucket_metadata_from_disk(bucket).await {
+        Ok(metadata) => Ok(metadata.table_bucket_enabled()),
+        Err(crate::app::storage_api::table_usecase::StorageError::ConfigNotFound) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn ensure_table_bucket_entry<'a, S>(
     store: &'a S,
     bucket: &'a str,
@@ -323,13 +336,16 @@ where
     // An entry left `Enabling` without its marker, which only a cancelled or failed enable leaves,
     // is not activated: the drains above would not have waited for anything.
     if let Some(object_store) = &context.object_store {
-        match object_store.table_bucket_enabled(bucket).await {
+        match table_bucket_marker_persisted(object_store, bucket).await {
             Ok(true) => {}
             Ok(false) => return TableBucketEnablement::Inactive,
             Err(err) => return TableBucketEnablement::Pending(err.to_string()),
         }
     }
-    match store.activate_enabling_table_bucket(bucket, version.as_deref()).await {
+    let held = publication
+        .as_ref()
+        .map(|publication| publication as &dyn crate::table_catalog::TableCommitPublication);
+    match store.activate_enabling_table_bucket(bucket, version.as_deref(), held).await {
         Ok(true) => TableBucketEnablement::Active,
         // Another enablement wrote the entry during the drain: it completes on its own drain.
         Ok(false) => match store.get_table_bucket(bucket).await {
@@ -522,7 +538,7 @@ where
     // A read failure counts as still enabling, so the completer keeps trying.
     let enabling = store.get_table_bucket(bucket).await.map_or(true, |entry| {
         entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling)
-    }) && object_store.table_bucket_enabled(bucket).await.unwrap_or(true);
+    }) && table_bucket_marker_persisted(object_store, bucket).await.unwrap_or(true);
     !enabling || !TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().insert(key)
 }
 
@@ -603,10 +619,11 @@ where
 }
 
 /// Publishes the marker and then stores the `Enabling` entry, both under the publication fence,
-/// which orders them against disablement and table-bucket writes. An `Enabling` version thus
-/// always has a published marker. An `Active` entry keeps its marker, because disablement
-/// retires the entry before it clears the marker, so it only gets the marker again. The fence is
-/// released before the drain, so writes admitted after the marker never wait for earlier ones.
+/// which orders them against disablement and table-bucket writes. A marker is thus never published
+/// for an `Enabling` version that existed before it, whose drain may have waited for nothing. An
+/// `Active` entry keeps its marker, because disablement retires the entry before it clears the
+/// marker, so it only gets the marker again. The fence is released before the drain, so writes
+/// admitted after the marker never wait for earlier ones.
 async fn begin_table_bucket_enablement<S>(
     store: &S,
     publication: &impl crate::table_catalog::TableCatalogObjectBackend,
@@ -624,31 +641,32 @@ where
         return Err(s3_error!(InternalError, "table bucket enablement requires a publication fence"));
     }
     let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
-    let entry = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?;
-    if entry
-        .as_ref()
-        .is_some_and(|entry| !matches!(entry.state, Active | Deleted | Enabling))
-    {
-        return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
-            "table bucket {bucket} has an operation in progress"
-        ))));
-    }
-    enable_table_bucket_marker(object_store, bucket).await?;
-    let stored = match entry {
-        Some(entry) if matches!(entry.state, Active | Enabling) => return Ok(()),
-        Some(entry) => store
-            .put_table_bucket(crate::table_catalog::TableBucketEntry {
-                state: Enabling,
-                ..entry
-            })
-            .await
-            .map_err(catalog_store_error),
-        // `NotFound` means a concurrent catalog request stored the enabling entry first.
-        None => match store.ensure_table_bucket(enabling_table_bucket_entry(bucket)).await {
-            Ok(()) | Err(crate::table_catalog::TableCatalogStoreError::NotFound(_)) => Ok(()),
-            Err(err) => Err(catalog_store_error(err)),
-        },
+    let mut entry = match store.get_table_bucket(bucket).await.map_err(catalog_store_error)? {
+        None => enabling_table_bucket_entry(bucket),
+        Some(entry) if entry.state == Active => return enable_table_bucket_marker(object_store, bucket).await,
+        Some(entry) if entry.state == Deleted => entry,
+        Some(mut entry) if entry.state == Enabling => {
+            if table_bucket_marker_persisted(object_store, bucket)
+                .await
+                .map_err(ApiError::from)?
+            {
+                return Ok(());
+            }
+            // A completion of this version may have drained while there was no marker, so the
+            // version is retired before the marker returns, even if a later step fails.
+            entry.state = Deleted;
+            store.put_table_bucket(entry.clone()).await.map_err(catalog_store_error)?;
+            entry
+        }
+        Some(_) => {
+            return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
+                "table bucket {bucket} has an operation in progress"
+            ))));
+        }
     };
+    enable_table_bucket_marker(object_store, bucket).await?;
+    entry.state = Enabling;
+    let stored = store.put_table_bucket(entry).await.map_err(catalog_store_error);
     // Without an `Enabling` entry nothing would finish the enablement, so take the marker back.
     if stored.is_err() {
         let _ = object_store
@@ -812,18 +830,18 @@ where
 /// is cancelled by the delete: its catalog entry goes with the bucket, its completer finds the
 /// entry gone, and a recreated bucket's entry has another version.
 pub(crate) async fn refuse_bucket_delete_while_enabling(object_store: std::sync::Arc<ECStore>, bucket: &str) -> S3Result<()> {
-    // A bucket whose marker cannot be read, for example a missing one, is left to the delete path.
-    if !object_store.table_bucket_enabled(bucket).await.unwrap_or(false) {
-        return Ok(());
-    }
     let catalog = crate::table_catalog::ObjectTableCatalogStore::new(
-        crate::table_catalog::EcStoreTableCatalogObjectBackend::new(object_store),
+        crate::table_catalog::EcStoreTableCatalogObjectBackend::new(std::sync::Arc::clone(&object_store)),
     );
     if catalog
         .get_table_bucket(bucket)
         .await
         .map_err(catalog_store_error)?
         .is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Enabling)
+        // A cancelled or failed enable can leave the entry without its marker.
+        && table_bucket_marker_persisted(&object_store, bucket)
+            .await
+            .map_err(ApiError::from)?
     {
         return Err(s3_error!(
             OperationAborted,

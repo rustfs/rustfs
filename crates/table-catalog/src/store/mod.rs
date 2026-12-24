@@ -207,10 +207,15 @@ pub trait TableCatalogStore: Send + Sync {
     /// `expected_version` read before the drain, in one conditional write. Returns whether this
     /// call activated it: `false` when the entry is missing, retired, already active, or was
     /// written again in the meantime. Stores without conditional writes cannot activate.
+    ///
+    /// Catalog read permits that `publication` holds are not acquired again, because a waiting
+    /// backup or restore would block the second acquisition. The write fails once `publication`
+    /// has lost one of its locks.
     async fn activate_enabling_table_bucket(
         &self,
         table_bucket: &str,
         _expected_version: Option<&str>,
+        _publication: Option<&dyn TableCommitPublication>,
     ) -> TableCatalogStoreResult<bool> {
         Err(TableCatalogStoreError::Unsupported(format!(
             "table bucket {table_bucket} needs a catalog store with conditional activation"
@@ -1991,9 +1996,14 @@ where
         &self,
         table_bucket: &str,
         expected_version: Option<&str>,
+        publication: Option<&dyn TableCommitPublication>,
     ) -> TableCatalogStoreResult<bool> {
         match self {
-            Self::ObjectBacked(store) => store.activate_enabling_table_bucket(table_bucket, expected_version).await,
+            Self::ObjectBacked(store) => {
+                store
+                    .activate_enabling_table_bucket(table_bucket, expected_version, publication)
+                    .await
+            }
         }
     }
 

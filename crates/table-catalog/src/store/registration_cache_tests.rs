@@ -377,3 +377,45 @@ async fn registration_cache_rejects_delayed_table_write_after_publication_lease_
         .await
         .expect("the rejected writer left no active table");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enabling_table_bucket_is_not_activated_after_publication_lease_loss() {
+    let backend = TestCatalogObjectBackend::default();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let mut entry = test_bucket_entry("analytics");
+    entry.state = TableCatalogEntryState::Enabling;
+    store.put_table_bucket(entry).await.unwrap();
+    let (_, version) = store.get_table_bucket_versioned("analytics").await.unwrap().unwrap();
+    let client = Arc::new(RecordingLeaseClient {
+        inner: rustfs_lock::LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::Enabled(Arc::new(
+            rustfs_lock::FastObjectLockManager::new(),
+        )))),
+        acquired: Mutex::new(None),
+    });
+    let lock = rustfs_lock::NamespaceLock::with_clients_and_quorum(
+        "enabling-publication-loss".to_string(),
+        vec![client.clone() as Arc<dyn LockClient>],
+        1,
+    );
+    let (publication, signal) = leased_registration_publication(&backend, &lock, "completer").await;
+    let lease = client.acquired.lock().unwrap().clone().unwrap();
+    assert!(client.force_release(&lease).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(10), signal.notified())
+        .await
+        .expect("heartbeat observes publication lease loss");
+
+    let lost = store
+        .activate_enabling_table_bucket("analytics", version.as_deref(), Some(&publication))
+        .await;
+    assert!(matches!(lost, Err(TableCatalogStoreError::Unavailable(_))), "{lost:?}");
+    let current = store.get_table_bucket("analytics").await.unwrap().unwrap();
+    assert_eq!(current.state, TableCatalogEntryState::Enabling);
+
+    let (publication, _) = leased_registration_publication(&backend, &lock, "next-completer").await;
+    assert!(
+        store
+            .activate_enabling_table_bucket("analytics", version.as_deref(), Some(&publication))
+            .await
+            .unwrap()
+    );
+}

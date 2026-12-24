@@ -880,7 +880,7 @@ async fn cancelled_enablement_never_activates_a_later_one_before_its_own_drain()
     // and no completer does while the second write may still publish.
     assert!(
         !catalog
-            .activate_enabling_table_bucket(&bucket, stale.as_deref())
+            .activate_enabling_table_bucket(&bucket, stale.as_deref(), None)
             .await
             .expect("activation attempt")
     );
@@ -940,6 +940,106 @@ async fn a_stopping_completer_takes_over_an_enablement_that_started_meanwhile() 
         .await
         .expect("disable cancels the enablement");
     assert!(stops().await, "a cancelled enablement has nothing to finish");
+}
+
+/// A failed enable can leave an entry without its marker. A completion that read that entry may
+/// have drained nothing, so it must not activate the enablement that publishes the marker again.
+#[tokio::test]
+#[serial]
+async fn re_enabling_an_entry_without_its_marker_invalidates_earlier_completions() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let bucket = anonymous_writable_bucket(&store, "enable-republish").await;
+    let (catalog, publication) = table_catalog_for(&store);
+    // The unreachable peers keep each enablement pending.
+    let context = TableBucketEnablementContext::for_test(Arc::clone(&store), true);
+    let version = async || {
+        let entry = catalog.get_table_bucket_versioned(&bucket).await.expect("read entry");
+        entry.expect("entry").1
+    };
+    let entry = crate::table_catalog::TableBucketEntry {
+        state: Enabling,
+        ..enablement::table_bucket_entry_from_metadata_marker(&bucket)
+    };
+    catalog.ensure_table_bucket(entry).await.expect("store an enabling entry");
+    let unmarked = version().await;
+
+    let response = enable(&context, &store, &bucket).await.expect("pending enablement");
+    assert!(response.enablement_pending);
+    let activated = catalog
+        .activate_enabling_table_bucket(&bucket, unmarked.as_deref(), None)
+        .await
+        .expect("activation attempt");
+    assert!(!activated, "the earlier completion drained before the marker");
+
+    // Repeating a pending enable keeps its version, so it does not restart a running drain.
+    let pending = version().await;
+    enable(&context, &store, &bucket).await.expect("pending enablement");
+    assert_eq!(version().await, pending);
+    enablement::disable_table_bucket_response(&catalog, &publication, store.as_ref(), &bucket)
+        .await
+        .expect("disable cancels the enablement");
+}
+
+/// A backup or restore that queues for its fence while a completion holds that fence shared must
+/// not block the completion, which would otherwise wait behind it for the same fence.
+#[tokio::test]
+#[serial]
+async fn activation_does_not_wait_behind_a_queued_backup() {
+    use crate::table_catalog::{TableCatalogObjectBackend as _, TableCommitPublication as _};
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let bucket = anonymous_writable_bucket(&store, "enable-backup").await;
+    leave_enabling(&store, &bucket).await;
+    let (catalog, publication) = table_catalog_for(&store);
+    let entry = catalog.get_table_bucket_versioned(&bucket).await.expect("read entry");
+    let version = entry.expect("entry").1;
+    publication.begin_table_bucket(&bucket).await.expect("publication fence");
+
+    let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(Arc::clone(&store));
+    let backup_fence = crate::table_catalog::TableCatalogObjectPaths::default().catalog_backup_fence_lock_path(&bucket);
+    let backup = tokio::spawn(async move {
+        backend
+            .acquire_write_lock(crate::admin::storage_api::RUSTFS_META_BUCKET, &backup_fence)
+            .await
+            .map(drop)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!backup.is_finished(), "the backup queues behind the completion");
+
+    let activated = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        catalog.activate_enabling_table_bucket(&bucket, version.as_deref(), Some(&publication)),
+    )
+    .await
+    .expect("activation must not wait behind the queued backup")
+    .expect("activate");
+    assert!(activated);
+    publication.complete();
+    backup.await.expect("join").expect("the backup takes its fence next");
+}
+
+/// Another node can enable a bucket without this node's cached metadata showing its marker.
+#[tokio::test]
+#[serial]
+async fn delete_refuses_a_pending_table_bucket_whose_marker_is_not_cached() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let bucket = anonymous_writable_bucket(&store, "enable-uncached").await;
+    let before = crate::storage::get_bucket_metadata(&bucket).await.expect("cached metadata");
+    leave_enabling(&store, &bucket).await;
+    crate::storage::storage_api::set_bucket_metadata(bucket.clone(), (*before).clone())
+        .await
+        .expect("restore the earlier cached metadata");
+    assert!(!store.table_bucket_enabled(&bucket).await.expect("read cached marker"));
+    enablement::refuse_bucket_delete_while_enabling(Arc::clone(&store), &bucket)
+        .await
+        .expect_err("S3 DeleteBucket must refuse a pending table bucket");
+
+    let (catalog, publication) = table_catalog_for(&store);
+    enablement::disable_table_bucket_response(&catalog, &publication, store.as_ref(), &bucket)
+        .await
+        .expect("disable cancels the enablement");
+    enablement::refuse_bucket_delete_while_enabling(store, &bucket)
+        .await
+        .expect("a cancelled enablement does not block the delete");
 }
 
 /// The process default context is server A's, as in a process that hosts several servers.
