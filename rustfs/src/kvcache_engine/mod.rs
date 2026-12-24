@@ -43,9 +43,9 @@ use tracing::{debug, warn};
 
 use crate::bucket_engine::peer::{PeerCall, call_peer};
 use batch::{
-    BATCH_READ, BATCH_WRITE, ContainsReply, KeysRequest, MAX_KEYS_REQUEST_BYTES, MAX_READ_RESPONSE_BYTES, MAX_VIEW_REQUEST_BYTES,
-    MAX_WRITE_REQUEST_BYTES, PEER_CONTAINS, PEER_GET_BATCH, PEER_PUT_BATCH, PLACEMENT_HASH, PLACEMENT_VIEW, PREFIX_QUERY,
-    PeerKeys, PeerWrite, PlacementReply, PrefixQueryReply, ValuesHeader, WriteHeader, WriteItem, WriteReply, WriteResult,
+    BATCH_READ, BATCH_WRITE, ContainsReply, KeysRequest, MAX_KEYS_REQUEST_BYTES, MAX_VIEW_REQUEST_BYTES, MAX_WRITE_REQUEST_BYTES,
+    PEER_CONTAINS, PEER_GET_BATCH, PEER_PUT_BATCH, PLACEMENT_HASH, PLACEMENT_VIEW, PREFIX_QUERY, PeerKeys, PeerWrite,
+    PlacementReply, PrefixQueryReply, ValuesHeader, WriteHeader, WriteItem, WriteReply, WriteResult,
 };
 use config::{CONFIG_VERSION, KvCacheConfig};
 use wire::{EntryHeader, KeyRequest, ListReply, ListRequest, PEER_DELETE, PEER_GET, PEER_HEAD, PEER_LIST, PEER_PUT};
@@ -144,6 +144,18 @@ fn json_response<T: serde::Serialize>(value: &T) -> EngineResult<CustomResponse>
         body: Bytes::from(serde_json::to_vec(value).map_err(|err| EngineError::Internal(err.to_string()))?),
         headers: Vec::new(),
     })
+}
+
+/// Reads one entry for a batch reply, skipping it as a miss when its size
+/// does not fit the remaining response budget.
+fn read_value_with_budget(store: &KvStore, key: &str, budget: &mut batch::ReadBudget) -> Option<Bytes> {
+    let info = store.head(key)?;
+    if !budget.fits(info.value_len) {
+        return None;
+    }
+    let value = store.get(key).ok().flatten()?;
+    let bytes = Bytes::copy_from_slice(value.as_slice());
+    budget.take(bytes.len() as u64).then_some(bytes)
 }
 
 fn write_result(result: Result<PutOutcome, KvError>) -> WriteResult {
@@ -412,12 +424,10 @@ impl KvCacheEngine {
             }
             let state = self.bucket(bucket)?;
             tokio::task::spawn_blocking(move || {
+                let mut budget = batch::ReadBudget::new();
                 local_keys
                     .into_iter()
-                    .map(|(index, key)| {
-                        let value = state.store.get(&key).ok().flatten();
-                        (index, value.map(|value| Bytes::copy_from_slice(value.as_slice())))
-                    })
+                    .map(|(index, key)| (index, read_value_with_budget(&state.store, &key, &mut budget)))
                     .collect::<Vec<_>>()
             })
             .await
@@ -449,16 +459,7 @@ impl KvCacheEngine {
         }
         // Keep the response bounded: values past the budget become misses
         // the client fetches in another request.
-        let mut budget = MAX_READ_RESPONSE_BYTES;
-        for value in &mut values {
-            if let Some(bytes) = value {
-                if bytes.len() as u64 > budget {
-                    *value = None;
-                } else {
-                    budget -= bytes.len() as u64;
-                }
-            }
-        }
+        batch::apply_read_budget(&mut values);
         Ok(values)
     }
 
@@ -889,9 +890,8 @@ impl BucketEngine for KvCacheEngine {
                 keys.validate()?;
                 self.check_client_view(keys.view)?;
                 let values = self.read_many(bucket, &keys.keys).await?;
-                let (header, payload) = batch::join_values(&values);
                 Ok(CustomResponse {
-                    body: wire::encode(&header, &payload)?,
+                    body: wire::encode_values(&values)?,
                     headers: Vec::new(),
                 })
             }
@@ -944,18 +944,15 @@ impl BucketEngine for KvCacheEngine {
                     .map(|(key, drive)| drive.map(|_| key))
                     .collect();
                 let values = tokio::task::spawn_blocking(move || {
+                    let mut budget = batch::ReadBudget::new();
                     owned
                         .into_iter()
-                        .map(|key| {
-                            key.and_then(|key| state.store.get(&key).ok().flatten())
-                                .map(|value| Bytes::copy_from_slice(value.as_slice()))
-                        })
+                        .map(|key| key.and_then(|key| read_value_with_budget(&state.store, &key, &mut budget)))
                         .collect::<Vec<_>>()
                 })
                 .await
                 .map_err(join_error)?;
-                let (header, payload) = batch::join_values(&values);
-                wire::encode(&header, &payload)
+                wire::encode_values(&values)
             }
             PEER_PUT_BATCH => {
                 let (request, payload): (PeerWrite, Bytes) = wire::decode(body)?;
@@ -1367,6 +1364,31 @@ mod tests {
             .expect("prefix query");
         let reply: PrefixQueryReply = serde_json::from_slice(&response.body).expect("json");
         assert_eq!((reply.hits, reply.present), (0, vec![false]));
+    }
+
+    #[tokio::test]
+    async fn batch_read_budget_skips_values_before_reading() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let engine = KvCacheEngine::new(environment(root.path(), &["a:9000"]));
+        let bucket = bucket(small_segments());
+        engine.attach(&bucket).await.expect("attach");
+        for (key, value) in [
+            ("page-a", &b"aaaa"[..]),
+            ("page-b", &b"bbbbbbbb"[..]),
+            ("page-c", &b"cccc"[..]),
+        ] {
+            engine
+                .put_object(&bucket, key, Bytes::from(value.to_vec()), ObjectWriteMeta::default())
+                .await
+                .expect("put");
+        }
+        let state = engine.bucket(&bucket).expect("attached bucket");
+        let mut budget = batch::ReadBudget::with_limit(10);
+        assert_eq!(read_value_with_budget(&state.store, "page-a", &mut budget).as_deref(), Some(&b"aaaa"[..]));
+        assert!(read_value_with_budget(&state.store, "page-b", &mut budget).is_none());
+        assert_eq!(read_value_with_budget(&state.store, "page-c", &mut budget).as_deref(), Some(&b"cccc"[..]));
+        let mut exhausted = batch::ReadBudget::with_limit(3);
+        assert!(read_value_with_budget(&state.store, "page-a", &mut exhausted).is_none());
     }
 
     #[test]

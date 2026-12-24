@@ -102,6 +102,26 @@ pub(crate) fn encode<T: Serialize>(header: &T, payload: &[u8]) -> EngineResult<B
     Ok(out.freeze())
 }
 
+/// Encodes a batch-read reply directly from its values, without the
+/// intermediate concatenated copy.
+pub(crate) fn encode_values(values: &[Option<Bytes>]) -> EngineResult<Bytes> {
+    let header = super::batch::ValuesHeader {
+        sizes: values
+            .iter()
+            .map(|value| value.as_ref().map(|value| value.len() as u64))
+            .collect(),
+    };
+    let header = serde_json::to_vec(&header).map_err(|err| EngineError::Internal(err.to_string()))?;
+    let payload_len: usize = values.iter().flatten().map(Bytes::len).sum();
+    let mut out = BytesMut::with_capacity(4 + header.len() + payload_len);
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
+    for value in values.iter().flatten() {
+        out.extend_from_slice(value);
+    }
+    Ok(out.freeze())
+}
+
 /// Splits a message into its header and payload (zero copy). The header
 /// length is only checked against the message itself: nothing is allocated
 /// from it, and message sizes are bounded where they enter (the custom-route
@@ -169,5 +189,20 @@ mod tests {
         let (decoded, payload): (ListReply, Bytes) = decode(message).expect("decode");
         assert_eq!(decoded, reply);
         assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn batch_read_values_encode_and_decode_with_misses() {
+        let values = vec![
+            Some(Bytes::from_static(b"one")),
+            None,
+            Some(Bytes::new()),
+            Some(Bytes::from_static(b"four")),
+        ];
+        let message = encode_values(&values).expect("encode values");
+        let (header, payload): (super::super::batch::ValuesHeader, Bytes) = decode(message).expect("decode");
+        assert_eq!(header.sizes, [Some(3), None, Some(0), Some(4)]);
+        assert_eq!(&payload[..], b"onefour");
+        assert_eq!(super::super::batch::unjoin_values(&header, &payload).expect("unjoin"), values);
     }
 }

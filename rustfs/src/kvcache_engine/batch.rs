@@ -17,7 +17,9 @@
 //! `batch-write`) and the per-owner messages they fan out as. Keys of one
 //! request are grouped by owner and every owner is asked once, in parallel.
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(test)]
+use bytes::BytesMut;
 use rustfs_bucket_engine::{EngineError, EngineResult};
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +47,54 @@ pub(crate) const MAX_KEYS_REQUEST_BYTES: u64 = 1 << 20;
 pub(crate) const MAX_WRITE_REQUEST_BYTES: u64 = 1 << 20;
 pub(crate) const MAX_VIEW_REQUEST_BYTES: u64 = 1024;
 /// Largest batch-read response; a client asks for more in several requests.
-pub(crate) const MAX_READ_RESPONSE_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_READ_RESPONSE_BYTES: u64 = 32 << 20;
+
+/// Response-byte budget applied while values are read, so a batch never
+/// loads or buffers more than [`MAX_READ_RESPONSE_BYTES`] of values.
+pub(crate) struct ReadBudget {
+    remaining: u64,
+}
+
+impl ReadBudget {
+    pub(crate) const fn new() -> Self {
+        Self {
+            remaining: MAX_READ_RESPONSE_BYTES,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_limit(limit: u64) -> Self {
+        Self { remaining: limit }
+    }
+
+    pub(crate) const fn fits(&self, len: u64) -> bool {
+        len <= self.remaining
+    }
+
+    pub(crate) fn take(&mut self, len: u64) -> bool {
+        if !self.fits(len) {
+            return false;
+        }
+        self.remaining -= len;
+        true
+    }
+}
+
+/// Clears values past the response budget, in request key order.
+pub(crate) fn apply_read_budget(values: &mut [Option<Bytes>]) {
+    apply_read_budget_limit(values, MAX_READ_RESPONSE_BYTES);
+}
+
+fn apply_read_budget_limit(values: &mut [Option<Bytes>], limit: u64) {
+    let mut budget = ReadBudget { remaining: limit };
+    for value in values {
+        if let Some(bytes) = value.as_ref()
+            && !budget.take(bytes.len() as u64)
+        {
+            *value = None;
+        }
+    }
+}
 
 /// `prefix-query` and `batch-read` request: keys in prefix order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,6 +227,7 @@ pub(crate) fn split_values(items: &[WriteItem], payload: &Bytes) -> EngineResult
 }
 
 /// Joins read values into a header of sizes and the concatenated payload.
+#[cfg(test)]
 pub(crate) fn join_values(values: &[Option<Bytes>]) -> (ValuesHeader, Bytes) {
     let total: usize = values.iter().flatten().map(Bytes::len).sum();
     let mut payload = BytesMut::with_capacity(total);
@@ -258,6 +308,42 @@ mod tests {
 
         let short = ValuesHeader { sizes: vec![Some(10)] };
         assert!(unjoin_values(&short, &payload).is_err());
+    }
+
+    #[test]
+    fn read_budget_bounds_a_full_batch_of_large_values() {
+        let value = Bytes::from(vec![7u8; 1 << 20]);
+        let mut values = vec![Some(value); MAX_BATCH_KEYS];
+        apply_read_budget(&mut values);
+        let kept = MAX_READ_RESPONSE_BYTES as usize / (1 << 20);
+        let retained: u64 = values.iter().flatten().map(|value| value.len() as u64).sum();
+        assert_eq!(retained, MAX_READ_RESPONSE_BYTES);
+        assert_eq!(values.iter().flatten().count(), kept);
+        assert!(values[..kept].iter().all(Option::is_some));
+        assert!(values[kept..].iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn read_budget_checks_sizes_before_taking_bytes() {
+        let mut budget = ReadBudget::new();
+        assert!(budget.take(MAX_READ_RESPONSE_BYTES - 1));
+        assert!(budget.fits(1));
+        assert!(!budget.fits(2));
+        assert!(!budget.take(2));
+        assert!(budget.take(1));
+        assert!(!budget.take(1));
+
+        let mut values = vec![
+            Some(Bytes::from(vec![1u8; 4])),
+            None,
+            Some(Bytes::from(vec![2u8; 40])),
+            Some(Bytes::from(vec![3u8; 4])),
+        ];
+        apply_read_budget_limit(&mut values, 10);
+        assert!(values[0].is_some());
+        assert!(values[1].is_none());
+        assert!(values[2].is_none());
+        assert!(values[3].is_some());
     }
 
     #[test]
