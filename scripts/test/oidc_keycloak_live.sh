@@ -8,15 +8,22 @@ KEYCLOAK_IMAGE="${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak@sha256:6a7217a100bd3
 WORK_DIR="${RUNNER_TEMP:-/tmp}/rustfs-keycloak-live-${$}"
 KEYCLOAK_CONTAINER="rustfs-keycloak-live-${$}"
 RUSTFS_PID=""
+RUSTFS_PEER_PID=""
 DOCKER=(docker)
 mkdir -p "${WORK_DIR}"
 
+stop_pid() {
+  local pid="$1"
+  if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+  fi
+}
+
 cleanup() {
   local status=$?
-  if [[ -n "${RUSTFS_PID}" ]] && kill -0 "${RUSTFS_PID}" 2>/dev/null; then
-    kill "${RUSTFS_PID}" 2>/dev/null || true
-    wait "${RUSTFS_PID}" 2>/dev/null || true
-  fi
+  stop_pid "${RUSTFS_PID}"
+  stop_pid "${RUSTFS_PEER_PID}"
   if [[ "${status}" -ne 0 ]]; then
     "${DOCKER[@]}" logs "${KEYCLOAK_CONTAINER}" >"${WORK_DIR}/keycloak.log" 2>&1 || true
     echo "live-gate logs retained in ${WORK_DIR}" >&2
@@ -58,22 +65,45 @@ PY
 }
 
 KEYCLOAK_PORT="$(free_port)"
+KEYCLOAK_MGMT_PORT="$(free_port)"
 RUSTFS_PORT="$(free_port)"
+RUSTFS_PEER_PORT="$(free_port)"
 KEYCLOAK_ORIGIN="http://127.0.0.1:${KEYCLOAK_PORT}"
 ISSUER="${KEYCLOAK_ORIGIN}/realms/rustfs-ci"
 DISCOVERY_URL="${ISSUER}/.well-known/openid-configuration"
 RUSTFS_ORIGIN="http://127.0.0.1:${RUSTFS_PORT}"
+RUSTFS_PEER_ORIGIN="http://127.0.0.1:${RUSTFS_PEER_PORT}"
+OUTBOUND_ALLOW_ORIGINS="${KEYCLOAK_ORIGIN},${RUSTFS_ORIGIN},${RUSTFS_PEER_ORIGIN}"
 
-"${DOCKER[@]}" run --detach --rm \
-  --name "${KEYCLOAK_CONTAINER}" \
-  --memory 1g \
-  --publish "127.0.0.1:${KEYCLOAK_PORT}:8080" \
-  --env KC_BOOTSTRAP_ADMIN_USERNAME=admin \
-  --env KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
-  --env KC_HEALTH_ENABLED=true \
-  --env "KC_HOSTNAME=${KEYCLOAK_ORIGIN}" \
-  --volume "${REALM_FIXTURE}:/opt/keycloak/data/import/rustfs-ci-realm.json:ro" \
-  "${KEYCLOAK_IMAGE}" start-dev --import-realm >/dev/null
+if [[ "$(uname -s)" == "Linux" ]]; then
+  RUSTFS_BACKCHANNEL_ORIGIN="${RUSTFS_ORIGIN}"
+  "${DOCKER[@]}" run --detach --rm \
+    --name "${KEYCLOAK_CONTAINER}" \
+    --memory 1g \
+    --network host \
+    --env KC_HTTP_HOST=127.0.0.1 \
+    --env "KC_HTTP_PORT=${KEYCLOAK_PORT}" \
+    --env KC_HTTP_MANAGEMENT_HOST=127.0.0.1 \
+    --env "KC_HTTP_MANAGEMENT_PORT=${KEYCLOAK_MGMT_PORT}" \
+    --env KC_BOOTSTRAP_ADMIN_USERNAME=admin \
+    --env KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+    --env KC_HEALTH_ENABLED=true \
+    --env "KC_HOSTNAME=${KEYCLOAK_ORIGIN}" \
+    --volume "${REALM_FIXTURE}:/opt/keycloak/data/import/rustfs-ci-realm.json:ro" \
+    "${KEYCLOAK_IMAGE}" start-dev --import-realm >/dev/null
+else
+  RUSTFS_BACKCHANNEL_ORIGIN="http://host.docker.internal:${RUSTFS_PORT}"
+  "${DOCKER[@]}" run --detach --rm \
+    --name "${KEYCLOAK_CONTAINER}" \
+    --memory 1g \
+    --publish "127.0.0.1:${KEYCLOAK_PORT}:8080" \
+    --env KC_BOOTSTRAP_ADMIN_USERNAME=admin \
+    --env KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+    --env KC_HEALTH_ENABLED=true \
+    --env "KC_HOSTNAME=${KEYCLOAK_ORIGIN}" \
+    --volume "${REALM_FIXTURE}:/opt/keycloak/data/import/rustfs-ci-realm.json:ro" \
+    "${KEYCLOAK_IMAGE}" start-dev --import-realm >/dev/null
+fi
 
 for _ in $(seq 1 120); do
   if curl --noproxy '*' -fsS "${DISCOVERY_URL}" >"${WORK_DIR}/discovery.json" 2>/dev/null; then
@@ -95,39 +125,204 @@ with open(sys.argv[1], encoding="utf-8") as source:
     discovery = json.load(source)
 expected_issuer = sys.argv[2]
 assert discovery.get("issuer") == expected_issuer, discovery
-for field in ("token_endpoint", "jwks_uri"):
+for field in ("token_endpoint", "jwks_uri", "authorization_endpoint"):
     assert discovery.get(field), discovery
 PY
 
-mkdir -p "${WORK_DIR}/rustfs-data"
-env \
-  NO_PROXY=127.0.0.1,localhost \
-  RUSTFS_ACCESS_KEY=rustfsadmin \
-  RUSTFS_SECRET_KEY=rustfsadmin \
-  RUSTFS_OUTBOUND_ALLOW_ORIGINS="${KEYCLOAK_ORIGIN}" \
-  RUSTFS_IDENTITY_OPENID_ENABLE=on \
-  RUSTFS_IDENTITY_OPENID_CONFIG_URL="${DISCOVERY_URL}" \
-  RUSTFS_IDENTITY_OPENID_ISSUER="${ISSUER}" \
-  RUSTFS_IDENTITY_OPENID_CLIENT_ID=rustfs-ci \
-  RUSTFS_IDENTITY_OPENID_CLIENT_SECRET=rustfs-ci-secret \
-  RUSTFS_IDENTITY_OPENID_SCOPES=openid,profile,email \
-  RUSTFS_IDENTITY_OPENID_ROLE_POLICY=consoleAdmin \
-  "${RUSTFS_BINARY}" --address "127.0.0.1:${RUSTFS_PORT}" "${WORK_DIR}/rustfs-data" \
-  >"${WORK_DIR}/rustfs.log" 2>&1 &
-RUSTFS_PID=$!
+start_rustfs_site() {
+  local port="$1"
+  local data_dir="$2"
+  local log_file="$3"
+  mkdir -p "${data_dir}"
+  env \
+    NO_PROXY=127.0.0.1,localhost \
+    RUSTFS_ACCESS_KEY=rustfsadmin \
+    RUSTFS_SECRET_KEY=rustfsadmin \
+    RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET=true \
+    RUSTFS_OUTBOUND_ALLOW_ORIGINS="${OUTBOUND_ALLOW_ORIGINS}" \
+    RUSTFS_IDENTITY_OPENID_ENABLE=on \
+    RUSTFS_IDENTITY_OPENID_CONFIG_URL="${DISCOVERY_URL}" \
+    RUSTFS_IDENTITY_OPENID_ISSUER="${ISSUER}" \
+    RUSTFS_IDENTITY_OPENID_CLIENT_ID=rustfs-ci \
+    RUSTFS_IDENTITY_OPENID_CLIENT_SECRET=rustfs-ci-secret \
+    RUSTFS_IDENTITY_OPENID_SCOPES=openid,profile,email \
+    RUSTFS_IDENTITY_OPENID_ROLE_POLICY=consoleAdmin \
+    "${RUSTFS_BINARY}" --address "127.0.0.1:${port}" "${data_dir}" \
+    >>"${log_file}" 2>&1 &
+  echo $!
+}
 
-for _ in $(seq 1 90); do
-  if curl --noproxy '*' -fsS "${RUSTFS_ORIGIN}/health/ready" >/dev/null 2>&1; then
-    break
-  fi
-  if ! kill -0 "${RUSTFS_PID}" 2>/dev/null; then
-    cat "${WORK_DIR}/rustfs.log" >&2
-    echo "RustFS exited before becoming ready" >&2
-    exit 1
-  fi
-  sleep 1
-done
-curl --noproxy '*' -fsS "${RUSTFS_ORIGIN}/health/ready" >/dev/null
+wait_rustfs_ready() {
+  local origin="$1"
+  local pid="$2"
+  local log_file="$3"
+  for _ in $(seq 1 90); do
+    if curl --noproxy '*' -fsS "${origin}/health/ready" >/dev/null 2>&1; then
+      return 0
+    fi
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      cat "${log_file}" >&2
+      echo "RustFS (${origin}) exited before becoming ready" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  curl --noproxy '*' -fsS "${origin}/health/ready" >/dev/null
+}
+
+RUSTFS_PID="$(start_rustfs_site "${RUSTFS_PORT}" "${WORK_DIR}/rustfs-data" "${WORK_DIR}/rustfs.log")"
+RUSTFS_PEER_PID="$(start_rustfs_site "${RUSTFS_PEER_PORT}" "${WORK_DIR}/rustfs-peer-data" "${WORK_DIR}/rustfs-peer.log")"
+wait_rustfs_ready "${RUSTFS_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
+wait_rustfs_ready "${RUSTFS_PEER_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
+
+# Configure the Keycloak client's exact Console callback URI and back-channel logout endpoint,
+# and pair the two RustFS sites in a site-replication group using stdlib SigV4 signing.
+python3 - "${KEYCLOAK_ORIGIN}" "${RUSTFS_ORIGIN}" "${RUSTFS_PEER_ORIGIN}" "${RUSTFS_BACKCHANNEL_ORIGIN}" <<'PY'
+import datetime
+import hashlib
+import hmac
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+keycloak_origin, site1_origin, site2_origin, backchannel_origin = sys.argv[1:5]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_json(method, url, headers=None, body=None):
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    try:
+        with opener.open(req, timeout=15) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else None)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"{method} {url} failed with HTTP {exc.code}: {detail}") from exc
+
+
+def sigv4_admin(method, origin, path, query="", payload=b""):
+    parsed = urllib.parse.urlsplit(origin)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(payload).hexdigest()
+    canonical_headers = (
+        f"host:{parsed.netloc}\n"
+        f"x-amz-content-sha256:{payload_hash}\n"
+        f"x-amz-date:{amz_date}\n"
+    )
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_request = "\n".join([
+        method,
+        path,
+        query,
+        canonical_headers,
+        signed_headers,
+        payload_hash,
+    ])
+    scope = f"{date_stamp}/us-east-1/s3/aws4_request"
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256",
+        amz_date,
+        scope,
+        hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+    ])
+    key = b"AWS4rustfsadmin"
+    for part in (date_stamp, "us-east-1", "s3", "aws4_request"):
+        key = hmac.new(key, part.encode("utf-8"), hashlib.sha256).digest()
+    signature = hmac.new(key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    headers = {
+        "Host": parsed.netloc,
+        "x-amz-date": amz_date,
+        "x-amz-content-sha256": payload_hash,
+        "Authorization": (
+            f"AWS4-HMAC-SHA256 Credential=rustfsadmin/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        ),
+    }
+    if payload:
+        headers["Content-Type"] = "application/json"
+    url = f"{origin}{path}" + (f"?{query}" if query else "")
+    return http_json(method, url, headers=headers, body=payload if payload else None)
+
+
+token_body = urllib.parse.urlencode({
+    "client_id": "admin-cli",
+    "grant_type": "password",
+    "username": "admin",
+    "password": "admin",
+}).encode("utf-8")
+_, token_data = http_json(
+    "POST",
+    f"{keycloak_origin}/realms/master/protocol/openid-connect/token",
+    headers={"Content-Type": "application/x-www-form-urlencoded"},
+    body=token_body,
+)
+admin_headers = {
+    "Authorization": f"Bearer {token_data['access_token']}",
+    "Content-Type": "application/json",
+}
+_, clients = http_json(
+    "GET",
+    f"{keycloak_origin}/admin/realms/rustfs-ci/clients?clientId=rustfs-ci",
+    headers=admin_headers,
+)
+assert len(clients) == 1, f"expected one rustfs-ci client, got {len(clients)}"
+client = clients[0]
+client["standardFlowEnabled"] = True
+client["redirectUris"] = [f"{site1_origin}/rustfs/admin/v3/oidc/callback/default"]
+attrs = client.setdefault("attributes", {})
+attrs["backchannel.logout.url"] = f"{backchannel_origin}/rustfs/admin/v3/oidc/backchannel-logout/default"
+attrs["backchannel.logout.session.required"] = "true"
+attrs["backchannel.logout.revoke.offline.tokens"] = "false"
+status, _ = http_json(
+    "PUT",
+    f"{keycloak_origin}/admin/realms/rustfs-ci/clients/{client['id']}",
+    headers=admin_headers,
+    body=json.dumps(client).encode("utf-8"),
+)
+assert status == 204, f"unexpected Keycloak client update status: {status}"
+
+sites_payload = json.dumps([
+    {
+        "name": "site1",
+        "endpoints": site1_origin,
+        "accessKey": "rustfsadmin",
+        "secretKey": "rustfsadmin",
+    },
+    {
+        "name": "site2",
+        "endpoints": site2_origin,
+        "accessKey": "rustfsadmin",
+        "secretKey": "rustfsadmin",
+    },
+]).encode("utf-8")
+status, add_resp = sigv4_admin(
+    "PUT",
+    site1_origin,
+    "/rustfs/admin/v3/site-replication/add",
+    query="replicateILMExpiry=false",
+    payload=sites_payload,
+)
+assert status == 200 and add_resp and add_resp.get("success"), f"site-replication add failed: {status} {add_resp}"
+
+deadline = time.time() + 30
+while True:
+    ready = True
+    for origin in (site1_origin, site2_origin):
+        _, info = sigv4_admin("GET", origin, "/rustfs/admin/v3/site-replication/info")
+        sites = (info or {}).get("sites") or []
+        if not ((info or {}).get("enabled") and len(sites) == 2 and all(s.get("sync") == "enable" for s in sites)):
+            ready = False
+    if ready:
+        break
+    if time.time() >= deadline:
+        raise AssertionError("timed out waiting for two-site replication to become enabled")
+    time.sleep(0.5)
+PY
 
 token_for_client() {
   local client_id="$1"
@@ -197,7 +392,60 @@ print("\t".join(values[field] for field in ("AccessKeyId", "SecretAccessKey", "S
 PY
 )
 
-# Sign with the STS session to prove the web-identity credentials are usable.
+s3_list_buckets() {
+  local origin="$1"
+  local access_key="$2"
+  local secret_key="$3"
+  local session_token="$4"
+  local out_file="$5"
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+    AWS_ACCESS_KEY_ID="${access_key}" \
+    AWS_SECRET_ACCESS_KEY="${secret_key}" \
+    AWS_SESSION_TOKEN="${session_token}" \
+    AWS_EC2_METADATA_DISABLED=true \
+    aws --endpoint-url "${origin}" --region us-east-1 \
+    s3api list-buckets --output json >"${out_file}" 2>"${out_file}.err"
+}
+
+assert_session_active() {
+  local origin="$1"
+  local access_key="$2"
+  local secret_key="$3"
+  local session_token="$4"
+  local label="$5"
+  local out_file="${WORK_DIR}/s3-${label}.json"
+  for _ in $(seq 1 30); do
+    if s3_list_buckets "${origin}" "${access_key}" "${secret_key}" "${session_token}" "${out_file}" \
+      && grep -q '"Buckets"' "${out_file}"; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  cat "${out_file}.err" >&2 || true
+  echo "expected session ${label} to remain active on ${origin}" >&2
+  exit 1
+}
+
+assert_session_revoked() {
+  local origin="$1"
+  local access_key="$2"
+  local secret_key="$3"
+  local session_token="$4"
+  local label="$5"
+  local out_file="${WORK_DIR}/s3-revoked-${label}.json"
+  for _ in $(seq 1 90); do
+    if ! s3_list_buckets "${origin}" "${access_key}" "${secret_key}" "${session_token}" "${out_file}"; then
+      if grep -Eq 'InvalidAccessKeyId|AccessDenied|ExpiredToken' "${out_file}.err"; then
+        return 0
+      fi
+    fi
+    sleep 0.5
+  done
+  echo "expected session ${label} to be revoked on ${origin}" >&2
+  exit 1
+}
+
+# Sign with the STS session to prove the web-identity credentials are usable across both sites.
 # The AWS CLI replaces awscurl here: the functional fleet's system Python is
 # PEP 668 managed, so the live gate must not require pip-installed tools. The
 # security suite already requires the AWS CLI. Strip proxy env explicitly
@@ -210,6 +458,238 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
   aws --endpoint-url "${RUSTFS_ORIGIN}" --region us-east-1 \
   s3api list-buckets --output json >"${WORK_DIR}/list-buckets.json"
 grep -q '"Buckets"' "${WORK_DIR}/list-buckets.json"
+assert_session_active "${RUSTFS_PEER_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-peer-initial"
+
+console_auth_code_login() {
+  python3 - "${RUSTFS_ORIGIN}" "${KEYCLOAK_ORIGIN}" <<'PY'
+import html
+import html.parser
+import json
+import sys
+import urllib.parse
+import urllib.request
+
+site1_origin, keycloak_origin = sys.argv[1:3]
+
+
+class NoRedirect(urllib.request.HTTPErrorProcessor):
+    def http_response(self, request, response):
+        return response
+
+    https_response = http_response
+
+
+class LoginFormParser(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_login_form = False
+        self.action = None
+        self.inputs = {}
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if tag == "form":
+            if attr_map.get("id") == "kc-form-login" or self.action is None:
+                self.in_login_form = True
+                self.action = attr_map.get("action")
+                self.inputs = {}
+        elif tag == "input" and self.in_login_form and attr_map.get("name"):
+            if attr_map.get("type", "").lower() not in ("submit", "button", "checkbox"):
+                self.inputs[attr_map["name"]] = attr_map.get("value", "")
+
+    def handle_endtag(self, tag):
+        if tag == "form" and self.in_login_form:
+            self.in_login_form = False
+
+
+opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    NoRedirect(),
+)
+# Browsers treat http://127.0.0.1 as a W3C Secure Context, so Keycloak 26 sets
+# `Secure` on AUTH_SESSION_ID over loopback HTTP; track cookies per origin host:port.
+cookies_by_netloc = {}
+
+
+def request_with_cookies(method, url, form_data=None):
+    netloc = urllib.parse.urlsplit(url).netloc
+    headers = {}
+    jar = cookies_by_netloc.get(netloc, {})
+    if jar:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in jar.items() if v != "")
+    body = None
+    if form_data is not None:
+        body = urllib.parse.urlencode(form_data).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    resp = opener.open(req, timeout=15)
+    for raw_cookie in resp.headers.get_all("Set-Cookie") or []:
+        first = raw_cookie.split(";", 1)[0]
+        if "=" in first:
+            name, value = first.split("=", 1)
+            cookies_by_netloc.setdefault(netloc, {})[name.strip()] = value.strip()
+    return resp
+
+
+resp = request_with_cookies("GET", f"{site1_origin}/rustfs/admin/v3/oidc/authorize/default")
+assert resp.status in (302, 303), f"expected redirect from OIDC authorize, got {resp.status}"
+auth_url = resp.headers["Location"]
+site1_netloc = urllib.parse.urlsplit(site1_origin).netloc
+assert cookies_by_netloc.get(site1_netloc, {}).get("rustfs_oidc_state"), "missing rustfs_oidc_state cookie"
+
+login_page = request_with_cookies("GET", auth_url)
+assert login_page.status == 200, f"expected Keycloak login page 200, got {login_page.status}"
+parser = LoginFormParser()
+parser.feed(login_page.read().decode("utf-8"))
+assert parser.action, "failed to locate Keycloak login form action"
+action_url = html.unescape(parser.action)
+if action_url.startswith("/"):
+    action_url = f"{keycloak_origin}{action_url}"
+
+form_fields = dict(parser.inputs)
+form_fields["username"] = "alice"
+form_fields["password"] = "alice-password"
+login_resp = request_with_cookies("POST", action_url, form_data=form_fields)
+assert login_resp.status in (302, 303), (
+    f"expected redirect after Keycloak login, got {login_resp.status}: "
+    f"{login_resp.read().decode('utf-8', errors='replace')[:300]}"
+)
+callback_url = login_resp.headers["Location"]
+assert "/rustfs/admin/v3/oidc/callback/default" in callback_url, f"unexpected callback redirect: {callback_url}"
+
+kc_netloc = urllib.parse.urlsplit(keycloak_origin).netloc
+kc_session_id = ""
+for cname in ("KEYCLOAK_SESSION", "KEYCLOAK_SESSION_LEGACY"):
+    cval = cookies_by_netloc.get(kc_netloc, {}).get(cname, "")
+    parts = cval.strip('"').split("/")
+    if len(parts) >= 3 and parts[2]:
+        kc_session_id = parts[2]
+        break
+
+cb_resp = request_with_cookies("GET", callback_url)
+assert cb_resp.status in (302, 303), f"expected redirect from RustFS OIDC callback, got {cb_resp.status}"
+console_location = cb_resp.headers["Location"]
+fragment = urllib.parse.urlsplit(console_location).fragment
+params = dict(urllib.parse.parse_qsl(fragment, keep_blank_values=True))
+for required in ("accessKey", "secretKey", "sessionToken", "expiration"):
+    assert params.get(required), f"missing Console callback fragment field: {required}"
+
+if not kc_session_id:
+    admin_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    token_req = urllib.request.Request(
+        f"{keycloak_origin}/realms/master/protocol/openid-connect/token",
+        data=urllib.parse.urlencode({
+            "client_id": "admin-cli",
+            "grant_type": "password",
+            "username": "admin",
+            "password": "admin",
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with admin_opener.open(token_req, timeout=15) as tr:
+        admin_tok = json.loads(tr.read().decode("utf-8"))["access_token"]
+    sess_req = urllib.request.Request(
+        f"{keycloak_origin}/admin/realms/rustfs-ci/users/00000000-0000-0000-0000-000000000001/sessions",
+        headers={"Authorization": f"Bearer {admin_tok}"},
+        method="GET",
+    )
+    with admin_opener.open(sess_req, timeout=15) as sr:
+        sessions = json.loads(sr.read().decode("utf-8"))
+    assert sessions, "expected active Keycloak session after Console login"
+    kc_session_id = max(sessions, key=lambda s: s.get("start", 0))["id"]
+
+print("\t".join([params["accessKey"], params["secretKey"], params["sessionToken"], kc_session_id]))
+PY
+}
+
+keycloak_terminate_session() {
+  local session_id="$1"
+  local allow_peer_failure="${2:-false}"
+  python3 - "${KEYCLOAK_ORIGIN}" "${session_id}" "${allow_peer_failure}" <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+keycloak_origin, session_id, allow_peer_failure = sys.argv[1:4]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+token_req = urllib.request.Request(
+    f"{keycloak_origin}/realms/master/protocol/openid-connect/token",
+    data=urllib.parse.urlencode({
+        "client_id": "admin-cli",
+        "grant_type": "password",
+        "username": "admin",
+        "password": "admin",
+    }).encode("utf-8"),
+    headers={"Content-Type": "application/x-www-form-urlencoded"},
+    method="POST",
+)
+with opener.open(token_req, timeout=15) as tr:
+    admin_tok = json.loads(tr.read().decode("utf-8"))["access_token"]
+
+del_req = urllib.request.Request(
+    f"{keycloak_origin}/admin/realms/rustfs-ci/sessions/{urllib.parse.quote(session_id, safe='')}",
+    headers={"Authorization": f"Bearer {admin_tok}"},
+    method="DELETE",
+)
+try:
+    with opener.open(del_req, timeout=15) as dr:
+        assert dr.status in (200, 204), f"unexpected Keycloak session delete status: {dr.status}"
+except urllib.error.HTTPError as exc:
+    if not (allow_peer_failure == "true" and exc.code >= 500):
+        raise
+PY
+}
+
+# 1. Real authorization-code browser Console logins (two distinct IdP sessions for alice).
+IFS=$'\t' read -r CONSOLE1_AK CONSOLE1_SK CONSOLE1_ST CONSOLE1_SID < <(console_auth_code_login)
+IFS=$'\t' read -r CONSOLE2_AK CONSOLE2_SK CONSOLE2_ST CONSOLE2_SID < <(console_auth_code_login)
+[[ "${CONSOLE1_SID}" != "${CONSOLE2_SID}" ]] || {
+  echo "expected two independent browser logins to establish distinct Keycloak session IDs" >&2
+  exit 1
+}
+
+assert_session_active "${RUSTFS_ORIGIN}" "${CONSOLE1_AK}" "${CONSOLE1_SK}" "${CONSOLE1_ST}" "console1-site1"
+assert_session_active "${RUSTFS_PEER_ORIGIN}" "${CONSOLE1_AK}" "${CONSOLE1_SK}" "${CONSOLE1_ST}" "console1-site2"
+assert_session_active "${RUSTFS_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-site1"
+assert_session_active "${RUSTFS_PEER_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-site2"
+
+# 2. Real Keycloak IdP back-channel logout of Console session #1 revokes it on BOTH sites,
+#    while Console session #2 (different sid) and the independent AssumeRoleWithWebIdentity
+#    grant both remain valid across both sites.
+keycloak_terminate_session "${CONSOLE1_SID}" "false"
+assert_session_revoked "${RUSTFS_ORIGIN}" "${CONSOLE1_AK}" "${CONSOLE1_SK}" "${CONSOLE1_ST}" "console1-site1"
+assert_session_revoked "${RUSTFS_PEER_ORIGIN}" "${CONSOLE1_AK}" "${CONSOLE1_SK}" "${CONSOLE1_ST}" "console1-site2"
+assert_session_active "${RUSTFS_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-still-active-site1"
+assert_session_active "${RUSTFS_PEER_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-still-active-site2"
+assert_session_active "${RUSTFS_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-after-logout1-site1"
+assert_session_active "${RUSTFS_PEER_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-after-logout1-site2"
+
+# 3. Peer site temporarily unavailable during real IdP back-channel logout of Console session #2,
+#    followed by site recovery, node restart durability, and retry convergence to the peer site.
+stop_pid "${RUSTFS_PEER_PID}"
+RUSTFS_PEER_PID=""
+
+keycloak_terminate_session "${CONSOLE2_SID}" "true"
+assert_session_revoked "${RUSTFS_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-site1-while-peer-down"
+
+# Bring the peer site back online, then restart site 1 to prove both local cutoff durability
+# and startup retry-queue replay convergence to the recovered peer site.
+RUSTFS_PEER_PID="$(start_rustfs_site "${RUSTFS_PEER_PORT}" "${WORK_DIR}/rustfs-peer-data" "${WORK_DIR}/rustfs-peer.log")"
+wait_rustfs_ready "${RUSTFS_PEER_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
+
+stop_pid "${RUSTFS_PID}"
+RUSTFS_PID="$(start_rustfs_site "${RUSTFS_PORT}" "${WORK_DIR}/rustfs-data" "${WORK_DIR}/rustfs.log")"
+wait_rustfs_ready "${RUSTFS_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
+
+assert_session_revoked "${RUSTFS_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-site1-after-restart"
+assert_session_revoked "${RUSTFS_PEER_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-site2-after-retry-convergence"
+
+# 4. The independent AssumeRoleWithWebIdentity session remains valid on both sites throughout.
+assert_session_active "${RUSTFS_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-final-site1"
+assert_session_active "${RUSTFS_PEER_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-final-site2"
 
 TAMPERED_TOKEN="$(python3 - "${GOOD_TOKEN}" <<'PY'
 import sys
