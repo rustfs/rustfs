@@ -490,6 +490,10 @@ impl rustfs_protocols::common::client::s3::StorageBackend for ProtocolStorageCli
 
         let content_length = input.content_length;
         let mut headers = HeaderMap::default();
+        // Storage checks wildcard PUT preconditions from the request headers under the write lock.
+        if input.if_none_match.as_deref() == Some("*") {
+            headers.insert(http::header::IF_NONE_MATCH, http::HeaderValue::from_static("*"));
+        }
         if content_length >= 0
             && let Ok(header_value) = content_length.to_string().parse()
         {
@@ -2097,6 +2101,49 @@ mod put_tests {
             Err(error) if error.code() == &S3ErrorCode::NoSuchKey => None,
             Err(error) => panic!("unexpected read after PUT: {error}"),
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protocol_directory_marker_has_one_winner_under_concurrent_creation() {
+        use crate::runtime_sources::ServerContextSlot;
+        use crate::storage_api::protocols::client::{BucketOperations, MakeBucketOptions};
+        use rustfs_protocols::common::client::s3::StorageBackend;
+
+        crate::app::gating_test_env::run_large_stack_test("protocol-directory-marker", || async {
+            let root = rustfs_credentials::Credentials {
+                access_key: "protocol-marker-root".into(),
+                secret_key: "protocol-marker-secret".into(),
+                status: "on".into(),
+                ..Default::default()
+            };
+            let (_temp, context, _iam) = crate::protocols::policy_test::protocol_test_context(root.clone()).await;
+            context
+                .object_store()
+                .make_bucket("protocol-put-oracle", &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(context));
+            let backend = ProtocolStorageClient::new(slot);
+            let marker = || gateway_dto::PutObjectInput {
+                key: rustfs_gateway_types::ObjectKey::new("photos/".to_owned()).expect("marker key"),
+                content_length: 0,
+                body: Some(rustfs_gateway_stream::ByteStream::from_bytes(bytes::Bytes::new())),
+                if_none_match: Some("*".to_owned()),
+                ..input()
+            };
+            let (first, second) = tokio::join!(backend.put_object(marker(), &root), backend.put_object(marker(), &root));
+            let error = match (first, second) {
+                (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+                results => panic!("expected one marker creation and one conflict: {results:?}"),
+            };
+            assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+            backend
+                .head_object("protocol-put-oracle", "photos/", &root)
+                .await
+                .expect("marker survives");
+        });
     }
 
     #[test]

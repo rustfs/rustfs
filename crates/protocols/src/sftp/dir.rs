@@ -357,6 +357,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
             .bucket(BucketName::new(bucket.to_owned()).map_err(|e| s3_error_to_sftp("build_put_object", e))?)
             .key(ObjectKey::new(dir_key).map_err(|e| s3_error_to_sftp("build_put_object", e))?)
             .content_length(0)
+            .if_none_match("*".to_owned())
             .body(streaming)
             .build();
         self.run_backend("put_object", self.storage.put_object(input, self.credentials()))
@@ -908,6 +909,7 @@ mod tests {
         assert_eq!(calls.len(), 1, "mkdir must issue one PutObject");
         assert_eq!(calls[0].bucket, "bucket");
         assert_eq!(calls[0].key, "photos/2024/");
+        assert_eq!(calls[0].if_none_match.as_deref(), Some("*"));
         assert!(
             !calls[0].key.contains(rustfs_utils::path::GLOBAL_DIR_SUFFIX),
             "the client key must not carry the reserved directory-marker suffix"
@@ -922,6 +924,30 @@ mod tests {
                 ("s3:ListBucket", "bucket".to_string(), Some("photos/2024/".to_string())),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn mkdir_write_only_uses_create_only_put_and_reports_conflicts() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_put_object_ok();
+        backend.queue_put_object_err(DummyError::Injected("marker already exists".to_owned()));
+        let driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+        with_test_auth_override(|action, _, _| matches!(action, S3Action::PutObject), async {
+            driver.mkdir_subdir_marker("bucket", "private").await.expect("create marker");
+            let error = driver
+                .mkdir_subdir_marker("bucket", "private")
+                .await
+                .expect_err("conflicting create");
+            assert_eq!(StatusCode::from(error), StatusCode::Failure);
+        })
+        .await;
+        assert!(backend.head_object_calls().is_empty());
+        let puts = backend.put_object_calls();
+        assert_eq!(puts.len(), 2);
+        for put in puts {
+            assert_eq!(put.key, "private/");
+            assert_eq!(put.if_none_match.as_deref(), Some("*"));
+        }
     }
 
     #[tokio::test]
