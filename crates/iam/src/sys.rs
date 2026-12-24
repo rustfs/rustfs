@@ -3037,11 +3037,11 @@ where
         }
     }
 
-    /// Authorize one concrete S3 Vectors action using identity and resource policies.
+    /// Authorize one concrete S3 or S3 Vectors action using identity and resource policies.
     ///
-    /// The caller supplies a verified access key and claims, current Vector resource
-    /// conditions, and a successfully loaded bucket policy. `None` means the resource
-    /// has no policy. Each additional action must be authorized separately.
+    /// The caller supplies a verified access key and claims, current action conditions,
+    /// and a successfully loaded bucket policy. `None` means the resource has no policy.
+    /// Each additional action must be authorized separately.
     /// For this entry point, `args.is_owner` is a trusted fact from the owning
     /// server: the verified identity or its verified parent is that server's root.
     /// A derived identity still requires its current IAM record and all boundaries.
@@ -3060,13 +3060,15 @@ where
         args: &Args<'_>,
         resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
     ) -> Result<bool> {
-        use rustfs_policy::policy::action::{Action, S3VectorsAction};
+        use rustfs_policy::policy::action::{Action, S3Action, S3VectorsAction};
         use rustfs_policy::policy::{BucketPolicyArgs, Validator};
 
-        if args.account.is_empty()
-            || args.deny_only
-            || !matches!(args.action, Action::S3VectorsAction(action) if action != S3VectorsAction::AllActions)
-        {
+        let concrete_action = match args.action {
+            Action::S3Action(action) => action != S3Action::AllActions,
+            Action::S3VectorsAction(action) => action != S3VectorsAction::AllActions,
+            _ => false,
+        };
+        if args.account.is_empty() || args.deny_only || !concrete_action {
             return Err(IamError::InvalidArgument);
         }
         let shape_args = Args {
@@ -3820,7 +3822,7 @@ mod tests {
         use super::*;
         use futures::FutureExt;
         use rustfs_policy::policy::BucketPolicy;
-        use rustfs_policy::policy::action::S3VectorsAction;
+        use rustfs_policy::policy::action::{S3Action, S3VectorsAction};
         use serde_json::json;
 
         const ACCOUNT: &str = "sts-empty-parent-policy-test";
@@ -4004,6 +4006,45 @@ mod tests {
                     assert!(
                         matches!(result, Ok(value) if value == expected),
                         "I={identity:?}, expected={expected}, got {result:?}"
+                    );
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn s3_actions_combine_identity_and_bucket_policy_grants() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(ACCOUNT, &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                for (identity, resource, expected) in [
+                    (Some("Allow"), None, true),
+                    (None, Some("Allow"), true),
+                    (Some("Allow"), Some("Allow"), true),
+                    (None, None, false),
+                    (Some("Deny"), Some("Allow"), false),
+                    (Some("Deny"), None, false),
+                    (Some("Allow"), Some("Deny"), false),
+                    (None, Some("Deny"), false),
+                ] {
+                    attach(&iam, ACCOUNT, identity.map(|effect| policy(effect, "s3:ListBucket")));
+                    let resource = resource.map(|effect| {
+                        serde_json::from_value::<BucketPolicy>(json!({
+                            "Version":"2012-10-17",
+                            "Statement":[{"Effect":effect,"Principal":{"AWS":ACCOUNT},
+                                "Action":"s3:ListBucket","Resource":"arn:aws:s3:::bucket"}]
+                        }))
+                        .expect("parse S3 bucket policy")
+                    });
+                    let result = iam.is_allowed_with_resource_policy(&request, resource.as_ref()).await;
+                    assert!(
+                        matches!(result, Ok(value) if value == expected),
+                        "I={identity:?}, R={resource:?}, expected={expected}, got {result:?}"
                     );
                 }
             })
