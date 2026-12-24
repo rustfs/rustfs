@@ -38,7 +38,7 @@ use crate::admin::runtime_sources::{
     current_notification_system_for_context, object_store_from_envelope,
 };
 use crate::admin::storage_api::bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
-use crate::admin::storage_api::bucket::metadata_sys;
+use crate::admin::storage_api::bucket::metadata_sys::{self, BucketSettingsSnapshot};
 use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::s3::{S3Error, S3ErrorCode, S3Result, error as admin_s3_error};
@@ -75,6 +75,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 const LOG_COMPONENT_ADMIN: &str = "admin";
 const LOG_SUBSYSTEM_ON_DEMAND_MIGRATION: &str = "bucket_on_demand_migration";
@@ -968,6 +969,66 @@ pub(super) enum BucketMigrationRead {
     Backfill,
 }
 
+pub(super) struct CancelBucketBackfillV5Handler;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CancelBucketBackfillRequest {
+    run_id: Uuid,
+}
+
+#[async_trait::async_trait]
+impl Operation for CancelBucketBackfillV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        use crate::on_demand_migration::host::OdmStorageError;
+        use rustfs_s3_types::s3_error;
+
+        let bucket = bucket_from_params(&params)?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetBucketOnDemandMigrationAction)])
+            .await?;
+        let CancelBucketBackfillRequest { run_id } = super::admin_v5::read_json_body(&mut req).await?;
+        if run_id.is_nil() {
+            return Err(s3_error!(InvalidArgument, "runId must identify a backfill run"));
+        }
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let snapshot = BucketSettingsSnapshot::read(store, &bucket)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+        let stale = || {
+            custom_error(
+                "BackfillRunChanged",
+                StatusCode::CONFLICT,
+                "The current backfill run has changed".to_string(),
+            )
+        };
+        let (_, updated_at) = row.on_demand_migration_config().ok_or_else(stale)?;
+        let runner = global_backfill_runner().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let job = runner
+            .cancel_run(&bucket, row.bucket_incarnation_id, run_id, updated_at)
+            .await
+            .map_err(|err| match err {
+                BackfillError::Conflict(_)
+                | BackfillError::LeaseBusy(_)
+                | BackfillError::NotFound(_)
+                | BackfillError::Storage(OdmStorageError::BucketNotFound(_) | OdmStorageError::PreconditionFailed) => stale(),
+                _ => s3_error!(ServiceUnavailable),
+            })?;
+        bucket_backfill_response(&bucket, row.bucket_incarnation_id, public_migration_backfill(&job)?)
+    }
+}
+
+fn bucket_backfill_response(bucket: &str, incarnation_id: Uuid, job: serde_json::Value) -> S3Result<AdminResponse> {
+    crate::admin::utils::owned_json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "name": format!("buckets/{bucket}/backfill"),
+            "bucketIncarnationId": incarnation_id,
+            "job": job,
+        }),
+    )
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum MigrationStatusView {
@@ -1039,7 +1100,6 @@ fn public_migration_counters(counters: RuntimeCounters) -> serde_json::Value {
 #[async_trait::async_trait]
 impl Operation for BucketMigrationRead {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        use crate::admin::storage_api::bucket::metadata_sys::BucketSettingsSnapshot;
         use crate::admin::utils::owned_json_response;
         use rustfs_s3_types::s3_error;
         use serde_json::json;
@@ -1095,14 +1155,7 @@ impl Operation for BucketMigrationRead {
         let backfill = backfill.as_ref().map(public_migration_backfill).transpose()?;
         if matches!(self, Self::Backfill) {
             let job = backfill.ok_or_else(|| s3_error!(NoSuchResource, "no backfill for the current migration configuration"))?;
-            return owned_json_response(
-                StatusCode::OK,
-                &json!({
-                    "name": format!("buckets/{bucket}/backfill"),
-                    "bucketIncarnationId": row.bucket_incarnation_id,
-                    "job": job,
-                }),
-            );
+            return bucket_backfill_response(&bucket, row.bucket_incarnation_id, job);
         }
 
         let runtime = config_ref.and_then(|(config, _)| {
@@ -2109,6 +2162,7 @@ mod store_tests {
                 &'a self,
                 _bucket: &'a str,
                 _incarnation_id: uuid::Uuid,
+                _config_revision: Option<OffsetDateTime>,
             ) -> BoxFuture<'a, Result<Box<dyn FencedCheckpointAccess>, OdmStorageError>> {
                 Box::pin(async { Err(OdmStorageError::other("unused in status test")) })
             }

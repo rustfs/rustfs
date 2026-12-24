@@ -29,7 +29,7 @@ use super::{
     module_switch::GetModuleSwitchesV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
-    on_demand_migration::BucketMigrationRead,
+    on_demand_migration::{BucketMigrationRead, CancelBucketBackfillV5Handler},
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pools_v5::PoolRead,
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
@@ -278,6 +278,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/buckets/{bucket}/backfill",
         AdminOperation(&BucketMigrationRead::Backfill),
     )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/backfill:cancel",
+        AdminOperation(&CancelBucketBackfillV5Handler),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/tiers", AdminOperation(&ListTiersV5Handler))?;
     router.insert(
         Method::GET,
@@ -392,6 +397,15 @@ fn error_details(code: StatusCode, status: &str, reason: &str, message: &str) ->
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::CONFLICT && error.code().as_str() == "BackfillRunChanged" {
+        let body = error_details(
+            status,
+            "ABORTED",
+            "BACKFILL_RUN_CHANGED",
+            "Read the current backfill before requesting cancellation again.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "KvBindingChanged" {
         let body = error_details(
             status,
@@ -531,6 +545,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetBucketMigration",
         "GetBucketMigrationStatus",
         "GetBucketBackfill",
+        "CancelBucketBackfill",
         "ListReplicationTargets",
         "DeleteReplicationTarget",
         "RemoveBucketReplicationRule",

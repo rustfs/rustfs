@@ -177,6 +177,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/buckets/{bucket}/migration"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/migrationStatus"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/backfill"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/backfill:cancel"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/replication"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/replicationTargets"),
         admin_route(Method::DELETE, "/v5/buckets/{bucket}/replicationTargets/{target}"),

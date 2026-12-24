@@ -2699,13 +2699,76 @@ pub struct BucketSettingsSnapshot {
     policy: std::sync::OnceLock<std::result::Result<BucketPolicy, ()>>,
 }
 
+/// Holds one migration configuration revision stable through a checkpoint commit.
+pub struct BucketMigrationRevisionFence {
+    transaction: rustfs_lock::NamespaceLockGuard,
+    lifecycle: crate::store::BucketIncarnationFenceGuard,
+    _topology: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl BucketMigrationRevisionFence {
+    /// Propagate loss of either namespace lock into the checkpoint commit checks.
+    pub fn attach_to_object_options(&self, opts: &mut ObjectOptions) {
+        self.lifecycle.attach_to_object_options(opts);
+        opts.add_namespace_lock_guard(&self.transaction);
+    }
+}
+
 impl BucketSettingsSnapshot {
     /// Read without repairing or creating missing identity records.
     ///
     /// # Errors
     /// Refuses unverifiable identities and stores that no longer own the metadata.
     pub async fn read(store: Arc<ECStore>, bucket: &str) -> Result<Self> {
-        let metadata = match read_scoped_authority(&store, bucket, "bucket_settings_read").await? {
+        let metadata = Self::settings_metadata(bucket, read_scoped_authority(&store, bucket, "bucket_settings_read").await?)?;
+        Ok(Self {
+            store,
+            bucket: bucket.to_owned(),
+            metadata,
+            policy: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Pin the current ODM revision until the caller's backfill checkpoint commit drains.
+    ///
+    /// # Errors
+    /// Rejects a changed bucket, store or configuration revision and propagates storage or lock failures.
+    pub async fn fence_migration_revision(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        incarnation: Uuid,
+        revision: OffsetDateTime,
+    ) -> Result<BucketMigrationRevisionFence> {
+        // Match bucket settings writes: topology, bucket lifecycle, then metadata transaction.
+        let topology = store.ctx.bucket_topology_gate().read_owned().await;
+        let sys = require_bucket_metadata_sys_in(&store.ctx)?.read().await.clone();
+        let owner = sys.object_store_if_live().filter(|owner| Arc::ptr_eq(owner, store));
+        let owner = owner.ok_or(Error::PreconditionFailed)?;
+        let lifecycle = store.acquire_bucket_incarnation_fence(bucket, incarnation).await?;
+        let transaction =
+            acquire_metadata_transaction_guard(owner, bucket, "odm_backfill_cancel", rustfs_lock::LockType::Shared).await?;
+        let authority = sys
+            .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
+            .await?;
+        BucketMetadataSys::ensure_transaction_lock_held(bucket, &transaction)?;
+        store.validate_bucket_incarnation_fence(&lifecycle, bucket)?;
+        let metadata = Self::settings_metadata(bucket, authority)?.ok_or(Error::PreconditionFailed)?;
+        if metadata.bucket_incarnation_id != incarnation
+            || metadata
+                .on_demand_migration_config()
+                .is_none_or(|(_, updated_at)| updated_at != revision)
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(BucketMigrationRevisionFence {
+            lifecycle,
+            transaction,
+            _topology: topology,
+        })
+    }
+
+    fn settings_metadata(bucket: &str, authority: BucketMetadataAuthority) -> Result<Option<Arc<BucketMetadata>>> {
+        match authority {
             BucketMetadataAuthority::Authoritative(row)
                 if row.name == bucket
                     && row.bucket_incarnation_sidecar
@@ -2714,17 +2777,11 @@ impl BucketSettingsSnapshot {
                     && !row.is_uncommitted_creation_intent()
                     && !row.needs_bucket_creation_commit() =>
             {
-                Some(row)
+                Ok(Some(row))
             }
-            BucketMetadataAuthority::MissingBucket => None,
-            _ => return Err(Error::PreconditionFailed),
-        };
-        Ok(Self {
-            store,
-            bucket: bucket.to_owned(),
-            metadata,
-            policy: std::sync::OnceLock::new(),
-        })
+            BucketMetadataAuthority::MissingBucket => Ok(None),
+            _ => Err(Error::PreconditionFailed),
+        }
     }
 
     pub fn metadata(&self) -> Option<&BucketMetadata> {
@@ -10186,6 +10243,49 @@ mod tests {
             .expect("the blocked write should proceed once the lock is released")
             .expect("blocked writer should join");
         updated.expect("the write should succeed after acquiring the lock");
+    }
+
+    #[tokio::test]
+    async fn migration_revision_fence_serializes_config_writes() {
+        use crate::bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
+        use crate::storage_api_contracts::bucket::BucketOperations as _;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let bucket = "backfill-config-fence";
+        init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        store
+            .make_bucket(bucket, &Default::default())
+            .await
+            .expect("create test bucket");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("read bucket instance");
+        let first = update_in(&store.ctx, bucket, BUCKET_ON_DEMAND_MIGRATION_CONFIG, ODM_JSON.to_vec())
+            .await
+            .expect("persist source configuration");
+        let fence = BucketSettingsSnapshot::fence_migration_revision(&store, bucket, incarnation, first)
+            .await
+            .expect("pin current configuration");
+
+        let probe = ConfigWriteLockProbe::install(bucket);
+        let writer = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { update_in(&store.ctx, bucket, BUCKET_ON_DEMAND_MIGRATION_CONFIG, Vec::new()).await }
+        });
+        probe.wait_until_attempted().await;
+        assert!(!writer.is_finished(), "configuration deletion must wait for the checkpoint fence");
+        drop(fence);
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("configuration write must unblock after the fence drops")
+            .expect("configuration writer task")
+            .expect("delete source configuration");
+
+        assert!(matches!(
+            BucketSettingsSnapshot::fence_migration_revision(&store, bucket, incarnation, first).await,
+            Err(Error::PreconditionFailed)
+        ));
     }
 
     /// A holder of the transaction lock must not call the locking entry

@@ -45,6 +45,7 @@ use rustfs_utils::egress::{OutboundDnsResolver, OutboundUrlError};
 use rustfs_utils::http::metadata_compat::{SUFFIX_ODM_SOURCE_ETAG, has_internal_suffix};
 use std::sync::Arc;
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
@@ -385,15 +386,25 @@ impl BackfillStorage for EcstoreBackfillStorage {
         &'a self,
         bucket: &'a str,
         incarnation_id: Uuid,
+        config_revision: Option<OffsetDateTime>,
     ) -> BoxFuture<'a, Result<Box<dyn FencedCheckpointAccess>, OdmStorageError>> {
         Box::pin(async move {
             let api = self.api.current();
-            let fence = api
-                .acquire_bucket_incarnation_fence(bucket, incarnation_id)
-                .await
-                .map_err(map_storage_error)?;
             let mut base_opts = storage_api::ObjectOptions::default();
-            fence.attach_to_object_options(&mut base_opts);
+            let fence = if let Some(revision) = config_revision {
+                let fence = storage_api::BucketSettingsSnapshot::fence_migration_revision(&api, bucket, incarnation_id, revision)
+                    .await
+                    .map_err(map_storage_error)?;
+                fence.attach_to_object_options(&mut base_opts);
+                (None, Some(fence))
+            } else {
+                let fence = api
+                    .acquire_bucket_incarnation_fence(bucket, incarnation_id)
+                    .await
+                    .map_err(map_storage_error)?;
+                fence.attach_to_object_options(&mut base_opts);
+                (Some(fence), None)
+            };
             Ok(Box::new(EcstoreFencedCheckpointAccess {
                 api,
                 bucket: bucket.to_string(),

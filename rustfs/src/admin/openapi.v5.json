@@ -896,6 +896,27 @@
           }
         }
       },
+      "/buckets/{bucket}/backfill:cancel": {
+        "post": {
+          "operationId": "CancelBucketBackfill",
+          "description": "Cancel only the supplied run for the current bucket instance and migration configuration with admin:SetBucketOnDemandMigration. Repeating a cancellation for the same current run returns its terminal checkpoint.",
+          "parameters": [
+            {"name": "bucket", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}}
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CancelBucketBackfillRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "The bound backfill checkpoint with progress and redacted counters.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BucketBackfill"}}}
+            },
+            "409": {"$ref": "#/components/responses/Error"},
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/buckets/{bucket}/replication:removeRule": {
         "post": {
           "operationId": "RemoveBucketReplicationRule",
@@ -2994,6 +3015,12 @@
         "additionalProperties": false,
         "required": ["name", "bucketIncarnationId", "job"],
         "properties": {"name": {"type": "string"}, "bucketIncarnationId": {"type": "string", "format": "uuid"}, "job": {"$ref": "#/components/schemas/MigrationBackfillJob"}}
+      },
+      "CancelBucketBackfillRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["runId"],
+        "properties": {"runId": {"type": "string", "format": "uuid"}}
       },
       "MigrationBackfillJob": {
         "type": "object",
