@@ -71,6 +71,7 @@ native_routes!(
     get_v4_heal_mrf_cluster::GetV4HealMrfCluster,
     get_v4_heal_mrf_cluster_responsibilities::GetV4HealMrfClusterResponsibilities,
     get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::GetV4HealMrfClusterResponsibilitiesByNodeIdById,
+    get_v5_access_keys_by_key::GetV5AccessKeysByKey,
     get_v5_account::GetV5Account,
     get_v5_account_admin_status::GetV5AccountAdminStatus,
     get_v5_account_mfa::GetV5AccountMfa,
