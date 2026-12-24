@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::metadata::{
-    BUCKET_ACCELERATE_CONFIG, BUCKET_CORS_CONFIG, BUCKET_LIFECYCLE_CONFIG, BUCKET_LOGGING_CONFIG, BUCKET_REQUEST_PAYMENT_CONFIG,
-    BUCKET_TAGGING_CONFIG, BUCKET_TARGETS_FILE, BUCKET_WEBSITE_CONFIG, BucketMetadata, ConfigState, load_bucket_incarnation,
-    load_bucket_metadata, save_bucket_incarnation, unreadable_config_error,
+    BUCKET_ACCELERATE_CONFIG, BUCKET_CORS_CONFIG, BUCKET_LIFECYCLE_CONFIG, BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG,
+    BUCKET_REQUEST_PAYMENT_CONFIG, BUCKET_TAGGING_CONFIG, BUCKET_TARGETS_FILE, BUCKET_WEBSITE_CONFIG, BucketMetadata,
+    ConfigState, load_bucket_incarnation, load_bucket_metadata, save_bucket_incarnation, unreadable_config_error,
 };
 use super::quota::BucketQuota;
 use super::target::BucketTargets;
@@ -2963,6 +2963,24 @@ impl BucketSettingsSnapshot {
                 || current.lifecycle_config_xml != expected.lifecycle_config_xml
                 || current.object_lock_config_xml != expected.object_lock_config_xml
                 || current.lock_enabled != expected.lock_enabled
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
+    /// Replace the notification document if the bucket and authorized revision still match.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` if the bucket, authorization inputs or notification
+    /// revision changed. Returns the underlying error if the commit cannot be confirmed.
+    pub async fn replace_notification(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(BUCKET_NOTIFICATION_CONFIG, |current, expected| {
+            if current.notification_config_updated_at != expected.notification_config_updated_at
+                || current.notification_config_xml != expected.notification_config_xml
+                || current.tagging_config_xml != expected.tagging_config_xml
             {
                 return Err(Error::PreconditionFailed);
             }
@@ -6630,6 +6648,31 @@ mod tests {
         let current = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
         assert_eq!(current.metadata().unwrap().object_lock_config_xml.as_slice(), original.as_slice());
         assert!(matches!(current.replace_object_lock_retention(&config).await, Err(Error::ConfigNotFound)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn notification_snapshot_rejects_a_competing_legacy_write() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-notification";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let legacy = br#"<NotificationConfiguration><QueueConfiguration><Id>legacy</Id><Event>s3:ObjectCreated:Put</Event><Queue>arn:rustfs:sqs::target:webhook</Queue></QueueConfiguration></NotificationConfiguration>"#;
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_NOTIFICATION_CONFIG, legacy.to_vec())
+            .await
+            .unwrap();
+        let empty = b"<NotificationConfiguration/>".to_vec();
+        assert!(matches!(
+            snapshot.replace_notification(empty.clone()).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let current = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert_eq!(current.metadata().unwrap().notification_config_xml.as_slice(), legacy);
+        current.replace_notification(empty.clone()).await.unwrap();
+        let updated = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert_eq!(updated.metadata().unwrap().notification_config_xml, empty);
     }
 
     #[tokio::test]

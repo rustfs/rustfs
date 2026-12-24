@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Read-only directory for authorized target requests. No target construction,
-//! credential validation, network probes or process-global runtime lookups.
+//! credential validation or network probes.
 
 use super::target_descriptor::normalized_endpoint_key;
 use crate::admin::operation::AdminRequest;
@@ -14,7 +14,7 @@ use rustfs_config::server_config::Config;
 use rustfs_config::{DEFAULT_DELIMITER, ENABLE_KEY, ENV_PREFIX, EnableState};
 use rustfs_s3_types::{Region, S3Error, S3Result, s3_error};
 use rustfs_targets::TargetDomain;
-use rustfs_targets::arn::TargetID;
+use rustfs_targets::arn::{ARN, TargetID};
 use rustfs_targets::catalog::builtin::{builtin_audit_target_admin_descriptors, builtin_notify_target_admin_descriptors};
 use rustfs_targets::config::{TargetPluginInstanceCompatDescriptor, normalize_target_plugin_instances_from_env};
 use serde::Serialize;
@@ -31,6 +31,8 @@ pub(super) struct Target {
     state: &'static str,
     enabled: bool,
     source: &'static str,
+    #[serde(skip)]
+    registered: bool,
     #[serde(rename = "lastError", skip_serializing_if = "Option::is_none")]
     last_error: Option<Finding>,
 }
@@ -46,7 +48,7 @@ impl TryFrom<Target> for TargetChoice {
     type Error = S3Error;
 
     fn try_from(target: Target) -> S3Result<Self> {
-        if !target.enabled || target.state != "ONLINE" || target.last_error.is_some() {
+        if !target.enabled || !target.registered || target.last_error.is_some() {
             return Err(s3_error!(ServiceUnavailable));
         }
         let arn = target
@@ -74,7 +76,7 @@ struct Finding {
 
 enum View {
     Audit,
-    Notification { region: Option<Region>, arn_only: bool },
+    Notification { region: Option<Region> },
 }
 
 pub(super) async fn audit_targets(req: &AdminRequest, app: &AppContext) -> S3Result<BTreeMap<String, Target>> {
@@ -89,7 +91,40 @@ pub(super) async fn notification_targets(
 ) -> S3Result<BTreeMap<String, Target>> {
     let config = read_config(req, app).await?;
     let region = app.region().get().or_else(|| req.region()?.parse().ok());
-    project(View::Notification { region, arn_only }, config, std::env::vars_os())
+    let mut rows = project(View::Notification { region }, config, std::env::vars_os())?;
+    if arn_only {
+        retain_registered(&mut rows, app.notify().registered_targets().await)?;
+    }
+    Ok(rows)
+}
+
+fn retain_registered(rows: &mut BTreeMap<String, Target>, active: Option<Vec<TargetID>>) -> S3Result<()> {
+    if active.is_none() && rows.values().any(|target| target.enabled || target.last_error.is_some()) {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let active = active.unwrap_or_default().into_iter().collect::<HashSet<_>>();
+    rows.retain(|_, target| {
+        let id = target
+            .arn
+            .as_deref()
+            .and_then(|arn| ARN::parse(arn).ok())
+            .map(|arn| arn.target_id);
+        target.registered = target.enabled && target.last_error.is_none() && id.is_some_and(|id| active.contains(&id));
+        target.registered
+    });
+    Ok(())
+}
+
+pub(super) async fn validate_notification_binding(req: &AdminRequest, app: &AppContext, arn: &ARN) -> S3Result<()> {
+    let targets = notification_targets(req, app, true).await?;
+    let key = format!("{}:{}", arn.target_id.name, arn.target_id.id);
+    let bound = targets
+        .get(&key)
+        .is_some_and(|target| target.arn.as_deref() == Some(arn.to_string().as_str()));
+    if !bound {
+        return Err(s3_error!(InvalidArgument, "notification target is unavailable"));
+    }
+    Ok(())
 }
 
 async fn read_config(req: &AdminRequest, app: &AppContext) -> S3Result<Config> {
@@ -190,15 +225,7 @@ fn project(
             let invalid = instance.effective_config.get(ENABLE_KEY) == "invalid";
             let arn = match &view {
                 View::Audit => None,
-                View::Notification { arn_only: true, .. } => {
-                    // Legacy ARN selection requires online targets. Neither the global
-                    // registry nor an active probe is a scoped, passive observation.
-                    if instance.enabled || invalid {
-                        return Err(s3_error!(ServiceUnavailable));
-                    }
-                    continue;
-                }
-                View::Notification { region, .. } => {
+                View::Notification { region } => {
                     let region = region.as_ref().ok_or_else(|| s3_error!(ServiceUnavailable))?;
                     Some(TargetID::new(id.clone(), kind.to_owned()).to_arn(region.as_str()).to_string())
                 }
@@ -226,6 +253,7 @@ fn project(
                 state,
                 enabled: instance.enabled,
                 source,
+                registered: false,
                 last_error: invalid.then_some(Finding {
                     field: "enabled",
                     reason: "CONFIGURATION_INVALID",
@@ -251,6 +279,7 @@ pub(super) fn synthetic_online_directory(count: usize) -> BTreeMap<String, Targe
                 state: "ONLINE",
                 enabled: true,
                 source: "CONFIG",
+                registered: true,
                 last_error: None,
             };
             (key, target)
@@ -269,10 +298,9 @@ mod tests {
     use rustfs_s3_types::S3ErrorCode;
     use serde_json::json;
 
-    fn notifications(arn_only: bool) -> View {
+    fn notifications() -> View {
         View::Notification {
             region: Some(Region::new("eu-west-2").unwrap()),
-            arn_only,
         }
     }
 
@@ -296,7 +324,7 @@ mod tests {
         add(&mut config, NOTIFY_KAFKA_SUB_SYS, "good +%组", "off");
         add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "bad", "raw-provider-failure");
         add(&mut config, AUDIT_WEBHOOK_SUB_SYS, "good +%组", "off");
-        let rows = project(notifications(false), config.clone(), []).unwrap();
+        let rows = project(notifications(), config.clone(), []).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(
             serde_json::to_value(&rows["webhook:good +%组"]).unwrap(),
@@ -371,18 +399,28 @@ mod tests {
     }
 
     #[test]
-    fn arn_view_never_guesses_an_online_target() {
+    fn arn_view_requires_registered_target_id_and_type() {
         let mut config = Config::new();
-        assert!(project(notifications(true), config.clone(), []).unwrap().is_empty());
         add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "off", "false");
-        assert!(project(notifications(true), config.clone(), []).unwrap().is_empty());
-        for enabled in ["true", "malformed"] {
-            add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "unconfirmed", enabled);
-            let Err(err) = project(notifications(true), config.clone(), []) else {
-                panic!("an unconfirmed target cannot produce a successful ARN page");
-            };
-            assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
-        }
+        let mut rows = project(notifications(), config.clone(), []).unwrap();
+        retain_registered(&mut rows, None).unwrap();
+        assert!(rows.is_empty());
+        add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "confirmed", "on");
+        add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "unconfirmed", "on");
+        add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "invalid", "malformed");
+        let mut rows = project(notifications(), config, []).unwrap();
+        assert_eq!(retain_registered(&mut rows, None).unwrap_err().code(), &S3ErrorCode::ServiceUnavailable);
+        retain_registered(
+            &mut rows,
+            Some(vec![
+                TargetID::new("confirmed".to_owned(), "webhook".to_owned()),
+                TargetID::new("unconfirmed".to_owned(), "kafka".to_owned()),
+                TargetID::new("off".to_owned(), "webhook".to_owned()),
+                TargetID::new("invalid".to_owned(), "webhook".to_owned()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(rows.keys().collect::<Vec<_>>(), ["webhook:confirmed"]);
     }
 
     #[test]
@@ -391,7 +429,7 @@ mod tests {
         for (id, flag) in [("enabled", "on"), ("disabled", "off"), ("invalid", "invalid")] {
             add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, id, flag);
         }
-        let targets = project(notifications(false), config, []).unwrap();
+        let targets = project(notifications(), config, []).unwrap();
         assert_eq!(targets.len(), 3);
         for row in targets.into_values() {
             assert!(TargetChoice::try_from(row).is_err());
@@ -406,12 +444,12 @@ mod tests {
         for invalid in ["", ".", "..", "   ", "a:b", "a/b", "a\\b", "a\0b"] {
             let mut config = Config::new();
             add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, invalid, "true");
-            assert!(project(notifications(false), config, []).is_err());
+            assert!(project(notifications(), config, []).is_err());
         }
         let mut config = Config::new();
         add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "Case", "on");
         add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, "case", "off");
-        assert!(project(notifications(false), config, []).is_err());
+        assert!(project(notifications(), config, []).is_err());
     }
 
     proptest! {
@@ -422,7 +460,7 @@ mod tests {
         ) {
             let mut config = Config::new();
             add(&mut config, NOTIFY_WEBHOOK_SUB_SYS, &id, &raw);
-            let rows = project(notifications(false), config, []).unwrap();
+            let rows = project(notifications(), config, []).unwrap();
             let row = &rows[&format!("webhook:{id}")];
             let expected = raw.parse::<EnableState>();
             prop_assert_eq!(row.enabled, expected.is_ok_and(EnableState::is_enabled));

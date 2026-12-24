@@ -818,6 +818,57 @@ fn admin_v5_bucket_versioning_writes_require_the_current_settings_revision() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_notification_rules_require_read_and_write_before_comparing_etags() {
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+    use http::header::CONTENT_TYPE;
+    use serde_json::Value;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-notification-rules-auth", || async {
+        const SAVE: &str = "/rustfs/admin/v5/buckets/settings-test/notifications:saveRule";
+        const REMOVE: &str = "/rustfs/admin/v5/buckets/settings-test/notifications:removeRule";
+        const WRITER: &str = "storage-allowed";
+        const EDITOR: &str = "info-unrelated";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let read = json!({"Effect":"Allow", "Action":"s3:GetBucketNotification", "Resource":"arn:aws:s3:::settings-test"});
+        let write = json!({"Effect":"Allow", "Action":"s3:PutBucketNotification", "Resource":"arn:aws:s3:::settings-test"});
+        for (key, statements) in [
+            (READER, json!([read])),
+            (WRITER, json!([write])),
+            (EDITOR, json!([read, write])),
+        ] {
+            iam.set_policy(key, super::admin_v5_users::policy(statements)).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, key).await.unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let post = |key: &str, path: &str, body: &Value| {
+            let mut request = signed_body_request(Method::POST, path, "", key, USER_SECRET, Bytes::from(body.to_string()));
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            answer(edge.clone(), request)
+        };
+        let stale = format!("\"{}\"", "0".repeat(64));
+        let save = json!({"intent":"CREATE", "etag":stale, "ruleId":"new", "rule":{
+            "kind":"QUEUE", "target":"arn:rustfs:sqs::out:webhook", "events":["s3:ObjectCreated:Put"]
+        }});
+        let remove = json!({"etag":stale, "ruleId":"previous"});
+        for (path, body) in [(SAVE, save), (REMOVE, remove)] {
+            for key in [READER, WRITER, "info-allowed"] {
+                v5_json(post(key, path, &body).await, StatusCode::FORBIDDEN);
+            }
+            let conflict = v5_json(post(EDITOR, path, &body).await, StatusCode::CONFLICT);
+            assert_eq!(conflict["error"]["details"][0]["reason"], "ETAG_MISMATCH");
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_bucket_lifecycle_keeps_rule_versioning_and_tier_grants_independent() {
     use crate::admin::storage_api::bucket::metadata::{BUCKET_LIFECYCLE_CONFIG, BUCKET_VERSIONING_CONFIG};
 

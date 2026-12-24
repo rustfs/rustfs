@@ -183,6 +183,10 @@ impl NotifyInterface for NotifyHandle {
         runtime_sources::notify(args).await;
     }
 
+    async fn registered_targets(&self) -> Option<Vec<TargetID>> {
+        Some(rustfs_notify::notification_system()?.get_active_targets().await)
+    }
+
     async fn validate_event_specific_rules(
         &self,
         bucket_name: &str,

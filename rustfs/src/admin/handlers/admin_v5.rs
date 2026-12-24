@@ -9,7 +9,9 @@ use super::{
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
     bucket_lifecycle_v5::{GetBucketLifecycleV5Handler, RemoveBucketLifecycleRuleV5Handler, SaveBucketLifecycleRuleV5Handler},
-    bucket_notifications_v5::GetBucketNotificationsV5Handler,
+    bucket_notifications_v5::{
+        GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
+    },
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
@@ -210,6 +212,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/notifications",
         AdminOperation(&GetBucketNotificationsV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/notifications:saveRule",
+        AdminOperation(&SaveBucketNotificationRuleV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/notifications:removeRule",
+        AdminOperation(&RemoveBucketNotificationRuleV5Handler),
     )?;
     router.insert(
         Method::GET,
@@ -475,6 +487,8 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "UpdateBucketSettings",
         "ClearBucketSetting",
         "GetBucketNotifications",
+        "SaveBucketNotificationRule",
+        "RemoveBucketNotificationRule",
         "GetBucketLifecycle",
         "SaveBucketLifecycleRule",
         "RemoveBucketLifecycleRule",

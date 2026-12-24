@@ -375,6 +375,7 @@ pub(crate) async fn authorize_bucket_setting_write(
             | S3Action::PutBucketObjectLockConfigurationAction
             | S3Action::PutBucketVersioningAction
             | S3Action::PutBucketLifecycleAction
+            | S3Action::PutBucketNotificationAction
     ) {
         return Err(s3_error!(AccessDenied));
     }

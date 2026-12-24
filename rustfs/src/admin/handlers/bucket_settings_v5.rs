@@ -542,13 +542,13 @@ fn update_settings_section(query: Option<&str>) -> S3Result<&'static str> {
     }
 }
 
-fn valid_settings_etag(etag: &str) -> bool {
+pub(super) fn valid_settings_etag(etag: &str) -> bool {
     etag.strip_prefix('"')
         .and_then(|etag| etag.strip_suffix('"'))
         .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-fn settings_etag_mismatch() -> S3Error {
+pub(super) fn settings_etag_mismatch() -> S3Error {
     let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
     error.set_status_code(StatusCode::CONFLICT);
     error

@@ -84,6 +84,10 @@ pub trait OutboundTlsRuntimeInterface: Send + Sync {
 pub trait NotifyInterface: Send + Sync {
     async fn notify(&self, args: EventArgs);
 
+    async fn registered_targets(&self) -> Option<Vec<TargetID>> {
+        None
+    }
+
     async fn validate_event_specific_rules(
         &self,
         bucket_name: &str,

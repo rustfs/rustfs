@@ -371,7 +371,7 @@ fn record_bucket_metadata_reload(bucket: &str, completed: bool, operation: &'sta
     });
 }
 
-fn notify_bucket_metadata_reload_with_context(
+pub(crate) fn notify_bucket_metadata_reload_with_context(
     bucket: String,
     operation: &'static str,
     request_context: Option<request_context::RequestContext>,

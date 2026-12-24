@@ -303,7 +303,7 @@
           {
             "name": "view",
             "in": "query",
-            "description": "ARN lists online targets only. An enabled target without instance-scoped evidence returns 503. No request probes a target.",
+            "description": "ARN lists enabled configured targets registered on this instance. Registration does not indicate connectivity. If the runtime is unavailable, configured targets cannot be used as evidence. No request probes a target.",
             "schema": {"type": "string", "enum": ["FULL", "ARN"], "default": "FULL"}
           },
           {
@@ -759,7 +759,7 @@
       "/buckets/{bucket}/notifications": {
         "get": {
           "operationId": "GetBucketNotifications",
-          "description": "Read the notification rules of one bucket with s3:GetBucketNotification. Module state and target choices require admin:ServerInfo and admin:GetBucketTarget independently. Only AVAILABLE sections include their values. The rules are read-only during rollout. An unavailable or unsupported section never implies an empty configuration.",
+          "description": "Read the notification rules of one bucket with s3:GetBucketNotification. Module state and target choices require admin:ServerInfo and admin:GetBucketTarget independently. Rules are editable only with s3:PutBucketNotification, usable stored configuration and an enabled notification module. An unavailable or unsupported section never implies an empty configuration.",
           "parameters": [
             {
               "name": "bucket",
@@ -771,6 +771,90 @@
               }
             }
           ],
+          "responses": {
+            "200": {
+              "description": "Notification settings and authorized optional sections.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/BucketNotifications"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/buckets/{bucket}/notifications:saveRule": {
+        "post": {
+          "operationId": "SaveBucketNotificationRule",
+          "description": "Create or update one notification rule from the current etag. Requires s3:GetBucketNotification and s3:PutBucketNotification. UPDATE requires a stable ruleId. A supplied CREATE ruleId must be unique. New bindings must match the ARN kind. The current target registry offers QUEUE bindings. Existing TOPIC and LAMBDA rules may retain their original binding.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              },
+              "required": true
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SaveBucketNotificationRuleRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Notification settings and authorized optional sections.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/BucketNotifications"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/buckets/{bucket}/notifications:removeRule": {
+        "post": {
+          "operationId": "RemoveBucketNotificationRule",
+          "description": "Remove one notification rule by stable ruleId and current etag. Requires s3:GetBucketNotification and s3:PutBucketNotification. Other rules are preserved.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              },
+              "required": true
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoveBucketNotificationRuleRequest"
+                }
+              }
+            }
+          },
           "responses": {
             "200": {
               "description": "Notification settings and authorized optional sections.",
@@ -2686,6 +2770,69 @@
             }
           }
         },
+        "SaveBucketNotificationRuleRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "intent": {
+              "type": "string",
+              "enum": [
+                "CREATE",
+                "UPDATE"
+              ]
+            },
+            "ruleId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "rule": {
+              "$ref": "#/components/schemas/NotificationRule"
+            }
+          },
+          "required": [
+            "intent",
+            "rule",
+            "etag"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "intent": {
+                    "const": "UPDATE"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "ruleId"
+                ]
+              }
+            }
+          ]
+        },
+        "RemoveBucketNotificationRuleRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ruleId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            }
+          },
+          "required": [
+            "ruleId",
+            "etag"
+          ]
+        },
         "SubscriptionRule": {
           "type": "object",
           "additionalProperties": false,
@@ -2703,8 +2850,7 @@
               "$ref": "#/components/schemas/NotificationRule"
             },
             "readOnly": {
-              "type": "boolean",
-              "const": true
+              "type": "boolean"
             }
           }
         },
