@@ -44,6 +44,7 @@ pub(super) async fn authorize(
     if matches!(
         request.operation,
         ops::get_v3_storage_units::NAME
+            | ops::get_v5_access_keys::NAME
             | ops::get_v5_access_keys_by_key::NAME
             | ops::get_v5_account::NAME
             | ops::get_v5_account_admin_status::NAME
@@ -242,6 +243,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     // Aggregate operations authorize the individual sections and their visible buckets in
     // the handler. A successful check for one action never grants another section.
     let v5_service = match request.operation {
+        ops::get_v5_access_keys::NAME => Some((ops::get_v5_access_keys::AUTH, Some(AdminAction::ListServiceAccountsAdminAction))),
         ops::get_v5_access_keys_by_key::NAME => {
             Some((ops::get_v5_access_keys_by_key::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
