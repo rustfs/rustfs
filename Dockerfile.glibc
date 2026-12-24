@@ -14,7 +14,7 @@
 
 ARG BINARY_SOURCE=download
 
-FROM ubuntu:26.04 AS download
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS download
 
 ARG TARGETARCH
 ARG RELEASE=latest
@@ -90,7 +90,7 @@ COPY .release-inputs/${TARGETARCH}/ /build/
 
 FROM ${BINARY_SOURCE} AS build
 
-FROM ubuntu:26.04
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ARG RELEASE=latest
 ARG BUILD_DATE
