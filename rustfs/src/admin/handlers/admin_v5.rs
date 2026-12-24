@@ -481,6 +481,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         .all(|method| enabled.contains(method))
     {
         features.push("BUCKET_SETTINGS_CORS_WRITE");
+        features.push("BUCKET_SETTINGS_ENCRYPTION_WRITE");
     }
     let mut result = json!({
         "name": "apiCapabilities",
@@ -558,16 +559,23 @@ mod tests {
                     .iter()
                     .any(|m| m == "GetClusterSnapshot")
             );
-            assert_eq!(advertised["features"], json!(["BUCKET_SETTINGS_CORS_WRITE"]));
+            assert_eq!(
+                advertised["features"],
+                json!(["BUCKET_SETTINGS_CORS_WRITE", "BUCKET_SETTINGS_ENCRYPTION_WRITE"])
+            );
         }
         assert_eq!(
             capabilities(true, &["GetCluster".to_owned()])["features"],
-            json!(["CLUSTER_SECTIONS", "BUCKET_SETTINGS_CORS_WRITE"]),
+            json!([
+                "CLUSTER_SECTIONS",
+                "BUCKET_SETTINGS_CORS_WRITE",
+                "BUCKET_SETTINGS_ENCRYPTION_WRITE"
+            ]),
         );
     }
 
     #[test]
-    fn bucket_cors_discovery_requires_all_settings_methods() {
+    fn bucket_settings_write_discovery_requires_all_settings_methods() {
         for method in ["GetBucketSettings", "UpdateBucketSettings", "ClearBucketSetting"] {
             assert_eq!(capabilities(true, &[method.to_owned()])["features"], json!(["CLUSTER_SECTIONS"]));
         }

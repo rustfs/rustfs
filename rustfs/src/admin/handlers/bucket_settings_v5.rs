@@ -15,14 +15,17 @@ use crate::admin::storage_api::bucket::{
     metadata::BucketMetadata, metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict,
 };
 use crate::admin::utils::owned_json_response;
-use crate::app::bucket_usecase::{replace_bucket_cors, replace_bucket_tags};
+use crate::app::bucket_usecase::{replace_bucket_cors, replace_bucket_encryption, replace_bucket_tags};
 use crate::storage::authorization::{authorize_bucket_setting_read, authorize_bucket_setting_write};
 use crate::storage::req_info::ReqInfo;
 use http::StatusCode;
 use matchit::Params;
 use rustfs_gateway_types::cors_tagging::{PersistedTag, PersistedTagging, parse_cors};
 use rustfs_gateway_types::dto::{CorsConfiguration, CorsRule};
-use rustfs_gateway_types::persistence::{parse_bucket_encryption, parse_versioning};
+use rustfs_gateway_types::persistence::{
+    PersistedBlockedEncryptionTypes, PersistedBucketEncryptionConfiguration, PersistedBucketEncryptionRule,
+    PersistedEncryptionByDefault, parse_bucket_encryption, parse_versioning,
+};
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Deserialize;
@@ -79,9 +82,41 @@ struct CorsRuleRequest {
     max_age_seconds: Option<i32>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateEncryptionRequest {
+    name: String,
+    etag: String,
+    #[serde(deserialize_with = "named_fields")]
+    encryption: EncryptionDocument,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptionDocument {
+    rules: Vec<NamedEncryptionRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct NamedEncryptionRule(#[serde(deserialize_with = "named_fields")] EncryptionRuleRequest);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EncryptionRuleRequest {
+    sse_algorithm: String,
+    #[serde(default, deserialize_with = "present_value")]
+    kms_master_key_id: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    bucket_key_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "present_value")]
+    blocked_encryption_types: Option<Vec<String>>,
+}
+
 enum SettingsMutation {
     Tags(Option<PersistedTagging>),
     Cors(Option<CorsConfiguration>),
+    Encryption(Option<PersistedBucketEncryptionConfiguration>),
 }
 
 #[derive(Deserialize)]
@@ -419,7 +454,8 @@ fn update_settings_section(query: Option<&str>) -> S3Result<&'static str> {
     match query {
         Some("updateMask=tags") => Ok("tags"),
         Some("updateMask=cors") => Ok("cors"),
-        _ => Err(s3_error!(InvalidArgument, "updateMask must select tags or cors")),
+        Some("updateMask=encryption") => Ok("encryption"),
+        _ => Err(s3_error!(InvalidArgument, "updateMask must select tags, cors or encryption")),
     }
 }
 
@@ -468,7 +504,8 @@ impl Operation for UpdateBucketSettingsV5Handler {
         check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
         let store = authenticate_settings_request(&mut req).await?;
         let expected_name = format!("buckets/{bucket}/settings");
-        let (etag, binding, mutation) = if update_settings_section(req.uri().query())? == "tags" {
+        let section = update_settings_section(req.uri().query())?;
+        let (etag, binding, mutation) = if section == "tags" {
             let body: UpdateTagsRequest = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
             if body.name != expected_name || body.tags.is_empty() {
                 return Err(s3_error!(InvalidArgument, "a matching settings name and a nonempty tag set are required"));
@@ -484,7 +521,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
                     .collect(),
             };
             (body.etag, body.binding_etag, SettingsMutation::Tags(Some(tagging)))
-        } else {
+        } else if section == "cors" {
             let body: UpdateCorsRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
             if body.name != expected_name || body.cors.rules.is_empty() {
                 return Err(s3_error!(
@@ -506,6 +543,34 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 })
                 .collect();
             (body.etag, None, SettingsMutation::Cors(Some(CorsConfiguration { cors_rules })))
+        } else {
+            let body: UpdateEncryptionRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
+            if body.name != expected_name || body.encryption.rules.is_empty() {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "a matching settings name and at least one encryption rule are required"
+                ));
+            }
+            let rules = body
+                .encryption
+                .rules
+                .into_iter()
+                .map(|NamedEncryptionRule(rule)| PersistedBucketEncryptionRule {
+                    apply_server_side_encryption_by_default: Some(PersistedEncryptionByDefault {
+                        sse_algorithm: rule.sse_algorithm,
+                        kms_master_key_id: rule.kms_master_key_id,
+                    }),
+                    bucket_key_enabled: rule.bucket_key_enabled,
+                    blocked_encryption_types: rule
+                        .blocked_encryption_types
+                        .map(|encryption_types| PersistedBlockedEncryptionTypes { encryption_types }),
+                })
+                .collect();
+            (
+                body.etag,
+                None,
+                SettingsMutation::Encryption(Some(PersistedBucketEncryptionConfiguration { rules })),
+            )
         };
         mutate_bucket_settings(&mut req, store, bucket, &etag, binding.as_deref(), mutation).await
     }
@@ -521,8 +586,9 @@ impl Operation for ClearBucketSettingV5Handler {
         let mutation = match body.section.as_str() {
             "tags" => SettingsMutation::Tags(None),
             "cors" if body.binding_etag.is_none() => SettingsMutation::Cors(None),
-            "cors" => return Err(s3_error!(InvalidArgument, "bindingEtag is only supported for tags")),
-            _ => return Err(s3_error!(InvalidArgument, "only tags and cors can be cleared")),
+            "encryption" if body.binding_etag.is_none() => SettingsMutation::Encryption(None),
+            "cors" | "encryption" => return Err(s3_error!(InvalidArgument, "bindingEtag is only supported for tags")),
+            _ => return Err(s3_error!(InvalidArgument, "only tags, cors and encryption can be cleared")),
         };
         mutate_bucket_settings(&mut req, store, bucket, &body.etag, body.binding_etag.as_deref(), mutation).await
     }
@@ -543,6 +609,9 @@ async fn mutate_bucket_settings(
         SettingsMutation::Tags(_) => ("tags", S3Action::PutBucketTaggingAction, S3Action::GetBucketTaggingAction),
         SettingsMutation::Cors(Some(_)) => ("cors", S3Action::PutBucketCorsAction, S3Action::GetBucketCorsAction),
         SettingsMutation::Cors(None) => ("cors", S3Action::DeleteBucketCorsAction, S3Action::GetBucketCorsAction),
+        SettingsMutation::Encryption(_) => {
+            ("encryption", S3Action::PutBucketEncryptionAction, S3Action::GetBucketEncryptionAction)
+        }
     };
     let Ok(snapshot) = BucketSettingsSnapshot::read(store.clone(), bucket).await else {
         return unavailable(req, bucket, &[(section, write_action)]).await;
@@ -565,6 +634,11 @@ async fn mutate_bucket_settings(
         SettingsMutation::Cors(cors) => (replace_bucket_cors(req.envelope(), bucket, &snapshot, cors).await?, |row| {
             row.cors_config_updated_at
         }),
+        SettingsMutation::Encryption(encryption) => {
+            (replace_bucket_encryption(req.envelope(), bucket, &snapshot, encryption).await?, |row| {
+                row.encryption_config_updated_at
+            })
+        }
     };
 
     let mut result = json!({
@@ -625,11 +699,27 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn bucket_settings_update_mask_rejects_additional_query_pairs(extra in ".{0,128}") {
-            for section in ["tags", "cors"] {
+            for section in ["tags", "cors", "encryption"] {
                 let valid = format!("updateMask={section}");
                 let invalid = format!("{valid}&{extra}");
                 proptest::prop_assert_eq!(update_settings_section(Some(&valid)).unwrap(), section);
                 proptest::prop_assert!(update_settings_section(Some(&invalid)).is_err());
+            }
+        }
+
+        #[test]
+        fn bucket_encryption_requests_require_named_nested_fields(key in "[a-z0-9]{1,32}") {
+            let rule = json!({"sseAlgorithm":"aws:kms","kmsMasterKeyId":key,"bucketKeyEnabled":false});
+            let mut body = json!({"name":"buckets/photos/settings","etag":"a","encryption":{"rules":[rule]}});
+            proptest::prop_assert!(serde_json::from_value::<UpdateEncryptionRequest>(body.clone()).is_ok());
+            for invalid in [
+                json!([[rule]]),
+                json!({"rules":[["aws:kms", "key", false, []]]}),
+                json!({"rules":[rule],"extra":true}),
+                json!({"rules":[{"sseAlgorithm":"aws:kms","kmsMasterKeyId":null}]}),
+            ] {
+                body["encryption"] = invalid;
+                proptest::prop_assert!(serde_json::from_value::<UpdateEncryptionRequest>(body.clone()).is_err());
             }
         }
 

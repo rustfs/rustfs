@@ -137,6 +137,7 @@ pub(crate) use cors::replace_bucket_cors;
 #[cfg(test)]
 mod delete_config_tests;
 mod encryption;
+pub(crate) use encryption::replace_bucket_encryption;
 #[cfg(test)]
 mod guards;
 mod lifecycle;

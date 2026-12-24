@@ -365,7 +365,10 @@ pub(crate) async fn authorize_bucket_setting_write(
 ) -> S3Result<()> {
     if !matches!(
         action,
-        S3Action::PutBucketTaggingAction | S3Action::PutBucketCorsAction | S3Action::DeleteBucketCorsAction
+        S3Action::PutBucketTaggingAction
+            | S3Action::PutBucketCorsAction
+            | S3Action::DeleteBucketCorsAction
+            | S3Action::PutBucketEncryptionAction
     ) {
         return Err(s3_error!(AccessDenied));
     }

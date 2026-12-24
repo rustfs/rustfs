@@ -422,3 +422,88 @@ fn admin_v5_bucket_cors_requires_action_specific_permissions_and_current_revisio
         assert_eq!(snapshot.metadata().unwrap().tagging_config_xml, TAGS);
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_encryption_writes_preserve_s3_fields_and_require_current_revision() {
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+    use http::header::CONTENT_TYPE;
+    use serde_json::Value;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-encryption-writes", || async {
+        const CLEAR: &str = "/rustfs/admin/v5/buckets/settings-test/settings:clear";
+        const WRITER: &str = "list-allowed";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, policy, action) in [
+            (READER, "settings-encryption-reader", "s3:GetBucketEncryption"),
+            (WRITER, "settings-encryption-writer", "s3:PutBucketEncryption"),
+        ] {
+            let rules = super::admin_v5_users::policy(json!([
+                {"Effect":"Allow","Action":action,"Resource":"arn:aws:s3:::settings-test"}
+            ]));
+            iam.set_policy(policy, rules).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, policy).await.unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let read = || {
+            answer(
+                edge.clone(),
+                signed(SETTINGS, "sections=encryption", AUTHORITY, READER, USER_SECRET, Signed::Header),
+            )
+        };
+        let submit = |key: &str, method: Method, path: &str, query: &str, body: Value| {
+            let mut request = signed_body_request(method, path, query, key, USER_SECRET, Bytes::from(body.to_string()));
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            answer(edge.clone(), request)
+        };
+        let patch = |key, body| submit(key, Method::PATCH, SETTINGS, "updateMask=encryption", body);
+        let clear = |key, body| submit(key, Method::POST, CLEAR, "", body);
+        let before = v5_json(read().await, StatusCode::OK);
+        assert_eq!(before["sections"]["encryption"]["state"], "NOT_CONFIGURED");
+        let rule = json!({"sseAlgorithm":"AES256","bucketKeyEnabled":false,"blockedEncryptionTypes":["SSE-C"]});
+        let update = json!({
+            "name":"buckets/settings-test/settings",
+            "etag":before["sections"]["encryption"]["etag"],
+            "encryption":{"rules":[rule]}
+        });
+        v5_json(patch(READER, update.clone()).await, StatusCode::FORBIDDEN);
+        let mut invalid = update.clone();
+        invalid["encryption"]["rules"][0]["kmsMasterKeyId"] = json!("unusable-key");
+        v5_json(patch(WRITER, invalid).await, StatusCode::BAD_REQUEST);
+
+        let committed = v5_json(patch(WRITER, update.clone()).await, StatusCode::OK);
+        assert_eq!(committed["sections"], json!({"encryption":{"state":"PERMISSION_DENIED"}}));
+        assert!(committed.get("encryption").is_none());
+        assert_eq!(v5_json(patch(WRITER, update).await, StatusCode::CONFLICT)["error"]["status"], "ABORTED");
+        let current = v5_json(read().await, StatusCode::OK);
+        assert_eq!(current["encryption"]["rules"], json!([rule]));
+
+        let legacy = answer(
+            edge.clone(),
+            signed("/settings-test", "encryption", AUTHORITY, READER, USER_SECRET, Signed::Header),
+        )
+        .await;
+        assert_eq!(legacy.0, StatusCode::OK);
+        let legacy_config = rustfs_gateway_types::persistence::parse_bucket_encryption(&legacy.2).unwrap();
+        assert_eq!(
+            legacy_config.encryption_behavior(),
+            [(Some("AES256".into()), None, Some(false), Some(vec!["SSE-C".into()]))]
+        );
+
+        let removal = json!({"section":"encryption","etag":current["sections"]["encryption"]["etag"]});
+        v5_json(clear(READER, removal.clone()).await, StatusCode::FORBIDDEN);
+        let cleared = v5_json(clear(WRITER, removal.clone()).await, StatusCode::OK);
+        assert_eq!(cleared["sections"], json!({"encryption":{"state":"PERMISSION_DENIED"}}));
+        let after = v5_json(read().await, StatusCode::OK);
+        assert_eq!(after["sections"]["encryption"]["state"], "NOT_CONFIGURED");
+        assert_ne!(after["sections"]["encryption"]["etag"], removal["etag"]);
+        v5_json(clear(WRITER, removal).await, StatusCode::CONFLICT);
+    });
+}

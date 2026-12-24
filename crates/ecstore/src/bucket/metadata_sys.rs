@@ -2719,6 +2719,23 @@ impl BucketSettingsSnapshot {
         .await
     }
 
+    /// Replace or clear default encryption only while the authorized snapshot is current.
+    /// # Errors
+    /// Returns `PreconditionFailed` when encryption, policy, tags, engine binding or
+    /// bucket identity changed. Returns underlying storage or validation errors.
+    pub async fn replace_encryption(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(super::metadata::BUCKET_SSECONFIG, |current, expected| {
+            if current.encryption_config_updated_at != expected.encryption_config_updated_at
+                || current.encryption_config_xml != expected.encryption_config_xml
+                || current.tagging_config_xml != expected.tagging_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
     async fn replace_config<F>(&self, config_file: &str, prepare: F) -> Result<OffsetDateTime>
     where
         F: FnOnce(&BucketMetadata, &BucketMetadata) -> Result<Vec<u8>> + Send,
