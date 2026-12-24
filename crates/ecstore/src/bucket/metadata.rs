@@ -1641,6 +1641,7 @@ impl BucketMetadata {
     pub fn update_config(&mut self, config_file: &str, data: Vec<u8>) -> Result<OffsetDateTime> {
         let mut updated = OffsetDateTime::now_utc();
         let previous_revision = match config_file {
+            BUCKET_CORS_CONFIG => self.cors_config_updated_at,
             BUCKET_QUOTA_CONFIG_FILE => self.quota_config_updated_at,
             BUCKET_TAGGING_CONFIG => self.tagging_config_updated_at,
             BUCKET_ENGINE_CONFIG => self.engine_config_updated_at,

@@ -60,7 +60,7 @@ pub(crate) use conditions::{
 pub(crate) use decision::{DenialContext, bucket_policy_deny_accounts, owner_can_bypass_policy_deny};
 pub(crate) use decision::{
     audit_request_denial, authorize_bucket_config_mutation, authorize_bucket_request, authorize_bucket_setting_read,
-    authorize_bucket_tag_deletion, authorize_bucket_tagging_write, authorize_missing_object_disclosure, authorize_object_request,
+    authorize_bucket_setting_write, authorize_bucket_tag_deletion, authorize_missing_object_disclosure, authorize_object_request,
     authorize_replication_only_put_headers, authorize_request, authorize_request_core,
     authorize_request_with_location_constraint, authorize_staged_multipart_part, authorize_write_etag_condition,
     iam_authorization_error,

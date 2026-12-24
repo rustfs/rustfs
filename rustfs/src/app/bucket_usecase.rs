@@ -133,6 +133,7 @@ mod acl;
 mod core;
 pub(crate) use self::core::requested_location_constraint;
 mod cors;
+pub(crate) use cors::replace_bucket_cors;
 #[cfg(test)]
 mod delete_config_tests;
 mod encryption;

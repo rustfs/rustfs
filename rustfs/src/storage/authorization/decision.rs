@@ -356,13 +356,20 @@ pub(crate) async fn authorize_bucket_setting_read(
     authorize_bucket_setting_snapshot(req, bucket, action, snapshot).await
 }
 
-/// Both S3 tag replacement and deletion require PutBucketTagging.
-pub(crate) async fn authorize_bucket_tagging_write(
+/// Authorizes one settings mutation against the snapshot the write will compare.
+pub(crate) async fn authorize_bucket_setting_write(
     req: &mut dyn AuthorizationRequest,
     bucket: &str,
+    action: S3Action,
     snapshot: &BucketSettingsSnapshot,
 ) -> S3Result<()> {
-    authorize_bucket_setting_snapshot(req, bucket, S3Action::PutBucketTaggingAction, snapshot).await
+    if !matches!(
+        action,
+        S3Action::PutBucketTaggingAction | S3Action::PutBucketCorsAction | S3Action::DeleteBucketCorsAction
+    ) {
+        return Err(s3_error!(AccessDenied));
+    }
+    authorize_bucket_setting_snapshot(req, bucket, action, snapshot).await
 }
 
 async fn authorize_bucket_setting_snapshot(

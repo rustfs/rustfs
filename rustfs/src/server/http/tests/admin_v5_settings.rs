@@ -312,3 +312,113 @@ fn admin_v5_bucket_tag_writes_require_etags_and_keep_read_permission_separate() 
         assert_eq!(v5_json(read().await, StatusCode::OK), cleared);
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_cors_requires_action_specific_permissions_and_current_revision() {
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+    use http::header::CONTENT_TYPE;
+    use serde_json::Value;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-cors-writes", || async {
+        const CLEAR: &str = "/rustfs/admin/v5/buckets/settings-test/settings:clear";
+        const WRITER: &str = "list-allowed";
+        const DELETER: &str = "info-unrelated";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_TAGGING_CONFIG, TAGS.to_vec())
+            .await
+            .unwrap();
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, policy, action) in [
+            (READER, "settings-cors-reader", "s3:GetBucketCors"),
+            (WRITER, "settings-cors-writer", "s3:PutBucketCors"),
+            (DELETER, "settings-cors-deleter", "s3:DeleteBucketCors"),
+        ] {
+            let rules = super::admin_v5_users::policy(json!([
+                {"Effect":"Allow","Action":action,"Resource":"arn:aws:s3:::settings-test"}
+            ]));
+            iam.set_policy(policy, rules).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, policy).await.unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let read = || {
+            answer(
+                edge.clone(),
+                signed(SETTINGS, "sections=cors", AUTHORITY, READER, USER_SECRET, Signed::Header),
+            )
+        };
+        let submit = |key: &str, method: Method, path: &str, query: &str, body: Value| {
+            let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+            let mut request = signed_body_request(method, path, query, key, secret, Bytes::from(body.to_string()));
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            answer(edge.clone(), request)
+        };
+        let patch = |key, body| submit(key, Method::PATCH, SETTINGS, "updateMask=cors", body);
+        let clear = |key, body| submit(key, Method::POST, CLEAR, "", body);
+        let before = v5_json(read().await, StatusCode::OK);
+        assert_eq!(before["sections"]["cors"]["state"], "NOT_CONFIGURED");
+        let update = json!({
+            "name":"buckets/settings-test/settings",
+            "etag":before["sections"]["cors"]["etag"],
+            "cors":{"rules":[{"allowedOrigins":["https://console.example"],"allowedMethods":["GET"],"maxAgeSeconds":60}]}
+        });
+        for key in [READER, DELETER] {
+            v5_json(patch(key, update.clone()).await, StatusCode::FORBIDDEN);
+        }
+        let mut invalid = update.clone();
+        for rules in [json!([]), json!([{"allowedOrigins":["*"],"allowedMethods":["get"]}])] {
+            invalid["cors"]["rules"] = rules;
+            v5_json(patch(ROOT, invalid.clone()).await, StatusCode::BAD_REQUEST);
+        }
+        let (first, second) = tokio::join!(patch(WRITER, update.clone()), patch(WRITER, update.clone()));
+        let (committed, stale) = if first.0 == StatusCode::OK {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(
+            v5_json(committed, StatusCode::OK)["sections"],
+            json!({"cors":{"state":"PERMISSION_DENIED"}})
+        );
+        assert_eq!(v5_json(stale, StatusCode::CONFLICT)["error"]["status"], "ABORTED");
+        let current = v5_json(read().await, StatusCode::OK);
+        assert_eq!(current["cors"]["rules"][0]["allowedOrigins"], json!(["https://console.example"]));
+        assert_ne!(current["sections"]["cors"]["etag"], update["etag"]);
+        assert!(current.get("tags").is_none() && current.get("bindingEtag").is_none());
+
+        let legacy_xml = answer(
+            edge.clone(),
+            signed("/settings-test", "cors", AUTHORITY, READER, USER_SECRET, Signed::Header),
+        )
+        .await;
+        assert_eq!(legacy_xml.0, StatusCode::OK);
+        let legacy_config = rustfs_gateway_types::cors_tagging::parse_cors(&legacy_xml.2).unwrap();
+        assert_eq!(legacy_config.cors_rules[0].allowed_origins, ["https://console.example"]);
+
+        let removal = json!({"section":"cors","etag":current["sections"]["cors"]["etag"]});
+        for key in [READER, WRITER] {
+            v5_json(clear(key, removal.clone()).await, StatusCode::FORBIDDEN);
+        }
+        let mut with_binding = removal.clone();
+        with_binding["bindingEtag"] = removal["etag"].clone();
+        v5_json(clear(ROOT, with_binding).await, StatusCode::BAD_REQUEST);
+        let redacted = v5_json(clear(DELETER, removal.clone()).await, StatusCode::OK);
+        assert_eq!(redacted["sections"], json!({"cors":{"state":"PERMISSION_DENIED"}}));
+        let after = v5_json(read().await, StatusCode::OK);
+        assert_eq!(after["sections"]["cors"]["state"], "NOT_CONFIGURED");
+        assert_ne!(after["sections"]["cors"]["etag"], removal["etag"]);
+        assert!(after.get("cors").is_none());
+        v5_json(clear(DELETER, removal).await, StatusCode::CONFLICT);
+        let snapshot = metadata_sys::BucketSettingsSnapshot::read(env.ecstore.clone(), BUCKET)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.metadata().unwrap().tagging_config_xml, TAGS);
+    });
+}

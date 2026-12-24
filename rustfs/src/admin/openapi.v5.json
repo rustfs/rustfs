@@ -1242,10 +1242,10 @@
       },
       "patch": {
         "operationId": "UpdateBucketSettings",
-        "description": "Replaces the complete nonempty S3 tag set. Requires s3:PutBucketTagging and the current tags section etag. KV buckets require the current bindingEtag. The write response includes the tags section only and applies s3:GetBucketTagging separately.",
+        "description": "Replaces one complete, nonempty settings section selected by updateMask. Tags require s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. CORS requires s3:PutBucketCors and the current cors etag. The response includes only the selected section and checks its read permission independently.",
         "parameters": [
           { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
-          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["tags"] } }
+          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["tags", "cors"] } }
         ],
         "requestBody": {
           "required": true,
@@ -1253,7 +1253,7 @@
         },
         "responses": {
           "200": {
-            "description": "Committed. PERMISSION_DENIED redacts the tag data, etag and binding. UNAVAILABLE means the committed revision could not be read back.",
+            "description": "Committed. PERMISSION_DENIED redacts the section value, etag and any binding. UNAVAILABLE means the committed revision could not be read back.",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketSettings" } } }
           },
           "409": { "$ref": "#/components/responses/Error" },
@@ -1264,7 +1264,7 @@
     "/buckets/{bucket}/settings:clear": {
       "post": {
         "operationId": "ClearBucketSetting",
-        "description": "Clears S3 bucket tags and preserves Swift metadata. Requires s3:PutBucketTagging, the current tags section etag and, for KV buckets, the current bindingEtag. The write response applies s3:GetBucketTagging separately.",
+        "description": "Clears one settings section. Clearing tags preserves Swift metadata and requires s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. Clearing CORS requires s3:DeleteBucketCors and the current cors etag. The response includes only the selected section and checks its read permission independently.",
         "parameters": [
           { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
         ],
@@ -1274,7 +1274,7 @@
         },
         "responses": {
           "200": {
-            "description": "Committed. Readable tags report NOT_CONFIGURED. PERMISSION_DENIED and UNAVAILABLE omit the value, etag and binding.",
+            "description": "Committed. A readable section reports NOT_CONFIGURED. PERMISSION_DENIED and UNAVAILABLE omit the value, etag and binding.",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketSettings" } } }
           },
           "409": { "$ref": "#/components/responses/Error" },
@@ -1357,7 +1357,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" } }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_SETTINGS_CORS_WRITE identifies support for conditional CORS replace and clear. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -2974,6 +2974,12 @@
         }
       },
       "UpdateBucketSettingsRequest": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/UpdateBucketTagsSettingsRequest" },
+          { "$ref": "#/components/schemas/UpdateBucketCorsSettingsRequest" }
+        ]
+      },
+      "UpdateBucketTagsSettingsRequest": {
         "type": "object",
         "additionalProperties": false,
         "required": ["name", "etag", "tags"],
@@ -2984,14 +2990,39 @@
           "tags": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "$ref": "#/components/schemas/Tag" } }
         }
       },
+      "UpdateBucketCorsSettingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "etag", "cors"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/settings$" },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "cors": { "$ref": "#/components/schemas/BucketCors" }
+        }
+      },
       "ClearBucketSettingRequest": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/ClearBucketTagsSettingRequest" },
+          { "$ref": "#/components/schemas/ClearBucketCorsSettingRequest" }
+        ]
+      },
+      "ClearBucketTagsSettingRequest": {
         "type": "object",
         "additionalProperties": false,
         "required": ["section", "etag"],
         "properties": {
-          "section": { "type": "string", "enum": ["tags"] },
+          "section": { "type": "string", "const": "tags" },
           "etag": { "$ref": "#/components/schemas/Etag" },
           "bindingEtag": { "$ref": "#/components/schemas/Etag" }
+        }
+      },
+      "ClearBucketCorsSettingRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["section", "etag"],
+        "properties": {
+          "section": { "type": "string", "const": "cors" },
+          "etag": { "$ref": "#/components/schemas/Etag" }
         }
       },
       "BucketSettings": {
@@ -3005,10 +3036,7 @@
             "type": "object", "required": ["rules"],
             "properties": { "rules": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/BucketEncryptionRule" } } }
           },
-          "cors": {
-            "type": "object", "required": ["rules"],
-            "properties": { "rules": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/BucketCorsRule" } } }
-          },
+          "cors": { "$ref": "#/components/schemas/BucketCors" },
           "tags": { "type": "array", "items": { "$ref": "#/components/schemas/Tag" } },
           "objectLock": { "$ref": "#/components/schemas/BucketSettingsObjectLock" },
           "versioning": { "type": "string", "enum": ["ENABLED", "SUSPENDED"] },
@@ -3038,8 +3066,14 @@
         },
         "anyOf": [{ "required": ["sseAlgorithm"] }, { "required": ["blockedEncryptionTypes"] }]
       },
+      "BucketCors": {
+        "type": "object", "additionalProperties": false, "required": ["rules"],
+        "properties": {
+          "rules": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "$ref": "#/components/schemas/BucketCorsRule" } }
+        }
+      },
       "BucketCorsRule": {
-        "type": "object", "required": ["allowedOrigins", "allowedMethods"],
+        "type": "object", "additionalProperties": false, "required": ["allowedOrigins", "allowedMethods"],
         "properties": {
           "id": { "type": "string" },
           "allowedOrigins": { "type": "array", "minItems": 1, "items": { "type": "string" } },

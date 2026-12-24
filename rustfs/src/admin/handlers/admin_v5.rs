@@ -472,14 +472,24 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     if enabled.contains(&"ListBucketSummaries") {
         views.push(json!({"method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]}));
     }
+    let mut features = Vec::new();
+    if enabled.contains(&"GetClusterSnapshot") {
+        features.push("CLUSTER_SECTIONS");
+    }
+    if ["GetBucketSettings", "UpdateBucketSettings", "ClearBucketSetting"]
+        .iter()
+        .all(|method| enabled.contains(method))
+    {
+        features.push("BUCKET_SETTINGS_CORS_WRITE");
+    }
     let mut result = json!({
         "name": "apiCapabilities",
         "apiVersion": "v5",
         "methods": enabled,
         "supportedViews": views
     });
-    if enabled.contains(&"GetClusterSnapshot") {
-        result["features"] = json!(["CLUSTER_SECTIONS"]);
+    if !features.is_empty() {
+        result["features"] = json!(features);
     }
     result
 }
@@ -548,9 +558,19 @@ mod tests {
                     .iter()
                     .any(|m| m == "GetClusterSnapshot")
             );
-            assert!(advertised.get("features").is_none());
+            assert_eq!(advertised["features"], json!(["BUCKET_SETTINGS_CORS_WRITE"]));
         }
-        assert_eq!(capabilities(true, &["GetCluster".to_owned()])["features"], json!(["CLUSTER_SECTIONS"]));
+        assert_eq!(
+            capabilities(true, &["GetCluster".to_owned()])["features"],
+            json!(["CLUSTER_SECTIONS", "BUCKET_SETTINGS_CORS_WRITE"]),
+        );
+    }
+
+    #[test]
+    fn bucket_cors_discovery_requires_all_settings_methods() {
+        for method in ["GetBucketSettings", "UpdateBucketSettings", "ClearBucketSetting"] {
+            assert_eq!(capabilities(true, &[method.to_owned()])["features"], json!(["CLUSTER_SECTIONS"]));
+        }
     }
 
     #[test]

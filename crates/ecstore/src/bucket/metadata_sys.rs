@@ -2689,8 +2689,41 @@ impl BucketSettingsSnapshot {
     /// Returns `PreconditionFailed` when tags, policy, engine binding or bucket
     /// identity changed. Returns the underlying validation or storage error otherwise.
     pub async fn replace_s3_tags(&self, tagging: Option<Tagging>) -> Result<OffsetDateTime> {
-        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
         let tags = validated_s3_tags(&self.bucket, tagging)?;
+        self.replace_config(BUCKET_TAGGING_CONFIG, |current, expected| {
+            if current.tagging_config_updated_at != expected.tagging_config_updated_at
+                || current.tagging_config_xml != expected.tagging_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            merge_s3_tags(current, tags)
+        })
+        .await
+    }
+
+    /// Replace or clear CORS only while the authorized settings snapshot is current.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` when CORS, policy, tags, engine binding or
+    /// bucket identity changed. Returns underlying storage or validation errors.
+    pub async fn replace_cors(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(BUCKET_CORS_CONFIG, |current, expected| {
+            if current.cors_config_updated_at != expected.cors_config_updated_at
+                || current.cors_config_xml != expected.cors_config_xml
+                || current.tagging_config_xml != expected.tagging_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
+    async fn replace_config<F>(&self, config_file: &str, prepare: F) -> Result<OffsetDateTime>
+    where
+        F: FnOnce(&BucketMetadata, &BucketMetadata) -> Result<Vec<u8>> + Send,
+    {
+        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
         // Lock order: topology, bucket lifecycle, then metadata transaction.
         let _topology = self.store.ctx.bucket_topology_gate().read_owned().await;
         let sys = require_bucket_metadata_sys_in(&self.store.ctx)?;
@@ -2706,16 +2739,14 @@ impl BucketSettingsSnapshot {
             acquire_config_write_guard_with_migration(sys.clone(), &self.bucket, Some(expected.bucket_incarnation_id), false)
                 .boxed()
                 .await?;
-        let (updated, ()) = update_config_with_guard(sys, &guard, BUCKET_TAGGING_CONFIG, |current| {
-            if current.tagging_config_updated_at != expected.tagging_config_updated_at
-                || current.tagging_config_xml != expected.tagging_config_xml
-                || current.policy_config_json != expected.policy_config_json
+        let (updated, ()) = update_config_with_guard(sys, &guard, config_file, |current| {
+            if current.policy_config_json != expected.policy_config_json
                 || current.engine_config_updated_at != expected.engine_config_updated_at
                 || current.engine_config_json != expected.engine_config_json
             {
                 return Err(Error::PreconditionFailed);
             }
-            Ok((merge_s3_tags(current, tags)?, ()))
+            Ok((prepare(current, expected)?, ()))
         })
         .boxed()
         .await?;

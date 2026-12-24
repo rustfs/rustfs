@@ -348,7 +348,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]
         })));
-        assert_eq!(capabilities["features"], json!(["CLUSTER_SECTIONS"]));
+        assert_eq!(capabilities["features"], json!(["CLUSTER_SECTIONS", "BUCKET_SETTINGS_CORS_WRITE"]));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListNotificationTargets", "views": ["FULL", "ARN"]
         })));
