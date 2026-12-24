@@ -146,6 +146,7 @@ native_routes!(
     post_v5_buckets_by_bucket_object_versions_search::PostV5BucketsByBucketObjectVersionsSearch,
     post_v5_buckets_by_bucket_objects_inspect::PostV5BucketsByBucketObjectsInspect,
     post_v5_buckets_by_bucket_quota_clear::PostV5BucketsByBucketQuotaClear,
+    post_v5_buckets_by_bucket_replication_remove_rule::PostV5BucketsByBucketReplicationRemoveRule,
     post_v5_buckets_by_bucket_settings_clear::PostV5BucketsByBucketSettingsClear,
     post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::PostV5VectorBucketsByVectorBucketIndexesByIndexVectorsCheckKeys,
     post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::PostV5VectorBucketsByVectorBucketIndexesByIndexVectorsQueryByKey,
