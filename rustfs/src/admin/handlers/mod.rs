@@ -26,6 +26,7 @@ mod bucket_lifecycle_v5;
 pub mod bucket_meta;
 mod bucket_notifications_v5;
 pub mod bucket_recovery;
+mod bucket_replication_v5;
 pub(crate) mod bucket_settings_v5;
 pub(crate) mod bucket_summaries_v5;
 pub mod cluster_snapshot;

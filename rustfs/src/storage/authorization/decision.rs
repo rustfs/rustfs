@@ -351,6 +351,7 @@ pub(crate) async fn authorize_bucket_setting_read(
             | S3Action::GetBucketNotificationAction
             | S3Action::GetBucketLifecycleAction
             | S3Action::GetBucketVersioningAction
+            | S3Action::GetReplicationConfigurationAction
     ) {
         return Err(s3_error!(AccessDenied));
     }

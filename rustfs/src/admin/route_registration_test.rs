@@ -174,6 +174,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/buckets/{bucket}/settings"),
         admin_route(Method::PATCH, "/v5/buckets/{bucket}/settings"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/settings:clear"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/replication"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/replicationTargets"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/notifications"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/notifications:saveRule"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/notifications:removeRule"),

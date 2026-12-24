@@ -1009,3 +1009,108 @@ fn admin_v5_tier_deletion_check_requires_list_tier_and_supports_rollback() {
         assert!(std::str::from_utf8(&body).unwrap().contains("TierNotFound"));
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_replication_sections_are_independent_and_target_cursor_stays_bucket_scoped() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-bucket-replication", || async {
+        use crate::admin::storage_api::bucket::metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE};
+        use crate::admin::storage_api::bucket::target::{BucketTarget, BucketTargetType, BucketTargets};
+
+        const PATH: &str = "/rustfs/admin/v5/buckets/settings-test/replication";
+        const TARGETS: &str = "/rustfs/admin/v5/buckets/settings-test/replicationTargets";
+        const OTHER: &str = "/rustfs/admin/v5/buckets/settings-other/replicationTargets";
+        const LIST_ONLY: &str = "info-unrelated";
+        const ALL: &str = "storage-allowed";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        env.make_bucket("settings-other", false).await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let read_rule = json!({
+            "Effect":"Allow", "Action":"s3:GetReplicationConfiguration", "Resource":"arn:aws:s3:::settings-test"
+        });
+        let read_targets = json!({
+            "Effect":"Allow", "Action":"admin:GetBucketTarget", "Resource":"arn:aws:s3:::settings-test"
+        });
+        for (key, statements) in [
+            (READER, json!([read_rule])),
+            (LIST_ONLY, json!([read_targets])),
+            (ALL, json!([read_rule, read_targets])),
+        ] {
+            iam.set_policy(key, super::admin_v5_users::policy(statements)).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, key).await.unwrap();
+        }
+
+        let config_xml = br#"<ReplicationConfiguration><Role>arn:rustfs:replication::50:destination</Role>
+          <Rule><ID>legacy</ID><Status>Enabled</Status><Prefix>logs/</Prefix>
+          <Destination><Bucket>arn:aws:s3:::destination</Bucket></Destination></Rule></ReplicationConfiguration>"#;
+        let targets = BucketTargets {
+            targets: (0..51)
+                .map(|i| BucketTarget {
+                    source_bucket: BUCKET.to_owned(),
+                    endpoint: "remote.example:9000".to_owned(),
+                    target_bucket: "destination".to_owned(),
+                    arn: format!("arn:rustfs:replication::{i:02}:destination"),
+                    target_type: BucketTargetType::ReplicationService,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_REPLICATION_CONFIG, config_xml.to_vec())
+            .await
+            .unwrap();
+        env.ecstore
+            .update_bucket_metadata_config(BUCKET, BUCKET_TARGETS_FILE, serde_json::to_vec(&targets).unwrap())
+            .await
+            .unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
+        let get = |key: &str, path: &str, query: &str| {
+            let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+            answer(edge.clone(), signed(path, query, AUTHORITY, key, secret, Signed::Header))
+        };
+
+        v5_json(get("list-allowed", PATH, "").await, StatusCode::FORBIDDEN);
+        v5_json(get(READER, TARGETS, "").await, StatusCode::FORBIDDEN);
+        v5_json(get(LIST_ONLY, OTHER, "").await, StatusCode::FORBIDDEN);
+        let rules = v5_json(get(READER, PATH, "").await, StatusCode::OK);
+        assert_eq!(rules["rules"]["state"], "AVAILABLE");
+        assert_eq!(rules["targets"]["state"], "PERMISSION_DENIED");
+        assert_eq!(rules["capabilities"]["state"], "PERMISSION_DENIED");
+        assert_eq!(rules["ruleEntries"][0]["targetArn"], targets.targets[50].arn);
+        assert!(rules.get("targetChoices").is_none());
+
+        let target_view = v5_json(get(LIST_ONLY, PATH, "").await, StatusCode::OK);
+        assert_eq!(target_view["rules"]["state"], "PERMISSION_DENIED");
+        assert_eq!(target_view["targetChoices"].as_array().unwrap().len(), 50);
+        assert!(target_view.get("ruleEntries").is_none());
+        assert!(target_view["targetChoices"][0].get("referenceCount").is_none());
+
+        let full = v5_json(get(ROOT, PATH, "").await, StatusCode::OK);
+        assert_eq!(full["capabilities"]["state"], "AVAILABLE");
+        assert_eq!(full["referencedTargets"][0]["arn"], targets.targets[50].arn);
+        assert_eq!(full["referencedTargets"][0]["referenceCount"], 1);
+        let query = format!("pageToken={}&pageSize=1", full["nextTargetPageToken"].as_str().unwrap());
+        let continuation = v5_json(get(ROOT, TARGETS, &query).await, StatusCode::OK);
+        assert_eq!(continuation["replicationTargets"][0]["arn"], targets.targets[50].arn);
+        assert!(continuation.get("nextPageToken").is_none());
+        v5_json(get(ALL, TARGETS, &query).await, StatusCode::BAD_REQUEST);
+        v5_json(get(ROOT, OTHER, &query).await, StatusCode::BAD_REQUEST);
+
+        config.admin_v5_disabled_methods = vec!["ListReplicationTargets".into()];
+        let reduced = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let rollback = v5_json(
+            answer(reduced.clone(), signed(PATH, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header)).await,
+            StatusCode::OK,
+        );
+        assert_eq!(rollback["targets"]["state"], "UNSUPPORTED");
+        assert!(rollback.get("nextTargetPageToken").is_none());
+        v5_json(
+            answer(reduced, signed(TARGETS, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header)).await,
+            StatusCode::NOT_FOUND,
+        );
+    });
+}

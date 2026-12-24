@@ -756,6 +756,94 @@
           }
         }
       },
+      "/buckets/{bucket}/replication": {
+        "get": {
+          "operationId": "GetBucketReplication",
+          "description": "Read replication rules, configured targets and capability information from independently authorized sections. Requires bucket replication read or bucket target read. Rules and target details are read-only; runtime capability fields require admin:ServerInfo.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized replication configuration.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/BucketReplication"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/buckets/{bucket}/replicationTargets": {
+        "get": {
+          "operationId": "ListReplicationTargets",
+          "description": "Read a page of configured replication targets with admin:GetBucketTarget on the source bucket. Target credentials and live state are omitted. This version supports bucket-scoped listing.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            },
+            {
+              "name": "filter",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 500,
+                "default": 50
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized replication configuration.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListReplicationTargetsResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/buckets/{bucket}/notifications": {
         "get": {
           "operationId": "GetBucketNotifications",
@@ -2724,7 +2812,32 @@
               "numObjects": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
             }
           },
-        "BucketNotifications": {
+        "BucketReplication": {
+        "type": "object",
+        "required": ["name", "rules", "targets", "capabilities"],
+        "properties": {"name": {"type": "string"}, "rules": {"$ref": "#/components/schemas/SectionStatus"}, "targets": {"$ref": "#/components/schemas/SectionStatus"}, "capabilities": {"$ref": "#/components/schemas/SectionStatus"}, "ruleEntries": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationRule"}}, "targetChoices": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationTarget"}, "maxItems": 50}, "referencedTargets": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationTarget"}}, "role": {"type": "string"}, "replicationCapabilities": {"type": "object"}, "supportedActions": {"type": "array", "items": {"type": "string"}}, "nextTargetPageToken": {"type": "string", "description": "Continue ListReplicationTargets on the same bucket with no filter."}}
+      },
+      "BucketReplicationRule": {
+        "type": "object",
+        "required": ["ruleId", "rule", "readOnly"],
+        "properties": {"ruleId": {"type": "string"}, "rule": {"$ref": "#/components/schemas/BucketReplicationRuleData"}, "readOnly": {"type": "boolean"}, "targetArn": {"type": "string"}}
+      },
+      "BucketReplicationTarget": {
+        "type": "object",
+        "required": ["name", "arn", "source", "state", "etag"],
+        "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {"replicationSync": {"type": "boolean"}}}}
+      },
+      "ListReplicationTargetsResponse": {
+        "type": "object",
+        "required": ["replicationTargets"],
+        "properties": {"replicationTargets": {"type": "array", "items": {"$ref": "#/components/schemas/BucketReplicationTarget"}}, "nextPageToken": {"type": "string"}}
+      },
+      "BucketReplicationRuleData": {
+        "type": "object",
+        "required": ["status", "destination"],
+        "properties": {"id": {"type": "string"}, "status": {"type": "string"}, "priority": {"type": "integer"}, "prefix": {"type": "string"}, "filter": {"type": "object", "properties": {"prefix": {"type": "string"}, "tag": {"type": "object", "properties": {"key": {"type": "string"}, "value": {"type": "string"}}}, "and": {"type": "object", "properties": {"prefix": {"type": "string"}, "tags": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string"}, "value": {"type": "string"}}}}}}}}, "destination": {"type": "object", "required": ["bucket"], "properties": {"bucket": {"type": "string"}, "storageClass": {"type": "string"}}}, "deleteMarkerReplication": {"type": "object", "properties": {"status": {"type": "string"}}}, "deleteReplication": {"type": "object", "properties": {"status": {"type": "string"}}}, "existingObjectReplication": {"type": "object", "properties": {"status": {"type": "string"}}}}
+      },
+      "BucketNotifications": {
           "type": "object",
           "additionalProperties": false,
           "required": [
