@@ -14,7 +14,7 @@
 
 //! Hybrid Capacity Manager for efficient capacity statistics
 
-use super::scan::{ScheduledCapacityRefresh, refresh_capacity_with_scope, select_scheduled_capacity_refresh};
+use super::scan::{ScheduledCapacityRefresh, refresh_capacity_with_scope_with_shutdown, select_scheduled_capacity_refresh};
 use super::types::CapacityDiskRef;
 use crate::capacity_scope::{CapacityScope, CapacityScopeDisk, drain_global_dirty_scopes, take_capacity_scope};
 use futures::FutureExt;
@@ -1095,8 +1095,31 @@ impl HybridCapacityManager {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CapacityUpdate, String>>,
     {
+        self.refresh_or_join_for_disks_with_shutdown(source, full_scan_disks, CancellationToken::new(), move |_| refresh_fn())
+            .await
+    }
+
+    #[hotpath::measure]
+    async fn refresh_or_join_for_disks_with_shutdown<F, Fut>(
+        &self,
+        source: DataSource,
+        full_scan_disks: Option<&[CapacityDiskRef]>,
+        shutdown: CancellationToken,
+        refresh_fn: F,
+    ) -> Result<CapacityUpdate, String>
+    where
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: Future<Output = Result<CapacityUpdate, String>>,
+    {
+        if shutdown.is_cancelled() {
+            return Err("capacity refresh cancelled by shutdown".to_string());
+        }
+
         let maybe_rx = {
             let mut state = self.refresh_state.lock().await;
+            if shutdown.is_cancelled() {
+                return Err("capacity refresh cancelled by shutdown".to_string());
+            }
             if state.running {
                 // Subscribe while holding the lock so the send that completes the current
                 // refresh cycle cannot happen before we are subscribed.
@@ -1117,7 +1140,25 @@ impl HybridCapacityManager {
             // Wait until the leader publishes Some(result). Because we subscribed before
             // releasing the mutex, we cannot miss the notification. The wait is bounded so
             // a wedged leader degrades admin queries into a clear error, never a hang.
-            match tokio::time::timeout(REFRESH_JOINER_WAIT_TIMEOUT, result_rx.wait_for(|v| v.is_some())).await {
+            // A shutdown-aware joiner leaves early without disturbing the leader or
+            // singleflight state.
+            let wait_result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    debug!(
+                        event = EVENT_CAPACITY_REFRESH_CANCELLED,
+                        component = LOG_COMPONENT_CAPACITY,
+                        subsystem = LOG_SUBSYSTEM_REFRESH,
+                        result = "cancelled",
+                        source = source.as_metric_label(),
+                        role = "joiner",
+                        "capacity refresh joiner cancelled by shutdown"
+                    );
+                    return Err("capacity refresh cancelled by shutdown".to_string());
+                }
+                res = tokio::time::timeout(REFRESH_JOINER_WAIT_TIMEOUT, result_rx.wait_for(|v| v.is_some())) => res,
+            };
+            return match wait_result {
                 Err(_) => {
                     warn!(
                         event = EVENT_CAPACITY_REFRESH_JOINER_TIMEOUT,
@@ -1128,18 +1169,16 @@ impl HybridCapacityManager {
                         waited_ms = REFRESH_JOINER_WAIT_TIMEOUT.as_millis() as u64,
                         "capacity refresh joiner timed out waiting for the leader"
                     );
-                    return Err("timed out waiting for the in-flight capacity refresh to publish a result".to_string());
+                    Err("timed out waiting for the in-flight capacity refresh to publish a result".to_string())
                 }
                 // The leader's sender was dropped (e.g. due to a panic) without publishing
                 // a result. Surface a clear error rather than silently returning the default.
-                Ok(Err(_)) => return Err("capacity refresh leader exited without publishing a result".to_string()),
-                Ok(Ok(_)) => {}
-            }
-            return result_rx
-                .borrow()
-                .as_ref()
-                .cloned()
-                .unwrap_or_else(|| Err("capacity refresh completed without a result".to_string()));
+                Ok(Err(_)) => Err("capacity refresh leader exited without publishing a result".to_string()),
+                Ok(Ok(value)) => value
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|| Err("capacity refresh completed without a result".to_string())),
+            };
         }
 
         // From here on this future is the leader; if it is dropped at any await point
@@ -1150,10 +1189,11 @@ impl HybridCapacityManager {
         };
 
         let refresh_start = Instant::now();
+        let leader_shutdown = shutdown.clone();
         // `refresh_fn` is invoked inside the wrapped future so a panic while
         // *constructing* the future is caught too, not only panics while
         // polling it (backlog#1021 S20).
-        let result = AssertUnwindSafe(async move { refresh_fn().await })
+        let result = AssertUnwindSafe(async move { refresh_fn(leader_shutdown).await })
             .catch_unwind()
             .await
             .unwrap_or_else(|err| {
@@ -1168,14 +1208,36 @@ impl HybridCapacityManager {
                 );
                 Err("capacity refresh panicked".to_string())
             });
-        // Commit the update and rebind `result` to the reconciled copy so both the value
-        // returned to this caller and the one published to joiners carry the cluster totals
-        // rather than a dirty-subset's partial bytes.
-        let result = match result {
-            Ok(update) => Ok(self.commit_capacity(update, source, full_scan_disks).await),
-            Err(err) => Err(err),
+        // Cooperative shutdown cancellation must never commit partial capacity
+        // or clear dirty marks.
+        let cancelled_before_commit = shutdown.is_cancelled();
+        let result = if cancelled_before_commit {
+            match result {
+                Ok(_) => Err("capacity refresh cancelled by shutdown".to_string()),
+                Err(err) => Err(err),
+            }
+        } else {
+            // Commit the update and rebind `result` to the reconciled copy so both the value
+            // returned to this caller and the one published to joiners carry the cluster totals
+            // rather than a dirty-subset's partial bytes.
+            match result {
+                Ok(update) => Ok(self.commit_capacity(update, source, full_scan_disks).await),
+                Err(err) => Err(err),
+            }
         };
         let refresh_duration = refresh_start.elapsed();
+        if cancelled_before_commit {
+            debug!(
+                event = EVENT_CAPACITY_REFRESH_CANCELLED,
+                component = LOG_COMPONENT_CAPACITY,
+                subsystem = LOG_SUBSYSTEM_REFRESH,
+                result = "cancelled",
+                source = source.as_metric_label(),
+                role = "leader",
+                duration_ms = refresh_duration.as_millis() as u64,
+                "capacity refresh leader cancelled by shutdown"
+            );
+        }
         if result.is_err() {
             record_capacity_update_failed(source.as_metric_label());
         }
@@ -1285,6 +1347,11 @@ impl HybridCapacityManager {
     /// Return whether a refresh is currently in flight.
     pub async fn refresh_in_progress(&self) -> bool {
         self.refresh_state.lock().await.running
+    }
+
+    #[cfg(test)]
+    async fn refresh_joiner_count(&self) -> usize {
+        self.refresh_state.lock().await.result_tx.receiver_count()
     }
 
     /// Log capacity runtime summary for observability.
@@ -1429,7 +1496,19 @@ where
     }
 }
 
+#[cfg(test)]
 async fn run_scheduled_capacity_refresh(manager: Arc<HybridCapacityManager>, disks: Vec<CapacityDiskRef>) -> bool {
+    run_scheduled_capacity_refresh_with_shutdown(manager, disks, CancellationToken::new()).await
+}
+
+async fn run_scheduled_capacity_refresh_with_shutdown(
+    manager: Arc<HybridCapacityManager>,
+    disks: Vec<CapacityDiskRef>,
+    shutdown: CancellationToken,
+) -> bool {
+    if shutdown.is_cancelled() {
+        return false;
+    }
     let start = Instant::now();
     match select_scheduled_capacity_refresh(manager.as_ref(), &disks).await {
         ScheduledCapacityRefresh::Idle => {
@@ -1446,6 +1525,9 @@ async fn run_scheduled_capacity_refresh(manager: Arc<HybridCapacityManager>, dis
             true
         }
         ScheduledCapacityRefresh::Scan { disks, dirty_subset } => {
+            if shutdown.is_cancelled() {
+                return false;
+            }
             debug!(
                 event = EVENT_CAPACITY_REFRESH_SCHEDULED,
                 component = LOG_COMPONENT_CAPACITY,
@@ -1458,9 +1540,12 @@ async fn run_scheduled_capacity_refresh(manager: Arc<HybridCapacityManager>, dis
                 "capacity refresh scheduled"
             );
             let result = manager
-                .refresh_or_join_for_disks(DataSource::Scheduled, (!dirty_subset).then_some(disks.as_slice()), || {
-                    refresh_capacity_with_scope(&disks, dirty_subset)
-                })
+                .refresh_or_join_for_disks_with_shutdown(
+                    DataSource::Scheduled,
+                    (!dirty_subset).then_some(disks.as_slice()),
+                    shutdown,
+                    |refresh_shutdown| refresh_capacity_with_scope_with_shutdown(&disks, dirty_subset, refresh_shutdown),
+                )
                 .await;
             scheduled_refresh_was_clean(&result)
         }
@@ -1509,34 +1594,43 @@ pub async fn start_background_tasks(disks: Vec<CapacityDiskRef>) -> CapacityBack
     .await
 }
 
-/// Start capacity refresh and metrics schedulers using a dynamic local-disk
-/// discovery closure so topology hot-reload additions and removals are tracked.
-pub async fn start_background_tasks_dynamic<F, Fut>(disk_provider: F) -> CapacityBackgroundTasks
+fn spawn_background_tasks_with_manager<F, Fut>(
+    manager: Arc<HybridCapacityManager>,
+    refresh_interval: Duration,
+    metrics_interval: Duration,
+    disk_provider: F,
+) -> CapacityBackgroundTasks
 where
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Vec<CapacityDiskRef>> + Send + 'static,
 {
-    let manager = get_capacity_manager();
     let manager_for_refresh = manager.clone();
-    let manager_for_metrics = manager.clone();
-    let mut refresh_interval = manager.get_config().scheduled_update_interval;
-    let mut metrics_interval = manager.get_config().metrics_interval;
-
-    refresh_interval = clamp_background_interval(refresh_interval, ENV_CAPACITY_SCHEDULED_INTERVAL);
-    metrics_interval = clamp_background_interval(metrics_interval, ENV_CAPACITY_METRICS_INTERVAL);
+    let manager_for_metrics = manager;
 
     let shutdown = CancellationToken::new();
     let refresh_shutdown = shutdown.clone();
+    let refresh_task_shutdown = shutdown.clone();
     let metrics_shutdown = shutdown.clone();
     let mut tasks = JoinSet::new();
 
     tasks.spawn(async move {
         run_scheduled_refresh_loop(refresh_interval, refresh_shutdown, move || {
             let manager = manager_for_refresh.clone();
-            let fut = disk_provider();
+            let shutdown = refresh_task_shutdown.clone();
+            let fut = (!shutdown.is_cancelled()).then(&disk_provider);
             async move {
-                let disks = fut.await;
-                run_scheduled_capacity_refresh(manager, disks).await
+                let Some(fut) = fut else {
+                    return false;
+                };
+                let disks = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return false,
+                    disks = fut => disks,
+                };
+                if shutdown.is_cancelled() {
+                    return false;
+                }
+                run_scheduled_capacity_refresh_with_shutdown(manager, disks, shutdown).await
             }
         })
         .await;
@@ -1555,6 +1649,21 @@ where
     });
 
     CapacityBackgroundTasks { shutdown, tasks }
+}
+
+/// Start capacity refresh and metrics schedulers using a dynamic local-disk
+/// discovery closure so topology hot-reload additions and removals are tracked.
+pub async fn start_background_tasks_dynamic<F, Fut>(disk_provider: F) -> CapacityBackgroundTasks
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<CapacityDiskRef>> + Send + 'static,
+{
+    let manager = get_capacity_manager();
+    let refresh_interval =
+        clamp_background_interval(manager.get_config().scheduled_update_interval, ENV_CAPACITY_SCHEDULED_INTERVAL);
+    let metrics_interval = clamp_background_interval(manager.get_config().metrics_interval, ENV_CAPACITY_METRICS_INTERVAL);
+
+    spawn_background_tasks_with_manager(manager, refresh_interval, metrics_interval, disk_provider)
 }
 
 // ============================================================================
@@ -1936,6 +2045,309 @@ mod tests {
         );
         // The cap itself must be safely addable to a tokio Instant.
         let _ = tokio::time::Instant::now() + MAX_BACKGROUND_INTERVAL;
+    }
+
+    #[tokio::test]
+    async fn background_tasks_shutdown_cancels_inflight_multi_disk_paced_refresh() {
+        use crate::scan::{ScopedTestScanBudget, TestScanBudgetFactory};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct WorkerExitCounter(Arc<AtomicUsize>);
+        impl Drop for WorkerExitCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let temp = tempfile::TempDir::new().expect("create multi-disk capacity tempdir");
+        let mut disks = Vec::new();
+        let mut budget_entries: Vec<(std::path::PathBuf, TestScanBudgetFactory)> = Vec::new();
+        let exited_paced_workers = Arc::new(AtomicUsize::new(0));
+        let disk5_started = Arc::new(AtomicBool::new(false));
+        let (wave_ready_tx, mut wave_ready_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        for idx in 0..6 {
+            let dir = temp.path().join(format!("disk-{idx}"));
+            std::fs::create_dir(&dir).expect("create disk root");
+            std::fs::write(dir.join("object.bin"), b"payload-data").expect("write object fixture");
+            disks.push(CapacityDiskRef {
+                endpoint: format!("node-{idx}"),
+                drive_path: dir.display().to_string(),
+            });
+
+            if idx == 0 {
+                // Disk 0 finishes quickly before shutdown so a partial disk
+                // outcome already exists when shutdown interrupts the rest.
+                budget_entries.push((dir, Arc::new(|_: &std::path::Path| Box::new(|| Duration::ZERO))));
+            } else if idx < 5 {
+                let tx = wave_ready_tx.clone();
+                let exited = exited_paced_workers.clone();
+                budget_entries.push((
+                    dir,
+                    Arc::new(move |_: &std::path::Path| {
+                        let tx = tx.clone();
+                        let exit_guard = WorkerExitCounter(exited.clone());
+                        let first_entry = std::cell::Cell::new(true);
+                        Box::new(move || {
+                            let _keep = &exit_guard;
+                            if first_entry.replace(false) {
+                                let _ = tx.send(idx);
+                            }
+                            Duration::from_secs(30)
+                        })
+                    }),
+                ));
+            } else {
+                let started = disk5_started.clone();
+                budget_entries.push((
+                    dir,
+                    Arc::new(move |_: &std::path::Path| {
+                        started.store(true, Ordering::SeqCst);
+                        Box::new(|| Duration::ZERO)
+                    }),
+                ));
+            }
+        }
+        let _budget_guard = ScopedTestScanBudget::new(budget_entries);
+
+        let manager = create_isolated_manager(HybridStrategyConfig::default());
+        manager
+            .update_capacity(CapacityUpdate::estimated(999, 7), DataSource::RealTime)
+            .await;
+        let dirty_disk = scope_disk(&disks[0].endpoint, &disks[0].drive_path);
+        manager
+            .mark_dirty_scope(&CapacityScope {
+                disks: vec![dirty_disk.clone()],
+            })
+            .await;
+
+        let provider_disks = disks.clone();
+        let tasks = spawn_background_tasks_with_manager(
+            manager.clone(),
+            Duration::from_millis(10),
+            Duration::from_secs(600),
+            move || {
+                let disks = provider_disks.clone();
+                async move { disks }
+            },
+        );
+
+        // Waiting for disks 1..=4 confirms disk 0 already finished and disk 4
+        // filled its concurrency slot while disk 5 remains queued.
+        for _ in 0..4 {
+            tokio::time::timeout(Duration::from_secs(2), wave_ready_rx.recv())
+                .await
+                .expect("paced wave should start promptly")
+                .expect("wave notification channel should stay open");
+        }
+
+        let shutdown_start = Instant::now();
+        tokio::time::timeout(Duration::from_millis(500), tasks.shutdown())
+            .await
+            .expect("shutdown should abort in-flight multi-disk paced refresh well under 1s")
+            .expect("capacity background tasks should join cleanly");
+        assert!(shutdown_start.elapsed() < Duration::from_millis(500), "shutdown should complete promptly");
+        assert!(
+            !disk5_started.load(Ordering::SeqCst),
+            "subsequent disk waves must not start after shutdown"
+        );
+        assert_eq!(
+            exited_paced_workers.load(Ordering::SeqCst),
+            4,
+            "all active blocking workers must exit before shutdown returns"
+        );
+        let cached = manager.get_capacity().await.expect("prior cached baseline should remain");
+        assert_eq!(cached.total_used, 999, "cancelled refresh must not commit partial capacity");
+        assert_eq!(cached.source, DataSource::RealTime);
+        assert_eq!(
+            manager.get_dirty_disks().await,
+            vec![dirty_disk],
+            "cancelled refresh must preserve dirty marks"
+        );
+        assert!(
+            !manager.refresh_in_progress().await,
+            "singleflight state must reset cleanly after cancelled leader exits"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_tasks_shutdown_cancels_scheduled_leader_and_unblocks_joiner() {
+        use crate::scan::{ScopedTestScanBudget, TestScanBudgetFactory};
+
+        let temp = tempfile::TempDir::new().expect("create leader-cancel tempdir");
+        let dir = temp.path().join("disk-0");
+        std::fs::create_dir(&dir).expect("create disk root");
+        std::fs::write(dir.join("object.bin"), b"payload-data").expect("write object fixture");
+        let disk = CapacityDiskRef {
+            endpoint: "node-0".to_string(),
+            drive_path: dir.display().to_string(),
+        };
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let budgets: Vec<(std::path::PathBuf, TestScanBudgetFactory)> = vec![(
+            dir,
+            Arc::new(move |_: &std::path::Path| {
+                let entered_tx = entered_tx.clone();
+                Box::new(move || {
+                    if let Some(tx) = entered_tx.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                        let _ = tx.send(());
+                    }
+                    Duration::from_secs(30)
+                })
+            }),
+        )];
+        let _budget_guard = ScopedTestScanBudget::new(budgets);
+
+        let manager = create_isolated_manager(HybridStrategyConfig::default());
+        let provider_disk = disk.clone();
+        let tasks = spawn_background_tasks_with_manager(
+            manager.clone(),
+            Duration::from_millis(10),
+            Duration::from_secs(600),
+            move || {
+                let disk = provider_disk.clone();
+                async move { vec![disk] }
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("scheduled leader should enter scan")
+            .expect("leader entry signal should succeed");
+
+        let joiner_manager = manager.clone();
+        let joiner = tokio::spawn(async move {
+            joiner_manager
+                .refresh_or_join(DataSource::RealTime, || async { Ok(CapacityUpdate::exact(1, 1)) })
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.refresh_joiner_count().await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("foreground joiner should subscribe to scheduled leader");
+
+        tokio::time::timeout(Duration::from_millis(500), tasks.shutdown())
+            .await
+            .expect("shutdown should cancel scheduled leader promptly")
+            .expect("capacity background tasks should join cleanly");
+
+        let joiner_err = tokio::time::timeout(Duration::from_millis(500), joiner)
+            .await
+            .expect("foreground joiner should unblock when scheduled leader cancels")
+            .expect("joiner task should not panic")
+            .expect_err("joiner should receive cancellation error");
+        assert!(joiner_err.contains("shutdown"), "unexpected joiner error: {joiner_err}");
+        assert!(!manager.refresh_in_progress().await);
+
+        let next = manager
+            .refresh_or_join(DataSource::RealTime, || async { Ok(CapacityUpdate::exact(2048, 2)) })
+            .await
+            .expect("subsequent refresh after cancelled leader must succeed");
+        assert_eq!(next.total_used, 2048);
+    }
+
+    #[tokio::test]
+    async fn background_tasks_shutdown_unblocks_blocked_disk_provider() {
+        let manager = create_isolated_manager(HybridStrategyConfig::default());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+
+        let tasks =
+            spawn_background_tasks_with_manager(manager, Duration::from_millis(10), Duration::from_secs(600), move || {
+                let entered_tx = entered_tx.clone();
+                async move {
+                    if let Some(tx) = entered_tx.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                        let _ = tx.send(());
+                    }
+                    futures::future::pending::<Vec<CapacityDiskRef>>().await
+                }
+            });
+
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("disk provider should be invoked")
+            .expect("disk provider notification should succeed");
+
+        tokio::time::timeout(Duration::from_millis(500), tasks.shutdown())
+            .await
+            .expect("shutdown should unblock blocked disk provider promptly")
+            .expect("capacity background tasks should join cleanly");
+    }
+
+    #[tokio::test]
+    async fn background_tasks_shutdown_unblocks_scheduled_joiner_and_preserves_leader() {
+        let temp = tempfile::TempDir::new().expect("create joiner test tempdir");
+        let disk = CapacityDiskRef {
+            endpoint: "node-a".to_string(),
+            drive_path: temp.path().display().to_string(),
+        };
+        let manager = create_isolated_manager(HybridStrategyConfig::default());
+
+        let (leader_started_tx, leader_started_rx) = tokio::sync::oneshot::channel();
+        let (release_leader_tx, release_leader_rx) = tokio::sync::oneshot::channel();
+        let leader_manager = manager.clone();
+        let leader = tokio::spawn(async move {
+            leader_manager
+                .refresh_or_join(DataSource::RealTime, move || async move {
+                    let _ = leader_started_tx.send(());
+                    release_leader_rx.await.expect("test should release leader");
+                    Ok(CapacityUpdate::exact(4096, 12))
+                })
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), leader_started_rx)
+            .await
+            .expect("foreground leader should start")
+            .expect("leader start signal should succeed");
+
+        let provider_disk = disk.clone();
+        let tasks = spawn_background_tasks_with_manager(
+            manager.clone(),
+            Duration::from_millis(10),
+            Duration::from_secs(600),
+            move || {
+                let disk = provider_disk.clone();
+                async move { vec![disk] }
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.refresh_joiner_count().await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scheduled refresh should subscribe as singleflight joiner");
+
+        tokio::time::timeout(Duration::from_millis(500), tasks.shutdown())
+            .await
+            .expect("shutdown should unblock scheduled singleflight joiner promptly")
+            .expect("capacity background tasks should join cleanly");
+
+        // The scheduled joiner must have unsubscribed while leaving the
+        // foreground leader intact and in-flight until released.
+        assert_eq!(manager.refresh_joiner_count().await, 0, "scheduled joiner should drop subscription");
+        assert!(manager.refresh_in_progress().await, "foreground leader must stay active");
+        assert!(!leader.is_finished(), "foreground leader must not be cancelled");
+
+        release_leader_tx.send(()).expect("leader should still await release");
+        let leader_result = tokio::time::timeout(Duration::from_secs(1), leader)
+            .await
+            .expect("leader should finish once released")
+            .expect("leader task should not panic")
+            .expect("leader refresh should succeed");
+        assert_eq!(leader_result.total_used, 4096);
+        assert_eq!(leader_result.file_count, 12);
+        assert!(!manager.refresh_in_progress().await);
+        let cached = manager.get_capacity().await.expect("leader should commit capacity");
+        assert_eq!(cached.total_used, 4096);
+        assert_eq!(cached.source, DataSource::RealTime);
     }
 
     #[tokio::test]
