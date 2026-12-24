@@ -329,6 +329,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         let body = error_details(status, "ABORTED", "ETAG_MISMATCH", "The resource has changed. Read its current etag.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "ObjectLockPrecondition" {
+        let body = error_details(
+            status,
+            "FAILED_PRECONDITION",
+            "OBJECT_LOCK_PRECONDITION",
+            "The bucket must have Object Lock and full versioning enabled.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::BAD_REQUEST && error.code().as_str() == "InvalidPageToken" {
         let body = error_details(status, "INVALID_ARGUMENT", "INVALID_PAGE_TOKEN", "The page token is invalid.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -476,13 +485,14 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     if enabled.contains(&"GetClusterSnapshot") {
         features.push("CLUSTER_SECTIONS");
     }
-    if ["GetBucketSettings", "UpdateBucketSettings", "ClearBucketSetting"]
-        .iter()
-        .all(|method| enabled.contains(method))
-    {
+    let has_settings_write = enabled.contains(&"GetBucketSettings") && enabled.contains(&"UpdateBucketSettings");
+    if has_settings_write && enabled.contains(&"ClearBucketSetting") {
         features.push("BUCKET_SETTINGS_CORS_WRITE");
         features.push("BUCKET_SETTINGS_ENCRYPTION_WRITE");
         features.push("BUCKET_SETTINGS_POLICY_WRITE");
+    }
+    if has_settings_write {
+        features.push("BUCKET_SETTINGS_OBJECT_LOCK_WRITE");
     }
     let mut result = json!({
         "name": "apiCapabilities",
@@ -565,7 +575,8 @@ mod tests {
                 json!([
                     "BUCKET_SETTINGS_CORS_WRITE",
                     "BUCKET_SETTINGS_ENCRYPTION_WRITE",
-                    "BUCKET_SETTINGS_POLICY_WRITE"
+                    "BUCKET_SETTINGS_POLICY_WRITE",
+                    "BUCKET_SETTINGS_OBJECT_LOCK_WRITE"
                 ])
             );
         }
@@ -575,16 +586,21 @@ mod tests {
                 "CLUSTER_SECTIONS",
                 "BUCKET_SETTINGS_CORS_WRITE",
                 "BUCKET_SETTINGS_ENCRYPTION_WRITE",
-                "BUCKET_SETTINGS_POLICY_WRITE"
+                "BUCKET_SETTINGS_POLICY_WRITE",
+                "BUCKET_SETTINGS_OBJECT_LOCK_WRITE"
             ]),
         );
     }
 
     #[test]
     fn bucket_settings_write_discovery_requires_all_settings_methods() {
-        for method in ["GetBucketSettings", "UpdateBucketSettings", "ClearBucketSetting"] {
+        for method in ["GetBucketSettings", "UpdateBucketSettings"] {
             assert_eq!(capabilities(true, &[method.to_owned()])["features"], json!(["CLUSTER_SECTIONS"]));
         }
+        assert_eq!(
+            capabilities(true, &["ClearBucketSetting".to_owned()])["features"],
+            json!(["CLUSTER_SECTIONS", "BUCKET_SETTINGS_OBJECT_LOCK_WRITE"])
+        );
     }
 
     #[test]

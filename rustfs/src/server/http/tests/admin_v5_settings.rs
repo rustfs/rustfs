@@ -605,3 +605,111 @@ fn admin_v5_bucket_policy_writes_require_current_revision_and_respect_public_acc
         assert_ne!(after["sections"]["policy"]["etag"], removal["etag"]);
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_object_lock_retention_is_conditional_and_keeps_object_lock_enabled() {
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+    use http::header::CONTENT_TYPE;
+    use serde_json::Value;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-object-lock-retention", || async {
+        const CLEAR: &str = "/rustfs/admin/v5/buckets/settings-test/settings:clear";
+        const WRITER: &str = "list-allowed";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, label, action) in [
+            (READER, "settings-lock-reader", "s3:GetBucketObjectLockConfiguration"),
+            (WRITER, "settings-lock-writer", "s3:PutBucketObjectLockConfiguration"),
+        ] {
+            let rules = super::admin_v5_users::policy(json!([
+                {"Effect":"Allow","Action":action,"Resource":"arn:aws:s3:::settings-test"}
+            ]));
+            iam.set_policy(label, rules).await.unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, label).await.unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let read = || {
+            answer(
+                edge.clone(),
+                signed(SETTINGS, "sections=objectLock", AUTHORITY, READER, USER_SECRET, Signed::Header),
+            )
+        };
+        let submit = |key: &str, method: Method, path: &str, query: &str, body: Value| {
+            let mut request = signed_body_request(method, path, query, key, USER_SECRET, Bytes::from(body.to_string()));
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            answer(edge.clone(), request)
+        };
+        let patch = |key, body| submit(key, Method::PATCH, SETTINGS, "updateMask=objectLock", body);
+        let unlocked = v5_json(read().await, StatusCode::OK);
+        let mut update = json!({
+            "name":"buckets/settings-test/settings", "etag":unlocked["sections"]["objectLock"]["etag"],
+            "objectLock":{"enabled":true,"defaultRetention":{"mode":"GOVERNANCE","days":7}}
+        });
+        assert_eq!(unlocked["sections"]["objectLock"]["state"], "NOT_CONFIGURED");
+        let rejected = v5_json(patch(WRITER, update.clone()).await, StatusCode::CONFLICT);
+        assert_eq!(rejected["error"]["status"], "FAILED_PRECONDITION");
+        assert_eq!(rejected["error"]["details"][0]["reason"], "OBJECT_LOCK_PRECONDITION");
+        assert_eq!(v5_json(read().await, StatusCode::OK), unlocked);
+
+        for (file, document) in [
+            (
+                BUCKET_VERSIONING_CONFIG,
+                "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+            ),
+            (
+                OBJECT_LOCK_CONFIG,
+                "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>",
+            ),
+        ] {
+            env.ecstore
+                .update_bucket_metadata_config(BUCKET, file, document.as_bytes().to_vec())
+                .await
+                .unwrap();
+        }
+        let locked = v5_json(read().await, StatusCode::OK);
+        update["etag"] = locked["sections"]["objectLock"]["etag"].clone();
+        let mut disable = update.clone();
+        disable["objectLock"]["enabled"] = json!(false);
+        v5_json(patch(WRITER, disable).await, StatusCode::BAD_REQUEST);
+        let mut ambiguous = update.clone();
+        ambiguous["objectLock"]["defaultRetention"]["years"] = json!(1);
+        v5_json(patch(WRITER, ambiguous).await, StatusCode::BAD_REQUEST);
+        v5_json(patch(READER, update.clone()).await, StatusCode::FORBIDDEN);
+        let receipt = v5_json(patch(WRITER, update.clone()).await, StatusCode::OK);
+        assert_eq!(receipt["sections"], json!({"objectLock":{"state":"PERMISSION_DENIED"}}));
+        assert!(receipt.get("objectLock").is_none());
+        v5_json(patch(WRITER, update.clone()).await, StatusCode::CONFLICT);
+
+        let current = v5_json(read().await, StatusCode::OK);
+        assert_eq!(current["objectLock"], update["objectLock"]);
+        let legacy = answer(
+            edge.clone(),
+            signed("/settings-test", "object-lock=", AUTHORITY, READER, USER_SECRET, Signed::Header),
+        )
+        .await;
+        assert_eq!(legacy.0, StatusCode::OK);
+        assert!(std::str::from_utf8(&legacy.2).unwrap().contains("<Days>7</Days>"));
+        let etag = current["sections"]["objectLock"]["etag"].clone();
+        let clear = json!({"section":"objectLock", "etag":etag});
+        v5_json(submit(WRITER, Method::POST, CLEAR, "", clear).await, StatusCode::BAD_REQUEST);
+        assert_eq!(v5_json(read().await, StatusCode::OK), current);
+
+        update["etag"] = etag;
+        update["objectLock"] = json!({"enabled":true});
+        v5_json(patch(WRITER, update).await, StatusCode::OK);
+        assert_eq!(v5_json(read().await, StatusCode::OK)["objectLock"], json!({"enabled":true}));
+        let versioning = answer(
+            edge.clone(),
+            signed(SETTINGS, "sections=versioning", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header),
+        )
+        .await;
+        assert_eq!(v5_json(versioning, StatusCode::OK)["versioning"], "ENABLED");
+    });
+}

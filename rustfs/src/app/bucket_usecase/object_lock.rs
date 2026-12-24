@@ -108,6 +108,80 @@ pub(crate) fn validate_object_lock_configuration_input(input_cfg: &ObjectLockCon
     Ok(())
 }
 
+pub(crate) async fn replace_bucket_object_lock_retention(
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    snapshot: &metadata_sys::BucketSettingsSnapshot,
+    config: &ObjectLockConfiguration,
+) -> S3Result<time::OffsetDateTime> {
+    validate_object_lock_configuration_input(config)?;
+    let (updated, xml) = snapshot
+        .replace_object_lock_retention(config)
+        .await
+        .map_err(|error| match error {
+            StorageError::ConfigNotFound => {
+                let mut error = S3Error::new(S3ErrorCode::Custom("ObjectLockPrecondition".into()));
+                error.set_status_code(StatusCode::CONFLICT);
+                error
+            }
+            StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => {
+                let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
+                error.set_status_code(StatusCode::CONFLICT);
+                error
+            }
+            _ => s3_error!(ServiceUnavailable, "Object Lock update could not be confirmed"),
+        })?;
+    let context = envelope.server_context().and_then(|context| context.installed_app_context());
+    publish_object_lock_configuration(bucket, xml, updated, context.as_deref())
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable, "Object Lock update could not be confirmed"))?;
+    Ok(updated)
+}
+
+async fn publish_object_lock_configuration(
+    bucket: &str,
+    object_lock_config: String,
+    updated_at: time::OffsetDateTime,
+    context: Option<&AppContext>,
+) -> S3Result<()> {
+    let peer_reload = match current_notification_system_for_context(context) {
+        Some(notification_sys) => notification_sys.load_bucket_metadata(bucket).await,
+        None => Ok(()),
+    };
+    #[cfg(test)]
+    let peer_reload = peer_reload.and(tests::peer_reload_outcome(bucket).await);
+    propagate_object_lock_peer_reload(peer_reload)?;
+
+    let site_result = site_replication_bucket_meta_hook(SRBucketMeta {
+        bucket: bucket.to_owned(),
+        r#type: "object-lock-config".to_owned(),
+        object_lock_config: Some(object_lock_config),
+        updated_at: Some(updated_at),
+        api_version: Some(SITE_REPL_API_VERSION.to_owned()),
+        ..Default::default()
+    })
+    .await;
+    #[cfg(test)]
+    let site_result = site_result.and_then(|()| tests::site_hook_outcome());
+    if let Err(err) = site_result {
+        warn!(
+            component = LOG_COMPONENT_APP,
+            subsystem = LOG_SUBSYSTEM_OBJECT_LOCK,
+            event = "put_object_lock_configuration",
+            bucket = %bucket,
+            result = "site_replication_hook_failed",
+            error = ?err,
+            "storage object lock state"
+        );
+    }
+
+    rustfs_scanner::record_dirty_usage_bucket_from_producer(
+        bucket,
+        rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
+    );
+    Ok(())
+}
+
 impl DefaultBucketUsecase {
     /// Persists the lock configuration, then enables versioning under the same authorization.
     ///
@@ -187,42 +261,7 @@ impl DefaultBucketUsecase {
                     .map_err(ApiError::from)?;
             }
 
-            let peer_reload = match current_notification_system_for_context(self.context.as_deref()) {
-                Some(notification_sys) => notification_sys.load_bucket_metadata(bucket).await,
-                None => Ok(()),
-            };
-            #[cfg(test)]
-            let peer_reload = peer_reload.and(tests::peer_reload_outcome(bucket).await);
-            propagate_object_lock_peer_reload(peer_reload)?;
-
-            let site_result = site_replication_bucket_meta_hook(SRBucketMeta {
-                bucket: bucket.to_owned(),
-                r#type: "object-lock-config".to_owned(),
-                object_lock_config: Some(object_lock_config),
-                updated_at: Some(updated_at),
-                api_version: Some(SITE_REPL_API_VERSION.to_owned()),
-                ..Default::default()
-            })
-            .await;
-            #[cfg(test)]
-            let site_result = site_result.and_then(|()| tests::site_hook_outcome());
-            if let Err(err) = site_result {
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_OBJECT_LOCK,
-                    event = "put_object_lock_configuration",
-                    bucket = %bucket,
-                    result = "site_replication_hook_failed",
-                    error = ?err,
-                    "storage object lock state"
-                );
-            }
-
-            rustfs_scanner::record_dirty_usage_bucket_from_producer(
-                bucket,
-                rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-            );
-            Ok(())
+            publish_object_lock_configuration(bucket, object_lock_config, updated_at, self.context.as_deref()).await
         }
         .boxed()
     }

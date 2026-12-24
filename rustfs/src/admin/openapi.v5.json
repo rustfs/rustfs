@@ -1242,10 +1242,10 @@
       },
       "patch": {
         "operationId": "UpdateBucketSettings",
-        "description": "Replaces one complete, nonempty settings section selected by updateMask. Tags require s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. CORS requires s3:PutBucketCors and the current cors etag. Default encryption requires s3:PutBucketEncryption and the current encryption etag. Policy requires s3:PutBucketPolicy, the current policy etag and the current bindingEtag for KV buckets. Policy follows S3 validation and public access block rules. The response includes only the selected section and checks its read permission independently.",
+        "description": "Replaces one settings section selected by updateMask. Tags require s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. CORS requires s3:PutBucketCors and the current cors etag. Default encryption requires s3:PutBucketEncryption and the current encryption etag. Policy requires s3:PutBucketPolicy, the current policy etag and the current bindingEtag for KV buckets. Policy follows S3 validation and public access block rules. Object Lock requires s3:PutBucketObjectLockConfiguration, the current objectLock etag, and already enabled Object Lock and full versioning. Omitting defaultRetention removes the bucket default while Object Lock remains enabled. The response includes only the selected section and checks its read permission independently.",
         "parameters": [
           { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
-          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["tags", "cors", "encryption", "policy"] } }
+          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["tags", "cors", "encryption", "policy", "objectLock"] } }
         ],
         "requestBody": {
           "required": true,
@@ -1357,7 +1357,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify support for conditional replace and clear of their respective sections. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -2978,7 +2978,8 @@
           { "$ref": "#/components/schemas/UpdateBucketTagsSettingsRequest" },
           { "$ref": "#/components/schemas/UpdateBucketCorsSettingsRequest" },
           { "$ref": "#/components/schemas/UpdateBucketEncryptionSettingsRequest" },
-          { "$ref": "#/components/schemas/UpdateBucketPolicySettingsRequest" }
+          { "$ref": "#/components/schemas/UpdateBucketPolicySettingsRequest" },
+          { "$ref": "#/components/schemas/UpdateBucketObjectLockSettingsRequest" }
         ]
       },
       "UpdateBucketTagsSettingsRequest": {
@@ -3021,6 +3022,16 @@
           "etag": { "$ref": "#/components/schemas/Etag" },
           "bindingEtag": { "$ref": "#/components/schemas/Etag" },
           "policy": { "type": "object", "additionalProperties": true }
+        }
+      },
+      "UpdateBucketObjectLockSettingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "etag", "objectLock"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^buckets/[^/]+/settings$" },
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "objectLock": { "$ref": "#/components/schemas/BucketSettingsObjectLock" }
         }
       },
       "ClearBucketSettingRequest": {
@@ -3143,11 +3154,11 @@
         }
       },
       "BucketSettingsObjectLock": {
-        "type": "object", "required": ["enabled"],
+        "type": "object", "required": ["enabled"], "additionalProperties": false,
         "properties": {
           "enabled": { "type": "boolean", "const": true },
           "defaultRetention": {
-            "type": "object", "required": ["mode"],
+            "type": "object", "required": ["mode"], "additionalProperties": false,
             "properties": {
               "mode": { "type": "string", "enum": ["GOVERNANCE", "COMPLIANCE"] },
               "days": { "type": "integer", "minimum": 1, "maximum": 36500 },

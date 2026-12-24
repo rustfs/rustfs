@@ -354,7 +354,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
                 "CLUSTER_SECTIONS",
                 "BUCKET_SETTINGS_CORS_WRITE",
                 "BUCKET_SETTINGS_ENCRYPTION_WRITE",
-                "BUCKET_SETTINGS_POLICY_WRITE"
+                "BUCKET_SETTINGS_POLICY_WRITE",
+                "BUCKET_SETTINGS_OBJECT_LOCK_WRITE"
             ])
         );
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({

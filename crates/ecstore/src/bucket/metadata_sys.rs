@@ -2772,6 +2772,42 @@ impl BucketSettingsSnapshot {
         .await
     }
 
+    /// Replaces the default retention of a bucket with active Object Lock and versioning.
+    /// # Errors
+    /// Returns `ConfigNotFound` if the bucket does not support this edit, `PreconditionFailed`
+    /// if the authorized snapshot changed, or a storage error if the write cannot be confirmed.
+    pub async fn replace_object_lock_retention(&self, config: &ObjectLockConfiguration) -> Result<(OffsetDateTime, String)> {
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let versioning = versioning_from_metadata_xml(row)?;
+        if row.engine_config().is_some()
+            || self.object_lock()?.is_none()
+            || !versioning.is_some_and(|versioning| {
+                versioning.status.as_deref() == Some("Enabled")
+                    && !versioning.exclude_folders.unwrap_or(false)
+                    && versioning.excluded_prefixes.as_ref().is_none_or(Vec::is_empty)
+            })
+        {
+            return Err(Error::ConfigNotFound);
+        }
+        validate_authoritative_object_lock_config(config)?;
+        let data = super::utils::serialize(config).map_err(Error::other)?;
+        let xml = std::str::from_utf8(&data).map_err(Error::other)?.to_owned();
+        let updated = self
+            .replace_config(super::metadata::OBJECT_LOCK_CONFIG, |current, expected| {
+                if current.object_lock_config_updated_at != expected.object_lock_config_updated_at
+                    || current.object_lock_config_xml != expected.object_lock_config_xml
+                    || current.lock_enabled != expected.lock_enabled
+                    || current.versioning_config_xml != expected.versioning_config_xml
+                    || current.tagging_config_xml != expected.tagging_config_xml
+                {
+                    return Err(Error::PreconditionFailed);
+                }
+                Ok(data)
+            })
+            .await?;
+        Ok((updated, xml))
+    }
+
     async fn replace_config<F>(&self, config_file: &str, prepare: F) -> Result<OffsetDateTime>
     where
         F: FnOnce(&BucketMetadata, &BucketMetadata) -> Result<Vec<u8>> + Send,
@@ -2847,16 +2883,24 @@ pub struct BucketListingSnapshot {
     pub versioning: Result<Option<VersioningConfiguration>>,
 }
 
+fn versioning_from_metadata_xml(metadata: &BucketMetadata) -> Result<Option<VersioningConfiguration>> {
+    // Admission reads retain the raw versioning XML without decoding it.
+    let raw = &metadata.versioning_config_xml;
+    (!raw.is_empty())
+        .then(|| super::utils::deserialize(raw))
+        .transpose()
+        .map_err(|_| unreadable_config_error(&metadata.name, super::metadata::BUCKET_VERSIONING_CONFIG, raw.len()))
+}
+
 fn listing_snapshot(metadata: &BucketMetadata, include_versioning: bool) -> Result<BucketListingSnapshot> {
     if !metadata.bucket_incarnation_sidecar || metadata.bucket_incarnation_id.is_nil() || metadata.engine_config().is_some() {
         return Err(Error::PreconditionFailed);
     }
-    // Admission reads retain the raw versioning XML without decoding it.
-    let raw = &metadata.versioning_config_xml;
-    let versioning = (include_versioning && !raw.is_empty())
-        .then(|| super::utils::deserialize::<VersioningConfiguration>(raw))
-        .transpose()
-        .map_err(|_| unreadable_config_error(&metadata.name, super::metadata::BUCKET_VERSIONING_CONFIG, raw.len()));
+    let versioning = if include_versioning {
+        versioning_from_metadata_xml(metadata)
+    } else {
+        Ok(None)
+    };
     Ok(BucketListingSnapshot {
         bucket_incarnation: metadata.bucket_incarnation_id,
         versioning,
@@ -6314,6 +6358,40 @@ mod tests {
         let current = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
         assert!(current.blocks_public_policy().unwrap());
         assert!(current.metadata().unwrap().policy_config_json.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_object_lock_retention_snapshot_rejects_changed_versioning() {
+        use crate::bucket::metadata::{BUCKET_VERSIONING_CONFIG, OBJECT_LOCK_CONFIG};
+
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-object-lock";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let original = b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, OBJECT_LOCK_CONFIG, original.to_vec())
+            .await
+            .unwrap();
+        let before = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, before.to_vec())
+            .await
+            .unwrap();
+        let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let after = b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, after.to_vec())
+            .await
+            .unwrap();
+
+        let config = super::super::utils::deserialize(original).unwrap();
+        let stale_write = snapshot.replace_object_lock_retention(&config).await;
+        assert!(matches!(stale_write, Err(Error::PreconditionFailed)), "{stale_write:?}");
+        let current = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert_eq!(current.metadata().unwrap().object_lock_config_xml.as_slice(), original.as_slice());
+        assert!(matches!(current.replace_object_lock_retention(&config).await, Err(Error::ConfigNotFound)));
     }
 
     #[tokio::test]
