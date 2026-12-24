@@ -18,6 +18,7 @@ pub mod bandwidth;
 pub mod bucket_target_sys;
 pub mod config_parse_mode;
 pub mod durability;
+pub(crate) mod endpoint_upload_slots;
 pub mod error;
 pub mod etag;
 pub mod lifecycle;

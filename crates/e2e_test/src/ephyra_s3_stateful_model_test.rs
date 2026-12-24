@@ -323,7 +323,7 @@ mod tests {
 
     #[tokio::test]
     async fn ephyra_protocol_boundaries_zero_byte_range_ssec_mpu_checksum_and_folded_list() -> TestResult {
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_https().await?;
         env.start_rustfs_server(Vec::new()).await?;
         let s3 = env.create_s3_client();
         let bucket = "ephyra-boundary-suite";

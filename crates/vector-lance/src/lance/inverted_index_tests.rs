@@ -170,7 +170,7 @@ async fn inverted_index_shared_analyzer_parity_all_languages_cjk_arrays_and_bm25
                 json!({
                     "raw": "alpha",
                     "private": "the lazy dog and bright fox",
-                    "lang_de": "Ein Haus am Baum",
+                    "lang_de": "Das Haus am Baum",
                     "lang_es": "Un gato corre",
                     "lang_fr": "Un jardin fleuri",
                     "lang_it": "Un giardino verde",
@@ -612,6 +612,77 @@ async fn inverted_index_fragment_coverage_across_put_overwrite_delete_compaction
         let report = compacted_snap.verify_inverted_index_against_ground_truth().await.unwrap();
         assert_eq!(report.field_stats["title"].covered_fragments, 1);
         assert_eq!(report.verified_artifacts, 2);
+
+        // Compare indexed BM25 results directly against metered source records after compaction.
+        let metered_budget = Arc::new(crate::lance::ListVectorsMemoryBudget::default());
+        let mut metered_stream = compacted_snap
+            .list_metered_stream(
+                0,
+                std::num::NonZeroU8::new(1).unwrap(),
+                VectorProjection {
+                    data: true,
+                    metadata: true,
+                },
+                None,
+                Some(metered_budget),
+            )
+            .await
+            .unwrap();
+        let mut metered_records = BTreeMap::new();
+        let mut total_processed_bytes = 0_usize;
+        let mut total_decoded_bytes = 0_usize;
+        while let Some(batch) = futures::TryStreamExt::try_next(&mut metered_stream).await.unwrap() {
+            for row in 0..batch.len() {
+                total_processed_bytes += batch.row_processed_bytes(row).unwrap();
+            }
+            for rec in batch.decode_all().unwrap() {
+                total_decoded_bytes += crate::lance::estimate_decoded_vector_bytes(
+                    std::mem::size_of::<crate::lance::ProjectedVector>(),
+                    &rec.key,
+                    rec.data.as_deref(),
+                    rec.metadata.as_ref(),
+                );
+                metered_records.insert(rec.key.clone(), rec);
+            }
+        }
+        assert!(total_processed_bytes > 0 && total_decoded_bytes > 0);
+        assert_eq!(
+            metered_records.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["f1-a", "f1-b", "f2-a", "f2-c", "f3-a"]
+        );
+        assert_eq!(metered_records["f1-a"].metadata.as_ref().unwrap()["title"], json!("terra"));
+
+        let compacted_inverted = compacted_snap.read_inverted_index().await.unwrap().unwrap();
+        let top_k = NonZeroUsize::new(10).unwrap();
+        for (query, expected_keys) in [
+            (vec![("title", "terra")], vec!["f1-a"]),
+            (vec![("title", "earth")], vec![]),
+            (vec![("title", "saturn")], vec![]),
+            (vec![("title", "mercury")], vec![]),
+            (vec![("title", "neptune")], vec!["f3-a"]),
+            (vec![("private", "oceans")], vec!["f1-a"]),
+        ] {
+            let source_matches = compacted_snap.text_matches(&query, top_k, None).await.unwrap();
+            let scored = compacted_inverted.score_bm25_rows(&query, top_k).unwrap();
+            let row_ids: Vec<u64> = scored.iter().map(|s| s.row_id).collect();
+            let hydrated = compacted_snap
+                .take_rows(
+                    &row_ids,
+                    VectorProjection {
+                        data: false,
+                        metadata: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let keys_by_row: BTreeMap<u64, String> = row_ids.into_iter().zip(hydrated.into_iter().map(|r| r.key)).collect();
+            let indexed_matches = rank_inverted_matches_with_keys(scored, &keys_by_row, top_k).unwrap();
+            assert_eq!(indexed_matches, source_matches, "post-compaction query {query:?}");
+            assert_eq!(indexed_matches.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), expected_keys);
+            for m in &indexed_matches {
+                assert!(metered_records.contains_key(&m.key));
+            }
+        }
 
         // Verify GC reference closure for the compacted manifest root alone (`collect_history_references` on latest version)
         // includes the live `.rfts` files and excludes superseded pre-compaction `.rfts` files.

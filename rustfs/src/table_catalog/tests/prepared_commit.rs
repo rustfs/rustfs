@@ -443,6 +443,9 @@ impl TableCatalogObjectBackend for VectorDeleteProbeBackend {
     async fn revalidate_bucket_handle(&self, bucket: &BucketHandle) -> TableCatalogStoreResult<()> {
         self.inner.revalidate_bucket_handle(bucket).await
     }
+    async fn set_vector_bucket_retiring_state(&self, bucket: &BucketHandle, retiring: bool) -> TableCatalogStoreResult<()> {
+        self.inner.set_vector_bucket_retiring_state(bucket, retiring).await
+    }
     async fn reuse_bucket_lifecycle_read(
         &self,
         bucket: &BucketHandle,

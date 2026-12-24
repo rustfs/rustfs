@@ -158,21 +158,25 @@ fn normalize_delete_objects_version_id(
 }
 
 fn parse_delete_objects_condition(object: &DeleteBatchEntry) -> Result<Option<DeleteObjectCondition>, DeleteBatchError> {
-    let Some(etag) = object.e_tag.as_ref() else {
+    if object.e_tag.is_none() && object.last_modified_time.is_none() && object.size.is_none() {
         return Ok(None);
-    };
+    }
     let (code, message) = if object.version_id.is_some() {
         (
             S3ErrorCode::InvalidRequest,
-            "An ETag condition cannot be combined with an explicit VersionId".to_string(),
+            "Conditional delete parameters cannot be combined with an explicit VersionId".to_string(),
         )
-    } else if !etag.weak {
-        match DeleteObjectCondition::parse(&etag.value) {
-            Ok(condition) => return Ok(Some(condition)),
+    } else if object.e_tag.as_ref().is_some_and(|etag| etag.weak) {
+        (S3ErrorCode::InvalidArgument, "A delete ETag condition must use a strong ETag".to_string())
+    } else {
+        match DeleteObjectCondition::from_parts(
+            object.e_tag.as_ref().map(|etag| etag.value.as_str()),
+            object.last_modified_time.map(|(secs, _nanos)| secs),
+            object.size,
+        ) {
+            Ok(condition) => return Ok(condition),
             Err(error) => (S3ErrorCode::InvalidArgument, error.to_string()),
         }
-    } else {
-        (S3ErrorCode::InvalidArgument, "A delete ETag condition must use a strong ETag".to_string())
     };
     Err(DeleteBatchError {
         code: Some(code.as_str().to_string()),
@@ -766,7 +770,6 @@ impl DefaultObjectUsecase {
             let helper =
                 OperationHelper::from_view(&view, EventName::ObjectRemovedDelete, S3Operation::DeleteObjects).suppress_event();
             let request_context = helper.request_context_or_from_view(&view);
-            // Both edges carry LastModifiedTime and Size. The batch engine only evaluates ETag.
             let DeleteBatchInput { bucket, objects, quiet } = input;
 
             if objects.is_empty() || objects.len() > 1000 {
@@ -1296,7 +1299,7 @@ impl DefaultObjectUsecase {
                 })
                 .collect::<Vec<_>>();
             let notify_bucket = bucket.clone();
-            spawn_background_with_context(Some(request_context), async move {
+            spawn_delivery_with_context(Some(request_context), async move {
                 let _activity_guard = DeleteTailActivityGuard::new(DeleteTailStage::Notify);
                 for res in delete_results {
                     if !res.emit_side_effects {

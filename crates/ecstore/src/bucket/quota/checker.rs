@@ -193,7 +193,11 @@ impl QuotaChecker {
         let quota_limit = match quota_config.quota {
             None => {
                 let current_usage = if force_usage_calculation {
-                    Some(self.get_real_time_usage(bucket).await?)
+                    match self.get_real_time_usage(bucket).await {
+                        Ok(usage) => Some(usage),
+                        Err(QuotaError::UsageUnavailable { .. }) => Self::report_usage(bucket, None),
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     None // Skip expensive usage calculation when no quota and not forced for performance
                 };
@@ -212,9 +216,20 @@ impl QuotaChecker {
         // A durable quota is admitted by the reservation ledger at commit, so
         // scanner usage is reporting input here: an unavailable lookup is
         // reported as absent instead of failing the write (rustfs/backlog#2904).
+        // When usage calculation is explicitly requested (e.g. admin quota
+        // checks), prefer the durable reservation ledger's accounted usage over
+        // scanner state before falling back.
         // The snapshot protocol still admits from this value and fails closed.
         let current_usage = if uses_durable_reservations {
-            Self::report_usage(bucket, get_bucket_usage_memory(bucket).await)
+            let usage = if force_usage_calculation {
+                match self.get_durable_accounted_usage(bucket).await {
+                    Some(accounted) => Some(accounted),
+                    None => get_bucket_usage_memory(bucket).await,
+                }
+            } else {
+                get_bucket_usage_memory(bucket).await
+            };
+            Self::report_usage(bucket, usage)
         } else {
             Some(self.get_real_time_usage(bucket).await?)
         };
@@ -600,9 +615,15 @@ impl QuotaChecker {
     }
 
     pub async fn bucket_exists(&self, bucket: &str) -> bool {
-        async move { self.metadata_sys.read().await.get(bucket).await.is_ok() }
-            .boxed()
-            .await
+        async move {
+            let sys = self.metadata_sys.read().await.clone();
+            if sys.get_config(bucket).await.is_err() {
+                return false;
+            }
+            !sys.is_missing_bucket(bucket).await
+        }
+        .boxed()
+        .await
     }
 
     /// Usage for a caller that fails closed without it. In a distributed
@@ -1571,5 +1592,99 @@ mod tests {
 
         assert!(!legacy.check_operation_allowed(4, 2));
         assert!(durable.uses_durable_reservations());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_exists_lazily_loads_uncached_bucket_and_rejects_missing_bucket() {
+        let (_dirs, store, _sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let bucket = format!("quota-lazy-exists-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(
+            &store,
+            &bucket,
+            serde_json::to_vec(&BucketQuota::new_sharded(4096)).expect("encode quota"),
+        )
+        .await;
+
+        // Model an uncached >=16-node peer whose metadata_map has never cached `bucket`.
+        let peer_sys = Arc::new(RwLock::new(BucketMetadataSys::new(Arc::clone(&store))));
+        let checker = QuotaChecker::new(Arc::clone(&peer_sys));
+
+        assert!(
+            checker.bucket_exists(&bucket).await,
+            "bucket_exists must lazily load uncached buckets instead of returning false 404"
+        );
+        let (quota, _) = checker
+            .get_quota_stats(&bucket)
+            .await
+            .expect("GetBucketQuota on an uncached peer must succeed after lazy load");
+        assert_eq!(quota.quota, Some(4096));
+
+        let missing = format!("quota-lazy-missing-{}", Uuid::new_v4().simple());
+        assert!(!checker.bucket_exists(&missing).await);
+        assert!(matches!(checker.get_quota_stats(&missing).await, Err(QuotaError::ConfigNotFound { .. })));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn check_quota_with_usage_reporting_degrades_unlimited_unavailable_and_prefers_durable_accounted_usage() {
+        use crate::object_api::{ObjectOptions, PutObjReader};
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::storage_api_contracts::object::ObjectIO as _;
+
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let checker = QuotaChecker::new(Arc::clone(&sys));
+
+        // 1. Unlimited bucket with unavailable scanner usage must degrade cleanly when force_usage_calculation is true.
+        let unlimited = format!("quota-unlimited-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&unlimited, &MakeBucketOptions::default())
+            .await
+            .expect("create unlimited bucket");
+        crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+
+        let unlimited_check = checker
+            .check_quota_with_usage_reporting(&unlimited, QuotaOperation::PutObject, 256, true)
+            .await
+            .expect("unlimited bucket reporting must degrade UsageUnavailable cleanly to None");
+        assert!(unlimited_check.allowed);
+        assert_eq!(unlimited_check.current_usage, None);
+        assert_eq!(unlimited_check.quota_limit, None);
+
+        // 2. Durable quota bucket with forced usage calculation must prefer durable accounted usage over absent scanner usage.
+        let durable = format!("quota-durable-report-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(
+            &store,
+            &durable,
+            serde_json::to_vec(&BucketQuota::new_sharded(4096)).expect("encode sharded quota"),
+        )
+        .await;
+        let mut payload = PutObjReader::from_vec(vec![0x5a; 1024]);
+        store
+            .put_object(&durable, "written", &mut payload, &ObjectOptions::default())
+            .await
+            .expect("write 1024 bytes through durable reservation ledger");
+        crate::data_usage::prepare_bucket_usage_for_namespace_change(&durable, None)
+            .await
+            .expect("clear memory usage cache");
+        crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+
+        let over_limit = checker
+            .check_quota_with_usage_reporting(&durable, QuotaOperation::PutObject, 3500, true)
+            .await
+            .expect("forced usage report should succeed from durable ledger");
+        assert_eq!(over_limit.current_usage, Some(1024));
+        assert!(!over_limit.allowed, "1024 + 3500 exceeds 4096 limit");
+        assert_eq!(over_limit.remaining, Some(0));
+
+        let within_limit = checker
+            .check_quota_with_usage_reporting(&durable, QuotaOperation::PutObject, 500, true)
+            .await
+            .expect("forced usage report within limit should succeed");
+        assert_eq!(within_limit.current_usage, Some(1024));
+        assert!(within_limit.allowed);
+        assert_eq!(within_limit.remaining, Some(4096 - 1024 - 500));
     }
 }

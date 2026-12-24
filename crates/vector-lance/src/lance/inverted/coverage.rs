@@ -261,7 +261,6 @@ impl InvertedIndexManifest {
         self.artifacts.get(idx)
     }
 
-    /// Return all artifacts for `field_name` in ascending `fragment_id` order.
     /// Return all artifact references for `field_name` in ascending `fragment_id` order.
     pub fn artifacts_for_field(&self, field_name: &str) -> Vec<&InvertedArtifactRef> {
         self.artifacts.iter().filter(|art| art.field_name == field_name).collect()

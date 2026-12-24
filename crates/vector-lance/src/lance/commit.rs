@@ -234,6 +234,7 @@ pub struct LanceNumericProofCache {
     snapshot_owner: OnceLock<uuid::Uuid>,
     session_caches: std::sync::OnceLock<SharedSessionCaches>,
     spill_store: std::sync::OnceLock<Arc<EncryptedSpillStore>>,
+    list_vectors_budget: std::sync::OnceLock<Arc<super::ListVectorsMemoryBudget>>,
 }
 
 impl Drop for LanceNumericProofCache {
@@ -245,6 +246,13 @@ impl Drop for LanceNumericProofCache {
 }
 
 impl LanceNumericProofCache {
+    pub fn list_vectors_budget(&self) -> Arc<super::ListVectorsMemoryBudget> {
+        Arc::clone(
+            self.list_vectors_budget
+                .get_or_init(|| Arc::new(super::ListVectorsMemoryBudget::default())),
+        )
+    }
+
     fn get_entry(&self, key: &[u8; 32]) -> Result<Option<Option<usize>>, LanceManifestError> {
         let mut cache = self.entries.lock().map_err(|_| LanceManifestError::ReferenceMismatch {
             reason: "numeric proof cache is unavailable",
@@ -1241,6 +1249,7 @@ pub struct DatasetSnapshot<B: TableCatalogObjectBackend> {
 }
 
 type LanceBatchStream = BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>;
+type LanceMeteredBatchStream = BoxStream<'static, Result<dataset::MeteredVectorBatch, DatasetError>>;
 
 impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
     pub fn info(&self) -> &CommittedManifestInfo {
@@ -1285,6 +1294,27 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
             self.owner.check_guard()?;
             let owner = self.owner.clone();
             let stream = dataset::list_stream(&self.dataset, offset, stride, projection).await?;
+            Ok(stream
+                .map(move |batch| {
+                    owner.check_guard()?;
+                    batch
+                })
+                .boxed())
+        })
+    }
+
+    pub fn list_metered_stream<'a>(
+        &'a self,
+        offset: u64,
+        stride: NonZeroU8,
+        projection: VectorProjection,
+        max_rows: Option<std::num::NonZeroUsize>,
+        budget: Option<Arc<super::ListVectorsMemoryBudget>>,
+    ) -> BoxFuture<'a, Result<LanceMeteredBatchStream, DatasetError>> {
+        Box::pin(async move {
+            self.owner.check_guard()?;
+            let owner = self.owner.clone();
+            let stream = dataset::list_metered_stream(&self.dataset, offset, stride, projection, max_rows, budget).await?;
             Ok(stream
                 .map(move |batch| {
                     owner.check_guard()?;

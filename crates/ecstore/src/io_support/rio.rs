@@ -179,9 +179,10 @@ impl WritePlan {
         let delegate_inner_etag = self.compression.is_none() && reader.is_etag_reader();
         let encrypted = self.encryption.is_some();
         let s3_content_etag = self.encryption.is_some_and(|enc| enc.s3_content_etag);
-        if s3_content_etag {
-            // The incoming hash may be disabled or use a bucket-specific algorithm.
-            // Hash the original stream so every SSE-S3 write has the same MD5 contract.
+        // The incoming hash may be disabled or use a bucket-specific algorithm.
+        // Hash the original stream so every SSE-S3 write has the same MD5 contract,
+        // unless the incoming reader already yields the plaintext MD5.
+        if s3_content_etag && !reader.is_content_md5_reader() {
             reader = HashReader::from_reader(
                 rustfs_rio::EtagReader::new(reader, None),
                 HashReader::SIZE_PRESERVE_LAYER,
@@ -283,6 +284,74 @@ mod tests {
                 assert!(!reader.encrypted_etag, "a plaintext MD5 cannot attest an opaque ETag");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sse_s3_content_etag_stays_md5_when_the_bucket_etag_is_xxh3() {
+        let data: &[u8] = b"xxh3 bucket, md5 object";
+        let size = i64::try_from(data.len()).expect("test data size");
+        let md5 = plaintext_md5(data).await;
+        for compress in [false, true] {
+            let source = HashReader::from_stream_with_etag(
+                Cursor::new(data),
+                size,
+                size,
+                None,
+                None,
+                false,
+                rustfs_rio::EtagAlgorithm::Xxh3,
+            )
+            .expect("xxh3 reader");
+            let mut plan =
+                WritePlan::new().with_encryption(WriteEncryption::singlepart([1; 32], [2; 12]).for_sse_type(SSEType::SseS3));
+            if compress {
+                plan = plan.with_compression(CompressionAlgorithm::default());
+            }
+            let mut reader = plan.apply(source, size).expect("apply write plan");
+            reader.read_to_end(&mut Vec::new()).await.expect("drain stored object");
+            assert_eq!(reader.try_resolve_etag().as_ref(), Some(&md5), "compression = {compress}");
+            assert!(!reader.encrypted_etag, "a plaintext MD5 cannot attest an opaque ETag");
+        }
+    }
+
+    /// The MD5 of `data`, as the ETag a plaintext reader of these bytes yields.
+    async fn plaintext_md5(data: &'static [u8]) -> String {
+        let size = i64::try_from(data.len()).expect("test data size");
+        let mut control = HashReader::from_stream(Cursor::new(data), size, size, None, None, false).expect("control reader");
+        control.read_to_end(&mut Vec::new()).await.expect("read control");
+        control.try_resolve_etag().expect("control MD5")
+    }
+
+    #[tokio::test]
+    async fn sse_s3_content_etag_keeps_the_client_content_md5_check() {
+        let data: &[u8] = b"client supplied md5";
+        let size = i64::try_from(data.len()).expect("test data size");
+        let md5 = plaintext_md5(data).await;
+        let plan = WritePlan::new().with_encryption(WriteEncryption::singlepart([1; 32], [2; 12]).for_sse_type(SSEType::SseS3));
+
+        let matching =
+            HashReader::from_stream(Cursor::new(data), size, size, Some(md5.clone()), None, false).expect("reader with MD5");
+        let mut reader = plan.clone().apply(matching, size).expect("apply write plan");
+        reader
+            .read_to_end(&mut Vec::new())
+            .await
+            .expect("matching Content-MD5 is accepted");
+        assert_eq!(reader.try_resolve_etag().as_ref(), Some(&md5));
+
+        let wrong = HashReader::from_stream(
+            Cursor::new(data),
+            size,
+            size,
+            Some("00000000000000000000000000000000".to_owned()),
+            None,
+            false,
+        )
+        .expect("reader with wrong MD5");
+        let mut reader = plan.apply(wrong, size).expect("apply write plan");
+        assert!(
+            reader.read_to_end(&mut Vec::new()).await.is_err(),
+            "a mismatching Content-MD5 must fail the write"
+        );
     }
 
     #[tokio::test]

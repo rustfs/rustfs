@@ -427,6 +427,16 @@ pub trait KmsBackend: Send + Sync {
     /// Decrypt data
     async fn decrypt(&self, request: DecryptRequest) -> Result<DecryptResponse>;
 
+    /// Try to reopen a cached Bucket Key for writing, with a short deadline and no retries.
+    /// This is optional and must not replace the normal write authorization or object read path.
+    ///
+    /// # Errors
+    /// Returns an error if reopening is unsupported or the key cannot be opened within the deadline.
+    #[cfg(feature = "vault")]
+    async fn reopen_bucket_key(&self, _request: DecryptRequest) -> Result<Vec<u8>> {
+        Err(KmsError::unsupported_capability("backend without Bucket Key reuse", "reopen_bucket_key"))
+    }
+
     /// Generate a data key
     async fn generate_data_key(&self, request: GenerateDataKeyRequest) -> Result<GenerateDataKeyResponse>;
 

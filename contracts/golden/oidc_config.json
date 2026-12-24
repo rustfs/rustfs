@@ -1,0 +1,39 @@
+{
+  "providers": [
+    {
+      "allowed_groups": [
+        "ops-admins",
+        "storage-sre"
+      ],
+      "allowed_groups_claim": "groups_direct",
+      "claim_name": "groups",
+      "claim_prefix": "rustfs-",
+      "client_id": "rustfs-console",
+      "client_secret_configured": true,
+      "config_url": "https://idp.example.com/realms/rustfs/.well-known/openid-configuration",
+      "display_name": "Corporate SSO",
+      "editable": true,
+      "email_claim": "email",
+      "enabled": true,
+      "groups_claim": "groups",
+      "hide_from_ui": true,
+      "issuer": "https://idp.example.com/realms/rustfs",
+      "other_audiences": [
+        "rustfs-admin-api"
+      ],
+      "provider_id": "corp_sso",
+      "redirect_uri": null,
+      "redirect_uri_dynamic": true,
+      "role_policy": "readwrite",
+      "roles_claim": "roles",
+      "scopes": [
+        "openid",
+        "profile",
+        "email"
+      ],
+      "source": "persisted",
+      "username_claim": "preferred_username"
+    }
+  ],
+  "restart_required": false
+}

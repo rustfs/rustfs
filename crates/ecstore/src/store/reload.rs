@@ -523,6 +523,13 @@ impl crate::storage_api_contracts::list::ListOperations for DynamicECStoreHandle
 }
 
 #[async_trait::async_trait]
+impl crate::bucket::replication::ReplicationVersionHistory for DynamicECStoreHandle {
+    async fn object_version_history(&self, bucket: &str, object: &str) -> Result<Vec<crate::object_api::ObjectInfo>> {
+        self.require_live()?.read_replication_version_history(bucket, object).await
+    }
+}
+
+#[async_trait::async_trait]
 impl crate::storage_api_contracts::namespace::NamespaceLocking for DynamicECStoreHandle {
     type Error = Error;
     type NamespaceLock = rustfs_lock::NamespaceLockWrapper;

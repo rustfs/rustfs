@@ -233,6 +233,8 @@ pub const ENV_RUSTFS_CONSOLE_ADDRESS: &str = "RUSTFS_CONSOLE_ADDRESS";
 
 /// URL path prefix for the embedded console, read once at server startup.
 pub const ENV_RUSTFS_CONSOLE_PREFIX: &str = "RUSTFS_CONSOLE_PREFIX";
+/// Optional URL path prefix for the embedded console's admin, STS and S3 requests.
+pub const ENV_RUSTFS_CONSOLE_API_PREFIX: &str = "RUSTFS_CONSOLE_API_PREFIX";
 /// Default embedded console URL path prefix.
 pub const DEFAULT_CONSOLE_PREFIX: &str = "/rustfs/console";
 
@@ -356,6 +358,9 @@ pub const RUSTFS_REGION: &str = "us-east-1";
 
 /// Environment variable for server region.
 pub const ENV_RUSTFS_REGION: &str = "RUSTFS_REGION";
+
+/// Comma-separated S3 compatibility exceptions to retire at startup.
+pub const ENV_RUSTFS_S3_STRICT_CHECKS: &str = "RUSTFS_S3_STRICT_CHECKS";
 
 /// Environment variable for server license.
 pub const ENV_RUSTFS_LICENSE: &str = "RUSTFS_LICENSE";

@@ -40,6 +40,10 @@ pub enum ScannerError {
     #[error("Scanner error: {0}")]
     Other(String),
 
+    /// Target bucket does not exist on storage.
+    #[error("Bucket not found: {0}")]
+    BucketNotFound(String),
+
     /// The persisted scanner cycle state could not be read (for example a lock timeout), so the
     /// leader fence is unknown rather than known to have changed.
     #[error("Scanner error: failed to read persisted scanner cycle state: {0}")]
@@ -81,5 +85,10 @@ pub enum ScannerError {
 impl ScannerError {
     pub(crate) fn source_unavailable(error: crate::StorageError) -> Self {
         Self::SourceUnavailable(Box::new(error))
+    }
+
+    #[doc(hidden)]
+    pub fn source_unavailable_io(error: std::io::Error) -> Self {
+        Self::SourceUnavailable(Box::new(crate::StorageError::Io(error)))
     }
 }
