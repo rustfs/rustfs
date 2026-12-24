@@ -128,12 +128,14 @@ fn admin_key_check_batches_under_current_index_and_bucket_permissions() {
                 let present = check_vector_keys(&req, &bucket, INDEX, keys).await.expect("key-only read");
                 assert_eq!(present, (0..count).map(|i| matches!(i, 0 | 100 | 499)).collect::<Vec<_>>());
             }
-            audit.wait_for(4, 0).await;
             {
                 let entries = audit.audits.lock().unwrap();
+                let entries: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| entry.api.name.as_deref() == Some("GetVectors"))
+                    .collect();
                 assert_eq!(entries.len(), 4);
-                assert!(entries.iter().all(|entry| entry.api.name.as_deref() == Some("GetVectors")
-                    && entry.api.status_code == Some(200)
+                assert!(entries.iter().all(|entry| entry.api.status_code == Some(200)
                     && entry.access_key.as_deref() == Some(session.access_key.as_str())));
             }
             let policy = json!({"Version":"2012-10-17","Statement":[

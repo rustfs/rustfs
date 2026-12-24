@@ -79,17 +79,19 @@ fn admin_v5_pools_authenticate_topology_and_rebalance_independently() {
         assert_eq!(full["maintenance"]["pools"], json!([]));
         v5_json(get(ROOT, &format!("{POOLS}/0"), "").await, StatusCode::BAD_REQUEST);
         v5_json(get(ROOT, &format!("{POOLS}/{}", "0".repeat(64)), "").await, StatusCode::NOT_FOUND);
-        for invalid in [
-            "pageSize=-1",
-            "pageToken=bad",
-            "view=operations",
-            "view=BASIC&view=OPERATIONS",
-            "filter=state%3DIDLE",
-        ] {
+        for invalid in ["pageSize=-1", "pageToken=bad", "view=operations", "filter=state%3DIDLE"] {
             v5_json(get(ROOT, POOLS, invalid).await, StatusCode::BAD_REQUEST);
         }
-        for invalid in ["pool=0", "pool=pools%2F1", "view=OPERATIONS", "pageSize=1&pageSize=2"] {
+        for invalid in ["pool=0", "pool=pools%2F1", "view=OPERATIONS"] {
             v5_json(get(ROOT, RECORDS, invalid).await, StatusCode::BAD_REQUEST);
+        }
+        for (path, query, duplicate) in [
+            (POOLS, "view=BASIC", "view=OPERATIONS"),
+            (RECORDS, "pageSize=1", "pageSize=2"),
+        ] {
+            let mut request = signed(path, query, ADMIN, ROOT, ROOT_SECRET, Signed::Header);
+            *request.uri_mut() = format!("{path}?{query}&{duplicate}").parse().unwrap();
+            v5_json(answer(edge.clone(), request).await, StatusCode::BAD_REQUEST);
         }
         config.admin_v5_disabled_methods = vec!["GetRebalance".into(), "GetPoolMaintenance".into(), "ListDecommissions".into()];
         let reduced = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
