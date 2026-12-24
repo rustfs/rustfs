@@ -1919,6 +1919,31 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                                 .unwrap()
                         };
 
+                    // While workers publish receipts, an unavailable page is not evidence of
+                    // completion. Both loops still require a complete snapshot before timeout
+                    // and verify the durable records again after stopping the workers.
+                    let jobs_complete = async |identity: &CatalogResourceIdentity| {
+                        let budget = VectorMaintenanceDiscoveryBudget::new(
+                            CancellationToken::new(),
+                            Instant::now() + TokioDuration::from_secs(10),
+                            NonZeroUsize::new(128).unwrap(),
+                        );
+                        let page = match catalog
+                            .list_vector_maintenance_jobs(identity, None, NonZeroU16::new(64).unwrap(), &budget)
+                            .await
+                        {
+                            Ok(page) => page,
+                            Err(TableCatalogStoreError::Unavailable(_)) => return false,
+                            Err(error) => panic!("failed to observe maintenance jobs: {error}"),
+                        };
+                        let (jobs, next) = page.into_parts();
+                        next.is_none()
+                            && !jobs.is_empty()
+                            && jobs
+                                .iter()
+                                .all(|job| *job.job().state() == VectorMaintenanceJobState::Succeeded)
+                    };
+
                     let verify_single_quota_accounting = async |identity: &CatalogResourceIdentity, expected_bytes: u64| {
                         let budget = VectorMaintenanceDiscoveryBudget::new(
                             CancellationToken::new(),
@@ -2071,24 +2096,8 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                                 .list_objects_v2(&storage_bucket, &direct_prefix, None, None, 32, false, None, false)
                                 .await
                                 .unwrap();
-                            if remaining.objects.is_empty() {
-                                let poll_budget = VectorMaintenanceDiscoveryBudget::new(
-                                    CancellationToken::new(),
-                                    Instant::now() + TokioDuration::from_secs(10),
-                                    NonZeroUsize::new(128).unwrap(),
-                                );
-                                let (poll_jobs, _) = catalog
-                                    .list_vector_maintenance_jobs(&direct_id, None, NonZeroU16::new(64).unwrap(), &poll_budget)
-                                    .await
-                                    .unwrap()
-                                    .into_parts();
-                                if !poll_jobs.is_empty()
-                                    && poll_jobs
-                                        .iter()
-                                        .all(|j| *j.job().state() == VectorMaintenanceJobState::Succeeded)
-                                {
-                                    break;
-                                }
+                            if remaining.objects.is_empty() && jobs_complete(&direct_id).await {
+                                break;
                             }
                             let _ = duplicate_scheduler
                                 .run_pass(&dup_token, Instant::now() + TokioDuration::from_secs(30))
@@ -2456,24 +2465,8 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                                 .list_objects_v2(&storage_bucket, &takeover_prefix, None, None, 32, false, None, false)
                                 .await
                                 .unwrap();
-                            if remaining.objects.is_empty() {
-                                let poll_budget = VectorMaintenanceDiscoveryBudget::new(
-                                    CancellationToken::new(),
-                                    Instant::now() + TokioDuration::from_secs(10),
-                                    NonZeroUsize::new(128).unwrap(),
-                                );
-                                let (poll_jobs, _) = catalog
-                                    .list_vector_maintenance_jobs(&takeover_id, None, NonZeroU16::new(64).unwrap(), &poll_budget)
-                                    .await
-                                    .unwrap()
-                                    .into_parts();
-                                if !poll_jobs.is_empty()
-                                    && poll_jobs
-                                        .iter()
-                                        .all(|j| *j.job().state() == VectorMaintenanceJobState::Succeeded)
-                                {
-                                    break;
-                                }
+                            if remaining.objects.is_empty() && jobs_complete(&takeover_id).await {
+                                break;
                             }
                             let _ = duplicate_b
                                 .run_pass(&dup_token, Instant::now() + TokioDuration::from_secs(30))

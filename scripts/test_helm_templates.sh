@@ -1129,3 +1129,12 @@ if [[ "$default_containers" != "rustfs" || "$default_service_ports" != "endpoint
   echo "Without extraContainers/extraPorts the pod must keep only rustfs and rustfs-svc only endpoint/console" >&2
   exit 1
 fi
+
+# Pod Security Standards restricted requires RuntimeDefault seccomp on the pod.
+for renderer in render_standalone_deployment render_distributed_statefulset; do
+  security_context_output=$("$renderer")
+  if [[ "$(yq eval '.spec.template.spec.securityContext.seccompProfile.type' - <<<"$security_context_output")" != "RuntimeDefault" ]]; then
+    echo "$renderer must set podSecurityContext.seccompProfile.type=RuntimeDefault" >&2
+    exit 1
+  fi
+done
