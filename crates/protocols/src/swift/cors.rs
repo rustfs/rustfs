@@ -131,13 +131,16 @@ impl CorsConfig {
         // the requesting origin because browsers reject `*` with credentials.
         let mut origin_allowed = false;
         if let Some(allow_origin) = &self.allow_origin {
+            // A cache must distinguish an absent or rejected Origin from an allowed one.
+            if self.allow_credentials || allow_origin != "*" {
+                response.headers_mut().append("vary", HeaderValue::from_static("Origin"));
+            }
             if allow_origin == "*" {
                 if self.allow_credentials {
                     if let Some(origin) = request_origin.filter(|origin| !origin.is_empty())
                         && let Ok(header_value) = HeaderValue::from_str(origin)
                     {
                         let _ = response.headers_mut().insert("access-control-allow-origin", header_value);
-                        response.headers_mut().append("vary", HeaderValue::from_static("Origin"));
                         origin_allowed = true;
                     }
                 } else {
@@ -152,9 +155,6 @@ impl CorsConfig {
                     && let Ok(header_value) = HeaderValue::from_str(origin)
                 {
                     let _ = response.headers_mut().insert("access-control-allow-origin", header_value);
-                    if self.allow_credentials {
-                        response.headers_mut().append("vary", HeaderValue::from_static("Origin"));
-                    }
                     origin_allowed = true;
                 }
             }
@@ -414,6 +414,30 @@ mod tests {
 
         assert!(response.headers().get("access-control-allow-origin").is_none());
         assert!(response.headers().get("access-control-allow-credentials").is_none());
+    }
+
+    #[test]
+    fn test_cors_config_varies_before_an_origin_is_allowed() {
+        for (origin, credentials) in [
+            ("*", true),
+            ("https://allowed.example", true),
+            ("https://allowed.example", false),
+        ] {
+            let config = CorsConfig {
+                allow_origin: Some(origin.to_string()),
+                allow_credentials: credentials,
+                ..Default::default()
+            };
+            for request in [None, Some("https://other.example"), Some("https://allowed.example")] {
+                let mut response = Response::new(Body::empty());
+                response
+                    .headers_mut()
+                    .insert("vary", HeaderValue::from_static("Accept-Encoding"));
+                config.inject_headers(&mut response, request);
+                let vary: Vec<_> = response.headers().get_all("vary").iter().collect();
+                assert_eq!(vary, ["Accept-Encoding", "Origin"]);
+            }
+        }
     }
 
     #[test]
