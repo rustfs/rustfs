@@ -63,6 +63,7 @@ fn admin_v5_access_key_read_preserves_owner_and_delegated_visibility() {
         let delegated_request = signed(MANAGED, "", "localhost:9001", &service.access_key, &service.secret_key, Signed::Header);
         v5_json(answer(edge.clone(), delegated_request).await, StatusCode::FORBIDDEN);
         iam.set_policy(OWNER, policy(json!([allow, deny]))).await.unwrap();
+        iam.policy_db_set(OWNER, UserType::Reg, false, OWNER).await.unwrap();
         v5_json(get(OWNER, MANAGED, "").await, StatusCode::FORBIDDEN);
     });
 }
