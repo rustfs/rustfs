@@ -5833,6 +5833,14 @@ mod tests {
         drives_per_pool: &[usize],
         standard_parity: Option<usize>,
     ) -> (tempfile::TempDir, Arc<ECStore>) {
+        setup_bucket_quorum_test_env_in(Arc::new(InstanceContext::new()), drives_per_pool, standard_parity).await
+    }
+
+    async fn setup_bucket_quorum_test_env_in(
+        instance_ctx: Arc<InstanceContext>,
+        drives_per_pool: &[usize],
+        standard_parity: Option<usize>,
+    ) -> (tempfile::TempDir, Arc<ECStore>) {
         let temp_dir = tempfile::tempdir().expect("multi-pool bucket test directory should be created");
         let mut pools = Vec::new();
         for (pool_index, &drive_count) in drives_per_pool.iter().enumerate() {
@@ -5860,7 +5868,6 @@ mod tests {
         }
 
         let endpoint_pools = EndpointServerPools(pools);
-        let instance_ctx = Arc::new(InstanceContext::new());
         instance_ctx.set_endpoints(endpoint_pools.clone());
         init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools.clone())
             .await
@@ -5972,6 +5979,44 @@ mod tests {
             .expect_err("a drive that cannot answer could still hold the bucket");
         assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
         restore_set_disks(&store, &set, offline).await;
+
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn deleted_bucket_metadata_is_reclaimed_under_the_distributed_lock() {
+        use rustfs_lock::{GlobalLockManager, LocalClient, LockClient, NamespaceLockGuard};
+        let ctx = Arc::new(InstanceContext::new());
+        let lockers = (0..3)
+            .map(|_| Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))) as Arc<dyn LockClient>)
+            .collect();
+        let _lockers = crate::core::sets::ScopedSetLockers::install(ctx.clone(), lockers);
+        let (dirs, store) = setup_bucket_quorum_test_env_in(ctx.clone(), &[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        save_scanner_caches(&store, DELETED_BUCKET).await;
+        ctx.update_erasure_type(crate::layout::endpoints::SetupType::DistErasure)
+            .await;
+        let cancel = CancellationToken::new();
+
+        let in_use = store
+            .acquire_bucket_lifecycle_read_lock(DELETED_BUCKET)
+            .await
+            .expect("another operation on the name");
+        assert!(
+            matches!(in_use, NamespaceLockGuard::Standard(_)),
+            "the fixture must use the distributed lock"
+        );
+        assert_eq!(
+            store
+                .reclaim_deleted_bucket_metadata(&cancel)
+                .await
+                .expect("a busy name is skipped"),
+            0
+        );
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
+        drop(in_use);
 
         assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
         assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);

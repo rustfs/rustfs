@@ -23,6 +23,10 @@ use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 use rustfs_data_usage::BUCKET_SCAN_PROGRESS_OBJECT_NAME;
 use std::collections::{BTreeSet, HashSet};
 
+/// How long the sweep waits for one name. It must be positive: the distributed
+/// lock asks no voter once its deadline has passed.
+const RECLAIM_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Whether `entry`, directly below a bucket's metadata prefix, belongs to the
 /// scanner alone. Everything it owns there can be rebuilt by another scan.
 fn is_scanner_cache_entry(entry: &str) -> bool {
@@ -102,7 +106,7 @@ impl ECStore {
         let guard = match self
             .new_ns_lock(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT)
             .await?
-            .get_write_lock_quiet(Duration::ZERO)
+            .get_write_lock_quiet(RECLAIM_LOCK_TIMEOUT)
             .await
         {
             Ok(guard) => guard,
