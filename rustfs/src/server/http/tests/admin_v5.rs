@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::storage_api::bucket::{metadata_sys, quota::BucketQuota};
 use crate::app::storage_api::test::set_disk::initialize_quota_ledger_for_test;
+use crate::storage::storage_api;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST};
 use serde_json::{Value, json};
 
@@ -199,6 +200,12 @@ fn admin_v5_federated_service_account_uses_its_virtual_parent() {
 fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-reads", || async {
         let (env, slot, _legacy) = admin_fixture().await;
+        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
+            .await
+            .expect("initialize quota test notifications");
+        let topology = storage_api::heal_control_startup_consumer::heal_topology_fingerprint(&env.endpoint_pools)
+            .expect("hash quota test topology");
+        storage_api::start_remote_version_state_fleet_probe(topology);
         metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
         env.make_bucket("quota-test", false).await;
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
@@ -213,16 +220,23 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         let expected_methods = [
             "GetApiCapabilities",
             "GetBucketQuota",
+            "UpdateBucketQuota",
+            "ClearBucketQuota",
             "GetAccount",
             "GetAccountUsage",
             "GetAccountAdminStatus",
             "GetAccountMfa",
+            "BeginMfaChallenge",
             "CheckAccountPermissions",
             "ListUsers",
             "GetUser",
             "GetUserMfa",
             "ListServiceAccounts",
             "GetServiceAccount",
+            "ListAccessKeys",
+            "GetAccessKey",
+            "SearchAccessKeys",
+            "GetTemporaryAccount",
             "ListIdentityProviders",
             "GetIdentityProvider",
             "ListGroups",
@@ -277,10 +291,13 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "method": "ListPools", "views": ["BASIC", "OPERATIONS"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
-            "method": "GetUser", "views": ["BASIC", "DETAIL"]
+            "method": "GetBucketQuota", "views": ["FULL", "CONFIG"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
-            "method": "GetServiceAccount", "views": ["BASIC"]
+            "method": "GetUser", "views": ["BASIC", "DETAIL", "ACCESS"]
+        })));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "GetServiceAccount", "views": ["BASIC", "WITH_PARENT_POLICY"]
         })));
         assert_eq!(v5_json(get("info-no-policy", CAPABILITIES, "").await, StatusCode::OK), capabilities);
 

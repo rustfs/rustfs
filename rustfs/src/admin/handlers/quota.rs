@@ -1422,6 +1422,51 @@ impl Operation for MigrateBucketQuotaProtocolHandler {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn quota_update_mask_rejects_extra_parameters(value in ".{0,64}") {
+            for mask in ["limitBytes", "limitBytes,reservationProtocol"] {
+                let query = form_urlencoded::Serializer::new(String::new())
+                    .append_pair("updateMask", mask)
+                    .append_pair("extra", &value)
+                    .finish();
+                proptest::prop_assert!(quota_update_mask(Some(&query)).is_err());
+            }
+        }
+
+        #[test]
+        fn quota_update_limits_preserve_positive_u64_values(limit in 1..=u64::MAX) {
+            let mut request = UpdateQuotaV5Request {
+                name: "buckets/photos/quota".to_string(),
+                etag: "\"quota-etag\"".to_string(),
+                limit_bytes: limit.to_string(),
+                reservation_protocol: None,
+            };
+            proptest::prop_assert_eq!(request.parse_limit("photos", false).expect("positive quota limit"), limit);
+            request.limit_bytes.insert(0, '0');
+            proptest::prop_assert!(request.parse_limit("photos", false).is_err());
+            request.limit_bytes = (u128::from(u64::MAX) + u128::from(limit)).to_string();
+            proptest::prop_assert!(request.parse_limit("photos", false).is_err());
+        }
+    }
+
+    #[test]
+    fn vector_quota_update_requires_masked_protocol_two() {
+        let bucket = "rustfs-v-0123456789abcdef0123456789abcdef";
+        let mut request = UpdateQuotaV5Request {
+            name: format!("buckets/{bucket}/quota"),
+            etag: "\"vector-etag\"".to_string(),
+            limit_bytes: "9007199254740993".to_string(),
+            reservation_protocol: None,
+        };
+        assert!(request.parse_limit(bucket, false).is_err());
+        request.reservation_protocol = Some(QUOTA_RESERVATION_PROTOCOL_V1);
+        assert!(request.parse_limit(bucket, true).is_err());
+        request.reservation_protocol = Some(QUOTA_RESERVATION_PROTOCOL_V2);
+        assert!(request.parse_limit(bucket, false).is_err());
+        assert_eq!(request.parse_limit(bucket, true).expect("explicit v2"), 9_007_199_254_740_993);
+    }
+
     #[test]
     fn quota_v5_views_require_separate_permissions_and_a_single_value() {
         let reader = vec![Action::S3Action(S3Action::GetBucketQuotaAction)];

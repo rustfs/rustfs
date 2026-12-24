@@ -1682,7 +1682,8 @@ mod tests {
                 &proof,
             )
         };
-        let (left, right) = tokio::join!(update(8192), update(16384));
+        let replacement = BucketQuota::new(Some(8192));
+        let (left, right) = tokio::join!(snapshot.replace_if_current(&store, &bucket, &replacement), update(16384));
         let (expected_limit, expected_revision) = match (left, right) {
             (Ok(revision), Err(StorageError::PreconditionFailed)) => (8192, revision),
             (Err(StorageError::PreconditionFailed), Ok(revision)) => (16384, revision),
