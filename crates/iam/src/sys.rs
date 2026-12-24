@@ -4672,10 +4672,10 @@ mod tests {
                         ..request.clone()
                     };
                     assert!(!iam.is_allowed(&ordinary).await, "Vector grant must not authorize {action:?}");
-                    assert!(matches!(
-                        iam.is_allowed_with_resource_policy(&ordinary, None).await,
-                        Err(Error::InvalidArgument)
-                    ));
+                    assert!(
+                        matches!(iam.is_allowed_with_resource_policy(&ordinary, None).await, Ok(false)),
+                        "Vector grant must not authorize {action:?} through the resource-policy path"
+                    );
                 }
                 let wildcard = Args {
                     action: Action::S3VectorsAction(S3VectorsAction::AllActions),
