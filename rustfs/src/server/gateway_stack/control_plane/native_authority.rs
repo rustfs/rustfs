@@ -49,6 +49,7 @@ pub(super) async fn authorize(
             | ops::get_v5_account_mfa::NAME
             | ops::get_v5_account_usage::NAME
             | ops::get_v5_api_capabilities::NAME
+            | ops::get_v5_audit_targets::NAME
             | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_kv_overview::NAME
             | ops::get_v5_buckets_by_bucket_object_entries::NAME
@@ -58,12 +59,22 @@ pub(super) async fn authorize(
             | ops::get_v5_cluster::NAME
             | ops::get_v5_cluster_snapshot::NAME
             | ops::get_v5_data_usage::NAME
+            | ops::get_v5_groups::NAME
+            | ops::get_v5_groups_by_group::NAME
             | ops::get_v5_health_report::NAME
+            | ops::get_v5_identity_providers::NAME
+            | ops::get_v5_identity_providers_by_provider::NAME
             | ops::get_v5_module_switches::NAME
+            | ops::get_v5_notification_targets::NAME
+            | ops::get_v5_policies::NAME
+            | ops::get_v5_policies_by_policy::NAME
             | ops::get_v5_release_info::NAME
             | ops::get_v5_runtime_capabilities::NAME
             | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
+            | ops::get_v5_users::NAME
+            | ops::get_v5_users_by_user::NAME
+            | ops::get_v5_users_by_user_mfa::NAME
             | ops::post_v5_account_check_permissions::NAME
             | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
             | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
@@ -218,17 +229,36 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     // Aggregate operations authorize the individual sections and their visible buckets in
     // the handler. A successful check for one action never grants another section.
     let v5_service = match request.operation {
+        ops::get_v5_audit_targets::NAME => Some((ops::get_v5_audit_targets::AUTH, Some(AdminAction::GetBucketTargetAction))),
         ops::get_v5_bucket_summaries::NAME => Some((ops::get_v5_bucket_summaries::AUTH, None)),
         ops::get_v5_cluster::NAME => Some((ops::get_v5_cluster::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_cluster_snapshot::NAME => Some((ops::get_v5_cluster_snapshot::AUTH, None)),
         ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
+        ops::get_v5_groups::NAME => Some((ops::get_v5_groups::AUTH, Some(AdminAction::ListGroupsAdminAction))),
+        ops::get_v5_groups_by_group::NAME => Some((ops::get_v5_groups_by_group::AUTH, Some(AdminAction::GetGroupAdminAction))),
         ops::get_v5_health_report::NAME => Some((ops::get_v5_health_report::AUTH, Some(AdminAction::HealthInfoAdminAction))),
+        ops::get_v5_identity_providers::NAME => {
+            Some((ops::get_v5_identity_providers::AUTH, Some(AdminAction::ServerInfoAdminAction)))
+        }
+        ops::get_v5_identity_providers_by_provider::NAME => {
+            Some((ops::get_v5_identity_providers_by_provider::AUTH, Some(AdminAction::ServerInfoAdminAction)))
+        }
         ops::get_v5_module_switches::NAME => Some((ops::get_v5_module_switches::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_notification_targets::NAME => {
+            Some((ops::get_v5_notification_targets::AUTH, Some(AdminAction::GetBucketTargetAction)))
+        }
+        ops::get_v5_policies::NAME => Some((ops::get_v5_policies::AUTH, Some(AdminAction::ListUserPoliciesAdminAction))),
+        ops::get_v5_policies_by_policy::NAME => {
+            Some((ops::get_v5_policies_by_policy::AUTH, Some(AdminAction::GetPolicyAdminAction)))
+        }
         ops::get_v5_release_info::NAME => Some((ops::get_v5_release_info::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_runtime_capabilities::NAME => {
             Some((ops::get_v5_runtime_capabilities::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
         ops::get_v5_storage::NAME => Some((ops::get_v5_storage::AUTH, Some(AdminAction::StorageInfoAdminAction))),
+        ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
+        ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),
+        ops::get_v5_users_by_user_mfa::NAME => Some((ops::get_v5_users_by_user_mfa::AUTH, Some(AdminAction::GetUserAdminAction))),
         _ => None,
     };
     if let Some((auth, required)) = v5_service {
@@ -438,6 +468,11 @@ mod tests {
             (runtime::NAME, runtime::AUTH),
             (release::NAME, release::AUTH),
             (ops::get_v5_module_switches::NAME, ops::get_v5_module_switches::AUTH),
+            (ops::get_v5_identity_providers::NAME, ops::get_v5_identity_providers::AUTH),
+            (
+                ops::get_v5_identity_providers_by_provider::NAME,
+                ops::get_v5_identity_providers_by_provider::AUTH,
+            ),
         ] {
             let mut read = route(name, auth, None);
             assert_eq!(
@@ -448,6 +483,64 @@ mod tests {
                 }
             );
             read.action = "admin:StorageInfo";
+            assert!(permission(&read).is_err());
+        }
+    }
+
+    #[test]
+    fn v5_directory_routes_reject_substituted_actions_or_subjects() {
+        for (name, auth, action) in [
+            (
+                ops::get_v5_users_by_user_mfa::NAME,
+                ops::get_v5_users_by_user_mfa::AUTH,
+                AdminAction::GetUserAdminAction,
+            ),
+            (
+                ops::get_v5_audit_targets::NAME,
+                ops::get_v5_audit_targets::AUTH,
+                AdminAction::GetBucketTargetAction,
+            ),
+            (
+                ops::get_v5_notification_targets::NAME,
+                ops::get_v5_notification_targets::AUTH,
+                AdminAction::GetBucketTargetAction,
+            ),
+            (ops::get_v5_users::NAME, ops::get_v5_users::AUTH, AdminAction::ListUsersAdminAction),
+            (
+                ops::get_v5_users_by_user::NAME,
+                ops::get_v5_users_by_user::AUTH,
+                AdminAction::GetUserAdminAction,
+            ),
+            (ops::get_v5_groups::NAME, ops::get_v5_groups::AUTH, AdminAction::ListGroupsAdminAction),
+            (
+                ops::get_v5_groups_by_group::NAME,
+                ops::get_v5_groups_by_group::AUTH,
+                AdminAction::GetGroupAdminAction,
+            ),
+            (
+                ops::get_v5_policies::NAME,
+                ops::get_v5_policies::AUTH,
+                AdminAction::ListUserPoliciesAdminAction,
+            ),
+            (
+                ops::get_v5_policies_by_policy::NAME,
+                ops::get_v5_policies_by_policy::AUTH,
+                AdminAction::GetPolicyAdminAction,
+            ),
+        ] {
+            let mut read = route(name, auth, None);
+            assert_eq!(
+                permission(&read).unwrap(),
+                Permission::Admin {
+                    action: Action::AdminAction(action),
+                    bucket: None
+                }
+            );
+            read.subject = Some(&Subject::Caller);
+            assert!(permission(&read).is_err());
+            read.subject = None;
+            read.action = "admin:ServerInfo";
+            read.route_action = read.action;
             assert!(permission(&read).is_err());
         }
     }

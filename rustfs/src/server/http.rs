@@ -5733,6 +5733,7 @@ mod tests {
 
     mod native_admin_tests {
         use super::*;
+        use crate::app::storage_api::test::ECStore;
         use crate::runtime_sources::{AppContext, ServerContextSlot, publish_test_app_context};
         use crate::server::gateway_handlers::test_support::{REQUEST_ID, Signed, signed_request_with_headers};
         use rustfs_iam::store::UserType;
@@ -5881,11 +5882,30 @@ mod tests {
                 .build()
                 .await;
             crate::admin::storage_api::runtime::bootstrap_ctx().set_endpoints(env.endpoint_pools.clone());
-            ObjectStore::new(env.ecstore.clone())
+            let context = admin_context(env.ecstore.clone()).await;
+            publish_test_app_context(context.clone());
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(context));
+            let mut legacy = s3s::service::S3ServiceBuilder::new(UnusedS3);
+            legacy.set_auth(super::super::IAMAuth::with_server_context(ROOT, ROOT_SECRET, slot.clone()));
+            legacy.set_route(crate::admin::make_admin_router(false, slot.clone()).unwrap());
+            legacy.set_host(s3s::host::MultiDomain::new(["s3.example.test"]).unwrap());
+            (env, slot, legacy.build())
+        }
+
+        async fn isolated_admin_peer() -> (tempfile::TempDir, Arc<ECStore>, Arc<ServerContextSlot>) {
+            let (directory, _, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(admin_context(store.clone()).await));
+            (directory, store, slot)
+        }
+
+        async fn admin_context(store: Arc<ECStore>) -> Arc<AppContext> {
+            ObjectStore::new(store.clone())
                 .save_iam_config(serde_json::json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
                 .await
                 .unwrap();
-            let iam = rustfs_iam::build_iam_sys(env.ecstore.clone()).await.unwrap();
+            let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
             for (key, action, denied, enabled, source_ip) in [
                 ("info-allowed", Some("admin:ServerInfo"), false, true, false),
                 ("info-no-policy", None, false, true, false),
@@ -5942,7 +5962,7 @@ mod tests {
                 }
             }
             let context = Arc::new(AppContext::with_default_interfaces(
-                env.ecstore.clone(),
+                store,
                 iam,
                 Arc::new(rustfs_kms::KmsServiceManager::new()),
             ));
@@ -5952,15 +5972,7 @@ mod tests {
                 status: "on".to_owned(),
                 ..Default::default()
             }));
-            publish_test_app_context(context.clone());
-            let slot = ServerContextSlot::new();
-            assert!(slot.install(context));
-            let mut legacy = s3s::service::S3ServiceBuilder::new(UnusedS3);
-            legacy.set_auth(super::super::IAMAuth::with_server_context(ROOT, ROOT_SECRET, slot.clone()));
-            legacy.set_route(crate::admin::make_admin_router(false, slot.clone()).unwrap());
-            legacy.set_host(s3s::host::MultiDomain::new(["s3.example.test"]).unwrap());
-            let legacy = legacy.build();
-            (env, slot, legacy)
+            context
         }
 
         fn admin_wire_failures(response: &(StatusCode, HeaderMap, Bytes), label: &str) -> Vec<String> {

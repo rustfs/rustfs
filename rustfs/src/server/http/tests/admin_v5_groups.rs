@@ -90,8 +90,8 @@ fn admin_v5_groups_separate_directory_and_membership_permissions() {
 #[serial_test::serial]
 fn admin_v5_groups_read_only_the_serving_iam_index() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-group-tenants", || async {
-        let (_other, ambient, _peer) = admin_fixture().await;
         let (_env, slot, _legacy) = admin_fixture().await;
+        let (_other, _store, ambient) = isolated_admin_peer().await;
         let context = ambient.installed_app_context().unwrap();
         context
             .iam()

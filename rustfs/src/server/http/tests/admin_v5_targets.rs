@@ -267,8 +267,8 @@ fn admin_v5_targets_scope_the_directory_and_cursors_to_the_serving_instance() {
         iam.set_policy(READER, policy(json!([{"Effect":"Allow","Action":"admin:GetBucketTarget"}])))
             .await
             .unwrap();
-        let (other, peer_slot, _peer_legacy) = admin_fixture().await;
-        for (store, local) in [(&env.ecstore, "local-only"), (&other.ecstore, "peer-only")] {
+        let (_peer_dir, peer_store, peer_slot) = isolated_admin_peer().await;
+        for (store, local) in [(&env.ecstore, "local-only"), (&peer_store, "peer-only")] {
             let config = targets(&[("match-b", "off"), (local, "off"), ("match-a", "off")]);
             save_admin_server_config(store.clone(), &config).await.unwrap();
         }

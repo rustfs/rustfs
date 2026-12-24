@@ -155,7 +155,7 @@ fn admin_v5_user_mfa_requires_get_user_and_reads_only_the_request_store() {
         record.failed_attempts = 2;
         let data = serde_json::to_vec(&record).unwrap();
         save_admin_config(env.ecstore.clone(), RECORD, data.clone()).await.unwrap();
-        let (_peer_env, peer_slot, _peer_legacy) = admin_fixture().await;
+        let (_peer_dir, _peer_store, peer_slot) = isolated_admin_peer().await;
         let peer = assemble_s3_stack(&config, None, assembly(peer_slot)).unwrap();
         assert_eq!(v5_json(answer(peer, request(ROOT, MFA, "")).await, StatusCode::OK), absent);
         let active = json!({"name":"users/info-allowed/mfa","enabled":true,"activatedAt":"2026-01-02T01:00:00Z"});

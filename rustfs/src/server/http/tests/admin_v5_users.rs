@@ -3,6 +3,7 @@
 
 use super::admin_v5::v5_json;
 use super::*;
+use crate::server::gateway_handlers::test_support::signed_session_request;
 use serde_json::{Value, json};
 
 const AUTHORITY: &str = "localhost:9001";
@@ -139,7 +140,7 @@ fn admin_v5_get_user_preserves_self_denials_and_scoped_admin_access() {
 
         // Another embedded server becomes ambient. Identical keys have different permissions and status.
         iam.set_user_status("info-disabled", AccountStatus::Enabled).await.unwrap();
-        let (_other, other_slot, _other_legacy) = admin_fixture().await;
+        let (_peer_dir, _peer_store, other_slot) = isolated_admin_peer().await;
         let peer = assemble_s3_stack(&config, None, assembly(other_slot)).unwrap();
         v5_json(answer(peer.clone(), request(READER, SELF, "")).await, StatusCode::FORBIDDEN);
         assert_eq!(
@@ -190,6 +191,7 @@ fn admin_v5_users_keep_delegated_identities_out_of_self_service() {
         let restricted = base64_encode_url_safe_no_pad(
             br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#,
         );
+        let parent = iam.get_user(USER).await.unwrap().credentials;
         for restriction in [
             None,
             Some((SESSION_POLICY_NAME, &restricted[..])),
@@ -209,18 +211,18 @@ fn admin_v5_users_keep_delegated_identities_out_of_self_service() {
             }
             let mut session = rustfs_policy::auth::get_new_credentials_with_metadata(&claims, ROOT_SECRET).unwrap();
             session.parent_user = USER.into();
-            iam.set_temp_user(&session.access_key, &session, None).await.unwrap();
+            iam.set_temp_user_from_parent(&session, &parent).await.unwrap();
             let get = |path: &str, query: &str| {
                 let mut headers = HeaderMap::new();
                 headers.insert(http::header::HOST, AUTHORITY.parse().unwrap());
-                headers.insert("x-amz-security-token", session.session_token.parse().unwrap());
-                let request = signed_request_with_headers(
+                let request = signed_session_request(
                     Signed::Header,
                     Method::GET,
                     path,
                     query,
                     &session.access_key,
                     &session.secret_key,
+                    Some(&session.session_token),
                     headers,
                 );
                 answer(edge.clone(), request)

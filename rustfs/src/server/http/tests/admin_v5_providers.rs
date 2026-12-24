@@ -204,8 +204,8 @@ fn admin_v5_providers_scope_continuations_to_type_actor_and_serving_instance() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-providers-cursors", || async {
         let (local, slot, _legacy) = admin_fixture().await;
         let iam = slot.installed_app_context().unwrap().iam().handle();
-        let (other, peer_slot, _peer_legacy) = admin_fixture().await;
-        for (store, id) in [(&local.ecstore, "local"), (&other.ecstore, "peer")] {
+        let (_peer_dir, peer_store, peer_slot) = isolated_admin_peer().await;
+        for (store, id) in [(&local.ecstore, "local"), (&peer_store, "peer")] {
             save_admin_config(store.clone(), CONFIG_PATH, ldap_config(&[id, "same"]).marshal().unwrap())
                 .await
                 .unwrap();

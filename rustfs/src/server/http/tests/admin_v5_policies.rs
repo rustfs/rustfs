@@ -3,6 +3,7 @@
 
 use super::admin_v5::v5_json;
 use super::*;
+use crate::server::gateway_handlers::test_support::signed_session_request;
 use serde_json::json;
 
 const POLICIES: &str = "/rustfs/admin/v5/policies";
@@ -99,6 +100,7 @@ fn admin_v5_policies_keep_documents_behind_get_policy() {
         v5_json(get(LISTER, POLICIES, &next).await, StatusCode::FORBIDDEN);
 
         // The session must not read a document by inheriting the unrestricted parent grant.
+        let parent = iam.get_user(READER).await.unwrap().credentials;
         for restricted in [false, true] {
             let mut claims = std::collections::HashMap::from([
                 ("exp".to_owned(), json!(chrono::Utc::now().timestamp() + 900)),
@@ -112,17 +114,17 @@ fn admin_v5_policies_keep_documents_behind_get_policy() {
             }
             let mut session = rustfs_policy::auth::get_new_credentials_with_metadata(&claims, ROOT_SECRET).unwrap();
             session.parent_user = READER.to_owned();
-            iam.set_temp_user(&session.access_key, &session, None).await.unwrap();
+            iam.set_temp_user_from_parent(&session, &parent).await.unwrap();
             let mut headers = HeaderMap::new();
             headers.insert(http::header::HOST, AUTHORITY.parse().unwrap());
-            headers.insert("x-amz-security-token", session.session_token.parse().unwrap());
-            let request = signed_request_with_headers(
+            let request = signed_session_request(
                 Signed::Header,
                 Method::GET,
                 CUSTOM,
                 "",
                 &session.access_key,
                 &session.secret_key,
+                Some(&session.session_token),
                 headers,
             );
             let expected = if restricted { StatusCode::FORBIDDEN } else { StatusCode::OK };
