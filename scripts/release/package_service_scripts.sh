@@ -24,7 +24,7 @@ parse_failed=0
 configured_paths=$(awk '
 BEGIN {
     MAX_PATHS = 10000
-    MAX_RANGES = 128
+    MAX_RANGES = 8
     MAX_PATH_LEN = 4096
     budget = MAX_PATHS
     pending = ""
@@ -32,16 +32,25 @@ BEGIN {
     continuing = 0
 }
 function normalize_path(path) {
+    gsub(/\/+/, "/", path)
     while (length(path) > 1 && substr(path, length(path), 1) == "/") {
         path = substr(path, 1, length(path) - 1)
     }
     return path
+}
+function is_protected_path(path) {
+    if (path == "/var") return 1
+    if (path ~ /^\/(usr|home|root|proc|sys|dev|boot|run)(\/|$)/) return 1
+    if (path == "/var/tmp" || path ~ /^\/var\/tmp\//) return 1
+    if (path ~ /^\/etc(\/|$)/) return 1
+    return 0
 }
 function valid_path(path,    n, parts, i, comp) {
     if (path == "" || path == "/" || substr(path, 1, 1) != "/") return 0
     if (length(path) > MAX_PATH_LEN) return 0
     if (path ~ /[\001-\037\177]/) return 0
     if (path ~ /\/\//) return 0
+    if (is_protected_path(path)) return 0
     n = split(path, parts, "/")
     for (i = 2; i <= n; i++) {
         comp = parts[i]
@@ -50,6 +59,7 @@ function valid_path(path,    n, parts, i, comp) {
     return 1
 }
 function template_safe(path) {
+    path = normalize_path(path)
     return valid_path(path) && range_plan(path) > 0
 }
 function safe_path(path) {
@@ -192,7 +202,8 @@ function build_paths(tok,    rstart, rlen, pre, mid, rest, parts, r_start, r_end
         build_paths(pre format_value(i, r_width, r_hex, r_upper) rest)
     }
 }
-function emit_token(token, is_url,    path, slash, count, k, ok, p) {
+function emit_token(token, is_url,    path, slash, count, k, ok, p, new_count, token_seen) {
+    if (length(token) > MAX_PATH_LEN) return 0
     path = token
     if (is_url) {
         sub(/^https?:\/\//, "", path)
@@ -200,25 +211,37 @@ function emit_token(token, is_url,    path, slash, count, k, ok, p) {
         if (slash == 0) return 0
         path = substr(path, slash)
     }
+    path = normalize_path(path)
     if (!template_safe(path)) return 0
     count = range_plan(path)
-    if (count <= 0 || count > budget) return 0
+    if (count <= 0 || count > MAX_PATHS) return 0
     tmp_n = 0
     build_overflow = 0
     build_paths(path)
-    if (build_overflow || tmp_n == 0 || tmp_n > budget || tmp_n != count) return 0
+    if (build_overflow || tmp_n == 0 || tmp_n > MAX_PATHS || tmp_n != count) return 0
     ok = 1
+    new_count = 0
     for (k = 1; k <= tmp_n; k++) {
         p = normalize_path(tmp_paths[k])
         if (!valid_path(p)) {
             ok = 0
             break
         }
-        tmp_paths[k] = quote_write_path(p)
+        tmp_paths[k] = p
+        if (!(p in seen) && !(p in token_seen)) {
+            token_seen[p] = 1
+            new_count++
+        }
     }
-    if (!ok) return 0
-    for (k = 1; k <= tmp_n; k++) print tmp_paths[k]
-    budget -= tmp_n
+    if (!ok || new_count > budget) return 0
+    for (k = 1; k <= tmp_n; k++) {
+        p = tmp_paths[k]
+        if (p in printed) continue
+        printed[p] = 1
+        print quote_write_path(p)
+    }
+    for (p in token_seen) seen[p] = 1
+    budget -= new_count
     return 1
 }
 function decode_escape(ch) {
@@ -401,7 +424,12 @@ EOF
         {
             printf '%s\n' "$dropin_marker"
             printf '[Service]\n'
-            printf 'ReadWritePaths=%s\n' "${write_paths# }"
+            while IFS= read -r path; do
+                [ -n "$path" ] || continue
+                printf 'ReadWritePaths=%s\n' "$path"
+            done <<EOF
+$configured_paths
+EOF
         } > "$dropin_tmp"
         mv -f "$dropin_tmp" "$dropin_file"
     fi

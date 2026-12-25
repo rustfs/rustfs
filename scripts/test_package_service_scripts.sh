@@ -154,7 +154,21 @@ run_script after-install configure 1.0.0
 cat > "${test_tmp}/expected-dropin" <<'DROPIN'
 # Managed by rustfs package postinst for existing configuration paths.
 [Service]
-ReadWritePaths=-/mnt/disk01/rustfs -/mnt/disk02/rustfs -/mnt/disk03/rustfs -/mnt/disk04/rustfs -/mounts/disk1 -/mounts/disk2 -/mounts/disk3 -/mounts/disk4 -/srv/audit-webhook-primary -/srv/kms-keys -/srv/notify-webhook -/srv/notify-webhook-primary -/srv/rustfs-drive -/srv/rustfs-logs -/srv/rustfs-state
+ReadWritePaths=-/mnt/disk01/rustfs
+ReadWritePaths=-/mnt/disk02/rustfs
+ReadWritePaths=-/mnt/disk03/rustfs
+ReadWritePaths=-/mnt/disk04/rustfs
+ReadWritePaths=-/mounts/disk1
+ReadWritePaths=-/mounts/disk2
+ReadWritePaths=-/mounts/disk3
+ReadWritePaths=-/mounts/disk4
+ReadWritePaths=-/srv/audit-webhook-primary
+ReadWritePaths=-/srv/kms-keys
+ReadWritePaths=-/srv/notify-webhook
+ReadWritePaths=-/srv/notify-webhook-primary
+ReadWritePaths=-/srv/rustfs-drive
+ReadWritePaths=-/srv/rustfs-logs
+ReadWritePaths=-/srv/rustfs-state
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 grep -Fxq '[Service]' "$dropin_file"
@@ -237,7 +251,11 @@ run_script after-install configure 1.0.1
 cat > "${test_tmp}/expected-dropin" <<'DROPIN'
 # Managed by rustfs package postinst for existing configuration paths.
 [Service]
-ReadWritePaths=-/data -/mounts/disk01 -/mounts/disk02 -/mounts/disk03 -/mounts/disk04
+ReadWritePaths=-/data
+ReadWritePaths=-/mounts/disk01
+ReadWritePaths=-/mounts/disk02
+ReadWritePaths=-/mounts/disk03
+ReadWritePaths=-/mounts/disk04
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 
@@ -260,7 +278,39 @@ run_script after-install configure 1.0.1
 cat > "${test_tmp}/expected-dropin" <<'DROPIN'
 # Managed by rustfs package postinst for existing configuration paths.
 [Service]
-ReadWritePaths="-/srv/My State" -/mnt/disk0a -/mnt/disk0b -/mnt/disk0c -/mnt/disk0d -/mnt/disk0e -/mnt/disk0f -/mnt/escaped1 -/mnt/escaped2 -/mnt/pad1 -/mnt/pad2 -/mnt/pad3 -/mnt/pad4 -/mnt/upper0A -/mnt/upper0B -/mnt/upper0C -/mnt/upper0D -/mnt/upper0E -/mnt/upper0F -/mnt/zpad01 -/mnt/zpad02 -/mnt/zpad03 -/mnt/zpad04 -/srv/continued -/srv/dial9 -/srv/kms-backup -/srv/minio-audit -/srv/minio-mqtt -/srv/minio-vol -/srv/minio-webhook -/srv/tls-publish -/srv/word-a -/srv/word-b
+ReadWritePaths="-/srv/My State"
+ReadWritePaths=-/mnt/disk0a
+ReadWritePaths=-/mnt/disk0b
+ReadWritePaths=-/mnt/disk0c
+ReadWritePaths=-/mnt/disk0d
+ReadWritePaths=-/mnt/disk0e
+ReadWritePaths=-/mnt/disk0f
+ReadWritePaths=-/mnt/escaped1
+ReadWritePaths=-/mnt/escaped2
+ReadWritePaths=-/mnt/pad1
+ReadWritePaths=-/mnt/pad2
+ReadWritePaths=-/mnt/pad3
+ReadWritePaths=-/mnt/pad4
+ReadWritePaths=-/mnt/upper0A
+ReadWritePaths=-/mnt/upper0B
+ReadWritePaths=-/mnt/upper0C
+ReadWritePaths=-/mnt/upper0D
+ReadWritePaths=-/mnt/upper0E
+ReadWritePaths=-/mnt/upper0F
+ReadWritePaths=-/mnt/zpad01
+ReadWritePaths=-/mnt/zpad02
+ReadWritePaths=-/mnt/zpad03
+ReadWritePaths=-/mnt/zpad04
+ReadWritePaths=-/srv/continued
+ReadWritePaths=-/srv/dial9
+ReadWritePaths=-/srv/kms-backup
+ReadWritePaths=-/srv/minio-audit
+ReadWritePaths=-/srv/minio-mqtt
+ReadWritePaths=-/srv/minio-vol
+ReadWritePaths=-/srv/minio-webhook
+ReadWritePaths=-/srv/tls-publish
+ReadWritePaths=-/srv/word-a
+ReadWritePaths=-/srv/word-b
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 
@@ -269,9 +319,26 @@ cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
 RUSTFS_KMS_KEY_DIR=/srv/kms{1...300}
 ENVEOF
 run_script after-install configure 1.0.1
-grep -Fq -- '-/srv/kms1 ' "$dropin_file"
-grep -Fq -- '-/srv/kms300' "$dropin_file"
-[[ $(tr ' ' '\n' < "$dropin_file" | grep -Ec '^-/srv/kms[0-9]+$') -eq 300 ]]
+grep -Fxq -- 'ReadWritePaths=-/srv/kms1' "$dropin_file"
+grep -Fxq -- 'ReadWritePaths=-/srv/kms300' "$dropin_file"
+[[ $(grep -Ec '^ReadWritePaths=.*/srv/kms[0-9]+$' "$dropin_file") -eq 300 ]]
+
+# Protected system paths and overlong brace-group tokens are rejected; duplicates
+# are deduplicated before consuming path budget.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/etc /etc/systemd/system //etc /var /var/tmp /var/tmp/rustfs /usr /home /root /proc /sys /dev /boot /run /var/log/rustfs"
+RUSTFS_VOLUMES="http://node1:9000/mnt/shared http://node2:9000/mnt/shared http://node3:9000/mnt/shared"
+RUSTFS_TARGET_STORE_DIR=/mnt/{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}
+RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/mnt/shared
+ReadWritePaths=-/var/log/rustfs
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 
 # A parser failure must preserve the existing drop-in instead of removing it.
 driven_before=$(cat "$dropin_file")
