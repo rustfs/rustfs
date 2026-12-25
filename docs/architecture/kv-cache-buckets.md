@@ -43,6 +43,8 @@ Model weights and every other bucket keep the erasure-coded object layer and its
 
 ## Cross-node access
 
+Inline `batch-read` admits up to 32 MiB of values in request order. A value that does not fit appears as a miss, and a later smaller value can still fit. Single-owner reads take one round trip. For multiple owners the coordinator queries `peer-read-sizes` in parallel, then sends only the selected keys and each owner's byte allowance. During a rolling upgrade a peer without size queries uses bounded single-key HEAD lookups and the original batch request format. Unavailable owners and oversized replies count as misses. Clients can split large requests or route directly to owners to avoid the sizing round trip.
+
 Ownership decides where an entry's bytes live, not who can reach them. The cache is one distributed store:
 
 - **Any client reaches any key.** An inference process on any node can query, read, and write every key, whichever node owns it. An acknowledged write is visible to clients on every node.
