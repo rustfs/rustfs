@@ -5220,6 +5220,85 @@ mod test {
         assert!(!existing_allow_alias_deny.is_allowed(&put).await);
     }
 
+    #[tokio::test]
+    async fn ghsa_67gh_builtin_and_bucket_policy_grants_isolate_website_accelerate_and_payment() {
+        let subresource_actions = [
+            S3Action::GetBucketAccelerateConfigurationAction,
+            S3Action::PutBucketAccelerateConfigurationAction,
+            S3Action::GetBucketRequestPaymentAction,
+            S3Action::PutBucketRequestPaymentAction,
+            S3Action::GetBucketWebsiteAction,
+            S3Action::PutBucketWebsiteAction,
+            S3Action::DeleteBucketWebsiteAction,
+        ];
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args_for = |action: S3Action| Args {
+            account: "user",
+            groups: &None,
+            action: Action::S3Action(action),
+            bucket: "bucket",
+            conditions: &conditions,
+            is_owner: false,
+            object: "",
+            claims: &claims,
+            deny_only: false,
+        };
+
+        let policy_admin_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketPolicy","s3:PutBucketPolicy","s3:DeleteBucketPolicy"],"Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("bucket-policy-only policy parses");
+        for action in subresource_actions {
+            assert!(
+                !policy_admin_only.is_allowed(&args_for(action)).await,
+                "bucket-policy grant must not authorize {action:?}"
+            );
+        }
+
+        for (builtin, expected) in [
+            ("readwrite", true),
+            ("consoleAdmin", true),
+            ("readonly", false),
+            ("writeonly", false),
+            ("diagnostics", false),
+        ] {
+            let (_, policy) = crate::policy::default::DEFAULT_POLICIES
+                .iter()
+                .find(|(name, _)| *name == builtin)
+                .unwrap_or_else(|| panic!("builtin policy {builtin}"));
+            for action in subresource_actions {
+                assert_eq!(policy.is_allowed(&args_for(action)).await, expected, "builtin {builtin} for {action:?}");
+            }
+        }
+
+        let aws_accelerate = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetAccelerateConfiguration","s3:PutAccelerateConfiguration"],"Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"s3:PutBucketAccelerateConfiguration","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("AWS accelerate policy parses");
+        assert!(
+            aws_accelerate
+                .is_allowed(&args_for(S3Action::GetBucketAccelerateConfigurationAction))
+                .await
+        );
+        assert!(
+            !aws_accelerate
+                .is_allowed(&args_for(S3Action::PutBucketAccelerateConfigurationAction))
+                .await,
+            "explicit Deny under either accelerate spelling must win"
+        );
+        assert!(
+            !aws_accelerate
+                .is_allowed(&args_for(S3Action::GetBucketRequestPaymentAction))
+                .await
+        );
+    }
+
     #[test]
     fn cors_normalization_only_changes_action_values_and_is_idempotent() {
         let mut policy = serde_json::json!({
