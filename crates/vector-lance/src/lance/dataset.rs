@@ -174,6 +174,8 @@ pub enum DatasetError {
     InvalidOffset,
     #[error("Lance Dataset query limit exceeds 10000")]
     InvalidQueryLimit,
+    #[error("inverted query memory budget is exhausted")]
+    TextQuerySaturated,
     #[error(transparent)]
     Budget(#[from] crate::table_catalog::VectorMaintenanceBudgetError),
     #[error("vector batch repeats a key at position {position}")]

@@ -248,6 +248,15 @@ impl Drop for LanceNumericProofCache {
 }
 
 impl LanceNumericProofCache {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn saturate_text_query_budget_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let budget = self.text_query_budget.get_or_init(super::inverted::query::new_budget);
+        budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(budget.available_permits()).expect("bounded query capacity"))
+            .expect("idle query budget")
+    }
+
     pub fn list_vectors_budget(&self) -> Arc<super::ListVectorsMemoryBudget> {
         Arc::clone(
             self.list_vectors_budget
