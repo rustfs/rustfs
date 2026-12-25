@@ -1,0 +1,67 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+{{- $endpointPort := .Values.service.endpoint.port }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rustfs.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rustfs.labels" . | nindent 4 }}
+    {{- with .Values.commonLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rustfs.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - port: {{ $endpointPort }}
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "rustfs.selectorLabels" . | nindent 14 }}
+    {{- if or $np.allowExternal $np.ingressFrom }}
+    - ports:
+        - port: {{ $endpointPort }}
+          protocol: TCP
+        - port: {{ .Values.service.console.port }}
+          protocol: TCP
+        {{- range .Values.service.extraPorts }}
+        - port: {{ .targetPort | default .port }}
+          protocol: {{ .protocol | default "TCP" }}
+        {{- end }}
+      {{- if not $np.allowExternal }}
+      from:
+        {{- toYaml $np.ingressFrom | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- with $np.extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  egress:
+    {{- if $np.allowExternalEgress }}
+    - {}
+    {{- else }}
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - ports:
+        - port: {{ $endpointPort }}
+          protocol: TCP
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "rustfs.selectorLabels" . | nindent 14 }}
+    {{- with $np.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+{{- end }}

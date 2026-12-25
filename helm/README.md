@@ -298,6 +298,12 @@ behavior.
 uer. `ClusterIssuer` or `Issuer`. |
 | mtls.existingIssuerRef.group | string | `""` | The group of external/existing certificate issuer. |
 | nameOverride | string | `""` |  |
+| networkPolicy.enabled | bool | `false` | Create a NetworkPolicy for the RustFS pods. Traffic between RustFS pods on the endpoint port is always allowed. |
+| networkPolicy.allowExternal | bool | `true` | Allow any source to reach the endpoint, console and `service.extraPorts` ports. Set `false` to allow only `networkPolicy.ingressFrom`. |
+| networkPolicy.ingressFrom | list | `[]` | NetworkPolicy peers allowed to reach the endpoint, console and `service.extraPorts` ports when `allowExternal` is `false`. |
+| networkPolicy.extraIngress | list | `[]` | Extra ingress rules, e.g. S3-only access from one namespace. |
+| networkPolicy.allowExternalEgress | bool | `true` | Allow all egress. Set `false` to allow only DNS, RustFS pods and `networkPolicy.extraEgress`. |
+| networkPolicy.extraEgress | list | `[]` | Extra egress rules, e.g. the OIDC provider, KMS, replication or OTLP targets. |
 | nodeSelector | object | `{}` |  |
 | pdb.create | bool | `false` | Enable/disable a Pod Disruption Budget creation |
 | pdb.maxUnavailable | string | `1` |  |
