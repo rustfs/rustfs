@@ -39,11 +39,13 @@ pub const REPLICA_TAG_REPAIR_PATH: &str = "/rustfs/admin/v3/replication/replica-
 pub const REPLICA_REPAIR_DEPLOYMENT_HEADER: &str = "x-rustfs-replica-repair-deployment-id";
 pub const REPLICA_REPAIR_GUARDED_DIGEST_HEADER: &str = "x-rustfs-replica-repair-evidence-sha256";
 
+/// Verified management origin and its independent CA bundle.
 pub struct SiteReplicaRepairEndpoint {
     pub origin: String,
     pub ca_cert_pem: String,
 }
 
+/// Resolves a registration for the target's deployment ID and current data origin.
 pub type SiteReplicaRepairEndpointResolver<'a> =
     dyn Fn(PeerInfo) -> BoxFuture<'static, S3Result<Option<SiteReplicaRepairEndpoint>>> + Sync + 'a;
 
@@ -161,11 +163,43 @@ impl ReplicaMetadataReport {
 /// Compare one completed source version and its exact configured replica. An apply request
 /// can fill missing tags through an upgraded RustFS target's guarded metadata operation.
 /// It does not queue resync or create target versions. Running the same request again is safe.
+/// Uses the legacy transport for site peers without an explicit target repair endpoint.
 ///
 /// # Errors
 /// Returns a storage or configuration error when the source version or configured target
 /// cannot be read. A replica without usable identity is reported as unverified.
 pub async fn inspect_legacy_replica_metadata(
+    store: Arc<ReplicationObjectStore>,
+    bucket: &str,
+    key: &str,
+    source_version_id: Uuid,
+    arn: &str,
+    apply: bool,
+    evidence: Option<&LegacyReplicaRepairEvidence>,
+) -> Result<ReplicaMetadataReport> {
+    let legacy_transport =
+        |_| -> BoxFuture<'static, S3Result<Option<SiteReplicaRepairEndpoint>>> { Box::pin(std::future::ready(Ok(None))) };
+    inspect_legacy_replica_metadata_with_site_admin(
+        store,
+        bucket,
+        key,
+        source_version_id,
+        arn,
+        apply.then_some(&legacy_transport as &SiteReplicaRepairEndpointResolver<'_>),
+        evidence,
+    )
+    .await
+}
+
+/// Inspects an exact replica and optionally applies a repair. Providing a resolver
+/// enables writes and resolves the management endpoint only when sending a site
+/// repair. A missing registration permits the legacy transport. Resolver errors
+/// reject the repair before any write is sent.
+///
+/// # Errors
+/// Returns a storage or configuration error when the source version or configured
+/// target cannot be read. Repair rejections are recorded in the report.
+pub async fn inspect_legacy_replica_metadata_with_site_admin(
     store: Arc<ReplicationObjectStore>,
     bucket: &str,
     key: &str,

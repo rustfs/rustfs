@@ -77,6 +77,7 @@ pub(crate) use replication_metadata_repair::SiteReplicaRepairTransport;
 pub use replication_metadata_repair::{
     REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_GUARDED_DIGEST_HEADER, REPLICA_TAG_REPAIR_PATH, ReplicaMetadataReport,
     ReplicaTagRepairRequest, SiteReplicaRepairEndpoint, SiteReplicaRepairEndpointResolver, inspect_legacy_replica_metadata,
+    inspect_legacy_replica_metadata_with_site_admin,
 };
 pub(crate) use replication_migration_bridge::ReplicationMigrationBridge;
 pub use replication_object_bridge::ReplicationObjectBridge;

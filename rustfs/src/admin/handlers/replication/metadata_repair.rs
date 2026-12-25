@@ -21,7 +21,7 @@ use crate::admin::runtime_sources::{app_context_from_envelope, current_region, o
 use crate::admin::storage_api::access::ReqInfo;
 use crate::admin::storage_api::replication::{
     AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, REPLICA_REPAIR_EVIDENCE_SHA256, ReplicaTagRepairRequest,
-    inspect_legacy_replica_metadata,
+    inspect_legacy_replica_metadata_with_site_admin,
 };
 use crate::admin::utils::{owned_empty_response, owned_json_response, query_value_exact, query_values_exact};
 use crate::app::object::shared::{reject_veeam_sosapi_mutation, validate_table_catalog_object_mutation};
@@ -177,7 +177,7 @@ impl LegacyReplicaQuery {
                     }))
             })
         };
-        let report = inspect_legacy_replica_metadata(
+        let report = inspect_legacy_replica_metadata_with_site_admin(
             Arc::clone(&store),
             &self.bucket,
             &self.key,
