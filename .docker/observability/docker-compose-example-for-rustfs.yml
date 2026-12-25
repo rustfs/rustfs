@@ -20,7 +20,9 @@ services:
     container_name: rustfs-server
     ports:
       - "9000:9000" # S3 API port
-      - "9001:9001" # Console port
+      - target: 9001
+        published: "9001"
+        host_ip: "${RUSTFS_MANAGEMENT_HOST_IP:-127.0.0.1}"
     environment:
       - RUSTFS_VOLUMES=/data/rustfs
       - RUSTFS_ADDRESS=0.0.0.0:9000

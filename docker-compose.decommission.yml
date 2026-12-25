@@ -27,7 +27,9 @@ services:
           exec /usr/bin/rustfs '/data/pool0/disk{1...4}' '/data/pool1/disk{1...4}'
     ports:
       - "9100:9000"
-      - "9101:9001"
+      - target: 9001
+        published: "9101"
+        host_ip: "${RUSTFS_MANAGEMENT_HOST_IP:-127.0.0.1}"
     environment:
       RUSTFS_VOLUMES: "/data/pool0/disk{1...4} /data/pool1/disk{1...4}"
       RUSTFS_ADDRESS: "0.0.0.0:9000"

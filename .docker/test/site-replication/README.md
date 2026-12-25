@@ -19,14 +19,16 @@ Because Docker named volumes usually share the same physical device in local des
 
 ## Ports
 
+Each container listens on 9000 for S3 and 9001 for management. The host publishes management on loopback by default. Set `RUSTFS_MANAGEMENT_HOST_IP` to an explicit private host address if a management client runs on another host. Recreate the containers with `docker compose up -d` after changing the mappings.
+
 Default host endpoints:
 
 - Site 1 API: `http://127.0.0.1:9000`
-- Site 1 Console: `http://127.0.0.1:9001`
+- Site 1 management and Console: `http://127.0.0.1:9001`
 - Site 2 API: `http://127.0.0.1:9010`
-- Site 2 Console: `http://127.0.0.1:9011`
+- Site 2 management and Console: `http://127.0.0.1:9011`
 - Site 3 API: `http://127.0.0.1:9020`
-- Site 3 Console: `http://127.0.0.1:9021`
+- Site 3 management and Console: `http://127.0.0.1:9021`
 
 Default credentials are `rustfsadmin` / `rustfsadmin`. These are for local testing only.
 
