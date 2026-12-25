@@ -185,7 +185,13 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
     /// A list_objects_v2 failure aborts the operation. The caller
     /// must not fall through to a destructive call when this returns
     /// Err.
-    pub(super) async fn validate_directory_empty(&self, bucket: &str, prefix: &str) -> Result<(), SftpError> {
+    /// Lists the bucket root or sub-directory prefix with the directory
+    /// marker included when needed, after authorizing ListBucket.
+    async fn list_rmdir_prefix(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<rustfs_gateway_types::dto::ListObjectsV2Output, SftpError> {
         // For sub-directory prefixes, max_keys=2 because the backend
         // may return the directory's own __XLDIR__ marker (decoded to
         // the prefix itself, e.g. "subdir/") as a content entry.
@@ -207,9 +213,12 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
 
         // Issue list_objects_v2. On Err the destructive caller never
         // runs because validate_directory_empty returns the Err.
-        let out = self
-            .run_backend("list_objects_v2", self.storage.list_objects_v2(&self.session_context, input))
-            .await?;
+        self.run_backend("list_objects_v2", self.storage.list_objects_v2(&self.session_context, input))
+            .await
+    }
+
+    pub(super) async fn validate_directory_empty(&self, bucket: &str, prefix: &str) -> Result<(), SftpError> {
+        let out = self.list_rmdir_prefix(bucket, prefix).await?;
 
         // Count content entries that are not the directory's own marker.
         // The RustFS ecfs backend decodes __XLDIR__ markers back to
@@ -220,6 +229,23 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         let has_prefixes = !out.common_prefixes.is_empty();
         if real_content_count > 0 || has_prefixes {
             return Err(SftpError::code(StatusCode::Failure));
+        }
+        Ok(())
+    }
+
+    /// Validates that a sub-directory marker exists and has no children
+    /// before RMDIR reports success. A missing marker reports NoSuchFile
+    /// instead of deleting an absent key idempotently.
+    async fn validate_subdir_exists_and_empty(&self, bucket: &str, dir_key: &str) -> Result<(), SftpError> {
+        let out = self.list_rmdir_prefix(bucket, dir_key).await?;
+        let has_marker = out.contents.iter().any(|obj| obj.key.as_str() == dir_key);
+        let real_content_count = out.contents.iter().filter(|obj| obj.key.as_str() != dir_key).count();
+        let has_prefixes = !out.common_prefixes.is_empty();
+        if real_content_count > 0 || has_prefixes {
+            return Err(SftpError::code(StatusCode::Failure));
+        }
+        if !has_marker {
+            return Err(SftpError::code(StatusCode::NoSuchFile));
         }
         Ok(())
     }
@@ -380,7 +406,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
     /// Storage encodes that key to the on-disk marker.
     pub(super) async fn rmdir_subdir_marker(&self, bucket: &str, object_key: &str) -> Result<(), SftpError> {
         let dir_key = directory_client_key(object_key);
-        self.validate_directory_empty(bucket, &dir_key).await?;
+        self.validate_subdir_exists_and_empty(bucket, &dir_key).await?;
 
         self.authorize(&S3Action::DeleteObject, bucket, Some(&dir_key)).await?;
         self.run_backend("delete_object", self.storage.delete_object(bucket, &dir_key, self.credentials()))
@@ -1105,6 +1131,13 @@ mod tests {
     #[tokio::test]
     async fn rmdir_subdir_deletes_trailing_slash_client_key() {
         let backend = Arc::new(DummyBackend::new());
+        backend.queue_list_objects_v2_ok(rustfs_gateway_types::dto::ListObjectsV2Output {
+            contents: vec![rustfs_gateway_types::dto::Object {
+                key: rustfs_gateway_types::ObjectKey::new("photos/2024/".to_string()).expect("marker key"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
         backend.queue_delete_object_ok();
         let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
         let authorized = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1140,6 +1173,19 @@ mod tests {
                 ("s3:DeleteObject", "bucket".to_string(), Some("photos/2024/".to_string())),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn rmdir_missing_subdir_returns_no_such_file_without_deleting() {
+        let backend = Arc::new(DummyBackend::new());
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+
+        let error = with_test_auth_override(|_, _, _| true, driver.rmdir(4, "/bucket/missing-dir".to_string()))
+            .await
+            .expect_err("RMDIR of a missing directory must report NoSuchFile");
+
+        assert_eq!(StatusCode::from(error), StatusCode::NoSuchFile);
+        assert!(backend.delete_object_calls().is_empty(), "missing directory must not issue DeleteObject");
     }
 
     #[tokio::test]

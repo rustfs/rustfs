@@ -25,7 +25,8 @@
 #![allow(dead_code)]
 
 use super::constants::limits::{
-    DEFAULT_BACKEND_OP_TIMEOUT_SECS, DEFAULT_HANDLES_PER_SESSION, READ_CACHE_TOTAL_MEM_DEFAULT, READ_CACHE_WINDOW_DEFAULT,
+    DEFAULT_BACKEND_OP_TIMEOUT_SECS, DEFAULT_HANDLES_PER_SESSION, DEFAULT_WRITE_BUFFER_BYTES, READ_CACHE_TOTAL_MEM_DEFAULT,
+    READ_CACHE_WINDOW_DEFAULT,
 };
 use super::driver::SftpDriver;
 use super::lifecycle::SessionDiag;
@@ -93,6 +94,8 @@ pub(super) fn build_driver(backend: Arc<DummyBackend>, part_size: u64) -> SftpDr
         READ_CACHE_WINDOW_DEFAULT,
         READ_CACHE_TOTAL_MEM_DEFAULT,
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        DEFAULT_WRITE_BUFFER_BYTES,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
         session_diag,
     )
 }
@@ -112,6 +115,8 @@ pub(super) fn build_readonly_driver(backend: Arc<DummyBackend>, part_size: u64) 
         DEFAULT_BACKEND_OP_TIMEOUT_SECS,
         READ_CACHE_WINDOW_DEFAULT,
         READ_CACHE_TOTAL_MEM_DEFAULT,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        DEFAULT_WRITE_BUFFER_BYTES,
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         session_diag,
     )
@@ -137,6 +142,8 @@ pub(super) fn build_driver_with_read_cache(
         read_cache_window,
         read_cache_total_mem_limit,
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        DEFAULT_WRITE_BUFFER_BYTES,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
         session_diag,
     )
 }
@@ -159,6 +166,31 @@ pub(super) fn build_driver_with_timeout(
         backend_op_timeout_secs,
         READ_CACHE_WINDOW_DEFAULT,
         READ_CACHE_TOTAL_MEM_DEFAULT,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        DEFAULT_WRITE_BUFFER_BYTES,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        session_diag,
+    )
+}
+
+/// Build a driver with a custom process-wide write-buffer budget.
+pub(super) fn build_driver_with_write_budget(
+    backend: Arc<DummyBackend>,
+    part_size: u64,
+    write_buffer_limit: u64,
+) -> SftpDriver<DummyBackend> {
+    let session_diag = test_session_diag();
+    SftpDriver::new(
+        backend,
+        test_session(Protocol::Sftp),
+        false,
+        part_size,
+        DEFAULT_HANDLES_PER_SESSION,
+        DEFAULT_BACKEND_OP_TIMEOUT_SECS,
+        READ_CACHE_WINDOW_DEFAULT,
+        READ_CACHE_TOTAL_MEM_DEFAULT,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        write_buffer_limit,
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         session_diag,
     )

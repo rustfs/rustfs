@@ -167,7 +167,7 @@ pub fn is_operation_supported(protocol: super::session::Protocol, action: &S3Act
             S3Action::PutObjectAcl => false,
 
             // Other operations
-            S3Action::CopyObject => false, // No native copy support in FTPS
+            S3Action::CopyObject => true,  // RNFR/RNTO maps to copy + delete
             S3Action::ListBucket => true,  // LIST command
             S3Action::ListBuckets => true, // LIST at root level
             S3Action::HeadBucket => true,  // Can check if directory exists
@@ -593,6 +593,13 @@ mod tests {
                 is_operation_supported(Protocol::WebDav, &action),
                 "WebDAV streaming PUT requires {action:?} support"
             );
+        }
+    }
+
+    #[test]
+    fn ftps_supports_rename_actions() {
+        for action in [S3Action::HeadObject, S3Action::CopyObject, S3Action::DeleteObject] {
+            assert!(is_operation_supported(Protocol::Ftps, &action), "FTPS rename requires {action:?} support");
         }
     }
 

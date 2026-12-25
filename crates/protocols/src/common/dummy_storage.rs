@@ -45,7 +45,7 @@ use rustfs_gateway_types::dto::{
     ListObjectsV2Input, ListObjectsV2Output, Object, PutObjectInput, PutObjectOutput, UploadPartCopyInput, UploadPartCopyOutput,
     UploadPartInput, UploadPartOutput,
 };
-use rustfs_gateway_types::{BucketName, ETag, ObjectKey, Timestamp};
+use rustfs_gateway_types::{BucketName, CopySourceValue, ETag, ObjectKey, Timestamp};
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -183,6 +183,14 @@ pub struct DeleteObjectCall {
     pub key: String,
 }
 
+/// Recorded invocation of copy_object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyObjectCall {
+    pub bucket: String,
+    pub key: String,
+    pub copy_source: CopySourceValue,
+}
+
 struct Inner {
     capture_upload_bodies: bool,
     upload_bodies: Vec<Vec<u8>>,
@@ -219,6 +227,7 @@ struct Inner {
     complete_multipart_calls: Vec<CompleteCall>,
     head_object_calls: Vec<HeadObjectCall>,
     delete_object_calls: Vec<DeleteObjectCall>,
+    copy_object_calls: Vec<CopyObjectCall>,
     create_bucket_calls: Vec<String>,
     create_bucket_if_absent_calls: Vec<String>,
     delete_bucket_calls: Vec<String>,
@@ -280,6 +289,7 @@ impl Inner {
             complete_multipart_calls: Vec::new(),
             head_object_calls: Vec::new(),
             delete_object_calls: Vec::new(),
+            copy_object_calls: Vec::new(),
             create_bucket_calls: Vec::new(),
             create_bucket_if_absent_calls: Vec::new(),
             delete_bucket_calls: Vec::new(),
@@ -429,6 +439,15 @@ impl DummyBackend {
             .expect("lock")
             .put_object
             .push_back(Ok(PutObjectOutput::default()));
+    }
+
+    /// Queue a copy_object Ok response (default CopyObjectOutput).
+    pub fn queue_copy_object_ok(&self) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .copy_object
+            .push_back(Ok(CopyObjectOutput::default()));
     }
 
     /// Queue a successful create_bucket. Authorization tests use this to tell
@@ -799,6 +818,11 @@ impl DummyBackend {
     pub fn head_object_calls(&self) -> Vec<HeadObjectCall> {
         self.inner.lock().expect("lock").head_object_calls.clone()
     }
+
+    /// Snapshot the recorded copy_object invocations.
+    pub fn copy_object_calls(&self) -> Vec<CopyObjectCall> {
+        self.inner.lock().expect("lock").copy_object_calls.clone()
+    }
 }
 
 #[async_trait]
@@ -1039,8 +1063,28 @@ impl StorageBackend for DummyBackend {
         }
     }
 
-    async fn copy_object(&self, _input: CopyObjectInput, _credentials: &Credentials) -> Result<CopyObjectOutput, Self::Error> {
-        match self.inner.lock().expect("lock").copy_object.pop_front() {
+    #[cfg(feature = "ftps")]
+    async fn rename_object(&self, input: CopyObjectInput, credentials: &Credentials) -> rustfs_s3_types::S3Result<()> {
+        let CopySourceValue::Bucket { bucket, key, .. } = input.copy_source.clone() else {
+            return Err(rustfs_s3_types::s3_error!(NotImplemented));
+        };
+        self.copy_object(input, credentials)
+            .await
+            .map_err(|_| rustfs_s3_types::s3_error!(InternalError))?;
+        self.delete_object(&bucket, &key, credentials)
+            .await
+            .map_err(|_| rustfs_s3_types::s3_error!(InternalError))?;
+        Ok(())
+    }
+
+    async fn copy_object(&self, input: CopyObjectInput, _credentials: &Credentials) -> Result<CopyObjectOutput, Self::Error> {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.copy_object_calls.push(CopyObjectCall {
+            bucket: input.bucket.as_str().to_owned(),
+            key: input.key.as_str().to_owned(),
+            copy_source: input.copy_source,
+        });
+        match inner.copy_object.pop_front() {
             Some(r) => r,
             None => Err(DummyError::Unconfigured("copy_object")),
         }

@@ -839,6 +839,33 @@ impl rustfs_protocols::common::client::s3::StorageBackend for ProtocolStorageCli
         .await
     }
 
+    #[cfg(feature = "ftps")]
+    async fn rename_object(
+        &self,
+        input: gateway_dto::CopyObjectInput,
+        credentials: &rustfs_credentials::Credentials,
+    ) -> rustfs_s3_types::S3Result<()> {
+        let rustfs_gateway_types::CopySourceValue::Bucket { bucket, key, .. } = &input.copy_source else {
+            return Err(rustfs_s3_types::s3_error!(NotImplemented));
+        };
+        let request = |method, bucket: &str, key: &str| -> rustfs_s3_types::S3Result<_> {
+            Ok(self.create_envelope(
+                method,
+                build_object_uri(bucket, key, &[])?,
+                RequestParams {
+                    bucket: Some(bucket.to_owned()),
+                    object: Some(key.to_owned()),
+                    credentials,
+                },
+            ))
+        };
+        let delete = request(Method::DELETE, bucket, key)?;
+        let copy = request(Method::PUT, input.bucket.as_str(), input.key.as_str())?;
+        let input = owned::copy_input(input)?;
+        rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::CopyObject);
+        self.owned_usecase().execute_rename_object(copy, input, delete).await
+    }
+
     async fn copy_object(
         &self,
         input: gateway_dto::CopyObjectInput,

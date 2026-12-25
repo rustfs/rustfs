@@ -677,16 +677,38 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         // can await without conflicting with the live &mut phase borrow.
         let bucket_owned = bucket.clone();
         let key_owned = key.clone();
+        let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
 
-        write_dispatch_append_bytes(phase, &data)?;
+        if !self.reserve_write_buffer(handle, data_len) {
+            tracing::warn!(
+                event = EVENT_SFTP_WRITE_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_SFTP_WRITE,
+                result = "write_buffer_budget_exhausted",
+                limit = self.write_buffer_limit,
+                requested = data_len,
+                "SFTP write buffer budget exhausted"
+            );
+            return Err(SftpError::code(StatusCode::Failure));
+        }
+        if let Err(err) = write_dispatch_append_bytes(phase, &data) {
+            self.release_write_buffer(handle, data_len);
+            return Err(err);
+        }
 
         while write_dispatch_has_full_part(phase, part_size) {
             if matches!(phase, WritePhase::Buffering { .. }) {
                 self.write_dispatch_begin_streaming(handle, phase, &bucket_owned, &key_owned, open_attrs)
                     .await?;
             }
-            self.write_dispatch_flush_one_part(phase, &bucket_owned, &key_owned, part_size)
-                .await?;
+            if let Err(err) = self
+                .write_dispatch_flush_one_part(phase, &bucket_owned, &key_owned, part_size)
+                .await
+            {
+                self.release_all_write_buffer(handle);
+                return Err(err);
+            }
+            self.release_write_buffer(handle, part_size);
         }
 
         attrs.size = Some(write_dispatch_byte_count(phase, part_size, true).unwrap_or(u64::MAX));
@@ -803,6 +825,10 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
                     return Err(SftpError::code(StatusCode::Failure));
                 }
                 let drained: Vec<u8> = part_buffer.drain(..part_size as usize).collect();
+                // The reservation for the drained part is released after upload,
+                // so drop the buffer's retained allocation instead of keeping it
+                // charged at zero.
+                part_buffer.shrink_to(0);
                 (upload_id.clone(), *abort_authorized, *next_part_number, drained)
             }
             _ => {
@@ -1146,11 +1172,14 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
 #[cfg(test)]
 mod tests {
     use super::super::constants::limits::S3_MAX_MULTIPART_PARTS;
-    use super::super::test_support::{TEST_PART_SIZE, build_driver, build_driver_with_timeout, write_handle};
+    use super::super::test_support::{
+        TEST_PART_SIZE, build_driver, build_driver_with_timeout, build_driver_with_write_budget, write_handle,
+    };
     use super::*;
     use crate::common::dummy_storage::{AbortCall, DummyBackend, DummyError};
     use crate::common::gateway::with_test_auth_override;
     use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+    use russh_sftp::server::Handler;
     use rustfs_credentials::Credentials;
     use std::sync::Arc;
     use std::time::Duration;
@@ -2491,5 +2520,112 @@ mod tests {
             1,
             "non-retryable error must not consume a second queued response"
         );
+    }
+
+    #[tokio::test]
+    async fn write_buffer_budget_rejects_excess_and_releases_on_flush() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_create_multipart_upload_ok("UP-BUDGET");
+        backend.queue_upload_part_ok("etag-budget-1");
+        let part_size = 1024;
+        let mut driver = build_driver_with_write_budget(backend.clone(), part_size, 1500);
+        let handle_id = driver
+            .allocate_handle(write_handle("bucket", "k", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate");
+        let mut state = driver.handles.remove(&handle_id).expect("handle");
+        let shared = Arc::clone(&driver.write_buffer_in_use);
+
+        with_test_auth_override(|_, _, _| true, driver.write_dispatch(&handle_id, &mut state, 0, vec![1u8; 1000]))
+            .await
+            .expect("write within budget must succeed");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 1000);
+
+        let err = with_test_auth_override(|_, _, _| true, driver.write_dispatch(&handle_id, &mut state, 1000, vec![2u8; 600]))
+            .await
+            .expect_err("write past the global budget must fail");
+        assert!(matches!(err.0, StatusCode::Failure));
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 1000);
+
+        with_test_auth_override(|_, _, _| true, driver.write_dispatch(&handle_id, &mut state, 1000, vec![3u8; 24]))
+            .await
+            .expect("completing the part must flush it");
+        assert_eq!(
+            shared.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "flushing a full part must release its reserved bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn flushing_multiple_handles_releases_part_buffer_capacity() {
+        let backend = Arc::new(DummyBackend::new());
+        for tag in ["a", "b"] {
+            backend.queue_create_multipart_upload_ok(format!("UP-{tag}"));
+            backend.queue_upload_part_ok(format!("etag-{tag}"));
+        }
+        let part_size = 1024;
+        let mut driver = build_driver_with_write_budget(backend, part_size, part_size * 2);
+        let handle_a = driver
+            .allocate_handle(write_handle("bucket", "k-a", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate a");
+        let handle_b = driver
+            .allocate_handle(write_handle("bucket", "k-b", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate b");
+        let mut state_a = driver.handles.remove(&handle_a).expect("handle a");
+        let mut state_b = driver.handles.remove(&handle_b).expect("handle b");
+        let shared = Arc::clone(&driver.write_buffer_in_use);
+
+        with_test_auth_override(
+            |_, _, _| true,
+            driver.write_dispatch(&handle_a, &mut state_a, 0, vec![1u8; part_size as usize]),
+        )
+        .await
+        .expect("flush handle a");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 0);
+        with_test_auth_override(
+            |_, _, _| true,
+            driver.write_dispatch(&handle_b, &mut state_b, 0, vec![2u8; part_size as usize]),
+        )
+        .await
+        .expect("flush handle b");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        for (handle, state) in [("a", &state_a), ("b", &state_b)] {
+            let HandleState::Write {
+                phase: WritePhase::Streaming { part_buffer, .. },
+                ..
+            } = state
+            else {
+                panic!("handle {handle} must remain in Streaming phase");
+            };
+            assert!(part_buffer.is_empty(), "handle {handle} drained its full part");
+            assert_eq!(
+                part_buffer.capacity(),
+                0,
+                "handle {handle} must not retain an uncharged part allocation after flush"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn close_releases_write_buffer_reservation() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_put_object_ok();
+        let mut driver = build_driver_with_write_budget(backend, 1024, 1500);
+        let handle_id = driver
+            .allocate_handle(write_handle("bucket", "k", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate");
+        let mut state = driver.handles.remove(&handle_id).expect("handle");
+        let shared = Arc::clone(&driver.write_buffer_in_use);
+        with_test_auth_override(|_, _, _| true, driver.write_dispatch(&handle_id, &mut state, 0, vec![1u8; 500]))
+            .await
+            .expect("write within budget must succeed");
+        driver.handles.insert(handle_id.clone(), state);
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 500);
+
+        with_test_auth_override(|_, _, _| true, driver.close(1, handle_id.into()))
+            .await
+            .expect("close must succeed");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 }
