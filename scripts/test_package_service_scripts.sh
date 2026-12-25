@@ -444,16 +444,26 @@ printf 'RUSTFS_TARGET_STORE_DIR=/srv/%s\n' "$long_token" > "${test_tmp}/etc/defa
 run_script after-install configure 1.0.1
 [[ "$(cat "$dropin_file")" == "$driven_before" ]]
 
-# Symlink components are rejected while safe sibling paths remain writable.
+# Symlink components are rejected while unrelated safe paths remain writable.
 /bin/mkdir -p "${test_tmp}/sandbox/base/safe"
 ln -s /etc "${test_tmp}/sandbox/base/escape"
 cat > "${test_tmp}/etc/default/rustfs" <<ENVEOF
-RUSTFS_VOLUMES="${test_tmp}/sandbox/base/escape ${test_tmp}/sandbox/base/escape/sub ${test_tmp}/sandbox/base/safe"
+RUSTFS_VOLUMES="${test_tmp}/sandbox/base/escape ${test_tmp}/sandbox/base/escape/sub ${test_tmp}/sandbox/base/safe /srv/symlink-safe"
 ENVEOF
 run_script after-install configure 1.0.1
-grep -Fxq -- "ReadWritePaths=-${test_tmp}/sandbox/base/safe" "$dropin_file"
+grep -Fxq -- 'ReadWritePaths=-/srv/symlink-safe' "$dropin_file"
 if grep -Fq "sandbox/base/escape" "$dropin_file"; then
   echo "FAIL: symlinked configured path escaped into the drop-in" >&2
+  exit 1
+fi
+helper_script="${test_tmp}/path_has_symlink_component.sh"
+sed -n '/^path_has_symlink_component()/,/^}/p' "${test_tmp}/after-install" > "$helper_script"
+if ! sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_tmp}/sandbox/base/escape"; then
+  echo "FAIL: path_has_symlink_component missed a symlink component" >&2
+  exit 1
+fi
+if sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_tmp}/sandbox/base/safe"; then
+  echo "FAIL: path_has_symlink_component rejected a real directory" >&2
   exit 1
 fi
 
