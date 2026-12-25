@@ -1265,17 +1265,16 @@ impl VaultKmsClient {
     ) -> Result<DataKeyInfo> {
         debug!("Generating data key for master key: {}", request.master_key_id);
 
+        // Single read of the key record: the status that permits generation, the
+        // material we wrap with, and the version stamped into the envelope must all
+        // come from the same snapshot, or a concurrent disable/delete/rotation could
+        // let a key pass the gate or wrap under a version different from the one checked.
         let key_data = self.get_key_data(&request.master_key_id).await?;
         ensure_key_status_permits(&request.master_key_id, &key_data.status, StateGatedOperation::GenerateDataKey)?;
 
         // Generate random data key material using the existing method
         let plaintext_key = generate_key_material(&request.key_spec)?;
 
-        // Encrypt the data key with the current master key material. Single read of
-        // the key record: the material we wrap with and the version we stamp into
-        // the envelope must come from the same snapshot, or a concurrent rotation
-        // could stamp a version that never wrapped this DEK.
-        let key_data = self.get_key_data(&request.master_key_id).await?;
         let key_material =
             decode_stored_key_material(&request.master_key_id, &key_data.encrypted_key_material).inspect_err(|error| {
                 warn!(key_id = %request.master_key_id, %error, "Vault KMS key material failed validation");
@@ -5981,6 +5980,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn wired_generate_data_key_uses_one_key_record_snapshot() {
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(kv2_read_data(&healthy_key_data())),
+            ScriptedResponse::ok(kv2_metadata_read_data(1)),
+            ScriptedResponse::ok(kv2_read_data(&healthy_key_data())),
+            ScriptedResponse::ok(kv2_write_ack()),
+        ])
+        .await;
+
+        let data_key = client
+            .generate_data_key(&integration_generate_request("wired-key"), None)
+            .await
+            .expect("generate_data_key must wrap from one key-record snapshot");
+        let envelope: DataKeyEnvelope = serde_json::from_slice(&data_key.ciphertext).expect("parse envelope");
+        assert_eq!(envelope.master_key_version, Some(1));
+
+        assert_eq!(
+            vault.requests(),
+            vec![
+                "GET /v1/secret/data/rustfs/kms/keys/wired-key".to_string(),
+                "GET /v1/secret/metadata/rustfs/kms/keys/wired-key".to_string(),
+                "GET /v1/secret/data/rustfs/kms/keys/wired-key?version=1".to_string(),
+                "POST /v1/secret/data/rustfs/kms/keys/wired-key".to_string(),
+            ],
+            "the state gate and wrap material must come from one key-record read before the budget reservation"
+        );
+    }
+
     /// The wrap counter is block-reserved, never written per wrap: N wraps
     /// with N < [`WRAP_BUDGET_BLOCK`] perform exactly one check-and-set
     /// reservation write, and the persisted value is the full block — an
@@ -6088,8 +6116,7 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let (vault, client) = scripted_client(vec![
-            // generate_data_key: the state-gate read and the wrap snapshot.
-            ScriptedResponse::ok(kv2_read_data(&healthy_key_data())),
+            // generate_data_key's single key-record read for state and material.
             ScriptedResponse::ok(kv2_read_data(&healthy_key_data())),
             // The reservation's versioned read succeeds...
             ScriptedResponse::ok(kv2_metadata_read_data(1)),
@@ -6107,7 +6134,7 @@ mod tests {
         assert!(!data_key.ciphertext.is_empty());
 
         let requests = vault.requests();
-        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert_eq!(requests.len(), 4, "{requests:?}");
         assert_eq!(
             requests.iter().filter(|line| line.starts_with("POST ")).count(),
             1,

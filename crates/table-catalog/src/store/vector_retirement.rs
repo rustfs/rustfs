@@ -1366,12 +1366,24 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                             has_blocked_unfinished_job = true;
                         }
                         VectorMaintenanceJobState::RetryScheduled => {
+                            let require_exact_base_head = !matches!(
+                                job.kind(),
+                                VectorMaintenanceKind::DeleteRecovery
+                                    | VectorMaintenanceKind::HistoryGc
+                                    | VectorMaintenanceKind::OrphanGc
+                            );
+                            let superseded = require_exact_base_head
+                                && job
+                                    .input()
+                                    .base_head()
+                                    .as_ref()
+                                    .is_some_and(|expected| observed.head() != Some(expected));
                             let due = job
                                 .next_retry_at()
                                 .as_ref()
                                 .and_then(|ts| vector_maintenance_timestamp(ts).ok())
                                 .is_none_or(|retry_after| retry_after <= now);
-                            if due {
+                            if due || superseded {
                                 return Ok(true);
                             }
                             has_blocked_unfinished_job = true;

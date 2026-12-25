@@ -82,6 +82,9 @@ Invalid values fall into four classes:
 | `RUSTFS_SFTP_BACKEND_OP_TIMEOUT_SECS` | `60` | `5` to `600` | warn, default |
 | `RUSTFS_SFTP_READ_CACHE_WINDOW_BYTES` | `4194304` | `0` disables, else 256 KiB to 64 MiB | warn, default |
 | `RUSTFS_SFTP_READ_CACHE_TOTAL_MEM_BYTES` | `268435456` | at least 16 MiB | warn, default |
+| `RUSTFS_SFTP_MAX_CONNECTIONS` | `1024` (`DEFAULT_MAX_CONNECTIONS`) | positive integer | warn, default |
+| `RUSTFS_SFTP_MAX_CHANNELS_PER_CONNECTION` | `4` (`DEFAULT_MAX_CHANNELS_PER_CONNECTION`) | positive integer | warn, default |
+| `RUSTFS_SFTP_WRITE_BUFFER_BYTES` | `1073741824` (`DEFAULT_WRITE_BUFFER_BYTES`) | at least `RUSTFS_SFTP_PART_SIZE` | warn, default |
 | `RUSTFS_SFTP_HOST_KEY_RELOAD_ENABLE` | `false` (`DEFAULT_SFTP_HOST_KEY_RELOAD_ENABLE`) | boolean | warn, default |
 | `RUSTFS_SFTP_HOST_KEY_RELOAD_INTERVAL` | `30` (`DEFAULT_SFTP_HOST_KEY_RELOAD_INTERVAL`) | seconds, minimum 5 | clamped to 5 |
 
@@ -92,7 +95,8 @@ Notes on individual variables:
 - `RUSTFS_SFTP_IDLE_TIMEOUT` cannot be `0`; see the sessions section for what closes idle sessions.
 - `RUSTFS_SFTP_PART_SIZE` bounds follow S3 multipart limits; see the large files section before changing it.
 - `RUSTFS_SFTP_READ_CACHE_WINDOW_BYTES=0` disables read caching, turning every client read request into one backend call.
-- Worst-case buffered write memory per session is the handle cap times the part size: 64 handles at 16 MiB is 1 GiB per session. The server imposes no limit on concurrent sessions, so the total worst case is that figure times the number of connected clients. Only the read cache has a global cap. Enforce connection limits externally if that matters.
+- `RUSTFS_SFTP_MAX_CONNECTIONS` bounds concurrent sessions: the accept loop holds one permit per session and waits for a permit when saturated, leaving excess connections in the kernel backlog. `RUSTFS_SFTP_MAX_CHANNELS_PER_CONNECTION` bounds open SSH channels per connection, including channels already running an SFTP subsystem; excess channel opens are rejected with `SSH_OPEN_ADMINISTRATIVELY_PROHIBITED`.
+- `RUSTFS_SFTP_WRITE_BUFFER_BYTES` bounds the process-wide bytes reserved for write-handle part buffers across every session and channel. A write that would exceed the budget fails with `SSH_FX_FAILURE` before its bytes are appended; reservation is released when a full part flushes, when a handle fails, and when a handle closes or its session ends. The effective default is never below one `RUSTFS_SFTP_PART_SIZE` so a single upload can accumulate and flush a full part.
 
 ## Sessions and Cleanup
 

@@ -83,7 +83,6 @@ use rustfs_signer::constants::UNSIGNED_PAYLOAD;
 use rustfs_signer::sign_v4;
 use rustfs_tls_runtime::GlobalPublishedOutboundTlsState;
 use rustfs_utils::egress::{OutboundUrlError, validate_outbound_url};
-use rustfs_utils::http::get_source_scheme;
 use rustls_pki_types::pem::PemObject;
 use serde::Deserialize;
 use serde::Serialize;
