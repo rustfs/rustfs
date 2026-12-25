@@ -24,6 +24,7 @@ const OPERATION_PREFIX: &str = "save-replication-rule-";
 
 pub(in crate::admin::handlers) struct GetOperationV5Handler;
 pub(in crate::admin::handlers) struct ListOperationsV5Handler;
+pub(in crate::admin::handlers) struct ListOperationResultsV5Handler;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -40,15 +41,30 @@ struct ListCursor {
     admitted_by: OffsetDateTime,
 }
 
+#[derive(Deserialize, Serialize)]
+struct ResultsCursor {
+    offset: usize,
+    issued_at: OffsetDateTime,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResultsQuery {
+    filter: Option<String>,
+    page_size: Option<String>,
+    page_token: Option<String>,
+}
+
 fn filter_state(expression: &str) -> S3Result<String> {
+    parse_state_filter(expression, &["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED"])
+}
+
+fn parse_state_filter(expression: &str, states: &[&str]) -> S3Result<String> {
     let invalid = || s3_error!(InvalidArgument, "expected a single operation state equality");
     let literal = expression.trim().strip_prefix("state").ok_or_else(invalid)?.trim_start();
     let literal = literal.strip_prefix('=').ok_or_else(invalid)?;
     let state: String = serde_json::from_str(literal).map_err(|_| invalid())?;
-    match state.as_str() {
-        "PENDING" | "RUNNING" | "SUCCEEDED" | "PARTIAL" | "FAILED" => Ok(state),
-        _ => Err(invalid()),
-    }
+    states.contains(&state.as_str()).then_some(state).ok_or_else(invalid)
 }
 
 fn target_bucket(target: &str) -> S3Result<&str> {
@@ -88,6 +104,55 @@ fn time_string(time: OffsetDateTime) -> S3Result<String> {
     time.format(&Rfc3339).map_err(|_| s3_error!(ServiceUnavailable))
 }
 
+fn operation_results(bucket: &str, id: Uuid, receipt: &OperationReceipt, state: Option<&str>) -> S3Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    let mut append = |sequence: u64, step, status, updated, error| -> S3Result<()> {
+        if state.is_some_and(|state| state != status) {
+            return Ok(());
+        }
+        let mut result = json!({
+            "name": format!("operations/{OPERATION_PREFIX}{id}/results/{step}"),
+            "sequence": sequence.to_string(),
+            "target": format!("buckets/{bucket}/replication"),
+            "state": status,
+            "retryable": false,
+            "updateTime": time_string(updated)?,
+        });
+        if let Some((code, message)) = error {
+            result["error"] = json!({"code": code, "message": message, "details": []});
+        }
+        rows.push(result);
+        Ok(())
+    };
+    if let Some(at) = receipt.conflict_at {
+        append(
+            1,
+            "save-rule",
+            "FAILED",
+            at,
+            Some((10, "replication configuration changed before the commit")),
+        )?;
+    } else if let Some(commit) = &receipt.commit {
+        // Terminal receipts are immutable, so pages always see the same sequence.
+        match receipt.propagation {
+            SitePropagation::Pending => (),
+            SitePropagation::NotRequired => append(1, "save-rule", "SUCCEEDED", commit.revision, None)?,
+            SitePropagation::Confirmed { outcome, completed_at } => {
+                append(1, "save-rule", "SUCCEEDED", commit.revision, None)?;
+                let (state, error) = match outcome {
+                    SitePropagationOutcome::Succeeded => ("SUCCEEDED", None),
+                    SitePropagationOutcome::Failed => ("FAILED", Some((14, "replication site update failed"))),
+                    SitePropagationOutcome::Unconfirmed => {
+                        ("UNCONFIRMED", Some((2, "replication site update remains unconfirmed")))
+                    }
+                };
+                append(2, "site-replication", state, completed_at, error)?;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 pub(super) fn render_operation(bucket: &str, id: Uuid, receipt: OperationReceipt) -> S3Result<Value> {
     let mut output = json!({
         "name": format!("operations/{OPERATION_PREFIX}{id}"),
@@ -102,6 +167,7 @@ pub(super) fn render_operation(bucket: &str, id: Uuid, receipt: OperationReceipt
     });
     if let Some(conflict_at) = receipt.conflict_at {
         output["done"] = json!(true);
+        output["metadata"]["resultsAvailable"] = json!(true);
         output["metadata"]["state"] = json!("FAILED");
         output["metadata"]["updateTime"] = json!(time_string(conflict_at)?);
         output["error"] = json!({
@@ -138,6 +204,7 @@ pub(super) fn render_operation(bucket: &str, id: Uuid, receipt: OperationReceipt
         },
     };
     output["done"] = json!(true);
+    output["metadata"]["resultsAvailable"] = json!(true);
     output["metadata"]["state"] = json!(state);
     output["metadata"]["updateTime"] = json!(time_string(updated)?);
     output["response"] = json!({"state": state, "steps": steps, "ruleId": commit.rule_id, "targetArn": commit.target_arn});
@@ -188,6 +255,53 @@ impl Operation for GetOperationV5Handler {
         };
         let (bucket, receipt) = read_operation(store, &mut req, request, None).await?.ok_or_else(not_found)?;
         owned_json_response(StatusCode::OK, &render_operation(&bucket, id, receipt)?)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for ListOperationResultsV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let store = authenticate_settings_request(&mut req).await?;
+        let not_found = || s3_error!(NoSuchKey, "operation not found");
+        let id = params.get("operation").and_then(operation_id).ok_or_else(not_found)?;
+        let caller = caller_digest(&req)?;
+        let request = ReplicationRuleRequest {
+            id,
+            caller_digest: caller,
+        };
+        let (bucket, receipt) = read_operation(store, &mut req, request, None).await?.ok_or_else(not_found)?;
+        let query: ResultsQuery = parse_query(req.uri().query())?;
+        let state = query
+            .filter
+            .as_deref()
+            .map(|expression| parse_state_filter(expression, &["SUCCEEDED", "FAILED", "UNCONFIRMED"]))
+            .transpose()?;
+        let size = page_size(query.page_size.as_deref())?;
+        let scope = PageScope::new(&req, "ListOperationResults", &(caller, id, &state))?;
+        let now = OffsetDateTime::now_utc();
+        let cursor = scope
+            .decode::<ResultsCursor>(query.page_token.as_deref())?
+            .unwrap_or(ResultsCursor {
+                offset: 0,
+                issued_at: now,
+            });
+        if now - cursor.issued_at >= Duration::minutes(15) {
+            return Err(invalid_page_token());
+        }
+        let rows = operation_results(&bucket, id, &receipt, state.as_deref())?;
+        if cursor.offset != 0 && cursor.offset >= rows.len() {
+            return Err(invalid_page_token());
+        }
+        let next_offset = cursor.offset + size;
+        let more = next_offset < rows.len();
+        let mut response = json!({"results": rows.into_iter().skip(cursor.offset).take(size).collect::<Vec<_>>()});
+        if more {
+            response["nextPageToken"] = json!(scope.encode(&ResultsCursor {
+                offset: next_offset,
+                issued_at: cursor.issued_at
+            })?);
+        }
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -255,7 +369,9 @@ impl Operation for ListOperationsV5Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin::handlers::operation_claims_v5::{OperationBinding, claim_operation};
+    use crate::admin::handlers::operation_claims_v5::{
+        OperationBinding, claim_operation, record_replication_commit, record_site_propagation,
+    };
     use crate::admin::operation::test_support::TestRequest;
     use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleCommit;
     use http::Method;
@@ -413,6 +529,7 @@ mod tests {
             let save_path = format!("/rustfs/admin/v5/buckets/{bucket}/replication:saveRule");
             let mut router = matchit::Router::new();
             router.insert("/rustfs/admin/v5/operations/{operation}", ()).unwrap();
+            router.insert("/rustfs/admin/v5/operations/{operation}/results", ()).unwrap();
             router
                 .insert("/rustfs/admin/v5/buckets/{bucket}/replication:saveRule", ())
                 .unwrap();
@@ -558,15 +675,72 @@ mod tests {
                 "InvalidPageToken"
             );
 
+            let details = ReplicationRuleRequest {
+                id: Uuid::from_u128(0x50000000_0000_4000_8000_000000000000),
+                caller_digest: owner,
+            };
+            let details_path = format!("/rustfs/admin/v5/operations/{OPERATION_PREFIX}{}/results", details.id);
+            let read_details = |query: &str, owner: bool| {
+                let path = format!("{details_path}{query}");
+                let req = TestRequest::new(Method::GET, path.as_str())
+                    .header("host", "manage.test")
+                    .extension(slot.clone());
+                let req = if owner {
+                    req.credentials(access_key, secret_key, None)
+                } else {
+                    req.credentials("operation-root", "operation-fixture-secret", None)
+                };
+                let params = router.at(&details_path).unwrap().params;
+                async move {
+                    let response = ListOperationResultsV5Handler.call(req.build(), params).await?;
+                    let (status, _, mut body) = response.into_parts();
+                    assert_eq!(status, StatusCode::OK);
+                    Ok::<Value, rustfs_s3_types::S3Error>(
+                        serde_json::from_slice(&body.store_all_limited(8192).await.unwrap()).unwrap(),
+                    )
+                }
+            };
+            claim_operation(Arc::clone(&store), details, &binding, true).await.unwrap();
+            let commit = ReplicationRuleCommit {
+                request: details,
+                rule_id: "detail-rule".into(),
+                target_arn: target.into(),
+                revision: OffsetDateTime::now_utc(),
+            };
+            record_replication_commit(Arc::clone(&store), bucket, binding.bucket_incarnation, commit.clone())
+                .await
+                .unwrap();
+            assert_eq!(read_details("", true).await.unwrap(), json!({"results":[]}));
+            record_site_propagation(Arc::clone(&store), &commit, SitePropagationOutcome::Unconfirmed)
+                .await
+                .unwrap();
+            let first = read_details("?pageSize=1", true).await.unwrap();
+            assert_eq!(first["results"][0]["sequence"], "1");
+            assert_eq!(first["results"][0]["state"], "SUCCEEDED");
+            let cursor = first["nextPageToken"].as_str().unwrap();
+            let after = format!("?pageSize=2&pageToken={cursor}");
+            let last = read_details(&after, true).await.unwrap();
+            assert_eq!(last["results"][0]["sequence"], "2");
+            assert_eq!(last["results"][0]["state"], "UNCONFIRMED");
+            assert_eq!(last["results"][0]["retryable"], false);
+            assert!(last.get("nextPageToken").is_none());
+            let filtered = read_details("?filter=state%3D%22UNCONFIRMED%22", true).await.unwrap();
+            assert_eq!(filtered["results"][0], last["results"][0]);
+            let changed_filter = format!("{after}&filter=state%3D%22UNCONFIRMED%22");
+            assert_eq!(read_details(&changed_filter, true).await.unwrap_err().code().as_str(), "InvalidPageToken");
+            assert_eq!(read_details(&after, false).await.unwrap_err().code(), &S3ErrorCode::NoSuchKey);
+
             iam.policy_db_set(access_key, UserType::Reg, false, "").await.unwrap();
             let revoked = GetOperationV5Handler.call(caller(), params()).await.unwrap_err();
             assert_eq!(revoked.code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(read_details(&after, true).await.unwrap_err().code(), &S3ErrorCode::AccessDenied);
             assert_eq!(listed_operations(list_caller(&next)).await.unwrap(), json!({"operations": []}));
             iam.policy_db_set(access_key, UserType::Reg, false, policy).await.unwrap();
             store.delete_bucket(bucket, &DeleteBucketOptions::default()).await.unwrap();
             store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
             let gone = GetOperationV5Handler.call(caller(), params()).await.unwrap_err();
             assert_eq!(gone.code(), &S3ErrorCode::NoSuchKey);
+            assert_eq!(read_details(&after, true).await.unwrap_err().code(), &S3ErrorCode::NoSuchKey);
             assert_eq!(listed_operations(list_caller("")).await.unwrap(), json!({"operations": []}));
             let rebound = SaveBucketReplicationRuleV5Handler
                 .call(save(&input), save_params())
@@ -616,6 +790,9 @@ mod tests {
         assert!(pending.get("response").is_none());
         let mut conflicted = receipt.clone();
         conflicted.conflict_at = Some(now);
+        let failure = operation_results("source", id, &conflicted, None).unwrap();
+        assert_eq!(failure[0]["state"], "FAILED");
+        assert_eq!(failure[0]["error"]["code"], 10);
         let conflicted = render_operation("source", id, conflicted).unwrap();
         assert_eq!(conflicted["done"], true);
         assert_eq!(conflicted["error"]["code"], 10);
@@ -633,10 +810,12 @@ mod tests {
         assert_eq!(running["name"], format!("operations/{operation}"));
         assert_eq!(running["metadata"]["state"], "RUNNING");
         assert_eq!(running["done"], false);
+        assert_eq!(running["metadata"]["resultsAvailable"], false);
         assert!(running.get("response").is_none());
         receipt.propagation = SitePropagation::NotRequired;
         let success = render_operation("source", id, receipt.clone()).unwrap();
         assert_eq!(success["response"]["state"], "SUCCEEDED");
+        assert_eq!(success["metadata"]["resultsAvailable"], true);
         assert_eq!(success["response"]["steps"].as_array().unwrap().len(), 1);
         receipt.propagation = SitePropagation::Confirmed {
             outcome: SitePropagationOutcome::Failed,

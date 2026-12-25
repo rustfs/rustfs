@@ -2165,6 +2165,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Get,
+        "/rustfs/admin/v5/operations/{operation}/results",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Get,
         "/rustfs/admin/v5/buckets/{bucket}/notifications",
         DeferredRoutePolicyReason::MultipleActions,
     ),

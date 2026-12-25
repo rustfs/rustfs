@@ -52,6 +52,25 @@
         }
       }
     },
+    "/operations/{operation}/results": {
+      "get": {
+        "operationId": "ListOperationResults",
+        "description": "Page through the recorded results of a replication rule save. Requires ownership and current read permission on the original bucket. Results appear when the receipt reaches a terminal state. Tokens expire after 15 minutes.",
+        "parameters": [
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^save-replication-rule-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
+          {"name": "filter", "in": "query", "description": "A single equality on state. Supported states are SUCCEEDED, FAILED, and UNCONFIRMED.", "schema": {"type": "string"}},
+          {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
+          {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Results in sequence order within the filtered view.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OperationResultList"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/buckets/{bucket}/quota": {
       "get": {
         "operationId": "GetBucketQuota",
@@ -3091,6 +3110,30 @@
         "properties": {
           "operations": {"type": "array", "items": {"$ref": "#/components/schemas/Operation"}},
           "nextPageToken": {"type": "string"}
+        }
+      },
+      "OperationResultList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["results"],
+        "properties": {
+          "results": {"type": "array", "items": {"$ref": "#/components/schemas/OperationResult"}},
+          "nextPageToken": {"type": "string"}
+        }
+      },
+      "OperationResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "sequence", "state", "retryable"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^operations/[^/]+/results/[^/]+$"},
+          "sequence": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+          "inputIndex": {"type": "integer", "minimum": 0},
+          "target": {"type": "string"},
+          "state": {"type": "string", "enum": ["SUCCEEDED", "FAILED", "UNCONFIRMED"]},
+          "retryable": {"type": "boolean"},
+          "error": {"$ref": "#/components/schemas/RpcStatus"},
+          "updateTime": {"type": "string", "format": "date-time"}
         }
       },
       "Operation": {

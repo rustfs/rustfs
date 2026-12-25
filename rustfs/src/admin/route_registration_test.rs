@@ -185,6 +185,11 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/buckets/{bucket}/replication:saveRule"),
         admin_route(Method::GET, "/v5/operations"),
         admin_route_sample(Method::GET, "/v5/operations/{operation}", "/v5/operations/save-replication-rule-example"),
+        admin_route_sample(
+            Method::GET,
+            "/v5/operations/{operation}/results",
+            "/v5/operations/save-replication-rule-example/results",
+        ),
         admin_route(Method::GET, "/v5/buckets/{bucket}/notifications"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/notifications:saveRule"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/notifications:removeRule"),
@@ -1133,10 +1138,12 @@ fn v5_openapi_matches_registered_methods_and_paths() {
             "GetTemporaryAccount".into(),
             "DeleteReplicationTarget".into(),
             "ListOperations".into(),
+            "ListOperationResults".into(),
         ])
         .unwrap();
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations/save-replication-rule-example"));
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations/save-replication-rule-example/results"));
     assert!(!router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v5/buckets/photos/replicationTargets/target"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/buckets/photos/replicationTargets"));
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts/example"));

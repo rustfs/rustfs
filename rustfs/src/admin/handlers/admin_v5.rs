@@ -13,8 +13,9 @@ use super::{
         GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
     },
     bucket_replication_v5::{
-        DeleteReplicationTargetV5Handler, GetBucketReplicationV5Handler, GetOperationV5Handler, ListOperationsV5Handler,
-        ListReplicationTargetsV5Handler, RemoveBucketReplicationRuleV5Handler, SaveBucketReplicationRuleV5Handler,
+        DeleteReplicationTargetV5Handler, GetBucketReplicationV5Handler, GetOperationV5Handler, ListOperationResultsV5Handler,
+        ListOperationsV5Handler, ListReplicationTargetsV5Handler, RemoveBucketReplicationRuleV5Handler,
+        SaveBucketReplicationRuleV5Handler,
     },
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
@@ -68,6 +69,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetOperationV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/operations", AdminOperation(&ListOperationsV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/operations/{operation}/results",
+        AdminOperation(&ListOperationResultsV5Handler),
+    )?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/quota",
@@ -520,6 +526,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "GetApiCapabilities",
         "GetOperation",
         "ListOperations",
+        "ListOperationResults",
         "GetBucketQuota",
         "UpdateBucketQuota",
         "ClearBucketQuota",

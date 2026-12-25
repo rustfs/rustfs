@@ -46,7 +46,7 @@ mod operation;
 mod save;
 mod save_request;
 
-pub(super) use operation::{GetOperationV5Handler, ListOperationsV5Handler};
+pub(super) use operation::{GetOperationV5Handler, ListOperationResultsV5Handler, ListOperationsV5Handler};
 pub(super) use save::SaveBucketReplicationRuleV5Handler;
 
 pub(super) struct GetBucketReplicationV5Handler;
