@@ -79,23 +79,40 @@ impl LiveEventFilter {
     }
 
     pub fn matches(&self, event: &Event) -> bool {
-        if let Some(bucket) = &self.bucket
-            && event.s3.bucket.name != *bucket
+        Self::matches_parts(
+            self.bucket.as_deref(),
+            self.prefix.as_deref(),
+            self.suffix.as_deref(),
+            self.event_mask,
+            event,
+        )
+    }
+
+    /// Shared matcher for local and peer live-event filtering.
+    pub fn matches_parts(
+        bucket: Option<&str>,
+        prefix: Option<&str>,
+        suffix: Option<&str>,
+        event_mask: u128,
+        event: &Event,
+    ) -> bool {
+        if let Some(bucket) = bucket
+            && event.s3.bucket.name != bucket
         {
             return false;
         }
-        if self.event_mask != 0 && event.event_name.mask() & self.event_mask == 0 {
+        if event_mask != 0 && event.event_name.mask() & event_mask == 0 {
             return false;
         }
         let object_key = urlencoding::decode(&event.s3.object.key)
             .map(|decoded| decoded.into_owned())
             .unwrap_or_else(|_| event.s3.object.key.clone());
-        if let Some(prefix) = &self.prefix
+        if let Some(prefix) = prefix
             && !object_key.starts_with(prefix)
         {
             return false;
         }
-        if let Some(suffix) = &self.suffix
+        if let Some(suffix) = suffix
             && !object_key.ends_with(suffix)
         {
             return false;

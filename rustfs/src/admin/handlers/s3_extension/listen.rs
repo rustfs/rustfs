@@ -529,33 +529,13 @@ fn listen_notification_keepalive_plan(uri: &Uri) -> S3Result<(Duration, Bytes)> 
 }
 
 fn event_matches_listen_notification(event: &NotificationEvent, filter: &ListenNotificationFilter) -> bool {
-    if let Some(bucket) = &filter.bucket
-        && event.s3.bucket.name != *bucket
-    {
-        return false;
-    }
-
-    if filter.event_mask != 0 && event.event_name.mask() & filter.event_mask == 0 {
-        return false;
-    }
-
-    let object_key = urlencoding::decode(&event.s3.object.key)
-        .map(|decoded| decoded.into_owned())
-        .unwrap_or_else(|_| event.s3.object.key.clone());
-
-    if let Some(prefix) = &filter.prefix
-        && !object_key.starts_with(prefix)
-    {
-        return false;
-    }
-
-    if let Some(suffix) = &filter.suffix
-        && !object_key.ends_with(suffix)
-    {
-        return false;
-    }
-
-    true
+    rustfs_notify::LiveEventFilter::matches_parts(
+        filter.bucket.as_deref(),
+        filter.prefix.as_deref(),
+        filter.suffix.as_deref(),
+        filter.event_mask,
+        event,
+    )
 }
 
 fn serialize_listen_notification_gap(skipped: Option<u64>) -> Bytes {
@@ -618,6 +598,14 @@ struct ListenNotificationAuthorization {
     refresh_at: tokio::time::Instant,
 }
 
+fn listener_principal(credentials: &rustfs_credentials::Credentials) -> String {
+    if (credentials.is_temp() || credentials.is_service_account()) && !credentials.parent_user.is_empty() {
+        credentials.parent_user.clone()
+    } else {
+        credentials.access_key.clone()
+    }
+}
+
 impl ListenNotificationAuthorization {
     fn capture(envelope: RequestEnvelope, bucket: Option<&str>, action: Action) -> BoxFuture<'_, S3Result<Self>> {
         let bucket = bucket.map(str::to_owned);
@@ -632,13 +620,11 @@ impl ListenNotificationAuthorization {
             };
             let keystone_credentials = rustfs_keystone::KEYSTONE_CREDENTIALS.try_with(Clone::clone).ok().flatten();
             let principal = envelope
-                .credentials()
-                .map(|credentials| credentials.access_key().to_owned())
-                .or_else(|| {
-                    keystone_credentials
-                        .as_ref()
-                        .map(|credentials| credentials.access_key.clone())
-                })
+                .req_info()
+                .and_then(|info| info.cred.as_ref())
+                .map(listener_principal)
+                .or_else(|| envelope.credentials().map(|credentials| credentials.access_key().to_owned()))
+                .or_else(|| keystone_credentials.as_ref().map(listener_principal))
                 .filter(|principal| !principal.is_empty())
                 .ok_or_else(|| S3Error::with_message(S3ErrorCode::AccessDenied, "listener identity is unavailable"))?;
             Ok(Self {

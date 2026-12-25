@@ -132,6 +132,81 @@ fn event_matches_listen_notification_respects_bucket_event_and_object_filters() 
 }
 
 #[test]
+fn listen_notification_filter_matches_peer_live_event_filter() {
+    let filters = [
+        ListenNotificationFilter {
+            bucket: Some("demo-bucket".to_string()),
+            event_mask: EventName::ObjectCreatedPut.mask(),
+            prefix: Some("logs/".to_string()),
+            suffix: Some(".json".to_string()),
+        },
+        ListenNotificationFilter {
+            bucket: None,
+            event_mask: 0,
+            prefix: None,
+            suffix: None,
+        },
+        ListenNotificationFilter {
+            bucket: Some("demo-bucket".to_string()),
+            event_mask: EventName::ObjectRemovedDelete.mask(),
+            prefix: Some("logs/".to_string()),
+            suffix: None,
+        },
+    ];
+    let events = [
+        NotificationEvent::new_test_event("demo-bucket", "logs/app.json", EventName::ObjectCreatedPut),
+        NotificationEvent::new_test_event("demo-bucket", "logs%2Fapp.json", EventName::ObjectCreatedPut),
+        NotificationEvent::new_test_event("demo-bucket", "archive/app.json", EventName::ObjectCreatedPut),
+        NotificationEvent::new_test_event("other-bucket", "logs/app.json", EventName::ObjectRemovedDelete),
+        NotificationEvent::new_test_event("demo-bucket", "logs/app.txt", EventName::ObjectAccessedGet),
+    ];
+    for filter in filters {
+        let peer = rustfs_notify::LiveEventFilter {
+            bucket: filter.bucket.clone(),
+            prefix: filter.prefix.clone(),
+            suffix: filter.suffix.clone(),
+            event_mask: filter.event_mask,
+        };
+        for event in &events {
+            assert_eq!(
+                event_matches_listen_notification(event, &filter),
+                peer.matches(event),
+                "filter={filter:?}, key={}",
+                event.s3.object.key
+            );
+        }
+    }
+}
+
+#[test]
+fn listener_principal_uses_durable_parent_for_derived_credentials() {
+    let temp = rustfs_credentials::Credentials {
+        access_key: "temp-session-key".to_string(),
+        session_token: "temp-session-token".to_string(),
+        parent_user: "alice".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(listener_principal(&temp), "alice");
+
+    let service = rustfs_credentials::Credentials {
+        access_key: "service-account-key".to_string(),
+        parent_user: "bob".to_string(),
+        claims: Some(std::collections::HashMap::from([(
+            rustfs_credentials::IAM_POLICY_CLAIM_NAME_SA.to_string(),
+            serde_json::json!("embedded"),
+        )])),
+        ..Default::default()
+    };
+    assert_eq!(listener_principal(&service), "bob");
+
+    let regular = rustfs_credentials::Credentials {
+        access_key: "carol".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(listener_principal(&regular), "carol");
+}
+
+#[test]
 fn event_matches_listen_notification_decodes_object_key_before_filtering() {
     let filter = ListenNotificationFilter {
         bucket: Some("demo-bucket".to_string()),
@@ -915,6 +990,7 @@ async fn build_listen_notification_response_sets_event_stream_headers() {
 
 static LISTENER_ADMISSION_TEST: ListenNotificationAdmission = ListenNotificationAdmission::const_new(2, 1);
 static LISTENER_SATURATED_TEST: ListenNotificationAdmission = ListenNotificationAdmission::const_new(1, 1);
+static LISTENER_RELEASE_TEST: ListenNotificationAdmission = ListenNotificationAdmission::const_new(1, 1);
 
 #[test]
 #[serial_test::serial]
@@ -973,4 +1049,71 @@ async fn build_listen_notification_response_rejects_saturated_node() {
     };
     assert_eq!(error.code(), &S3ErrorCode::SlowDown);
     drop(first);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn build_listen_notification_response_releases_permit_when_body_is_dropped() {
+    crate::app::gating_test_env::run_large_stack_test("listen-permit-release", || async {
+        use crate::admin::runtime_sources::{AppContext, IamInterface};
+        use rustfs_iam::store::Store as _;
+        use rustfs_iam::store::object::ObjectStore;
+        struct ReadyIam(Arc<rustfs_iam::sys::IamSys<ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(
+                serde_json::json!({"version":1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("IAM format");
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("IAM");
+        let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+        let context = Arc::new(AppContext::new(store.clone(), Arc::new(ReadyIam(iam)), ambient.kms()));
+        assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "listen-test-root".into(),
+            secret_key: "listen-root-secret".into(),
+            status: "on".into(),
+            ..Default::default()
+        }));
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(context));
+        let uri: Uri = "/?events=s3:ObjectCreated:*&ping=1".parse().expect("uri should parse");
+        let envelope = TestRequest::new(Method::GET, uri.clone())
+            .extension(Arc::clone(&slot))
+            .extension(ReqInfo::default())
+            .credentials("listen-test-root", "listen-root-secret", None)
+            .build()
+            .into_envelope();
+        let mut authorization =
+            ListenNotificationAuthorization::capture(envelope, None, Action::S3Action(S3Action::ListenNotificationAction))
+                .await
+                .expect("capture listener authorization");
+        assert!(authorization.still_allowed().await, "root listener must stay authorized");
+        let response = build_listen_notification_response_with_admission(&uri, None, authorization, &LISTENER_RELEASE_TEST)
+            .await
+            .expect("listener admitted");
+        assert_eq!(LISTENER_RELEASE_TEST.active_total(), 1, "response must hold the admission permit");
+        let (_status, _headers, body) = response.into_parts();
+        drop(body);
+        let released = tokio::time::timeout(Duration::from_secs(5), async {
+            while LISTENER_RELEASE_TEST.active_total() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "dropping the response body must release the listener permit");
+        let permit = LISTENER_RELEASE_TEST
+            .try_acquire("release-listener")
+            .expect("slot must be reusable after release");
+        drop(permit);
+    });
 }
