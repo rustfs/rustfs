@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-use super::super::admin_v5::single_node_deployment;
+use super::super::admin_v5::deployment_methods;
 use super::operation::{caller_digest, render_operation};
 use super::save_request::{PreparedDestination, PreparedSave, SaveRuleRequest};
 use super::{
@@ -84,9 +84,6 @@ impl Operation for SaveBucketReplicationRuleV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?.to_owned();
         let store = authenticate_settings_request(&mut req).await?;
-        if !single_node_deployment(&store) {
-            return Err(s3_error!(ServiceUnavailable));
-        }
         let input: SaveRuleRequest = read_json_body(&mut req).await?;
         input.validate()?;
         valid_bucket(&bucket)?;
@@ -120,6 +117,9 @@ async fn save_rule(
     };
     let changes_target = input.changes_target();
     authorize_save(req, bucket, &snapshot, changes_target).await?;
+    if !deployment_methods(req, &store).await.contains(&"SaveBucketReplicationRule") {
+        return Err(s3_error!(ServiceUnavailable));
+    }
     let snapshot = snapshot.with_replication_configs();
     let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
     let binding = OperationBinding {

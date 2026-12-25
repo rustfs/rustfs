@@ -49,13 +49,21 @@ use super::{
 use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
-use crate::admin::runtime_sources::object_store_from_envelope;
+use crate::admin::runtime_sources::{
+    app_context_from_envelope, current_notification_system_for_context, object_store_from_envelope,
+};
 use crate::admin::storage_api::ECStore;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use matchit::Params;
+use rustfs_protos::proto_gen::node_service::AdminV5PeerCapabilities;
 use rustfs_s3_types::{Body, S3Result, s3_error};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, LazyLock};
+
+static PEER_CONTRACT_REVISION: LazyLock<String> =
+    LazyLock::new(|| faster_hex::hex_string(&Sha256::digest(include_bytes!("../openapi.v5.json"))));
 
 pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     router.insert(
@@ -506,22 +514,22 @@ pub(crate) fn write_error<B>(
     *response.body_mut() = make_body(if head { Bytes::new() } else { body });
 }
 
-pub(super) fn single_node_deployment(store: &ECStore) -> bool {
-    store.instance_endpoint_snapshot().is_some_and(|pools| {
-        !pools.0.is_empty()
-            && pools.0.iter().all(|pool| {
-                let endpoints = pool.endpoints.as_ref();
-                !endpoints.is_empty() && endpoints.iter().all(|endpoint| endpoint.is_local)
-            })
-    })
+fn all_endpoints_local(pools: &crate::storage_api::cluster::EndpointServerPools) -> bool {
+    !pools.0.is_empty()
+        && pools.0.iter().all(|pool| {
+            let endpoints = pool.endpoints.as_ref();
+            !endpoints.is_empty() && endpoints.iter().all(|endpoint| endpoint.is_local)
+        })
 }
 
-fn capabilities(single_node: bool, disabled: &[String]) -> Value {
-    // A single node can speak for its whole deployment. Until peer support is
-    // known, a distributed endpoint must not opt a client into any operation.
-    if !single_node {
-        return json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []});
-    }
+#[cfg(test)]
+pub(super) fn single_node_deployment(store: &ECStore) -> bool {
+    store
+        .instance_endpoint_snapshot()
+        .is_some_and(|pools| all_endpoints_local(&pools))
+}
+
+fn local_methods(disabled: &[String]) -> Vec<&'static str> {
     let methods = [
         "GetApiCapabilities",
         "GetOperation",
@@ -600,13 +608,81 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     let supports_section = ["GetCluster", "GetStorage", "GetDataUsage"]
         .iter()
         .any(|name| !disabled.iter().any(|disabled| disabled == name));
-    let enabled: Vec<_> = methods
+    methods
         .into_iter()
         .filter(|name| !matches!(*name, "GetKvOverview" | "VerifyKvEntryRead") || cfg!(feature = "bucket-engines"))
         .filter(|name| *name != "GetClusterSnapshot" || supports_section)
         .filter(|name| *name != "SaveBucketReplicationRule" || !disabled.iter().any(|disabled| disabled == "GetOperation"))
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
-        .collect();
+        .collect()
+}
+
+/// Methods enabled for use across management nodes of a single cluster.
+pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
+    local_methods(disabled)
+        .into_iter()
+        .filter(|method| {
+            matches!(
+                *method,
+                "GetApiCapabilities"
+                    | "GetBucketReplication"
+                    | "GetOperation"
+                    | "ListOperations"
+                    | "ListOperationResults"
+                    | "SaveBucketReplicationRule"
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn peer_capabilities(methods: &[&str]) -> AdminV5PeerCapabilities {
+    AdminV5PeerCapabilities {
+        contract_revision: PEER_CONTRACT_REVISION.clone(),
+        methods: methods.iter().map(|method| (*method).to_owned()).collect(),
+    }
+}
+
+fn intersect_peer_methods(mut methods: Vec<&'static str>, peers: &[AdminV5PeerCapabilities]) -> Vec<&'static str> {
+    if peers.is_empty() || peers.iter().any(|peer| peer.contract_revision != *PEER_CONTRACT_REVISION) {
+        return Vec::new();
+    }
+    methods.retain(|method| {
+        peers
+            .iter()
+            .all(|peer| peer.methods.iter().any(|enabled| enabled.as_str() == *method))
+    });
+    methods
+}
+
+pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> Vec<&'static str> {
+    let Some(endpoints) = store.instance_endpoint_snapshot() else {
+        return Vec::new();
+    };
+    let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
+    if all_endpoints_local(&endpoints) {
+        return local_methods(disabled);
+    }
+
+    let context = app_context_from_envelope(req.envelope());
+    let Some(notification) = current_notification_system_for_context(context.as_deref()) else {
+        return Vec::new();
+    };
+    let Some(peers) = notification.admin_v5_peer_capabilities(&endpoints).await else {
+        return Vec::new();
+    };
+    if !store
+        .instance_endpoint_snapshot()
+        .is_some_and(|current| Arc::ptr_eq(&current, &endpoints))
+    {
+        return Vec::new();
+    }
+    intersect_peer_methods(cluster_methods(disabled), &peers)
+}
+
+fn render_capabilities(enabled: Vec<&str>) -> Value {
+    if enabled.is_empty() {
+        return json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []});
+    }
     let mut views = Vec::new();
     if enabled.contains(&"GetBucketQuota") {
         views.push(json!({"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]}));
@@ -675,12 +751,8 @@ impl Operation for GetApiCapabilitiesHandler {
             return Err(s3_error!(InvalidArgument, "apiCapabilities takes no query parameters"));
         }
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let single_node = single_node_deployment(&store);
-        let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
-        Ok(AdminResponse::new(
-            StatusCode::OK,
-            Body::from(capabilities(single_node, disabled).to_string()),
-        ))
+        let methods = deployment_methods(&req, &store).await;
+        Ok(AdminResponse::new(StatusCode::OK, Body::from(render_capabilities(methods).to_string())))
     }
 }
 
@@ -689,6 +761,11 @@ mod tests {
     use super::*;
     use crate::admin::operation::test_support::TestRequest;
     use rustfs_s3_types::S3ErrorCode;
+
+    fn capabilities(single_node: bool, disabled: &[String]) -> Value {
+        let methods = if single_node { local_methods(disabled) } else { Vec::new() };
+        render_capabilities(methods)
+    }
 
     #[tokio::test]
     async fn discovery_requires_a_verified_identity() {
@@ -702,10 +779,25 @@ mod tests {
 
     #[test]
     fn unknown_peer_support_cannot_enable_a_method_or_view() {
+        let mut old_peer = peer_capabilities(&cluster_methods(&[]));
+        old_peer.contract_revision.clear();
+        assert!(intersect_peer_methods(cluster_methods(&[]), &[]).is_empty());
+        assert!(intersect_peer_methods(cluster_methods(&[]), &[old_peer]).is_empty());
         assert_eq!(
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn deployment_capabilities_remove_methods_disabled_on_any_peer() {
+        let disabled_remote = peer_capabilities(&cluster_methods(&["GetOperation".to_owned()]));
+        let disabled_local = cluster_methods(&["ListOperationResults".to_owned()]);
+        let methods = intersect_peer_methods(disabled_local, &[disabled_remote]);
+        assert!(methods.contains(&"ListOperations"));
+        assert!(!methods.contains(&"GetOperation"));
+        assert!(!methods.contains(&"ListOperationResults"));
+        assert!(!methods.contains(&"SaveBucketReplicationRule"));
     }
 
     #[test]

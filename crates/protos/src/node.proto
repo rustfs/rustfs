@@ -733,12 +733,19 @@ message LocalStorageInfoResponse {
 
 message ServerInfoRequest {
   bool metrics = 1;
+  bool admin_v5_capabilities_only = 2;
 }
 
 message ServerInfoResponse {
   bool success = 1;
   bytes server_properties = 2;
   optional string error_info = 3;
+  optional AdminV5PeerCapabilities admin_v5_capabilities = 4;
+}
+
+message AdminV5PeerCapabilities {
+  string contract_revision = 1;
+  repeated string methods = 2;
 }
 
 message GetCpusRequest {}

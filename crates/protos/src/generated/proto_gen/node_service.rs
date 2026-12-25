@@ -1133,6 +1133,8 @@ pub struct LocalStorageInfoResponse {
 pub struct ServerInfoRequest {
     #[prost(bool, tag = "1")]
     pub metrics: bool,
+    #[prost(bool, tag = "2")]
+    pub admin_v5_capabilities_only: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1143,6 +1145,16 @@ pub struct ServerInfoResponse {
     pub server_properties: ::prost::bytes::Bytes,
     #[prost(string, optional, tag = "3")]
     pub error_info: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "4")]
+    pub admin_v5_capabilities: ::core::option::Option<AdminV5PeerCapabilities>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AdminV5PeerCapabilities {
+    #[prost(string, tag = "1")]
+    pub contract_revision: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "2")]
+    pub methods: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

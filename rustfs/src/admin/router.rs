@@ -1021,6 +1021,10 @@ impl<T> S3Router<T> {
         self.management_listener = management_listener;
     }
 
+    pub(crate) fn admin_v5_disabled_methods(&self) -> &[String] {
+        self.disabled_v5_methods.as_deref().unwrap_or_default()
+    }
+
     /// Disable both negotiation and direct dispatch, including a client that
     /// cached an older capability response. Only called during stack assembly.
     pub(crate) fn disable_v5_methods(&mut self, methods: &[String]) -> std::io::Result<()> {

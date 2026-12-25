@@ -45,12 +45,12 @@ use rustfs_madmin::{
     net::NetInfo,
 };
 use rustfs_protos::proto_gen::node_service::{
-    BackgroundHealStatusRequest, CancelDecommissionRequest, ClearDecommissionRequest, DeleteBucketMetadataRequest,
-    DeletePolicyRequest, DeleteServiceAccountRequest, DeleteUserRequest, EngineCallRequest, EngineCallResponse,
-    GetBucketStatsDataRequest, GetBucketStatsDataResponse, GetCpusRequest, GetLiveEventsRequest, GetMemInfoRequest,
-    GetMetricsRequest, GetNetInfoRequest, GetOsInfoRequest, GetPartitionsRequest, GetProcInfoRequest, GetSeLinuxInfoRequest,
-    GetSysConfigRequest, GetSysErrorsRequest, HealControlRequest, LoadBucketMetadataRequest, LoadGroupRequest,
-    LoadPolicyMappingRequest, LoadPolicyRequest, LoadRebalanceMetaRequest, LoadServiceAccountRequest,
+    AdminV5PeerCapabilities, BackgroundHealStatusRequest, CancelDecommissionRequest, ClearDecommissionRequest,
+    DeleteBucketMetadataRequest, DeletePolicyRequest, DeleteServiceAccountRequest, DeleteUserRequest, EngineCallRequest,
+    EngineCallResponse, GetBucketStatsDataRequest, GetBucketStatsDataResponse, GetCpusRequest, GetLiveEventsRequest,
+    GetMemInfoRequest, GetMetricsRequest, GetNetInfoRequest, GetOsInfoRequest, GetPartitionsRequest, GetProcInfoRequest,
+    GetSeLinuxInfoRequest, GetSysConfigRequest, GetSysErrorsRequest, HealControlRequest, LoadBucketMetadataRequest,
+    LoadGroupRequest, LoadPolicyMappingRequest, LoadPolicyRequest, LoadRebalanceMetaRequest, LoadServiceAccountRequest,
     LoadTransitionTierConfigRequest, LoadUserRequest, LocalStorageInfoRequest, Mss, PeerDriveAdmissionRequest, PingRequest,
     ReloadPoolMetaRequest, ReloadSiteReplicationConfigRequest, ReplacementRecoveryStatusRequest, ScannerActivityRequest,
     ScannerActivityResponse, ScannerDirtyUsageSnapshotRequest, ScannerDirtyUsageSnapshotResponse,
@@ -1456,7 +1456,10 @@ impl PeerRestClient {
     fn server_info_inner(&self) -> BoxFuture<'_, Result<ServerProperties>> {
         Box::pin(async move {
             let mut client = self.get_client().await?;
-            let request = Request::new(ServerInfoRequest { metrics: true });
+            let request = Request::new(ServerInfoRequest {
+                metrics: true,
+                ..Default::default()
+            });
 
             let response = client.server_info(request).await?.into_inner();
             if !response.success {
@@ -1472,6 +1475,16 @@ impl PeerRestClient {
 
             Ok(storage_properties)
         })
+    }
+
+    pub(crate) async fn admin_v5_capabilities(&self) -> Result<Option<AdminV5PeerCapabilities>> {
+        let mut client = self.get_client().await?;
+        let request = Request::new(ServerInfoRequest {
+            admin_v5_capabilities_only: true,
+            ..Default::default()
+        });
+        let response = client.server_info(request).await?.into_inner();
+        Ok(response.admin_v5_capabilities.filter(|_| response.success))
     }
 
     pub fn get_cpus(&self) -> BoxFuture<'_, Result<Cpus>> {
