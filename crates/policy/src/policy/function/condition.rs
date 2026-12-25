@@ -265,6 +265,8 @@ impl Condition {
         Box::pin(async move {
             use Condition::*;
             match self {
+                StringLike(s) | ArnLike(s) => s.evaluate_like_for_effect(quantifier, false, deny, values, resolver).await,
+                StringNotLike(s) | ArnNotLike(s) => s.evaluate_like_for_effect(quantifier, true, deny, values, resolver).await,
                 IpAddress(s) => s.evaluate_for_effect(quantifier, false, deny, values),
                 NotIpAddress(s) => s.evaluate_for_effect(quantifier, true, deny, values),
                 IfExists(inner) => {

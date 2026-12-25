@@ -1666,6 +1666,361 @@ mod test {
     }
 
     #[tokio::test]
+    async fn ghsa_x93v_condition_variable_wildcards_are_literal() -> Result<()> {
+        let account_policy = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:username}/*"]}}
+  }]
+}"#,
+        )?;
+        let claims = HashMap::new();
+        fn list_args<'a>(
+            account: &'a str,
+            claims: &'a HashMap<String, Value>,
+            conditions: &'a HashMap<String, Vec<String>>,
+        ) -> Args<'a> {
+            Args {
+                account,
+                groups: &None,
+                action: Action::S3Action(crate::policy::action::S3Action::ListBucketAction),
+                bucket: "homes",
+                conditions,
+                is_owner: false,
+                object: "",
+                claims,
+                deny_only: false,
+            }
+        }
+        let prefix_conditions = |prefix: &str| HashMap::from([("prefix".to_string(), vec![prefix.to_string()])]);
+
+        let star_denied = prefix_conditions("tenant-b/secret");
+        let star_account = list_args("*", &claims, &star_denied);
+        assert!(
+            !account_policy.is_allowed(&star_account).await,
+            "a wildcard access key must not widen the StringLike condition"
+        );
+        let star_literal = prefix_conditions("*/*");
+        let literal_star = list_args("*", &claims, &star_literal);
+        assert!(account_policy.is_allowed(&literal_star).await);
+        let question_conditions = prefix_conditions("tenant-b/secret");
+        let question_account = list_args("?", &claims, &question_conditions);
+        assert!(
+            !account_policy.is_allowed(&question_account).await,
+            "a question mark access key must not widen the StringLike condition"
+        );
+        let backslash_denied = prefix_conditions("tenantb/secret");
+        assert!(
+            !account_policy
+                .is_allowed(&list_args("tenant\\b", &claims, &backslash_denied))
+                .await
+        );
+        let backslash_literal = prefix_conditions("tenant\\b/secret");
+        assert!(
+            account_policy
+                .is_allowed(&list_args("tenant\\b", &claims, &backslash_literal))
+                .await
+        );
+
+        let claim_policy = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:userid}/*"]}}
+  }]
+}"#,
+        )?;
+        let question_claims = HashMap::from([("sub".to_string(), Value::String("?".to_string()))]);
+        let claim_denied = prefix_conditions("tenant-b/secret");
+        let denied = list_args("sts-access-key", &question_claims, &claim_denied);
+        assert!(
+            !claim_policy.is_allowed(&denied).await,
+            "a wildcard claim must not widen the StringLike condition"
+        );
+        let claim_literal = prefix_conditions("?/secret");
+        let literal = list_args("sts-access-key", &question_claims, &claim_literal);
+        assert!(claim_policy.is_allowed(&literal).await);
+
+        // ArnLike and ArnNotLike must also keep variable wildcards literal.
+        let arn_like_policy = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:GetObject"],
+    "Resource": ["arn:aws:s3:::homes/*"],
+    "Condition": {"ArnLike": {"aws:SourceArn": ["arn:aws:s3:::${aws:username}-bucket/*"]}}
+  }]
+}"#,
+        )?;
+        let arn_cond = |arn: &str| HashMap::from([("SourceArn".to_string(), vec![arn.to_string()])]);
+        fn arn_get_args<'a>(
+            account: &'a str,
+            claims: &'a HashMap<String, Value>,
+            conditions: &'a HashMap<String, Vec<String>>,
+        ) -> Args<'a> {
+            Args {
+                account,
+                groups: &None,
+                action: Action::S3Action(crate::policy::action::S3Action::GetObjectAction),
+                bucket: "homes",
+                conditions,
+                is_owner: false,
+                object: "doc.txt",
+                claims,
+                deny_only: false,
+            }
+        }
+        let other_arn = arn_cond("arn:aws:s3:::tenant-b-bucket/secret");
+        assert!(
+            !arn_like_policy.is_allowed(&arn_get_args("*", &claims, &other_arn)).await,
+            "wildcard username must not widen ArnLike condition"
+        );
+        let literal_star_arn = arn_cond("arn:aws:s3:::*-bucket/secret");
+        assert!(
+            arn_like_policy
+                .is_allowed(&arn_get_args("*", &claims, &literal_star_arn))
+                .await
+        );
+        let other_single_char_arn = arn_cond("arn:aws:s3:::a-bucket/secret");
+        assert!(
+            !arn_like_policy
+                .is_allowed(&arn_get_args("?", &claims, &other_single_char_arn))
+                .await,
+            "question-mark username must not widen ArnLike condition"
+        );
+        let literal_q_arn = arn_cond("arn:aws:s3:::?-bucket/secret");
+        assert!(arn_like_policy.is_allowed(&arn_get_args("?", &claims, &literal_q_arn)).await);
+
+        let arn_not_like_deny = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::homes/*"]
+    },
+    {
+      "Effect": "Deny",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::homes/*"],
+      "Condition": {"ArnNotLike": {"aws:SourceArn": ["arn:aws:s3:::${aws:username}-bucket/*"]}}
+    }
+  ]
+}"#,
+        )?;
+        assert!(
+            !arn_not_like_deny.is_allowed(&arn_get_args("*", &claims, &other_arn)).await,
+            "wildcard username must not widen ArnNotLike exception on Deny"
+        );
+        assert!(
+            arn_not_like_deny
+                .is_allowed(&arn_get_args("*", &claims, &literal_star_arn))
+                .await
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ghsa_x93v_unresolved_like_variables_fail_closed() -> Result<()> {
+        let claims = HashMap::new();
+        fn list_args<'a>(
+            account: &'a str,
+            claims: &'a HashMap<String, Value>,
+            conditions: &'a HashMap<String, Vec<String>>,
+        ) -> Args<'a> {
+            Args {
+                account,
+                groups: &None,
+                action: Action::S3Action(crate::policy::action::S3Action::ListBucketAction),
+                bucket: "homes",
+                conditions,
+                is_owner: false,
+                object: "",
+                claims,
+                deny_only: false,
+            }
+        }
+
+        // 1. Allow + StringLike/ArnLike with unresolved variable, unclosed placeholder, or
+        //    excessive nesting depth must never match literal `${...}` or empty anonymous `${aws:username}*`.
+        let allow_like = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:userid}/*", "${aws:userid/*"]}}
+  }]
+}"#,
+        )?;
+        for raw_prefix in ["${aws:userid}/secret", "${aws:userid/secret"] {
+            let cond = HashMap::from([("prefix".to_string(), vec![raw_prefix.to_string()])]);
+            assert!(
+                !allow_like.is_allowed(&list_args("alice", &claims, &cond)).await,
+                "unresolved or malformed variable must never match as literal {raw_prefix} to grant access"
+            );
+            assert_eq!(
+                crate::policy::probe::policy_probe_decision(&allow_like, &list_args("alice", &claims, &cond)).await,
+                Some(false)
+            );
+        }
+
+        let mut deep_var = "${aws:username}".to_owned();
+        for _ in 0..10 {
+            deep_var = format!("${{{deep_var}}}");
+        }
+        let deep_policy = Policy::parse_config(
+            format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::homes"],"Condition":{{"StringLike":{{"s3:prefix":["{deep_var}/*"]}}}}}}]}}"#
+            )
+            .as_bytes(),
+        )?;
+        for candidate in ["alice/secret", &format!("{deep_var}/secret")] {
+            let cond = HashMap::from([("prefix".to_string(), vec![candidate.to_string()])]);
+            assert!(
+                !deep_policy.is_allowed(&list_args("alice", &claims, &cond)).await,
+                "variables exceeding recursion limit must fail closed rather than matching {candidate}"
+            );
+        }
+
+        let allow_empty_username = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:username}*"]}}
+  }]
+}"#,
+        )?;
+        let any_prefix = HashMap::from([("prefix".to_string(), vec!["tenant-b/secret".to_string()])]);
+        assert!(
+            !allow_empty_username.is_allowed(&list_args("", &claims, &any_prefix)).await,
+            "empty anonymous username must not turn ${{aws:username}}* into *"
+        );
+
+        // A sibling resolved pattern in the same StringLike list still grants its own scope.
+        let allow_mixed = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:userid}/*", "public/*"]}}
+  }]
+}"#,
+        )?;
+        let public_prefix = HashMap::from([("prefix".to_string(), vec!["public/readme".to_string()])]);
+        assert!(allow_mixed.is_allowed(&list_args("alice", &claims, &public_prefix)).await);
+        assert!(!allow_mixed.is_allowed(&list_args("alice", &claims, &any_prefix)).await);
+
+        // 2. Allow + StringNotLike/ArnNotLike with unresolved variable must fail closed (never grant).
+        let allow_not_like = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringNotLike": {"s3:prefix": ["${aws:userid}/*"]}}
+  }]
+}"#,
+        )?;
+        assert!(
+            !allow_not_like.is_allowed(&list_args("alice", &claims, &any_prefix)).await,
+            "unresolved StringNotLike on Allow must not broaden access"
+        );
+
+        // 3. Deny + StringLike and Deny + StringNotLike with unresolved variable must fail closed
+        //    (never suppress Deny or match literal `${...}` on Deny to fail open).
+        let deny_like = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::homes"]},
+    {
+      "Effect": "Deny",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::homes"],
+      "Condition": {"StringLike": {"s3:prefix": ["${aws:userid}/*"]}}
+    }
+  ]
+}"#,
+        )?;
+        assert!(
+            !deny_like.is_allowed(&list_args("alice", &claims, &any_prefix)).await,
+            "unresolved StringLike on Deny must fail closed"
+        );
+
+        let deny_not_like = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::homes"]},
+    {
+      "Effect": "Deny",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::homes"],
+      "Condition": {"StringNotLike": {"s3:prefix": ["${aws:userid}/*"]}}
+    }
+  ]
+}"#,
+        )?;
+        let literal_placeholder_prefix = HashMap::from([("prefix".to_string(), vec!["${aws:userid}/secret".to_string()])]);
+        assert!(
+            !deny_not_like
+                .is_allowed(&list_args("alice", &claims, &literal_placeholder_prefix))
+                .await,
+            "unresolved StringNotLike on Deny must not match literal ${{...}} and fail open"
+        );
+        assert!(!deny_not_like.is_allowed(&list_args("alice", &claims, &any_prefix)).await);
+
+        // 4. BucketPolicy Allow/Deny parity when common-key variables are unresolved.
+        let bp_deny: BucketPolicy = serde_json::from_str(
+            r#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::homes"},
+    {
+      "Effect": "Deny",
+      "Principal": {"AWS": "*"},
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::homes",
+      "Condition": {"StringNotLike": {"s3:prefix": ["${aws:username}/*"]}}
+    }
+  ]
+}"#,
+        )?;
+        let bp_literal_cond = HashMap::from([("prefix".to_string(), vec!["${aws:username}/secret".to_string()])]);
+        let bp_args = BucketPolicyArgs {
+            account: "",
+            groups: &None,
+            action: Action::S3Action(crate::policy::action::S3Action::ListBucketAction),
+            bucket: "homes",
+            conditions: &bp_literal_cond,
+            is_owner: false,
+            object: "",
+        };
+        assert!(!bp_deny.is_allowed(&bp_args).await);
+        assert_eq!(crate::policy::probe::bucket_policy_probe_decision(&bp_deny, &bp_args).await, Some(false));
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_aws_policy_variables_concatenation() -> Result<()> {
         let data = r#"
 {
