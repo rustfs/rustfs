@@ -1199,6 +1199,11 @@ fn advertised_admin_capabilities() -> Vec<AdvertisedAdminCapability> {
         // inferred it from a `1.0.0-rc.` version prefix, which no longer
         // matches once the server reports `1.0.0` (backlog#2367 E-2).
         ("admin.data-usage", HttpMethod::Get, DATA_USAGE_INFO_ROUTE),
+        (
+            "admin.diagnostics.client-devnull",
+            HttpMethod::Post,
+            "/rustfs/admin/v3/speedtest/client/devnull",
+        ),
     ]
     .into_iter()
     .map(|(name, method, route)| AdvertisedAdminCapability {
@@ -1414,7 +1419,7 @@ mod tests {
     /// entry as `{name, status: {state, reason?}}`. Renaming or dropping
     /// a name silently disables the corresponding rc command.
     #[tokio::test]
-    async fn runtime_capabilities_response_advertises_iam_capabilities() {
+    async fn runtime_capabilities_response_advertises_named_capabilities() {
         let response = build_runtime_capabilities_response()
             .await
             .expect("runtime capabilities response should build");
@@ -1429,6 +1434,7 @@ mod tests {
             // rc pinned these two by version prefix until 1.0.0 (backlog#2367 E-2).
             "admin.data-usage",
             "listen_notification",
+            "admin.diagnostics.client-devnull",
         ];
         for name in expected_supported {
             let entry = response
