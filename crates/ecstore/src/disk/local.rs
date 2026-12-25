@@ -34,6 +34,8 @@ mod delete_timing;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
 mod fd_cache_tests;
+#[cfg(any(target_os = "linux", test))]
+mod inline_sync;
 mod multipart_index;
 pub(in crate::disk) mod multipart_source_abort;
 mod multipart_source_recovery;
@@ -620,7 +622,7 @@ fn read_metadata_only_from_reader<R: std::io::Read>(
             }
             Ok(read_bytes) => {
                 n += read_bytes;
-                if let Ok((tmp_buf, 1, minor @ 1..=3)) = FileMeta::check_xl2_v1(&initial_buf[..n])
+                if let Ok((tmp_buf, 1, minor @ 1..)) = FileMeta::check_xl2_v1(&initial_buf[..n])
                     && let Ok((sz, rest)) = FileMeta::read_bytes_header(tmp_buf)
                 {
                     let header_len = n - rest.len();
@@ -693,7 +695,7 @@ fn read_listing_metadata_bytes_std(
             }
             Ok(read_bytes) => {
                 n += read_bytes;
-                if let Ok((tmp_buf, 1, minor @ 1..=3)) = FileMeta::check_xl2_v1(&initial_buf[..n])
+                if let Ok((tmp_buf, 1, minor @ 1..)) = FileMeta::check_xl2_v1(&initial_buf[..n])
                     && let Ok((sz, rest)) = FileMeta::read_bytes_header(tmp_buf)
                 {
                     let header_len = n - rest.len();
@@ -729,7 +731,7 @@ fn read_listing_metadata_bytes_std(
         let size = usize::try_from(metadata.len()).map_err(|err| ReadAllError::Disk(DiskError::other(err)))?;
         let want = match (major, minor) {
             (1, 0) => Some(size),
-            (1, 1..=3) => FileMeta::read_bytes_header(tmp_buf).ok().and_then(|(sz, rest)| {
+            (1, 1..) => FileMeta::read_bytes_header(tmp_buf).ok().and_then(|(sz, rest)| {
                 let header_len = initial_buf.len() - rest.len();
                 let crc_len = if minor >= 2 { 5 } else { 0 };
                 (sz as usize).checked_add(header_len)?.checked_add(crc_len)
@@ -9570,6 +9572,8 @@ pub struct LocalDisk {
     exit_signal: Option<tokio::sync::broadcast::Sender<()>>,
     io_backend: Arc<dyn LocalIoBackend>,
     file_sync_permits: Arc<Semaphore>,
+    #[cfg(target_os = "linux")]
+    inline_sync: Option<Arc<inline_sync::InlineSync>>,
     blocking_queue: Arc<os::DiskBlockingQueue>,
     snapshot_leases: Arc<ParkingLotMutex<SnapshotLeaseRegistry>>,
     volume_mutation_fences: Arc<VolumeMutationFenceRegistry>,
@@ -10492,6 +10496,8 @@ impl LocalDisk {
             )
             .await,
             file_sync_permits: os::disk_file_sync_limiter(&root),
+            #[cfg(target_os = "linux")]
+            inline_sync: None,
             blocking_queue,
             snapshot_leases: Arc::new(ParkingLotMutex::new(SnapshotLeaseRegistry::default())),
             volume_mutation_fences: volume_mutation_fence_registry(&root),
@@ -10505,6 +10511,10 @@ impl LocalDisk {
         disk.major = info.major;
         disk.minor = info.minor;
         disk.fstype = info.fstype;
+        #[cfg(target_os = "linux")]
+        {
+            disk.inline_sync = inline_sync::InlineSync::for_filesystem(&disk.fstype);
+        }
 
         // if root {
         //     return Err(Error::new(DiskError::DriveIsRoot));
@@ -20373,6 +20383,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_paths(&self, volume: &str, paths: &[String]) -> Result<()> {
+        super::validate_delete_volume(volume, true)?;
         for path in paths {
             pool_meta_native::reject_raw_path(&self.root, volume, path)?;
             multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
@@ -21004,6 +21015,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
+        super::validate_delete_volume(volume, false)?;
         let p = self.io_get_bucket_path(volume)?;
         invalidate_append_directory_synced(&self.append_directory_synced, &p);
         // Deferred cleanup can recheck a retired generation under its metadata

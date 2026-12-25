@@ -130,6 +130,14 @@ impl TryFrom<&str> for RedactionSource {
     }
 }
 
+impl std::str::FromStr for RedactionSource {
+    type Err = RedactionError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl RedactionSource {
     fn allows(self, field: &str) -> bool {
         match self {

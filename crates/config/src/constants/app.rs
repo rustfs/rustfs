@@ -27,8 +27,8 @@ pub const S3VECTORS_MAINTENANCE_SUB_SYS: &str = "s3vectors_maintenance";
 /// Deployment-wide Console storage-unit preference in the shared server config.
 pub const CONSOLE_STORAGE_UNITS_SUB_SYS: &str = "console_storage_units";
 pub const CONSOLE_STORAGE_UNITS_MODE: &str = "mode";
-/// Background maintenance starts only when explicitly enabled.
-pub const DEFAULT_S3VECTORS_MAINTENANCE_ENABLE: EnableState = EnableState::Off;
+/// Periodic Vector performance optimization (`AnnBuild` and `Compaction`) is enabled by default.
+pub const DEFAULT_S3VECTORS_MAINTENANCE_ENABLE: EnableState = EnableState::On;
 /// Existing ordinary IAM account selected to execute Vector maintenance.
 pub const S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT: &str = "execution_account";
 /// Internal account selected only by an empty Vector maintenance account setting.

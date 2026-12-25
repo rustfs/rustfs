@@ -655,3 +655,38 @@ fn site_replication_snapshot_hashes_secret_without_exposing_config() {
     assert_eq!(hash_client_secret(None), "");
     assert_eq!(hash_client_secret(Some("")), "");
 }
+
+#[test]
+fn duplicate_normalized_provider_issuers_are_rejected() {
+    let mut first = test_config("team-b");
+    first.issuer = Some("https://idp.example.com/".to_string());
+    first.config_url = "https://idp.example.com/.well-known/openid-configuration".to_string();
+    let mut second = test_config("team-a");
+    second.issuer = Some("https://IDP.EXAMPLE.COM:443".to_string());
+    second.config_url = "https://idp.example.com/.well-known/openid-configuration".to_string();
+    let error = validate_unique_provider_issuers(&[test_sourced_config(first.clone()), test_sourced_config(second.clone())])
+        .expect_err("two enabled providers with the same normalized issuer must be rejected");
+    assert!(matches!(error, OidcConfigError::DuplicateIssuer { .. }), "{error:?}");
+    assert!(error.to_string().contains("duplicate OIDC issuer"), "{error}");
+
+    let mut disabled = second.clone();
+    disabled.enabled = false;
+    validate_unique_provider_issuers(&[test_sourced_config(first.clone()), test_sourced_config(disabled)])
+        .expect("disabled providers do not participate in issuer lookup");
+
+    let mut distinct = second;
+    distinct.issuer = Some("https://other-idp.example.com".to_string());
+    validate_unique_provider_issuers(&[test_sourced_config(first), test_sourced_config(distinct)])
+        .expect("distinct issuers are valid");
+
+    let mut discovered_a = test_config("discovered-a");
+    discovered_a.issuer = None;
+    discovered_a.config_url = "https://idp.example.com/realms/app/.well-known/openid-configuration".to_string();
+    let mut discovered_b = test_config("discovered-b");
+    discovered_b.issuer = None;
+    discovered_b.config_url = "https://IDP.example.com:443/realms/app".to_string();
+    assert!(
+        validate_unique_provider_issuers(&[test_sourced_config(discovered_a), test_sourced_config(discovered_b)]).is_err(),
+        "config URLs resolving to the same normalized issuer must be rejected"
+    );
+}

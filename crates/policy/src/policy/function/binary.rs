@@ -75,6 +75,14 @@ impl TryFrom<&str> for BinaryFuncValue {
     }
 }
 
+impl std::str::FromStr for BinaryFuncValue {
+    type Err = BinaryFuncValueError;
+
+    fn from_str(encoded: &str) -> Result<Self, Self::Err> {
+        Self::new(encoded)
+    }
+}
+
 // Equality is defined over decoded bytes so that semantically equal values
 // compare equal regardless of incidental base64 formatting differences.
 impl PartialEq for BinaryFuncValue {
