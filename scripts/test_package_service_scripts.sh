@@ -163,7 +163,7 @@ grep -Fxq '[Service]' "$dropin_file"
 # ReadWritePaths would be assigned outside a section and verification would fail.
 if command -v systemd-analyze >/dev/null 2>&1; then
   verify_root="${test_tmp}/verify-units"
-  mkdir -p "${verify_root}/rustfs-verify.service.d"
+  /bin/mkdir -p "${verify_root}/rustfs-verify.service.d"
   cp "$dropin_file" "${verify_root}/rustfs-verify.service.d/10-rustfs-package-paths.conf"
   cat > "${verify_root}/rustfs-verify.service" <<'UNIT'
 [Unit]
