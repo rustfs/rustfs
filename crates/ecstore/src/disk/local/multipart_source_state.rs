@@ -3072,6 +3072,9 @@ impl LocalDisk {
         let Some(directory) = incoming.data_dir.filter(|directory| !directory.is_nil()) else {
             return Ok(());
         };
+        #[cfg(target_os = "macos")]
+        let expected = self.io_get_macos_long_data_dir_path(bucket, &format!("{object}/{directory}"), None)?;
+        #[cfg(not(target_os = "macos"))]
         let expected = self.io_get_object_path(bucket, &format!("{object}/{directory}"))?;
         if super::normalize_path_components(target_directory) != super::normalize_path_components(&expected) {
             return Err(DiskError::ConditionalDeleteConflict);

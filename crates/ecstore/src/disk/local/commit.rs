@@ -953,13 +953,27 @@ impl LocalDisk {
             && let Some((_, dst_data_path)) = &has_data_dir_path
         {
             let path = dst_data_path.clone();
-            os::run_blocking_namespace_operation(mutation_lease.clone(), move || match super::orphan_data_dir_parts(&path) {
-                Ok(_) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => Ok(()),
-                Err(err) => Err(err),
+            #[cfg(target_os = "macos")]
+            let pub_root = self.publication_root.clone();
+            os::run_blocking_namespace_operation(mutation_lease.clone(), move || {
+                #[cfg(target_os = "macos")]
+                if path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                    return super::macos_rollback::validate_plain_orphan_or_missing_data_dir_std(&path, &pub_root);
+                }
+                match super::orphan_data_dir_parts(&path) {
+                    Ok(_) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => Ok(()),
+                    Err(err) => Err(err),
+                }
             })
             .await
-            .map_err(to_file_error)?;
+            .map_err(|err| {
+                #[cfg(target_os = "macos")]
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return DiskError::InvalidPath;
+                }
+                DiskError::from(to_file_error(err))
+            })?;
         }
         // Healing a transitioned object stages no data dir, so nothing has created its tmp source parent.
         let remote_metadata_source = no_inline

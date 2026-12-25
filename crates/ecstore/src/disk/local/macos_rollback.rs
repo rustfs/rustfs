@@ -141,6 +141,26 @@ pub(super) fn create_and_open_parent(parent: &Path, base: &Path) -> io::Result<(
     Ok((object, rollback.into(), created))
 }
 
+pub(super) async fn create_rollback_dir(
+    rollback_path: &Path,
+    publication_root: &os::PublicationRoot,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+) -> io::Result<()> {
+    os::record_native_publication(rollback_path);
+    let path = rollback_path.to_path_buf();
+    let root = publication_root.clone();
+    let lease = os::acquire_namespace_mutation_lease_with_owner(&path, namespace_owner).await;
+    os::run_blocking_namespace_operation(lease, move || {
+        let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([path.as_path()]);
+        #[cfg(all(test, not(windows)))]
+        os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::CreateDirectory, &path);
+        os::record_native_publication(&path);
+        let (_object_fd, _rollback_fd, _created) = create_and_open_parent(&path, root.path())?;
+        Ok(())
+    })
+    .await
+}
+
 pub(super) fn open_readonly_child(parent: &Path, child: &str, publication_root: &os::PublicationRoot) -> io::Result<File> {
     let (_object, rollback) = open_parent(parent, publication_root.path())?;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -729,6 +749,28 @@ fn classify_plain_orphan_dir(dir_fd: &File) -> io::Result<Vec<CString>> {
         parts.push(CString::from(raw_name));
     }
     Ok(parts)
+}
+
+pub(super) fn validate_plain_orphan_or_missing_data_dir_std(
+    data_dir_path: &Path,
+    publication_root: &os::PublicationRoot,
+) -> io::Result<()> {
+    let protected = || io::Error::new(ErrorKind::InvalidData, "orphan data directory contains protected entries");
+    let parent = data_dir_path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let dir_name = data_dir_path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let object_fd = match open_dir_below(publication_root.path(), parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let dir_fd = match open_dir_component(&object_fd, dir_name) {
+        Ok(fd) => File::from(fd),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => return Err(protected()),
+        Err(err) => return Err(err),
+    };
+    classify_plain_orphan_dir(&dir_fd)?;
+    Ok(())
 }
 
 pub(super) fn is_plain_orphan_data_dir_std(data_dir_path: &Path, publication_root: &os::PublicationRoot) -> io::Result<bool> {

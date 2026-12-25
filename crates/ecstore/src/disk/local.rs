@@ -12810,7 +12810,16 @@ impl LocalDisk {
         }
         if let Some(uuid) = cleanup.and_then(|removed| removed.data_dir) {
             let old_path = path_join(&[file_path.as_path(), Path::new(uuid.to_string().as_str())]);
-            if let Err(err) = check_path_length(old_path.to_string_lossy().as_ref()) {
+            #[cfg(target_os = "macos")]
+            let old_path_check =
+                if old_path.as_os_str().len() > os::MACOS_PATH_LIMIT && !crate::bucket::utils::is_meta_bucketname(volume) {
+                    check_path_length(xl_path.to_string_lossy().as_ref())
+                } else {
+                    check_path_length(old_path.to_string_lossy().as_ref())
+                };
+            #[cfg(not(target_os = "macos"))]
+            let old_path_check = check_path_length(old_path.to_string_lossy().as_ref());
+            if let Err(err) = old_path_check {
                 return Err(restore_delete_rollback_after_error(
                     file_path.as_path(),
                     &xl_path,
@@ -12832,8 +12841,21 @@ impl LocalDisk {
                     || should_fail_after_delete_data_staged(path))
             {
                 let rollback_path = file_path.join(rollback_dir.to_string());
-                if let Err(err) = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone()).await {
-                    let err: DiskError = to_file_error(err).into();
+                #[cfg(target_os = "macos")]
+                let mkdir_res = if rollback_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    macos_rollback::create_rollback_dir(&rollback_path, &self.publication_root, namespace_owner.clone())
+                        .await
+                        .map_err(macos_rollback::map_io_error)
+                } else {
+                    os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone())
+                        .await
+                        .map_err(|err| to_file_error(err).into())
+                };
+                #[cfg(not(target_os = "macos"))]
+                let mkdir_res = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone())
+                    .await
+                    .map_err(|err| to_file_error(err).into());
+                if let Err(err) = mkdir_res {
                     return Err(restore_delete_rollback_after_error(
                         file_path.as_path(),
                         &xl_path,
@@ -13376,6 +13398,13 @@ impl LocalDisk {
                 // Out of space to stage the trash rename: fall back to an in-place
                 // remove and propagate any failure from that remove.
                 if recursive {
+                    #[cfg(target_os = "macos")]
+                    if delete_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        macos_rollback::remove_dir_all_if_exists(delete_path, &self.publication_root).map_err(to_volume_error)?;
+                    } else {
+                        remove_all_std(delete_path).map_err(to_volume_error)?;
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     remove_all_std(delete_path).map_err(to_volume_error)?;
                 } else {
                     remove_std(delete_path).map_err(to_file_error)?;
@@ -15248,7 +15277,11 @@ impl LocalDisk {
         }
 
         for dir in data_dirs.into_iter().flatten() {
-            let dir_path = match self.io_get_object_path(volume, format!("{path}/{dir}").as_str()) {
+            #[cfg(target_os = "macos")]
+            let dir_path_res = self.io_get_macos_long_data_dir_path(volume, format!("{path}/{dir}").as_str(), None);
+            #[cfg(not(target_os = "macos"))]
+            let dir_path_res = self.io_get_object_path(volume, format!("{path}/{dir}").as_str());
+            let dir_path = match dir_path_res {
                 Ok(dir_path) => dir_path,
                 Err(err) => {
                     if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
@@ -15289,8 +15322,21 @@ impl LocalDisk {
                 let rollback_path = object_dir.join(rollback_dir.to_string());
                 // A namespace mutation of the object directory, like the
                 // single-version path: listings must not keep its old read.
-                if let Err(err) = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone()).await {
-                    let err: DiskError = to_file_error(err).into();
+                #[cfg(target_os = "macos")]
+                let mkdir_res = if rollback_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    macos_rollback::create_rollback_dir(&rollback_path, &self.publication_root, namespace_owner.clone())
+                        .await
+                        .map_err(macos_rollback::map_io_error)
+                } else {
+                    os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone())
+                        .await
+                        .map_err(|err| to_file_error(err).into())
+                };
+                #[cfg(not(target_os = "macos"))]
+                let mkdir_res = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone())
+                    .await
+                    .map_err(|err| to_file_error(err).into());
+                if let Err(err) = mkdir_res {
                     if reserved_version_delete {
                         return Err(self
                             .abort_reserved_version_delete_with_failure(

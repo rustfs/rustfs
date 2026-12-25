@@ -3175,6 +3175,807 @@ async fn long_rollback_delete_recovery_inspect_settle_and_rollback() {
     assert_eq!(fs::read(&outside_file).await.expect("outside file untouched"), b"external");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn long_rollback_publish_and_finalize_prepared_delete_regimes_and_receipt() {
+    use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, statat, symlinkat, unlinkat};
+    use std::io::Write as _;
+
+    let _mode = durability_mode_override::set(DurabilityMode::Strict);
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-finalize";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let base = disk.io_root().join(bucket);
+    let tmp_base = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
+
+    let stage_non_inline = |tmp_obj: &str, data_dir: Uuid, payload: &[u8]| {
+        let dir = tmp_base.join(tmp_obj).join(data_dir.to_string());
+        std::fs::create_dir_all(&dir).expect("stage tmp data dir");
+        std::fs::write(dir.join("part.1"), payload).expect("stage part.1");
+    };
+
+    // 1. Regime 1: root/<data_dir> <= MACOS_PATH_LIMIT (994 B), while
+    //    rollback/<data_dir> > PATH_MAX (1031 B). Uncached publish -> finalize must
+    //    handle both absent rollback/<data_dir> (no ENAMETOOLONG) and present
+    //    legacy-staged rollback/<data_dir>.
+    {
+        let key = long_rollback_key_for_backup_len(&base, "r1-fin", 1006);
+        let object = base.join(&key);
+        let metadata = object.join(STORAGE_FORMAT_FILE);
+        let version = Uuid::new_v4();
+        let data_dir = Uuid::new_v4();
+        let tx = Uuid::new_v4();
+        assert!(object.join(data_dir.to_string()).as_os_str().len() <= os::MACOS_PATH_LIMIT);
+        assert!(object.join(tx.to_string()).join(data_dir.to_string()).as_os_str().len() > libc::PATH_MAX as usize);
+
+        stage_non_inline("r1-fin-1", data_dir, b"r1-payload");
+        let fi = test_file_info(&key, version, Some(data_dir), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "r1-fin-1", fi.clone(), bucket, &key)
+            .await
+            .expect("commit Regime 1 non-inline object");
+        disk.delete_version(
+            bucket,
+            &key,
+            fi,
+            false,
+            DeleteOptions {
+                old_data_dir: Some(tx),
+                recoverable_delete: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("fused prepare delete in Regime 1");
+
+        // Evict caches so publish uses the macOS uncached path (returning state = None)
+        // and finalize runs with cached_published = None (scanning both root and rollback).
+        delete_recovery::clear_delete_receipts_under(disk.io_root(), &disk.root);
+        let (journal, sole, satisfied) = disk
+            .try_publish_prepared_delete_local(bucket, &key, tx, None)
+            .await
+            .expect("uncached publish in Regime 1")
+            .expect("published journal");
+        assert!(sole && satisfied);
+        assert!(
+            disk.try_finish_and_finalize_prepared_delete_local(bucket, &key, tx, &journal, None)
+                .await
+                .expect("uncached finalize in Regime 1"),
+            "Regime 1 finalize must succeed"
+        );
+        assert!(!metadata.exists());
+        assert!(!object.join(data_dir.to_string()).exists());
+        assert!(!object.join(tx.to_string()).exists());
+
+        // Regime 1 with an actual legacy-staged rollback/<data_dir> > PATH_MAX.
+        let data_dir2 = Uuid::new_v4();
+        let tx2 = Uuid::new_v4();
+        stage_non_inline("r1-fin-2", data_dir2, b"r1-staged-payload");
+        let fi2 = test_file_info(&key, Uuid::new_v4(), Some(data_dir2), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "r1-fin-2", fi2.clone(), bucket, &key)
+            .await
+            .expect("commit Regime 1 staged object");
+        disk.delete_version(
+            bucket,
+            &key,
+            fi2,
+            false,
+            DeleteOptions {
+                old_data_dir: Some(tx2),
+                recoverable_delete: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare Regime 1 staged delete");
+        {
+            let obj_fd = open(
+                &object,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open object dir");
+            let rb_fd = openat(
+                &obj_fd,
+                tx2.to_string(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open rollback dir");
+            renameat(&obj_fd, data_dir2.to_string(), &rb_fd, data_dir2.to_string()).expect("stage data_dir into rollback");
+        }
+        delete_recovery::clear_delete_receipts_under(disk.io_root(), &disk.root);
+        let (journal2, _, satisfied2) = disk
+            .try_publish_prepared_delete_local(bucket, &key, tx2, None)
+            .await
+            .expect("publish Regime 1 staged")
+            .expect("published journal");
+        assert!(satisfied2);
+        assert!(
+            disk.try_finish_and_finalize_prepared_delete_local(bucket, &key, tx2, &journal2, None)
+                .await
+                .expect("finalize Regime 1 staged >PATH_MAX rollback/<data_dir>"),
+            "staged >PATH_MAX data_dir must be removed"
+        );
+        assert!(!object.exists(), "empty object dir must be pruned");
+    }
+
+    // 2. Regime 2: root/<data_dir> > PATH_MAX and rollback > PATH_MAX.
+    //    Verify both the cached fast path (published_state = Some) and uncached path
+    //    (published_state = None).
+    let key = long_rollback_key_for_backup_len(&base, "r2-fin", libc::PATH_MAX as usize + 24);
+    let object = base.join(&key);
+    let metadata = object.join(STORAGE_FORMAT_FILE);
+    for use_cached_state in [true, false] {
+        let data_dir = Uuid::new_v4();
+        let tx = Uuid::new_v4();
+        assert!(object.join(data_dir.to_string()).as_os_str().len() > libc::PATH_MAX as usize);
+        assert!(object.join(tx.to_string()).as_os_str().len() > libc::PATH_MAX as usize);
+
+        stage_non_inline(&format!("r2-fin-{use_cached_state}"), data_dir, b"r2-payload");
+        let fi = test_file_info(&key, Uuid::new_v4(), Some(data_dir), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, &format!("r2-fin-{use_cached_state}"), fi.clone(), bucket, &key)
+            .await
+            .expect("commit Regime 2 non-inline object");
+        disk.delete_version(
+            bucket,
+            &key,
+            fi,
+            false,
+            DeleteOptions {
+                old_data_dir: Some(tx),
+                recoverable_delete: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("fused prepare delete in Regime 2");
+
+        if !use_cached_state {
+            delete_recovery::clear_delete_receipts_under(disk.io_root(), &disk.root);
+        }
+        let (journal, sole, satisfied, state) = disk
+            .try_publish_prepared_delete_local_with_budget(bucket, &key, tx, None, None, 1)
+            .await
+            .expect("publish Regime 2 prepared delete")
+            .expect("published entry");
+        assert!(sole && satisfied);
+        assert_eq!(state.is_some(), use_cached_state);
+        assert!(
+            disk.try_finish_and_finalize_prepared_delete_local_with_budget(
+                bucket,
+                &key,
+                tx,
+                &journal,
+                None,
+                None,
+                if use_cached_state { state } else { None },
+            )
+            .await
+            .expect("finalize Regime 2 prepared delete")
+        );
+        assert!(!metadata.exists());
+        assert!(!object.exists(), "empty Regime 2 object dir must be pruned");
+    }
+
+    // 3. persist_receipt(true) must succeed on a >PATH_MAX rollback dir when cleanup
+    //    encounters an fsync error (including with cached_published = None).
+    {
+        let dd1 = Uuid::new_v4();
+        let dd2 = Uuid::new_v4();
+        let v1_id = Uuid::new_v4();
+        let v2_id = Uuid::new_v4();
+        stage_non_inline("r2-rcpt-1", dd1, b"v1-data");
+        let v1 = test_file_info(&key, v1_id, Some(dd1), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "r2-rcpt-1", v1.clone(), bucket, &key)
+            .await
+            .expect("commit v1");
+        stage_non_inline("r2-rcpt-2", dd2, b"v2-data");
+        let mut v2 = test_file_info(&key, v2_id, Some(dd2), None);
+        v2.mod_time = v1.mod_time.map(|t| t + time::Duration::seconds(2));
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "r2-rcpt-2", v2, bucket, &key)
+            .await
+            .expect("commit v2");
+
+        let tx_fail = Uuid::new_v4();
+        disk.delete_version(
+            bucket,
+            &key,
+            v1,
+            false,
+            DeleteOptions {
+                old_data_dir: Some(tx_fail),
+                recoverable_delete: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare multi-version Regime 2 delete");
+        delete_recovery::clear_delete_receipts_under(disk.io_root(), &disk.root);
+        let (journal, _, satisfied) = disk
+            .try_publish_prepared_delete_local(bucket, &key, tx_fail, None)
+            .await
+            .expect("uncached publish")
+            .expect("published journal");
+        assert!(satisfied);
+
+        let rollback = object.join(tx_fail.to_string());
+        assert!(rollback.as_os_str().len() > libc::PATH_MAX as usize);
+        os::fsync_dir_recorder::set_failure(&rollback, ErrorKind::Other);
+        disk.try_finish_and_finalize_prepared_delete_local(bucket, &key, tx_fail, &journal, None)
+            .await
+            .expect_err("injected rollback dir fsync error");
+
+        let inspected = disk
+            .inspect_delete_transaction(bucket, &key, tx_fail)
+            .await
+            .expect("inspect >PATH_MAX rollback after cleanup error");
+        assert_eq!(
+            inspected.state,
+            crate::disk::DeleteRecoveryState::CommitFinished,
+            "persist_receipt(true) must persist finished=true on >PATH_MAX rollback dir"
+        );
+
+        assert!(
+            disk.try_finish_and_finalize_prepared_delete_local(bucket, &key, tx_fail, &journal, None)
+                .await
+                .expect("retry finalize after persist_receipt(true)")
+        );
+        assert!(metadata.is_file(), "surviving v2 xl.meta must stay intact");
+        assert!(
+            !disk
+                .has_delete_transaction_evidence(bucket, &key)
+                .await
+                .expect("check evidence cleared")
+        );
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        assert!(statat(&obj_fd, dd1.to_string(), AtFlags::SYMLINK_NOFOLLOW).is_err());
+        assert!(statat(&obj_fd, dd2.to_string(), AtFlags::SYMLINK_NOFOLLOW).is_ok());
+    }
+
+    // 4. Symlink at a >PATH_MAX rollback dir must fail closed with InvalidPath.
+    {
+        let outside = tempfile::tempdir().expect("outside dir");
+        let sentinel = outside.path().join(delete_recovery::PREPARED);
+        let mut f = std::fs::File::create(&sentinel).expect("create sentinel");
+        f.write_all(b"external").expect("write sentinel");
+
+        let sym_tx = Uuid::new_v4();
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        symlinkat(outside.path(), &obj_fd, sym_tx.to_string()).expect("create symlink rollback dir");
+        let dummy_journal = crate::disk::DeleteRecoveryJournal {
+            protocol_version: crate::disk::DELETE_RECOVERY_PROTOCOL_VERSION,
+            volume: bucket.to_owned(),
+            object: key.clone(),
+            transaction: sym_tx,
+            bucket_incarnation: None,
+            original_digest: None,
+            target_digest: None,
+            data_dirs: Vec::new(),
+            deleted_versions: Vec::new(),
+            requests: Vec::new(),
+            original_versions: Vec::new(),
+            predecessors: Vec::new(),
+        };
+        assert_eq!(
+            disk.try_finish_and_finalize_prepared_delete_local(bucket, &key, sym_tx, &dummy_journal, None)
+                .await
+                .expect_err("symlink >PATH_MAX rollback dir must fail closed"),
+            DiskError::InvalidPath
+        );
+        assert_eq!(fs::read(&sentinel).await.expect("outside sentinel untouched"), b"external");
+        unlinkat(&obj_fd, sym_tx.to_string(), AtFlags::empty()).expect("clean symlink");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn long_rollback_fused_delete_regime2_nested_guard_and_versions() {
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, statat, unlinkat};
+    use std::io::Write as _;
+
+    let _mode = durability_mode_override::set(DurabilityMode::Strict);
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-fused";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let base = disk.io_root().join(bucket);
+    let tmp_base = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
+
+    let stage_non_inline = |tmp_obj: &str, data_dir: Uuid, payload: &[u8]| {
+        let dir = tmp_base.join(tmp_obj).join(data_dir.to_string());
+        std::fs::create_dir_all(&dir).expect("stage tmp data dir");
+        std::fs::write(dir.join("part.1"), payload).expect("stage part.1");
+    };
+
+    // 1. Exact boundary old_path == MACOS_PATH_LIMIT (1016 B) =>
+    //    old_path/xl.meta == 1024 B (PATH_MAX, fails full-path stat with ENAMETOOLONG).
+    //    The nested sub-object guard must NOT silently swallow ENAMETOOLONG as false.
+    {
+        let boundary_backup_len = os::MACOS_PATH_LIMIT + 1 + STORAGE_FORMAT_FILE_BACKUP.len();
+        let key = long_rollback_key_for_backup_len(&base, "nested", boundary_backup_len);
+        let object = base.join(&key);
+        let dd = Uuid::new_v4();
+        let old_path = object.join(dd.to_string());
+        let nested_meta = old_path.join(STORAGE_FORMAT_FILE);
+        assert_eq!(old_path.as_os_str().len(), os::MACOS_PATH_LIMIT);
+        assert_eq!(nested_meta.as_os_str().len(), libc::PATH_MAX as usize);
+
+        stage_non_inline("nested-1", dd, b"parent-part");
+        let fi = test_file_info(&key, Uuid::new_v4(), Some(dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "nested-1", fi.clone(), bucket, &key)
+            .await
+            .expect("commit boundary object");
+        let parent_meta_before = fs::read(object.join(STORAGE_FORMAT_FILE)).await.expect("parent xl.meta");
+
+        {
+            let obj_fd = open(
+                &object,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open object dir");
+            let dd_fd = openat(
+                &obj_fd,
+                dd.to_string(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open data dir");
+            let mut f = std::fs::File::from(
+                openat(
+                    &dd_fd,
+                    STORAGE_FORMAT_FILE,
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create nested xl.meta via openat"),
+            );
+            f.write_all(b"nested-child-xl-meta").expect("write nested xl.meta");
+        }
+        assert!(
+            std::fs::metadata(&nested_meta).is_err(),
+            "full-path metadata on 1024-byte xl.meta must fail on macOS"
+        );
+
+        let tx = Uuid::new_v4();
+        let opts = DeleteOptions {
+            old_data_dir: Some(tx),
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        let fused = disk
+            .try_fused_recoverable_delete_version(bucket, &key, &fi, &opts, tx, None)
+            .await
+            .expect("fused delete must fall back cleanly, not error");
+        assert_eq!(fused, None, "nested xl.meta guard at exact 1016/1024 boundary must trigger");
+        assert_eq!(
+            fs::read(object.join(STORAGE_FORMAT_FILE)).await.expect("parent intact"),
+            parent_meta_before
+        );
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        assert!(statat(&obj_fd, tx.to_string(), AtFlags::SYMLINK_NOFOLLOW).is_err());
+        let dd_fd = openat(
+            &obj_fd,
+            dd.to_string(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("nested dir still present");
+        assert!(statat(&dd_fd, STORAGE_FORMAT_FILE, AtFlags::SYMLINK_NOFOLLOW).is_ok());
+    }
+
+    // 2. Regime 2 (old_path > PATH_MAX, destination > PATH_MAX):
+    //    - pre-existing empty destination dir is removed via fd-relative rmdir
+    //    - pre-existing non-empty destination dir returns OutdatedXLMeta (not ENAMETOOLONG)
+    //    - single-version delete_versions routes through fused delete and completes cleanly
+    {
+        let key = long_rollback_key_for_backup_len(&base, "r2-fused", libc::PATH_MAX as usize + 24);
+        let object = base.join(&key);
+        let dd1 = Uuid::new_v4();
+        let dd2 = Uuid::new_v4();
+        stage_non_inline("r2-fused-1", dd1, b"part-v1");
+        let v1 = test_file_info(&key, Uuid::new_v4(), Some(dd1), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "r2-fused-1", v1.clone(), bucket, &key)
+            .await
+            .expect("commit v1");
+        stage_non_inline("r2-fused-2", dd2, b"part-v2");
+        let mut v2 = test_file_info(&key, Uuid::new_v4(), Some(dd2), None);
+        v2.mod_time = v1.mod_time.map(|t| t + time::Duration::seconds(2));
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "r2-fused-2", v2.clone(), bucket, &key)
+            .await
+            .expect("commit v2");
+
+        // Pre-existing non-empty >PATH_MAX destination must return OutdatedXLMeta.
+        let tx_occupied = Uuid::new_v4();
+        {
+            let obj_fd = open(
+                &object,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open object dir");
+            mkdirat(&obj_fd, tx_occupied.to_string(), Mode::RWXU).expect("mkdir occupied tx");
+            let tx_fd = openat(
+                &obj_fd,
+                tx_occupied.to_string(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open occupied tx");
+            let mut f = std::fs::File::from(
+                openat(
+                    &tx_fd,
+                    "stale",
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create stale marker"),
+            );
+            f.write_all(b"keep").expect("write stale");
+        }
+        let err = disk
+            .delete_version(
+                bucket,
+                &key,
+                v1.clone(),
+                false,
+                DeleteOptions {
+                    old_data_dir: Some(tx_occupied),
+                    recoverable_delete: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("non-empty >PATH_MAX destination must fail closed");
+        assert_eq!(err, DiskError::OutdatedXLMeta);
+        {
+            let obj_fd = open(
+                &object,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open object dir");
+            let tx_fd = openat(
+                &obj_fd,
+                tx_occupied.to_string(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open occupied tx");
+            unlinkat(&tx_fd, "stale", AtFlags::empty()).expect("unlink stale");
+        }
+
+        // Now that tx_occupied is an empty >PATH_MAX dir, fused delete must reuse it.
+        disk.delete_version(
+            bucket,
+            &key,
+            v1,
+            false,
+            DeleteOptions {
+                old_data_dir: Some(tx_occupied),
+                recoverable_delete: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("fused delete over empty >PATH_MAX destination");
+        let (journal1, _, satisfied1, state1) = disk
+            .try_publish_prepared_delete_local_with_budget(bucket, &key, tx_occupied, None, None, 1)
+            .await
+            .expect("publish tx_occupied")
+            .expect("published entry");
+        assert!(satisfied1);
+        assert!(
+            disk.try_finish_and_finalize_prepared_delete_local_with_budget(
+                bucket,
+                &key,
+                tx_occupied,
+                &journal1,
+                None,
+                None,
+                state1,
+            )
+            .await
+            .expect("finalize tx_occupied")
+        );
+
+        // Single-version delete_versions on Regime 2 routes through fused delete.
+        let tx_batch = Uuid::new_v4();
+        let errors = disk
+            .delete_versions_with_namespace_owner(
+                bucket,
+                vec![FileInfoVersions {
+                    name: key.clone(),
+                    versions: vec![v2],
+                    ..Default::default()
+                }],
+                DeleteOptions {
+                    old_data_dir: Some(tx_batch),
+                    recoverable_delete: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(errors, vec![None]);
+        delete_recovery::clear_delete_receipts_under(disk.io_root(), &disk.root);
+        let (journal2, _, satisfied2) = disk
+            .try_publish_prepared_delete_local(bucket, &key, tx_batch, None)
+            .await
+            .expect("publish batch delete")
+            .expect("published batch journal");
+        assert!(satisfied2);
+        assert!(
+            disk.try_finish_and_finalize_prepared_delete_local(bucket, &key, tx_batch, &journal2, None)
+                .await
+                .expect("finalize batch delete")
+        );
+        assert!(!object.exists(), "Regime 2 object must be completely removed");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn long_rollback_non_fused_delete_and_healing_regime2() {
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, symlinkat, unlinkat};
+    use std::io::{Read as _, Write as _};
+
+    let _mode = durability_mode_override::set(DurabilityMode::Strict);
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-nonfused-heal";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let base = disk.io_root().join(bucket);
+    let tmp_base = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
+
+    let stage_non_inline = |tmp_obj: &str, data_dir: Uuid, payload: &[u8]| {
+        let dir = tmp_base.join(tmp_obj).join(data_dir.to_string());
+        std::fs::create_dir_all(&dir).expect("stage tmp data dir");
+        std::fs::write(dir.join("part.1"), payload).expect("stage part.1");
+    };
+    let read_part_at = |object: &Path, dd: Uuid| -> Vec<u8> {
+        let obj_fd = open(
+            object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        let dd_fd = openat(
+            &obj_fd,
+            dd.to_string(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open data dir");
+        let mut f = std::fs::File::from(
+            openat(&dd_fd, "part.1", OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).expect("open part.1"),
+        );
+        let mut out = Vec::new();
+        f.read_to_end(&mut out).expect("read part.1");
+        out
+    };
+
+    let key = long_rollback_key_for_backup_len(&base, "nf-heal", libc::PATH_MAX as usize + 24);
+    let object = base.join(&key);
+
+    // 1. Non-fused delete_version (recoverable_delete: false, old_data_dir: Some(tx)) on Regime 2.
+    {
+        let dd = Uuid::new_v4();
+        let tx = Uuid::new_v4();
+        assert!(object.join(dd.to_string()).as_os_str().len() > libc::PATH_MAX as usize);
+        assert!(object.join(tx.to_string()).as_os_str().len() > libc::PATH_MAX as usize);
+        stage_non_inline("nf-1", dd, b"non-fused-part");
+        let fi = test_file_info(&key, Uuid::new_v4(), Some(dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "nf-1", fi.clone(), bucket, &key)
+            .await
+            .expect("commit Regime 2 object");
+
+        disk.delete_version(
+            bucket,
+            &key,
+            fi,
+            false,
+            DeleteOptions {
+                old_data_dir: Some(tx),
+                recoverable_delete: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("non-fused delete_version on Regime 2 must succeed");
+        let (found, complete) = disk
+            .finish_version_delete(bucket, &key, tx, false, None, None)
+            .await
+            .expect("finish non-fused version delete");
+        assert!(found && complete);
+        disk.delete(bucket, &format!("{key}/{tx}/{STORAGE_FORMAT_FILE_BACKUP}"), DeleteOptions::default())
+            .await
+            .expect("reclaim non-fused backup");
+        assert!(!object.exists(), "object dir should be pruned after non-fused delete cleanup");
+    }
+
+    // 2. Non-fused multi-version delete_versions (2 non-inline versions in one call) on Regime 2.
+    {
+        let dd1 = Uuid::new_v4();
+        let dd2 = Uuid::new_v4();
+        let tx = Uuid::new_v4();
+        stage_non_inline("nf-mv-1", dd1, b"mv-part-1");
+        let v1 = test_file_info(&key, Uuid::new_v4(), Some(dd1), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "nf-mv-1", v1.clone(), bucket, &key)
+            .await
+            .expect("commit mv v1");
+        stage_non_inline("nf-mv-2", dd2, b"mv-part-2");
+        let mut v2 = test_file_info(&key, Uuid::new_v4(), Some(dd2), None);
+        v2.mod_time = v1.mod_time.map(|t| t + time::Duration::seconds(2));
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "nf-mv-2", v2.clone(), bucket, &key)
+            .await
+            .expect("commit mv v2");
+
+        let errs = disk
+            .delete_versions_with_namespace_owner(
+                bucket,
+                vec![FileInfoVersions {
+                    name: key.clone(),
+                    versions: vec![v1, v2],
+                    ..Default::default()
+                }],
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    recoverable_delete: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(errs, vec![None], "multi-version delete_versions on Regime 2 must succeed");
+
+        let (journal, _, satisfied) = disk
+            .try_publish_prepared_delete_local(bucket, &key, tx, None)
+            .await
+            .expect("publish multi-version Regime 2 delete")
+            .expect("published journal");
+        assert!(satisfied);
+        assert!(
+            disk.try_finish_and_finalize_prepared_delete_local(bucket, &key, tx, &journal, None)
+                .await
+                .expect("finalize multi-version Regime 2 delete")
+        );
+        assert!(!object.exists());
+    }
+
+    // 3. fi_healing on Regime 2 (dst_data_path > PATH_MAX):
+    //    - healing over an existing stale dst_data_path
+    //    - healing when dst_data_path is missing
+    //    - failing closed when dst_data_path holds a protected child or is a symlink
+    {
+        let dd = Uuid::new_v4();
+        let version_id = Uuid::new_v4();
+        assert!(object.join(dd.to_string()).as_os_str().len() > libc::PATH_MAX as usize);
+        stage_non_inline("heal-init", dd, b"stale-corrupt");
+        let initial = test_file_info(&key, version_id, Some(dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "heal-init", initial, bucket, &key)
+            .await
+            .expect("commit initial object for heal");
+
+        // 3a. Existing stale >PATH_MAX dst_data_path is purged and replaced.
+        stage_non_inline("heal-existing", dd, b"healed-existing");
+        let mut heal_existing = test_file_info(&key, version_id, Some(dd), None);
+        heal_existing.set_healing();
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "heal-existing", heal_existing, bucket, &key)
+            .await
+            .expect("fi_healing over existing >PATH_MAX dst_data_path");
+        assert_eq!(read_part_at(&object, dd), b"healed-existing");
+
+        // 3b. Missing >PATH_MAX dst_data_path heals cleanly without warning/error.
+        macos_rollback::remove_dir_all_if_exists(&object.join(dd.to_string()), &disk.publication_root)
+            .expect("remove dst_data_path to simulate missing shard");
+        stage_non_inline("heal-missing", dd, b"healed-missing");
+        let mut heal_missing = test_file_info(&key, version_id, Some(dd), None);
+        heal_missing.set_healing();
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "heal-missing", heal_missing, bucket, &key)
+            .await
+            .expect("fi_healing over missing >PATH_MAX dst_data_path");
+        assert_eq!(read_part_at(&object, dd), b"healed-missing");
+
+        // 3c. Protected child inside >PATH_MAX dst_data_path fails closed.
+        {
+            let obj_fd = open(
+                &object,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open object dir");
+            let dd_fd = openat(
+                &obj_fd,
+                dd.to_string(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open data dir");
+            mkdirat(&dd_fd, "child", Mode::RWXU).expect("mkdir protected child");
+            let child_fd = openat(
+                &dd_fd,
+                "child",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open child");
+            let mut f = std::fs::File::from(
+                openat(
+                    &child_fd,
+                    STORAGE_FORMAT_FILE,
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create child xl.meta"),
+            );
+            f.write_all(b"child-meta").expect("write child xl.meta");
+        }
+        stage_non_inline("heal-protected", dd, b"must-not-overwrite");
+        let mut heal_protected = test_file_info(&key, version_id, Some(dd), None);
+        heal_protected.set_healing();
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "heal-protected", heal_protected, bucket, &key)
+            .await
+            .expect_err("fi_healing must reject >PATH_MAX dst_data_path with protected child");
+        assert_eq!(read_part_at(&object, dd), b"healed-missing");
+
+        // 3d. Symlink at >PATH_MAX dst_data_path fails closed with InvalidPath.
+        let outside = tempfile::tempdir().expect("outside dir");
+        let outside_part = outside.path().join("part.1");
+        fs::write(&outside_part, b"external-part").await.expect("write outside part");
+        macos_rollback::remove_dir_all_if_exists(&object.join(dd.to_string()), &disk.publication_root)
+            .expect("clear dst_data_path");
+        {
+            let obj_fd = open(
+                &object,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open object dir");
+            symlinkat(outside.path(), &obj_fd, dd.to_string()).expect("symlink dst_data_path");
+        }
+        stage_non_inline("heal-symlink", dd, b"must-not-follow");
+        let mut heal_symlink = test_file_info(&key, version_id, Some(dd), None);
+        heal_symlink.set_healing();
+        assert_eq!(
+            disk.rename_data(RUSTFS_META_TMP_BUCKET, "heal-symlink", heal_symlink, bucket, &key)
+                .await
+                .expect_err("fi_healing must reject symlink >PATH_MAX dst_data_path"),
+            DiskError::InvalidPath
+        );
+        assert_eq!(fs::read(&outside_part).await.expect("outside untouched"), b"external-part");
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        unlinkat(&obj_fd, dd.to_string(), AtFlags::empty()).expect("clean symlink");
+    }
+}
+
 #[test]
 fn local_inline_rollback_backup_falls_back_when_hardlink_fails() {
     let dir = tempfile::tempdir().expect("temp dir should be created");

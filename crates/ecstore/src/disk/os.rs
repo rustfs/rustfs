@@ -6067,8 +6067,47 @@ pub(crate) fn rename_source_is_missing(src_file_path: &Path, publication_root: &
     }
 }
 
+#[cfg(target_os = "macos")]
+fn open_macos_dir_below_publication_root(dir: &Path, publication_root: &PublicationRoot) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let relative = existing_base_directory_suffix(dir, publication_root.path())?;
+    let root_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let component_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current = rustix::fs::open(publication_root.path(), root_flags, Mode::empty()).map_err(io::Error::from)?;
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                current = openat(&current, name, component_flags, Mode::empty()).map_err(io::Error::from)?;
+            }
+            Component::CurDir => {}
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative disk path")),
+        }
+    }
+    Ok(current)
+}
+
 #[cfg(not(windows))]
-pub(crate) fn rename_source_is_missing(src_file_path: &Path, _publication_root: &PublicationRoot) -> bool {
+pub(crate) fn rename_source_is_missing(src_file_path: &Path, publication_root: &PublicationRoot) -> bool {
+    #[cfg(target_os = "macos")]
+    if src_file_path.as_os_str().len() > MACOS_PATH_LIMIT {
+        let Some(parent) = src_file_path.parent() else {
+            return false;
+        };
+        let Some(name) = src_file_path.file_name() else {
+            return false;
+        };
+        let parent_fd = match open_macos_dir_below_publication_root(parent, publication_root) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        };
+        return matches!(
+            rustix::fs::statat(&parent_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW),
+            Err(rustix::io::Errno::NOENT)
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = publication_root;
     matches!(std::fs::symlink_metadata(src_file_path), Err(err) if err.kind() == io::ErrorKind::NotFound)
 }
 
@@ -6397,7 +6436,7 @@ pub(crate) async fn fsync_dir_with_namespace_file_sync_limit(
 
 struct RenamePreparation {
     parent_guard: Option<ExistingBaseDirectoryGuard>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     publication_root: PublicationRoot,
     #[cfg(windows)]
     _source_parent_guard: ExistingBaseDirectoryGuard,
@@ -6434,7 +6473,7 @@ fn prepare_rename_with_retry(
         .transpose()?;
     Ok(RenamePreparation {
         parent_guard,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         publication_root: publication_root.clone(),
     })
 }
@@ -6579,6 +6618,8 @@ fn rename_prepared(_src_file_path: &Path, dst_file_path: &Path, preparation: &Re
                 preparation.parent_guard.as_ref(),
                 #[cfg(target_os = "linux")]
                 &source_parent,
+                #[cfg(target_os = "macos")]
+                &preparation.publication_root,
             );
             match rename_result {
                 Ok(()) => return Ok(()),
@@ -6619,6 +6660,7 @@ fn rename_into_existing_parent(
     dst_file_path: &Path,
     parent_guard: Option<&ExistingBaseDirectoryGuard>,
     #[cfg(target_os = "linux")] source_parent: &std::fs::File,
+    #[cfg(target_os = "macos")] publication_root: &PublicationRoot,
 ) -> io::Result<()> {
     record_native_publication(dst_file_path);
     use rustix::fs::renameat;
@@ -6642,7 +6684,21 @@ fn rename_into_existing_parent(
     let dst_name = dst_file_path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rename destination must have a file name"))?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let src_parent = if src_parent.as_os_str().len() > MACOS_PATH_LIMIT {
+        open_macos_dir_below_publication_root(src_parent, publication_root)?
+    } else {
+        rustix::fs::open(
+            src_parent,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let src_parent = rustix::fs::open(
         src_parent,
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
