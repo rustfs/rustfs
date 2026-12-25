@@ -291,10 +291,12 @@ pub(crate) fn unjoin_values_within_reservation(
                     .checked_add(size)
                     .filter(|end| *end <= payload.len())
                     .ok_or_else(|| EngineError::InvalidRequest("values are shorter than their sizes".to_owned()))?;
-                let value = payload.slice(at..end);
+                let value = &payload[at..end];
                 at = end;
                 if planned_size.is_some_and(|planned| value_size <= planned) {
-                    values.push(Some(value));
+                    // Copy retained hits so dropping the oversized reply
+                    // buffer does not keep its full backing allocation.
+                    values.push(Some(Bytes::copy_from_slice(value)));
                 } else {
                     values.push(None);
                 }

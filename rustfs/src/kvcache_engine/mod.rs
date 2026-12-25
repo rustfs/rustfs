@@ -585,6 +585,9 @@ impl KvCacheEngine {
                 view,
                 limit: plan.filter(|p| !p.legacy.contains(node)).map(|_| limit),
             };
+            // Legacy peers ignore the per-owner limit and may return values
+            // that grew after sizing. Accept up to the global read bound, then
+            // retain only hits within the planned reservation while decoding.
             let reply_limit = if legacy_peer {
                 batch_reply_limit(indices.len(), batch::MAX_READ_RESPONSE_BYTES)
             } else {
@@ -1037,7 +1040,7 @@ impl BucketEngine for KvCacheEngine {
                 self.check_client_view(keys.view)?;
                 let values = self.read_many(bucket, &keys.keys).await?;
                 Ok(CustomResponse {
-                    body: wire::encode_values(&values)?,
+                    body: wire::encode_values(values)?,
                     headers: Vec::new(),
                 })
             }
@@ -1110,7 +1113,7 @@ impl BucketEngine for KvCacheEngine {
                 })
                 .await
                 .map_err(join_error)?;
-                wire::encode_values(&values)
+                wire::encode_values(values)
             }
             PEER_PUT_BATCH => {
                 let (request, payload): (PeerWrite, Bytes) = wire::decode(body)?;
@@ -1499,10 +1502,62 @@ mod tests {
         assert_eq!(values, vec![None, Some(Bytes::from_static(b"abcd")), None]);
         let retained: usize = values.iter().flatten().map(Bytes::len).sum();
         assert!(u64::try_from(retained).unwrap_or_default() <= limit);
+        let retained_ptr = values[1].as_ref().expect("unchanged hit").as_ptr() as usize;
+        let payload_range = payload.as_ptr() as usize..payload.as_ptr() as usize + payload.len();
         assert!(
-            decode_owner_reply(&[0, 1, 2], Some(&plan), limit, false, &header, &payload).is_err(),
-            "a new peer that exceeds the granted limit is still rejected"
+            !payload_range.contains(&retained_ptr),
+            "retained legacy hits must not pin the full reply buffer"
         );
+
+        let bounded_plan = ReadPlan {
+            local: 0,
+            sizes: vec![Some(4), Some(4)],
+            legacy: std::collections::HashSet::new(),
+        };
+        let bounded_header = ValuesHeader {
+            sizes: vec![Some(8), Some(4)],
+        };
+        assert!(
+            decode_owner_reply(&[0, 1], Some(&bounded_plan), 8, false, &bounded_header, &payload).is_err(),
+            "a new peer that exceeds the granted owner limit is still rejected"
+        );
+    }
+
+    #[test]
+    fn decode_owner_reply_aligns_interleaved_indices_to_requested_order() {
+        let plan = ReadPlan {
+            local: 0,
+            sizes: vec![Some(2), Some(3), None, Some(4)],
+            legacy: std::collections::HashSet::new(),
+        };
+        let indices = [3, 1];
+        let header = ValuesHeader {
+            sizes: vec![Some(4), Some(3)],
+        };
+        let payload = Bytes::from_static(b"wxyzabc");
+        let values = decode_owner_reply(&indices, Some(&plan), 7, false, &header, &payload).expect("owner reply");
+        assert_eq!(values, vec![Some(Bytes::from_static(b"wxyz")), Some(Bytes::from_static(b"abc"))]);
+    }
+
+    #[test]
+    fn peer_keys_json_round_trips_with_and_without_owner_limit() {
+        let legacy = PeerKeys {
+            keys: vec!["k".to_owned()],
+            view: 7,
+            limit: None,
+        };
+        let legacy_json = serde_json::to_vec(&legacy).expect("serialize legacy peer keys");
+        assert!(!String::from_utf8_lossy(&legacy_json).contains("limit"));
+        assert_eq!(serde_json::from_slice::<PeerKeys>(&legacy_json).expect("decode"), legacy);
+        let old_shape = br#"{"keys":["k"],"view":7}"#;
+        assert_eq!(serde_json::from_slice::<PeerKeys>(old_shape).expect("decode old peer keys"), legacy);
+        let limited = PeerKeys {
+            keys: vec!["k".to_owned()],
+            view: 7,
+            limit: Some(11),
+        };
+        let limited_json = serde_json::to_vec(&limited).expect("serialize limited peer keys");
+        assert_eq!(serde_json::from_slice::<PeerKeys>(&limited_json).expect("decode limited"), limited);
     }
 
     #[tokio::test]

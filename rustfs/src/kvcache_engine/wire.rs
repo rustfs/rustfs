@@ -102,9 +102,9 @@ pub(crate) fn encode<T: Serialize>(header: &T, payload: &[u8]) -> EngineResult<B
     Ok(out.freeze())
 }
 
-/// Encodes a batch-read reply directly from its values, without the
-/// intermediate concatenated copy.
-pub(crate) fn encode_values(values: &[Option<Bytes>]) -> EngineResult<Bytes> {
+/// Encodes a batch-read reply directly from its values, dropping each value
+/// as soon as its bytes are copied into the reply buffer.
+pub(crate) fn encode_values(values: Vec<Option<Bytes>>) -> EngineResult<Bytes> {
     let header = super::batch::ValuesHeader {
         sizes: values
             .iter()
@@ -116,8 +116,8 @@ pub(crate) fn encode_values(values: &[Option<Bytes>]) -> EngineResult<Bytes> {
     let mut out = BytesMut::with_capacity(4 + header.len() + payload_len);
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());
     out.extend_from_slice(&header);
-    for value in values.iter().flatten() {
-        out.extend_from_slice(value);
+    for value in values.into_iter().flatten() {
+        out.extend_from_slice(&value);
     }
     Ok(out.freeze())
 }
@@ -199,7 +199,7 @@ mod tests {
             Some(Bytes::new()),
             Some(Bytes::from_static(b"four")),
         ];
-        let message = encode_values(&values).expect("encode values");
+        let message = encode_values(values.clone()).expect("encode values");
         let (header, payload): (super::super::batch::ValuesHeader, Bytes) = decode(message).expect("decode");
         assert_eq!(header.sizes, [Some(3), None, Some(0), Some(4)]);
         assert_eq!(&payload[..], b"onefour");
