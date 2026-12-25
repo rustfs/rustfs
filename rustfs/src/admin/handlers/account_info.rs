@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::account::{EVENT_ADMIN_ACCOUNT_STATE, LOG_COMPONENT_ADMIN, LOG_SUBSYSTEM_ACCOUNT};
 use crate::admin::auth::{
     action_credentials_from_envelope, authenticate_envelope_credentials_with_context, ready_iam_handle_from_envelope,
 };
@@ -425,15 +426,12 @@ impl Operation for AccountInfoHandler {
                 let prepared_auth = prepared_auth.clone();
                 async move {
                     let Some(prepared_auth) = prepared_auth else {
-                        return (false, false);
+                        return Some((false, false));
                     };
                     let resource_policy = match store_clone.get_bucket_policy(&name).await {
                         Ok((policy, _)) => Some(policy),
                         Err(StorageError::ConfigNotFound) => None,
-                        Err(error) => {
-                            tracing::warn!(bucket = %name, %error, "failed to load bucket policy for account info");
-                            return (false, false);
-                        }
+                        Err(_) => return None,
                     };
                     let check = PreparedBucketPolicyCheck {
                         iam: &iam_clone,
@@ -450,7 +448,7 @@ impl Operation for AccountInfoHandler {
                         .await;
                     let can_put_object = check.write_potential(&name, resource_policy.as_ref()).await;
 
-                    resolve_bucket_access(can_list_bucket, can_get_bucket_location, can_put_object)
+                    Some(resolve_bucket_access(can_list_bucket, can_get_bucket_location, can_put_object))
                 }
             }
         });
@@ -502,7 +500,6 @@ impl Operation for AccountInfoHandler {
             ..Default::default()
         };
 
-        // TODO: bucket policy
         let buckets = store
             .list_bucket(&BucketOptions {
                 cached: true,
@@ -511,11 +508,15 @@ impl Operation for AccountInfoHandler {
             .await
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 
+        let mut policy_load_failures = 0usize;
         for bucket in buckets.iter() {
             if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
                 continue;
             }
-            let (rd, wr) = is_allow(bucket.name.clone()).await;
+            let Some((rd, wr)) = is_allow(bucket.name.clone()).await else {
+                policy_load_failures += 1;
+                continue;
+            };
             if rd || wr {
                 let bucket_info = rustfs_madmin::BucketAccessInfo {
                     name: bucket.name.clone(),
@@ -532,6 +533,17 @@ impl Operation for AccountInfoHandler {
                 };
                 account_info.buckets.push(bucket_info);
             }
+        }
+
+        if policy_load_failures > 0 {
+            tracing::warn!(
+                event = EVENT_ADMIN_ACCOUNT_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_ACCOUNT,
+                state = "bucket_policy_load_failed",
+                policy_load_failures,
+                "Account info omitted buckets with unreadable policies"
+            );
         }
 
         let visible_buckets = account_info
