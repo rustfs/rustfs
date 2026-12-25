@@ -907,6 +907,7 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
                     upload_id,
                     abort_authorized,
                 },
+            ..
         } = &state
         {
             let tombstone = build_write_tombstone(bucket, key, attrs, upload_id.clone(), *abort_authorized);
