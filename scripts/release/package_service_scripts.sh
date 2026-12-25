@@ -41,6 +41,7 @@ function template_safe(path,    n, parts, i, comp) {
     if (path == "" || substr(path, 1, 1) != "/") return 0
     if (has_forbidden_chars(path)) return 0
     if (path !~ /^[A-Za-z0-9._+@:={}\/-]+$/) return 0
+    if (range_plan(path) == 0) return 0
     n = split(path, parts, "/")
     for (i = 2; i <= n; i++) {
         comp = parts[i]
@@ -74,27 +75,41 @@ function format_number(n, width,    s) {
     }
     return s
 }
-function range_count(tok,    rstart, rlen, pre, mid, rest, parts, first, last, a, b, cnt, rest_count) {
-    if (!match(tok, /\{[^{}]+\.\.\.[^{}]+\}/)) return 1
-    rstart = RSTART
-    rlen = RLENGTH
-    pre = substr(tok, 1, rstart - 1)
-    mid = substr(tok, rstart + 1, rlen - 2)
-    rest = substr(tok, rstart + rlen)
-    if (split(mid, parts, /\.\.\./) != 2) return 0
-    first = parts[1]
-    last = parts[2]
-    if (first !~ /^[0-9]+$/ || last !~ /^[0-9]+$/) return 0
-    if (length(first) > 6 || length(last) > 6) return 0
-    a = first + 0
-    b = last + 0
-    cnt = (a <= b) ? (b - a + 1) : (a - b + 1)
-    if (cnt > MAX_PATHS) return 0
-    rest_count = range_count(pre rest)
-    if (rest_count == 0 || cnt * rest_count > MAX_PATHS) return 0
-    return cnt * rest_count
+function range_plan(path,    i, n, ch, start, body, parts, first, last, a, b, cnt, total) {
+    n = length(path)
+    total = 1
+    start = 0
+    for (i = 1; i <= n; i++) {
+        ch = substr(path, i, 1)
+        if (ch == "{") {
+            if (start != 0) return 0
+            start = i
+        } else if (ch == "}") {
+            if (start == 0) return 0
+            body = substr(path, start + 1, i - start - 1)
+            if (split(body, parts, /\.\.\./) != 2) return 0
+            first = parts[1]
+            last = parts[2]
+            if (first !~ /^[0-9]+$/ || last !~ /^[0-9]+$/) return 0
+            if (length(first) > 6 || length(last) > 6) return 0
+            a = first + 0
+            b = last + 0
+            cnt = (a <= b) ? (b - a + 1) : (a - b + 1)
+            if (cnt < 1 || cnt > MAX_PATHS) return 0
+            total *= cnt
+            if (total > MAX_PATHS) return 0
+            start = 0
+        }
+    }
+    if (start != 0) return 0
+    return total
 }
 function build_paths(tok,    rstart, rlen, pre, mid, rest, parts, first, last, a, b, width, i) {
+    if (build_overflow) return
+    if (tmp_n >= budget) {
+        build_overflow = 1
+        return
+    }
     if (!match(tok, /\{[^{}]+\.\.\.[^{}]+\}/)) {
         tmp_paths[++tmp_n] = tok
         return
@@ -114,9 +129,9 @@ function build_paths(tok,    rstart, rlen, pre, mid, rest, parts, first, last, a
     b = last + 0
     width = pad_width(first, last)
     if (a <= b) {
-        for (i = a; i <= b; i++) build_paths(pre format_number(i, width) rest)
+        for (i = a; i <= b && !build_overflow; i++) build_paths(pre format_number(i, width) rest)
     } else {
-        for (i = a; i >= b; i--) build_paths(pre format_number(i, width) rest)
+        for (i = a; i >= b && !build_overflow; i--) build_paths(pre format_number(i, width) rest)
     }
 }
 function emit_token(token, is_url,    path, slash, count, k, ok, p) {
@@ -128,10 +143,12 @@ function emit_token(token, is_url,    path, slash, count, k, ok, p) {
         path = substr(path, slash)
     }
     if (!template_safe(path)) return 0
-    count = range_count(path)
+    count = range_plan(path)
     if (count <= 0 || count > budget) return 0
     tmp_n = 0
+    build_overflow = 0
     build_paths(path)
+    if (build_overflow || tmp_n == 0 || tmp_n > budget || tmp_n != count) return 0
     ok = 1
     for (k = 1; k <= tmp_n; k++) {
         p = normalize_path(tmp_paths[k])
@@ -268,9 +285,13 @@ set -e
 dropin_dir=/etc/systemd/system/rustfs.service.d
 dropin_file=$dropin_dir/10-rustfs-package-paths.conf
 dropin_marker='# Managed by rustfs package postinst for existing configuration paths.'
-if [ "${1:-}" != upgrade ] && [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
-    rm -f "$dropin_file"
-fi
+case "${1:-}" in
+    0|remove|purge)
+        if [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
+            rm -f "$dropin_file"
+        fi
+        ;;
+esac
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
 fi

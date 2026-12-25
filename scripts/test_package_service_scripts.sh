@@ -182,13 +182,24 @@ UNIT
   fi
 fi
 
-# Upgrades preserve the managed drop-in; uninstall removes it.
-: > "$PACKAGE_SCRIPT_LOG"
-run_script after-remove upgrade 1.0.1
-[[ -f $dropin_file ]]
-assert_log 'systemctl daemon-reload'
+# Upgrades and aborted/failed upgrades preserve the managed drop-in; remove/purge delete it.
+for arg in upgrade abort-upgrade failed-upgrade; do
+  : > "$PACKAGE_SCRIPT_LOG"
+  run_script after-remove "$arg" 1.0.1
+  [[ -f $dropin_file ]]
+  assert_log 'systemctl daemon-reload'
+done
 : > "$PACKAGE_SCRIPT_LOG"
 run_script after-remove remove
+[[ ! -e $dropin_file ]]
+assert_log 'systemctl daemon-reload'
+
+# Recreate the drop-in before checking that purge removes it.
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-install configure 1.0.1
+[[ -f $dropin_file ]]
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-remove purge
 [[ ! -e $dropin_file ]]
 assert_log 'systemctl daemon-reload'
 
@@ -216,7 +227,7 @@ fi
 # Unsafe paths must be rejected or safely ignored while zero-padding is preserved.
 rm -f "${test_tmp}/etc/default/rustfs"
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
-RUSTFS_VOLUMES="/ /srv/../etc /data /data 226/NAMESPACE -/etc http://node{1...4}:9000/mounts/disk{01...04}"
+RUSTFS_VOLUMES="/ /srv/../etc /data /data 226/NAMESPACE -/etc http://node{1...4}:9000/mounts/disk{01...04} /mnt/{9{999999...999999}{999999...999999}...9} /mnt/nested/{1{2...3}} /mnt/unbalanced/{1...2"
 RUSTFS_TARGET_STORE_DIR=/srv/state /etc
 RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs # inline comment
 RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/../escape
