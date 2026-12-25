@@ -231,7 +231,7 @@ RUSTFS_VOLUMES="/ /srv/../etc /data /data 226/NAMESPACE -/etc http://node{1...4}
 RUSTFS_TARGET_STORE_DIR=/srv/state /etc
 RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs # inline comment
 RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/../escape
-RUSTFS_KMS_KEY_DIR=/srv/kms{1...300}
+RUSTFS_KMS_KEY_DIR=/srv/kms{1...10001}
 ENVEOF
 run_script after-install configure 1.0.1
 cat > "${test_tmp}/expected-dropin" <<'DROPIN'
@@ -240,6 +240,50 @@ cat > "${test_tmp}/expected-dropin" <<'DROPIN'
 ReadWritePaths=-/data -/mounts/disk01 -/mounts/disk02 -/mounts/disk03 -/mounts/disk04
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# EnvironmentFile quoting, continuations, escapes, hex/padded ranges, and MinIO aliases.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/mnt/disk{0a...0f} /mnt/pad{1...04} \
+/mnt/zpad{01...04} /mnt/upper{0A...0F} /srv/continued"
+RUSTFS_VOLUMES="/srv/word-a" "/srv/word-b"
+RUSTFS_VOLUMES=/mnt/escaped\{1...2\}
+RUSTFS_TARGET_STORE_DIR="/srv/My State"
+RUSTFS_TLS_PUBLISH_DIR=/srv/tls-publish
+RUSTFS_KMS_BACKUP_DIR=/srv/kms-backup
+RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR=/srv/dial9
+MINIO_VOLUMES=/srv/minio-vol
+MINIO_AUDIT_WEBHOOK_QUEUE_DIR=/srv/minio-audit
+MINIO_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/minio-webhook
+MINIO_NOTIFY_MQTT_QUEUE_DIR=/srv/minio-mqtt
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths="-/srv/My State" -/mnt/disk0a -/mnt/disk0b -/mnt/disk0c -/mnt/disk0d -/mnt/disk0e -/mnt/disk0f -/mnt/escaped1 -/mnt/escaped2 -/mnt/pad1 -/mnt/pad2 -/mnt/pad3 -/mnt/pad4 -/mnt/upper0A -/mnt/upper0B -/mnt/upper0C -/mnt/upper0D -/mnt/upper0E -/mnt/upper0F -/mnt/zpad01 -/mnt/zpad02 -/mnt/zpad03 -/mnt/zpad04 -/srv/continued -/srv/dial9 -/srv/kms-backup -/srv/minio-audit -/srv/minio-mqtt -/srv/minio-vol -/srv/minio-webhook -/srv/tls-publish -/srv/word-a -/srv/word-b
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# A 300-drive range exceeds the old 256-path cap but is valid for the server.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_KMS_KEY_DIR=/srv/kms{1...300}
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fq -- '-/srv/kms1 ' "$dropin_file"
+grep -Fq -- '-/srv/kms300' "$dropin_file"
+[[ $(tr ' ' '\n' < "$dropin_file" | grep -Ec '^-/srv/kms[0-9]+$') -eq 300 ]]
+
+# A parser failure must preserve the existing drop-in instead of removing it.
+driven_before=$(cat "$dropin_file")
+/bin/mkdir -p "${test_tmp}/fail-bin"
+cat > "${test_tmp}/fail-bin/awk" <<'SCRIPT'
+#!/bin/sh
+exit 1
+SCRIPT
+chmod +x "${test_tmp}/fail-bin/awk"
+: > "$PACKAGE_SCRIPT_LOG"
+PATH="${test_tmp}/fail-bin:${PATH}" run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
 
 # Symlinked drop-in files and directories must not be followed or written.
 rm -f "$dropin_file"

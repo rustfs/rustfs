@@ -20,10 +20,16 @@ dropin_dir=/etc/systemd/system/rustfs.service.d
 dropin_file=$dropin_dir/10-rustfs-package-paths.conf
 dropin_marker='# Managed by rustfs package postinst for existing configuration paths.'
 if [ -f /etc/default/rustfs ] && [ ! -L /etc/default/rustfs ]; then
+parse_failed=0
 configured_paths=$(awk '
 BEGIN {
-    MAX_PATHS = 256
+    MAX_PATHS = 10000
+    MAX_RANGES = 128
+    MAX_PATH_LEN = 4096
     budget = MAX_PATHS
+    pending = ""
+    quote = ""
+    continuing = 0
 }
 function normalize_path(path) {
     while (length(path) > 1 && substr(path, length(path), 1) == "/") {
@@ -31,54 +37,113 @@ function normalize_path(path) {
     }
     return path
 }
-function has_forbidden_chars(path) {
-    if (path ~ /[[:space:]]/ || path ~ /[\001-\037\177]/) return 1
-    if (path ~ /["\\$%]/) return 1
-    if (index(path, "\047") > 0) return 1
-    return 0
-}
-function template_safe(path,    n, parts, i, comp) {
-    if (path == "" || substr(path, 1, 1) != "/") return 0
-    if (has_forbidden_chars(path)) return 0
-    if (path !~ /^[A-Za-z0-9._+@:={}\/-]+$/) return 0
-    if (range_plan(path) == 0) return 0
+function valid_path(path,    n, parts, i, comp) {
+    if (path == "" || path == "/" || substr(path, 1, 1) != "/") return 0
+    if (length(path) > MAX_PATH_LEN) return 0
+    if (path ~ /[\001-\037\177]/) return 0
+    if (path ~ /\/\//) return 0
     n = split(path, parts, "/")
     for (i = 2; i <= n; i++) {
         comp = parts[i]
-        if (comp == ".." || comp == ".") return 0
+        if (comp == "" || comp == "." || comp == "..") return 0
     }
     return 1
 }
-function safe_path(path,    n, parts, i, comp) {
+function template_safe(path) {
+    return valid_path(path) && range_plan(path) > 0
+}
+function safe_path(path) {
     path = normalize_path(path)
-    if (path == "" || path == "/") return 0
-    if (substr(path, 1, 1) != "/") return 0
-    if (has_forbidden_chars(path)) return 0
-    if (path !~ /^[A-Za-z0-9._+@:=\/-]+$/) return 0
-    n = split(path, parts, "/")
-    for (i = 2; i <= n; i++) {
-        comp = parts[i]
-        if (comp == ".." || comp == ".") return 0
+    return valid_path(path)
+}
+function quote_write_path(path,    i, n, ch, out) {
+    if (path ~ /^[A-Za-z0-9._+@:={}\/-]+$/) return "-" path
+    out = ""
+    n = length(path)
+    for (i = 1; i <= n; i++) {
+        ch = substr(path, i, 1)
+        if (ch == "\\" || ch == "\"") out = out "\\" ch
+        else if (ch == "%") out = out "%%"
+        else out = out ch
     }
+    return "\"-" out "\""
+}
+function dec_value(s,    i, n, c, value) {
+    n = length(s)
+    value = 0
+    for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c !~ /^[0-9]$/) return -1
+        value = value * 10 + (c + 0)
+    }
+    return value
+}
+function hex_value(s,    i, n, c, digit, value) {
+    n = length(s)
+    value = 0
+    for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c ~ /^[0-9]$/) digit = c + 0
+        else if (c ~ /^[a-f]$/) digit = index("abcdef", c) + 9
+        else if (c ~ /^[A-F]$/) digit = index("ABCDEF", c) + 9
+        else return -1
+        value = value * 16 + digit
+    }
+    return value
+}
+function parse_range(first, last,    hex, upper, a, b, count) {
+    if (length(first) == 0 || length(last) == 0) return 0
+    if (length(first) > 12 || length(last) > 12) return 0
+    if (first ~ /[A-Fa-f]/ || last ~ /[A-Fa-f]/) {
+        if (first !~ /^[0-9A-Fa-f]+$/ || last !~ /^[0-9A-Fa-f]+$/) return 0
+        a = hex_value(first)
+        b = hex_value(last)
+        hex = 1
+        upper = (first ~ /[A-F]/ || last ~ /[A-F]/)
+    } else {
+        if (first !~ /^[0-9]+$/ || last !~ /^[0-9]+$/) return 0
+        a = dec_value(first)
+        b = dec_value(last)
+        hex = 0
+        upper = 0
+    }
+    if (a < 0 || b < 0 || a > b) return 0
+    count = b - a + 1
+    if (count < 1 || count > MAX_PATHS) return 0
+    pr_start = a
+    pr_end = b
+    pr_count = count
+    pr_hex = hex
+    pr_upper = upper
+    if (length(first) > 1 && substr(first, 1, 1) == "0") pr_width = length(last)
+    else pr_width = 0
     return 1
 }
-function pad_width(first, last) {
-    if ((first ~ /^0[0-9]+$/) || (last ~ /^0[0-9]+$/)) {
-        return length(first) > length(last) ? length(first) : length(last)
-    }
-    return 0
-}
-function format_number(n, width,    s) {
-    s = n ""
-    while (width > 0 && length(s) < width) {
-        s = "0" s
+function to_hex(n,    s, digit) {
+    if (n == 0) return "0"
+    s = ""
+    while (n > 0) {
+        digit = n % 16
+        s = substr("0123456789abcdef", digit + 1, 1) s
+        n = int(n / 16)
     }
     return s
 }
-function range_plan(path,    i, n, ch, start, body, parts, first, last, a, b, cnt, total) {
+function format_value(n, width, hex, upper,    s) {
+    if (hex) {
+        s = to_hex(n)
+        if (upper) s = toupper(s)
+    } else {
+        s = sprintf("%.0f", n)
+    }
+    while (length(s) < width) s = "0" s
+    return s
+}
+function range_plan(path,    i, n, ch, start, body, parts, ranges, total) {
     n = length(path)
     total = 1
     start = 0
+    ranges = 0
     for (i = 1; i <= n; i++) {
         ch = substr(path, i, 1)
         if (ch == "{") {
@@ -88,15 +153,10 @@ function range_plan(path,    i, n, ch, start, body, parts, first, last, a, b, cn
             if (start == 0) return 0
             body = substr(path, start + 1, i - start - 1)
             if (split(body, parts, /\.\.\./) != 2) return 0
-            first = parts[1]
-            last = parts[2]
-            if (first !~ /^[0-9]+$/ || last !~ /^[0-9]+$/) return 0
-            if (length(first) > 6 || length(last) > 6) return 0
-            a = first + 0
-            b = last + 0
-            cnt = (a <= b) ? (b - a + 1) : (a - b + 1)
-            if (cnt < 1 || cnt > MAX_PATHS) return 0
-            total *= cnt
+            if (!parse_range(parts[1], parts[2])) return 0
+            ranges++
+            if (ranges > MAX_RANGES) return 0
+            total *= pr_count
             if (total > MAX_PATHS) return 0
             start = 0
         }
@@ -104,7 +164,7 @@ function range_plan(path,    i, n, ch, start, body, parts, first, last, a, b, cn
     if (start != 0) return 0
     return total
 }
-function build_paths(tok,    rstart, rlen, pre, mid, rest, parts, first, last, a, b, width, i) {
+function build_paths(tok,    rstart, rlen, pre, mid, rest, parts, r_start, r_end, r_width, r_hex, r_upper, i) {
     if (build_overflow) return
     if (tmp_n >= budget) {
         build_overflow = 1
@@ -119,19 +179,17 @@ function build_paths(tok,    rstart, rlen, pre, mid, rest, parts, first, last, a
     pre = substr(tok, 1, rstart - 1)
     mid = substr(tok, rstart + 1, rlen - 2)
     rest = substr(tok, rstart + rlen)
-    if (split(mid, parts, /\.\.\./) != 2) {
-        tmp_paths[++tmp_n] = tok
+    if (split(mid, parts, /\.\.\./) != 2 || !parse_range(parts[1], parts[2])) {
+        build_overflow = 1
         return
     }
-    first = parts[1]
-    last = parts[2]
-    a = first + 0
-    b = last + 0
-    width = pad_width(first, last)
-    if (a <= b) {
-        for (i = a; i <= b && !build_overflow; i++) build_paths(pre format_number(i, width) rest)
-    } else {
-        for (i = a; i >= b && !build_overflow; i--) build_paths(pre format_number(i, width) rest)
+    r_start = pr_start
+    r_end = pr_end
+    r_width = pr_width
+    r_hex = pr_hex
+    r_upper = pr_upper
+    for (i = r_start; i <= r_end && !build_overflow; i++) {
+        build_paths(pre format_value(i, r_width, r_hex, r_upper) rest)
     }
 }
 function emit_token(token, is_url,    path, slash, count, k, ok, p) {
@@ -152,62 +210,187 @@ function emit_token(token, is_url,    path, slash, count, k, ok, p) {
     ok = 1
     for (k = 1; k <= tmp_n; k++) {
         p = normalize_path(tmp_paths[k])
-        if (!safe_path(p)) {
+        if (!valid_path(p)) {
             ok = 0
             break
         }
-        tmp_paths[k] = p
+        tmp_paths[k] = quote_write_path(p)
     }
     if (!ok) return 0
     for (k = 1; k <= tmp_n; k++) print tmp_paths[k]
     budget -= tmp_n
     return 1
 }
-{
-    raw = $0
-    sub(/\r$/, "", raw)
-    line = raw
-    sub(/^[[:space:]]+/, "", line)
-    if (line == "" || line ~ /^[#;]/) next
-    if (line ~ /^RUSTFS_VOLUMES[[:space:]]*=/) kind = "volumes"
-    else if (line ~ /^RUSTFS_TARGET_STORE_DIR[[:space:]]*=/) kind = "path"
-    else if (line ~ /^RUSTFS_OBS_LOG_DIRECTORY[[:space:]]*=/) kind = "path"
-    else if (line ~ /^RUSTFS_KMS_KEY_DIR[[:space:]]*=/) kind = "path"
-    else if (line ~ /^RUSTFS_[A-Z0-9_]*_QUEUE_DIR(_[A-Z0-9_]+)?[[:space:]]*=/) kind = "path"
-    else next
-    eq = index(line, "=")
-    value = substr(line, eq + 1)
-    sub(/^[[:space:]]+/, "", value)
-    sub(/[[:space:]]+$/, "", value)
-    if (value == "") next
-    first_char = substr(value, 1, 1)
-    if (first_char == "\"" || first_char == "\047") {
-        if (length(value) < 2 || substr(value, length(value), 1) != first_char) next
-        value = substr(value, 2, length(value) - 2)
-        if (index(value, first_char) > 0) next
-    } else if (value ~ /["\047]/) {
-        next
+function decode_escape(ch) {
+    if (ch == "n") return "\n"
+    if (ch == "t") return "\t"
+    if (ch == "r") return "\r"
+    return ch
+}
+function parse_tokens(raw,    i, n, ch, next_ch) {
+    tcount = 0
+    tok_buf = ""
+    tok_active = 0
+    tok_quote = ""
+    i = 1
+    n = length(raw)
+    while (i <= n) {
+        ch = substr(raw, i, 1)
+        if (tok_quote == "\047") {
+            if (ch == "\047") {
+                tok_quote = ""
+                i++
+                continue
+            }
+            tok_buf = tok_buf ch
+            tok_active = 1
+            i++
+            continue
+        }
+        if (ch == "\\") {
+            if (i == n) {
+                i++
+                continue
+            }
+            next_ch = substr(raw, i + 1, 1)
+            tok_buf = tok_buf decode_escape(next_ch)
+            tok_active = 1
+            i += 2
+            continue
+        }
+        if (tok_quote == "\"") {
+            if (ch == "\"") {
+                tok_quote = ""
+                i++
+                continue
+            }
+            tok_buf = tok_buf ch
+            tok_active = 1
+            i++
+            continue
+        }
+        if (ch == "\"" || ch == "\047") {
+            tok_quote = ch
+            tok_active = 1
+            i++
+            continue
+        }
+        if (ch ~ /[[:space:]]/) {
+            if (tok_active) {
+                tokens[++tcount] = tok_buf
+                tok_buf = ""
+                tok_active = 0
+            }
+            i++
+            continue
+        }
+        tok_buf = tok_buf ch
+        tok_active = 1
+        i++
     }
+    if (tok_quote != "") return 0
+    if (tok_active) tokens[++tcount] = tok_buf
+    return 1
+}
+function process_line(logical,    eq, key, kind, k, count, words, j) {
+    sub(/^[ \t]+/, "", logical)
+    sub(/^export[ \t]+/, "", logical)
+    eq = index(logical, "=")
+    if (eq == 0) return
+    key = substr(logical, 1, eq - 1)
+    sub(/[ \t]+$/, "", key)
+    if (key !~ /^(RUSTFS_VOLUMES|MINIO_VOLUMES|RUSTFS_TARGET_STORE_DIR|RUSTFS_OBS_LOG_DIRECTORY|RUSTFS_KMS_KEY_DIR|RUSTFS_TLS_PUBLISH_DIR|RUSTFS_KMS_BACKUP_DIR|RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR|(RUSTFS|MINIO)_[A-Z0-9_]*_QUEUE_DIR(_[A-Z0-9_]+)?)$/) return
+    kind = (key == "RUSTFS_VOLUMES" || key == "MINIO_VOLUMES") ? "volumes" : "path"
+    if (!parse_tokens(substr(logical, eq + 1))) return
     if (kind == "volumes") {
-        count = split(value, tokens, /[[:space:]]+/)
-        for (j = 1; j <= count; j++) {
-            token = tokens[j]
-            if (token == "") continue
-            if (token ~ /^https?:\/\//) {
-                emit_token(token, 1)
-            } else if (substr(token, 1, 1) == "/") {
-                emit_token(token, 0)
+        for (k = 1; k <= tcount; k++) {
+            count = split(tokens[k], words, /[[:space:]]+/)
+            for (j = 1; j <= count; j++) {
+                if (words[j] == "") continue
+                if (words[j] ~ /^https?:\/\//) emit_token(words[j], 1)
+                else if (substr(words[j], 1, 1) == "/") emit_token(words[j], 0)
             }
         }
     } else {
-        emit_token(value, 0)
+        if (tcount != 1) return
+        emit_token(tokens[1], 0)
     }
-}' /etc/default/rustfs 2>/dev/null | sort -u || true)
+}
+{
+    raw = $0
+    sub(/\r$/, "", raw)
+    if (continuing) {
+        if (quote == "" || pending ~ /[ \t]$/) sub(/^[ \t]+/, "", raw)
+    } else if (quote == "" && pending == "") {
+        trimmed = raw
+        sub(/^[ \t]+/, "", trimmed)
+        if (trimmed == "" || trimmed ~ /^[#;]/) next
+    }
+    continuing = 0
+    i = 1
+    n = length(raw)
+    while (i <= n) {
+        ch = substr(raw, i, 1)
+        if (quote == "\047") {
+            pending = pending ch
+            if (ch == "\047") quote = ""
+            i++
+            continue
+        }
+        if (ch == "\\") {
+            if (i == n) {
+                if (quote != "\"" && pending !~ /[ \t=]$/) pending = pending " "
+                continuing = 1
+                i++
+                continue
+            }
+            pending = pending substr(raw, i, 2)
+            i += 2
+            continue
+        }
+        if (quote == "\"") {
+            pending = pending ch
+            if (ch == "\"") quote = ""
+            i++
+            continue
+        }
+        if (ch == "\"" || ch == "\047") {
+            quote = ch
+            pending = pending ch
+            i++
+            continue
+        }
+        pending = pending ch
+        i++
+    }
+    if (continuing) next
+    if (quote != "") {
+        pending = pending "\n"
+        next
+    }
+    process_line(pending)
+    pending = ""
+}
+END {
+    if (pending != "" && quote == "") process_line(pending)
+}
+' /etc/default/rustfs) || parse_failed=1
+if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
+    if ! configured_paths=$(printf '%s\n' "$configured_paths" | LC_ALL=C sort -u); then
+        echo "warning: failed to sort /etc/default/rustfs paths; keeping existing systemd path drop-in" >&2
+        configured_paths=
+        parse_failed=1
+    fi
+fi
+if [ "$parse_failed" -ne 0 ]; then
+    echo "warning: failed to parse /etc/default/rustfs; keeping existing systemd path drop-in" >&2
+    configured_paths=
+fi
 if [ -n "$configured_paths" ]; then
     write_paths=
     while IFS= read -r path; do
         [ -n "$path" ] || continue
-        write_paths="$write_paths -$path"
+        write_paths="$write_paths $path"
     done <<EOF
 $configured_paths
 EOF
@@ -222,7 +405,7 @@ EOF
         } > "$dropin_tmp"
         mv -f "$dropin_tmp" "$dropin_file"
     fi
-elif [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
+elif [ "$parse_failed" -eq 0 ] && [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
     rm -f "$dropin_file"
 fi
 fi

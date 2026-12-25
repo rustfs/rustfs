@@ -125,6 +125,7 @@ their issue closes.
 | `test_helm_chart_version.sh` | dev-tool | Test for `helm_chart_version.sh` | — |
 | `test_package_service_scripts.sh` | ci-gate | Verifies DEB/RPM install, upgrade, removal, and service restart scriptlets | audit.yml `workflow-pin-report` |
 | `test_package_versions.sh` | ci-gate | Exact-output and fail-closed tests for DEB/RPM package version normalization | audit.yml `workflow-pin-report`; package.yml RPM build |
+| `test_systemd_service_hardening.sh` | ci-gate | Systemd unit sandbox directive and exposure contract test | audit.yml `workflow-pin-report` |
 | `windows-sftp-listener-smoke.sh` | dev-tool | Confirms `rustfs.exe --features sftp` binds an SFTP listener on Windows | — |
 
 ## Benchmark & performance harnesses
