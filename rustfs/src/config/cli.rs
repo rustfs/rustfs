@@ -528,10 +528,16 @@ pub struct ConnectSiteReplicationPerformanceOpts {
     /// Directory containing an enrolled Connect device identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
-    /// Source RustFS deployment endpoint
+    /// Source RustFS S3 endpoint
     #[arg(long = "source-endpoint", value_parser = NonEmptyStringValueParser::new())]
     pub source_endpoint: String,
-    /// Destination RustFS deployment endpoint
+    /// Source management endpoint for topology checks (defaults to the source S3 endpoint for shared listeners)
+    #[arg(long = "source-admin-endpoint", value_parser = NonEmptyStringValueParser::new())]
+    pub source_admin_endpoint: Option<String>,
+    /// Optional PEM root certificate for the source management endpoint
+    #[arg(long = "source-admin-ca-file", requires = "source_admin_endpoint")]
+    pub source_admin_ca_file: Option<PathBuf>,
+    /// Destination RustFS S3 endpoint
     #[arg(long = "destination-endpoint", value_parser = NonEmptyStringValueParser::new())]
     pub destination_endpoint: String,
     /// Optional PEM root certificate for the source endpoint

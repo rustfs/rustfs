@@ -1369,6 +1369,14 @@ fn execute_connect_site_replication_performance(
         )
         .map_err(Error::other)?;
         let probe = S3SiteReplicationProbe::new(source, destination);
+        let probe = if let Some(endpoint) = options.source_admin_endpoint.as_deref() {
+            let ca = read_optional_root_ca(options.source_admin_ca_file.as_deref(), "source management")?;
+            probe
+                .with_source_admin_endpoint(endpoint, ca.as_deref(), duration)
+                .map_err(Error::other)?
+        } else {
+            probe
+        };
         let executable_sha256 = hash_current_executable()?;
         let produced_at_unix = unix_now()?;
         let mut nonce = [0_u8; 32];
