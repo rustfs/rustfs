@@ -3082,7 +3082,10 @@ where
         potential: bool,
     ) -> Result<bool> {
         use rustfs_policy::policy::action::{Action, S3Action, S3VectorsAction};
-        use rustfs_policy::policy::probe::{bucket_policy_action_potential, policy_action_potential};
+        use rustfs_policy::policy::probe::{
+            bucket_policy_action_potential, bucket_policy_blocks_action_potential, policy_action_potential,
+            policy_blocks_action_potential,
+        };
         use rustfs_policy::policy::{BucketPolicyArgs, Validator};
 
         let concrete_action = match args.action {
@@ -3134,15 +3137,41 @@ where
             if !policy.is_allowed(&bucket_args).await {
                 return Ok(false);
             }
-            if let Some(parent) = auth.resource_deny_parent.as_deref()
-                && !policy
-                    .is_allowed(&BucketPolicyArgs {
-                        account: parent,
-                        ..bucket_args
-                    })
-                    .await
+            if potential
+                && bucket_policy_blocks_action_potential(
+                    policy,
+                    &BucketPolicyArgs {
+                        is_owner: false,
+                        ..bucket_args.clone()
+                    },
+                )
+                .await
             {
                 return Ok(false);
+            }
+            if let Some(parent) = auth.resource_deny_parent.as_deref() {
+                if !policy
+                    .is_allowed(&BucketPolicyArgs {
+                        account: parent,
+                        ..bucket_args.clone()
+                    })
+                    .await
+                {
+                    return Ok(false);
+                }
+                if potential
+                    && bucket_policy_blocks_action_potential(
+                        policy,
+                        &BucketPolicyArgs {
+                            account: parent,
+                            is_owner: false,
+                            ..bucket_args.clone()
+                        },
+                    )
+                    .await
+                {
+                    return Ok(false);
+                }
             }
         }
         for boundary in &auth.boundaries {
@@ -3180,6 +3209,13 @@ where
             })
             .await
         {
+            return if marked {
+                Err(IamError::IAMActionNotAllowed)
+            } else {
+                Ok(false)
+            };
+        }
+        if potential && policy_blocks_action_potential(&auth.identity_policy, &identity_args).await {
             return if marked {
                 Err(IamError::IAMActionNotAllowed)
             } else {
@@ -4091,6 +4127,55 @@ mod tests {
                     assert!(
                         matches!(result, Ok(value) if value == expected),
                         "I={identity:?}, R={resource:?}, expected={expected}, got {result:?}"
+                    );
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn s3_bucket_wide_object_denies_block_potential_grants() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(ACCOUNT, &claims, &conditions);
+                request.action = Action::S3Action(S3Action::PutObjectAction);
+                request.bucket = "bucket";
+                request.object = "";
+                for (identity, resource, expected) in [
+                    (
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::*"}]})),
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":ACCOUNT},"Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]})),
+                        false,
+                    ),
+                    (
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/logs/*"}]})),
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":ACCOUNT},"Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]})),
+                        false,
+                    ),
+                    (
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]})),
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":ACCOUNT},"Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]})),
+                        false,
+                    ),
+                    (
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/logs/*"}]})),
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":ACCOUNT},"Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/logs/*"}]})),
+                        true,
+                    ),
+                ] {
+                    let identity = identity.map(|value| {
+                        Policy::parse_config(&serde_json::to_vec(&value).expect("serialize identity policy"))
+                            .expect("parse identity policy")
+                    });
+                    attach(&iam, ACCOUNT, identity);
+                    let resource = resource
+                        .map(|value| serde_json::from_value::<BucketPolicy>(value).expect("parse bucket policy"));
+                    let result = iam.is_allowed_potential_with_resource_policy(&request, resource.as_ref()).await;
+                    assert!(
+                        matches!(result, Ok(value) if value == expected),
+                        "expected={expected}, got {result:?}"
                     );
                 }
             })

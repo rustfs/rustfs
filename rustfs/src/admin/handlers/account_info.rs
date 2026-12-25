@@ -369,17 +369,8 @@ impl Operation for AccountInfoHandler {
                     )
                     .await;
 
-                    let can_put_object = bucket_action_allowed(
-                        &iam_clone,
-                        &cred_clone,
-                        &conditions,
-                        owner,
-                        &name,
-                        resource_policy.as_ref(),
-                        S3Action::PutObjectAction,
-                    )
-                    .await
-                        || bucket_write_potential(&iam_clone, &cred_clone, &conditions, owner, &name, resource_policy.as_ref())
+                    let can_put_object =
+                        bucket_write_potential(&iam_clone, &cred_clone, &conditions, owner, &name, resource_policy.as_ref())
                             .await;
 
                     resolve_bucket_access(can_list_bucket, can_get_bucket_location, can_put_object)
@@ -1234,6 +1225,87 @@ mod tests {
             assert!(
                 bucket_action_allowed(&iam, &cred, &conditions, false, &bucket, Some(&policy), S3Action::PutObjectAction).await,
                 "the unrelated identity grant must remain visible"
+            );
+
+            let wildcard_identity = Policy::parse_config(
+                serde_json::to_vec(&serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": "s3:PutObject",
+                        "Resource": "arn:aws:s3:::*"
+                    }]
+                }))
+                .expect("serialize wildcard identity policy")
+                .as_slice(),
+            )
+            .expect("parse wildcard identity policy");
+            iam.set_policy("account-info-identity", wildcard_identity)
+                .await
+                .expect("store wildcard identity policy");
+            let deny_put_bucket_policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Deny",
+                    "Principal": {"AWS": "account-info-policy-user"},
+                    "Action": "s3:PutObject",
+                    "Resource": objects_arn
+                }]
+            });
+            store
+                .update_bucket_metadata_config(
+                    &bucket,
+                    crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&deny_put_bucket_policy).expect("serialize deny write bucket policy"),
+                )
+                .await
+                .expect("store deny write bucket policy");
+            let (policy, _) = store.get_bucket_policy(&bucket).await.expect("load deny write bucket policy");
+            assert!(
+                !bucket_write_potential(&iam, &cred, &conditions, false, &bucket, Some(&policy)).await,
+                "bucket-policy object deny must clear a wildcard identity write grant"
+            );
+
+            let deny_put_identity = Policy::parse_config(
+                serde_json::to_vec(&serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Deny",
+                        "Action": "s3:PutObject",
+                        "Resource": objects_arn
+                    }]
+                }))
+                .expect("serialize deny write identity policy")
+                .as_slice(),
+            )
+            .expect("parse deny write identity policy");
+            iam.set_policy("account-info-identity", deny_put_identity)
+                .await
+                .expect("store deny write identity policy");
+            let allow_put_bucket_policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": "account-info-policy-user"},
+                    "Action": "s3:PutObject",
+                    "Resource": objects_arn
+                }]
+            });
+            store
+                .update_bucket_metadata_config(
+                    &bucket,
+                    crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&allow_put_bucket_policy).expect("serialize allow write bucket policy"),
+                )
+                .await
+                .expect("store allow write bucket policy");
+            let (policy, _) = store
+                .get_bucket_policy(&bucket)
+                .await
+                .expect("load allow write bucket policy");
+            assert!(
+                !bucket_write_potential(&iam, &cred, &conditions, false, &bucket, Some(&policy)).await,
+                "identity object deny must block bucket-policy write potential"
             );
         });
     }

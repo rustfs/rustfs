@@ -199,6 +199,29 @@ pub async fn bucket_policy_blocks_action_potential(policy: &BucketPolicy, args: 
     false
 }
 
+/// Identity-policy counterpart of [`bucket_policy_blocks_action_potential`].
+pub async fn policy_blocks_action_potential(policy: &Policy, args: &Args<'_>) -> bool {
+    let resolver = variable_resolver_for_policy_args(args);
+    for statement in &policy.statements {
+        if matches!(statement.effect, Effect::Deny)
+            && statement.actions.statement_covers(&statement.not_actions, &args.action, true)
+            && statement.not_resources.is_empty()
+            && statement
+                .resources
+                .iter()
+                .any(|resource| resource_covers_bucket(resource, args.bucket))
+            && conditions_known_for_probe(&statement.conditions, args.conditions)
+            && statement
+                .conditions
+                .evaluate_with_resolver(args.conditions, Some(&resolver))
+                .await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Conservatively reports whether this action might be available somewhere in the known bucket.
 /// Disjoint object grants, partial denies and unknown request conditions remain possible; callers
 /// must authorize the exact target before executing any operation.
@@ -312,6 +335,30 @@ mod tests {
             .expect("probe policy parses");
             assert_eq!(policy_action_potential(&policy, &args).await, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn policy_blocks_action_potential_detects_bucket_wide_object_deny() {
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args = args(&conditions, &claims);
+        let deny_bucket: Policy = decode(serde_json::json!({"Version":"2012-10-17", "Statement":[{
+            "Effect":"Deny", "Action":"s3:PutObject", "Resource":"arn:aws:s3:::alice-data/*"
+        }]}))
+        .expect("deny bucket policy parses");
+        assert!(policy_blocks_action_potential(&deny_bucket, &args).await);
+
+        let deny_prefix: Policy = decode(serde_json::json!({"Version":"2012-10-17", "Statement":[{
+            "Effect":"Deny", "Action":"s3:PutObject", "Resource":"arn:aws:s3:::alice-data/private/*"
+        }]}))
+        .expect("deny prefix policy parses");
+        assert!(!policy_blocks_action_potential(&deny_prefix, &args).await);
+
+        let allow_bucket: Policy = decode(serde_json::json!({"Version":"2012-10-17", "Statement":[{
+            "Effect":"Allow", "Action":"s3:PutObject", "Resource":"arn:aws:s3:::alice-data/*"
+        }]}))
+        .expect("allow bucket policy parses");
+        assert!(!policy_blocks_action_potential(&allow_bucket, &args).await);
     }
 
     #[tokio::test]
