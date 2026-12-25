@@ -362,6 +362,22 @@ impl AdminClient {
     /// path prefix with [`Self::with_api_prefix`]. Requests are SigV4-signed
     /// for that origin and redirects are rejected.
     ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rustfs_madmin::{AdminClient, AdminClientError};
+    ///
+    /// async fn server_info(
+    ///     management_origin: &str,
+    ///     access_key: &str,
+    ///     secret_key: &str,
+    /// ) -> Result<serde_json::Value, AdminClientError> {
+    ///     let client = AdminClient::new(management_origin, access_key, secret_key)?
+    ///         .with_api_prefix("/proxy/rustfs/admin");
+    ///     client.get_json("/v3/info").await
+    /// }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns an error if the endpoint is not an HTTP(S) origin or the HTTP
