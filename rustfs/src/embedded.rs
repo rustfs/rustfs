@@ -257,6 +257,16 @@ impl RustFSServerBuilder {
         self
     }
 
+    /// Set a separate Admin API listen address with a nonzero port.
+    ///
+    /// With a separate listener, Admin API requests must use that listener.
+    /// The Console static site is disabled in embedded mode.
+    /// An invalid or occupied address causes [`build`](Self::build) to fail.
+    pub fn management_address(mut self, addr: impl Into<String>) -> Self {
+        self.startup_args.set_management_address(addr.into());
+        self
+    }
+
     /// Set the S3 access key (default: `"rustfsadmin"`).
     pub fn access_key(mut self, key: impl Into<String>) -> Self {
         self.startup_args.set_access_key(key.into());
@@ -324,10 +334,11 @@ impl RustFSServer {
         Self {
             server_ctx: started.server_ctx,
             address: started.bound_addr,
+            management_addr: started.management_addr,
             access_key: started.access_key,
             secret_key: started.secret_key,
             region: started.region,
-            shutdown_handle: Some(started.shutdown_handle),
+            shutdown_handles: started.shutdown_handles,
             cancel_token: started.cancel_token,
             temp_dir: started.temp_dir,
             runtime_owner: Some(runtime_owner),
@@ -349,10 +360,11 @@ impl RustFSServer {
 pub struct RustFSServer {
     server_ctx: std::sync::Arc<crate::storage_api::server::http::ServerContextSlot>,
     address: SocketAddr,
+    management_addr: Option<SocketAddr>,
     access_key: String,
     secret_key: String,
     region: String,
-    shutdown_handle: Option<ShutdownHandle>,
+    shutdown_handles: Vec<ShutdownHandle>,
     cancel_token: CancellationToken,
     temp_dir: Option<PathBuf>,
     runtime_owner: Option<EmbeddedRuntimeOwner>,
@@ -374,7 +386,13 @@ impl RustFSServer {
         format!("http://{}", self.endpoint_address())
     }
 
-    /// The bound socket address.
+    /// The HTTP endpoint for the separate Admin API listener, when configured.
+    pub fn management_endpoint(&self) -> Option<String> {
+        self.management_addr
+            .map(|address| format!("http://{}", embedded_endpoint_address(address)))
+    }
+
+    /// The bound S3 socket address.
     pub fn address(&self) -> SocketAddr {
         self.address
     }
@@ -408,7 +426,7 @@ impl RustFSServer {
         run_embedded_server_shutdown(
             &runtime,
             &self.cancel_token,
-            &mut self.shutdown_handle,
+            &mut self.shutdown_handles,
             &mut self.temp_dir,
             Some(runtime_owner),
             crate::startup_shutdown::EmbeddedShutdownWorkers {
@@ -432,7 +450,7 @@ impl Drop for RustFSServer {
         run_embedded_server_drop_cleanup(
             &runtime,
             &self.cancel_token,
-            &mut self.shutdown_handle,
+            &mut self.shutdown_handles,
             &mut self.temp_dir,
             Some(runtime_owner),
             crate::startup_shutdown::EmbeddedShutdownWorkers {

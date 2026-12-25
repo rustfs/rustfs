@@ -181,16 +181,18 @@ where
     });
 }
 
-/// Starts an embedded server on a free port. A host without a free port fails the test rather
-/// than passing it unobserved.
-async fn start_server() -> Result<RustFSServer, String> {
+fn server_builder() -> RustFSServerBuilder {
     let port = find_available_port().expect("a free local port");
-    let started = RustFSServerBuilder::new()
+    RustFSServerBuilder::new()
         .address(format!("127.0.0.1:{port}"))
         .access_key(ROOT_ACCESS_KEY)
         .secret_key(ROOT_SECRET_KEY)
-        .build()
-        .await;
+}
+
+/// Starts an embedded server on a free port. A host without a free port fails the test rather
+/// than passing it unobserved.
+async fn start_server() -> Result<RustFSServer, String> {
+    let started = server_builder().build().await;
     // Both renderings: the refusal's text may be in either.
     started.map_err(|error| format!("{error} {error:?}"))
 }

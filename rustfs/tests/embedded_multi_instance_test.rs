@@ -23,23 +23,16 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::{Client, Config};
 #[cfg(feature = "e2e-test-hooks")]
-use chrono::Utc;
-#[cfg(feature = "e2e-test-hooks")]
-use hmac::{Hmac, KeyInit, Mac};
-#[cfg(feature = "e2e-test-hooks")]
 use reqwest::StatusCode;
 #[cfg(feature = "e2e-test-hooks")]
 use rustfs::embedded::pause_embedded_startup_after_http_bind;
-use rustfs::embedded::{RustFSServerBuilder, find_available_port};
+use rustfs::embedded::{RustFSServerBuilder, ServerError, find_available_port};
 
 mod common;
 #[cfg(feature = "e2e-test-hooks")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "e2e-test-hooks")]
 use std::time::Duration;
-
-#[cfg(feature = "e2e-test-hooks")]
-type HmacSha256 = Hmac<Sha256>;
 
 fn s3_client(endpoint: &str, access_key: &str, secret_key: &str) -> Client {
     let creds = Credentials::new(access_key, secret_key, None, None, "test");
@@ -64,13 +57,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(feature = "e2e-test-hooks")]
-fn hmac(key: &[u8], value: &str) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts arbitrary key lengths");
-    mac.update(value.as_bytes());
-    mac.finalize().into_bytes().to_vec()
-}
-
-#[cfg(feature = "e2e-test-hooks")]
 fn signed_admin_request(
     client: &reqwest::Client,
     endpoint: &str,
@@ -80,38 +66,21 @@ fn signed_admin_request(
     secret_key: &str,
     body: &[u8],
 ) -> reqwest::RequestBuilder {
-    let host = endpoint
-        .strip_prefix("http://")
-        .or_else(|| endpoint.strip_prefix("https://"))
-        .expect("embedded endpoint scheme");
-    let payload_hash = sha256_hex(body);
-    let now = Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date = now.format("%Y%m%d").to_string();
-    let canonical_headers = format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-    let (path, query) = request_path.split_once('?').unwrap_or((request_path, ""));
-    let canonical_request = format!(
-        "{}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
-        method.as_str()
-    );
-    let scope = format!("{date}/us-east-1/s3/aws4_request");
-    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", sha256_hex(canonical_request.as_bytes()));
-    let date_key = hmac(format!("AWS4{secret_key}").as_bytes(), &date);
-    let region_key = hmac(&date_key, "us-east-1");
-    let service_key = hmac(&region_key, "s3");
-    let signing_key = hmac(&service_key, "aws4_request");
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={}",
-        hex(hmac(&signing_key, &string_to_sign))
-    );
+    let uri: http::Uri = format!("{endpoint}{request_path}").parse().expect("admin request URI");
+    let request = http::Request::builder()
+        .method(method.clone())
+        .uri(&uri)
+        .header(http::header::HOST, uri.authority().expect("admin request host").as_str())
+        .header("x-amz-content-sha256", sha256_hex(body))
+        .body(())
+        .expect("build admin request");
+    let length = i64::try_from(body.len()).expect("admin request length");
+    let signed =
+        rustfs_signer::try_sign_v4(request, length, access_key, secret_key, "", "us-east-1").expect("sign admin request");
 
     client
-        .request(method, format!("{endpoint}{request_path}"))
-        .header("host", host)
-        .header("x-amz-content-sha256", payload_hash)
-        .header("x-amz-date", amz_date)
-        .header("authorization", authorization)
+        .request(method, uri.to_string())
+        .headers(signed.into_parts().0.headers)
         .body(body.to_vec())
 }
 
@@ -164,6 +133,8 @@ async fn two_embedded_servers_start_and_shutdown_independently_body() {
 
     // Both endpoints serve the readiness probe — the crudest possible check
     // that both HTTP stacks are actually listening on their own port.
+    assert!(server_a.management_endpoint().is_none());
+    assert!(server_b.management_endpoint().is_none());
     let a_endpoint = server_a.endpoint();
     let b_endpoint = server_b.endpoint();
     assert!(a_endpoint.ends_with(&format!(":{port_a}")));
@@ -189,6 +160,35 @@ async fn two_embedded_servers_start_and_shutdown_independently_body() {
         .expect("server A still writes after server B shuts down");
 
     server_a.shutdown().await;
+}
+
+#[test]
+fn embedded_server_releases_both_ports_on_failure_and_shutdown() {
+    common::run_embedded_test(|| async {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve management port");
+        let management_addr = occupied.local_addr().expect("management address");
+        let data_port = find_available_port().expect("find free data port");
+        let data_addr = format!("127.0.0.1:{data_port}");
+        let builder = || {
+            RustFSServerBuilder::new()
+                .address(&data_addr)
+                .management_address(management_addr.to_string())
+        };
+
+        let result = builder().build().await;
+        assert!(matches!(result, Err(ServerError::Io(err)) if err.kind() == std::io::ErrorKind::AddrInUse));
+        let data = std::net::TcpListener::bind(&data_addr).expect("failed startup released data port");
+        drop(data);
+        drop(occupied);
+
+        let server = builder().build().await.expect("retry with a free management port");
+        assert_eq!(server.endpoint(), format!("http://{data_addr}"));
+        assert_eq!(server.management_endpoint(), Some(format!("http://{management_addr}")));
+        server.shutdown().await;
+
+        let _data = std::net::TcpListener::bind(data_addr).expect("shutdown released data port");
+        let _management = std::net::TcpListener::bind(management_addr).expect("shutdown released management port");
+    });
 }
 
 // backlog#1052 full acceptance: two embedded servers with *different*
@@ -341,8 +341,10 @@ async fn two_embedded_servers_isolate_auth_and_data_planes_body() {
 #[tokio::test]
 async fn embedded_servers_isolate_iam_users_and_policies() {
     let port_a = find_available_port().expect("find free port for server A");
+    let management_port = find_available_port().expect("find free management port for server A");
     let server_a = RustFSServerBuilder::new()
         .address(format!("127.0.0.1:{port_a}"))
+        .management_address(format!("127.0.0.1:{management_port}"))
         .access_key("iam-root-a")
         .secret_key("iam-root-secret-a")
         .build()
@@ -362,8 +364,24 @@ async fn embedded_servers_isolate_iam_users_and_policies() {
         .build()
         .expect("build local admin client");
     let user_body = serde_json::json!({"secretKey": "iam-user-secret-a", "status": "enabled"}).to_string();
+    let add_user = "/rustfs/admin/v3/add-user?accessKey=iam-user-a";
+    let response = signed_admin_request(
+        &http,
+        &server_a.endpoint(),
+        reqwest::Method::PUT,
+        add_user,
+        server_a.access_key(),
+        server_a.secret_key(),
+        user_body.as_bytes(),
+    )
+    .send()
+    .await
+    .expect("send IAM request to data listener");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let management_endpoint = server_a.management_endpoint().expect("server A management listener");
     for (path, body) in [
-        ("/rustfs/admin/v3/add-user?accessKey=iam-user-a", user_body.as_bytes()),
+        (add_user, user_body.as_bytes()),
         (
             "/rustfs/admin/v3/set-user-or-group-policy?policyName=readwrite&userOrGroup=iam-user-a&isGroup=false",
             b"".as_slice(),
@@ -371,7 +389,7 @@ async fn embedded_servers_isolate_iam_users_and_policies() {
     ] {
         let response = signed_admin_request(
             &http,
-            &server_a.endpoint(),
+            &management_endpoint,
             reqwest::Method::PUT,
             path,
             server_a.access_key(),
@@ -381,32 +399,62 @@ async fn embedded_servers_isolate_iam_users_and_policies() {
         .send()
         .await
         .expect("send server A IAM request");
-        assert!(response.status().is_success(), "server A IAM setup failed: {}", response.status());
+        assert!(response.status().is_success(), "server A IAM setup {path} failed: {}", response.status());
+    }
+    // Same bucket and key on both servers, so the target alone selects the
+    // policy and contents. The root reads establish both objects are available.
+    let bucket = "iam-shared-name";
+    let key = "marker.txt";
+    for (server, marker) in [(&server_a, b"from A"), (&server_b, b"from B")] {
+        let root = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        root.create_bucket()
+            .bucket(bucket)
+            .send()
+            .await
+            .expect("create IAM test bucket");
+        root.put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from_static(marker))
+            .send()
+            .await
+            .expect("write an instance-specific marker");
+        let object = root
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .expect("read marker as root");
+        assert_eq!(object.body.collect().await.expect("marker body").into_bytes().as_ref(), marker);
     }
 
-    let client_b = s3_client(&server_b.endpoint(), server_b.access_key(), server_b.secret_key());
-    client_b
-        .create_bucket()
-        .bucket("private-to-b")
+    let local_object = s3_client(&server_a.endpoint(), "iam-user-a", "iam-user-secret-a")
+        .get_object()
+        .bucket(bucket)
+        .key(key)
         .send()
         .await
-        .expect("create server B bucket");
-    client_b
-        .put_object()
-        .bucket("private-to-b")
-        .key("secret.txt")
-        .body(ByteStream::from_static(b"server B data"))
-        .send()
-        .await
-        .expect("write server B object");
+        .expect("server A authorizes its own IAM user");
+    assert_eq!(
+        local_object
+            .body
+            .collect()
+            .await
+            .expect("server A marker")
+            .into_bytes()
+            .as_ref(),
+        b"from A"
+    );
 
     let cross_instance = s3_client(&server_b.endpoint(), "iam-user-a", "iam-user-secret-a")
         .get_object()
-        .bucket("private-to-b")
-        .key("secret.txt")
+        .bucket(bucket)
+        .key(key)
         .send()
-        .await;
-    assert!(cross_instance.is_err(), "server A IAM user must not authorize against server B");
+        .await
+        .expect_err("server A IAM user must not authorize against server B");
+    assert_eq!(cross_instance.code(), Some("InvalidAccessKeyId"));
 
     server_b.shutdown().await;
     server_a.shutdown().await;
@@ -454,12 +502,15 @@ async fn second_embedded_server_fails_closed_until_its_context_slot_is_installed
             panic!("find free port for server B: {err}");
         }
     };
-    let endpoint_b = format!("http://127.0.0.1:{port_b}");
+    let management_port = find_available_port().expect("find free management port for server B");
+    let management_addr = format!("127.0.0.1:{management_port}");
+    let management_endpoint = format!("http://{management_addr}");
     let b_access_key = "startup-window-access-b";
     let b_secret_key = "startup-window-secret-b";
     let mut barrier = pause_embedded_startup_after_http_bind(port_b);
     let startup_b = RustFSServerBuilder::new()
         .address(format!("127.0.0.1:{port_b}"))
+        .management_address(management_addr)
         .access_key(b_access_key)
         .secret_key(b_secret_key)
         .build();
@@ -489,11 +540,18 @@ async fn second_embedded_server_fails_closed_until_its_context_slot_is_installed
         .build()
         .expect("build local admin client without proxy");
     let inspect_path = "/rustfs/admin/v3/inspect-data?file=marker.txt&volume=startup-window";
-    let before_install =
-        signed_admin_request(&http, &endpoint_b, reqwest::Method::GET, inspect_path, b_access_key, b_secret_key, b"")
-            .send()
-            .await
-            .expect("server B HTTP listener must accept the paused request");
+    let before_install = signed_admin_request(
+        &http,
+        &management_endpoint,
+        reqwest::Method::GET,
+        inspect_path,
+        b_access_key,
+        b_secret_key,
+        b"",
+    )
+    .send()
+    .await
+    .expect("server B HTTP listener must accept the paused request");
     let before_install_status = before_install.status();
     let before_install_body = before_install.text().await.expect("read paused response body");
     assert_eq!(before_install_status, StatusCode::SERVICE_UNAVAILABLE, "{before_install_body}");
@@ -525,7 +583,7 @@ async fn second_embedded_server_fails_closed_until_its_context_slot_is_installed
 
     let after_install = signed_admin_request(
         &http,
-        &server_b.endpoint(),
+        &server_b.management_endpoint().expect("server B management listener"),
         reqwest::Method::GET,
         inspect_path,
         b_access_key,

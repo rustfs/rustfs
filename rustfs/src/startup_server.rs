@@ -67,9 +67,14 @@ pub(crate) struct EmbeddedServerIdentity {
     pub(crate) region: String,
 }
 
-pub(crate) struct EmbeddedHttpServer {
-    pub(crate) shutdown_handle: ShutdownHandle,
-    pub(crate) bound_addr: SocketAddr,
+pub(crate) struct BoundHttpServers {
+    data: (Config, BoundHttpListener),
+    management: Option<(Config, BoundHttpListener)>,
+}
+
+pub(crate) struct StartedHttpServers {
+    pub(crate) data: (ShutdownHandle, SocketAddr),
+    pub(crate) management: Option<(ShutdownHandle, SocketAddr)>,
 }
 
 pub(crate) struct StartupHttpServers {
@@ -262,24 +267,43 @@ pub(crate) async fn init_embedded_startup_listen_context(
     })
 }
 
-pub(crate) async fn start_embedded_http_server(
-    config: &Config,
-    readiness: Arc<GlobalReadiness>,
-    server_ctx: Arc<ServerContextSlot>,
-) -> Result<EmbeddedHttpServer> {
-    async move {
+impl BoundHttpServers {
+    pub(crate) fn bind(config: &Config) -> Result<Self> {
+        // Reserve both endpoints before either starts serving. A failed second
+        // bind drops the first socket without starting a task or a readiness hold.
         let s3_config = s3_http_server_config(config);
-        let (shutdown_handle, bound_addr) = BoundHttpListener::bind(&s3_config, ListenerRole::Data)?
-            .start(&s3_config, readiness, server_ctx)
-            .await?;
-
-        Ok(EmbeddedHttpServer {
-            shutdown_handle,
-            bound_addr,
+        let console_config = console_http_server_config(config)?;
+        let data = BoundHttpListener::bind(&s3_config, ListenerRole::Data)?;
+        let management = console_config
+            .map(|config| BoundHttpListener::bind(&config, ListenerRole::Management).map(|listener| (config, listener)))
+            .transpose()?;
+        Ok(Self {
+            data: (s3_config, data),
+            management,
         })
     }
-    .boxed()
-    .await
+
+    pub(crate) async fn start(
+        self,
+        readiness: Arc<GlobalReadiness>,
+        server_ctx: Arc<ServerContextSlot>,
+    ) -> Result<StartedHttpServers> {
+        let (config, listener) = self.data;
+        let data = listener.start(&config, readiness.clone(), server_ctx.clone()).await?;
+        let management = if let Some((config, listener)) = self.management {
+            // Both roles share a single logical server and context slot.
+            match listener.start(&config, readiness, server_ctx).await {
+                Ok(started) => Some(started),
+                Err(err) => {
+                    data.0.shutdown().await;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        Ok(StartedHttpServers { data, management })
+    }
 }
 
 pub(crate) async fn init_startup_http_servers(
@@ -288,21 +312,13 @@ pub(crate) async fn init_startup_http_servers(
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<StartupHttpServers> {
     async move {
-        // Reserve both endpoints before either starts serving. A failed second
-        // bind drops the first socket without starting a task or a readiness hold.
-        let s3_config = s3_http_server_config(config);
-        let console_config = console_http_server_config(config)?;
-        let data = BoundHttpListener::bind(&s3_config, ListenerRole::Data)?;
-        let management = console_config
-            .as_ref()
-            .map(|config| BoundHttpListener::bind(config, ListenerRole::Management))
-            .transpose()?;
+        let listeners = BoundHttpServers::bind(config)?;
 
         let state_manager = Arc::new(ServiceStateManager::new());
         state_manager.update(ServiceState::Starting);
         readiness.arm_startup_hold(rustfs_common::default_startup_readiness_hold_duration());
 
-        let (s3_shutdown_tx, _) = match data.start(&s3_config, readiness.clone(), server_ctx.clone()).await {
+        let started = match listeners.start(readiness.clone(), server_ctx).await {
             Ok(started) => started,
             Err(err) => {
                 readiness.disarm_startup_hold();
@@ -310,19 +326,8 @@ pub(crate) async fn init_startup_http_servers(
             }
         };
 
-        let console_shutdown_tx = if let Some((management, config)) = management.zip(console_config) {
-            // Both roles share a single logical server and context slot.
-            match management.start(&config, readiness.clone(), server_ctx).await {
-                Ok((handle, _)) => Some(handle),
-                Err(err) => {
-                    s3_shutdown_tx.shutdown().await;
-                    readiness.disarm_startup_hold();
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
+        let (s3_shutdown_tx, _) = started.data;
+        let console_shutdown_tx = started.management.map(|(handle, _)| handle);
 
         if let Err(err) = init_cuobject_servers().await {
             s3_shutdown_tx.signal();
