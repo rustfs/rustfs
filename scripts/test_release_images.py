@@ -34,8 +34,10 @@ class ImageIntegrationTests(unittest.TestCase):
             for name in ("Dockerfile", "Dockerfile.glibc", "entrypoint.sh"):
                 shutil.copyfile(c.ROOT / name, root / name)
             shutil.copytree(c.ROOT / "bootstrap", root / "bootstrap")
-            (root / "scripts").mkdir()
+            (root / "scripts" / "release").mkdir(parents=True)
             shutil.copyfile(c.ROOT / "scripts/download_rc.sh", root / "scripts/download_rc.sh")
+            for name in ("install_cosign.sh", "verify_release_asset.sh"):
+                shutil.copyfile(c.ROOT / "scripts" / "release" / name, root / "scripts" / "release" / name)
             source = root / "fixture.go"
             source.write_text('''package main
 import ("fmt"; "net/http"; "os")

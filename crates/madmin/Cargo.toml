@@ -37,7 +37,6 @@ hotpath-alloc = []
 hotpath-cpu = []
 
 [dependencies]
-humantime.workspace = true
 http.workspace = true
 hyper = { workspace = true, features = ["http2", "http1", "server"] }
 reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json"] }
@@ -52,5 +51,6 @@ time = { workspace = true, features = ["parsing", "formatting", "macros", "serde
 doctest = false
 
 [dev-dependencies]
+proptest.workspace = true
 rmp-serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

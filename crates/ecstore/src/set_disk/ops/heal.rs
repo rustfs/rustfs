@@ -264,7 +264,10 @@ pub(crate) struct ReadRepairPauseScope {
 
 #[cfg(test)]
 impl ReadRepairPauseScope {
-    fn install(bucket: &str, object: &str) -> (Self, std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>) {
+    pub(crate) fn install(
+        bucket: &str,
+        object: &str,
+    ) -> (Self, std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>) {
         Self::install_at(bucket, object, ReadRepairPausePhase::Commit)
     }
 

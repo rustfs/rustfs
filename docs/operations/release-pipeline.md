@@ -78,7 +78,7 @@ gh attestation verify "oci://$IMAGE" --repo rustfs/rustfs --cert-identity "$IMAG
 gh attestation verify "oci://$IMAGE" --repo rustfs/rustfs --cert-identity "$IMAGE_IDENTITY" --predicate-type https://cyclonedx.org/bom
 ```
 
-Release asset signatures are produced by the sealing workflow, so verify them with the sealing workflow identity. Download `SHA256SUMS.sigstore.json`, `rustfs-<version>.provenance.json.sigstore.json` and `rustfs-<version>.sbom.cdx.json.sigstore.json` next to the signed release assets:
+Release asset signatures are produced by the sealing workflow, so verify them with the sealing workflow identity. Container download stages verify `SHA256SUMS.sigstore.json` and the signed checksum before extracting the binary, and the CLI download script verifies the CLI release's signed `SHA256SUMS` before extracting `rc`; releases without a bundle fail closed except for the exact artifacts of the pre-signing 1.1.0 and v0.1.40 releases, which are accepted only through digests pinned in the repository. Download `SHA256SUMS.sigstore.json`, `rustfs-<version>.provenance.json.sigstore.json` and `rustfs-<version>.sbom.cdx.json.sigstore.json` next to the signed release assets:
 
 ```bash
 ASSET_IDENTITY="https://github.com/rustfs/rustfs/.github/workflows/release-complete.yml@refs/heads/main"

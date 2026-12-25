@@ -72,5 +72,6 @@ ENV RUSTFS_VOLUMES="/data" \
 
 EXPOSE 9000 9001
 
+USER rustfs
 ENTRYPOINT ["/etc/rustfs/entrypoint.sh"]
 CMD ["/usr/bin/rustfs"]

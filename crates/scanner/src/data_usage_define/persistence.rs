@@ -36,6 +36,36 @@ where
     Box::pin(make_future())
 }
 
+/// The bucket whose metadata prefix a cache and its pages are stored below.
+#[derive(Clone, Debug)]
+pub(super) struct CacheBucket {
+    name: String,
+    incarnation: Option<uuid::Uuid>,
+}
+
+impl CacheBucket {
+    /// `None` for the set and cluster roots, which no bucket deletion removes.
+    fn of(cache: &DataUsageCache, cache_name: &str) -> Option<Self> {
+        let (bucket, _) = cache_name.split_once('/')?;
+        Some(Self {
+            name: bucket.to_string(),
+            incarnation: cache.info.scan_identity.map(|identity| identity.bucket_incarnation),
+        })
+    }
+
+    pub(super) async fn write_fence<S: ScannerConfigObjectDelete>(
+        bucket: Option<&Self>,
+        store: &S,
+    ) -> StorageResult<Option<Arc<crate::BucketIncarnationFenceGuard>>> {
+        let Some(bucket) = bucket else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        crate::scanner_io::tests::bucket_deletion_fence::before_fence(&bucket.name).await;
+        store.bucket_metadata_write_fence(&bucket.name, bucket.incarnation).await
+    }
+}
+
 /// Compare the stored body exactly without allocating a second copy of the cache.
 pub(super) async fn cache_body_matches(reader: &mut (impl AsyncRead + Unpin), mut expected: &[u8]) -> std::io::Result<bool> {
     let mut buffer = vec![0; expected.len().clamp(1, 16 * 1024)];
@@ -615,6 +645,7 @@ impl DataUsageCache {
                 | StorageError::NamespaceLockQuorumUnavailable { .. }
                 | StorageError::PreconditionFailed
                 | StorageError::ObjectNotFound(_, _)
+                | StorageError::BucketNotFound(_)
         )
     }
 
@@ -664,6 +695,7 @@ impl DataUsageCache {
         Err(last_err.unwrap_or_else(|| StorageError::other("Failed to save data usage cache".to_string())))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn save_path_with_retry<S: ScannerObjectIO + ScannerConfigObjectDelete>(
         store: Arc<S>,
         path: &str,
@@ -672,6 +704,7 @@ impl DataUsageCache {
         max_retries: u32,
         revision: Option<DataUsageCacheRevision>,
         expected_epoch: Option<u64>,
+        bucket: Option<&CacheBucket>,
     ) -> StorageResult<Option<DataUsageCacheRevision>> {
         Self::ensure_cache_save_metrics_registered();
         let path_type = Self::cache_path_type(path);
@@ -687,6 +720,9 @@ impl DataUsageCache {
             let sha256hex = sha256hex.clone();
             let revision = revision.clone();
             async move {
+                // Fence each attempt rather than the whole save: a bucket
+                // deletion then waits for one commit, not for paging or backoff.
+                let bucket_fence = CacheBucket::write_fence(bucket, store_clone.as_ref()).await?;
                 let publication_admission = match expected_epoch {
                     Some(expected_epoch) => scanner_publication_admission_for_epoch(store_clone.clone(), expected_epoch).await,
                     None => store_clone.scanner_data_usage_publication_admission().await,
@@ -703,14 +739,13 @@ impl DataUsageCache {
                 counter!(METRIC_CACHE_SAVE_PAYLOAD_BYTES_TOTAL, "cache" => path_type)
                     .increment(u64::try_from(buf_clone.len()).unwrap_or(u64::MAX));
                 if let Some(revision) = revision {
-                    let committed = crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
+                    let committed = crate::save_bucket_metadata_with_preconditions(
                         store_clone,
                         &path_clone,
                         buf_clone,
                         sha256hex,
                         revision.preconditions(),
-                        None,
-                        None,
+                        bucket_fence,
                     )
                     .await?;
                     Ok(DataUsageCacheRevision::from_etag(committed.etag))
@@ -732,7 +767,7 @@ impl DataUsageCache {
         // identical bytes cannot prove that this snapshot belongs to the
         // captured movement epoch. Do not turn that fence failure into a
         // successful stale publication.
-        if is_cache_publication_epoch_changed(&save_err) {
+        if is_cache_publication_epoch_changed(&save_err) || matches!(save_err, StorageError::BucketNotFound(_)) {
             return Err(save_err);
         }
 
@@ -911,6 +946,9 @@ impl DataUsageCache {
         probe_unknown_backup: bool,
     ) -> StorageResult<Option<DataUsageCacheRevisions>> {
         let timeout_duration = Self::cache_save_timeout();
+        // Only an epoch-fenced save comes from a walk whose bucket can be gone by now.
+        let bucket = expected_epoch.and_then(|_| CacheBucket::of(self, name));
+        let bucket = bucket.as_ref();
 
         let primary_save_started = Instant::now();
         let (primary_buf, primary_retired) = match (&encoded, revisions, expected_epoch) {
@@ -924,6 +962,7 @@ impl DataUsageCache {
                     epoch,
                     revisions.damaged_pages.main,
                     None,
+                    bucket,
                 ))
                 .await?
             }
@@ -957,10 +996,11 @@ impl DataUsageCache {
             DATA_USAGE_CACHE_SAVE_RETRIES,
             revisions.map(|revisions| revisions.main.clone()),
             expected_epoch,
+            bucket,
         )
         .await?;
 
-        Self::persist_display_progress(store.clone(), display_progress, expected_epoch).await;
+        Self::persist_display_progress(store.clone(), display_progress, expected_epoch, bucket).await;
         pages::reclaim_retired(store.clone(), name, primary_retired, expected_epoch).await;
         let backup_name = format!("{name}.bkp");
         let backup_path = path_join_buf(&[BUCKET_META_PREFIX, &backup_name]);
@@ -999,6 +1039,7 @@ impl DataUsageCache {
                         epoch,
                         revisions.is_some_and(|revisions| revisions.damaged_pages.backup),
                         Some(&verified_backup_pages),
+                        bucket,
                     ))
                     .await?
                 }
@@ -1012,6 +1053,7 @@ impl DataUsageCache {
                 DATA_USAGE_CACHE_BACKUP_SAVE_RETRIES,
                 backup_revision,
                 expected_epoch,
+                bucket,
             )
             .await?;
             pages::reclaim_retired(store, &backup_name, retired, expected_epoch).await;
@@ -1032,6 +1074,8 @@ impl DataUsageCache {
                     committed.backup_retry_not_before = None;
                 }
             }
+            // The bucket was deleted after the primary commit, and the primary with it.
+            Err(e @ StorageError::BucketNotFound(_)) => return Err(e),
             Err(e) => {
                 if backup_timed_out && let Some(committed) = &mut committed {
                     committed.backup_retry_not_before = Some(Instant::now() + Duration::from_secs(60));

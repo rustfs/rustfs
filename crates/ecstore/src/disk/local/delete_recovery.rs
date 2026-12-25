@@ -33,17 +33,58 @@ pub(super) const PREPARED: &str = "delete-prepared";
 pub(super) const TARGET: &str = "delete-target";
 pub(super) const FINISHED: &str = "delete-commit-finished";
 const MAX_METADATA: u64 = 64 * 1024 * 1024;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 type DiscoveryEntries = rustix::fs::Dir;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 type DiscoveryEntries = std::fs::ReadDir;
 
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 fn open_discovery_entries(path: &Path) -> std::io::Result<DiscoveryEntries> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     return rustix::fs::Dir::new(open_dir_fd(path)?).map_err(std::io::Error::from);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     std::fs::read_dir(path)
+}
+
+#[cfg(target_os = "macos")]
+fn open_macos_dir_component(parent: &impl std::os::fd::AsFd, name: &std::ffi::OsStr) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use rustix::io::Errno;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd.into()),
+        Err(Errno::LOOP) => Err(std::io::Error::from(DiskError::InvalidPath)),
+        // On macOS/XNU, O_DIRECTORY | O_NOFOLLOW on a symlink returns ENOTDIR
+        // rather than ELOOP. Disambiguate symlinks so discovery rejects them as InvalidPath.
+        Err(Errno::NOTDIR) => match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                Err(std::io::Error::from(DiskError::InvalidPath))
+            }
+            Err(Errno::NOENT) => Err(std::io::Error::from(Errno::NOENT)),
+            _ => Err(std::io::Error::from(Errno::NOTDIR)),
+        },
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_macos_relative_dir(mount: &std::fs::File, relative: &Path) -> std::io::Result<std::fs::File> {
+    use std::path::Component;
+    let mut current: Option<std::fs::File> = None;
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                let parent = current.as_ref().unwrap_or(mount);
+                current = Some(open_macos_dir_component(parent, name)?);
+            }
+            Component::CurDir => {}
+            _ => return Err(std::io::Error::new(ErrorKind::InvalidInput, "invalid relative disk path")),
+        }
+    }
+    match current {
+        Some(dir) => Ok(dir),
+        None => open_macos_dir_component(mount, std::ffi::OsStr::new(".")),
+    }
 }
 
 pub(crate) struct DiscoverySession {
@@ -123,17 +164,22 @@ impl DiscoverySession {
             return Ok((Vec::new(), self, false, 0));
         }
         if self.frames.is_empty() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let entries = {
-                use rustix::fs::{Mode, OFlags};
                 let mut relative = PathBuf::from(&self.volume);
                 if let Some(object) = &self.object {
                     relative.push(object);
                 }
-                os::open_linux_relative(&self._mount, &relative, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
-                    .and_then(|fd| rustix::fs::Dir::new(fd).map_err(std::io::Error::from))
+                #[cfg(target_os = "linux")]
+                let dir = {
+                    use rustix::fs::{Mode, OFlags};
+                    os::open_linux_relative(&self._mount, &relative, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+                };
+                #[cfg(target_os = "macos")]
+                let dir = open_macos_relative_dir(&self._mount, &relative);
+                dir.and_then(|fd| rustix::fs::Dir::new(fd).map_err(std::io::Error::from))
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let entries = open_discovery_entries(&self.root);
             match entries {
                 Ok(entries) => self.frames.push((String::new(), entries)),
@@ -163,13 +209,13 @@ impl DiscoverySession {
                 }
             };
             let name = entry.file_name();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let name = name.to_str().ok();
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let name = name.to_str();
             let name = name.ok_or_else(|| std::io::Error::from(ErrorKind::InvalidData))?;
             if !safe_path(name, false) || name.contains('/') {
@@ -197,7 +243,7 @@ impl DiscoverySession {
                 continue;
             }
             visited += 1;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let is_dir = {
                 use rustix::fs::{AtFlags, FileType, statat};
 
@@ -226,7 +272,7 @@ impl DiscoverySession {
                     _ => return Err(std::io::Error::from(ErrorKind::InvalidData)),
                 }
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let is_dir = {
                 if self.object.is_none() && !may_be_delete_evidence(name) {
                     let kind = match entry.file_type() {
@@ -270,7 +316,7 @@ impl DiscoverySession {
                 } else {
                     format!("{parent}/{name}")
                 };
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let child = {
                     use rustix::fs::{Mode, OFlags, openat};
                     match openat(
@@ -286,7 +332,7 @@ impl DiscoverySession {
                         Err(err) => Err(err.into()),
                     }
                 };
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let child = open_discovery_entries(&self.root.join(&relative));
                 match child {
                     Ok(entries) => self.frames.push((relative, entries)),
@@ -314,6 +360,38 @@ impl DiscoverySession {
                     Err(err) => return Err(err),
                 }
             }
+            #[cfg(target_os = "macos")]
+            {
+                use rustix::fs::{AtFlags, FileType, statat};
+                use rustix::io::Errno;
+
+                // Keep canonical, live-path validation for the sparse proof candidates
+                // without full-path syscalls that would hit ENAMETOOLONG on >PATH_MAX
+                // rollback directories.
+                let mut parent_rel = PathBuf::from(&self.volume);
+                if let Some(object) = &self.object {
+                    parent_rel.push(object);
+                }
+                if !parent.is_empty() {
+                    parent_rel.push(parent.as_str());
+                }
+                #[cfg(test)]
+                self.metadata_stats.fetch_add(1, Ordering::Relaxed);
+                let parent_fd = match open_macos_relative_dir(&self._mount, &parent_rel) {
+                    Ok(fd) => fd,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                };
+                match statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
+                        FileType::RegularFile => {}
+                        FileType::Symlink => return Err(std::io::Error::from(DiskError::InvalidPath)),
+                        _ => return Err(std::io::Error::from(ErrorKind::InvalidData)),
+                    },
+                    Err(Errno::NOENT) => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
             let bound = match self.object.as_deref() {
                 Some(object) if !parent.is_empty() && !parent.contains('/') => Some((object, parent.as_str())),
                 Some(_) => None,
@@ -339,43 +417,109 @@ impl DiscoverySession {
                         Some(_) => self.root.clone(),
                         None => self.root.join(object),
                     };
-                    if name == STORAGE_FORMAT_FILE_BACKUP
-                        && live_write_backup(&physical, transaction).map_err(std::io::Error::from)?
+                    #[cfg(target_os = "macos")]
                     {
-                        continue;
+                        let mut physical_rel = PathBuf::from(&self.volume);
+                        physical_rel.push(object);
+                        let physical_fd = match open_macos_relative_dir(&self._mount, &physical_rel) {
+                            Ok(fd) => Some(fd),
+                            Err(err) if err.kind() == ErrorKind::NotFound => None,
+                            Err(err) => return Err(err),
+                        };
+                        if name == STORAGE_FORMAT_FILE_BACKUP
+                            && let Some(ref physical_fd) = physical_fd
+                            && live_write_backup_in_dir(physical_fd, transaction).map_err(std::io::Error::from)?
+                        {
+                            continue;
+                        }
+                        let tx_name = transaction.to_string();
+                        let proof_root_fd = match physical_fd.as_ref() {
+                            Some(fd) => match open_macos_dir_component(fd, std::ffi::OsStr::new(&tx_name)) {
+                                Ok(dir) => Some(dir),
+                                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                                Err(err) => return Err(err),
+                            },
+                            None => None,
+                        };
+                        if self.object.is_some() {
+                            if let Some(ref proof_dir) = proof_root_fd {
+                                regular_file_exists_at(proof_dir, PREPARED).map_err(std::io::Error::from)?;
+                                regular_file_exists_at(proof_dir, DELETE_QUORUM_COMMITTED_FILE).map_err(std::io::Error::from)?;
+                            }
+                            transactions.insert((object.to_owned(), transaction));
+                            continue;
+                        }
+                        let prepared = match proof_root_fd.as_ref() {
+                            Some(proof_dir) => {
+                                regular_bytes_at(proof_dir, PREPARED, Some(MAX_METADATA)).map_err(std::io::Error::from)?
+                            }
+                            None => None,
+                        };
+                        // Only a fully bound journal can name a logical
+                        // key. Other records remain discoverable by their
+                        // physical key for canonical inspection to reject.
+                        let record = match prepared {
+                            Some(bytes) => serde_json::from_slice::<DeleteRecoveryJournal>(&bytes).ok(),
+                            None => match proof_root_fd.as_ref() {
+                                Some(proof_dir) => regular_bytes_at(proof_dir, DELETE_QUORUM_COMMITTED_FILE, Some(MAX_METADATA))
+                                    .map_err(std::io::Error::from)?
+                                    .filter(|bytes| !bytes.is_empty())
+                                    .and_then(|bytes| parse_commit_receipt(&bytes).ok())
+                                    .map(|receipt| receipt.journal),
+                                None => None,
+                            },
+                        };
+                        let logical = record
+                            .filter(|journal| {
+                                journal.protocol_version == DELETE_RECOVERY_PROTOCOL_VERSION
+                                    && journal.volume == self.volume
+                                    && journal.transaction == transaction
+                                    && safe_path(&journal.object, false)
+                                    && build_local_disk_object_path(&self.root, "", &journal.object).1 == physical
+                            })
+                            .map_or_else(|| object.to_owned(), |journal| journal.object);
+                        transactions.insert((logical, transaction));
                     }
-                    let proof_root = physical.join(transaction.to_string());
-                    if self.object.is_some() {
-                        regular_file_exists(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
-                        regular_file_exists(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE)).map_err(std::io::Error::from)?;
-                        transactions.insert((object.to_owned(), transaction));
-                        continue;
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        if name == STORAGE_FORMAT_FILE_BACKUP
+                            && live_write_backup(&physical, transaction).map_err(std::io::Error::from)?
+                        {
+                            continue;
+                        }
+                        let proof_root = physical.join(transaction.to_string());
+                        if self.object.is_some() {
+                            regular_file_exists(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
+                            regular_file_exists(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE)).map_err(std::io::Error::from)?;
+                            transactions.insert((object.to_owned(), transaction));
+                            continue;
+                        }
+                        let prepared = regular_bytes(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
+                        // Only a fully bound journal can name a logical
+                        // key. Other records remain discoverable by their
+                        // physical key for canonical inspection to reject.
+                        let record = match prepared {
+                            Some(bytes) => serde_json::from_slice::<DeleteRecoveryJournal>(&bytes).ok(),
+                            None => regular_bytes(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE))
+                                .map_err(std::io::Error::from)?
+                                .filter(|bytes| !bytes.is_empty())
+                                .and_then(|bytes| parse_commit_receipt(&bytes).ok())
+                                .map(|receipt| receipt.journal),
+                        };
+                        let logical = record
+                            .filter(|journal| {
+                                journal.protocol_version == DELETE_RECOVERY_PROTOCOL_VERSION
+                                    && journal.volume == self.volume
+                                    && journal.transaction == transaction
+                                    && safe_path(&journal.object, false)
+                                    && match self.object.as_ref() {
+                                        Some(scope) => scope == &journal.object,
+                                        None => build_local_disk_object_path(&self.root, "", &journal.object).1 == physical,
+                                    }
+                            })
+                            .map_or_else(|| object.to_owned(), |journal| journal.object);
+                        transactions.insert((logical, transaction));
                     }
-                    let prepared = regular_bytes(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
-                    // Only a fully bound journal can name a logical
-                    // key. Other records remain discoverable by their
-                    // physical key for canonical inspection to reject.
-                    let record = match prepared {
-                        Some(bytes) => serde_json::from_slice::<DeleteRecoveryJournal>(&bytes).ok(),
-                        None => regular_bytes(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE))
-                            .map_err(std::io::Error::from)?
-                            .filter(|bytes| !bytes.is_empty())
-                            .and_then(|bytes| parse_commit_receipt(&bytes).ok())
-                            .map(|receipt| receipt.journal),
-                    };
-                    let logical = record
-                        .filter(|journal| {
-                            journal.protocol_version == DELETE_RECOVERY_PROTOCOL_VERSION
-                                && journal.volume == self.volume
-                                && journal.transaction == transaction
-                                && safe_path(&journal.object, false)
-                                && match self.object.as_ref() {
-                                    Some(scope) => scope == &journal.object,
-                                    None => build_local_disk_object_path(&self.root, "", &journal.object).1 == physical,
-                                }
-                        })
-                        .map_or_else(|| object.to_owned(), |journal| journal.object);
-                    transactions.insert((logical, transaction));
                 }
             }
         }
@@ -721,11 +865,207 @@ fn regular_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
         .transpose()
 }
 
+#[cfg(target_os = "macos")]
+fn regular_file_exists_at(dir: &std::fs::File, name: &str) -> Result<bool> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode).is_file()
+                && u64::try_from(stat.st_size).is_ok_and(|len| len <= MAX_METADATA) =>
+        {
+            Ok(true)
+        }
+        Ok(_) => Err(DiskError::FileCorrupt),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(err) => Err(to_file_error(err.into()).into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn regular_marker_at(dir: &std::fs::File, name: &str) -> Result<bool> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_file() && stat.st_size == 0 => Ok(true),
+        Ok(_) => Err(DiskError::FileCorrupt),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(err) => Err(to_file_error(err.into()).into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_object_root_fd(root: &Path) -> Result<Option<std::fs::File>> {
+    match open_dir_fd(root) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+            if std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(DiskError::InvalidPath);
+            }
+            Err(to_file_error(err).into())
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(DiskError::InvalidPath),
+        Err(err) => Err(to_file_error(err).into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn recovery_entries_at<'a>(
+    mut dir: rustix::fs::Dir,
+    budget: Option<&'a crate::object_api::DeleteRecoveryWorkBudget>,
+) -> impl Iterator<Item = std::io::Result<rustix::fs::DirEntry>> + 'a {
+    let mut finished = false;
+    std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        if let Some(budget) = budget
+            && let Err(error) = budget.reserve(1)
+        {
+            finished = true;
+            return Some(Err(error.into()));
+        }
+        loop {
+            match dir.next() {
+                Some(Ok(entry)) if matches!(entry.file_name().to_bytes(), b"." | b"..") => continue,
+                Some(entry) => return Some(entry.map_err(std::io::Error::from)),
+                None => {
+                    finished = true;
+                    return None;
+                }
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn regular_bytes_at(dir: &std::fs::File, name: &str, max_len: Option<u64>) -> Result<Option<Vec<u8>>> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use std::io::Read as _;
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode).is_file()
+                && max_len.is_none_or(|limit| u64::try_from(stat.st_size).is_ok_and(|len| len <= limit)) =>
+        {
+            let file = match openat(
+                dir,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(rustix::io::Errno::LOOP) => return Err(DiskError::FileCorrupt),
+                Err(err) => return Err(to_file_error(err.into()).into()),
+            };
+            let meta = file.metadata().map_err(|err| DiskError::from(to_file_error(err)))?;
+            if !meta.is_file() || max_len.is_some_and(|limit| meta.len() > limit) {
+                return Err(DiskError::FileCorrupt);
+            }
+            let mut buf = Vec::new();
+            if let Some(limit) = max_len {
+                file.take(limit.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|err| DiskError::from(to_file_error(err)))?;
+                if (buf.len() as u64) > limit {
+                    return Err(DiskError::FileCorrupt);
+                }
+            } else {
+                let mut file = file;
+                file.read_to_end(&mut buf)
+                    .map_err(|err| DiskError::from(to_file_error(err)))?;
+            }
+            Ok(Some(buf))
+        }
+        Ok(_) => Err(DiskError::FileCorrupt),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(err) => Err(to_file_error(err.into()).into()),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn live_write_backup_at(root: &Path, transaction: Uuid) -> Result<bool> {
+    let root_fd = match open_dir_fd(root) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => return Err(DiskError::FileCorrupt),
+        Err(err) => return Err(to_file_error(err).into()),
+    };
+    live_write_backup_in_dir(&root_fd, transaction)
+}
+
+#[cfg(target_os = "macos")]
+fn live_write_backup_in_dir(root_fd: &std::fs::File, transaction: Uuid) -> Result<bool> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let tx_name = transaction.to_string();
+    let rollback_fd = match openat(
+        root_fd,
+        tx_name.as_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Some(std::fs::File::from(fd)),
+        Err(rustix::io::Errno::NOENT) => None,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => return Err(DiskError::FileCorrupt),
+        Err(err) => return Err(to_file_error(err.into()).into()),
+    };
+    if let Some(rollback) = rollback_fd.as_ref() {
+        for name in [
+            PREPARED,
+            TARGET,
+            FINISHED,
+            DELETE_MARKER_ROLLBACK_FILE,
+            DELETE_QUORUM_COMMITTED_FILE,
+        ] {
+            if regular_file_exists_at(rollback, name)? {
+                return Ok(false);
+            }
+        }
+    }
+    for prefix in [
+        DELETE_DATA_DIR_MARKER_PREFIX,
+        RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
+        RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
+    ] {
+        let name = format!("{prefix}{transaction}");
+        if regular_file_exists_at(root_fd, &name)? {
+            return Ok(false);
+        }
+        if let Some(rollback) = rollback_fd.as_ref()
+            && regular_file_exists_at(rollback, &name)?
+        {
+            return Ok(false);
+        }
+    }
+    let Some(rollback_fd) = rollback_fd else {
+        return Ok(false);
+    };
+    let Some(current) = regular_bytes_at(root_fd, STORAGE_FORMAT_FILE, None)? else {
+        return Ok(false);
+    };
+    let Some(backup) = regular_bytes_at(&rollback_fd, STORAGE_FORMAT_FILE_BACKUP, None)? else {
+        return Ok(false);
+    };
+    if regular_bytes_at(&rollback_fd, crate::disk::OVERWRITE_ABORT_RECEIPT, Some(MAX_METADATA))?.is_some_and(|receipt| {
+        receipt.as_slice() == crate::disk::OverwriteRollbackProof::from_metadata(&current, &backup).receipt()
+    }) {
+        return Ok(true);
+    }
+    match (|| live_write_backup_matches(&FileMeta::load(&current)?, &FileMeta::load(&backup)?, transaction))() {
+        Err(DiskError::FileCorrupt) => Ok(false),
+        result => result,
+    }
+}
+
 /// A write/heal backup is not a delete transaction when the live metadata
 /// still owns its directory and retains every backed-up generation. Any delete
 /// evidence wins; uncertain backups remain discoverable and fail closed.
-fn live_write_backup(root: &Path, transaction: Uuid) -> Result<bool> {
+#[cfg(any(test, not(target_os = "macos")))]
+pub(super) fn live_write_backup(root: &Path, transaction: Uuid) -> Result<bool> {
     let rollback = root.join(transaction.to_string());
+    #[cfg(target_os = "macos")]
+    if rollback.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+        return live_write_backup_at(root, transaction);
+    }
     for name in [
         PREPARED,
         TARGET,
@@ -932,17 +1272,59 @@ fn complete_part_sources(live: &Path, staged: &Path, info: &FileInfo) -> Result<
     Ok(true)
 }
 
+#[cfg(target_os = "macos")]
+fn complete_part_sources_at(
+    root_fd: Option<&std::fs::File>,
+    rollback_fd: Option<&std::fs::File>,
+    dir_name: &str,
+    info: &FileInfo,
+) -> Result<bool> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    let layout = info.validate(ValidationMode::RequireErasure)?.ok_or(DiskError::FileCorrupt)?;
+    let live_fd = root_fd.and_then(|fd| open_macos_dir_component(fd, std::ffi::OsStr::new(dir_name)).ok());
+    let staged_fd = rollback_fd.and_then(|fd| open_macos_dir_component(fd, std::ffi::OsStr::new(dir_name)).ok());
+    let roots = [live_fd.as_ref(), staged_fd.as_ref()];
+    for part in &info.parts {
+        let expected = u64::try_from(layout.shard_file_size(part.size).ok_or(DiskError::FileCorrupt)?)
+            .map_err(|_| DiskError::FileCorrupt)?;
+        let name = format!("part.{}", part.number);
+        if !roots.iter().flatten().any(|dir| {
+            statat(*dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
+                FileType::from_raw_mode(st.st_mode).is_file() && u64::try_from(st.st_size).is_ok_and(|l| l >= expected)
+            })
+        }) {
+            return Ok(false);
+        }
+        if let Some(integrity) = &part.integrity {
+            let name = integrity.file_name();
+            let length = u64::try_from(integrity.index_size()?).map_err(|_| DiskError::FileCorrupt)?;
+            if !roots.iter().flatten().any(|dir| {
+                statat(*dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
+                    FileType::from_raw_mode(st.st_mode).is_file() && u64::try_from(st.st_size).ok() == Some(length)
+                })
+            }) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn verify_recovery_integrity_sources(
     live: &Path,
     staged: &Path,
     integrity: &rustfs_filemeta::shard_integrity::PartIntegrity,
     coding_index: usize,
     algorithm: HashAlgorithm,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] publication_root: &os::PublicationRoot,
     owner: Option<Arc<dyn Send + Sync>>,
 ) -> Result<()> {
     let lease = os::acquire_namespace_mutation_lease_with_owner(live, owner).await;
     let roots = [live.to_path_buf(), staged.to_path_buf()];
     let integrity = integrity.clone();
+    #[cfg(target_os = "macos")]
+    let publication_root = publication_root.clone();
     os::run_blocking_namespace_operation(lease, move || {
         Ok((|| {
             integrity.validate()?;
@@ -967,15 +1349,38 @@ async fn verify_recovery_integrity_sources(
             let expected = u64::try_from(integrity.index_size()?).map_err(|_| DiskError::FileCorrupt)?;
             let header = integrity.index_header();
             let mut checked = false;
-            for root in &roots {
-                let path = root.join(integrity.file_name());
-                match std::fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.is_file() && metadata.len() == expected => {}
-                    Ok(_) => return Err(DiskError::FileCorrupt),
-                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                    Err(err) => return Err(to_file_error(err).into()),
+            let open_exact = |root: &Path, child: &str, want_len: u64| -> Result<Option<std::fs::File>> {
+                let path = root.join(child);
+                #[cfg(target_os = "macos")]
+                if path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    match macos_rollback::stat_child(root, child, &publication_root) {
+                        Ok(Some((kind, len))) if kind.is_file() && len == want_len => {}
+                        Ok(Some(_)) => return Err(DiskError::FileCorrupt),
+                        Ok(None) => return Ok(None),
+                        Err(err) => return Err(macos_rollback::map_io_error(err)),
+                    }
+                    let file = macos_rollback::open_readonly_child(root, child, &publication_root)
+                        .map_err(macos_rollback::map_io_error)?;
+                    if !file.metadata().map_err(to_file_error)?.is_file() {
+                        return Err(DiskError::FileCorrupt);
+                    }
+                    return Ok(Some(file));
                 }
-                let mut file = std::fs::File::open(path).map_err(to_file_error)?;
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_file() && metadata.len() == want_len => {
+                        Ok(Some(std::fs::File::open(path).map_err(to_file_error)?))
+                    }
+                    Ok(_) => Err(DiskError::FileCorrupt),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(to_file_error(err).into()),
+                }
+            };
+            let integrity_name = integrity.file_name();
+            let part_name = format!("part.{}", integrity.number);
+            for root in &roots {
+                let Some(mut file) = open_exact(root, &integrity_name, expected)? else {
+                    continue;
+                };
                 let mut actual = [0u8; rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE];
                 std::io::Read::read_exact(&mut file, &mut actual).map_err(to_file_error)?;
                 if actual != header {
@@ -986,14 +1391,8 @@ async fn verify_recovery_integrity_sources(
                 // against the declared proof, independently of its location.
                 let mut shards = Vec::new();
                 for root in &roots {
-                    let path = root.join(format!("part.{}", integrity.number));
-                    match std::fs::symlink_metadata(&path) {
-                        Ok(metadata) if metadata.is_file() && metadata.len() == encoded_size => {
-                            shards.push(std::fs::File::open(path).map_err(to_file_error)?);
-                        }
-                        Ok(_) => return Err(DiskError::FileCorrupt),
-                        Err(err) if err.kind() == ErrorKind::NotFound => {}
-                        Err(err) => return Err(to_file_error(err).into()),
+                    if let Some(shard_file) = open_exact(root, &part_name, encoded_size)? {
+                        shards.push(shard_file);
                     }
                 }
                 if shards.is_empty() {
@@ -1093,6 +1492,151 @@ pub(super) fn recovery_entries(
     })
 }
 
+#[cfg(target_os = "macos")]
+fn explicit_delete_plan_bounded_macos(
+    root: &Path,
+    transaction: Uuid,
+    original: Option<&FileMeta>,
+    referenced: &HashSet<Uuid>,
+    budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+) -> Result<Option<ExplicitDeletePlan>> {
+    use rustix::fs::{AtFlags, Dir, FileType, statat};
+
+    let tx_name = transaction.to_string();
+    let rollback = root.join(&tx_name);
+    let marker_names = [
+        DELETE_DATA_DIR_MARKER_PREFIX,
+        RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
+        RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
+    ]
+    .map(|prefix| format!("{prefix}{transaction}"));
+    let root_fd = open_object_root_fd(root)?;
+    let rollback_fd = match root_fd.as_ref() {
+        Some(fd) => match open_macos_dir_component(fd, std::ffi::OsStr::new(&tx_name)) {
+            Ok(dir) => Some(dir),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(to_file_error(err).into()),
+        },
+        None => None,
+    };
+    let mut data_dirs = Vec::new();
+    let mut proof_files = Vec::new();
+    let mut candidates = Vec::new();
+    let entry_kind = |dir_fd: &std::fs::File, entry: &rustix::fs::DirEntry| -> Result<FileType> {
+        match entry.file_type() {
+            FileType::Unknown => match statat(dir_fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => Ok(FileType::from_raw_mode(st.st_mode)),
+                Err(err) => Err(to_file_error(err.into()).into()),
+            },
+            kind => Ok(kind),
+        }
+    };
+    if let Some(ref rb_fd) = rollback_fd {
+        let entries = Dir::new(rb_fd.try_clone().map_err(to_file_error)?).map_err(|e| to_file_error(e.into()))?;
+        for entry in recovery_entries_at(entries, budget) {
+            let entry = entry.map_err(to_file_error)?;
+            let kind = entry_kind(rb_fd, &entry)?;
+            let name = entry.file_name().to_str().map_err(|_| DiskError::FileCorrupt)?.to_owned();
+            if kind.is_dir() && canonical_uuid(&name).is_some_and(|id| referenced.contains(&id)) {
+                candidates.push(rollback.join(name));
+            } else if kind.is_file()
+                && [
+                    STORAGE_FORMAT_FILE_BACKUP,
+                    DELETE_MARKER_ROLLBACK_FILE,
+                    DELETE_QUORUM_COMMITTED_FILE,
+                    PREPARED,
+                    TARGET,
+                    FINISHED,
+                ]
+                .contains(&name.as_str())
+            {
+                proof_files.push(rollback.join(name));
+            } else if kind.is_file()
+                && (marker_names.contains(&name) || (delete_recovery_part_file(&name) && referenced.contains(&transaction)))
+            {
+                candidates.push(rollback.clone());
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+    if let Some(ref r_fd) = root_fd {
+        let entries = Dir::new(r_fd.try_clone().map_err(to_file_error)?).map_err(|e| to_file_error(e.into()))?;
+        for entry in recovery_entries_at(entries, budget) {
+            let entry = entry.map_err(to_file_error)?;
+            let name = entry.file_name().to_str().map_err(|_| DiskError::FileCorrupt)?.to_owned();
+            let Some(id) = canonical_uuid(&name).filter(|id| !id.is_nil()) else {
+                continue;
+            };
+            if !entry_kind(r_fd, &entry)?.is_dir() {
+                continue;
+            }
+            let child_fd = match open_macos_dir_component(r_fd, std::ffi::OsStr::new(&name)) {
+                Ok(fd) => Some(fd),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(err) => return Err(to_file_error(err).into()),
+            };
+            let own_marker = child_fd.as_ref().is_some_and(|fd| {
+                marker_names.iter().any(|marker| {
+                    statat(fd, marker.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode).is_file())
+                })
+            });
+            if referenced.contains(&id) || own_marker {
+                candidates.push(root.join(name));
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    for dir in candidates {
+        let Some(ref r_fd) = root_fd else {
+            return Err(DiskError::FileNotFound);
+        };
+        let relative = dir.strip_prefix(root).map_err(|_| DiskError::InvalidPath)?;
+        let mut current: Option<std::fs::File> = None;
+        for component in relative.components() {
+            let std::path::Component::Normal(part) = component else {
+                return Err(DiskError::InvalidPath);
+            };
+            let parent = current.as_ref().unwrap_or(r_fd);
+            current = Some(open_macos_dir_component(parent, part).map_err(to_file_error)?);
+        }
+        let dir_fd = current.ok_or(DiskError::InvalidPath)?;
+        let mut has_parts = false;
+        let entries = Dir::new(dir_fd.try_clone().map_err(to_file_error)?).map_err(|e| to_file_error(e.into()))?;
+        for entry in recovery_entries_at(entries, budget) {
+            let entry = entry.map_err(to_file_error)?;
+            if !entry_kind(&dir_fd, &entry)?.is_file() {
+                return Ok(None);
+            }
+            let name = entry.file_name().to_str().map_err(|_| DiskError::FileCorrupt)?.to_owned();
+            if delete_recovery_part_file(&name) {
+                has_parts = true;
+            } else if !(marker_names.contains(&name)
+                || (dir == rollback
+                    && [
+                        STORAGE_FORMAT_FILE_BACKUP,
+                        DELETE_MARKER_ROLLBACK_FILE,
+                        DELETE_QUORUM_COMMITTED_FILE,
+                        PREPARED,
+                        TARGET,
+                        FINISHED,
+                    ]
+                    .contains(&name.as_str())))
+            {
+                return Ok(None);
+            }
+        }
+        if has_parts && original.is_none() {
+            return Ok(None);
+        }
+        data_dirs.push(dir);
+    }
+    data_dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    Ok(Some(ExplicitDeletePlan { data_dirs, proof_files }))
+}
+
 fn explicit_delete_plan_bounded(
     root: &Path,
     transaction: Uuid,
@@ -1105,6 +1649,10 @@ fn explicit_delete_plan_bounded(
         return Ok(None);
     };
     let rollback = root.join(transaction.to_string());
+    #[cfg(target_os = "macos")]
+    if rollback.as_os_str().len() + 128 > os::MACOS_PATH_LIMIT {
+        return explicit_delete_plan_bounded_macos(root, transaction, original, &referenced, budget);
+    }
     let marker_names = [
         DELETE_DATA_DIR_MARKER_PREFIX,
         RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
@@ -1283,17 +1831,74 @@ fn inspection_with_discard_projection(
     mut projection: Option<&mut LegacyDiscardProjection>,
 ) -> Result<(DeleteRecoveryInspection, bool)> {
     let rollback = root.join(transaction.to_string());
-    let before = regular_metadata_bytes(&rollback.join(STORAGE_FORMAT_FILE_BACKUP))?;
-    let prepared = regular_bytes(&rollback.join(PREPARED))?;
-    let target = regular_metadata_bytes(&rollback.join(TARGET))?;
-    let receipt_bytes = regular_bytes(&rollback.join(DELETE_QUORUM_COMMITTED_FILE))?;
+    #[cfg(target_os = "macos")]
+    let (use_fd_relative, macos_root_fd, macos_rollback_fd) = if rollback.as_os_str().len() + 128 > os::MACOS_PATH_LIMIT {
+        let root_fd = open_object_root_fd(root)?;
+        let tx_name = transaction.to_string();
+        let rollback_fd = match root_fd.as_ref() {
+            Some(fd) => match open_macos_dir_component(fd, std::ffi::OsStr::new(&tx_name)) {
+                Ok(dir) => Some(dir),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(err) => return Err(to_file_error(err).into()),
+            },
+            None => None,
+        };
+        (true, root_fd, rollback_fd)
+    } else {
+        (false, None, None)
+    };
+    #[cfg(target_os = "macos")]
+    let (before, prepared, target, receipt_bytes, finished_marker) = if use_fd_relative {
+        let before = macos_rollback_fd
+            .as_ref()
+            .map(|fd| regular_bytes_at(fd, STORAGE_FORMAT_FILE_BACKUP, None))
+            .transpose()?
+            .flatten();
+        let prepared = macos_rollback_fd
+            .as_ref()
+            .map(|fd| regular_bytes_at(fd, PREPARED, Some(MAX_METADATA)))
+            .transpose()?
+            .flatten();
+        let target = macos_rollback_fd
+            .as_ref()
+            .map(|fd| regular_bytes_at(fd, TARGET, None))
+            .transpose()?
+            .flatten();
+        let receipt_bytes = macos_rollback_fd
+            .as_ref()
+            .map(|fd| regular_bytes_at(fd, DELETE_QUORUM_COMMITTED_FILE, Some(MAX_METADATA)))
+            .transpose()?
+            .flatten();
+        let finished_marker = macos_rollback_fd
+            .as_ref()
+            .map(|fd| regular_marker_at(fd, FINISHED))
+            .transpose()?
+            .unwrap_or(false);
+        (before, prepared, target, receipt_bytes, finished_marker)
+    } else {
+        (
+            regular_metadata_bytes(&rollback.join(STORAGE_FORMAT_FILE_BACKUP))?,
+            regular_bytes(&rollback.join(PREPARED))?,
+            regular_metadata_bytes(&rollback.join(TARGET))?,
+            regular_bytes(&rollback.join(DELETE_QUORUM_COMMITTED_FILE))?,
+            regular_marker(&rollback.join(FINISHED))?,
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (before, prepared, target, receipt_bytes, finished_marker) = (
+        regular_metadata_bytes(&rollback.join(STORAGE_FORMAT_FILE_BACKUP))?,
+        regular_bytes(&rollback.join(PREPARED))?,
+        regular_metadata_bytes(&rollback.join(TARGET))?,
+        regular_bytes(&rollback.join(DELETE_QUORUM_COMMITTED_FILE))?,
+        regular_marker(&rollback.join(FINISHED))?,
+    );
     let receipt: Option<CommitReceipt> = receipt_bytes
         .as_deref()
         .filter(|bytes| !bytes.is_empty())
         .map(parse_commit_receipt)
         .transpose()?;
     let committed = receipt.is_some();
-    let finished = regular_marker(&rollback.join(FINISHED))? || receipt.as_ref().is_some_and(|receipt| receipt.finished);
+    let finished = finished_marker || receipt.as_ref().is_some_and(|receipt| receipt.finished);
     let journal: Option<DeleteRecoveryJournal> = prepared
         .as_deref()
         .map(serde_json::from_slice)
@@ -1320,6 +1925,38 @@ fn inspection_with_discard_projection(
     // replace that directory. Older releases nevertheless left a journal.
     // Only this bound, originally absent generation may treat it as absence.
     let current_path = root.join(STORAGE_FORMAT_FILE);
+    #[cfg(target_os = "macos")]
+    let current = if use_fd_relative {
+        use rustix::fs::{AtFlags, FileType, statat};
+        let current_is_dir = macos_root_fd.as_ref().is_some_and(|fd| {
+            statat(fd, STORAGE_FORMAT_FILE, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|st| FileType::from_raw_mode(st.st_mode).is_dir())
+        });
+        if !committed
+            && before.is_none()
+            && (journal.as_ref().is_some_and(missing_marker_preserves_child_prefix)
+                || (journal.is_none() && target.is_none() && receipt_bytes.is_none()))
+            && current_is_dir
+        {
+            None
+        } else {
+            macos_root_fd
+                .as_ref()
+                .map(|fd| regular_bytes_at(fd, STORAGE_FORMAT_FILE, None))
+                .transpose()?
+                .flatten()
+        }
+    } else if !committed
+        && before.is_none()
+        && (journal.as_ref().is_some_and(missing_marker_preserves_child_prefix)
+            || (journal.is_none() && target.is_none() && receipt_bytes.is_none()))
+        && std::fs::symlink_metadata(&current_path).is_ok_and(|metadata| metadata.is_dir())
+    {
+        None
+    } else {
+        regular_metadata_bytes(&current_path)?
+    };
+    #[cfg(not(target_os = "macos"))]
     let current = if !committed
         && before.is_none()
         && (journal.as_ref().is_some_and(missing_marker_preserves_child_prefix)
@@ -1399,10 +2036,126 @@ fn inspection_with_discard_projection(
     let mut has_other_uuid_dir = false;
     let mut has_staged_dir = false;
     let mut descriptions = Vec::new();
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => Some(entries),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(to_file_error(err).into()),
+    #[cfg(target_os = "macos")]
+    let scanned_macos = if use_fd_relative {
+        use rustix::fs::{AtFlags, Dir, FileType, statat};
+        if let Some(ref root_fd) = macos_root_fd {
+            let entries = Dir::new(root_fd.try_clone().map_err(to_file_error)?).map_err(|e| to_file_error(e.into()))?;
+            for entry in recovery_entries_at(entries, budget) {
+                let entry = entry.map_err(to_file_error)?;
+                let raw_name = entry.file_name();
+                let st = statat(root_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| to_file_error(e.into()))?;
+                let kind = FileType::from_raw_mode(st.st_mode);
+                if !kind.is_file() && !kind.is_dir() {
+                    return Err(DiskError::InvalidPath);
+                }
+                let name = raw_name.to_str().map_err(|_| DiskError::FileCorrupt)?.to_owned();
+                let id = if kind.is_dir() {
+                    let Some(id) = canonical_uuid(&name) else { continue };
+                    Some(id)
+                } else {
+                    None
+                };
+                let is_transaction = id == Some(transaction);
+                let child_dir_fd = if id.is_some() {
+                    Some(open_macos_dir_component(root_fd, std::ffi::OsStr::new(&name)).map_err(to_file_error)?)
+                } else {
+                    None
+                };
+                if id.is_some_and(|id| !is_transaction && !data_dirs.contains_key(&id))
+                    && let Some(ref child_fd) = child_dir_fd
+                    && regular_file_exists_at(child_fd, STORAGE_FORMAT_FILE)?
+                {
+                    let mut marked = false;
+                    for marker in &marker_names {
+                        marked |= regular_marker_at(child_fd, marker)?;
+                    }
+                    if !marked {
+                        continue;
+                    }
+                }
+                descriptions.push((name.clone(), kind.is_dir(), u64::try_from(st.st_size).unwrap_or(0)));
+                if id.is_none_or(|id| id.is_nil()) {
+                    continue;
+                }
+                has_other_uuid_dir |= !is_transaction;
+                let child_fd = child_dir_fd.as_ref().ok_or(DiskError::InvalidPath)?;
+                let child_entries =
+                    Dir::new(child_fd.try_clone().map_err(to_file_error)?).map_err(|e| to_file_error(e.into()))?;
+                for child in recovery_entries_at(child_entries, budget) {
+                    let child = child.map_err(to_file_error)?;
+                    let child_raw = child.file_name();
+                    let child_st = statat(child_fd, child_raw, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| to_file_error(e.into()))?;
+                    let kind = FileType::from_raw_mode(child_st.st_mode);
+                    if !kind.is_dir() && !kind.is_file() {
+                        return Err(DiskError::InvalidPath);
+                    }
+                    let child_name = child_raw.to_str().map_err(|_| DiskError::FileCorrupt)?.to_owned();
+                    descriptions.push((
+                        format!("{name}/{child_name}"),
+                        kind.is_dir(),
+                        u64::try_from(child_st.st_size).unwrap_or(0),
+                    ));
+                    any_marker = any_marker || (kind.is_file() && marker_names.contains(&child_name));
+                    if !is_transaction {
+                        continue;
+                    }
+                    if kind.is_dir() {
+                        let owner = canonical_uuid(&child_name).and_then(|id| data_dirs.get(&id));
+                        if !matches!(owner, Some(RecoveryDataDirectory::Journal | RecoveryDataDirectory::Original)) {
+                            return Err(DiskError::FileCorrupt);
+                        }
+                        has_staged_dir = true;
+                        let staged_fd =
+                            open_macos_dir_component(child_fd, std::ffi::OsStr::new(&child_name)).map_err(to_file_error)?;
+                        let staged_entries =
+                            Dir::new(staged_fd.try_clone().map_err(to_file_error)?).map_err(|e| to_file_error(e.into()))?;
+                        for file in recovery_entries_at(staged_entries, budget) {
+                            let file = file.map_err(to_file_error)?;
+                            let file_raw = file.file_name();
+                            let file_st =
+                                statat(&staged_fd, file_raw, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| to_file_error(e.into()))?;
+                            let kind = FileType::from_raw_mode(file_st.st_mode);
+                            let file_name = file_raw.to_str().map_err(|_| DiskError::FileCorrupt)?.to_owned();
+                            if !kind.is_file() || (!delete_recovery_part_file(&file_name) && !marker_names.contains(&file_name)) {
+                                return Err(DiskError::FileCorrupt);
+                            }
+                            descriptions.push((
+                                format!("{name}/{child_name}/{file_name}"),
+                                false,
+                                u64::try_from(file_st.st_size).unwrap_or(0),
+                            ));
+                        }
+                    } else if !([
+                        PREPARED,
+                        TARGET,
+                        FINISHED,
+                        STORAGE_FORMAT_FILE_BACKUP,
+                        DELETE_MARKER_ROLLBACK_FILE,
+                        DELETE_QUORUM_COMMITTED_FILE,
+                    ]
+                    .contains(&child_name.as_str())
+                        || (journal.is_none() && is_metadata_less_data_dir_entry(&child_name)))
+                    {
+                        return Err(DiskError::FileCorrupt);
+                    }
+                }
+            }
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "macos"))]
+    let scanned_macos = false;
+    let entries = if scanned_macos {
+        None
+    } else {
+        match std::fs::read_dir(root) {
+            Ok(entries) => Some(entries),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(to_file_error(err).into()),
+        }
     };
     if let Some(entries) = entries {
         for entry in recovery_entries(entries, budget) {
@@ -1540,7 +2293,15 @@ fn inspection_with_discard_projection(
                 };
                 let mut dir_buffer = Uuid::encode_buffer();
                 let dir: &str = data_dir.hyphenated().encode_lower(&mut dir_buffer);
-                rollback_data_complete &= complete_part_sources(&root.join(dir), &rollback.join(dir), &info)?;
+                #[cfg(target_os = "macos")]
+                let complete = if use_fd_relative {
+                    complete_part_sources_at(macos_root_fd.as_ref(), macos_rollback_fd.as_ref(), dir, &info)?
+                } else {
+                    complete_part_sources(&root.join(dir), &rollback.join(dir), &info)?
+                };
+                #[cfg(not(target_os = "macos"))]
+                let complete = complete_part_sources(&root.join(dir), &rollback.join(dir), &info)?;
+                rollback_data_complete &= complete;
             }
         }
         commit_data_safe = current_digest == journal.original_digest || current_digest == journal.target_digest;
@@ -1562,9 +2323,21 @@ fn inspection_with_discard_projection(
     }
     // In-place shard repair leaves a backup in the live data directory.
     // Preserve it without interpreting it as an unfinished delete.
+    #[cfg(target_os = "macos")]
+    let has_delete_marker_rollback = if use_fd_relative {
+        macos_rollback_fd
+            .as_ref()
+            .map(|fd| regular_marker_at(fd, DELETE_MARKER_ROLLBACK_FILE))
+            .transpose()?
+            .unwrap_or(false)
+    } else {
+        regular_marker(&rollback.join(DELETE_MARKER_ROLLBACK_FILE))?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let has_delete_marker_rollback = regular_marker(&rollback.join(DELETE_MARKER_ROLLBACK_FILE))?;
     let no_delete_evidence = journal.is_none()
         && !any_marker
-        && !regular_marker(&rollback.join(DELETE_MARKER_ROLLBACK_FILE))?
+        && !has_delete_marker_rollback
         && prepared.is_none()
         && target.is_none()
         && receipt_bytes.is_none()
@@ -1981,6 +2754,176 @@ fn rmdir_child_dir(_dir_fd: Option<&std::fs::File>, _child_name: &str, fallback_
     std::fs::remove_dir(fallback_path)
 }
 
+enum ChildEntryKind {
+    Directory,
+    Symlink,
+    Other,
+}
+
+fn stat_child_entry_kind(
+    parent_fd: Option<&std::fs::File>,
+    child_name: &str,
+    fallback_path: &Path,
+) -> std::io::Result<Option<ChildEntryKind>> {
+    #[cfg(unix)]
+    if let Some(dir_fd) = parent_fd {
+        use rustix::fs::{AtFlags, FileType, statat};
+        return match statat(dir_fd, child_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some(match FileType::from_raw_mode(st.st_mode) {
+                FileType::Directory => ChildEntryKind::Directory,
+                FileType::Symlink => ChildEntryKind::Symlink,
+                _ => ChildEntryKind::Other,
+            })),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(err) => Err(err.into()),
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = (parent_fd, child_name);
+    match std::fs::symlink_metadata(fallback_path) {
+        Ok(meta) => Ok(Some(if meta.file_type().is_dir() {
+            ChildEntryKind::Directory
+        } else if meta.file_type().is_symlink() {
+            ChildEntryKind::Symlink
+        } else {
+            ChildEntryKind::Other
+        })),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn child_dir_has_entry(
+    parent_fd: Option<&std::fs::File>,
+    child_dir_name: &str,
+    entry_name: &str,
+    fallback_dir: &Path,
+) -> Result<bool> {
+    #[cfg(unix)]
+    if let Some(dir_fd) = parent_fd {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+        use rustix::io::Errno;
+        let child_fd = match openat(
+            dir_fd,
+            child_dir_name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(Errno::NOENT) => return Ok(false),
+            Err(Errno::LOOP) => return Err(DiskError::InvalidPath),
+            Err(Errno::NOTDIR) => {
+                return match statat(dir_fd, child_dir_name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => Err(DiskError::InvalidPath),
+                    Ok(_) | Err(Errno::NOENT) => Ok(false),
+                    Err(err) => Err(to_file_error(err.into()).into()),
+                };
+            }
+            Err(err) => return Err(to_file_error(err.into()).into()),
+        };
+        return match statat(&child_fd, entry_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(err) => Err(to_file_error(err.into()).into()),
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = (parent_fd, child_dir_name);
+    match std::fs::symlink_metadata(fallback_dir.join(entry_name)) {
+        Ok(_) => Ok(true),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+        Err(err) => Err(to_file_error(err).into()),
+    }
+}
+
+#[cfg(unix)]
+fn remove_dir_contents_at_fd(dir_fd: &std::fs::File) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+    use rustix::io::Errno;
+    use std::ffi::CString;
+
+    let mut entries = Dir::new(dir_fd.try_clone()?).map_err(std::io::Error::from)?;
+    let mut children = Vec::new();
+    for entry in &mut entries {
+        let entry = entry.map_err(std::io::Error::from)?;
+        let raw_name = entry.file_name();
+        if matches!(raw_name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            FileType::Unknown => match statat(dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => FileType::from_raw_mode(st.st_mode),
+                Err(Errno::NOENT) => continue,
+                Err(err) => return Err(err.into()),
+            },
+            kind => kind,
+        };
+        children.push((CString::from(raw_name), kind));
+    }
+    drop(entries);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for (name, kind) in children {
+        if kind == FileType::Directory {
+            match openat(dir_fd, name.as_c_str(), flags, Mode::empty()) {
+                Ok(child_fd) => {
+                    let child = std::fs::File::from(child_fd);
+                    remove_dir_contents_at_fd(&child)?;
+                    drop(child);
+                    match unlinkat(dir_fd, name.as_c_str(), AtFlags::REMOVEDIR) {
+                        Ok(()) | Err(Errno::NOENT) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            match unlinkat(dir_fd, name.as_c_str(), AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_child_dir_all_if_exists(
+    parent_fd: Option<&std::fs::File>,
+    child_name: &str,
+    fallback_path: &Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(dir_fd) = parent_fd {
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+        use rustix::io::Errno;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        return match openat(dir_fd, child_name, flags, Mode::empty()) {
+            Ok(child_fd) => {
+                let child = std::fs::File::from(child_fd);
+                remove_dir_contents_at_fd(&child)?;
+                drop(child);
+                match unlinkat(dir_fd, child_name, AtFlags::REMOVEDIR) {
+                    Ok(()) | Err(Errno::NOENT) => Ok(()),
+                    Err(err) => Err(err.into()),
+                }
+            }
+            Err(Errno::NOENT) => Ok(()),
+            Err(Errno::NOTDIR | Errno::LOOP) => match unlinkat(dir_fd, child_name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(err) => Err(err.into()),
+            },
+            Err(err) => Err(err.into()),
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = (parent_fd, child_name);
+    match std::fs::remove_dir_all(fallback_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 const PREPARED_DELETE_RECEIPTS_PER_SHARD: usize = 64;
 
 static PREPARED_DELETE_RECEIPTS: std::sync::LazyLock<os::ShardedPathCache<PreparedDeleteReceiptEntry>> =
@@ -2068,7 +3011,7 @@ fn stat_dirent_type_at(dir_fd: &std::fs::File, name: &std::ffi::CStr) -> Result<
     Ok(FileType::from_raw_mode(st.st_mode))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 std::thread_local! {
     static FORCE_RAW_DIR_DT_UNKNOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2132,13 +3075,49 @@ fn scan_delete_object_dir_entries(
             old_data_dir_exists = true;
         }
         let dir_path = file_path.join(name_str);
-        let prepared = regular_bytes(&dir_path.join(PREPARED))?;
-        let receipt = regular_bytes(&dir_path.join(DELETE_QUORUM_COMMITTED_FILE))?;
+        #[cfg(target_os = "macos")]
+        let (prepared, receipt, has_backup) = if dir_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+            let root_fd = open_object_root_fd(file_path)?;
+            let child_fd = match root_fd.as_ref() {
+                Some(fd) => match open_macos_dir_component(fd, std::ffi::OsStr::new(name_str)) {
+                    Ok(dir) => Some(dir),
+                    Err(err) if err.kind() == ErrorKind::NotFound => None,
+                    Err(err) => return Err(to_file_error(err).into()),
+                },
+                None => None,
+            };
+            let prepared = child_fd
+                .as_ref()
+                .map(|fd| regular_bytes_at(fd, PREPARED, Some(MAX_METADATA)))
+                .transpose()?
+                .flatten();
+            let receipt = child_fd
+                .as_ref()
+                .map(|fd| regular_bytes_at(fd, DELETE_QUORUM_COMMITTED_FILE, Some(MAX_METADATA)))
+                .transpose()?
+                .flatten();
+            let has_backup = child_fd.as_ref().is_some_and(|fd| {
+                rustix::fs::statat(fd, STORAGE_FORMAT_FILE_BACKUP, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok()
+            });
+            (prepared, receipt, has_backup)
+        } else {
+            (
+                regular_bytes(&dir_path.join(PREPARED))?,
+                regular_bytes(&dir_path.join(DELETE_QUORUM_COMMITTED_FILE))?,
+                dir_path.join(STORAGE_FORMAT_FILE_BACKUP).exists(),
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (prepared, receipt, has_backup) = (
+            regular_bytes(&dir_path.join(PREPARED))?,
+            regular_bytes(&dir_path.join(DELETE_QUORUM_COMMITTED_FILE))?,
+            dir_path.join(STORAGE_FORMAT_FILE_BACKUP).exists(),
+        );
         if sole_transaction && is_canonical_hyphenated && old_dir != Some(id) {
             let is_surviving_data_dir = original_versions.iter().any(|v| v.data_dir == Some(id))
                 && prepared.is_none()
                 && receipt.is_none()
-                && !dir_path.join(STORAGE_FORMAT_FILE_BACKUP).exists();
+                && !has_backup;
             if !is_surviving_data_dir {
                 sole_transaction = false;
             }
@@ -2323,8 +3302,41 @@ impl LocalDisk {
                     if !entry.file_type().map_err(to_file_error)?.is_dir() {
                         return Err(DiskError::InvalidPath);
                     }
-                    let prepared = regular_bytes(&entry.path().join(PREPARED))?;
-                    let receipt = regular_bytes(&entry.path().join(DELETE_QUORUM_COMMITTED_FILE))?;
+                    let entry_path = entry.path();
+                    #[cfg(target_os = "macos")]
+                    let (prepared, receipt) = if entry_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        let root_fd = open_object_root_fd(&root)?;
+                        let child_fd = match root_fd.as_ref() {
+                            Some(fd) => match open_macos_dir_component(fd, &entry.file_name()) {
+                                Ok(dir) => Some(dir),
+                                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                                Err(err) => return Err(to_file_error(err).into()),
+                            },
+                            None => None,
+                        };
+                        (
+                            child_fd
+                                .as_ref()
+                                .map(|fd| regular_bytes_at(fd, PREPARED, Some(MAX_METADATA)))
+                                .transpose()?
+                                .flatten(),
+                            child_fd
+                                .as_ref()
+                                .map(|fd| regular_bytes_at(fd, DELETE_QUORUM_COMMITTED_FILE, Some(MAX_METADATA)))
+                                .transpose()?
+                                .flatten(),
+                        )
+                    } else {
+                        (
+                            regular_bytes(&entry_path.join(PREPARED))?,
+                            regular_bytes(&entry_path.join(DELETE_QUORUM_COMMITTED_FILE))?,
+                        )
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let (prepared, receipt) = (
+                        regular_bytes(&entry_path.join(PREPARED))?,
+                        regular_bytes(&entry_path.join(DELETE_QUORUM_COMMITTED_FILE))?,
+                    );
                     let mut records = Vec::new();
                     if let Some(bytes) = prepared {
                         records
@@ -2752,6 +3764,50 @@ impl LocalDisk {
             .0)
     }
 
+    fn validate_transaction_child_path(&self, volume: &str, object: &str, root: &Path, transaction: Uuid) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let tx_name = transaction.to_string();
+            if root.join(&tx_name).as_os_str().len() > os::MACOS_PATH_LIMIT {
+                use rustix::fs::{AtFlags, FileType, statat};
+                let Some(root_fd) = open_object_root_fd(root)? else {
+                    return Ok(());
+                };
+                return match statat(&root_fd, tx_name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => Err(DiskError::InvalidPath),
+                    Ok(_) | Err(rustix::io::Errno::NOENT) => Ok(()),
+                    Err(err) => Err(to_file_error(err.into()).into()),
+                };
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = root;
+        self.io_get_object_path(volume, &format!("{object}/{transaction}"))?;
+        Ok(())
+    }
+
+    async fn read_delete_recovery_file(
+        &self,
+        volume: &str,
+        object: &str,
+        root: &Path,
+        transaction: Uuid,
+        file_name: &'static str,
+    ) -> Result<Bytes> {
+        #[cfg(target_os = "macos")]
+        {
+            let rollback = root.join(transaction.to_string());
+            let full = rollback.join(file_name);
+            if full.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                let (data, _) = read_file_all_macos_rollback(&rollback, file_name, &full, &self.publication_root).await?;
+                return Ok(data);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = root;
+        self.read_all(volume, &format!("{object}/{transaction}/{file_name}")).await
+    }
+
     async fn delete_recovery_inspect_owned_with_markers(
         &self,
         volume: &str,
@@ -2761,7 +3817,7 @@ impl LocalDisk {
         budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
     ) -> Result<(DeleteRecoveryInspection, bool)> {
         let root = self.io_get_object_path(volume, object)?;
-        self.io_get_object_path(volume, &format!("{object}/{transaction}"))?;
+        self.validate_transaction_child_path(volume, object, &root, transaction)?;
         let volume = volume.to_owned();
         let object = object.to_owned();
         let lease = os::acquire_namespace_observation_lease(&root, owner).await;
@@ -2835,26 +3891,80 @@ impl LocalDisk {
         .map_err(to_file_error)?;
         self.delete_recovery_barrier(volume, object, transaction, "PREACTIVATION")
             .await?;
-        match fs::symlink_metadata(&destination).await {
-            Ok(metadata) if metadata.is_dir() => {
-                // Proof GC may persist before its final rmdir. Only an empty
-                // leaf can be retired; nested prefixes and new evidence fail
-                // closed under the same namespace ownership as publication.
-                match os::remove_dir_with_owner(&destination, owner.clone()).await {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) if is_dir_not_empty_error(&err) => return Err(DiskError::OutdatedXLMeta),
-                    Err(err) => return Err(to_file_error(err).into()),
-                }
+        #[cfg(target_os = "macos")]
+        let long_destination = destination.as_os_str().len() > os::MACOS_PATH_LIMIT;
+        #[cfg(not(target_os = "macos"))]
+        let long_destination = false;
+        if long_destination {
+            #[cfg(target_os = "macos")]
+            {
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&destination, owner.clone()).await;
+                let dst_buf = destination.clone();
+                let pub_root = self.publication_root.clone();
+                os::run_blocking_namespace_operation(lease, move || {
+                    Ok(macos_rollback::remove_empty_dir_only(&dst_buf, &pub_root))
+                })
+                .await
+                .map_err(to_file_error)??;
             }
-            Ok(_) => return Err(DiskError::OutdatedXLMeta),
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(to_file_error(err).into()),
+        } else {
+            match fs::symlink_metadata(&destination).await {
+                Ok(metadata) if metadata.is_dir() => {
+                    // Proof GC may persist before its final rmdir. Only an empty
+                    // leaf can be retired; nested prefixes and new evidence fail
+                    // closed under the same namespace ownership as publication.
+                    match os::remove_dir_with_owner(&destination, owner.clone()).await {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) if is_dir_not_empty_error(&err) => return Err(DiskError::OutdatedXLMeta),
+                        Err(err) => return Err(to_file_error(err).into()),
+                    }
+                }
+                Ok(_) => return Err(DiskError::OutdatedXLMeta),
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(to_file_error(err).into()),
+            }
         }
         // The directory owner accompanies the blocking rename, so cancelling
         // its waiter cannot delete staged files while activation is running.
         let publication_owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((owner.clone(), staged.clone())));
-        if sync {
+        if long_destination {
+            #[cfg(target_os = "macos")]
+            {
+                let mut ancestors = Vec::new();
+                if sync && destination_was_absent {
+                    let mut path = root.as_path();
+                    while path != bucket {
+                        path = path.parent().ok_or(DiskError::InvalidPath)?;
+                        ancestors.push(path.to_path_buf());
+                    }
+                }
+                let source = staged.path().to_path_buf();
+                let publication_root = self.publication_root.clone();
+                let root_buf = root.clone();
+                let tx_name = transaction.to_string();
+                os::record_native_publication(&destination);
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&destination, publication_owner).await;
+                os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([destination.as_path()]);
+                    let guards = os::mkdir_all_below_existing_base_std(&root_buf, &bucket, &publication_root)?;
+                    let root_fd = guards
+                        .last()
+                        .ok_or_else(|| std::io::Error::other("missing object parent guard"))?;
+                    rustix::fs::renameat(rustix::fs::CWD, &source, root_fd, tx_name.as_str()).map_err(std::io::Error::from)?;
+                    if sync {
+                        let root_file = std::fs::File::from(std::os::fd::AsFd::as_fd(root_fd).try_clone_to_owned()?);
+                        os::fsync_directory_handle_std(&root_buf, Some(&root_file))?;
+                        for dir in ancestors {
+                            os::fsync_dir_std(&dir)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(macos_rollback::map_io_error)?;
+            }
+        } else if sync {
             // Rename and its directory syncs share one fsync-lane closure; the
             // one-worker foreground lane serves metadata reads. The pinned
             // parent is `root`; a new object also persists its ancestors.
@@ -3155,7 +4265,7 @@ impl LocalDisk {
         self.delete_residue_disk_id(Some(disk_id)).await?;
         let root = self.io_get_object_path(volume, object)?;
         for (transaction, _) in &requests {
-            self.io_get_object_path(volume, &format!("{object}/{transaction}"))?;
+            self.validate_transaction_child_path(volume, object, &root, *transaction)?;
         }
         let lease = os::acquire_namespace_observation_lease(&root, owner).await;
         let bucket = volume.to_owned();
@@ -3235,8 +4345,40 @@ impl LocalDisk {
         transaction: Uuid,
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<bool> {
-        let prepared = self.io_get_object_path(volume, &format!("{object}/{transaction}/{PREPARED}"))?;
-        if regular_bytes(&prepared)?.is_none() {
+        let root = self.io_get_object_path(volume, object)?;
+        self.validate_transaction_child_path(volume, object, &root, transaction)?;
+        #[cfg(target_os = "macos")]
+        let has_prepared = {
+            let prepared = root.join(transaction.to_string()).join(PREPARED);
+            if prepared.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                use rustix::fs::{AtFlags, FileType, statat};
+                let Some(root_fd) = open_object_root_fd(&root)? else {
+                    return Ok(false);
+                };
+                let tx_name = transaction.to_string();
+                let tx_fd = match open_macos_dir_component(&root_fd, std::ffi::OsStr::new(&tx_name)) {
+                    Ok(fd) => fd,
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+                    Err(err) => return Err(to_file_error(err).into()),
+                };
+                if matches!(
+                    statat(&tx_fd, PREPARED, AtFlags::SYMLINK_NOFOLLOW),
+                    Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+                ) {
+                    return Err(DiskError::InvalidPath);
+                }
+                regular_bytes_at(&tx_fd, PREPARED, Some(MAX_METADATA))?.is_some()
+            } else {
+                self.io_get_object_path(volume, &format!("{object}/{transaction}/{PREPARED}"))?;
+                regular_bytes(&prepared)?.is_some()
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let has_prepared = {
+            let prepared = self.io_get_object_path(volume, &format!("{object}/{transaction}/{PREPARED}"))?;
+            regular_bytes(&prepared)?.is_some()
+        };
+        if !has_prepared {
             return Ok(false);
         }
         let state = self
@@ -3519,11 +4661,58 @@ impl LocalDisk {
                 let lease = os::acquire_namespace_mutation_lease_with_owner(&root, owner.clone()).await;
                 let sync = effective_durability(volume).syncs_recovery_protocol_state();
                 let current_path = root.join(STORAGE_FORMAT_FILE);
+                #[cfg(target_os = "macos")]
+                let publication_root = self.publication_root.clone();
                 // Only the backup is removed. The replaced generation's parts
                 // become a plain orphan data directory, which the set reclaims
                 // once no drive's metadata references it.
                 os::run_blocking_namespace_operation_with_sync(lease, true, move || {
                     Ok((|| {
+                        #[cfg(target_os = "macos")]
+                        if rollback.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                            use rustix::fs::{AtFlags, unlinkat};
+                            let (object_fd, rollback_fd) = macos_rollback::open_parent(&rollback, publication_root.path())
+                                .map_err(macos_rollback::map_io_error)?;
+                            let current = regular_bytes_at(&object_fd, STORAGE_FORMAT_FILE, None)?
+                                .as_deref()
+                                .map(FileMeta::load)
+                                .transpose()?;
+                            let backup = regular_bytes_at(&rollback_fd, STORAGE_FORMAT_FILE_BACKUP, None)?
+                                .as_deref()
+                                .map(FileMeta::load)
+                                .transpose()?;
+                            let (Some(current), Some(backup)) = (current, backup) else {
+                                return Err(DiskError::FileCorrupt);
+                            };
+                            if !superseded_write_backup_matches(&current, &backup, transaction)? {
+                                return Err(DiskError::FileCorrupt);
+                            }
+                            let backup_path = rollback.join(STORAGE_FORMAT_FILE_BACKUP);
+                            let _listing_ticket =
+                                dir_listing_cache::DirMutationTicket::begin([backup_path.as_path(), rollback.as_path()]);
+                            unlinkat(&rollback_fd, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty())
+                                .map_err(|e| to_file_error(e.into()))?;
+                            let tx_name = transaction.to_string();
+                            let removed_dir = match unlinkat(&object_fd, tx_name.as_str(), AtFlags::REMOVEDIR) {
+                                Ok(()) => true,
+                                Err(err) if is_benign_object_rmdir_error(&err.into()) => false,
+                                Err(err) => return Err(to_file_error(err.into()).into()),
+                            };
+                            if sync {
+                                if !removed_dir {
+                                    match os::fsync_directory_handle_std(&rollback, Some(&rollback_fd)) {
+                                        Ok(()) => {}
+                                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                                        Err(err) => return Err(to_file_error(err).into()),
+                                    }
+                                }
+                                if let Some(parent) = rollback.parent() {
+                                    os::fsync_directory_handle_std(parent, Some(&object_fd)).map_err(to_file_error)?;
+                                }
+                            }
+                            drop(rollback_fd);
+                            return Ok(());
+                        }
                         let backup_path = rollback.join(STORAGE_FORMAT_FILE_BACKUP);
                         let load = |path: &Path| -> Result<Option<FileMeta>> {
                             Ok(regular_metadata_bytes(path)?.as_deref().map(FileMeta::load).transpose()?)
@@ -3565,11 +4754,29 @@ impl LocalDisk {
             // path.
             let plan = os::run_blocking_namespace_operation_with_sync(lease, true, move || {
                 Ok((|| {
-                    let before =
-                        regular_metadata_bytes(&plan_root.join(transaction.to_string()).join(STORAGE_FORMAT_FILE_BACKUP))?
-                            .as_deref()
-                            .map(FileMeta::load)
-                            .transpose()?;
+                    let plan_rollback = plan_root.join(transaction.to_string());
+                    #[cfg(target_os = "macos")]
+                    let before_bytes = if plan_rollback.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        let root_fd = open_object_root_fd(&plan_root)?;
+                        let rb_fd = match root_fd.as_ref() {
+                            Some(fd) => match open_macos_dir_component(fd, std::ffi::OsStr::new(&transaction.to_string())) {
+                                Ok(dir) => Some(dir),
+                                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                                Err(err) => return Err(to_file_error(err).into()),
+                            },
+                            None => None,
+                        };
+                        rb_fd
+                            .as_ref()
+                            .map(|fd| regular_bytes_at(fd, STORAGE_FORMAT_FILE_BACKUP, None))
+                            .transpose()?
+                            .flatten()
+                    } else {
+                        regular_metadata_bytes(&plan_rollback.join(STORAGE_FORMAT_FILE_BACKUP))?
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let before_bytes = regular_metadata_bytes(&plan_rollback.join(STORAGE_FORMAT_FILE_BACKUP))?;
+                    let before = before_bytes.as_deref().map(FileMeta::load).transpose()?;
                     explicit_delete_plan_bounded(
                         &plan_root,
                         transaction,
@@ -3583,6 +4790,7 @@ impl LocalDisk {
             })
             .await
             .map_err(to_file_error)??;
+            let sync = effective_durability(volume).syncs_recovery_protocol_state();
             for dir in plan.data_dirs {
                 let relative = dir.strip_prefix(&root).map_err(|_| DiskError::InvalidPath)?;
                 let data_dir = relative
@@ -3595,15 +4803,36 @@ impl LocalDisk {
                     parent.map_or_else(|| object.to_owned(), |parent| format!("{object}/{}", parent.to_string_lossy()));
                 self.reserve_version_delete_with_namespace_owner(volume, &staged_object, data_dir, transaction, owner.clone())
                     .await?;
-                let reserved = dir.join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"));
-                let private = dir.join(format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"));
-                match os::rename_with_namespace_owner(&reserved, &private, owner.clone()).await {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(to_file_error(err).into()),
-                }
-                if effective_durability(volume).syncs_recovery_protocol_state() {
-                    os::fsync_dir_with_owner(&dir, owner.clone()).await.map_err(to_file_error)?;
+                let reserved_name = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                let private_name = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                let reserved = dir.join(&reserved_name);
+                let private = dir.join(&private_name);
+                #[cfg(target_os = "macos")]
+                let renamed_macos = if dir.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                    let lease = os::acquire_namespace_mutation_lease_with_owner(&private, owner.clone()).await;
+                    let dir_buf = dir.clone();
+                    let pub_root = self.publication_root.clone();
+                    os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                        macos_rollback::rename_in_dir_and_fsync(&dir_buf, &reserved_name, &private_name, sync, &pub_root)?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(macos_rollback::map_io_error)?;
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "macos"))]
+                let renamed_macos = false;
+                if !renamed_macos {
+                    match os::rename_with_namespace_owner(&reserved, &private, owner.clone()).await {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => return Err(to_file_error(err).into()),
+                    }
+                    if sync {
+                        os::fsync_dir_with_owner(&dir, owner.clone()).await.map_err(to_file_error)?;
+                    }
                 }
                 if self
                     .delete_data_dir_with_namespace_owner(
@@ -3623,19 +4852,46 @@ impl LocalDisk {
                     return Err(DiskError::DiskOngoingReq);
                 }
             }
-            for file in plan.proof_files {
-                match os::remove_file_with_owner(file, owner.clone()).await {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(to_file_error(err).into()),
+            #[cfg(target_os = "macos")]
+            let removed_proofs_macos = if rollback.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                let proof_names = plan
+                    .proof_files
+                    .iter()
+                    .map(|file| {
+                        file.file_name()
+                            .and_then(|name| name.to_str())
+                            .map(str::to_owned)
+                            .ok_or(DiskError::InvalidPath)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&rollback, owner.clone()).await;
+                let rb_buf = rollback.clone();
+                let pub_root = self.publication_root.clone();
+                os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                    let refs: Vec<&str> = proof_names.iter().map(String::as_str).collect();
+                    macos_rollback::remove_files_and_fsync(&rb_buf, &refs, sync, &pub_root)
+                })
+                .await
+                .map_err(macos_rollback::map_io_error)?;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "macos"))]
+            let removed_proofs_macos = false;
+            if !removed_proofs_macos {
+                for file in plan.proof_files {
+                    match os::remove_file_with_owner(file, owner.clone()).await {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => return Err(to_file_error(err).into()),
+                    }
                 }
-            }
-            if effective_durability(volume).syncs_recovery_protocol_state()
-                && fs::try_exists(&rollback).await.map_err(to_file_error)?
-            {
-                os::fsync_dir_with_owner(&rollback, owner.clone())
-                    .await
-                    .map_err(to_file_error)?;
+                if sync && fs::try_exists(&rollback).await.map_err(to_file_error)? {
+                    os::fsync_dir_with_owner(&rollback, owner.clone())
+                        .await
+                        .map_err(to_file_error)?;
+                }
             }
             self.delete_unleased_with_namespace_owner(
                 volume,
@@ -3772,7 +5028,9 @@ impl LocalDisk {
                         if !journal.matches_adoption_source(&observed.current_versions) {
                             return Err(DiskError::OutdatedXLMeta);
                         }
-                        let target = self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?;
+                        let target = self
+                            .read_delete_recovery_file(volume, object, &root, transaction, TARGET)
+                            .await?;
                         if Some(digest(&target)) != journal.target_digest {
                             return Err(DiskError::OutdatedXLMeta);
                         }
@@ -3806,9 +5064,10 @@ impl LocalDisk {
                 {
                     let target = match replacement_target {
                         Some(combined) => combined,
-                        None if journal.target_digest.is_some() => {
-                            Some(self.read_all(volume, &format!("{object}/{transaction}/{TARGET}")).await?)
-                        }
+                        None if journal.target_digest.is_some() => Some(
+                            self.read_delete_recovery_file(volume, object, &root, transaction, TARGET)
+                                .await?,
+                        ),
                         None => None,
                     };
                     if let Some(target) = target {
@@ -3838,15 +5097,39 @@ impl LocalDisk {
                 if has_data_dir_work {
                     self.commit_reserved_version_delete_with_namespace_owner(volume, object, transaction, owner.clone())
                         .await?;
-                    os::remove_files_and_fsync_with_owner(
-                        &rollback,
-                        &[STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE],
-                        effective_durability(volume).syncs_recovery_protocol_state(),
-                        None,
-                        owner.clone(),
-                    )
-                    .await
-                    .map_err(to_file_error)?;
+                    let sync = effective_durability(volume).syncs_recovery_protocol_state();
+                    #[cfg(target_os = "macos")]
+                    let removed_macos = if rollback.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        let lease = os::acquire_namespace_mutation_lease_with_owner(&rollback, owner.clone()).await;
+                        let rb_buf = rollback.clone();
+                        let pub_root = self.publication_root.clone();
+                        os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                            macos_rollback::remove_files_and_fsync(
+                                &rb_buf,
+                                &[STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE],
+                                sync,
+                                &pub_root,
+                            )
+                        })
+                        .await
+                        .map_err(macos_rollback::map_io_error)?;
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let removed_macos = false;
+                    if !removed_macos {
+                        os::remove_files_and_fsync_with_owner(
+                            &rollback,
+                            &[STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE],
+                            sync,
+                            None,
+                            owner.clone(),
+                        )
+                        .await
+                        .map_err(to_file_error)?;
+                    }
                     let (_, complete) = self
                         .finish_version_delete(volume, object, transaction, true, owner.clone(), None)
                         .await?;
@@ -3854,51 +5137,95 @@ impl LocalDisk {
                         return Err(DiskError::DiskOngoingReq);
                     }
                 }
+                let sync = effective_durability(volume).syncs_recovery_protocol_state();
                 for dir in journal.data_dirs.iter().filter(|_| has_data_dir_work) {
-                    let staged = rollback.join(dir.to_string());
-                    match fs::symlink_metadata(&staged).await {
-                        Ok(metadata) if metadata.is_dir() => {
-                            let staged_object = format!("{object}/{transaction}");
-                            self.reserve_version_delete_with_namespace_owner(
-                                volume,
-                                &staged_object,
-                                *dir,
-                                transaction,
-                                owner.clone(),
-                            )
-                            .await?;
-                            let source = staged.join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"));
-                            let destination = staged.join(format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"));
+                    let dir_name = dir.to_string();
+                    let staged = rollback.join(&dir_name);
+                    #[cfg(target_os = "macos")]
+                    let staged_is_dir = if staged.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        match macos_rollback::stat_child(&rollback, &dir_name, &self.publication_root) {
+                            Ok(Some((rustix::fs::FileType::Directory, _))) => true,
+                            Ok(Some(_)) => return Err(DiskError::FileCorrupt),
+                            Ok(None) => false,
+                            Err(err) => return Err(macos_rollback::map_io_error(err)),
+                        }
+                    } else {
+                        match fs::symlink_metadata(&staged).await {
+                            Ok(metadata) if metadata.is_dir() => true,
+                            Ok(_) => return Err(DiskError::FileCorrupt),
+                            Err(err) if err.kind() == ErrorKind::NotFound => false,
+                            Err(err) => return Err(to_file_error(err).into()),
+                        }
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let staged_is_dir = match fs::symlink_metadata(&staged).await {
+                        Ok(metadata) if metadata.is_dir() => true,
+                        Ok(_) => return Err(DiskError::FileCorrupt),
+                        Err(err) if err.kind() == ErrorKind::NotFound => false,
+                        Err(err) => return Err(to_file_error(err).into()),
+                    };
+                    if staged_is_dir {
+                        let staged_object = format!("{object}/{transaction}");
+                        self.reserve_version_delete_with_namespace_owner(
+                            volume,
+                            &staged_object,
+                            *dir,
+                            transaction,
+                            owner.clone(),
+                        )
+                        .await?;
+                        let source_name = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                        let destination_name = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                        #[cfg(target_os = "macos")]
+                        let renamed_macos = if staged.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                            let dest_path = staged.join(&destination_name);
+                            let lease = os::acquire_namespace_mutation_lease_with_owner(&dest_path, owner.clone()).await;
+                            let staged_buf = staged.clone();
+                            let pub_root = self.publication_root.clone();
+                            let src_name = source_name.clone();
+                            let dst_name = destination_name.clone();
+                            os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                                macos_rollback::rename_in_dir_and_fsync(&staged_buf, &src_name, &dst_name, sync, &pub_root)?;
+                                Ok(())
+                            })
+                            .await
+                            .map_err(macos_rollback::map_io_error)?;
+                            true
+                        } else {
+                            false
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let renamed_macos = false;
+                        if !renamed_macos {
+                            let source = staged.join(&source_name);
+                            let destination = staged.join(&destination_name);
                             match os::rename_with_namespace_owner(&source, &destination, owner.clone()).await {
                                 Ok(()) => {}
                                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                                 Err(err) => return Err(to_file_error(err).into()),
                             }
-                            if effective_durability(volume).syncs_recovery_protocol_state() {
+                            if sync {
                                 os::fsync_dir_with_owner(&staged, owner.clone())
                                     .await
                                     .map_err(to_file_error)?;
                             }
-                            if self
-                                .delete_data_dir_with_namespace_owner(
-                                    volume,
-                                    &format!("{staged_object}/{dir}"),
-                                    DeleteOptions {
-                                        recursive: true,
-                                        old_data_dir: Some(transaction),
-                                        ..Default::default()
-                                    },
-                                    owner.clone(),
-                                )
-                                .await?
-                                == DataDirDeleteStatus::Deferred
-                            {
-                                return Err(DiskError::DiskOngoingReq);
-                            }
                         }
-                        Ok(_) => return Err(DiskError::FileCorrupt),
-                        Err(err) if err.kind() == ErrorKind::NotFound => {}
-                        Err(err) => return Err(to_file_error(err).into()),
+                        if self
+                            .delete_data_dir_with_namespace_owner(
+                                volume,
+                                &format!("{staged_object}/{dir}"),
+                                DeleteOptions {
+                                    recursive: true,
+                                    old_data_dir: Some(transaction),
+                                    ..Default::default()
+                                },
+                                owner.clone(),
+                            )
+                            .await?
+                            == DataDirDeleteStatus::Deferred
+                        {
+                            return Err(DiskError::DiskOngoingReq);
+                        }
                     }
                 }
                 let receipt = CommitReceipt {
@@ -4046,7 +5373,21 @@ impl LocalDisk {
                 return os::run_blocking_namespace_operation_with_sync(receipt_lease, sync, move || {
                     #[cfg(target_os = "linux")]
                     let rollback_fd = Some(publication_root.open_directory(&rollback_buf)?);
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(target_os = "macos")]
+                    let (macos_object_fd, rollback_fd) = if rollback_buf.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        let (object_fd, rb_fd) =
+                            macos_rollback::open_parent(&rollback_buf, publication_root.path()).map_err(|err| {
+                                if err.raw_os_error() == Some(libc::ELOOP) {
+                                    DiskError::InvalidPath.into()
+                                } else {
+                                    err
+                                }
+                            })?;
+                        (Some(object_fd), Some(rb_fd))
+                    } else {
+                        (None, None)
+                    };
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                     let (_publication_root, rollback_fd) = (publication_root, None);
                     for (name, path, _) in &file_leases {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
@@ -4072,10 +5413,23 @@ impl LocalDisk {
                     }
                     unlink_child_file(rollback_fd.as_ref(), retire, &receipt_path)?;
                     drop(rollback_fd);
+                    #[cfg(target_os = "macos")]
+                    let tx_name = transaction.to_string();
                     for (dir_path, _) in &prune_dirs {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, dir_path);
-                        if let Err(err) = std::fs::remove_dir(dir_path) {
+                        #[cfg(target_os = "macos")]
+                        let rmdir_res = if dir_path == &rollback_buf
+                            && let Some(ref obj_fd) = macos_object_fd
+                        {
+                            rustix::fs::unlinkat(obj_fd, tx_name.as_str(), rustix::fs::AtFlags::REMOVEDIR)
+                                .map_err(std::io::Error::from)
+                        } else {
+                            std::fs::remove_dir(dir_path)
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let rmdir_res = std::fs::remove_dir(dir_path);
+                        if let Err(err) = rmdir_res {
                             if is_dir_not_empty_error(&err) {
                                 break;
                             }
@@ -4087,6 +5441,8 @@ impl LocalDisk {
                             }
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    drop(macos_object_fd);
                     let inspected = inspection_with_markers_bounded(
                         &root_buf,
                         &volume_str,
@@ -4130,8 +5486,35 @@ impl LocalDisk {
                             info.uses_legacy_checksum,
                         )
                         .map_err(DiskError::from)?;
-                        let live = self.io_get_object_path(volume, &format!("{object}/{dir}"))?;
-                        let staged = self.io_get_object_path(volume, &format!("{object}/{transaction}/{dir}"))?;
+                        #[cfg(target_os = "macos")]
+                        let (live, staged) = {
+                            let dir_str = dir.to_string();
+                            let live_candidate = root.join(&dir_str);
+                            let live = if live_candidate.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                                self.validate_transaction_child_path(volume, object, &root, dir)?;
+                                live_candidate
+                            } else {
+                                self.io_get_object_path(volume, &format!("{object}/{dir}"))?
+                            };
+                            let staged_candidate = rollback.join(&dir_str);
+                            let staged = if staged_candidate.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                                self.validate_transaction_child_path(volume, object, &root, transaction)?;
+                                match macos_rollback::stat_child(&rollback, &dir_str, &self.publication_root) {
+                                    Ok(Some((rustix::fs::FileType::Symlink, _))) => return Err(DiskError::InvalidPath),
+                                    Ok(_) => {}
+                                    Err(err) => return Err(macos_rollback::map_io_error(err)),
+                                }
+                                staged_candidate
+                            } else {
+                                self.io_get_object_path(volume, &format!("{object}/{transaction}/{dir}"))?
+                            };
+                            (live, staged)
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let (live, staged) = (
+                            self.io_get_object_path(volume, &format!("{object}/{dir}"))?,
+                            self.io_get_object_path(volume, &format!("{object}/{transaction}/{dir}"))?,
+                        );
                         for part in &info.parts {
                             let name = format!("part.{}", part.number);
                             let checksum = info.erasure.get_checksum_info(part.number);
@@ -4147,6 +5530,7 @@ impl LocalDisk {
                                     integrity,
                                     info.erasure.index.checked_sub(1).ok_or(DiskError::FileCorrupt)?,
                                     algo.clone(),
+                                    &self.publication_root,
                                     owner.clone(),
                                 )
                                 .await?;
@@ -4154,11 +5538,31 @@ impl LocalDisk {
                             let mut checked = false;
                             for part_root in [&live, &staged] {
                                 let path = part_root.join(&name);
-                                match fs::symlink_metadata(&path).await {
-                                    Ok(metadata) if metadata.is_file() => {}
+                                #[cfg(target_os = "macos")]
+                                let exists = if path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                                    match macos_rollback::stat_child(part_root, &name, &self.publication_root) {
+                                        Ok(Some((kind, _))) if kind.is_file() => true,
+                                        Ok(Some(_)) => return Err(DiskError::InvalidPath),
+                                        Ok(None) => false,
+                                        Err(err) => return Err(macos_rollback::map_io_error(err)),
+                                    }
+                                } else {
+                                    match fs::symlink_metadata(&path).await {
+                                        Ok(metadata) if metadata.is_file() => true,
+                                        Ok(_) => return Err(DiskError::InvalidPath),
+                                        Err(err) if err.kind() == ErrorKind::NotFound => false,
+                                        Err(err) => return Err(to_file_error(err).into()),
+                                    }
+                                };
+                                #[cfg(not(target_os = "macos"))]
+                                let exists = match fs::symlink_metadata(&path).await {
+                                    Ok(metadata) if metadata.is_file() => true,
                                     Ok(_) => return Err(DiskError::InvalidPath),
-                                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                                    Err(err) if err.kind() == ErrorKind::NotFound => false,
                                     Err(err) => return Err(to_file_error(err).into()),
+                                };
+                                if !exists {
+                                    continue;
                                 }
                                 self.bitrot_verify(
                                     &path,
@@ -4180,11 +5584,29 @@ impl LocalDisk {
                     }
                 }
                 if journal.original_digest.is_none() && journal.target_digest.is_none() {
-                    for name in [TARGET, PREPARED, FINISHED] {
-                        match os::remove_file_with_owner(rollback.join(name), owner.clone()).await {
-                            Ok(()) => {}
-                            Err(err) if err.kind() == ErrorKind::NotFound => {}
-                            Err(err) => return Err(to_file_error(err).into()),
+                    #[cfg(target_os = "macos")]
+                    let removed_macos = if rollback.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        let lease = os::acquire_namespace_mutation_lease_with_owner(&rollback, owner.clone()).await;
+                        let rb_buf = rollback.clone();
+                        let pub_root = self.publication_root.clone();
+                        os::run_blocking_namespace_operation(lease, move || {
+                            macos_rollback::remove_files_and_fsync(&rb_buf, &[TARGET, PREPARED, FINISHED], false, &pub_root)
+                        })
+                        .await
+                        .map_err(macos_rollback::map_io_error)?;
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let removed_macos = false;
+                    if !removed_macos {
+                        for name in [TARGET, PREPARED, FINISHED] {
+                            match os::remove_file_with_owner(rollback.join(name), owner.clone()).await {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                                Err(err) => return Err(to_file_error(err).into()),
+                            }
                         }
                     }
                     self.delete_unleased_with_namespace_owner(
@@ -4375,14 +5797,24 @@ impl LocalDisk {
                         if !meta.versions.is_empty() && meta.data.as_slice().is_empty() && !inline_buf.is_empty() {
                             meta.data.update(inline_buf);
                         }
-                        if !meta.versions.is_empty() && let Some(removed) = cleanup {
+                        if !meta.versions.is_empty()
+                            && let Some(removed) = cleanup
+                        {
                             removed.remove_inline(&mut meta.data)?;
                         }
                         let mut old_path_to_verify = None;
                         if let Some(uuid) = old_dir {
-                            let old_path = path_join(&[file_path.as_path(), Path::new(uuid.to_string().as_str())]);
+                            let old_name = uuid.to_string();
+                            let old_path = path_join(&[file_path.as_path(), Path::new(old_name.as_str())]);
+                            #[cfg(target_os = "macos")]
+                            if old_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                                check_path_length(xl_path.to_string_lossy().as_ref())?;
+                            } else {
+                                check_path_length(old_path.to_string_lossy().as_ref())?;
+                            }
+                            #[cfg(not(target_os = "macos"))]
                             check_path_length(old_path.to_string_lossy().as_ref())?;
-                            old_path_to_verify = Some(old_path);
+                            old_path_to_verify = Some((old_name, old_path));
                         }
                         if !meta.versions.is_empty() {
                             if meta.versions.len() <= 8 {
@@ -4421,9 +5853,9 @@ impl LocalDisk {
                             recovery_scope.as_ref().map(|scope| scope.budget.as_ref()),
                             65536,
                         )?;
-                        if let Some(old_path) = old_path_to_verify
+                        if let Some((old_name, old_path)) = old_path_to_verify
                             && (!scanned_file_path || old_data_dir_exists)
-                            && old_path.join(STORAGE_FORMAT_FILE).exists()
+                            && child_dir_has_entry(file_path_dir.as_deref(), &old_name, STORAGE_FORMAT_FILE, &old_path)?
                         {
                             return Ok(None);
                         }
@@ -4565,8 +5997,8 @@ impl LocalDisk {
                 };
 
                 if !destination_missing {
-                    match std::fs::symlink_metadata(&destination) {
-                        Ok(metadata) if metadata.is_dir() => {
+                    match stat_child_entry_kind(file_path_dir.as_deref(), &tx_name, &destination) {
+                        Ok(Some(ChildEntryKind::Directory)) => {
                             match rmdir_child_dir(file_path_dir.as_deref(), &tx_name, &destination) {
                                 Ok(()) => {}
                                 Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -4574,8 +6006,8 @@ impl LocalDisk {
                                 Err(err) => return Err(err),
                             }
                         }
-                        Ok(_) => return Ok(Err(DiskError::OutdatedXLMeta)),
-                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Ok(Some(_)) => return Ok(Err(DiskError::OutdatedXLMeta)),
+                        Ok(None) => {}
                         Err(err) => return Err(err),
                     }
                 }
@@ -4592,10 +6024,19 @@ impl LocalDisk {
                     directory_published = true;
                     let old_data_path = match (old_dir, old_data_dir_state) {
                         (None, _) | (_, Some(false)) => None,
-                        (Some(uuid), exists) => {
+                        (Some(uuid), Some(true)) => {
                             let name = uuid.to_string();
                             let path = file_path.join(&name);
-                            exists.unwrap_or_else(|| path.is_dir()).then_some((name, path))
+                            Some((name, path))
+                        }
+                        (Some(uuid), None) => {
+                            let name = uuid.to_string();
+                            let path = file_path.join(&name);
+                            match stat_child_entry_kind(file_path_dir.as_deref(), &name, &path)? {
+                                Some(ChildEntryKind::Directory) => Some((name, path)),
+                                Some(ChildEntryKind::Symlink) => return Err(DiskError::InvalidPath.into()),
+                                Some(ChildEntryKind::Other) | None => None,
+                            }
                         }
                     };
                     if barrier {
@@ -4608,6 +6049,41 @@ impl LocalDisk {
                     let mut reserved_data_path = None;
                     if let Some((old_dir_name, old_path)) = old_data_path {
                         let reserved_name = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                        #[cfg(unix)]
+                        let old_dir_file = if let Some(parent_fd) = file_path_dir.as_deref() {
+                            use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+                            use rustix::io::Errno;
+                            match openat(
+                                parent_fd,
+                                old_dir_name.as_str(),
+                                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                                Mode::empty(),
+                            ) {
+                                Ok(fd) => Some(std::fs::File::from(fd)),
+                                Err(err) => {
+                                    let io_err = match err {
+                                        Errno::LOOP => DiskError::InvalidPath.into(),
+                                        Errno::NOTDIR => {
+                                            match statat(parent_fd, old_dir_name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                                                Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                                                    DiskError::InvalidPath.into()
+                                                }
+                                                Err(Errno::NOENT) => std::io::Error::from(Errno::NOENT),
+                                                _ => std::io::Error::from(Errno::NOTDIR),
+                                            }
+                                        }
+                                        other => std::io::Error::from(other),
+                                    };
+                                    if logged.is_none() {
+                                        let _ = remove_child_dir_all_if_exists(file_path_dir.as_deref(), &tx_name, &destination);
+                                    }
+                                    return Err(io_err);
+                                }
+                            }
+                        } else {
+                            open_child_dir_fd(None, &old_dir_name, &old_path)
+                        };
+                        #[cfg(not(unix))]
                         let old_dir_file = open_child_dir_fd(file_path_dir.as_deref(), &old_dir_name, &old_path);
                         let reserve_res = reserve.retry_after_enospc(|| -> std::io::Result<()> {
                             #[cfg(test)]
@@ -4623,7 +6099,7 @@ impl LocalDisk {
                         if let Err(err) = reserve_res {
                             if logged.is_none() {
                                 let _ = unlink_child_file(old_dir_file.as_ref(), &reserved_name, &old_path.join(&reserved_name));
-                                let _ = std::fs::remove_dir_all(&destination);
+                                let _ = remove_child_dir_all_if_exists(file_path_dir.as_deref(), &tx_name, &destination);
                             }
                             return Err(err);
                         }
@@ -4665,7 +6141,7 @@ impl LocalDisk {
                                     let _ =
                                         unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
                                 }
-                                let _ = std::fs::remove_dir_all(&destination);
+                                let _ = remove_child_dir_all_if_exists(file_path_dir.as_deref(), &tx_name, &destination);
                             }
                             return Err(err);
                         }
@@ -4676,7 +6152,7 @@ impl LocalDisk {
                             if let Some((old_path, reserved_name, old_dir_file)) = &reserved_data_path {
                                 let _ = unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
                             }
-                            let _ = std::fs::remove_dir_all(&destination);
+                            let _ = remove_child_dir_all_if_exists(file_path_dir.as_deref(), &tx_name, &destination);
                         }
                         return Err(err);
                     }
@@ -4701,35 +6177,46 @@ impl LocalDisk {
                         if let Some((log, relative)) = logged {
                             // An owned PREPARED record is sufficient for legacy recovery.
                             // An unpublished, unchanged key can be handed over with no journal.
-                            let (can_handover, cancelled) = match std::fs::symlink_metadata(&destination) {
-                                Ok(metadata) if metadata.is_dir() => {
-                                    let published_dir = open_child_dir_fd(file_path_dir.as_deref(), &tx_name, &destination);
-                                    let transaction_file_matches = |name: &str, expected: &[u8]| {
-                                        read_child_regular_bytes(published_dir.as_ref(), name, &destination.join(name))
-                                            .is_ok_and(|bytes| bytes == expected)
-                                    };
-                                    let owns_transaction = transaction_file_matches(PREPARED, &journal_raw)
-                                        && transaction_file_matches(STORAGE_FORMAT_FILE_BACKUP, &buf)
-                                        && match target.as_deref() {
-                                            Some(expected) => transaction_file_matches(TARGET, expected),
-                                            None => matches!(
-                                                read_child_regular_bytes(published_dir.as_ref(), TARGET, &destination.join(TARGET)),
-                                                Err(error) if error.kind() == ErrorKind::NotFound
-                                            ),
+                            let (can_handover, cancelled) =
+                                match stat_child_entry_kind(file_path_dir.as_deref(), &tx_name, &destination) {
+                                    Ok(Some(ChildEntryKind::Directory)) => {
+                                        let published_dir = open_child_dir_fd(file_path_dir.as_deref(), &tx_name, &destination);
+                                        let owns_transaction = if file_path_dir.is_some() && published_dir.is_none() {
+                                            false
+                                        } else {
+                                            let transaction_file_matches = |name: &str, expected: &[u8]| {
+                                                read_child_regular_bytes(published_dir.as_ref(), name, &destination.join(name))
+                                                    .is_ok_and(|bytes| bytes == expected)
+                                            };
+                                            transaction_file_matches(PREPARED, &journal_raw)
+                                                && transaction_file_matches(STORAGE_FORMAT_FILE_BACKUP, &buf)
+                                                && match target.as_deref() {
+                                                    Some(expected) => transaction_file_matches(TARGET, expected),
+                                                    None => matches!(
+                                                        read_child_regular_bytes(
+                                                            published_dir.as_ref(),
+                                                            TARGET,
+                                                            &destination.join(TARGET),
+                                                        ),
+                                                        Err(error) if error.kind() == ErrorKind::NotFound
+                                                    ),
+                                                }
                                         };
-                                    (owns_transaction, false)
-                                }
-                                Err(ref error) if error.kind() == ErrorKind::NotFound => {
-                                    let unchanged = read_child_regular_bytes(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
-                                        .is_ok_and(|current| current == buf);
-                                    // ENOSPC from the initial rename leaves the key untouched.
-                                    // Other rename failures may have an indeterminate outcome.
-                                    (unchanged, unchanged && !directory_published && err.kind() == ErrorKind::StorageFull)
-                                }
-                                _ => (false, false),
-                            };
+                                        (owns_transaction, false)
+                                    }
+                                    Ok(None) => {
+                                        let unchanged =
+                                            read_child_regular_bytes(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                                                .is_ok_and(|current| current == buf);
+                                        // ENOSPC from the initial rename leaves the key untouched.
+                                        // Other rename failures may have an indeterminate outcome.
+                                        (unchanged, unchanged && !directory_published && err.kind() == ErrorKind::StorageFull)
+                                    }
+                                    Ok(Some(_)) | Err(_) => (false, false),
+                                };
                             if cancelled {
-                                log.cancel_unpublished(transaction, relative).inspect_err(|error| log.fail(error))?;
+                                log.cancel_unpublished(transaction, relative)
+                                    .inspect_err(|error| log.fail(error))?;
                             } else if can_handover {
                                 log.handover(transaction, relative).inspect_err(|error| log.fail(error))?;
                             } else {
@@ -4981,7 +6468,31 @@ impl LocalDisk {
                     });
                     return Ok(Ok(Some((journal, sole_transaction, true, published_entry))));
                 }
-                let prepared = match regular_bytes(&rollback.join(PREPARED)) {
+                #[cfg(target_os = "macos")]
+                let macos_rollback_fd = if rollback.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                    match open_object_root_fd(&root) {
+                        Ok(Some(r_fd)) => match open_macos_dir_component(&r_fd, std::ffi::OsStr::new(&transaction.to_string())) {
+                            Ok(fd) => Some(fd),
+                            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Ok(None)),
+                            Err(err) => return Ok(Err(to_file_error(err).into())),
+                        },
+                        Ok(None) => return Ok(Ok(None)),
+                        Err(err) => return Ok(Err(err)),
+                    }
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "macos"))]
+                let macos_rollback_fd: Option<std::fs::File> = None;
+                #[cfg(target_os = "macos")]
+                let prepared_res = if let Some(ref rb_fd) = macos_rollback_fd {
+                    regular_bytes_at(rb_fd, PREPARED, Some(MAX_METADATA))
+                } else {
+                    regular_bytes(&rollback.join(PREPARED))
+                };
+                #[cfg(not(target_os = "macos"))]
+                let prepared_res = regular_bytes(&rollback.join(PREPARED));
+                let prepared = match prepared_res {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => return Ok(Ok(None)),
                     Err(e) => return Ok(Err(e)),
@@ -5027,6 +6538,34 @@ impl LocalDisk {
                                     && !journal.data_dirs.contains(&id)
                                 {
                                     let dir_path = entry.path();
+                                    #[cfg(target_os = "macos")]
+                                    let is_surviving_data_dir = if dir_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                                        let child_fd = open_object_root_fd(&root)
+                                            .ok()
+                                            .flatten()
+                                            .and_then(|r_fd| open_macos_dir_component(&r_fd, std::ffi::OsStr::new(&name)).ok());
+                                        journal.original_versions.iter().any(|v| v.data_dir == Some(id))
+                                            && child_fd.as_ref().is_some_and(|fd| {
+                                                [PREPARED, DELETE_QUORUM_COMMITTED_FILE, STORAGE_FORMAT_FILE_BACKUP]
+                                                    .iter()
+                                                    .all(|marker| {
+                                                        matches!(
+                                                            rustix::fs::statat(
+                                                                fd,
+                                                                *marker,
+                                                                rustix::fs::AtFlags::SYMLINK_NOFOLLOW
+                                                            ),
+                                                            Err(rustix::io::Errno::NOENT)
+                                                        )
+                                                    })
+                                            })
+                                    } else {
+                                        journal.original_versions.iter().any(|v| v.data_dir == Some(id))
+                                            && !dir_path.join(PREPARED).exists()
+                                            && !dir_path.join(DELETE_QUORUM_COMMITTED_FILE).exists()
+                                            && !dir_path.join(STORAGE_FORMAT_FILE_BACKUP).exists()
+                                    };
+                                    #[cfg(not(target_os = "macos"))]
                                     let is_surviving_data_dir = journal.original_versions.iter().any(|v| v.data_dir == Some(id))
                                         && !dir_path.join(PREPARED).exists()
                                         && !dir_path.join(DELETE_QUORUM_COMMITTED_FILE).exists()
@@ -5049,9 +6588,11 @@ impl LocalDisk {
                 let receipt_bytes = serde_json::to_vec(&receipt).map_err(std::io::Error::other)?;
                 let staged = reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, sync, &io))?;
                 os::record_native_publication(&receipt_path);
-                reserve.retry_after_enospc(|| std::fs::rename(staged.path(), &receipt_path))?;
+                reserve.retry_after_enospc(|| {
+                    rename_into_dir_fd(staged.path(), macos_rollback_fd.as_ref(), DELETE_QUORUM_COMMITTED_FILE, &receipt_path)
+                })?;
                 if sync {
-                    io.sync_dir(&rollback, None)?;
+                    io.sync_dir(&rollback, macos_rollback_fd.as_ref())?;
                 }
                 Ok(Ok(Some((receipt.journal, sole_transaction, target_satisfied, None))))
             },
@@ -5231,8 +6772,34 @@ impl LocalDisk {
         let reserve = self.delete_reserve.clone();
         let publication_root = self.publication_root.clone();
         let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<()> {
+            #[cfg(not(target_os = "macos"))]
             let _publication_root = publication_root;
-            let persist_receipt = |finished: bool| -> std::io::Result<()> {
+            #[cfg(target_os = "macos")]
+            let long_macos_path = rollback.as_os_str().len() + 128 > os::MACOS_PATH_LIMIT;
+            #[cfg(not(target_os = "macos"))]
+            let long_macos_path = false;
+            #[cfg(target_os = "macos")]
+            if long_macos_path {
+                if file_path_dir.is_none() {
+                    match macos_rollback::open_dir_below(publication_root.path(), &root) {
+                        Ok(fd) => file_path_dir = Some(Arc::new(fd)),
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Err(DiskError::InvalidPath.into()),
+                        Err(err) => return Err(err),
+                    }
+                }
+                if rollback_dir_fd.is_none()
+                    && let Some(root_fd) = file_path_dir.as_deref()
+                {
+                    match macos_rollback::open_dir_component(root_fd, std::ffi::OsStr::new(&tx_name)) {
+                        Ok(fd) => rollback_dir_fd = Some(Arc::new(std::fs::File::from(fd))),
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Err(DiskError::InvalidPath.into()),
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            let persist_receipt = |finished: bool, rb_fd: Option<&std::fs::File>| -> std::io::Result<()> {
                 let receipt_bytes = match &cached_journal_raw {
                     Some(raw) => format_commit_receipt_bytes(raw, finished),
                     None => {
@@ -5245,14 +6812,25 @@ impl LocalDisk {
                         serde_json::to_vec(&receipt).map_err(std::io::Error::other)?
                     }
                 };
+                if long_macos_path && rb_fd.is_none() {
+                    return Err(std::io::Error::from(ErrorKind::NotFound));
+                }
                 let staged_receipt = reserve
                     .retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, barrier, &Worker::default()))?;
                 os::record_native_publication(&receipt_path);
-                reserve.retry_after_enospc(|| std::fs::rename(staged_receipt.path(), &receipt_path))?;
+                reserve.retry_after_enospc(|| {
+                    rename_into_dir_fd(staged_receipt.path(), rb_fd, DELETE_QUORUM_COMMITTED_FILE, &receipt_path)
+                })?;
                 if barrier {
-                    let _ = os::fsync_dir_std(&rollback);
+                    let _ = os::fsync_directory_handle_std(&rollback, rb_fd);
                 }
                 Ok(())
+            };
+            let unlink_rollback_child = |rb_fd: Option<&std::fs::File>, name: &str, path: &Path| -> std::io::Result<()> {
+                if long_macos_path && rb_fd.is_none() {
+                    return Ok(());
+                }
+                ignore_not_found(unlink_child_file(rb_fd, name, path))
             };
             let mut had_physical_data_dirs = false;
             let fast_cleanup = cached_journal_raw.is_some();
@@ -5260,17 +6838,102 @@ impl LocalDisk {
                 let committed = format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                 let recovery_committed = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                 let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                let bases: &[&Path] = if fast_cleanup { &[&root] } else { &[&root, &rollback] };
+                let bases: &[(&Path, bool)] = if fast_cleanup {
+                    &[(&root, true)]
+                } else {
+                    &[(&root, true), (&rollback, false)]
+                };
                 for data_dir in &data_dirs {
                     let data_dir_str = data_dir.to_string();
-                    for base in bases {
+                    for &(base, is_root) in bases {
                         let dir_path = base.join(&data_dir_str);
+                        let base_fd = if is_root {
+                            file_path_dir.as_deref()
+                        } else {
+                            rollback_dir_fd.as_deref()
+                        };
+                        #[cfg(target_os = "macos")]
+                        if long_macos_path {
+                            use rustix::fs::{AtFlags, Dir, FileType, statat};
+                            use rustix::io::Errno;
+                            let Some(parent_fd) = base_fd else {
+                                continue;
+                            };
+                            let data_dir_fd =
+                                match macos_rollback::open_dir_component(parent_fd, std::ffi::OsStr::new(&data_dir_str)) {
+                                    Ok(fd) => std::fs::File::from(fd),
+                                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                                    Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                                        return Err(DiskError::InvalidPath.into());
+                                    }
+                                    Err(err) => return Err(err),
+                                };
+                            had_physical_data_dirs = true;
+                            let mut removable = Vec::new();
+                            let mut preserve_dir = false;
+                            let dir_stream = Dir::new(data_dir_fd.try_clone()?).map_err(std::io::Error::from)?;
+                            for entry in recovery_entries_at(dir_stream, work_budget.as_deref()) {
+                                let entry = entry?;
+                                let raw_name = entry.file_name();
+                                let Ok(name) = raw_name.to_str() else {
+                                    preserve_dir = true;
+                                    continue;
+                                };
+                                let kind = match entry.file_type() {
+                                    FileType::Unknown => match statat(&data_dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                                        Ok(st) => FileType::from_raw_mode(st.st_mode),
+                                        Err(Errno::NOENT) => continue,
+                                        Err(err) => return Err(err.into()),
+                                    },
+                                    kind => kind,
+                                };
+                                if kind == FileType::RegularFile
+                                    && (delete_recovery_part_file(name)
+                                        || name == committed
+                                        || name == recovery_committed
+                                        || name == reserved
+                                        || is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX))
+                                {
+                                    removable.push((name.to_owned(), dir_path.join(name)));
+                                } else {
+                                    preserve_dir = true;
+                                }
+                            }
+                            for (name, path) in removable {
+                                ignore_not_found(unlink_child_file(Some(&data_dir_fd), &name, &path))?;
+                            }
+                            let mut dir_removed = false;
+                            if !preserve_dir {
+                                drop(data_dir_fd);
+                                match rmdir_child_dir(Some(parent_fd), &data_dir_str, &dir_path) {
+                                    Ok(()) => dir_removed = true,
+                                    Err(err) if err.kind() == ErrorKind::NotFound => dir_removed = true,
+                                    Err(err) if is_dir_not_empty_error(&err) => {}
+                                    Err(err) => return Err(err),
+                                }
+                                if !dir_removed && barrier {
+                                    match macos_rollback::open_dir_component(parent_fd, std::ffi::OsStr::new(&data_dir_str)) {
+                                        Ok(fd) => {
+                                            let f = std::fs::File::from(fd);
+                                            os::fsync_directory_handle_std(&dir_path, Some(&f))?;
+                                        }
+                                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                                        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                                            return Err(DiskError::InvalidPath.into());
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
+                            } else if barrier {
+                                os::fsync_directory_handle_std(&dir_path, Some(&data_dir_fd))?;
+                            }
+                            continue;
+                        }
                         match std::fs::read_dir(&dir_path) {
                             Ok(entries) => {
                                 had_physical_data_dirs = true;
-                                let data_dir_fd = (*base == root)
-                                    .then(|| open_child_dir_fd(file_path_dir.as_deref(), &data_dir_str, &dir_path))
-                                    .flatten();
+                                let data_dir_fd =
+                                    base_fd.and_then(|parent_fd| open_child_dir_fd(Some(parent_fd), &data_dir_str, &dir_path));
                                 let mut removable = Vec::new();
                                 let mut preserve_dir = false;
                                 for entry in recovery_entries(entries, work_budget.as_deref()) {
@@ -5303,11 +6966,7 @@ impl LocalDisk {
                                 let mut dir_removed = false;
                                 if !preserve_dir {
                                     drop(data_dir_fd);
-                                    let rmdir_res = if *base == root {
-                                        rmdir_child_dir(file_path_dir.as_deref(), &data_dir_str, &dir_path)
-                                    } else {
-                                        std::fs::remove_dir(&dir_path)
-                                    };
+                                    let rmdir_res = rmdir_child_dir(base_fd, &data_dir_str, &dir_path);
                                     match rmdir_res {
                                         Ok(()) => dir_removed = true,
                                         Err(err) if err.kind() == ErrorKind::NotFound => dir_removed = true,
@@ -5327,7 +6986,7 @@ impl LocalDisk {
                     }
                 }
             }
-            if had_physical_data_dirs && barrier && (file_path_dir.is_some() || root.is_dir()) {
+            if had_physical_data_dirs && barrier && (file_path_dir.is_some() || (!long_macos_path && root.is_dir())) {
                 os::fsync_directory_handle_std(&root, file_path_dir.as_deref())?;
             }
             if fast_cleanup {
@@ -5339,37 +6998,36 @@ impl LocalDisk {
                     None
                 };
                 if let Some(name) = backup_or_marker
-                    && let Err(err) = ignore_not_found(unlink_child_file(rollback_dir_fd.as_deref(), name, &rollback.join(name)))
+                    && let Err(err) = unlink_rollback_child(rollback_dir_fd.as_deref(), name, &rollback.join(name))
                 {
+                    if has_target || had_physical_data_dirs {
+                        let _ = persist_receipt(true, rollback_dir_fd.as_deref());
+                    }
                     drop(rollback_dir_fd.take());
                     drop(file_path_dir.take());
-                    if has_target || had_physical_data_dirs {
-                        let _ = persist_receipt(true);
-                    }
                     return Err(err);
                 }
                 for name in [PREPARED, FINISHED].into_iter().chain(has_target.then_some(TARGET)) {
                     let path = rollback.join(name);
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &path);
-                    if let Err(err) = ignore_not_found(unlink_child_file(rollback_dir_fd.as_deref(), name, &path)) {
+                    if let Err(err) = unlink_rollback_child(rollback_dir_fd.as_deref(), name, &path) {
+                        if has_target || had_physical_data_dirs {
+                            let _ = persist_receipt(true, rollback_dir_fd.as_deref());
+                        }
                         drop(rollback_dir_fd.take());
                         drop(file_path_dir.take());
-                        if has_target || had_physical_data_dirs {
-                            let _ = persist_receipt(true);
-                        }
                         return Err(err);
                     }
                 }
             } else {
                 for name in [STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE] {
-                    if let Err(err) = ignore_not_found(unlink_child_file(rollback_dir_fd.as_deref(), name, &rollback.join(name)))
-                    {
+                    if let Err(err) = unlink_rollback_child(rollback_dir_fd.as_deref(), name, &rollback.join(name)) {
+                        if has_target || had_physical_data_dirs {
+                            let _ = persist_receipt(true, rollback_dir_fd.as_deref());
+                        }
                         drop(rollback_dir_fd.take());
                         drop(file_path_dir.take());
-                        if has_target || had_physical_data_dirs {
-                            let _ = persist_receipt(true);
-                        }
                         return Err(err);
                     }
                 }
@@ -5377,36 +7035,44 @@ impl LocalDisk {
                     let path = rollback.join(name);
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &path);
-                    if let Err(err) = ignore_not_found(unlink_child_file(rollback_dir_fd.as_deref(), name, &path)) {
+                    if let Err(err) = unlink_rollback_child(rollback_dir_fd.as_deref(), name, &path) {
+                        if has_target || had_physical_data_dirs {
+                            let _ = persist_receipt(true, rollback_dir_fd.as_deref());
+                        }
                         drop(rollback_dir_fd.take());
                         drop(file_path_dir.take());
-                        if has_target || had_physical_data_dirs {
-                            let _ = persist_receipt(true);
-                        }
                         return Err(err);
                     }
                 }
             }
-            if barrier && let Err(err) = os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref()) {
-                drop(rollback_dir_fd.take());
-                drop(file_path_dir.take());
-                if has_target || had_physical_data_dirs {
-                    let _ = persist_receipt(true);
+            if barrier {
+                let sync_res = if long_macos_path && rollback_dir_fd.is_none() {
+                    Err(std::io::Error::from(ErrorKind::NotFound))
+                } else {
+                    os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())
+                };
+                if let Err(err) = sync_res {
+                    if has_target || had_physical_data_dirs {
+                        let _ = persist_receipt(true, rollback_dir_fd.as_deref());
+                    }
+                    drop(rollback_dir_fd.take());
+                    drop(file_path_dir.take());
+                    return Err(err);
                 }
-                return Err(err);
             }
             #[cfg(all(any(test, feature = "test-util"), not(windows)))]
             os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &receipt_path);
             let receipt_unlink_res =
-                ignore_not_found(unlink_child_file(rollback_dir_fd.as_deref(), DELETE_QUORUM_COMMITTED_FILE, &receipt_path));
-            drop(rollback_dir_fd.take());
+                unlink_rollback_child(rollback_dir_fd.as_deref(), DELETE_QUORUM_COMMITTED_FILE, &receipt_path);
             if let Err(err) = receipt_unlink_res {
-                drop(file_path_dir.take());
                 if has_target || had_physical_data_dirs {
-                    let _ = persist_receipt(true);
+                    let _ = persist_receipt(true, rollback_dir_fd.as_deref());
                 }
+                drop(rollback_dir_fd.take());
+                drop(file_path_dir.take());
                 return Err(err);
             }
+            drop(rollback_dir_fd.take());
             // Walk borrowed paths only as far as the first nonempty prefix.
             for dir_path in rollback
                 .ancestors()
@@ -5415,7 +7081,11 @@ impl LocalDisk {
                 #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                 os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, dir_path);
                 let rmdir_res = if dir_path == rollback {
-                    let r = rmdir_child_dir(file_path_dir.as_deref(), &tx_name, dir_path);
+                    let r = if long_macos_path && file_path_dir.is_none() {
+                        Ok(())
+                    } else {
+                        rmdir_child_dir(file_path_dir.as_deref(), &tx_name, dir_path)
+                    };
                     drop(file_path_dir.take());
                     r
                 } else {
@@ -10976,7 +12646,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let prefix = temp.path().join("recovery/prefix");
             fs::create_dir_all(prefix.join("key")).await.expect("object directory");
@@ -11027,8 +12697,8 @@ mod tests {
         assert!(next.is_none());
         let stats = stats_counter.load(Ordering::Relaxed);
         // The fixture has 65 directories and 65 regular files. An ordinary
-        // Linux walk uses d_type and opens directories relative to the parent FD.
-        #[cfg(target_os = "linux")]
+        // Linux/macOS walk uses d_type and opens directories relative to the parent FD.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let expected = match open_discovery_entries(&bucket_root).expect("read dirents").find_map(|entry| {
                 let entry = entry.expect("dirent");
@@ -11054,7 +12724,7 @@ mod tests {
             assert!(transactions.is_empty() && next.is_none());
             assert_eq!(fallback_stats.load(Ordering::Relaxed), 130, "one parent-relative stat per unknown entry");
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         assert_eq!(stats, 65, "the portable walk skips metadata checks for ordinary files");
 
         // A symlink with an inert file name ("part.1") inside a bucket-wide walk must still fail closed with InvalidPath.
@@ -13224,6 +14894,184 @@ mod tests {
         assert!(tight_outcome.work_limit_exceeded);
         assert!(tight_outcome.results[0].is_none());
         assert_eq!(tight_budget.remaining(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_long_fused_delete_rollback_and_delete_log_handover() {
+        use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, statat};
+        use std::io::Write as _;
+
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let dir = tempfile::tempdir().expect("temporary disk");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("endpoint");
+        let mut disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+        let bucket = "recovery";
+        ensure_test_volume(&disk, bucket).await;
+        ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+        let base = disk.io_root().join(bucket);
+        let target_backup_bytes = libc::PATH_MAX as usize + 24;
+        let template = base.join(Uuid::nil().to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+        let segment = format!("{}/", "é".repeat(48));
+        let key_size = target_backup_bytes - template.as_os_str().len() - 1;
+        let mut key = String::from("fused-rb/");
+        let remaining = key_size - key.len();
+        key.push_str(&segment.repeat((remaining - 1) / segment.len()));
+        key.push_str(&"k".repeat(key_size - key.len()));
+        let object = base.join(&key);
+        fs::create_dir_all(&object).await.expect("create object dir");
+
+        let dd = Uuid::new_v4();
+        let old_path = object.join(dd.to_string());
+        assert!(old_path.as_os_str().len() > libc::PATH_MAX as usize);
+        {
+            let obj_fd = open(
+                &object,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open object dir");
+            mkdirat(&obj_fd, dd.to_string(), Mode::RWXU).expect("mkdir data dir");
+            let dd_fd = openat(
+                &obj_fd,
+                dd.to_string(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open data dir");
+            let mut f = std::fs::File::from(
+                openat(
+                    &dd_fd,
+                    "part.1",
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create part.1"),
+            );
+            f.write_all(b"payload").expect("write part.1");
+        }
+
+        let info = test_file_info(&key, Uuid::new_v4(), Some(dd), None);
+        let original = test_meta(info.clone());
+        fs::write(object.join(STORAGE_FORMAT_FILE), &original)
+            .await
+            .expect("write xl.meta");
+
+        let opts = DeleteOptions {
+            recoverable_delete: true,
+            ..Default::default()
+        };
+
+        // 1. Without delete log: failure after renaming >PATH_MAX destination must
+        //    remove the uncommitted transaction directory cleanly (no ENAMETOOLONG leak).
+        let tx_unlogged = Uuid::new_v4();
+        let fault_path = old_path.join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{tx_unlogged}"));
+        let _fault = preparation_io_fault::install(&fault_path, || Err(std::io::Error::from(ErrorKind::PermissionDenied)));
+        disk.try_fused_recoverable_delete_version(bucket, &key, &info, &opts, tx_unlogged, None)
+            .await
+            .expect_err("injected reservation failure");
+        drop(_fault);
+        {
+            let obj_fd = open(
+                &object,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open object dir");
+            assert!(
+                statat(&obj_fd, tx_unlogged.to_string(), AtFlags::SYMLINK_NOFOLLOW).is_err(),
+                "unlogged rollback must remove >PATH_MAX destination dir"
+            );
+        }
+        assert_eq!(fs::read(object.join(STORAGE_FORMAT_FILE)).await.expect("xl.meta intact"), original);
+
+        // 2. With delete log enabled: failure after renaming >PATH_MAX destination must
+        //    inspect destination via fd-relative statat/openat and hand over cleanly
+        //    instead of permanently failing the delete log on ENAMETOOLONG.
+        disk.delete_log = super::super::delete_log::DeleteLog::open(disk.io_root(), true).expect("open delete log");
+        let log = Arc::clone(disk.delete_log.as_ref().expect("log enabled"));
+        let tx_logged = Uuid::new_v4();
+        let fault_path2 = old_path.join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{tx_logged}"));
+        let _fault2 = preparation_io_fault::install(&fault_path2, || Err(std::io::Error::from(ErrorKind::PermissionDenied)));
+        disk.try_fused_recoverable_delete_version(bucket, &key, &info, &opts, tx_logged, None)
+            .await
+            .expect_err("injected logged reservation failure");
+        drop(_fault2);
+
+        let relative = object.strip_prefix(disk.io_root()).expect("relative object path");
+        assert_eq!(
+            log.state(tx_logged, relative),
+            None,
+            "owned >PATH_MAX destination must be handed over cleanly, not left failed"
+        );
+        let inspected = disk
+            .inspect_delete_transaction(bucket, &key, tx_logged)
+            .await
+            .expect("inspect handed-over >PATH_MAX tx (log must not be failed)");
+        assert_eq!(inspected.state, DeleteRecoveryState::NewPrepared);
+
+        // 3. Prepare a second logged >PATH_MAX delete (on a sibling >PATH_MAX key)
+        //    and simulate a crash reopen so delete_log::replay (rebuild_transaction)
+        //    runs on >PATH_MAX tx_dir and data_path without ENAMETOOLONG.
+        let mut key_replay = String::from("fused-rp/");
+        let remaining_replay = key_size - key_replay.len();
+        key_replay.push_str(&segment.repeat((remaining_replay - 1) / segment.len()));
+        key_replay.push_str(&"r".repeat(key_size - key_replay.len()));
+        let object_replay = base.join(&key_replay);
+        fs::create_dir_all(&object_replay).await.expect("create replay object dir");
+        let dd_replay = Uuid::new_v4();
+        assert!(object_replay.join(dd_replay.to_string()).as_os_str().len() > libc::PATH_MAX as usize);
+        {
+            let obj_fd = open(
+                &object_replay,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open replay object dir");
+            mkdirat(&obj_fd, dd_replay.to_string(), Mode::RWXU).expect("mkdir replay data dir");
+            let dd_fd = openat(
+                &obj_fd,
+                dd_replay.to_string(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open replay data dir");
+            let mut f = std::fs::File::from(
+                openat(
+                    &dd_fd,
+                    "part.1",
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create replay part.1"),
+            );
+            f.write_all(b"payload").expect("write replay part.1");
+        }
+        let info_replay = test_file_info(&key_replay, Uuid::new_v4(), Some(dd_replay), None);
+        let original_replay = test_meta(info_replay.clone());
+        fs::write(object_replay.join(STORAGE_FORMAT_FILE), &original_replay)
+            .await
+            .expect("write replay xl.meta");
+
+        let tx_replay = Uuid::new_v4();
+        assert_eq!(
+            disk.try_fused_recoverable_delete_version(bucket, &key_replay, &info_replay, &opts, tx_replay, None)
+                .await
+                .expect("prepare logged >PATH_MAX delete for replay"),
+            Some(())
+        );
+        drop(log);
+        let disk = reopen_after_crash(&dir, disk).await;
+        let replayed = disk
+            .inspect_delete_transaction(bucket, &key_replay, tx_replay)
+            .await
+            .expect("inspect replayed >PATH_MAX tx");
+        assert_eq!(replayed.state, DeleteRecoveryState::NewPrepared);
+        let handed_over = disk
+            .inspect_delete_transaction(bucket, &key, tx_logged)
+            .await
+            .expect("inspect handed-over >PATH_MAX tx after reopen");
+        assert_eq!(handed_over.state, DeleteRecoveryState::NewPrepared);
     }
 }
 

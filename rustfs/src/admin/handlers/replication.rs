@@ -320,6 +320,44 @@ async fn ensure_not_site_replication_peer_connection_update(target: &BucketTarge
     reject_site_replication_peer_connection_update(target, matched_peer_deployment_id.as_deref())
 }
 
+async fn apply_remote_target_update(
+    target: &mut BucketTarget,
+    remote_target: &BucketTarget,
+    update_ops: &[TargetUpdateOp],
+) -> S3Result<()> {
+    // Check ownership once against the stored target. The credentials update
+    // can itself install a peer deployment ID before the TLS operation.
+    if update_ops.contains(&TargetUpdateOp::Credentials) || update_ops.contains(&TargetUpdateOp::Tls) {
+        ensure_not_site_replication_peer_connection_update(target).await?;
+    }
+    for op in update_ops {
+        match op {
+            TargetUpdateOp::Credentials => {
+                target.credentials = remote_target.credentials.clone();
+                target.endpoint = remote_target.endpoint.clone();
+                target.secure = remote_target.secure;
+                target.target_bucket = remote_target.target_bucket.clone();
+                target.skip_tls_verify = remote_target.skip_tls_verify;
+                target.ca_cert_pem = remote_target.ca_cert_pem.clone();
+                target.deployment_id = remote_target.deployment_id.clone();
+            }
+            TargetUpdateOp::Sync => target.replication_sync = remote_target.replication_sync,
+            TargetUpdateOp::Proxy => target.disable_proxy = remote_target.disable_proxy,
+            TargetUpdateOp::Tls => target.skip_tls_verify = remote_target.skip_tls_verify,
+            // Recorded and listed, as on create. Like MinIO, which
+            // keeps this value on the target and probes every target
+            // on one fixed interval, the heartbeat does not read it.
+            TargetUpdateOp::HealthCheck => target.health_check_duration = remote_target.health_check_duration,
+            TargetUpdateOp::Bandwidth => target.bandwidth_limit = remote_target.bandwidth_limit,
+            TargetUpdateOp::Path => target.path = remote_target.path.clone(),
+        }
+    }
+    if update_ops.contains(&TargetUpdateOp::Tls) {
+        validate_remote_target_tls_settings(target)?;
+    }
+    Ok(())
+}
+
 /// MinIO's error code for a locked source bucket whose replication destination
 /// has no Object Lock; clients written against MinIO match on it.
 const REPLICATION_DESTINATION_MISSING_LOCK_CODE: &str = "ReplicationDestinationMissingLockError";
@@ -969,48 +1007,7 @@ impl Operation for SetRemoteTargetHandler {
                     .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Failed to serialize target"))?,
             };
 
-            // Overlay only the requested field groups onto the stored target
-            // (MinIO `TargetUpdateType` semantics); everything else — including
-            // credentials — stays as persisted.
-            for op in &update_ops {
-                match op {
-                    TargetUpdateOp::Credentials => {
-                        // An operator never knows the site replicator's
-                        // credentials, so overwriting a peer-owned target's
-                        // connection settings would break sync. MinIO drops the
-                        // change and still reports success; reject it so the
-                        // caller learns the edit did not apply. Peer ownership
-                        // is probed three ways — the stored deployment id
-                        // (covers peers registered under an alternate
-                        // NAT/rewritten address) and either scheme derivation
-                        // of the stored endpoint (a stale `secure` flag must not
-                        // bypass the guard via a default-port mismatch).
-                        ensure_not_site_replication_peer_connection_update(&target).await?;
-                        target.credentials = remote_target.credentials.clone();
-                        target.endpoint = remote_target.endpoint.clone();
-                        target.secure = remote_target.secure;
-                        target.target_bucket = remote_target.target_bucket.clone();
-                        target.skip_tls_verify = remote_target.skip_tls_verify;
-                        target.ca_cert_pem = remote_target.ca_cert_pem.clone();
-                        target.deployment_id = remote_target.deployment_id.clone();
-                    }
-                    TargetUpdateOp::Sync => target.replication_sync = remote_target.replication_sync,
-                    TargetUpdateOp::Proxy => target.disable_proxy = remote_target.disable_proxy,
-                    TargetUpdateOp::Tls => {
-                        ensure_not_site_replication_peer_connection_update(&target).await?;
-                        target.skip_tls_verify = remote_target.skip_tls_verify;
-                    }
-                    // Recorded and listed, as on create. Like MinIO, which
-                    // keeps this value on the target and probes every target
-                    // on one fixed interval, the heartbeat does not read it.
-                    TargetUpdateOp::HealthCheck => target.health_check_duration = remote_target.health_check_duration,
-                    TargetUpdateOp::Bandwidth => target.bandwidth_limit = remote_target.bandwidth_limit,
-                    TargetUpdateOp::Path => target.path = remote_target.path.clone(),
-                }
-            }
-            if update_ops.contains(&TargetUpdateOp::Tls) {
-                validate_remote_target_tls_settings(&target)?;
-            }
+            apply_remote_target_update(&mut target, &remote_target, &update_ops).await?;
 
             warn!(
                 bucket = %bucket,
@@ -2425,6 +2422,36 @@ mod tests {
 
         assert_eq!(params.get("bucket"), Some(&"foo/bar".to_string()));
         assert_eq!(params.get("flag"), Some(&"a b".to_string()));
+    }
+
+    #[tokio::test]
+    async fn combined_credentials_and_tls_check_only_the_stored_peer_identity() {
+        let mut stored = BucketTarget {
+            endpoint: "ordinary.example:9000".into(),
+            ..Default::default()
+        };
+        let replacement = BucketTarget {
+            endpoint: "peer.example:9000".into(),
+            deployment_id: "peer-b".into(),
+            secure: true,
+            skip_tls_verify: true,
+            ..Default::default()
+        };
+        let ops = [TargetUpdateOp::Credentials, TargetUpdateOp::Tls];
+        super::apply_remote_target_update(&mut stored, &replacement, &ops)
+            .await
+            .expect("ordinary target can become a peer");
+        assert_eq!(stored.deployment_id, "peer-b");
+        assert!(stored.skip_tls_verify);
+
+        for changes in [&ops[..], &[TargetUpdateOp::Tls][..], &[TargetUpdateOp::Credentials][..]] {
+            let err = super::apply_remote_target_update(&mut stored, &BucketTarget::default(), changes)
+                .await
+                .expect_err("stored peer must remain protected");
+            assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
+            assert_eq!(stored.deployment_id, "peer-b");
+            assert!(stored.skip_tls_verify);
+        }
     }
 
     #[test]
