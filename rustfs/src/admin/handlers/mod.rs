@@ -74,6 +74,7 @@ pub(crate) mod object_versions_v5;
 pub mod object_zip_download;
 pub mod oidc;
 pub mod on_demand_migration;
+mod operation_claims_v5;
 pub(crate) mod pagination_v5;
 pub mod plugin_attempt;
 pub mod plugin_delegation;

@@ -232,7 +232,7 @@ pub mod bucket {
     }
 
     pub mod metadata_sys {
-        pub use crate::bucket::metadata_sys::BucketSettingsSnapshot;
+        pub use crate::bucket::metadata_sys::{BucketSettingsSnapshot, ReplicationRuleCommit, ReplicationRuleRequest};
         pub use rustfs_lifecycle::{HourlyLifecycleConfiguration, HourlyLifecycleRule, HourlyLifecycleUpdate};
 
         pub use crate::bucket::metadata_sys::{

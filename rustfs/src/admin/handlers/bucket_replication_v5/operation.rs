@@ -1,0 +1,652 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{
+    AdminRequest, AdminResponse, BucketSettingsSnapshot, Operation, Params, READ_RULES, S3Result, StatusCode,
+    authenticate_settings_request, authorize_bucket_setting_read, json, owned_json_response, s3_error, valid_bucket,
+};
+use crate::admin::handlers::operation_claims_v5::{
+    OperationReceipt, SitePropagation, SitePropagationOutcome, list_replication_operation_ids, read_replication_operation,
+    replication_operation_resource,
+};
+use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
+use crate::admin::storage_api::runtime::ECStore;
+use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleRequest;
+use rustfs_s3_types::S3ErrorCode;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::{Uuid, Variant, Version};
+
+const OPERATION_PREFIX: &str = "save-replication-rule-";
+
+pub(in crate::admin::handlers) struct GetOperationV5Handler;
+pub(in crate::admin::handlers) struct ListOperationsV5Handler;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListQuery {
+    target: Option<String>,
+    filter: Option<String>,
+    page_size: Option<String>,
+    page_token: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ListCursor {
+    after: Uuid,
+    admitted_by: OffsetDateTime,
+}
+
+fn filter_state(expression: &str) -> S3Result<String> {
+    let invalid = || s3_error!(InvalidArgument, "expected a single operation state equality");
+    let literal = expression.trim().strip_prefix("state").ok_or_else(invalid)?.trim_start();
+    let literal = literal.strip_prefix('=').ok_or_else(invalid)?;
+    let state: String = serde_json::from_str(literal).map_err(|_| invalid())?;
+    match state.as_str() {
+        "PENDING" | "RUNNING" | "SUCCEEDED" | "PARTIAL" | "FAILED" => Ok(state),
+        _ => Err(invalid()),
+    }
+}
+
+fn target_bucket(target: &str) -> S3Result<&str> {
+    let invalid = || s3_error!(InvalidArgument, "invalid operation target");
+    let bucket = target
+        .strip_prefix("buckets/")
+        .and_then(|rest| rest.strip_suffix("/replication"))
+        .ok_or_else(invalid)?;
+    valid_bucket(bucket).map_err(|_| invalid())?;
+    Ok(bucket)
+}
+
+fn operation_id(name: &str) -> Option<Uuid> {
+    let id = name.strip_prefix(OPERATION_PREFIX)?;
+    let parsed = Uuid::try_parse(id).ok()?;
+    (parsed.get_variant() == Variant::RFC4122
+        && parsed.get_version() == Some(Version::Random)
+        && parsed.hyphenated().to_string() == id)
+        .then_some(parsed)
+}
+
+pub(super) fn caller_digest(req: &AdminRequest) -> S3Result<[u8; 32]> {
+    let cred = req
+        .req_info()
+        .and_then(|info| info.cred.as_ref())
+        .ok_or_else(|| s3_error!(AccessDenied))?;
+    let mut digest = Sha256::new();
+    digest.update(b"rustfs.admin.v5.operation.caller.v1\0");
+    for value in [&cred.access_key, &cred.parent_user, &cred.session_token] {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    Ok(digest.finalize().into())
+}
+
+fn time_string(time: OffsetDateTime) -> S3Result<String> {
+    time.format(&Rfc3339).map_err(|_| s3_error!(ServiceUnavailable))
+}
+
+pub(super) fn render_operation(bucket: &str, id: Uuid, receipt: OperationReceipt) -> S3Result<Value> {
+    let mut output = json!({
+        "name": format!("operations/{OPERATION_PREFIX}{id}"),
+        "done": false,
+        "metadata": {
+            "target": format!("buckets/{bucket}/replication"),
+            "createTime": time_string(receipt.admitted_at)?,
+            "resultsAvailable": false,
+            "cancelable": false,
+            "state": "PENDING",
+        },
+    });
+    if let Some(conflict_at) = receipt.conflict_at {
+        output["done"] = json!(true);
+        output["metadata"]["state"] = json!("FAILED");
+        output["metadata"]["updateTime"] = json!(time_string(conflict_at)?);
+        output["error"] = json!({
+            "code": 10,
+            "message": "replication configuration changed before the commit",
+            "details": [],
+        });
+        return Ok(output);
+    }
+    let Some(commit) = receipt.commit else {
+        return Ok(output);
+    };
+    let mut steps = vec![json!({"step": "SAVE_RULE", "state": "SUCCEEDED"})];
+    let (state, updated) = match receipt.propagation {
+        SitePropagation::NotRequired => ("SUCCEEDED", commit.revision),
+        SitePropagation::Pending => {
+            output["metadata"]["state"] = json!("RUNNING");
+            output["metadata"]["updateTime"] = json!(time_string(commit.revision)?);
+            return Ok(output);
+        }
+        SitePropagation::Confirmed { outcome, completed_at } => match outcome {
+            SitePropagationOutcome::Succeeded => {
+                steps.push(json!({"step": "SITE_REPLICATION", "state": "SUCCEEDED"}));
+                ("SUCCEEDED", completed_at)
+            }
+            SitePropagationOutcome::Failed => {
+                steps.push(json!({"step": "SITE_REPLICATION", "state": "FAILED", "reason": "PEER_UPDATE_FAILED"}));
+                ("PARTIAL", completed_at)
+            }
+            SitePropagationOutcome::Unconfirmed => {
+                steps.push(json!({"step": "SITE_REPLICATION", "state": "FAILED", "reason": "PEER_UPDATE_UNCONFIRMED"}));
+                ("PARTIAL", completed_at)
+            }
+        },
+    };
+    output["done"] = json!(true);
+    output["metadata"]["state"] = json!(state);
+    output["metadata"]["updateTime"] = json!(time_string(updated)?);
+    output["response"] = json!({"state": state, "steps": steps, "ruleId": commit.rule_id, "targetArn": commit.target_arn});
+    Ok(output)
+}
+
+async fn read_operation(
+    store: Arc<ECStore>,
+    req: &mut AdminRequest,
+    request: ReplicationRuleRequest,
+    target: Option<&str>,
+) -> S3Result<Option<(String, OperationReceipt)>> {
+    let Some((bucket, incarnation)) = replication_operation_resource(store.clone(), request)
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?
+    else {
+        return Ok(None);
+    };
+    if target.is_some_and(|target| target != bucket) {
+        return Ok(None);
+    }
+    valid_bucket(&bucket)?;
+    let snapshot = BucketSettingsSnapshot::read(store.clone(), &bucket)
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    if snapshot.metadata().is_none_or(|row| row.bucket_incarnation_id != incarnation) {
+        return Ok(None);
+    }
+    authorize_bucket_setting_read(req.envelope_mut(), &bucket, READ_RULES, &snapshot).await?;
+    let receipt = read_replication_operation(store, request, &snapshot)
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    Ok(receipt.map(|receipt| (bucket, receipt)))
+}
+
+#[async_trait::async_trait]
+impl Operation for GetOperationV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let store = authenticate_settings_request(&mut req).await?;
+        if req.uri().query().is_some_and(|query| !query.is_empty()) {
+            return Err(s3_error!(InvalidArgument, "operation reads take no query parameters"));
+        }
+        let not_found = || s3_error!(NoSuchKey, "operation not found");
+        let id = params.get("operation").and_then(operation_id).ok_or_else(not_found)?;
+        let request = ReplicationRuleRequest {
+            id,
+            caller_digest: caller_digest(&req)?,
+        };
+        let (bucket, receipt) = read_operation(store, &mut req, request, None).await?.ok_or_else(not_found)?;
+        owned_json_response(StatusCode::OK, &render_operation(&bucket, id, receipt)?)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for ListOperationsV5Handler {
+    async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let store = authenticate_settings_request(&mut req).await?;
+        let query: ListQuery = parse_query(req.uri().query())?;
+        let target = query.target.as_deref().map(target_bucket).transpose()?;
+        let state = query.filter.as_deref().map(filter_state).transpose()?;
+        let size = page_size(query.page_size.as_deref())?;
+        let caller_digest = caller_digest(&req)?;
+        let scope = PageScope::new(&req, "ListOperations", &(caller_digest, target, &state))?;
+        let cursor = scope.decode::<ListCursor>(query.page_token.as_deref())?;
+        let now = OffsetDateTime::now_utc();
+        let (start, admitted_by) = cursor.map_or((None, now), |cursor| (Some(cursor.after), cursor.admitted_by));
+        if now - admitted_by >= Duration::minutes(15) {
+            return Err(invalid_page_token());
+        }
+
+        let mut operations = Vec::with_capacity(size);
+        let mut after = start;
+        let mut continuation = None;
+        let more = 'pages: loop {
+            let (ids, next) = list_replication_operation_ids(store.clone(), &caller_digest, start, continuation)
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable))?;
+            for id in ids {
+                let request = ReplicationRuleRequest { id, caller_digest };
+                let (bucket, receipt) = match read_operation(store.clone(), &mut req, request, target).await {
+                    Ok(Some(operation)) => operation,
+                    Ok(None) => continue,
+                    Err(error) if error.code() == &S3ErrorCode::AccessDenied => continue,
+                    Err(error) => return Err(error),
+                };
+                if receipt.admitted_at > admitted_by {
+                    continue;
+                }
+                let operation = render_operation(&bucket, id, receipt)?;
+                if state.as_deref().is_some_and(|state| operation["metadata"]["state"] != state) {
+                    continue;
+                }
+                // Only another visible match warrants a token. Resume after the
+                // last item returned, so permissions are checked again next time.
+                if operations.len() == size {
+                    break 'pages true;
+                }
+                operations.push(operation);
+                after = Some(id);
+            }
+            if next.is_none() {
+                break false;
+            }
+            continuation = next;
+        };
+        let mut result = json!({"operations": operations});
+        if more {
+            let after = after.ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            result["nextPageToken"] = json!(scope.encode(&ListCursor { after, admitted_by })?);
+        }
+        owned_json_response(StatusCode::OK, &result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::handlers::operation_claims_v5::{OperationBinding, claim_operation};
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleCommit;
+    use http::Method;
+    use proptest::prelude::*;
+
+    async fn listed_operations(req: AdminRequest) -> S3Result<Value> {
+        let response = ListOperationsV5Handler.call(req, Params::new()).await?;
+        let (status, _, mut body) = response.into_parts();
+        assert_eq!(status, StatusCode::OK);
+        Ok(serde_json::from_slice(&body.store_all_limited(8192).await.unwrap()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn replication_operation_requires_an_authenticated_context() {
+        let req = TestRequest::new(Method::GET, "/rustfs/admin/v5/operations/not-found").build();
+        let error = GetOperationV5Handler
+            .call(req, Params::new())
+            .await
+            .expect_err("no server context");
+        assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn replication_operation_reads_authorized_original_bucket_only() {
+        use super::super::{revision, save::SaveBucketReplicationRuleV5Handler};
+        use crate::admin::storage_api::bucket::target::{BucketTarget, BucketTargetType, BucketTargets};
+        use crate::app::context::{AppContext, IamHandle, ServerContextSlot};
+        use crate::storage::access_owned::bucket_replication_lifecycle::{
+            SITE_REPLICATION_GATE_FORCE_DISABLED, SITE_REPLICATION_GATE_TEST_OVERRIDE,
+        };
+        use crate::storage::authorization::tests::fixture::TestKms;
+        use crate::storage::storage_api::ecstore_bucket::metadata::{
+            BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG,
+        };
+        use crate::storage::storage_api::{
+            contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions},
+            ecstore_bucket::metadata_sys::init_bucket_metadata_sys,
+        };
+        use rustfs_iam::store::{Store as _, UserType, object::IAM_CONFIG_PREFIX, object::ObjectStore};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use rustfs_policy::policy::Policy;
+        use std::sync::{Arc, atomic::Ordering};
+
+        struct RestoreSiteReplicationGate(u8);
+
+        impl Drop for RestoreSiteReplicationGate {
+            fn drop(&mut self) {
+                SITE_REPLICATION_GATE_TEST_OVERRIDE.store(self.0, Ordering::SeqCst);
+            }
+        }
+
+        crate::app::gating_test_env::run_large_stack_test("replication-operation-read", || async {
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            assert!(crate::admin::handlers::admin_v5::single_node_deployment(&store));
+            ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .unwrap();
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.unwrap();
+            let access_key = "operation-reader";
+            let secret_key = "operation-reader-fixture-secret";
+            iam.create_user(
+                access_key,
+                &AddOrUpdateUserReq {
+                    secret_key: secret_key.to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .unwrap();
+            let policy = "replication-operation-read";
+            iam.set_policy(
+                policy,
+                Policy::parse_config(br#"{
+                    "Version":"2012-10-17",
+                    "Statement":[{"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:PutReplicationConfiguration"],"Resource":"arn:aws:s3:::replication-operation-read"}]
+                }"#).unwrap(),
+            )
+            .await
+            .unwrap();
+            iam.policy_db_set(access_key, UserType::Reg, false, policy).await.unwrap();
+            init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+            let bucket = "replication-operation-read";
+            store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::new(AppContext::new(
+                Arc::clone(&store),
+                Arc::new(IamHandle::new(Arc::clone(&iam))),
+                Arc::new(TestKms),
+            ))));
+            assert!(
+                slot.installed_app_context()
+                    .unwrap()
+                    .publish_action_credentials(rustfs_credentials::Credentials {
+                        access_key: "operation-root".to_owned(),
+                        secret_key: "operation-fixture-secret".to_owned(),
+                        status: "on".to_owned(),
+                        ..Default::default()
+                    })
+            );
+            let id = Uuid::from_u128(0x10000000_0000_4000_8000_000000000000);
+            let path = format!("/rustfs/admin/v5/operations/{OPERATION_PREFIX}{id}");
+            let build = || TestRequest::new(Method::GET, path.as_str()).extension(slot.clone());
+            let caller = || build().credentials(access_key, secret_key, None).build();
+            let list = |query: &str| {
+                TestRequest::new(Method::GET, format!("/rustfs/admin/v5/operations{query}").as_str())
+                    .header("host", "manage.test")
+                    .extension(slot.clone())
+            };
+            let list_caller = |query: &str| list(query).credentials(access_key, secret_key, None).build();
+            let list_root = |query: &str| {
+                list(query)
+                    .credentials("operation-root", "operation-fixture-secret", None)
+                    .build()
+            };
+            store
+                .update_bucket_metadata_config(
+                    bucket,
+                    BUCKET_VERSIONING_CONFIG,
+                    b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+                )
+                .await
+                .unwrap();
+            let target = "arn:rustfs:replication::operation-test:replica";
+            store
+                .update_bucket_metadata_config(
+                    bucket,
+                    BUCKET_TARGETS_FILE,
+                    serde_json::to_vec(&BucketTargets {
+                        targets: vec![BucketTarget {
+                            arn: target.to_owned(),
+                            source_bucket: bucket.to_owned(),
+                            target_bucket: "replica".to_owned(),
+                            endpoint: "replica.test".to_owned(),
+                            target_type: BucketTargetType::ReplicationService,
+                            ..Default::default()
+                        }],
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let snapshot = BucketSettingsSnapshot::read(Arc::clone(&store), bucket).await.unwrap();
+            let row = snapshot.metadata().unwrap();
+            let etag = revision(row, &format!("buckets/{bucket}/replication"), row.replication_config_updated_at, &[]);
+            let input = json!({
+                "intent": "CREATE",
+                "rule": {"status": "Enabled", "priority": 1},
+                "destination": {"target": format!("buckets/{bucket}/replicationTargets/{target}")},
+                "requestId": id,
+                "etag": etag,
+            });
+            let save_path = format!("/rustfs/admin/v5/buckets/{bucket}/replication:saveRule");
+            let mut router = matchit::Router::new();
+            router.insert("/rustfs/admin/v5/operations/{operation}", ()).unwrap();
+            router
+                .insert("/rustfs/admin/v5/buckets/{bucket}/replication:saveRule", ())
+                .unwrap();
+            let save = |body: &Value| {
+                TestRequest::new(Method::POST, save_path.as_str())
+                    .credentials(access_key, secret_key, None)
+                    .extension(slot.clone())
+                    .header("content-type", "application/json")
+                    .body(body.to_string())
+                    .build()
+            };
+            let save_params = || router.at(&save_path).unwrap().params;
+            let _site_gate = RestoreSiteReplicationGate(
+                SITE_REPLICATION_GATE_TEST_OVERRIDE.swap(SITE_REPLICATION_GATE_FORCE_DISABLED, Ordering::SeqCst),
+            );
+            let (first, concurrent) = tokio::join!(
+                SaveBucketReplicationRuleV5Handler.call(save(&input), save_params()),
+                SaveBucketReplicationRuleV5Handler.call(save(&input), save_params()),
+            );
+            let (status, _, mut body) = first.unwrap().into_parts();
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let receipt: Value = serde_json::from_slice(&body.store_all_limited(4096).await.unwrap()).unwrap();
+            assert_eq!(receipt["response"]["ruleId"], id.to_string());
+            assert_eq!(receipt["response"]["state"], "SUCCEEDED");
+            let (_, _, mut replay) = concurrent.unwrap().into_parts();
+            let replay: Value = serde_json::from_slice(&replay.store_all_limited(4096).await.unwrap()).unwrap();
+            assert_eq!(receipt, replay);
+
+            store
+                .update_bucket_metadata_config(bucket, BUCKET_REPLICATION_CONFIG, Vec::new())
+                .await
+                .unwrap();
+            let (_, _, mut replay) = SaveBucketReplicationRuleV5Handler
+                .call(save(&input), save_params())
+                .await
+                .unwrap()
+                .into_parts();
+            let replay: Value = serde_json::from_slice(&replay.store_all_limited(4096).await.unwrap()).unwrap();
+            assert_eq!(receipt, replay);
+            let row = BucketSettingsSnapshot::read(Arc::clone(&store), bucket).await.unwrap();
+            assert!(row.metadata().unwrap().replication_config_xml.is_empty());
+            let mut different = input.clone();
+            different["rule"]["priority"] = json!(2);
+            let reused = SaveBucketReplicationRuleV5Handler
+                .call(save(&different), save_params())
+                .await
+                .unwrap_err();
+            assert_eq!(reused.code().as_str(), "RequestIdReused");
+            let params = || router.at(&path).unwrap().params;
+            let denied = GetOperationV5Handler.call(build().build(), params()).await.unwrap_err();
+            assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+            let (status, _, _) = GetOperationV5Handler.call(caller(), params()).await.unwrap().into_parts();
+            assert_eq!(status, StatusCode::OK);
+
+            let mut authenticated = list_caller("");
+            authenticate_settings_request(&mut authenticated).await.unwrap();
+            let owner = caller_digest(&authenticated).unwrap();
+            let pending = Uuid::from_u128(0x30000000_0000_4000_8000_000000000000);
+            let hidden = Uuid::from_u128(0x20000000_0000_4000_8000_000000000000);
+            let hidden_bucket = "replication-operation-hidden";
+            store.make_bucket(hidden_bucket, &MakeBucketOptions::default()).await.unwrap();
+            let hidden_snapshot = BucketSettingsSnapshot::read(Arc::clone(&store), hidden_bucket).await.unwrap();
+            let binding = OperationBinding {
+                bucket: bucket.to_owned(),
+                bucket_incarnation: row.metadata().unwrap().bucket_incarnation_id,
+                request_digest: [42; 32],
+            };
+            let hidden_binding = OperationBinding {
+                bucket: hidden_bucket.to_owned(),
+                bucket_incarnation: hidden_snapshot.metadata().unwrap().bucket_incarnation_id,
+                ..binding.clone()
+            };
+            claim_operation(
+                Arc::clone(&store),
+                ReplicationRuleRequest {
+                    id: pending,
+                    caller_digest: owner,
+                },
+                &binding,
+                false,
+            )
+            .await
+            .unwrap();
+            claim_operation(
+                Arc::clone(&store),
+                ReplicationRuleRequest {
+                    id: hidden,
+                    caller_digest: owner,
+                },
+                &hidden_binding,
+                false,
+            )
+            .await
+            .unwrap();
+
+            let first_page = listed_operations(list_caller("?pageSize=1")).await.unwrap();
+            assert_eq!(first_page["operations"], json!([receipt]));
+            let token = first_page["nextPageToken"].as_str().unwrap();
+            let next = format!("?pageSize=2&pageToken={token}");
+
+            let late = Uuid::from_u128(0x40000000_0000_4000_8000_000000000000);
+            claim_operation(
+                Arc::clone(&store),
+                ReplicationRuleRequest {
+                    id: late,
+                    caller_digest: owner,
+                },
+                &binding,
+                false,
+            )
+            .await
+            .unwrap();
+            let page = listed_operations(list_caller(&next)).await.unwrap();
+            assert_eq!(page["operations"].as_array().unwrap().len(), 1);
+            assert_eq!(page["operations"][0]["name"], format!("operations/{OPERATION_PREFIX}{pending}"));
+            assert!(page.get("nextPageToken").is_none());
+
+            for query in [
+                format!("{next}&target=buckets/{bucket}/replication"),
+                format!("{next}&filter=state%3D%22PENDING%22"),
+            ] {
+                let error = listed_operations(list_caller(&query)).await.unwrap_err();
+                assert_eq!(error.code().as_str(), "InvalidPageToken");
+            }
+            assert_eq!(listed_operations(list_root("")).await.unwrap(), json!({"operations": []}));
+            assert_eq!(listed_operations(list_root(&next)).await.unwrap_err().code().as_str(), "InvalidPageToken");
+            assert_eq!(listed_operations(list("").build()).await.unwrap_err().code(), &S3ErrorCode::AccessDenied);
+            let selected = format!("?target=buckets/{bucket}/replication&filter=state%3D%22SUCCEEDED%22");
+            assert_eq!(listed_operations(list_caller(&selected)).await.unwrap(), json!({"operations": [receipt]}));
+            let scope = PageScope::new(&authenticated, "ListOperations", &(owner, None::<&str>, None::<String>)).unwrap();
+            let expired = scope
+                .encode(&ListCursor {
+                    after: id,
+                    admitted_by: OffsetDateTime::now_utc() - Duration::minutes(16),
+                })
+                .unwrap();
+            assert_eq!(
+                listed_operations(list_caller(&format!("?pageToken={expired}")))
+                    .await
+                    .unwrap_err()
+                    .code()
+                    .as_str(),
+                "InvalidPageToken"
+            );
+
+            iam.policy_db_set(access_key, UserType::Reg, false, "").await.unwrap();
+            let revoked = GetOperationV5Handler.call(caller(), params()).await.unwrap_err();
+            assert_eq!(revoked.code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(listed_operations(list_caller(&next)).await.unwrap(), json!({"operations": []}));
+            iam.policy_db_set(access_key, UserType::Reg, false, policy).await.unwrap();
+            store.delete_bucket(bucket, &DeleteBucketOptions::default()).await.unwrap();
+            store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+            let gone = GetOperationV5Handler.call(caller(), params()).await.unwrap_err();
+            assert_eq!(gone.code(), &S3ErrorCode::NoSuchKey);
+            assert_eq!(listed_operations(list_caller("")).await.unwrap(), json!({"operations": []}));
+            let rebound = SaveBucketReplicationRuleV5Handler
+                .call(save(&input), save_params())
+                .await
+                .unwrap_err();
+            assert_eq!(rebound.code().as_str(), "RequestIdReused");
+        });
+    }
+
+    proptest! {
+        #[test]
+        fn list_operation_filter_only_accepts_known_states(state in any::<String>()) {
+            let expression = format!("state = {}", serde_json::to_string(&state).unwrap());
+            prop_assert_eq!(filter_state(&expression).is_ok(), matches!(state.as_str(), "PENDING" | "RUNNING" | "SUCCEEDED" | "PARTIAL" | "FAILED"));
+        }
+
+        #[test]
+        fn replication_operation_id_only_accepts_the_canonical_resource_segment(
+            seed in any::<[u8; 16]>(),
+            suffix in any::<String>(),
+        ) {
+            let id = uuid::Builder::from_random_bytes(seed).into_uuid();
+            let canonical = format!("{OPERATION_PREFIX}{id}");
+            prop_assert_eq!(operation_id(&canonical), Some(id));
+            if !suffix.is_empty() {
+                prop_assert_eq!(operation_id(&format!("{canonical}{suffix}")), None);
+            }
+        }
+    }
+
+    #[test]
+    fn replication_operation_distinguishes_local_commit_from_site_delivery() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let id = Uuid::new_v4();
+        let operation = format!("{OPERATION_PREFIX}{id}");
+        assert_eq!(operation_id(&operation), Some(id));
+        assert_eq!(operation_id(&format!("{OPERATION_PREFIX}{}", id.simple())), None);
+        let mut receipt = OperationReceipt {
+            admitted_at: now,
+            commit: None,
+            conflict_at: None,
+            propagation: SitePropagation::Pending,
+        };
+        let pending = render_operation("source", id, receipt.clone()).unwrap();
+        assert_eq!(pending["metadata"]["state"], "PENDING");
+        assert_eq!(pending["done"], false);
+        assert!(pending.get("response").is_none());
+        let mut conflicted = receipt.clone();
+        conflicted.conflict_at = Some(now);
+        let conflicted = render_operation("source", id, conflicted).unwrap();
+        assert_eq!(conflicted["done"], true);
+        assert_eq!(conflicted["error"]["code"], 10);
+        assert!(conflicted.get("response").is_none());
+        receipt.commit = Some(ReplicationRuleCommit {
+            request: ReplicationRuleRequest {
+                id,
+                caller_digest: [0; 32],
+            },
+            rule_id: "rule".to_owned(),
+            target_arn: "arn:rustfs:replication::id:destination".to_owned(),
+            revision: now,
+        });
+        let running = render_operation("source", id, receipt.clone()).unwrap();
+        assert_eq!(running["name"], format!("operations/{operation}"));
+        assert_eq!(running["metadata"]["state"], "RUNNING");
+        assert_eq!(running["done"], false);
+        assert!(running.get("response").is_none());
+        receipt.propagation = SitePropagation::NotRequired;
+        let success = render_operation("source", id, receipt.clone()).unwrap();
+        assert_eq!(success["response"]["state"], "SUCCEEDED");
+        assert_eq!(success["response"]["steps"].as_array().unwrap().len(), 1);
+        receipt.propagation = SitePropagation::Confirmed {
+            outcome: SitePropagationOutcome::Failed,
+            completed_at: now,
+        };
+        let partial = render_operation("source", id, receipt).unwrap();
+        assert_eq!(partial["metadata"]["updateTime"], "1970-01-01T00:00:00Z");
+        assert_eq!(partial["done"], true);
+        assert_eq!(partial["response"]["state"], "PARTIAL");
+        assert_eq!(partial["response"]["steps"][1]["reason"], "PEER_UPDATE_FAILED");
+        assert!(partial.get("error").is_none());
+    }
+}

@@ -155,6 +155,7 @@ mod policy;
 pub(crate) use policy::{bucket_policy_has_unconditional_public_grant, replace_bucket_policy};
 mod public_access_block;
 mod replication;
+pub(crate) use replication::validate_replication_config_targets;
 mod request_payment;
 mod tagging;
 pub(crate) use tagging::replace_bucket_tags;

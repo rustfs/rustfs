@@ -13,8 +13,8 @@ use super::{
         GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
     },
     bucket_replication_v5::{
-        DeleteReplicationTargetV5Handler, GetBucketReplicationV5Handler, ListReplicationTargetsV5Handler,
-        RemoveBucketReplicationRuleV5Handler,
+        DeleteReplicationTargetV5Handler, GetBucketReplicationV5Handler, GetOperationV5Handler, ListOperationsV5Handler,
+        ListReplicationTargetsV5Handler, RemoveBucketReplicationRuleV5Handler, SaveBucketReplicationRuleV5Handler,
     },
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
@@ -49,6 +49,7 @@ use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::object_store_from_envelope;
+use crate::admin::storage_api::ECStore;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use matchit::Params;
@@ -61,6 +62,12 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/apiCapabilities",
         AdminOperation(&GetApiCapabilitiesHandler),
     )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/operations/{operation}",
+        AdminOperation(&GetOperationV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/operations", AdminOperation(&ListOperationsV5Handler))?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/quota",
@@ -264,6 +271,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&RemoveBucketReplicationRuleV5Handler),
     )?;
     router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/replication:saveRule",
+        AdminOperation(&SaveBucketReplicationRuleV5Handler),
+    )?;
+    router.insert(
         Method::GET,
         "/rustfs/admin/v5/buckets/{bucket}/migration",
         AdminOperation(&BucketMigrationRead::Config),
@@ -397,6 +409,10 @@ fn error_details(code: StatusCode, status: &str, reason: &str, message: &str) ->
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::CONFLICT && error.code().as_str() == "RequestIdReused" {
+        let body = error_details(status, "ABORTED", "REQUEST_ID_REUSED", "The request ID belongs to another request.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "BackfillRunChanged" {
         let body = error_details(
             status,
@@ -484,6 +500,16 @@ pub(crate) fn write_error<B>(
     *response.body_mut() = make_body(if head { Bytes::new() } else { body });
 }
 
+pub(super) fn single_node_deployment(store: &ECStore) -> bool {
+    store.instance_endpoint_snapshot().is_some_and(|pools| {
+        !pools.0.is_empty()
+            && pools.0.iter().all(|pool| {
+                let endpoints = pool.endpoints.as_ref();
+                !endpoints.is_empty() && endpoints.iter().all(|endpoint| endpoint.is_local)
+            })
+    })
+}
+
 fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     // A single node can speak for its whole deployment. Until peer support is
     // known, a distributed endpoint must not opt a client into any operation.
@@ -492,6 +518,8 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
     }
     let methods = [
         "GetApiCapabilities",
+        "GetOperation",
+        "ListOperations",
         "GetBucketQuota",
         "UpdateBucketQuota",
         "ClearBucketQuota",
@@ -549,6 +577,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         "ListReplicationTargets",
         "DeleteReplicationTarget",
         "RemoveBucketReplicationRule",
+        "SaveBucketReplicationRule",
         "SaveBucketNotificationRule",
         "RemoveBucketNotificationRule",
         "GetBucketLifecycle",
@@ -568,6 +597,7 @@ fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         .into_iter()
         .filter(|name| !matches!(*name, "GetKvOverview" | "VerifyKvEntryRead") || cfg!(feature = "bucket-engines"))
         .filter(|name| *name != "GetClusterSnapshot" || supports_section)
+        .filter(|name| *name != "SaveBucketReplicationRule" || !disabled.iter().any(|disabled| disabled == "GetOperation"))
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
         .collect();
     let mut views = Vec::new();
@@ -638,13 +668,7 @@ impl Operation for GetApiCapabilitiesHandler {
             return Err(s3_error!(InvalidArgument, "apiCapabilities takes no query parameters"));
         }
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let single_node = store.instance_endpoint_snapshot().is_some_and(|pools| {
-            !pools.0.is_empty()
-                && pools.0.iter().all(|pool| {
-                    let endpoints = pool.endpoints.as_ref();
-                    !endpoints.is_empty() && endpoints.iter().all(|endpoint| endpoint.is_local)
-                })
-        });
+        let single_node = single_node_deployment(&store);
         let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
         Ok(AdminResponse::new(
             StatusCode::OK,
@@ -675,6 +699,16 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn stopping_replication_saves_preserves_operation_reads() {
+        for (disabled, reads_available) in [("GetOperation", false), ("SaveBucketReplicationRule", true)] {
+            let advertised = capabilities(true, &[disabled.to_owned()]);
+            let methods = advertised["methods"].as_array().unwrap();
+            assert_eq!(methods.iter().any(|method| method == "GetOperation"), reads_available);
+            assert!(!methods.iter().any(|method| method == "SaveBucketReplicationRule"));
+        }
     }
 
     #[test]

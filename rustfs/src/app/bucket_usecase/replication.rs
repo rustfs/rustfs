@@ -18,7 +18,10 @@ use super::*;
 use rustfs_gateway_types::persistence::parse_replication_dto;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
-fn validate_replication_config_targets(targets: &BucketTargets, config: &PersistedReplicationConfiguration) -> S3Result<()> {
+pub(crate) fn validate_replication_config_targets(
+    targets: &BucketTargets,
+    config: &PersistedReplicationConfiguration,
+) -> S3Result<()> {
     let configured_arns = targets
         .targets
         .iter()

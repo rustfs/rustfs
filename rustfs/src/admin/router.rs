@@ -1025,6 +1025,9 @@ impl<T> S3Router<T> {
     /// cached an older capability response. Only called during stack assembly.
     pub(crate) fn disable_v5_methods(&mut self, methods: &[String]) -> std::io::Result<()> {
         let mut disabled = methods.to_vec();
+        if methods.iter().any(|method| method == "GetOperation") {
+            disabled.push("SaveBucketReplicationRule".into());
+        }
         if !cfg!(feature = "bucket-engines") {
             disabled.push("GetKvOverview".into());
             disabled.push("VerifyKvEntryRead".into());

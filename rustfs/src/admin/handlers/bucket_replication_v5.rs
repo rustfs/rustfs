@@ -42,6 +42,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 
+mod operation;
+mod save;
+mod save_request;
+
+pub(super) use operation::{GetOperationV5Handler, ListOperationsV5Handler};
+pub(super) use save::SaveBucketReplicationRuleV5Handler;
+
 pub(super) struct GetBucketReplicationV5Handler;
 pub(super) struct ListReplicationTargetsV5Handler;
 pub(super) struct DeleteReplicationTargetV5Handler;
@@ -192,6 +199,15 @@ fn remove_rule(row: &BucketMetadata, id: &str, etag: &str) -> S3Result<Vec<u8>> 
             s3_error!(ServiceUnavailable)
         }
     })?;
+    let (index, _) = find_operator_rule(config, id, etag)?;
+    remove_rule_xml(raw, config, index).ok_or_else(|| s3_error!(InvalidRequest, "replication document cannot be edited safely"))
+}
+
+fn find_operator_rule<'a>(
+    config: &'a PersistedReplicationConfiguration,
+    id: &str,
+    etag: &str,
+) -> S3Result<(usize, &'a PersistedReplicationRule)> {
     let mut matches = config
         .rules
         .iter()
@@ -206,20 +222,39 @@ fn remove_rule(row: &BucketMetadata, id: &str, etag: &str) -> S3Result<Vec<u8>> 
     if site_replication_rule_deployment_id(rule).is_some() {
         return Err(s3_error!(InvalidRequest, "site replication rules are managed by the site topology"));
     }
-    remove_rule_xml(raw, config, index).ok_or_else(|| s3_error!(InvalidRequest, "replication document cannot be edited safely"))
+    Ok((index, rule))
 }
 
 // The typed reader can ignore top-level extensions. Keep everything outside
 // the selected Rule byte-for-byte, and refuse to clear a document with extensions.
 fn remove_rule_xml(raw: &[u8], config: &PersistedReplicationConfiguration, index: usize) -> Option<Vec<u8>> {
+    let clear = config.rules.len() == 1;
+    let range = rule_xml_range(raw, config.rules.len(), Some(index), clear, false)?;
+    if clear {
+        return Some(Vec::new());
+    }
+    let mut edited = raw.to_vec();
+    edited.drain(range);
+    let mut expected = config.clone();
+    expected.rules.remove(index);
+    (parse_replication(&edited).ok()? == expected).then_some(edited)
+}
+
+fn rule_xml_range(
+    raw: &[u8],
+    expected_rules: usize,
+    index: Option<usize>,
+    clear: bool,
+    reject_qualified: bool,
+) -> Option<std::ops::Range<usize>> {
     use quick_xml::events::Event;
 
-    let clear = config.rules.len() == 1;
     let mut reader = quick_xml::Reader::from_reader(raw);
     let mut depth = 0usize;
     let mut rule_count = 0usize;
     let mut start = None;
     let mut end = None;
+    let mut root_end = None;
     let has_extension_attributes = |element: &quick_xml::events::BytesStart<'_>| {
         element.attributes().any(|attribute| {
             attribute.map_or(true, |attribute| {
@@ -228,13 +263,25 @@ fn remove_rule_xml(raw: &[u8], config: &PersistedReplicationConfiguration, index
             })
         })
     };
+    let has_unrepresented_markup = |element: &quick_xml::events::BytesStart<'_>| {
+        element.name().as_ref() != element.local_name().as_ref() || element.attributes().next().is_some()
+    };
     loop {
         let position = usize::try_from(reader.buffer_position()).ok()?;
         match reader.read_event().ok()? {
             Event::Start(element) => {
                 let name = element.local_name();
+                if depth == 0 && reject_qualified && element.name().as_ref() != "ReplicationConfiguration" {
+                    return None;
+                }
+                if reject_qualified && start.is_some() && end.is_none() && has_unrepresented_markup(&element) {
+                    return None;
+                }
                 if depth == 1 && name.as_ref() == "Rule" {
-                    if rule_count == index {
+                    if Some(rule_count) == index {
+                        if reject_qualified && has_unrepresented_markup(&element) {
+                            return None;
+                        }
                         start = Some(position);
                     }
                     rule_count += 1;
@@ -245,6 +292,11 @@ fn remove_rule_xml(raw: &[u8], config: &PersistedReplicationConfiguration, index
                     return None;
                 }
                 depth += 1;
+            }
+            Event::Empty(element)
+                if reject_qualified && start.is_some() && end.is_none() && has_unrepresented_markup(&element) =>
+            {
+                return None;
             }
             Event::Empty(element)
                 if depth == 1
@@ -261,6 +313,8 @@ fn remove_rule_xml(raw: &[u8], config: &PersistedReplicationConfiguration, index
                 depth = depth.checked_sub(1)?;
                 if depth == 1 && start.is_some() && end.is_none() {
                     end = Some(usize::try_from(reader.buffer_position()).ok()?);
+                } else if depth == 0 {
+                    root_end = Some(position);
                 }
             }
             Event::DocType(_) => return None,
@@ -268,17 +322,122 @@ fn remove_rule_xml(raw: &[u8], config: &PersistedReplicationConfiguration, index
             _ => {}
         }
     }
-    let (start, end) = (start?, end?);
-    if depth != 0 || rule_count != config.rules.len() {
+    if depth != 0 || rule_count != expected_rules {
         return None;
     }
-    if clear {
-        return Some(Vec::new());
+    if index.is_some() {
+        Some(start?..end?)
+    } else {
+        let position = root_end?;
+        Some(position..position)
     }
+}
+
+fn edit_replication_rule(
+    row: &BucketMetadata,
+    etag: &str,
+    selected_rule: Option<&str>,
+    mut edited: PersistedReplicationRule,
+    target_arn: &str,
+    fallback_id: uuid::Uuid,
+) -> S3Result<(Vec<u8>, String)> {
+    let empty = PersistedReplicationConfiguration::default();
+    let config = match &row.replication_config {
+        Some(config) => config,
+        None if row.replication_config_xml.is_empty() => &empty,
+        None => return Err(s3_error!(ServiceUnavailable)),
+    };
+    let role_target = effective_role_target_arn(config);
+    if role_target.is_some_and(|role| role != target_arn) {
+        return Err(s3_error!(InvalidRequest, "the rule must use the existing replication Role target"));
+    }
+    let index = if let Some(id) = selected_rule {
+        let (index, current) = find_operator_rule(config, id, etag)?;
+        if let Some(current_id) = current.id.as_deref().filter(|id| !id.is_empty()) {
+            if edited.id.as_deref().is_some_and(|id| id != current_id) {
+                return Err(s3_error!(InvalidArgument, "an existing replication rule ID is immutable"));
+            }
+            edited.id = Some(current_id.to_owned());
+        }
+        edited
+            .source_selection_criteria
+            .clone_from(&current.source_selection_criteria);
+        let storage_class = edited.destination.storage_class.take();
+        edited.destination.clone_from(&current.destination);
+        edited.destination.storage_class = storage_class;
+        Some(index)
+    } else {
+        None
+    };
+    let id = edited.id.take().unwrap_or_else(|| fallback_id.to_string());
+    if id.is_empty() || id.len() > 255 || id.chars().any(char::is_control) {
+        return Err(s3_error!(InvalidArgument, "invalid replication rule ID"));
+    }
+    if config
+        .rules
+        .iter()
+        .enumerate()
+        .any(|(position, rule)| Some(position) != index && rule.id.as_deref() == Some(id.as_str()))
+    {
+        return Err(s3_error!(InvalidRequest, "replication rule ID already exists"));
+    }
+    edited.id = Some(id.clone());
+    if role_target.is_some() {
+        let original = index.and_then(|index| config.rules.get(index)).or_else(|| {
+            config
+                .rules
+                .iter()
+                .find(|rule| site_replication_rule_deployment_id(rule).is_none())
+        });
+        edited.destination.bucket = original.map_or_else(|| target_arn.to_owned(), |rule| rule.destination.bucket.clone());
+    } else {
+        edited.destination.bucket = target_arn.to_owned();
+    }
+    if site_replication_rule_deployment_id(&edited).is_some() {
+        return Err(s3_error!(InvalidRequest, "site replication rules are managed by the site topology"));
+    }
+    let data = save_rule_xml(&row.replication_config_xml, config, index, edited)
+        .ok_or_else(|| s3_error!(InvalidRequest, "replication document cannot be edited safely"))?;
+    Ok((data, id))
+}
+
+fn save_rule_xml(
+    raw: &[u8],
+    config: &PersistedReplicationConfiguration,
+    index: Option<usize>,
+    rule: PersistedReplicationRule,
+) -> Option<Vec<u8>> {
+    use rustfs_gateway_types::persistence::serialize_replication;
+
+    if raw.is_empty() {
+        if index.is_some() || !config.rules.is_empty() || !config.role.is_empty() {
+            return None;
+        }
+        return serialize_replication(&PersistedReplicationConfiguration {
+            role: String::new(),
+            rules: vec![rule],
+        })
+        .ok();
+    }
+    // Validate the original bytes before replacing any rule the codec cannot represent.
+    if &parse_replication(raw).ok()? != config {
+        return None;
+    }
+    let range = rule_xml_range(raw, config.rules.len(), index, false, true)?;
+    let single = serialize_replication(&PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![rule.clone()],
+    })
+    .ok()?;
+    let replacement = rule_xml_range(&single, 1, Some(0), false, true)?;
     let mut edited = raw.to_vec();
-    edited.drain(start..end);
+    edited.splice(range, single[replacement].iter().copied());
     let mut expected = config.clone();
-    expected.rules.remove(index);
+    if let Some(index) = index {
+        *expected.rules.get_mut(index)? = rule;
+    } else {
+        expected.rules.push(rule);
+    }
     (parse_replication(&edited).ok()? == expected).then_some(edited)
 }
 
@@ -661,6 +820,87 @@ mod tests {
             remove_rule(&row, "keep", "\"revision\"").unwrap_err().code(),
             &S3ErrorCode::InvalidRequest
         );
+    }
+
+    #[test]
+    fn save_replication_xml_preserves_legacy_role_and_unrelated_bytes() {
+        let arn = "arn:rustfs:replication::legacy:destination";
+        let first = rule_xml("first", arn);
+        let second = rule_xml("second", arn);
+        let head = format!(
+            r#"<ReplicationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Role>{arn}</Role><LegacyExtension>keep</LegacyExtension>"#
+        );
+        let raw = format!("{head}{first}{second}</ReplicationConfiguration>");
+        let config = parse_replication(raw.as_bytes()).unwrap();
+        let mut updated = config.rules[0].clone();
+        updated.status = "Disabled".to_owned();
+        let edited = save_rule_xml(raw.as_bytes(), &config, Some(0), updated.clone()).unwrap();
+        let edited = std::str::from_utf8(&edited).unwrap();
+        assert!(edited.starts_with(&head));
+        assert!(edited.ends_with(&format!("{second}</ReplicationConfiguration>")));
+        assert_eq!(parse_replication(edited.as_bytes()).unwrap().rules[0], updated);
+
+        let mut added = config.rules[1].clone();
+        added.id = Some("added & escaped".to_owned());
+        let appended = save_rule_xml(raw.as_bytes(), &config, None, added.clone()).unwrap();
+        let appended = std::str::from_utf8(&appended).unwrap();
+        assert!(appended.starts_with(&format!("{head}{first}{second}")));
+        assert_eq!(parse_replication(appended.as_bytes()).unwrap().rules[2], added);
+        let attributed = raw.replacen("<Rule>", r#"<Rule extension="keep">"#, 1);
+        assert!(save_rule_xml(attributed.as_bytes(), &config, Some(0), updated.clone()).is_none());
+        let nested_attribute = raw.replacen("<Destination>", r#"<Destination extension="keep">"#, 1);
+        assert!(save_rule_xml(nested_attribute.as_bytes(), &config, Some(0), updated.clone()).is_none());
+        let unknown_element = raw.replacen("<Destination>", "<Destination><Extension>keep</Extension>", 1);
+        assert!(parse_replication(unknown_element.as_bytes()).is_err());
+        assert!(save_rule_xml(unknown_element.as_bytes(), &config, Some(0), updated).is_none());
+        assert!(save_rule_xml(&raw.as_bytes()[..raw.len() - 1], &config, None, added).is_none());
+    }
+
+    #[test]
+    fn replica_rule_edit_keeps_legacy_destination_and_refuses_replacing_the_role_target() {
+        let arn = "arn:rustfs:replication::legacy:destination";
+        let original =
+            rule_xml("selected", "arn:aws:s3:::destination").replace("<Destination>", "<Destination><Account>123456</Account>");
+        let other = rule_xml("other", "arn:aws:s3:::destination");
+        let mut row = BucketMetadata::new("replicated");
+        row.replication_config_xml =
+            format!("<ReplicationConfiguration><Role>{arn}</Role>{original}{other}</ReplicationConfiguration>").into_bytes();
+        let config = parse_replication(&row.replication_config_xml).unwrap();
+        let mut edited = config.rules[0].clone();
+        edited.id = None;
+        edited.destination.account = None;
+        edited.status = "Disabled".to_owned();
+        row.replication_config = Some(config);
+        let fallback = uuid::Uuid::new_v4();
+        let (saved, id) = edit_replication_rule(&row, "\"revision\"", Some("selected"), edited.clone(), arn, fallback).unwrap();
+        let saved = parse_replication(&saved).unwrap();
+        assert_eq!(id, "selected");
+        assert_eq!(saved.role, arn);
+        assert_eq!(saved.rules[0].id.as_deref(), Some("selected"));
+        assert_eq!(saved.rules[0].status, "Disabled");
+        assert_eq!(saved.rules[0].destination.bucket, "arn:aws:s3:::destination");
+        assert_eq!(saved.rules[0].destination.account.as_deref(), Some("123456"));
+        assert_eq!(saved.rules[1], row.replication_config.as_ref().unwrap().rules[1]);
+        assert!(
+            edit_replication_rule(
+                &row,
+                "\"revision\"",
+                Some("selected"),
+                edited.clone(),
+                "arn:rustfs:replication::another:destination",
+                fallback,
+            )
+            .is_err()
+        );
+        let anonymous = std::str::from_utf8(&row.replication_config_xml)
+            .unwrap()
+            .replace("<ID>selected</ID>", "");
+        row.replication_config_xml = anonymous.into_bytes();
+        row.replication_config = Some(parse_replication(&row.replication_config_xml).unwrap());
+        let (saved, id) =
+            edit_replication_rule(&row, "\"revision\"", Some("anonymous:0:revision"), edited, arn, fallback).unwrap();
+        assert_eq!(id, fallback.to_string());
+        assert_eq!(parse_replication(&saved).unwrap().rules[0].id.as_deref(), Some(id.as_str()));
     }
 
     #[test]

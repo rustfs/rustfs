@@ -182,6 +182,9 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/buckets/{bucket}/replicationTargets"),
         admin_route(Method::DELETE, "/v5/buckets/{bucket}/replicationTargets/{target}"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/replication:removeRule"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/replication:saveRule"),
+        admin_route(Method::GET, "/v5/operations"),
+        admin_route_sample(Method::GET, "/v5/operations/{operation}", "/v5/operations/save-replication-rule-example"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/notifications"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/notifications:saveRule"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/notifications:removeRule"),
@@ -1129,14 +1132,34 @@ fn v5_openapi_matches_registered_methods_and_paths() {
             "GetServiceAccount".into(),
             "GetTemporaryAccount".into(),
             "DeleteReplicationTarget".into(),
+            "ListOperations".into(),
         ])
         .unwrap();
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations/save-replication-rule-example"));
     assert!(!router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v5/buckets/photos/replicationTargets/target"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/buckets/photos/replicationTargets"));
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts"));
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/temporaryAccounts/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/temporary-account-info"));
+    for (disabled, reads_available) in [("GetOperation", false), ("SaveBucketReplicationRule", true)] {
+        let mut operation_router = registered_admin_router();
+        operation_router.disable_v5_methods(&[disabled.into()]).unwrap();
+        assert_eq!(
+            operation_router.contains_compatible_route(
+                Method::GET,
+                "/rustfs/admin/v5/operations/save-replication-rule-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            ),
+            reads_available
+        );
+        assert!(
+            !operation_router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/buckets/photos/replication:saveRule")
+        );
+        assert!(
+            operation_router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/buckets/photos/replication:removeRule")
+        );
+    }
     for (disabled, retained) in [("GetBucketQuota", Method::PATCH), ("UpdateBucketQuota", Method::GET)] {
         let mut quota_router = registered_admin_router();
         quota_router.disable_v5_methods(&[disabled.into()]).unwrap();

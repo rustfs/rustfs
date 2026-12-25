@@ -1881,6 +1881,22 @@ impl BucketMetadata {
         store: std::sync::Arc<crate::store::ECStore>,
         write_completion: WriteCompletion,
     ) -> Result<()> {
+        self.save_with_store_options(
+            store,
+            &crate::object_api::ObjectOptions {
+                max_parity: true,
+                write_completion,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn save_with_store_options(
+        &mut self,
+        store: std::sync::Arc<crate::store::ECStore>,
+        options: &crate::object_api::ObjectOptions,
+    ) -> Result<()> {
         self.parse_all_configs()?;
         let mut buf: Vec<u8> = vec![0; 4];
 
@@ -1894,19 +1910,7 @@ impl BucketMetadata {
 
         buf.extend_from_slice(&data);
 
-        save_config_with_opts(
-            store,
-            self.save_file_path().as_str(),
-            buf,
-            &crate::object_api::ObjectOptions {
-                max_parity: true,
-                write_completion,
-                ..Default::default()
-            },
-        )
-        .await?;
-
-        Ok(())
+        save_config_with_opts(store, self.save_file_path().as_str(), buf, options).await
     }
 
     fn parse_policy_config(&mut self) -> Result<()> {

@@ -17,6 +17,41 @@
         }
       }
     },
+    "/operations": {
+      "get": {
+        "operationId": "ListOperations",
+        "description": "List receipts owned by the caller after checking read permission on each original resource. Initially supports replication rule saves. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "parameters": [
+          {"name": "target", "in": "query", "schema": {"type": "string", "pattern": "^buckets/[^/]+/replication$"}},
+          {"name": "filter", "in": "query", "description": "A single state equality, such as state = \"SUCCEEDED\".", "schema": {"type": "string"}},
+          {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
+          {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of visible operations.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OperationList"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/operations/{operation}": {
+      "get": {
+        "operationId": "GetOperation",
+        "description": "Read a current receipt owned by the caller after checking read permission on its original resource. Initially supports replication rule saves. Expired receipts and receipts for deleted or recreated buckets return 404.",
+        "parameters": [
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^save-replication-rule-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "The operation and its current state.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/buckets/{bucket}/quota": {
       "get": {
         "operationId": "GetBucketQuota",
@@ -911,6 +946,27 @@
             "200": {
               "description": "The bound backfill checkpoint with progress and redacted counters.",
               "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BucketBackfill"}}}
+            },
+            "409": {"$ref": "#/components/responses/Error"},
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/buckets/{bucket}/replication:saveRule": {
+        "post": {
+          "operationId": "SaveBucketReplicationRule",
+          "description": "Create or update one operator-managed rule at the supplied rules revision. Requires s3:GetReplicationConfiguration and s3:PutReplicationConfiguration. Creating or changing a target also requires admin:SetBucketTarget. Available on single-node deployments with GetOperation enabled. Repeating the same request returns the same operation. Reusing its request ID for a different request returns 409.",
+          "parameters": [
+            {"name": "bucket", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}}
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SaveBucketReplicationRuleRequest"}}}
+          },
+          "responses": {
+            "202": {
+              "description": "A durable operation receipt. The operation may already have a terminal result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
             },
             "409": {"$ref": "#/components/responses/Error"},
             "default": {"$ref": "#/components/responses/Error"}
@@ -3027,6 +3083,130 @@
         "additionalProperties": false,
         "required": ["runId", "state", "prefix", "dryRun", "listed", "enqueued", "pulled", "skippedExisting", "failed", "bytes", "startedAt", "updatedAt", "lastError"],
         "properties": {"runId": {"type": "string", "format": "uuid"}, "state": {"type": "string", "enum": ["pending", "running", "paused", "cancelled", "completed", "completed_with_failures", "failed"]}, "prefix": {"oneOf": [{"type": "string"}, {"type": "null"}]}, "dryRun": {"type": "boolean"}, "listed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "enqueued": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "pulled": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "skippedExisting": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "failed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "startedAt": {"type": "string", "format": "date-time"}, "updatedAt": {"type": "string", "format": "date-time"}, "lastError": {"oneOf": [{"type": "object", "additionalProperties": false, "required": ["class", "at"], "properties": {"class": {"type": "string"}, "at": {"type": "string", "format": "date-time"}}}, {"type": "null"}]}}
+      },
+      "OperationList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operations"],
+        "properties": {
+          "operations": {"type": "array", "items": {"$ref": "#/components/schemas/Operation"}},
+          "nextPageToken": {"type": "string"}
+        }
+      },
+      "Operation": {
+        "type": "object",
+        "required": ["name", "done", "metadata"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^operations/[^/]+$"},
+          "done": {"type": "boolean"},
+          "metadata": {"$ref": "#/components/schemas/OperationMetadata"},
+          "response": {"$ref": "#/components/schemas/SavedReplicationRule"},
+          "error": {"$ref": "#/components/schemas/RpcStatus"}
+        },
+        "if": {"properties": {"done": {"const": true}}},
+        "then": {"oneOf": [{"required": ["response"]}, {"required": ["error"]}]},
+        "else": {"not": {"anyOf": [{"required": ["response"]}, {"required": ["error"]}]}}
+      },
+      "OperationMetadata": {
+        "type": "object",
+        "required": ["target", "state", "createTime", "resultsAvailable", "cancelable"],
+        "properties": {
+          "target": {"type": "string"},
+          "state": {"type": "string", "enum": ["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED"]},
+          "createTime": {"type": "string", "format": "date-time"},
+          "updateTime": {"type": "string", "format": "date-time"},
+          "resultsAvailable": {"type": "boolean"},
+          "cancelable": {"type": "boolean"}
+        }
+      },
+      "RpcStatus": {
+        "type": "object",
+        "required": ["code", "message", "details"],
+        "properties": {"code": {"type": "integer"}, "message": {"type": "string"}, "details": {"type": "array", "items": {"type": "object"}}}
+      },
+      "SavedReplicationRule": {
+        "allOf": [
+          {"$ref": "#/components/schemas/ReplicationChange"},
+          {"type": "object", "required": ["targetArn"], "properties": {"targetArn": {"type": "string"}}}
+        ]
+      },
+      "SaveBucketReplicationRuleRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["intent", "requestId", "etag", "rule", "destination"],
+        "properties": {
+          "intent": {"type": "string", "enum": ["CREATE", "UPDATE"]},
+          "requestId": {"type": "string", "format": "uuid", "description": "UUIDv4 identifying this logical write."},
+          "etag": {"$ref": "#/components/schemas/Etag"},
+          "ruleId": {"type": "string", "minLength": 1, "maxLength": 255},
+          "rule": {"$ref": "#/components/schemas/SaveReplicationRule"},
+          "destination": {"$ref": "#/components/schemas/SaveReplicationDestination"}
+        },
+        "if": {"properties": {"intent": {"const": "UPDATE"}}},
+        "then": {"required": ["ruleId"]},
+        "else": {"not": {"required": ["ruleId"]}}
+      },
+      "SaveReplicationRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status"],
+        "properties": {
+          "id": {"type": "string"},
+          "status": {"$ref": "#/components/schemas/ReplicationRuleStatus"},
+          "priority": {"type": "integer", "format": "int32"},
+          "prefix": {"type": "string"},
+          "filter": {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+              "prefix": {"type": "string"},
+              "tag": {"$ref": "#/components/schemas/ReplicationRuleTag"},
+              "and": {"type": "object", "additionalProperties": false, "properties": {"prefix": {"type": "string"}, "tags": {"type": "array", "items": {"$ref": "#/components/schemas/ReplicationRuleTag"}}}}
+            }
+          },
+          "destination": {"type": "object", "additionalProperties": false, "properties": {"storageClass": {"const": "STANDARD"}}},
+          "deleteMarkerReplication": {"type": "object", "additionalProperties": false, "properties": {"status": {"$ref": "#/components/schemas/ReplicationRuleStatus"}}},
+          "deleteReplication": {"$ref": "#/components/schemas/ReplicationRuleStatusOption"},
+          "existingObjectReplication": {"$ref": "#/components/schemas/ReplicationRuleStatusOption"}
+        }
+      },
+      "ReplicationRuleTag": {
+        "type": "object", "additionalProperties": false, "required": ["key", "value"],
+        "properties": {"key": {"type": "string"}, "value": {"type": "string"}}
+      },
+      "ReplicationRuleStatus": {"type": "string", "enum": ["Enabled", "Disabled"]},
+      "ReplicationRuleStatusOption": {
+        "type": "object", "additionalProperties": false, "required": ["status"],
+        "properties": {"status": {"$ref": "#/components/schemas/ReplicationRuleStatus"}}
+      },
+      "SaveReplicationDestination": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "target": {"type": "string", "pattern": "^buckets/[^/]+/replicationTargets/[^/]+$"},
+          "newTarget": {"$ref": "#/components/schemas/ReplicationTargetWrite"},
+          "targetPatch": {"$ref": "#/components/schemas/ReplicationTargetPatch"},
+          "targetEtag": {"$ref": "#/components/schemas/Etag"},
+          "confirmSharedChange": {"type": "boolean", "description": "Required when changing a target still referenced by another rule."}
+        },
+        "oneOf": [
+          {"required": ["target"], "propertyNames": {"const": "target"}},
+          {"required": ["newTarget"], "propertyNames": {"const": "newTarget"}},
+          {"required": ["target", "targetPatch", "targetEtag"], "propertyNames": {"enum": ["target", "targetPatch", "targetEtag", "confirmSharedChange"]}}
+        ]
+      },
+      "ReplicationTargetWrite": {
+        "allOf": [
+          {"$ref": "#/components/schemas/ReplicationTargetPatch"},
+          {"required": ["source", "credentials"]}
+        ]
+      },
+      "ReplicationTargetPatch": {
+        "type": "object", "additionalProperties": false, "minProperties": 1,
+        "properties": {
+          "source": {"type": "object", "additionalProperties": false, "required": ["provider", "endpoint", "bucket"], "properties": {"provider": {"const": "S3"}, "endpoint": {"type": "string", "format": "uri"}, "bucket": {"type": "string"}, "region": {"type": "string"}}},
+          "credentials": {"type": "object", "writeOnly": true, "additionalProperties": false, "required": ["accessKey", "secretKey"], "properties": {"accessKey": {"type": "string"}, "secretKey": {"type": "string"}, "sessionToken": {"type": "string"}, "expiration": {"type": "string", "format": "date-time"}}},
+          "options": {"type": "object", "additionalProperties": false, "properties": {"replicationSync": {"type": "boolean"}, "bandwidthLimit": {"type": "integer", "format": "int64", "minimum": 0}, "disableProxy": {"type": "boolean"}, "skipTlsVerify": {"type": "boolean"}, "caCertPem": {"type": "string"}, "path": {"type": "string"}}}
+        }
       },
       "RemoveBucketReplicationRuleRequest": {
         "type": "object",

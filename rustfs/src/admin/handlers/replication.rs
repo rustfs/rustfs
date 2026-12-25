@@ -587,7 +587,7 @@ fn remote_target_admin_json(target: &BucketTarget) -> Result<serde_json::Value, 
     Ok(value)
 }
 
-fn validate_remote_target_tls_settings(remote_target: &BucketTarget) -> S3Result<()> {
+pub(super) fn validate_remote_target_tls_settings(remote_target: &BucketTarget) -> S3Result<()> {
     let has_custom_ca = !remote_target.ca_cert_pem.trim().is_empty();
 
     if !remote_target.secure && remote_target.skip_tls_verify {
