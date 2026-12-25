@@ -164,56 +164,21 @@ fn resource_may_name_bucket(resource: &Resource, bucket: &str) -> bool {
     }
 }
 
-fn object_pattern_covers_all_objects(pattern: &str) -> bool {
-    !pattern.is_empty() && pattern.bytes().all(|byte| byte == b'*')
-}
-
 fn resource_covers_bucket(resource: &Resource, bucket: &str) -> bool {
     match resource {
         Resource::All => true,
-        Resource::S3(pattern) => {
-            if pattern.contains("${") {
-                // A variable resource may resolve to the whole bucket.
-                return true;
-            }
-            if pattern == "*" {
-                return true;
-            }
-            if let Some((bucket_pattern, object_pattern)) = pattern.split_once('/') {
-                return object_pattern_covers_all_objects(object_pattern)
-                    && !bucket.is_empty()
-                    && wildcard::is_match(bucket_pattern, bucket);
-            }
-            // A bucket-pattern wildcard such as `bucket*` also matches every
-            // object ARN in that bucket.
-            !bucket.is_empty() && wildcard::is_match(pattern, format!("{bucket}/"))
+        Resource::S3(pattern) if !pattern.contains("${") => {
+            pattern == "*"
+                || pattern.split_once('/').is_some_and(|(bucket_pattern, object_pattern)| {
+                    object_pattern == "*" && !bucket.is_empty() && wildcard::is_match(bucket_pattern, bucket)
+                })
         }
         _ => false,
     }
 }
 
-fn resource_overlaps_bucket_objects(resource: &Resource, bucket: &str) -> bool {
-    match resource {
-        Resource::All => true,
-        Resource::S3(pattern) => {
-            if pattern.contains("${") || pattern == "*" {
-                return true;
-            }
-            if let Some((bucket_pattern, object_pattern)) = pattern.split_once('/') {
-                return !object_pattern.is_empty() && !bucket.is_empty() && wildcard::is_match(bucket_pattern, bucket);
-            }
-            !bucket.is_empty()
-                && (wildcard::is_match(pattern, format!("{bucket}/")) || wildcard::is_match(pattern, format!("{bucket}/probe")))
-        }
-        Resource::Kms(_) | Resource::S3Vectors(_) => false,
-    }
-}
-
 fn deny_covers_bucket(resources: &ResourceSet, not_resources: &ResourceSet, bucket: &str) -> bool {
-    (resources.is_empty() || resources.iter().any(|resource| resource_covers_bucket(resource, bucket)))
-        && !not_resources
-            .iter()
-            .any(|resource| resource_overlaps_bucket_objects(resource, bucket))
+    not_resources.is_empty() && resources.iter().any(|resource| resource_covers_bucket(resource, bucket))
 }
 
 fn possible_resources(resources: &ResourceSet, not_resources: &ResourceSet, bucket: &str) -> bool {
@@ -298,24 +263,21 @@ fn canonical_probe_tokens(tokens: &[ResourceToken]) -> Vec<ProbeToken<'_>> {
     canonical
 }
 
-fn covering_suffixes(tokens: &[ProbeToken<'_>]) -> Vec<bool> {
-    let mut covers = vec![false; tokens.len()];
+fn covering_suffix_lengths(tokens: &[ProbeToken<'_>]) -> Vec<Option<usize>> {
+    let mut required = vec![None; tokens.len()];
     let mut has_star = false;
     let mut any_count = 0usize;
     for (index, token) in tokens.iter().enumerate().rev() {
         match *token {
             ProbeToken::Star => has_star = true,
-            ProbeToken::Any => {
-                any_count += 1;
-                if any_count > 1 {
-                    break;
-                }
-            }
+            ProbeToken::Any => any_count += 1,
             ProbeToken::Literal(_) | ProbeToken::Values(_) => break,
         }
-        covers[index] = has_star;
+        if has_star {
+            required[index] = Some(any_count);
+        }
     }
-    covers
+    required
 }
 
 fn token_can_match_something(token: ProbeToken<'_>) -> bool {
@@ -444,10 +406,7 @@ fn tokens_cover_bucket_objects(tokens: &[ResourceToken], bucket: &str) -> bool {
         return tokens_cover_any_bucket_objects(tokens);
     }
     let canonical = canonical_probe_tokens(tokens);
-    if let Some((any_count, has_star)) = simple_pattern_counts(&canonical) {
-        return has_star && any_count <= bucket.len() + 2;
-    }
-    let covers = covering_suffixes(&canonical);
+    let covers = covering_suffix_lengths(&canonical);
     let prefix = format!("{bucket}/");
     let bytes = prefix.as_bytes();
     let length = bytes.len();
@@ -458,7 +417,12 @@ fn tokens_cover_bucket_objects(tokens: &[ResourceToken], bucket: &str) -> bool {
         if !current.iter().any(|&reachable| reachable) {
             return false;
         }
-        if covers[index] {
+        if let Some(required) = covers[index]
+            && current
+                .iter()
+                .enumerate()
+                .any(|(position, &reachable)| reachable && length - position + 1 >= required)
+        {
             return true;
         }
         let mut ignored_partial = false;
@@ -558,7 +522,7 @@ fn pattern_matches_every_nonempty_string(tokens: &[ProbeToken<'_>]) -> bool {
     has_star && any_count <= 1
 }
 
-fn prefix_tokens_cover_objects(tokens: &[ProbeToken<'_>], full_allowed: bool) -> bool {
+fn prefix_tokens_cover_objects(tokens: &[ProbeToken<'_>], required: usize) -> bool {
     if tokens.iter().any(|token| matches!(token, ProbeToken::Values(_))) {
         return false;
     }
@@ -573,18 +537,15 @@ fn prefix_tokens_cover_objects(tokens: &[ProbeToken<'_>], full_allowed: bool) ->
     }
     let Some(slash_index) = slash_index else {
         let any_count = tokens.iter().filter(|token| matches!(token, ProbeToken::Any)).count();
-        return any_count <= 2 || (any_count == 3 && full_allowed);
+        return any_count + required <= 3;
     };
     let before = &tokens[..slash_index];
     let after = &tokens[slash_index + 1..];
     if !pattern_matches_every_nonempty_string(before) {
         return false;
     }
-    if after.is_empty() {
-        return true;
-    }
     let any_count = after.iter().filter(|token| matches!(token, ProbeToken::Any)).count();
-    if full_allowed { any_count <= 1 } else { any_count == 0 }
+    any_count + required <= 1
 }
 
 fn tokens_cover_any_bucket_objects(tokens: &[ResourceToken]) -> bool {
@@ -592,12 +553,15 @@ fn tokens_cover_any_bucket_objects(tokens: &[ResourceToken]) -> bool {
     if let Some((any_count, has_star)) = simple_pattern_counts(&canonical) {
         return has_star && any_count <= 3;
     }
-    let covers = covering_suffixes(&canonical);
-    let Some(first_cover) = covers.iter().position(|&covered| covered) else {
+    let covers = covering_suffix_lengths(&canonical);
+    let Some((first_cover, required)) = covers
+        .iter()
+        .enumerate()
+        .find_map(|(index, required)| required.map(|required| (index, required)))
+    else {
         return false;
     };
-    let suffix_accepts_empty = canonical[first_cover..].iter().all(|token| matches!(token, ProbeToken::Star));
-    prefix_tokens_cover_objects(&canonical[..first_cover], suffix_accepts_empty)
+    prefix_tokens_cover_objects(&canonical[..first_cover], required)
 }
 
 fn advance_bucket_states(states: u8, token: ProbeToken<'_>) -> u8 {
@@ -735,13 +699,9 @@ async fn s3_resource_covers_target(
                 return unknown_bucket_resource_matches(resource, conditions, resolver, true, unresolved_matches).await;
             }
             let resource_string = format!("{bucket}/");
-            if let Resource::S3(pattern) = resource
-                && pattern.contains("${")
-                && resolved_tokens(pattern, conditions, resolver).await.is_none()
-            {
-                return unresolved_matches;
-            }
-            resource.is_match_with_resolver(&resource_string, conditions, resolver).await
+            resource
+                .is_match_with_unresolved(&resource_string, conditions, resolver, unresolved_matches)
+                .await
         }
         ProbeTarget::Legacy => false,
     }
@@ -767,13 +727,9 @@ async fn s3_resource_matches_some_target(
                 return unknown_bucket_resource_matches(resource, conditions, resolver, false, false).await;
             }
             let resource_string = format!("{bucket}/");
-            if let Resource::S3(pattern) = resource
-                && pattern.contains("${")
-                && resolved_tokens(pattern, conditions, resolver).await.is_none()
-            {
-                return false;
-            }
-            resource.is_match_with_resolver(&resource_string, conditions, resolver).await
+            resource
+                .is_match_with_unresolved(&resource_string, conditions, resolver, false)
+                .await
         }
         ProbeTarget::Legacy => false,
     }
@@ -799,13 +755,9 @@ async fn s3_not_resource_overlaps_target(
                 return unknown_bucket_resource_matches(resource, conditions, resolver, false, false).await;
             }
             let resource_string = format!("{bucket}/");
-            if let Resource::S3(pattern) = resource
-                && pattern.contains("${")
-                && resolved_tokens(pattern, conditions, resolver).await.is_none()
-            {
-                return false;
-            }
-            resource.is_match_with_resolver(&resource_string, conditions, resolver).await
+            resource
+                .is_match_with_unresolved(&resource_string, conditions, resolver, false)
+                .await
         }
         ProbeTarget::Legacy => false,
     }
@@ -831,13 +783,9 @@ async fn s3_not_resource_covers_target(
                 return unknown_bucket_resource_matches(resource, conditions, resolver, true, true).await;
             }
             let resource_string = format!("{bucket}/");
-            if let Resource::S3(pattern) = resource
-                && pattern.contains("${")
-                && resolved_tokens(pattern, conditions, resolver).await.is_none()
-            {
-                return true;
-            }
-            resource.is_match_with_resolver(&resource_string, conditions, resolver).await
+            resource
+                .is_match_with_unresolved(&resource_string, conditions, resolver, true)
+                .await
         }
         ProbeTarget::Legacy => false,
     }
@@ -1595,6 +1543,82 @@ mod tests {
             false,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn legacy_probe_restores_not_resource_and_variable_deny_semantics() {
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        for action in ["admin:ListUsers", "kms:Decrypt", "s3vectors:GetVectors"] {
+            let mut args = args(&conditions, &claims);
+            args.action = Action::try_from(action).expect("legacy probe action parses");
+            for (bucket, effect, resource, not_resource, expected_blocks) in [
+                ("alice-data", "Deny", "*", Some("arn:aws:kms:::key/abc"), false),
+                ("alice-data", "Deny", "*", Some("arn:aws:s3vectors:us-east-1::bucket/foo"), false),
+                ("alice-data", "Deny", "*", Some("arn:aws:s3:::alice-data"), false),
+                ("", "Deny", "*", Some("arn:aws:s3:::alice-data/*"), false),
+                ("alice-data", "Deny", "arn:aws:s3:::${aws:username}/*", None, false),
+                ("alice-data", "Deny", "arn:aws:s3:::alice-data/*", None, true),
+            ] {
+                args.bucket = bucket;
+                let mut statement = serde_json::json!({
+                    "Effect": effect,
+                    "Action": action,
+                    "Resource": resource
+                });
+                if let Some(not_resource) = not_resource {
+                    statement["NotResource"] = serde_json::json!(not_resource);
+                }
+                let policy: Policy = decode(serde_json::json!({
+                    "Version":"2012-10-17",
+                    "Statement":[statement]
+                }))
+                .expect("legacy probe policy parses");
+                assert_eq!(
+                    policy_blocks_action_potential(&policy, &args).await,
+                    expected_blocks,
+                    "legacy action {action} bucket {bucket:?} resource {resource} not_resource {not_resource:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_cover_handles_prefix_with_bounded_wildcards() {
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let mut args = args(&conditions, &claims);
+        args.bucket = "bucket";
+        for (resource, expected) in [
+            ("arn:aws:s3:::bucket*??", true),
+            ("arn:aws:s3:::b*??", true),
+            ("arn:aws:s3:::buck*???", true),
+            ("arn:aws:s3:::bucket*???", false),
+            ("arn:aws:s3:::bucket/*??", false),
+        ] {
+            let policy: Policy = decode(serde_json::json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":"Deny","Action":"s3:PutObject","Resource":resource}]
+            }))
+            .expect("bounded wildcard probe policy parses");
+            assert_eq!(
+                policy_blocks_action_potential(&policy, &args).await,
+                expected,
+                "bucket-wide deny coverage for {resource}"
+            );
+        }
+        args.bucket = "";
+        for resource in ["arn:aws:s3:::bucket*??", "arn:aws:s3:::b*??"] {
+            let policy: Policy = decode(serde_json::json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":"Deny","Action":"s3:PutObject","Resource":resource}]
+            }))
+            .expect("bucketless wildcard probe policy parses");
+            assert!(
+                !policy_blocks_action_potential(&policy, &args).await,
+                "scoped deny {resource} must not cover all unknown buckets"
+            );
+        }
     }
 
     #[tokio::test]

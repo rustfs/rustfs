@@ -41,7 +41,7 @@ use rustfs_gateway_types::dto::Status;
 use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration as ObjectLockConfiguration;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_iam::store::object::ObjectStore;
-use rustfs_iam::sys::IamSys;
+use rustfs_iam::sys::{IamSys, PreparedResourcePolicyAuth};
 use rustfs_policy::policy::BucketPolicy;
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use rustfs_policy::policy::{Args, action::Action, action::S3Action};
@@ -99,6 +99,7 @@ fn resolve_bucket_access(can_list_bucket: bool, can_get_bucket_location: bool, c
     (can_list_bucket || can_get_bucket_location, can_put_object)
 }
 
+#[cfg(test)]
 async fn bucket_action_allowed(
     iam: &IamSys<ObjectStore>,
     cred: &Credentials,
@@ -132,6 +133,7 @@ async fn bucket_action_allowed(
 /// the principal may write at least one object in the bucket, including a
 /// prefix-scoped `s3:PutObject` grant; exact object authorization still runs on
 /// every write.
+#[cfg(test)]
 async fn bucket_write_potential(
     iam: &IamSys<ObjectStore>,
     cred: &Credentials,
@@ -158,6 +160,62 @@ async fn bucket_write_potential(
     )
     .await
     .unwrap_or(false)
+}
+
+struct PreparedBucketPolicyCheck<'a> {
+    iam: &'a IamSys<ObjectStore>,
+    prepared: &'a PreparedResourcePolicyAuth,
+    cred: &'a Credentials,
+    conditions: &'a HashMap<String, Vec<String>>,
+    owner: bool,
+}
+
+impl PreparedBucketPolicyCheck<'_> {
+    async fn action_allowed(&self, bucket: &str, resource_policy: Option<&BucketPolicy>, action: S3Action) -> bool {
+        let default_claims = HashMap::new();
+        let claims = self.cred.claims.as_ref().unwrap_or(&default_claims);
+        self.iam
+            .is_allowed_with_prepared_resource_policy(
+                self.prepared,
+                &Args {
+                    account: &self.cred.access_key,
+                    groups: &self.cred.groups,
+                    action: Action::S3Action(action),
+                    bucket,
+                    conditions: self.conditions,
+                    is_owner: self.owner,
+                    object: "",
+                    claims,
+                    deny_only: false,
+                },
+                resource_policy,
+            )
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn write_potential(&self, bucket: &str, resource_policy: Option<&BucketPolicy>) -> bool {
+        let default_claims = HashMap::new();
+        let claims = self.cred.claims.as_ref().unwrap_or(&default_claims);
+        self.iam
+            .is_allowed_potential_with_prepared_resource_policy(
+                self.prepared,
+                &Args {
+                    account: &self.cred.access_key,
+                    groups: &self.cred.groups,
+                    action: Action::S3Action(S3Action::PutObjectAction),
+                    bucket,
+                    conditions: self.conditions,
+                    is_owner: self.owner,
+                    object: "",
+                    claims,
+                    deny_only: false,
+                },
+                resource_policy,
+            )
+            .await
+            .unwrap_or(false)
+    }
 }
 
 fn apply_usage_to_bucket_access_info(bucket_info: &mut rustfs_madmin::BucketAccessInfo, usage: Option<&BucketUsageInfo>) {
@@ -337,17 +395,38 @@ impl Operation for AccountInfoHandler {
         let cred_clone = Arc::new(cred_clone);
         let conditions = Arc::new(conditions);
 
+        let prepared_resource_policy_auth = iam_store
+            .prepare_resource_policy_auth_for_args(&Args {
+                account: &cred.access_key,
+                groups: &cred.groups,
+                action: Action::S3Action(S3Action::ListBucketAction),
+                bucket: "",
+                conditions: conditions.as_ref(),
+                is_owner: effective_owner,
+                object: "",
+                claims,
+                deny_only: false,
+            })
+            .await
+            .ok()
+            .map(Arc::new);
+
         let is_allow = Box::new({
             let iam_clone = Arc::clone(&iam_store);
             let cred_clone = Arc::clone(&cred_clone);
             let conditions = Arc::clone(&conditions);
             let store_clone = Arc::clone(&store);
+            let prepared_auth = prepared_resource_policy_auth.clone();
             move |name: String| {
                 let iam_clone = Arc::clone(&iam_clone);
                 let cred_clone = Arc::clone(&cred_clone);
                 let conditions = Arc::clone(&conditions);
                 let store_clone = Arc::clone(&store_clone);
+                let prepared_auth = prepared_auth.clone();
                 async move {
+                    let Some(prepared_auth) = prepared_auth else {
+                        return (false, false);
+                    };
                     let resource_policy = match store_clone.get_bucket_policy(&name).await {
                         Ok((policy, _)) => Some(policy),
                         Err(StorageError::ConfigNotFound) => None,
@@ -356,37 +435,20 @@ impl Operation for AccountInfoHandler {
                             return (false, false);
                         }
                     };
-                    let can_list_bucket = bucket_action_allowed(
-                        &iam_clone,
-                        &cred_clone,
-                        &conditions,
-                        effective_owner,
-                        &name,
-                        resource_policy.as_ref(),
-                        S3Action::ListBucketAction,
-                    )
-                    .await;
-
-                    let can_get_bucket_location = bucket_action_allowed(
-                        &iam_clone,
-                        &cred_clone,
-                        &conditions,
-                        effective_owner,
-                        &name,
-                        resource_policy.as_ref(),
-                        S3Action::GetBucketLocationAction,
-                    )
-                    .await;
-
-                    let can_put_object = bucket_write_potential(
-                        &iam_clone,
-                        &cred_clone,
-                        &conditions,
-                        effective_owner,
-                        &name,
-                        resource_policy.as_ref(),
-                    )
-                    .await;
+                    let check = PreparedBucketPolicyCheck {
+                        iam: &iam_clone,
+                        prepared: prepared_auth.as_ref(),
+                        cred: &cred_clone,
+                        conditions: &conditions,
+                        owner: effective_owner,
+                    };
+                    let can_list_bucket = check
+                        .action_allowed(&name, resource_policy.as_ref(), S3Action::ListBucketAction)
+                        .await;
+                    let can_get_bucket_location = check
+                        .action_allowed(&name, resource_policy.as_ref(), S3Action::GetBucketLocationAction)
+                        .await;
+                    let can_put_object = check.write_potential(&name, resource_policy.as_ref()).await;
 
                     resolve_bucket_access(can_list_bucket, can_get_bucket_location, can_put_object)
                 }

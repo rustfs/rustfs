@@ -173,6 +173,12 @@ struct ResourcePolicyAuth {
     groups: Option<Vec<String>>,
 }
 
+/// Resource-policy identity preparation reused across multiple bucket checks in one request.
+pub struct PreparedResourcePolicyAuth {
+    auth: ResourcePolicyAuth,
+    resolve_identity: bool,
+}
+
 fn checked_resource_claim_policy_names(claims: &HashMap<String, Value>) -> Result<Vec<String>> {
     let Some(value) = claims.get(POLICYNAME) else {
         return Ok(Vec::new());
@@ -647,6 +653,10 @@ impl IamSys<crate::store::object::ObjectStore> {
     pub fn rebind_store(&self, store: Arc<crate::IamStore>) {
         self.store.api.rebind_store(store);
     }
+}
+
+fn is_loadable_iam_record_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0'])
 }
 
 impl<T> IamSys<T>
@@ -3060,7 +3070,7 @@ where
         args: &Args<'_>,
         resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
     ) -> Result<bool> {
-        self.evaluate_with_resource_policy(args, resource_policy, false).await
+        self.evaluate_with_resource_policy(args, resource_policy, false, None).await
     }
 
     /// Reports whether one concrete action might be allowed somewhere in the
@@ -3072,7 +3082,37 @@ where
         args: &Args<'_>,
         resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
     ) -> Result<bool> {
-        self.evaluate_with_resource_policy(args, resource_policy, true).await
+        self.evaluate_with_resource_policy(args, resource_policy, true, None).await
+    }
+
+    /// Prepares identity and boundary context once for repeated resource-policy checks.
+    pub async fn prepare_resource_policy_auth_for_args(&self, args: &Args<'_>) -> Result<PreparedResourcePolicyAuth> {
+        let plugin = Self::policy_plugin_state().await;
+        let resolve_identity = matches!(plugin, PolicyPluginState::Disabled);
+        let auth = self.prepare_resource_policy_auth(args, resolve_identity).await?;
+        Ok(PreparedResourcePolicyAuth { auth, resolve_identity })
+    }
+
+    /// Authorizes one concrete S3 or S3 Vectors action using previously prepared policy auth.
+    pub async fn is_allowed_with_prepared_resource_policy(
+        &self,
+        prepared: &PreparedResourcePolicyAuth,
+        args: &Args<'_>,
+        resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
+    ) -> Result<bool> {
+        self.evaluate_with_resource_policy(args, resource_policy, false, Some(prepared))
+            .await
+    }
+
+    /// Reports potential bucket access using previously prepared policy auth.
+    pub async fn is_allowed_potential_with_prepared_resource_policy(
+        &self,
+        prepared: &PreparedResourcePolicyAuth,
+        args: &Args<'_>,
+        resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
+    ) -> Result<bool> {
+        self.evaluate_with_resource_policy(args, resource_policy, true, Some(prepared))
+            .await
     }
 
     async fn evaluate_with_resource_policy(
@@ -3080,6 +3120,7 @@ where
         args: &Args<'_>,
         resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
         potential: bool,
+        prepared: Option<&PreparedResourcePolicyAuth>,
     ) -> Result<bool> {
         use rustfs_policy::policy::action::{Action, S3Action, S3VectorsAction};
         use rustfs_policy::policy::probe::{
@@ -3132,9 +3173,16 @@ where
         if marked && !matches!(plugin, PolicyPluginState::Disabled) {
             return Err(IamError::IAMActionNotAllowed);
         }
-        let auth = self
-            .prepare_resource_policy_auth(args, matches!(plugin, PolicyPluginState::Disabled))
-            .await?;
+        let resolve_identity = matches!(plugin, PolicyPluginState::Disabled);
+        let fresh_auth = if prepared.is_some_and(|prepared| prepared.resolve_identity == resolve_identity) {
+            None
+        } else {
+            Some(self.prepare_resource_policy_auth(args, resolve_identity).await?)
+        };
+        let auth = match prepared {
+            Some(prepared) if prepared.resolve_identity == resolve_identity => &prepared.auth,
+            _ => fresh_auth.as_ref().ok_or(IamError::IAMActionNotAllowed)?,
+        };
         if !auth.direct_owner && matches!(plugin, PolicyPluginState::Initializing | PolicyPluginState::Failed) {
             return Err(IamError::IamSysNotInitialized);
         }
@@ -3308,6 +3356,11 @@ where
             || args.claims.contains_key(SESSION_POLICY_NAME)
             || args.claims.contains_key(SESSION_POLICY_NAME_EXTRACTED)
             || args.claims.contains_key(VERIFIED_FEDERATED_POLICY_CLAIM)
+            || args.claims.contains_key(FEDERATED_POLICY_BOUNDARY_CLAIM)
+            || args.claims.contains_key(&iam_policy_claim_name_sa())
+            || args.claims.contains_key(SITE_REPLICATOR_CLAIM)
+            || args.claims.contains_key(OIDC_VIRTUAL_PARENT_CLAIM)
+            || args.claims.contains_key(OIDC_EXPLICIT_POLICIES_CLAIM)
             || args.claims.contains_key("roleArn")
             || args.claims.get("iss").and_then(Value::as_str) == Some("rustfs-oidc")
             || is_rustfs_oidc_claims(args.claims);
@@ -3334,7 +3387,9 @@ where
         let identity = match current_identity {
             Some(identity) => identity,
             None => {
-                self.store.load_user(args.account).await?;
+                if is_loadable_iam_record_name(args.account) {
+                    self.store.load_user(args.account).await?;
+                }
                 match self.store.get_user(args.account).await {
                     Some(identity) => identity,
                     None if !resolve_identity && !derived_claims => {
@@ -5140,10 +5195,16 @@ mod tests {
                     "disabled local user must not pass through OPA: {result:?}"
                 );
 
+                let sa_claim = iam_policy_claim_name_sa();
                 for (account, claim, value) in [
                     ("missing-session-policy", "sessionPolicy", json!("opaque")),
                     ("missing-extracted-session", "sessionPolicy-extracted", json!("opaque")),
                     ("missing-federated", "x-rustfs-internal-federated-policy", json!(true)),
+                    ("missing-federated-boundary", FEDERATED_POLICY_BOUNDARY_CLAIM, json!("opaque")),
+                    ("missing-service-policy", sa_claim.as_str(), json!("opaque")),
+                    ("missing-site-replicator", SITE_REPLICATOR_CLAIM, json!(true)),
+                    ("missing-oidc-virtual-parent", OIDC_VIRTUAL_PARENT_CLAIM, json!("parent")),
+                    ("missing-oidc-explicit", OIDC_EXPLICIT_POLICIES_CLAIM, json!([])),
                     ("missing-role", "roleArn", json!("arn:aws:sts::123456789012:role/test")),
                     ("missing-oidc", "iss", json!("rustfs-oidc")),
                 ] {
@@ -5170,6 +5231,68 @@ mod tests {
                     "genuine external identity must still reach OPA"
                 );
                 receiver.await.expect("external identity reaches OPA");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn prepared_resource_policy_auth_reuses_loaded_identity() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::from([("keystone_scope".to_owned(), json!("project"))]);
+                let mut request = args("keystone:prepared-user", &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                *iam.store.api.bucket_tags.lock().expect("tag state") = Ok(HashMap::new());
+                let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                let prepared = iam
+                    .prepare_resource_policy_auth_for_args(&request)
+                    .await
+                    .expect("prepare resource policy auth");
+                let reads_after_prepare = iam.store.api.load_user_calls.load(std::sync::atomic::Ordering::SeqCst);
+                let allowed = iam.is_allowed_with_prepared_resource_policy(&prepared, &request, None).await;
+                let reads_after_check = iam.store.api.load_user_calls.load(std::sync::atomic::Ordering::SeqCst);
+                let input = receiver.await.expect("prepared OPA input");
+                get_policy_plugin_state().store(Arc::new(previous));
+                assert_eq!(reads_after_prepare, 3, "one cache miss should probe the three user types once");
+                assert!(matches!(allowed, Ok(true)), "prepared resource-policy auth must authorize through OPA");
+                assert_eq!(
+                    reads_after_check, reads_after_prepare,
+                    "prepared resource-policy auth must not reload identity storage"
+                );
+                assert_eq!(input["input"]["identity"]["account"], "keystone:prepared-user");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn resource_policy_opa_name_with_slash_passes_through() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::from([("keystone_scope".to_owned(), json!("project"))]);
+                let mut request = args("keystone/oauth-user", &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                *iam.store.api.bucket_tags.lock().expect("tag state") = Ok(HashMap::new());
+                let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                let allowed = iam.is_allowed_with_resource_policy(&request, None).await;
+                let reads = iam.store.api.load_user_calls.load(std::sync::atomic::Ordering::SeqCst);
+                let input = receiver.await.expect("slash-name OPA input");
+                get_policy_plugin_state().store(Arc::new(previous));
+                assert!(
+                    matches!(allowed, Ok(true)),
+                    "external OPA names containing '/' must not fail IAM record validation"
+                );
+                assert_eq!(input["input"]["identity"]["account"], "keystone/oauth-user");
+                assert_eq!(reads, 0, "unloadable external names must skip IAM storage reads");
             })
             .await;
         }
@@ -6261,6 +6384,7 @@ mod tests {
         vector_policy_documents: Arc<Mutex<HashMap<String, PolicyDoc>>>,
         vector_policy_load_gate: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
         saved_sts_users: Arc<Mutex<HashMap<String, UserIdentity>>>,
+        load_user_calls: Arc<std::sync::atomic::AtomicUsize>,
         saved_svc_policies: Arc<Mutex<HashMap<String, MappedPolicy>>>,
         svc_revisions: Arc<Mutex<HashMap<String, u64>>>,
         saved_service_account_count: Arc<Mutex<usize>>,
@@ -6335,6 +6459,7 @@ mod tests {
                 vector_policy_documents: Arc::new(Mutex::new(HashMap::new())),
                 vector_policy_load_gate: Arc::new(Mutex::new(None)),
                 bucket_tags: Arc::new(Mutex::new(Err(Error::other("bucket metadata unavailable")))),
+                load_user_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 saved_sts_users: Arc::new(Mutex::new({
                     let name = if empty_policies {
                         "sts-empty-parent-policy-test"
@@ -6541,6 +6666,7 @@ mod tests {
         }
 
         async fn load_user(&self, name: &str, user_type: UserType, m: &mut HashMap<String, UserIdentity>) -> Result<()> {
+            self.load_user_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if matches!(name, "deleted-notify-user" | "deleted-notify-sts") {
                 return Err(Error::NoSuchUser(name.to_string()));
             }
