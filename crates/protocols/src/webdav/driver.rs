@@ -2971,6 +2971,14 @@ mod tests {
             unreachable!("parse_path tests should not hit storage")
         }
 
+        async fn create_bucket_if_absent(
+            &self,
+            bucket: &str,
+            credentials: &Credentials,
+        ) -> Result<CreateBucketOutput, Self::Error> {
+            self.create_bucket(bucket, credentials).await
+        }
+
         async fn delete_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<DeleteBucketOutput, Self::Error> {
             unreachable!("parse_path tests should not hit storage")
         }
@@ -3325,6 +3333,14 @@ mod tests {
 
         async fn create_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error> {
             unreachable!("create_bucket is not used in rename regression tests")
+        }
+
+        async fn create_bucket_if_absent(
+            &self,
+            bucket: &str,
+            credentials: &Credentials,
+        ) -> Result<CreateBucketOutput, Self::Error> {
+            self.create_bucket(bucket, credentials).await
         }
 
         async fn delete_bucket(&self, bucket: &str, _credentials: &Credentials) -> Result<DeleteBucketOutput, Self::Error> {
