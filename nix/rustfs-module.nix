@@ -21,6 +21,9 @@ let
   volumeArguments = lib.concatStringsSep " " cfg.volumes;
 in
 {
+  # Both modules declare services.rustfs and must not be loaded together.
+  disabledModules = [ "services/web-servers/rustfs.nix" ];
+
   options.services.rustfs = {
     enable = lib.mkEnableOption "the RustFS object storage server";
 

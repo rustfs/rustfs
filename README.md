@@ -298,9 +298,9 @@ nix build
 nix run
 ```
 
-The flake also exports a NixOS module and the RustFS `rc` client. Add the
-module to your system and provide credentials through runtime files (for
-example, sops-nix or agenix) so secrets are never stored in the Nix store:
+The flake also exports a NixOS module and the RustFS `rc` client. The flake's module replaces the built-in NixOS RustFS module when both are available.
+
+Provide credentials through runtime files, for example with sops-nix or agenix, to keep secrets out of the Nix store.
 
 ```nix
 imports = [ inputs.rustfs.nixosModules.rustfs ];
