@@ -183,7 +183,7 @@ fn resource_covers_bucket(resource: &Resource, bucket: &str) -> bool {
             }
             // A bucket-pattern wildcard such as `bucket*` also matches every
             // object ARN in that bucket.
-            !bucket.is_empty() && wildcard::is_match(pattern, &format!("{bucket}/"))
+            !bucket.is_empty() && wildcard::is_match(pattern, format!("{bucket}/"))
         }
         _ => false,
     }
@@ -200,7 +200,7 @@ fn resource_overlaps_bucket_objects(resource: &Resource, bucket: &str) -> bool {
                 return !object_pattern.is_empty() && !bucket.is_empty() && wildcard::is_match(bucket_pattern, bucket);
             }
             !bucket.is_empty()
-                && (wildcard::is_match(pattern, &format!("{bucket}/")) || wildcard::is_match(pattern, &format!("{bucket}/probe")))
+                && (wildcard::is_match(pattern, format!("{bucket}/")) || wildcard::is_match(pattern, format!("{bucket}/probe")))
         }
         Resource::Kms(_) | Resource::S3Vectors(_) => false,
     }
