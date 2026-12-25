@@ -526,7 +526,7 @@ Before upgrading, check your Ingress or Gateway rules. If a trusted client still
 
 For distributed deployments, wait for each StatefulSet's available replica count to match its desired count before starting an upgrade or rollback. For a four-replica StatefulSet named `rustfs` in namespace `rustfs`, run `kubectl -n rustfs wait statefulset/rustfs --for=jsonpath='{.status.availableReplicas}'=4 --timeout=5m`. `helm --wait` can finish while newly Ready pods are still within `minReadySeconds`. Kubernetes can replace multiple unavailable pods in parallel during an update.
 
-The chart uses `service.endpoint.port` and `service.console.port` for pod listeners by default. With reused values, remove stale `config.rustfs.address` or `config.rustfs.console_address` overrides or make their port numbers match. Keep listener settings out of external Secrets and `extraEnv`. An external proxy or the data Service's NodePort can expose a different client port.
+The chart uses `service.endpoint.port` and `service.console.port` for pod listeners. With reused values, remove stale `config.rustfs.address` or `config.rustfs.console_address` overrides or make their port numbers match. Listener overrides in `extraEnv` must be literal addresses with the matching port. During installation, upgrade, or a server dry run, Helm also checks listener overrides in `secret.existingSecret` unless they are overridden by `extraEnv`. Keep listener settings in the chart values so client-side renders can check them. An external proxy or the data Service's NodePort can expose a different client port.
 
 # Gateway API support (alpha)
 

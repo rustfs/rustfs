@@ -1001,6 +1001,7 @@ if [[ "$volumes_override_names" != "RUSTFS_VOLUMES" || "$volumes_override_value"
 fi
 
 address_override_statefulset=$(render_distributed_statefulset \
+  --set service.endpoint.port=9443 \
   --set 'extraEnv[0].name=RUSTFS_ADDRESS' \
   --set-string 'extraEnv[0].value=:9443')
 address_override_names=$(statefulset_env_names <<<"$address_override_statefulset")
@@ -1154,6 +1155,20 @@ yq eval -e 'select(.kind == "Ingress") |
   (.spec.rules | length) == 1 and .spec.rules[0].http.paths[0].backend.service.name == "rustfs-svc"' - <<<"$split_services" >/dev/null
 if render_chart --set service.console.port=9755 --set config.rustfs.console_address=:9001 > /dev/null 2>&1; then
   echo "A management bind port conflicting with the Service must fail rendering" >&2
+  exit 1
+fi
+if bad_data_address=$(render_chart --set service.endpoint.port=9105 \
+  --set 'extraEnv[0].name=RUSTFS_ADDRESS' --set-string 'extraEnv[0].value=:9000' 2>&1) ||
+  [[ "$bad_data_address" != *"extraEnv RUSTFS_ADDRESS must use port 9105"* ]]; then
+  echo "An extraEnv data address must match the data Service port" >&2
+  exit 1
+fi
+if unknown_management_address=$(render_distributed_statefulset --set service.console.port=9755 \
+  --set 'extraEnv[0].name=RUSTFS_CONSOLE_ADDRESS' \
+  --set 'extraEnv[0].valueFrom.secretKeyRef.name=opaque' \
+  --set 'extraEnv[0].valueFrom.secretKeyRef.key=address' 2>&1) ||
+  [[ "$unknown_management_address" != *"extraEnv RUSTFS_CONSOLE_ADDRESS must use a literal address"* ]]; then
+  echo "An extraEnv management address must declare its port at render time" >&2
   exit 1
 fi
 if render_chart --set 'service.extraPorts[0].name=unexpected' --set 'service.extraPorts[0].port=9001' > /dev/null 2>&1; then
