@@ -24,7 +24,7 @@ use super::{
 };
 use crate::disk::OVERWRITE_ABORT_RECEIPT;
 use bytes::Bytes;
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, mkdirat, openat, renameat, statat, unlinkat};
 use rustix::io::Errno;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
@@ -283,21 +283,38 @@ pub(super) async fn write_backup(
     }
 }
 
-pub(super) fn discard_backup(parent: &Path, remove_empty_dir: bool, publication_root: &os::PublicationRoot) -> io::Result<()> {
+pub(super) fn discard_backup(
+    parent: &Path,
+    remove_empty_dir: bool,
+    sync: bool,
+    publication_root: &os::PublicationRoot,
+) -> io::Result<()> {
     let backup_path = parent.join(STORAGE_FORMAT_FILE_BACKUP);
-    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([backup_path.as_path()]);
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([backup_path.as_path(), parent]);
     let (object, rollback) = match open_parent(parent, publication_root.path()) {
         Ok(pair) => pair,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    if matches!(regular_backup(&rollback), Ok(true)) {
-        let _ = unlinkat(&rollback, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty());
+    let unlinked = match regular_backup(&rollback) {
+        Ok(true) => unlinkat(&rollback, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty()).is_ok(),
+        _ => false,
+    };
+    let removed_dir = if remove_empty_dir && let Some(name) = parent.file_name() {
+        unlinkat(&object, name, AtFlags::REMOVEDIR).is_ok()
+    } else {
+        false
+    };
+    if sync {
+        if removed_dir {
+            if let Some(object_dir) = parent.parent() {
+                let _ = os::fsync_directory_handle_std(object_dir, Some(&object));
+            }
+        } else if unlinked {
+            let _ = os::fsync_directory_handle_std(parent, Some(&rollback));
+        }
     }
     drop(rollback);
-    if remove_empty_dir && let Some(name) = parent.file_name() {
-        let _ = unlinkat(&object, name, AtFlags::REMOVEDIR);
-    }
     Ok(())
 }
 
@@ -474,6 +491,111 @@ pub(super) fn remove_user_data_dir_std(
         Err(err) if is_benign_object_rmdir_error(&err) => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+pub(super) fn reclaim_owned_multipart_data_dir_std(
+    object_path: &Path,
+    directory: &Path,
+    base: &Path,
+    publication_root: &os::PublicationRoot,
+    sync: bool,
+    validate_anchor: impl FnOnce(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let protected = || io::Error::new(ErrorKind::InvalidData, "orphan data directory contains protected entries");
+    let dir_name = directory.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let anchor_name = OsStr::new(super::multipart_source_state::RETIREMENT_ANCHOR);
+    let anchor_path = directory.join(anchor_name);
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([directory, anchor_path.as_path()]);
+    let object_fd = match open_dir_below(base, object_path) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_fd = match openat(&object_fd, dir_name, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => {
+            return if sync {
+                os::fsync_directory_handle_std(object_path, Some(&object_fd))
+            } else {
+                Ok(())
+            };
+        }
+        Err(Errno::NOTDIR | Errno::LOOP) => return Err(protected()),
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut parts = Vec::new();
+    let mut entries = Dir::new(dir_fd.try_clone()?).map_err(io::Error::from)?;
+    for entry in &mut entries {
+        let entry = entry.map_err(io::Error::from)?;
+        let raw_name = entry.file_name();
+        if matches!(raw_name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            FileType::Unknown => match statat(&dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(Errno::NOENT) => continue,
+                Err(err) => return Err(err.into()),
+            },
+            kind => kind,
+        };
+        let name_str = raw_name.to_str().ok();
+        if kind != FileType::RegularFile || !name_str.is_some_and(delete_recovery_part_file) {
+            return Err(protected());
+        }
+        parts.push(CString::from(raw_name));
+    }
+    drop(entries);
+
+    let directory_pin = os::pin_multipart_source_directory(directory, base, publication_root)?;
+    let pinned_fd = directory_pin
+        .last()
+        .ok_or_else(|| io::Error::other("missing multipart data directory guard"))?;
+    let dir_stat = fstat(&dir_fd).map_err(io::Error::from)?;
+    let pinned_stat = fstat(pinned_fd).map_err(io::Error::from)?;
+    if dir_stat.st_dev != pinned_stat.st_dev || dir_stat.st_ino != pinned_stat.st_ino {
+        return Err(protected());
+    }
+    if !parts.is_empty() {
+        let bytes = os::read_multipart_source_metadata_in_pinned(&directory_pin, directory, anchor_name, base, publication_root)?;
+        validate_anchor(&bytes)?;
+        // Keep the exact owner anchor through every payload unlink and
+        // its barrier so a failed or cancelled reclaim remains retryable.
+        for part in parts
+            .into_iter()
+            .filter(|part| part.as_bytes() != super::multipart_source_state::RETIREMENT_ANCHOR.as_bytes())
+        {
+            #[cfg(any(test, feature = "test-util"))]
+            os::prepared_publication_test_hooks::run(
+                os::prepared_publication_test_hooks::Stage::Remove,
+                &directory.join(OsStr::from_bytes(part.as_bytes())),
+            );
+            match unlinkat(&dir_fd, part.as_c_str(), AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if sync {
+            os::fsync_directory_handle_std(directory, Some(&dir_fd))?;
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &anchor_path);
+        unlinkat(&dir_fd, anchor_name, AtFlags::empty()).map_err(io::Error::from)?;
+        if sync {
+            os::fsync_directory_handle_std(directory, Some(&dir_fd))?;
+        }
+    }
+    // An anchor-less empty DD is only rmdir'ed. A new child makes
+    // this fail closed; no recursive removal can consume its bytes.
+    drop(dir_fd);
+    drop(directory_pin);
+    unlinkat(&object_fd, dir_name, AtFlags::REMOVEDIR).map_err(io::Error::from)?;
+    if sync {
+        os::fsync_directory_handle_std(object_path, Some(&object_fd))?;
+    }
+    Ok(())
 }
 
 fn remove_dir_contents_at(dir_fd: &File) -> io::Result<()> {

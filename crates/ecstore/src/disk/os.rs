@@ -8946,6 +8946,77 @@ pub(crate) fn replace_multipart_source_metadata_with_guard(
     )
 }
 
+#[cfg(target_os = "macos")]
+fn replace_multipart_source_metadata_macos_at(
+    parent: &Path,
+    parent_fd: &std::os::fd::OwnedFd,
+    staged_path: &Path,
+    staged_name: &str,
+    dst_path: &Path,
+    dst_name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat, renameat, statat, unlinkat};
+    use std::os::fd::AsFd;
+
+    record_native_publication(dst_path);
+    #[cfg(test)]
+    multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::Create, dst_path)?;
+    let mut file = std::fs::File::from(
+        openat(
+            parent_fd,
+            staged_name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map_err(io::Error::from)?,
+    );
+    let write_and_rename = (|| -> io::Result<()> {
+        #[cfg(test)]
+        multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::Write, dst_path)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        #[cfg(test)]
+        multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::FileSync, dst_path)?;
+        #[cfg(test)]
+        {
+            *PREPARED_METADATA_SYNCS.lock().entry(dst_path.to_path_buf()).or_default() += 1;
+        }
+        {
+            let _sync = StageTimer::new(true, "disk_prepared_metadata_fdatasync");
+            file.sync_data()?;
+        }
+        let expected = fstat(&file).map_err(io::Error::from)?;
+        drop(file);
+        #[cfg(test)]
+        multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::Rename, dst_path)?;
+        #[cfg(any(test, feature = "test-util"))]
+        prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::PreparedRename, dst_path);
+        let current = statat(parent_fd, staged_name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        if current.st_dev != expected.st_dev || current.st_ino != expected.st_ino {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "rename source identity changed while publication was prepared",
+            ));
+        }
+        let _listing_ticket = super::dir_listing_cache::DirMutationTicket::begin([staged_path, dst_path]);
+        let rename_started = rustfs_io_metrics::put_stage_timer();
+        let rename_res = renameat(parent_fd, staged_name, parent_fd, dst_name).map_err(io::Error::from);
+        rustfs_io_metrics::record_put_object_stage_duration_from(
+            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_RENAME_SYSCALL,
+            rename_started,
+        );
+        rename_res
+    })();
+    if let Err(err) = write_and_rename {
+        let _ = unlinkat(parent_fd, staged_name, AtFlags::empty());
+        return Err(err);
+    }
+    #[cfg(test)]
+    fsync_dir_recorder::record_limited(parent);
+    let parent_file = std::fs::File::from(parent_fd.as_fd().try_clone_to_owned()?);
+    fsync_directory_handle_std(parent, Some(&parent_file))
+}
+
 fn replace_multipart_source_metadata_inner(
     path: &Path,
     bytes: &[u8],
@@ -8957,11 +9028,36 @@ fn replace_multipart_source_metadata_inner(
 ) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| io::Error::other("MPU record has no parent"))?;
     #[cfg(not(target_os = "linux"))]
-    let _pinned = if create_base.is_none() {
+    let pinned = if create_base.is_none() {
         Some(pin_multipart_source_directory(parent, base, publication_root)?)
     } else {
         None
     };
+    let staged_name = format!(".mpu-record-{}", uuid::Uuid::new_v4());
+    let staged = parent.join(&staged_name);
+    #[cfg(target_os = "macos")]
+    if staged.as_os_str().len() > MACOS_PATH_LIMIT {
+        let _ = (directory_guard, leaf_fd);
+        let dst_name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "MPU record has no file name"))?;
+        let created_guard = if let Some(staging_base) = create_base {
+            existing_base_directory_suffix(parent, base)?;
+            Some(mkdir_all_below_existing_base_std(parent, staging_base, publication_root)?)
+        } else {
+            None
+        };
+        let parent_guard = created_guard
+            .as_ref()
+            .or(pinned.as_ref())
+            .ok_or_else(|| io::Error::other("missing MPU record parent directory guard"))?;
+        let parent_fd = parent_guard
+            .last()
+            .ok_or_else(|| io::Error::other("missing MPU record parent directory handle"))?;
+        return replace_multipart_source_metadata_macos_at(parent, parent_fd, &staged, &staged_name, path, dst_name, bytes);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _pinned = pinned;
     let guard = same_parent_commit_guard(
         parent,
         create_base,
@@ -8971,7 +9067,6 @@ fn replace_multipart_source_metadata_inner(
         #[cfg(unix)]
         leaf_fd,
     )?;
-    let staged = parent.join(format!(".mpu-record-{}", uuid::Uuid::new_v4()));
     let mut prepared = create_prepared_rename_source_with_commit_guard(&staged, path, &guard)?;
     prepared.write_all(bytes, true)?;
     rename_prepared_source_on_thread(prepared, &staged, path, base, publication_root, &guard).map_err(io::Error::other)?;

@@ -2540,6 +2540,335 @@ async fn long_rollback_fsync_inline_commit_std_and_eloop_guardrails() {
     assert_eq!(DiskError::from(bucket_err), DiskError::InvalidPath);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn long_rollback_delete_discovery_handles_over_path_max_and_rejects_symlinks() {
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, symlinkat, unlinkat};
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-discovery";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let base = disk.io_root().join(bucket);
+    let key = long_rollback_key_for_backup_len(&base, "disc", libc::PATH_MAX as usize + 24);
+    let object = base.join(&key);
+    let metadata = object.join(STORAGE_FORMAT_FILE);
+    let version = Uuid::nil();
+
+    // 1a. Live write/heal backup (retaining every backed-up generation) in a >PATH_MAX
+    //     rollback directory must be recognized by has_delete_transaction_evidence,
+    //     object-scoped discovery, bounded discovery, and bucket-wide discovery without ENAMETOOLONG.
+    let first = test_file_info(&key, version, None, Some(Bytes::from_static(b"v1-inline")));
+    disk.rename_data(RUSTFS_META_TMP_BUCKET, "disc-1", first.clone(), bucket, &key)
+        .await
+        .expect("initial inline write");
+    let original = fs::read(&metadata).await.expect("read initial metadata");
+
+    let mut same_gen_commit = disk
+        .rename_data(RUSTFS_META_TMP_BUCKET, "disc-same", first, bucket, &key)
+        .await
+        .expect("same-generation inline overwrite with >PATH_MAX rollback dir");
+    let heal_rollback = same_gen_commit.rollback_data_dir.take().expect("rollback ID");
+    assert!(
+        object.join(heal_rollback.to_string()).as_os_str().len() > libc::PATH_MAX as usize,
+        "rollback dir itself should exceed PATH_MAX"
+    );
+
+    assert!(
+        !disk
+            .has_delete_transaction_evidence(bucket, &key)
+            .await
+            .expect("has_delete_transaction_evidence on >PATH_MAX live write backup"),
+        "live write/heal backup must not be reported as delete transaction evidence"
+    );
+    let obj_page = disk
+        .discover_delete_transactions(bucket, Some(&key), None, 16)
+        .await
+        .expect("object-scoped discover_delete_transactions on >PATH_MAX live write backup");
+    assert!(obj_page.transactions.is_empty());
+    assert!(obj_page.next.is_none());
+    let bounded = disk
+        .discover_delete_transactions_bounded(bucket, &key, 4096)
+        .await
+        .expect("bounded discovery on >PATH_MAX live write backup");
+    assert!(bounded.complete);
+    assert!(bounded.transactions.is_empty());
+    let bucket_page = disk
+        .discover_delete_transactions(bucket, None, None, 16)
+        .await
+        .expect("bucket-wide discover_delete_transactions on >PATH_MAX live write backup");
+    assert!(bucket_page.transactions.is_empty());
+    assert!(bucket_page.next.is_none());
+
+    disk.delete(
+        bucket,
+        &format!("{key}/{heal_rollback}/{STORAGE_FORMAT_FILE_BACKUP}"),
+        DeleteOptions::default(),
+    )
+    .await
+    .expect("reclaim heal rollback backup");
+
+    // 1b. Unversioned overwrite replacing v1 without an abort receipt leaves an
+    //     ambiguous >PATH_MAX backup that discovery must report cleanly (not ENAMETOOLONG).
+    let second = test_file_info(&key, version, None, Some(Bytes::from_static(b"v2-inline")));
+    let committed = disk
+        .rename_data(RUSTFS_META_TMP_BUCKET, "disc-2", second.clone(), bucket, &key)
+        .await
+        .expect("inline overwrite with >PATH_MAX rollback dir");
+    let rollback = committed.rollback_data_dir.expect("rollback ID");
+    assert!(
+        disk.has_delete_transaction_evidence(bucket, &key)
+            .await
+            .expect("has_delete_transaction_evidence on >PATH_MAX unversioned overwrite backup"),
+        "unreceipted unversioned overwrite backup must remain discoverable"
+    );
+    let obj_page = disk
+        .discover_delete_transactions(bucket, Some(&key), None, 16)
+        .await
+        .expect("object-scoped discovery on >PATH_MAX unreceipted overwrite backup");
+    assert_eq!(
+        obj_page.transactions,
+        vec![crate::disk::DeleteTransactionId {
+            object: key.clone(),
+            transaction: rollback,
+        }]
+    );
+
+    // 2. Interrupted overwrite with xl.meta.overwrite-aborted receipt in >PATH_MAX rollback dir
+    //    is recognized as a live write backup by all discovery entrypoints.
+    let object_path = disk.get_object_path(bucket, &key).expect("object path");
+    INTERRUPT_OVERWRITE_UNDO_AFTER_RECEIPT
+        .lock()
+        .expect("overwrite undo hook")
+        .insert(object_path.clone());
+    let err = disk
+        .undo_write_with_namespace_owner(
+            bucket,
+            &key,
+            second.clone(),
+            DeleteOptions {
+                undo_write: true,
+                old_data_dir: Some(rollback),
+                original_overwrite: Some(crate::disk::OriginalOverwriteUndo::RecordAbort),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("interrupted after writing overwrite-aborted receipt");
+    assert_eq!(err, DiskError::DiskOngoingReq);
+    assert!(
+        !disk
+            .has_delete_transaction_evidence(bucket, &key)
+            .await
+            .expect("has_delete_transaction_evidence with >PATH_MAX abort receipt"),
+        "abort-receipted overwrite backup must not report delete transaction evidence"
+    );
+    let obj_page = disk
+        .discover_delete_transactions(bucket, Some(&key), None, 16)
+        .await
+        .expect("object-scoped discovery with >PATH_MAX abort receipt");
+    assert!(obj_page.transactions.is_empty());
+    let bucket_page = disk
+        .discover_delete_transactions(bucket, None, None, 16)
+        .await
+        .expect("bucket-wide discovery with >PATH_MAX abort receipt");
+    assert!(bucket_page.transactions.is_empty());
+
+    let live = fs::read(&metadata).await.expect("read live metadata");
+    let proof = crate::disk::OverwriteRollbackProof::from_metadata(&live, &original);
+    disk.undo_write_with_namespace_owner(
+        bucket,
+        &key,
+        second,
+        DeleteOptions {
+            undo_write: true,
+            old_data_dir: Some(rollback),
+            expected_overwrite: Some(proof),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .expect("clean up interrupted overwrite");
+
+    // 3. Real delete transaction evidence (delete-prepared + xl.meta.bkp) in a >PATH_MAX
+    //    rollback dir must be discovered by both object-scoped and bucket-wide discovery.
+    let tx = Uuid::new_v4();
+    let tx_name = tx.to_string();
+    let journal = crate::disk::DeleteRecoveryJournal {
+        protocol_version: crate::disk::DELETE_RECOVERY_PROTOCOL_VERSION,
+        volume: bucket.to_owned(),
+        object: key.clone(),
+        transaction: tx,
+        bucket_incarnation: None,
+        original_digest: Some(delete_recovery::digest(&original)),
+        target_digest: None,
+        data_dirs: Vec::new(),
+        deleted_versions: Vec::new(),
+        requests: Vec::new(),
+        original_versions: Vec::new(),
+        predecessors: Vec::new(),
+    };
+    let journal_bytes = serde_json::to_vec(&journal).expect("serialize journal");
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        mkdirat(&obj_fd, tx_name.as_str(), Mode::RWXU).expect("mkdir >PATH_MAX tx dir");
+        let tx_fd = openat(
+            &obj_fd,
+            tx_name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open >PATH_MAX tx dir");
+        for (file_name, bytes) in [
+            (delete_recovery::PREPARED, journal_bytes.as_slice()),
+            (STORAGE_FORMAT_FILE_BACKUP, original.as_slice()),
+        ] {
+            let mut f = std::fs::File::from(
+                openat(
+                    &tx_fd,
+                    file_name,
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create tx evidence file"),
+            );
+            f.write_all(bytes).expect("write tx evidence file");
+        }
+    }
+    assert!(
+        disk.has_delete_transaction_evidence(bucket, &key)
+            .await
+            .expect("has_delete_transaction_evidence on >PATH_MAX delete tx"),
+        "real delete transaction in >PATH_MAX dir must report evidence"
+    );
+    let obj_page = disk
+        .discover_delete_transactions(bucket, Some(&key), None, 16)
+        .await
+        .expect("object-scoped discovery on >PATH_MAX delete tx");
+    assert_eq!(
+        obj_page.transactions,
+        vec![crate::disk::DeleteTransactionId {
+            object: key.clone(),
+            transaction: tx,
+        }]
+    );
+    let bucket_page = disk
+        .discover_delete_transactions(bucket, None, None, 16)
+        .await
+        .expect("bucket-wide discovery on >PATH_MAX delete tx");
+    assert_eq!(
+        bucket_page.transactions,
+        vec![crate::disk::DeleteTransactionId {
+            object: key.clone(),
+            transaction: tx,
+        }]
+    );
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir for cleanup");
+        let tx_fd = openat(
+            &obj_fd,
+            tx_name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open tx dir for cleanup");
+        unlinkat(&tx_fd, delete_recovery::PREPARED, AtFlags::empty()).expect("unlink prepared");
+        unlinkat(&tx_fd, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty()).expect("unlink backup");
+        drop(tx_fd);
+        unlinkat(&obj_fd, tx_name.as_str(), AtFlags::REMOVEDIR).expect("rmdir tx dir");
+    }
+
+    // 4. Symlinks at >PATH_MAX rollback dir or xl.meta.bkp must fail closed with InvalidPath.
+    let outside = tempfile::tempdir().expect("outside dir");
+    let outside_backup = outside.path().join(STORAGE_FORMAT_FILE_BACKUP);
+    fs::write(&outside_backup, b"external").await.expect("write external file");
+    let symlink_dir_id = Uuid::new_v4();
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        symlinkat(outside.path(), &obj_fd, symlink_dir_id.to_string()).expect("symlink rollback dir");
+    }
+    assert_eq!(
+        disk.has_delete_transaction_evidence(bucket, &key)
+            .await
+            .expect_err("symlink >PATH_MAX rollback dir must fail evidence check"),
+        DiskError::InvalidPath
+    );
+    assert_eq!(
+        disk.discover_delete_transactions(bucket, Some(&key), None, 16)
+            .await
+            .expect_err("symlink >PATH_MAX rollback dir must fail object discovery"),
+        DiskError::InvalidPath
+    );
+    assert_eq!(
+        disk.discover_delete_transactions(bucket, None, None, 16)
+            .await
+            .expect_err("symlink >PATH_MAX rollback dir must fail bucket discovery"),
+        DiskError::InvalidPath
+    );
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        unlinkat(&obj_fd, symlink_dir_id.to_string(), AtFlags::empty()).expect("unlink symlink rollback dir");
+    }
+
+    let symlink_file_id = Uuid::new_v4();
+    let symlink_file_dir = symlink_file_id.to_string();
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        mkdirat(&obj_fd, symlink_file_dir.as_str(), Mode::RWXU).expect("mkdir rollback for symlink file");
+        let rb_fd = openat(
+            &obj_fd,
+            symlink_file_dir.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open rollback for symlink file");
+        symlinkat(&outside_backup, &rb_fd, STORAGE_FORMAT_FILE_BACKUP).expect("symlink xl.meta.bkp");
+    }
+    assert_eq!(
+        disk.has_delete_transaction_evidence(bucket, &key)
+            .await
+            .expect_err("symlink >PATH_MAX xl.meta.bkp must fail evidence check"),
+        DiskError::InvalidPath
+    );
+    assert_eq!(
+        disk.discover_delete_transactions(bucket, Some(&key), None, 16)
+            .await
+            .expect_err("symlink >PATH_MAX xl.meta.bkp must fail object discovery"),
+        DiskError::InvalidPath
+    );
+    assert_eq!(fs::read(&outside_backup).await.expect("external file untouched"), b"external");
+}
+
 #[test]
 fn local_inline_rollback_backup_falls_back_when_hardlink_fails() {
     let dir = tempfile::tempdir().expect("temp dir should be created");

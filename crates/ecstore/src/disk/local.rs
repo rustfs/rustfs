@@ -20335,6 +20335,9 @@ impl DiskAPI for LocalDisk {
     /// listing resilient while preserving existing full-enumeration behavior.
     #[tracing::instrument(level = "trace", skip_all)]
     async fn list_dir(&self, origvolume: &str, volume: &str, dir_path: &str, count: i32) -> Result<Vec<String>> {
+        #[cfg(target_os = "macos")]
+        let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+        #[cfg(not(target_os = "macos"))]
         let _io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
         if !origvolume.is_empty() {
             let origvolume_dir = self.io_get_bucket_path(origvolume)?;
@@ -20357,7 +20360,6 @@ impl DiskAPI for LocalDisk {
             let dir_path_abs = object_path.join(rollback);
             if dir_path_abs.as_os_str().len() > os::MACOS_PATH_LIMIT {
                 let root = self.publication_root.clone();
-                let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
                 spawn_blocking_with_disk_io_permit(io_permit, move || macos_rollback::list_dir(&dir_path_abs, &root, count))
                     .await
                     .map_err(DiskError::from)?
