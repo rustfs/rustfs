@@ -478,6 +478,7 @@ mod tests {
         let encoded = rustfs_gateway::dto::HeadBucket::encode(
             rustfs_gateway::dto::HeadBucketOutput {
                 bucket_region: "eu-west-1".to_owned(),
+                ..Default::default()
             },
             &view,
             200,
@@ -489,6 +490,14 @@ mod tests {
             encoded.headers.get("x-amz-bucket-region").map(|value| value.as_bytes()),
             Some(&b"eu-west-1"[..])
         );
+        for header in [
+            "x-amz-bucket-arn",
+            "x-amz-bucket-location-type",
+            "x-amz-bucket-location-name",
+            "x-amz-access-point-alias",
+        ] {
+            assert!(!encoded.headers.contains_key(header), "unexpected {header}");
+        }
     }
 
     #[derive(Clone, Copy)]
