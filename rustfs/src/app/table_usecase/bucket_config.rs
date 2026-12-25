@@ -313,6 +313,13 @@ where
         Err(err) => return TableBucketEnablement::Pending(err.to_string()),
     };
     if let Err(err) = drain_local_ordinary_bucket_writers(context, bucket).await {
+        // A deleted bucket cannot reload its metadata. Stop only on confirmed
+        // marker absence, since a quorum or metadata error can be temporary.
+        if let Some(store) = &context.object_store
+            && matches!(table_bucket_marker_persisted(store, bucket).await, Ok(false))
+        {
+            return TableBucketEnablement::Inactive;
+        }
         return TableBucketEnablement::Pending(err.to_string());
     }
     let multi_node = context.multi_node || context.object_store.as_deref().is_some_and(multi_node);
@@ -523,6 +530,13 @@ pub(super) async fn enabled_table_bucket_response<S: crate::table_catalog::Table
 static TABLE_BUCKET_ENABLEMENT_COMPLETERS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<(Uuid, String)>>> =
     std::sync::LazyLock::new(Default::default);
 
+#[cfg(test)]
+pub(crate) fn has_enablement_completer(store: &ECStore, bucket: &str) -> bool {
+    TABLE_BUCKET_ENABLEMENT_COMPLETERS
+        .lock()
+        .contains(&(store.id, bucket.to_owned()))
+}
+
 /// Pending attempts between warnings for one enablement.
 const TABLE_BUCKET_ENABLEMENT_WARN_EVERY: u32 = 10;
 
@@ -543,6 +557,7 @@ pub(crate) fn spawn_table_bucket_enablement_completer(mut context: TableBucketEn
         return;
     }
     tokio::spawn(async move {
+        let shutdown = object_store.background_cancel_token().unwrap_or_default();
         let mut delay = std::time::Duration::from_secs(1);
         let mut attempts = 0u32;
         loop {
@@ -552,7 +567,13 @@ pub(crate) fn spawn_table_bucket_enablement_completer(mut context: TableBucketEn
             let store = crate::table_catalog::ObjectTableCatalogStore::new(
                 crate::table_catalog::EcStoreTableCatalogObjectBackend::new(std::sync::Arc::clone(&object_store)),
             );
-            match complete_table_bucket_enablement(&context, &store, &bucket).await {
+            let Some(result) = shutdown
+                .run_until_cancelled(complete_table_bucket_enablement(&context, &store, &bucket))
+                .await
+            else {
+                break;
+            };
+            match result {
                 TableBucketEnablement::Pending(detail) => {
                     attempts += 1;
                     if attempts.is_multiple_of(TABLE_BUCKET_ENABLEMENT_WARN_EVERY) {
@@ -566,7 +587,9 @@ pub(crate) fn spawn_table_bucket_enablement_completer(mut context: TableBucketEn
                             "table bucket enablement is still pending"
                         );
                     }
-                    tokio::time::sleep(delay).await;
+                    if shutdown.run_until_cancelled(tokio::time::sleep(delay)).await.is_none() {
+                        break;
+                    }
                     delay = (delay * 2).min(std::time::Duration::from_secs(30));
                 }
                 TableBucketEnablement::Active | TableBucketEnablement::Inactive => {
@@ -576,6 +599,7 @@ pub(crate) fn spawn_table_bucket_enablement_completer(mut context: TableBucketEn
                 }
             }
         }
+        TABLE_BUCKET_ENABLEMENT_COMPLETERS.lock().remove(&(object_store.id, bucket));
     });
 }
 
@@ -608,7 +632,8 @@ pub(crate) fn spawn_pending_table_bucket_enablement_resume(context: TableBucketE
     let Some(object_store) = context.object_store.clone() else {
         return;
     };
-    tokio::spawn(async move {
+    let shutdown = object_store.background_cancel_token().unwrap_or_default();
+    tokio::spawn(shutdown.run_until_cancelled_owned(async move {
         let store = crate::table_catalog::ObjectTableCatalogStore::new(
             crate::table_catalog::EcStoreTableCatalogObjectBackend::new(object_store),
         );
@@ -644,7 +669,7 @@ pub(crate) fn spawn_pending_table_bucket_enablement_resume(context: TableBucketE
             }
             failures = 0;
         }
-    });
+    }));
 }
 
 /// Enables `bucket` as a table bucket: publishes the marker and an `Enabling` entry under the
@@ -658,15 +683,26 @@ pub(crate) fn enable_table_bucket_response<'a, S>(
     bucket: &'a str,
 ) -> BoxFuture<'a, S3Result<TableBucketResponse>>
 where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
+    S: crate::table_catalog::TableCatalogStore + Clone + 'static,
 {
     Box::pin(async move {
-        let object_store = context
-            .object_store
-            .as_deref()
-            .ok_or_else(|| s3_error!(InternalError, "table bucket enablement requires an object store"))?;
-        begin_table_bucket_enablement(store, publication, object_store, bucket).await?;
-        spawn_table_bucket_enablement_completer(context.clone(), bucket.to_string());
+        // Dropping the request must not separate publishing the marker from
+        // storing the enabling entry and registering its recovery task.
+        let registration = {
+            let (context, store, publication, bucket) = (context.clone(), store.clone(), publication.clone(), bucket.to_owned());
+            tokio::spawn(async move {
+                let object_store = context
+                    .object_store
+                    .as_deref()
+                    .ok_or_else(|| s3_error!(InternalError, "table bucket enablement requires an object store"))?;
+                begin_table_bucket_enablement(&store, &publication, object_store, &bucket).await?;
+                spawn_table_bucket_enablement_completer(context, bucket);
+                Ok::<(), S3Error>(())
+            })
+        };
+        registration
+            .await
+            .map_err(|_| s3_error!(InternalError, "table bucket enablement task failed"))??;
         if let TableBucketEnablement::Inactive = complete_table_bucket_enablement(context, store, bucket).await {
             return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
                 "table bucket {bucket} was disabled while it was being enabled"

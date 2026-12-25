@@ -18034,7 +18034,7 @@ pub(crate) async fn create_dropped_empty_tables_for_cleanup<S, B>(
     table_count: usize,
 ) -> Vec<String>
 where
-    S: TableCatalogStore + ?Sized,
+    S: TableCatalogStore + Clone + 'static,
     B: TableCatalogObjectBackend,
 {
     object_store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
