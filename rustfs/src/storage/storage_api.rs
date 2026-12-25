@@ -118,6 +118,7 @@ pub(crate) mod contract {
     }
 }
 
+pub(crate) use rustfs_ecstore::api::object::CurrentObjectSnapshot;
 pub(crate) type StorageDeletedObject = contract::object::DeletedObject;
 pub(crate) type StorageObjectInfo = super::ObjectInfo;
 pub(crate) type StorageObjectLockDeleteOptions = contract::object::ObjectLockDeleteOptions;
@@ -637,7 +638,7 @@ pub(crate) mod ecstore_disk {
         QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo, RenameDataResp, SnapshotLeaseToken,
         UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path,
-        require_source_condition, validate_batch_read_version_item_count, validate_format_control_path,
+        require_source_condition, validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
         with_background_resource_unit, with_remote_background_io,
     };
     #[cfg(test)]

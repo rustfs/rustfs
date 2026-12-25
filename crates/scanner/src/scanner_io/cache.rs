@@ -117,6 +117,8 @@ where
         .await;
     let next_revisions = match checkpoint_save {
         Ok(revisions) => revisions,
+        // The bucket was deleted under this walk, whose end rejects its result.
+        Err(StorageError::BucketNotFound(_)) => return ScannerCheckpointPersistResult::Skipped,
         Err(error) => {
             record_checkpoint_save_failure(cache_name, checkpoint, &error);
             return if matches!(error, StorageError::PreconditionFailed) {

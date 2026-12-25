@@ -293,7 +293,7 @@ pub(crate) mod test_support {
     where
         B: http_body::Body<Data = Bytes>,
     {
-        drain_pinned(Box::pin(body).as_mut())
+        drain_pinned(std::pin::pin!(body).as_mut())
     }
 
     /// Polls `body` once with a no-op waker.
@@ -592,7 +592,7 @@ mod tests {
             failure(ErrorKind::TimedOut, "peer stalled"),
             chunk(b"never read"),
         ]);
-        let mut body = Box::pin(Body::from_stream(stream));
+        let mut body = std::pin::pin!(Body::from_stream(stream));
         let drained = drain_pinned(body.as_mut());
         assert_eq!(drained.bytes(), b"partial");
         let error = drained.error.expect("the stream error must surface");
@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn from_stream_surfaces_an_error_before_any_data() {
         let (stream, _) = ScriptedStream::new(vec![failure(ErrorKind::ConnectionReset, "reset"), chunk(b"late")]);
-        let mut body = Box::pin(Body::from_stream(stream));
+        let mut body = std::pin::pin!(Body::from_stream(stream));
         let drained = drain_pinned(body.as_mut());
         assert!(drained.chunks.is_empty(), "yielded {:?}", drained.chunks);
         assert_eq!(
@@ -619,7 +619,7 @@ mod tests {
     #[test]
     fn from_stream_of_an_empty_stream_ends_at_the_first_poll() {
         let (stream, polls) = ScriptedStream::<io::Error>::new(Vec::new());
-        let mut body = Box::pin(Body::from_stream(stream));
+        let mut body = std::pin::pin!(Body::from_stream(stream));
         assert!(matches!(poll_frame(body.as_mut()), Poll::Ready(None)));
         assert_eq!(polls.get(), 1, "one poll observes the end");
     }
@@ -627,7 +627,7 @@ mod tests {
     #[test]
     fn from_stream_waits_while_the_stream_is_pending() {
         let (stream, _) = ScriptedStream::new(vec![Poll::Pending, chunk(b"late")]);
-        let mut body = Box::pin(Body::from_stream(stream));
+        let mut body = std::pin::pin!(Body::from_stream(stream));
         assert!(poll_frame(body.as_mut()).is_pending(), "a pending stream is neither the end nor a frame");
         let drained = drain_pinned(body.as_mut());
         assert_eq!(drained.bytes(), b"late");
@@ -666,11 +666,12 @@ mod tests {
     fn dropping_a_from_stream_body_drops_the_stream() {
         let (stream, _) = ScriptedStream::new(vec![chunk(b"first"), chunk(b"second")]);
         let dropped = stream.drop_flag();
-        let mut body = Box::pin(Body::from_stream(stream));
-        let first = poll_frame(body.as_mut());
-        assert!(matches!(first, Poll::Ready(Some(Ok(_)))), "one frame is read before the drop");
-        assert!(!dropped.get(), "the body owns the stream while it lives");
-        drop(body);
+        {
+            let mut body = std::pin::pin!(Body::from_stream(stream));
+            let first = poll_frame(body.as_mut());
+            assert!(matches!(first, Poll::Ready(Some(Ok(_)))), "one frame is read before the drop");
+            assert!(!dropped.get(), "the body owns the stream while it lives");
+        }
         assert!(dropped.get(), "dropping the body must drop, and so cancel, the stream");
     }
 

@@ -33,6 +33,8 @@ Every selected disk must be online and confirm exact version absence after clean
 
 Read-repair heals (`opts.read_repair`) hold a shared lock (`HealObjectLockKind::Read`) during reconstruction so readers keep flowing, then `acquire_revalidated_read_repair_commit_lock` takes the write lock and re-reads a commit fingerprint; a changed fingerprint aborts the commit (`read_repair_commit_stale`).
 
+Heal of an object below `.rustfs.sys/buckets/<bucket>/` also holds that bucket's lifecycle read lock from before its first metadata read until its commit ends, or reuses the lifecycle lock of an enclosing bucket heal (`heal_bucket_metadata_object` in `crates/ecstore/src/store/heal.rs`). Bucket deletion removes that prefix drive by drive without object locks, so the fingerprint alone cannot exclude it: while a read quorum of drives still holds the object, a repair would restore it on the drives already cleaned. Under the lock, a bucket that no longer exists makes the heal report the object as absent, so leftover copies do not spread.
+
 ## Lock-intersection matrix
 
 | # | Concurrent path | Lock held by that path | Outcome | Where |
@@ -54,6 +56,7 @@ Read-repair heals (`opts.read_repair`) hold a shared lock (`HealObjectLockKind::
 | 15 | Another heal task (different `HealType`, or `force_start`) | dedup keys are per `HealType` and `force_start` skips dedup, so tasks may coexist | serialized on the namespace write lock | `make_dedup_key_for_type` in `crates/heal/src/heal/manager/queue.rs` |
 | 16 | Admin heal with `nolock=true` | caller bypasses the lock | unlocked by operator choice ([no_lock](#no_lock-and-force_start)) | `rustfs/src/admin/handlers/heal.rs` |
 | 17 | Stale multipart cleanup | upload-path lock in the multipart bucket | disjoint resources | `crates/ecstore/src/bucket/lifecycle/bucket_lifecycle_ops.rs` |
+| 18 | Metadata prefix removal of DeleteBucket | bucket lifecycle write lock; no object lock | serialized on the bucket lifecycle lock | `cleanup_deleted_bucket_metadata` in `crates/ecstore/src/store/bucket.rs` |
 
 ## Residual windows
 

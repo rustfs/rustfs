@@ -24,9 +24,9 @@
 
 use super::constants::limits::{
     BACKEND_OP_TIMEOUT_MAX_SECS, BACKEND_OP_TIMEOUT_MIN_SECS, DEFAULT_BACKEND_OP_TIMEOUT_SECS, DEFAULT_HANDLES_PER_SESSION,
-    HANDLES_PER_SESSION_MAX, HANDLES_PER_SESSION_MIN, READ_CACHE_DISABLED, READ_CACHE_TOTAL_MEM_DEFAULT,
-    READ_CACHE_TOTAL_MEM_MIN, READ_CACHE_WINDOW_DEFAULT, READ_CACHE_WINDOW_MAX, READ_CACHE_WINDOW_MIN, S3_MAX_PART_SIZE,
-    S3_MIN_PART_SIZE,
+    DEFAULT_MAX_CHANNELS_PER_CONNECTION, DEFAULT_MAX_CONNECTIONS, DEFAULT_WRITE_BUFFER_BYTES, HANDLES_PER_SESSION_MAX,
+    HANDLES_PER_SESSION_MIN, READ_CACHE_DISABLED, READ_CACHE_TOTAL_MEM_DEFAULT, READ_CACHE_TOTAL_MEM_MIN,
+    READ_CACHE_WINDOW_DEFAULT, READ_CACHE_WINDOW_MAX, READ_CACHE_WINDOW_MIN, S3_MAX_PART_SIZE, S3_MIN_PART_SIZE,
 };
 #[cfg(any(unix, windows))]
 use russh::keys::PublicKeyBase64;
@@ -152,6 +152,17 @@ pub struct SftpConfig {
     /// None with a warn log. See
     /// SftpConfig::resolve_read_cache_total_mem_bytes.
     pub read_cache_total_mem_bytes: Option<u64>,
+    /// Maximum number of concurrent SFTP connections. None uses
+    /// DEFAULT_MAX_CONNECTIONS. Some(0) is rejected by validate.
+    pub max_connections: Option<usize>,
+    /// Maximum number of open SSH channels per connection. None uses
+    /// DEFAULT_MAX_CHANNELS_PER_CONNECTION. Some(0) is rejected by
+    /// validate.
+    pub max_channels_per_connection: Option<usize>,
+    /// Process-wide ceiling on bytes buffered by open write handles.
+    /// None uses DEFAULT_WRITE_BUFFER_BYTES, raised to part_size when
+    /// larger. Values below part_size are rejected by validate.
+    pub write_buffer_bytes: Option<u64>,
     /// Reject all write operations when true.
     pub read_only: bool,
     /// SSH identification string (must start with SSH-2.0-).
@@ -189,6 +200,20 @@ impl SftpConfig {
         if usize::try_from(self.part_size).is_err() {
             return Err(SftpInitError::InvalidConfig(format!(
                 "part size {} exceeds usize on this target; rebuild on 64-bit or lower part_size",
+                self.part_size
+            )));
+        }
+        if self.max_connections == Some(0) {
+            return Err(SftpInitError::InvalidConfig("max_connections cannot be zero".to_string()));
+        }
+        if self.max_channels_per_connection == Some(0) {
+            return Err(SftpInitError::InvalidConfig("max_channels_per_connection cannot be zero".to_string()));
+        }
+        if let Some(bytes) = self.write_buffer_bytes
+            && bytes < self.part_size
+        {
+            return Err(SftpInitError::InvalidConfig(format!(
+                "write buffer budget {bytes} is below part size {}",
                 self.part_size
             )));
         }
@@ -301,6 +326,70 @@ impl SftpConfig {
                     min = READ_CACHE_TOTAL_MEM_MIN,
                     default = READ_CACHE_TOTAL_MEM_DEFAULT,
                     result = "read_cache_total_mem_below_minimum",
+                    "sftp config state changed",
+                );
+                None
+            }
+        }
+    }
+
+    /// Resolve max_connections from a raw env-var read. Zero falls back
+    /// to DEFAULT_MAX_CONNECTIONS with a warning.
+    pub fn resolve_max_connections(raw: Option<usize>) -> Option<usize> {
+        match raw {
+            None => None,
+            Some(n) if n > 0 => Some(n),
+            Some(n) => {
+                tracing::warn!(
+                    event = EVENT_SFTP_CONFIG_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_SFTP_CONFIG,
+                    requested = n,
+                    default = DEFAULT_MAX_CONNECTIONS,
+                    result = "max_connections_out_of_range",
+                    "sftp config state changed",
+                );
+                None
+            }
+        }
+    }
+
+    /// Resolve max_channels_per_connection from a raw env-var read. Zero
+    /// falls back to DEFAULT_MAX_CHANNELS_PER_CONNECTION with a warning.
+    pub fn resolve_max_channels_per_connection(raw: Option<usize>) -> Option<usize> {
+        match raw {
+            None => None,
+            Some(n) if n > 0 => Some(n),
+            Some(n) => {
+                tracing::warn!(
+                    event = EVENT_SFTP_CONFIG_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_SFTP_CONFIG,
+                    requested = n,
+                    default = DEFAULT_MAX_CHANNELS_PER_CONNECTION,
+                    result = "max_channels_per_connection_out_of_range",
+                    "sftp config state changed",
+                );
+                None
+            }
+        }
+    }
+
+    /// Resolve write_buffer_bytes from a raw env-var read. A value below
+    /// part_size falls back to the default budget with a warning.
+    pub fn resolve_write_buffer_bytes(raw: Option<u64>, part_size: u64) -> Option<u64> {
+        match raw {
+            None => None,
+            Some(n) if n >= part_size => Some(n),
+            Some(n) => {
+                tracing::warn!(
+                    event = EVENT_SFTP_CONFIG_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_SFTP_CONFIG,
+                    requested = n,
+                    min = part_size,
+                    default = DEFAULT_WRITE_BUFFER_BYTES.max(part_size),
+                    result = "write_buffer_bytes_below_part_size",
                     "sftp config state changed",
                 );
                 None
@@ -607,6 +696,9 @@ mod tests {
             backend_op_timeout_secs: None,
             read_cache_window_bytes: None,
             read_cache_total_mem_bytes: None,
+            max_connections: None,
+            max_channels_per_connection: None,
+            write_buffer_bytes: None,
             read_only: false,
             banner: "SSH-2.0-RustFS".to_string(),
         }
@@ -969,5 +1061,43 @@ mod tests {
     fn resolve_read_cache_total_mem_bytes_below_min_returns_none() {
         assert_eq!(SftpConfig::resolve_read_cache_total_mem_bytes(Some(0)), None);
         assert_eq!(SftpConfig::resolve_read_cache_total_mem_bytes(Some(READ_CACHE_TOTAL_MEM_MIN - 1)), None);
+    }
+
+    #[test]
+    fn resolve_connection_channel_and_write_buffer_limits() {
+        assert_eq!(SftpConfig::resolve_max_connections(None), None);
+        assert_eq!(SftpConfig::resolve_max_connections(Some(1)), Some(1));
+        assert_eq!(SftpConfig::resolve_max_connections(Some(0)), None);
+
+        assert_eq!(SftpConfig::resolve_max_channels_per_connection(None), None);
+        assert_eq!(SftpConfig::resolve_max_channels_per_connection(Some(2)), Some(2));
+        assert_eq!(SftpConfig::resolve_max_channels_per_connection(Some(0)), None);
+
+        let part_size = 16 * 1024 * 1024;
+        assert_eq!(SftpConfig::resolve_write_buffer_bytes(None, part_size), None);
+        assert_eq!(SftpConfig::resolve_write_buffer_bytes(Some(part_size), part_size), Some(part_size));
+        assert_eq!(SftpConfig::resolve_write_buffer_bytes(Some(part_size - 1), part_size), None);
+        assert_eq!(SftpConfig::resolve_write_buffer_bytes(Some(0), part_size), None);
+    }
+
+    #[tokio::test]
+    async fn validate_rejects_zero_caps_and_budget_below_part_size() {
+        let mut config = typical_config();
+        config.max_connections = Some(0);
+        assert!(config.validate().await.is_err());
+
+        let mut config = typical_config();
+        config.max_channels_per_connection = Some(0);
+        assert!(config.validate().await.is_err());
+
+        let mut config = typical_config();
+        config.write_buffer_bytes = Some(config.part_size - 1);
+        assert!(config.validate().await.is_err());
+
+        let mut config = typical_config();
+        config.max_connections = Some(1);
+        config.max_channels_per_connection = Some(1);
+        config.write_buffer_bytes = Some(config.part_size);
+        config.validate().await.expect("valid caps should pass");
     }
 }
