@@ -16344,7 +16344,7 @@ async fn listing_metadata_batch_publishes_before_the_next_read_completes() {
                     .expect("notify reader");
                 resume_rx.recv().expect("resume second read");
             }
-            Ok(listing_batch_fixture(name.as_bytes().to_vec(), false))
+            ListingMetadataItem::Object(listing_batch_fixture(name.as_bytes().to_vec(), false))
         });
     });
     started_rx.await.expect("worker must reach the blocked second read");
@@ -16355,18 +16355,16 @@ async fn listing_metadata_batch_publishes_before_the_next_read_completes() {
     assert_eq!(
         first
             .expect("first result must already be published")
-            .ok()
-            .expect("first read succeeds")
-            .bytes,
+            .object_bytes()
+            .expect("first read succeeds"),
         b"first"
     );
     assert_eq!(
         rx.recv()
             .await
             .expect("second result")
-            .ok()
-            .expect("second read succeeds")
-            .bytes,
+            .object_bytes()
+            .expect("second read succeeds"),
         b"second"
     );
     assert!(rx.recv().await.is_none());
@@ -16383,9 +16381,9 @@ fn listing_metadata_batch_stops_on_boundaries_and_cancellation() {
         stream_listing_metadata_batch(&["first".to_string(), "second".to_string()], tx, |_| {
             reads += 1;
             if boundary == "error" {
-                Err(ReadAllError::Disk(DiskError::FileNotFound))
+                ListingMetadataItem::Failed(ReadAllError::Disk(DiskError::FileNotFound))
             } else {
-                Ok(listing_batch_fixture(
+                ListingMetadataItem::Object(listing_batch_fixture(
                     vec![
                         0;
                         if boundary == "bytes" {
@@ -30507,4 +30505,136 @@ async fn std_backend_mount_lease_and_deferred_delete_path_validation_reject_syml
         .await
         .expect("read v2");
     assert_eq!(read_v2.data.as_deref(), Some(v2_payload.as_ref()));
+}
+
+// --- Fused plain-directory probe and prefetch (recursive small-object listing) ---
+
+#[test]
+fn plain_dir_prefetch_lists_a_tiny_plain_directory_and_its_children() {
+    let dir = tempfile::tempdir().expect("root");
+    let plain = dir.path().join("bucket").join("files").join("f1");
+    std::fs::create_dir_all(plain.join("content")).expect("plain dir");
+    let expected_child = dir.path().join("bucket").join("files").join("f1").join("content");
+    let mut read = |path: &Path| {
+        assert_eq!(path, expected_child);
+        Ok(listing_batch_fixture(b"xl.meta bytes".to_vec(), false))
+    };
+    let validate = |_: &Path, _: &Path| true;
+    let prefetch = PlainDirPrefetch {
+        max_entries: 8,
+        max_children: 4,
+    };
+    let listing = prefetch_plain_directory(dir.path(), "bucket", "files/f1", &plain, prefetch, &mut read, &validate, || false)
+        .expect("listing");
+    assert!(listing.is_complete());
+    assert_eq!(listing.entries, vec!["content/".to_owned()]);
+    assert_eq!(listing.children.len(), 1);
+    assert_eq!(listing.children[0].object_name, "files/f1/content");
+    assert_eq!(listing.children[0].read.bytes, b"xl.meta bytes");
+    assert!(listing.buffered_bytes() > 0);
+}
+
+#[test]
+fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
+    let dir = tempfile::tempdir().expect("root");
+    let plain = dir.path().join("files").join("f2");
+    for child in ["a", "b", "c"] {
+        std::fs::create_dir_all(plain.join(child)).expect("child dir");
+    }
+    let reads = std::cell::Cell::new(0);
+    let mut read = |_path: &Path| {
+        reads.set(reads.get() + 1);
+        Ok(listing_batch_fixture(Vec::new(), false))
+    };
+    let validate = |_: &Path, _: &Path| true;
+    // Complete, but more children than the prefetch allows.
+    let prefetch = PlainDirPrefetch {
+        max_entries: 8,
+        max_children: 2,
+    };
+    let listing = prefetch_plain_directory(dir.path(), "bucket", "files/f2", &plain, prefetch, &mut read, &validate, || false)
+        .expect("listing");
+    assert!(listing.is_complete());
+    assert_eq!(listing.entries.len(), 3);
+    assert!(listing.children.is_empty());
+    // Truncated: the limit is reached before the directory ends.
+    let prefetch = PlainDirPrefetch {
+        max_entries: 2,
+        max_children: 4,
+    };
+    let listing = prefetch_plain_directory(dir.path(), "bucket", "files/f2", &plain, prefetch, &mut read, &validate, || false)
+        .expect("listing");
+    assert!(!listing.is_complete());
+    assert!(listing.children.is_empty());
+    assert_eq!(reads.get(), 0, "no child metadata may be read for these listings");
+}
+
+#[test]
+fn plain_dir_prefetch_reports_an_unlistable_directory_as_none() {
+    let dir = tempfile::tempdir().expect("root");
+    let missing = dir.path().join("files").join("absent");
+    let mut read = |_: &Path| Ok(listing_batch_fixture(Vec::new(), false));
+    let validate = |_: &Path, _: &Path| true;
+    assert!(
+        prefetch_plain_directory(
+            dir.path(),
+            "bucket",
+            "files/absent",
+            &missing,
+            PlainDirPrefetch::RECURSIVE,
+            &mut read,
+            &validate,
+            || false,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn listing_batch_reads_past_plain_directories_and_stops_on_failure() {
+    let names = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    stream_listing_metadata_batch(&names, tx, |name| {
+        if name == "c" {
+            ListingMetadataItem::Failed(ReadAllError::Disk(DiskError::FileNotFound))
+        } else {
+            ListingMetadataItem::PlainDirectory(PrefetchedPlainDir {
+                entries: vec!["content/".to_owned()],
+                complete: true,
+                children: Vec::new(),
+            })
+        }
+    });
+    let mut ends_batch = Vec::new();
+    let mut plain_dirs = 0;
+    while let Ok(item) = rx.try_recv() {
+        ends_batch.push(item.ends_batch());
+        if let ListingMetadataItem::PlainDirectory(listing) = item {
+            assert_eq!(listing.entries, vec!["content/".to_owned()]);
+            plain_dirs += 1;
+        }
+    }
+    assert_eq!(plain_dirs, 2);
+    assert_eq!(ends_batch, vec![false, false, true]);
+}
+
+#[test]
+fn pending_plain_dirs_keep_the_newest_listings_within_capacity() {
+    let mut pending = PendingPlainDirs::default();
+    for index in 0..PendingPlainDirs::CAPACITY + 2 {
+        pending.push(
+            format!("dir-{index}/"),
+            PrefetchedPlainDir {
+                entries: Vec::new(),
+                complete: true,
+                children: Vec::new(),
+            },
+        );
+    }
+    assert_eq!(pending.dirs.len(), PendingPlainDirs::CAPACITY);
+    assert!(pending.take("dir-0/").is_none(), "the oldest listing is evicted");
+    let newest = format!("dir-{}/", PendingPlainDirs::CAPACITY + 1);
+    let listing = pending.take(&newest).expect("newest listing");
+    assert!(listing.entries.is_empty() && listing.is_complete());
+    assert!(pending.take(&newest).is_none(), "a listing is consumed once");
 }
