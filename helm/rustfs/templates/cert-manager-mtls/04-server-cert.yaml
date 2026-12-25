@@ -22,6 +22,8 @@ spec:
     - "*.{{ include "rustfs.fullname" . }}-headless.{{ .Release.Namespace }}.svc.{{ include "rustfs.clusterDomain" . }}"
     - "{{ include "rustfs.fullname" . }}-svc.{{ .Release.Namespace }}.svc.{{ include "rustfs.clusterDomain" . }}"
     - "{{ include "rustfs.managementServiceName" . }}.{{ .Release.Namespace }}.svc.{{ include "rustfs.clusterDomain" . }}"
+  ipAddresses:
+    - "127.0.0.1"
   usages:
     - server auth
 {{- end }}

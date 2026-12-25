@@ -504,19 +504,15 @@ Access the rustfs cluster via `https://example.rustfs.com` with the default user
 
 # TLS configuration
 
-By default, tls is not enabled. If you want to enable tls(recommendated),you can follow below steps:
-
-* Step 1: Certification generation
-
-You can request cert and key from CA or use the self-signed cert(**not recommendated on prod**), and put those two files(eg, `tls.crt` and `tls.key`) under some directory on server, for example `tls` directory.
-
-* Step 2: Certification specifying
-
-You should use `--set-file` parameter when running `helm install` command, for example, running the below command can enable ingress tls and generate tls secret:
+RustFS listeners use HTTP by default. To enable native TLS, create a Kubernetes TLS Secret and set `tls.existingSecret`:
 
 ```
-helm install rustfs rustfs/rustfs -n rustfs --set tls.enabled=true,--set-file tls.crt=./tls.crt,--set-file tls.key=./tls.key
+helm install rustfs rustfs/rustfs -n rustfs --set tls.enabled=true --set tls.existingSecret=rustfs-serving-tls
 ```
+
+`helm test` uses HTTPS on the data Service when native TLS or mTLS is enabled. The server certificate must cover `<fullname>-svc.<namespace>.svc.<clusterDomain>`. Set `tls.trustSecret` to provide a private CA for native TLS.
+
+With chart-managed mTLS, readiness presents the client certificate and validates the server against the CA on the local data listener. The generated server certificate includes the loopback IP SAN. When upgrading an mTLS release, check that the issuer can renew the serving certificate with that SAN before relying on the new readiness probe.
 
 ## Management Service
 

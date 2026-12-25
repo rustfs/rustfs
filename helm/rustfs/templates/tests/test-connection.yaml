@@ -1,17 +1,68 @@
+{{- $tls := .Values.tls | default dict -}}
+{{- $https := or .Values.mtls.enabled ($tls.enabled | default false) -}}
+{{- $mountTrust := or .Values.mtls.enabled (and $https $tls.trustSecret) -}}
 apiVersion: v1
 kind: Pod
 metadata:
   name: "{{ include "rustfs.fullname" . }}-test-connection"
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "rustfs.labels" . | nindent 4 }}
+    {{/* Omit the workload name so the Services cannot select the test pod. */}}
+    {{- omit (include "rustfs.labels" . | fromYaml) "app.kubernetes.io/name" | toYaml | nindent 4 }}
+    app.kubernetes.io/component: connection-test
   annotations:
     "helm.sh/hook": test
 spec:
+  {{- if $https }}
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  {{- with include "chart.imagePullSecrets" . }}
+  imagePullSecrets:
+    {{- . | nindent 4 }}
+  {{- end }}
+  {{- end }}
   containers:
+    {{- if $https }}
+    {{- $host := printf "%s-svc.%s.svc.%s" (include "rustfs.fullname" .) .Release.Namespace (include "rustfs.clusterDomain" .) }}
+    - name: curl
+      image: "{{ .Values.image.rustfs.repository }}:{{ .Values.image.rustfs.tag | default .Chart.AppVersion }}"
+      imagePullPolicy: {{ .Values.image.rustfs.pullPolicy }}
+      command:
+        {{- include "rustfs.tlsHealthCommand" (dict "root" . "host" $host "endpointPath" "/health" "clientCert" "/opt/tls/client_cert.pem" "clientKey" "/opt/tls/client_key.pem") | nindent 8 }}
+      securityContext:
+        {{- toYaml .Values.containerSecurityContext | nindent 8 }}
+      {{- if $mountTrust }}
+      volumeMounts:
+        - name: probe-tls
+          mountPath: /opt/tls
+          readOnly: true
+      {{- end }}
+    {{- else }}
     - name: wget
       image: "{{ .Values.image.initImage.repository }}:{{ .Values.image.initImage.tag }}"
       imagePullPolicy: {{ .Values.image.initImage.pullPolicy }}
       command: ['wget']
       args: ['-O', '/dev/null', '{{ include "rustfs.fullname" . }}-svc:{{ .Values.service.endpoint.port }}/health']
+    {{- end }}
+  {{- if $mountTrust }}
+  volumes:
+    - name: probe-tls
+      projected:
+        defaultMode: 0440
+        sources:
+          - secret:
+              name: {{ if .Values.mtls.enabled }}{{ include "rustfs.fullname" . }}-server-tls{{ else }}{{ $tls.trustSecret }}{{ end }}
+              items:
+                - key: ca.crt
+                  path: ca.crt
+          {{- if .Values.mtls.enabled }}
+          - secret:
+              name: {{ include "rustfs.fullname" . }}-client-tls
+              items:
+                - key: tls.crt
+                  path: client_cert.pem
+                - key: tls.key
+                  path: client_key.pem
+          {{- end }}
+  {{- end }}
   restartPolicy: Never

@@ -382,24 +382,39 @@ Render RUSTFS_SERVER_DOMAINS
 {{- join "," $domains -}}
 {{- end -}}
 
-{{/* Render an mTLS probe command
-*/}}
-
-{{- define "rustfs.probeCommand" -}}
+{{/* Probe a data listener using the configured server CA and client identity. */}}
+{{- define "rustfs.tlsHealthCommand" -}}
 {{- $root := .root -}}
-{{- $endpointPath := .endpointPath -}}
-{{- $endpoint_port := $root.Values.service.endpoint.port | default 9000 -}}
-{{- $console_port := $root.Values.service.console.port | default 9001 -}}
-{{- $args := "-skf" -}}
-
-{{- if and $root.Values.mtls.enabled -}}
-  {{- $args = printf "%s --cert %s --key %s" $args $root.Values.mtls.clientCertPath $root.Values.mtls.clientKeyPath -}}
-{{- end -}}
+{{- $tls := $root.Values.tls | default dict -}}
 - /bin/sh
-- -c
-- |
-  curl {{ $args }} https://127.0.0.1:{{ $endpoint_port }}{{ $endpointPath }} && \
-  curl {{ $args }} https://127.0.0.1:{{ $console_port }}/rustfs/console/health
+- -ec
+- 'status=$(curl "$@") && [ "$status" = 200 ]'
+- --
+- --disable
+- --noproxy
+- "*"
+- --fail
+- --silent
+- --show-error
+- --output
+- /dev/null
+- --write-out
+- "%{http_code}"
+- --max-time
+- {{ $root.Values.readinessProbe.timeoutSeconds | default 3 | quote }}
+{{- if $root.Values.mtls.enabled }}
+- --cacert
+- /opt/tls/ca.crt
+- --cert
+- {{ .clientCert | default $root.Values.mtls.clientCertPath | quote }}
+- --key
+- {{ .clientKey | default $root.Values.mtls.clientKeyPath | quote }}
+{{- else if $tls.trustSecret }}
+- --cacert
+- /opt/tls/ca.crt
+{{- end -}}
+{{- $port := $root.Values.service.endpoint.port | default 9000 }}
+- {{ printf "https://%s:%v%s" .host $port .endpointPath | quote }}
 {{- end -}}
 
 {{/*
@@ -431,7 +446,7 @@ readinessProbe:
   {{- if .Values.mtls.enabled }}
   exec:
     command:
-{{ include "rustfs.probeCommand" (dict "root" . "endpointPath" "/health/ready") | nindent 6 }}
+{{ include "rustfs.tlsHealthCommand" (dict "root" . "host" "127.0.0.1" "endpointPath" "/health/ready") | nindent 6 }}
   {{- else }}
   httpGet:
     path: /health/ready

@@ -807,7 +807,6 @@ nondefault_local_host=$(statefulset_env_value RUSTFS_LOCAL_ENDPOINT_HOST <<<"$no
 nondefault_namespace=$(yq eval '.metadata.namespace' - <<<"$nondefault_statefulset")
 nondefault_endpoint_port=$(yq eval '.spec.template.spec.containers[0].ports[] | select(.name == "endpoint") | .containerPort' - <<<"$nondefault_statefulset")
 mtls_liveness_port=$(yq eval '.spec.template.spec.containers[0].livenessProbe.tcpSocket.port' - <<<"$nondefault_statefulset")
-mtls_readiness_command=$(yq eval '.spec.template.spec.containers[0].readinessProbe.exec.command[-1]' - <<<"$nondefault_statefulset")
 if [[ "$nondefault_local_host" != '$(RUSTFS_CHART_POD_NAME).tenant-rustfs-headless.object-storage.svc.cluster.corp' ]]; then
   echo "Combined generated topology produced an unexpected local endpoint host: $nondefault_local_host" >&2
   exit 1
@@ -820,10 +819,51 @@ if [[ "$mtls_liveness_port" != 9443 ]]; then
   echo "mTLS liveness must check the listener independently of certificate validity" >&2
   exit 1
 fi
-if ! grep -Fq 'https://127.0.0.1:9443/health/ready' <<<"$mtls_readiness_command"; then
-  echo "mTLS readiness must use the ready endpoint" >&2
+tls_probe_prefix='["/bin/sh","-ec","status=$(curl \"$@\") && [ \"$status\" = 200 ]","--","--disable","--noproxy","*","--fail","--silent","--show-error","--output","/dev/null","--write-out","%{http_code}","--max-time","3"'
+mtls_probe_identity=',"--cacert","/opt/tls/ca.crt","--cert","/opt/tls/client_cert.pem","--key","/opt/tls/client_key.pem"'
+mtls_readiness_command=$(yq eval '.spec.template.spec.containers[0].readinessProbe.exec.command | @json' - <<<"$nondefault_statefulset")
+if [[ "$mtls_readiness_command" != "$tls_probe_prefix$mtls_probe_identity"',"https://127.0.0.1:9443/health/ready"]' ]]; then
+  echo "mTLS readiness must validate TLS on the local data listener: $mtls_readiness_command" >&2
   exit 1
 fi
+yq eval -e 'select(.kind == "Certificate" and .metadata.name == "tenant-rustfs-server-tls") |
+  (.spec.ipAddresses | contains(["127.0.0.1"])) and
+  (.spec.dnsNames | contains(["tenant-rustfs-svc.object-storage.svc.cluster.corp"]))' - <<<"$nondefault_generated" >/dev/null
+
+test_hook='select(.kind == "Pod" and .metadata.annotations."helm.sh/hook" == "test")'
+mtls_hook_command=$(yq eval "$test_hook | .spec.containers[0].command | @json" - <<<"$nondefault_generated")
+if [[ "$mtls_hook_command" != "$tls_probe_prefix$mtls_probe_identity"',"https://tenant-rustfs-svc.object-storage.svc.cluster.corp:9443/health"]' ]]; then
+  echo "mTLS Helm test must validate the data Service certificate: $mtls_hook_command" >&2
+  exit 1
+fi
+yq eval -e "$test_hook"' |
+  (.metadata.labels."app.kubernetes.io/name" == null) and
+  ((.spec.volumes[0].projected.sources[0].secret.items | @json) == "[{\"key\":\"ca.crt\",\"path\":\"ca.crt\"}]") and
+  (.spec.volumes[0].projected.sources[1].secret.name == "tenant-rustfs-client-tls")' - <<<"$nondefault_generated" >/dev/null
+
+native_tls_connection=$(render_chart --set tls.enabled=true --set tls.existingSecret=server-tls --set tls.trustSecret=private-ca)
+native_tls_hook_command=$(yq eval "$test_hook | .spec.containers[0].command | @json" - <<<"$native_tls_connection")
+if [[ "$native_tls_hook_command" != "$tls_probe_prefix"',"--cacert","/opt/tls/ca.crt","https://rustfs-svc.rustfs.svc.cluster.local:9000/health"]' ]]; then
+  echo "Native TLS Helm test must use the configured private CA: $native_tls_hook_command" >&2
+  exit 1
+fi
+yq eval -e "$test_hook"' |
+  ((.spec.volumes[0].projected.sources | length) == 1) and
+  (.spec.volumes[0].projected.sources[0].secret.name == "private-ca")' - <<<"$native_tls_connection" >/dev/null
+
+public_tls_connection=$(render_chart --set tls.enabled=true --set tls.existingSecret=server-tls)
+public_tls_hook_command=$(yq eval "$test_hook | .spec.containers[0].command | @json" - <<<"$public_tls_connection")
+if [[ "$public_tls_hook_command" != "$tls_probe_prefix"',"https://rustfs-svc.rustfs.svc.cluster.local:9000/health"]' ]]; then
+  echo "Native TLS Helm test must support system trust roots: $public_tls_hook_command" >&2
+  exit 1
+fi
+yq eval -e "$test_hook | .spec.volumes == null" - <<<"$public_tls_connection" >/dev/null
+
+http_connection=$(render_chart)
+yq eval -e "$test_hook"' |
+  ((.spec.containers[0].command | @json) == "[\"wget\"]") and
+  (.spec.containers[0].args[-1] == "rustfs-svc:9000/health")' - <<<"$http_connection" >/dev/null
+
 if ! grep -Fq 'RUSTFS_VOLUMES: "https://tenant-rustfs-{0...3}.tenant-rustfs-headless.object-storage.svc.cluster.corp:9443/data/rustfs{0...3}"' <<<"$nondefault_generated"; then
   echo "Combined generated topology must use its release fullname, namespace, domain, mTLS scheme, and endpoint port" >&2
   exit 1
