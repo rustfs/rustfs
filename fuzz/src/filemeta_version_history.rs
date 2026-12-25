@@ -17,7 +17,8 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use rustfs_filemeta::{ErasureAlgo, ErasureInfo, Error, FileInfo, FileMeta, ObjectPartInfo};
+use rustfs_filemeta::{ErasureAlgo, ErasureInfo, Error, FileInfo, FileMeta, ObjectPartInfo, TRANSITION_COMPLETE, metadata_keys};
+use rustfs_utils::http::{RESTORE_COPYBACK_PROTOCOL_V1, SUFFIX_RESTORE_COPYBACK, metadata_compat::insert_str};
 use time::{Duration, OffsetDateTime, macros::datetime};
 use uuid::Uuid;
 
@@ -89,6 +90,13 @@ pub fn fuzz_filemeta_version_history(data: &[u8]) {
                     distribution: vec![1, 2, 3, 4],
                     ..Default::default()
                 };
+                // A pending copy-back still owns physical parts despite its completed transition.
+                if command[0] & 8 != 0 {
+                    info.transition_status = TRANSITION_COMPLETE.to_owned();
+                    info.metadata
+                        .insert(metadata_keys::RESTORE.to_owned(), r#"ongoing-request="true""#.to_owned());
+                    insert_str(&mut info.metadata, SUFFIX_RESTORE_COPYBACK, RESTORE_COPYBACK_PROTOCOL_V1.to_owned());
+                }
                 metadata.add_version(info).expect("store object version");
                 expected.insert(
                     id,
@@ -114,6 +122,8 @@ pub fn fuzz_filemeta_version_history(data: &[u8]) {
                 );
             }
             _ => {
+                // Model local directory ownership without creating a remote tier cleanup record.
+                info.set_skip_tier_free_version();
                 let deleted = metadata.delete_version(&info);
                 if let Some(version) = expected.remove(&id) {
                     let unowned_dir = version
@@ -136,6 +146,17 @@ pub fn fuzz_filemeta_version_history(data: &[u8]) {
         metadata = FileMeta::load(&encoded).expect("reload object version history");
         let mut model: Vec<_> = expected.iter().collect();
         model.sort_by_key(|(_, version)| Reverse(version.mod_time));
+        // Retirement checks use the directory iterator, independently of the version listing.
+        let directories = metadata
+            .iter_data_dirs()
+            .map(|dir| dir.expect("decode directory").expect("local payload"));
+        assert!(directories.eq(model.iter().filter_map(|(_, v)| v.data_dir)));
+        let exclusive = expected.get(&id).and_then(|v| v.data_dir).filter(|dir| {
+            expected
+                .iter()
+                .all(|(other, version)| *other == id || version.data_dir != Some(*dir))
+        });
+        assert_eq!(metadata.find_unshared_data_dir_for_version(Some(id)), exclusive);
         let listed = metadata.list_versions(BUCKET, KEY, true).expect("list persisted versions");
         assert_eq!(listed.len(), model.len());
         for (index, (info, (&id, &version))) in listed.iter().zip(model.iter().copied()).enumerate() {

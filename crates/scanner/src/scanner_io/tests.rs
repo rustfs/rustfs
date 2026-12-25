@@ -44,6 +44,7 @@ use temp_env::with_var;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub(crate) mod bucket_deletion_fence;
 mod checkpoint_coverage_identity;
 #[cfg(unix)]
 mod checkpoint_owner;
@@ -560,7 +561,7 @@ pub(crate) async fn setup_local_scanner_store(pool_count: usize, drives_per_set:
 
 // The RPC entry point resolves a process-wide store. Serial worker tests share the resolver,
 // but each test owns its store and can drop the entire disk fixture.
-fn select_test_rpc_store(store: &Arc<ECStore>) {
+pub(crate) fn select_test_rpc_store(store: &Arc<ECStore>) {
     static CURRENT: StdMutex<std::sync::Weak<ECStore>> = StdMutex::new(std::sync::Weak::new());
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
@@ -615,6 +616,10 @@ async fn epoch_fenced_cache_save_uses_background_admission_on_every_disk() {
     let (root, store) = setup_local_scanner_store(1, 4).await;
     let set = store.pools[0].disk_set[0].clone();
     let epoch = scanner_publication_epoch(set.clone()).await.expect("publication epoch");
+    store
+        .make_bucket("background-admission", &MakeBucketOptions::default())
+        .await
+        .expect("bucket that owns the cache");
     let cache_name = "background-admission/.usage-cache.bin";
     let mut cache = DataUsageCache::default();
     cache.info.name = "background-admission".to_string();
@@ -729,6 +734,10 @@ async fn open_local_scanner_store(
 #[serial]
 async fn checkpoint_uses_global_cycle_fence_with_set_scoped_cache_revisions() {
     let (_temp_dir, store) = setup_two_pool_scanner_store().await;
+    store
+        .make_bucket("checkpoint-bucket", &MakeBucketOptions::default())
+        .await
+        .expect("bucket that owns the checkpoint");
     let cycle = 41341;
     let leader_epoch = 17;
     save_config(
@@ -1251,6 +1260,10 @@ impl crate::storage_api::owner::ObjectIO for CheckpointFenceStore {
 #[serial]
 async fn checkpoint_rejects_unreadable_or_changed_global_fence() {
     let (_temp_dir, store) = setup_two_pool_scanner_store().await;
+    store
+        .make_bucket("checkpoint-bucket", &MakeBucketOptions::default())
+        .await
+        .expect("bucket that owns the checkpoint");
     let set = &store.pools[1].disk_set[0];
     let publication_epoch = scanner_publication_epoch(set.clone()).await.expect("idle set admission");
     let cycle = 41341;
@@ -3013,6 +3026,7 @@ async fn set_snapshot_reuse_requires_execution_identity_and_fences_stale_writers
             digest: DataUsageScanPlanDigest([6; 32]),
             bucket_coverage_digest: DataUsageScanPlanDigest([6; 32]),
             checkpoint_coverage_digest: DataUsageScanPlanDigest([6; 32]),
+            checkpoint_maintenance_coverage_digest: None,
             checkpoint_coverage_tracks_all_producers: false,
             local_activity_dirty_usage_generation: None,
             completed_checkpoint_cycle_floor: None,
@@ -4354,7 +4368,7 @@ async fn current_root_reuse_counts_only_successful_collector_delivery() {
     let (sender, _receiver) = mpsc::channel(1);
     sender.send(root()).await.expect("fill bounded collector channel");
     {
-        let mut send = Box::pin(super::io_cache::send_current_cache_root_entry(
+        let mut send = std::pin::pin!(super::io_cache::send_current_cache_root_entry(
             &sender,
             root(),
             &cache,

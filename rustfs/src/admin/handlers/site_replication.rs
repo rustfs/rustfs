@@ -16,9 +16,9 @@ use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
-    current_deployment_id, current_iam_handle, current_object_store_handle, current_oidc_config_query, current_region,
-    current_replication_pool_handle, current_replication_stats_handle, current_server_config, current_token_signing_key,
-    object_store_from_envelope,
+    app_context_from_envelope, current_deployment_id, current_iam_handle, current_object_store_handle, current_oidc_config_query,
+    current_region, current_replication_pool_handle, current_replication_stats_handle, current_server_config,
+    current_token_signing_key, object_store_from_envelope,
 };
 use crate::admin::storage_api::bucket::metadata::{
     BUCKET_CORS_CONFIG, BUCKET_LIFECYCLE_CONFIG, BUCKET_POLICY_CONFIG, BUCKET_QUOTA_CONFIG_FILE, BUCKET_REPLICATION_CONFIG,
@@ -313,10 +313,10 @@ impl SiteReplicationLifecycleGuard {
         .boxed()
     }
 
-    /// Non-blocking variant for background work that must never interleave with an
-    /// add/remove/endpoint-refresh: those run in phases, and rebuilding rules between two of
-    /// them would resurrect exactly what the operation just tore down. Skipping a round is
-    /// free — the next tick picks it up.
+    /// Non-blocking variant for the 30-second retry drain, which must never interleave with
+    /// an add/remove/endpoint-refresh. Skipping one of its rounds is free: the next one is
+    /// 30 seconds away. The 600-second reconciler must not use it, see
+    /// [`reconcile_site_replication_wiring`].
     fn try_acquire() -> Option<Self> {
         SITE_REPLICATION_LIFECYCLE_LOCK
             .try_lock()
@@ -935,7 +935,7 @@ fn non_negative_u64(value: i64) -> u64 {
 }
 
 fn current_local_peer(req: &AdminRequest, state: &SiteReplicationState) -> PeerInfo {
-    local_peer_at_endpoint(site_replication_local_endpoint(req.uri(), req.headers()), state)
+    local_peer_at_endpoint(site_replication_local_endpoint(req.uri(), req.headers(), req.client_info()), state)
 }
 
 fn existing_peer_for_endpoint(state: &SiteReplicationState, endpoint: &str) -> Option<PeerInfo> {
@@ -2145,12 +2145,16 @@ fn reconcile_site_replication_buckets() -> BoxFuture<'static, S3Result<()>> {
 /// Registered into the infra-layer scheduler (`site_replication_reconcile`) rather than
 /// called from it, so startup never has to reach up into this layer.
 ///
-/// Gives up the whole round rather than racing a multi-phase operation. Two mechanisms are
-/// needed: the lifecycle lock covers add and remove, while an endpoint refresh commits
-/// bucket targets and peer state in separate steps *without* holding that lock
-/// (`SiteReplicationEditHandler`), so a tick landing between them would rewrite the targets
-/// from the stale endpoint. The pending marker in the persisted state closes that window.
-/// Skipping costs nothing — the timer comes back.
+/// Never runs inside a multi-phase operation. Two mechanisms are needed: the lifecycle lock
+/// covers add and remove, while an endpoint refresh commits bucket targets and peer state in
+/// separate steps *without* holding that lock (`SiteReplicationEditHandler`), so a tick
+/// landing between them would rewrite the targets from the stale endpoint. The pending marker
+/// in the persisted state, read after the lock is held, closes that window.
+///
+/// Waits for the lock instead of trying it once. The retry drain's period divides this one's
+/// and both timers start together, so every tick of this pass coincides with a drain that is
+/// holding the lock for its admission check. Giving up there skipped every pass after startup,
+/// and only this pass replays IAM and bucket-metadata snapshots to a peer that came back.
 fn site_replication_reconcile_prerequisites_ready() -> BoxFuture<'static, bool> {
     Box::pin(async move {
         if current_iam_handle().is_none() || current_object_store_handle().is_none() {
@@ -2201,8 +2205,9 @@ fn reconcile_site_replication_wiring() -> std::pin::Pin<Box<dyn std::future::Fut
     Box::pin(async {
         // The scheduler starts before IAM and the object store are guaranteed ready (IAM
         // bootstrap may still be recovering), so an early tick returns quietly instead of
-        // logging a failure for every reconciler.
-        let Some(lifecycle) = SiteReplicationLifecycleGuard::try_acquire() else {
+        // logging a failure for every reconciler. An operation that outlasts the bounded wait
+        // still costs this round only.
+        let Ok(lifecycle) = SiteReplicationLifecycleGuard::acquire().await else {
             return;
         };
 
@@ -7529,7 +7534,7 @@ impl Operation for SiteReplicationAddHandler {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
         reject_site_replicator_on_public_admin(&cred)?;
         let replicate_ilm_expiry = sr_add_replicate_ilm_expiry(req.uri());
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let mut sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
         let admin_access_key = cred.access_key.clone();
@@ -7786,7 +7791,7 @@ impl Operation for SiteReplicationRemoveHandler {
         // transaction: a client that stalls mid-body must hold neither the
         // state-object lock nor the write half of the bucket-op RwLock (which
         // would starve every bucket-operation hook in the meantime).
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
         let admission_store =
             current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store is unavailable"))?;
@@ -7960,7 +7965,7 @@ fn unsupported_site_netperf_result(endpoint: String) -> SiteNetPerfNodeResult {
 impl Operation for SiteReplicationNetPerfHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
-        let endpoint = request_endpoint(req.uri(), req.headers());
+        let endpoint = request_endpoint(req.uri(), req.headers(), req.client_info());
         Ok(go_gob_site_netperf_response(&unsupported_site_netperf_result(endpoint)))
     }
 }
@@ -8194,7 +8199,7 @@ impl Operation for SRPeerJoinHandler {
         let initial_sync_only = query_pairs(req.uri())
             .get("initial-sync")
             .is_some_and(|value| value == "true");
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         // The body is fully read before the admission takes the lifecycle
         // guard: a sender that stalls mid-body must not block this node's
         // add/remove/rotate/reconciler.
@@ -8276,6 +8281,14 @@ fn purge_deleted_bucket_result(result: Result<(), StorageError>) -> S3Result<()>
         Err(err) if is_err_bucket_not_found(&err) => Ok(()),
         Err(err) => Err(ApiError::from(err).into()),
     }
+}
+
+async fn finalize_site_replication_bucket_delete(bucket: &str, envelope: &crate::app::RequestEnvelope) {
+    let cache_adapter =
+        crate::app::runtime_sources::current_object_data_cache_for_context(app_context_from_envelope(envelope).as_deref());
+    let _ = crate::app::object_data_cache::invalidate_object_data_cache_bucket_after_delete(&cache_adapter, bucket).await;
+    rustfs_scanner::record_scanner_maintenance_change(bucket);
+    crate::app::bucket_usecase::notify_bucket_metadata_delete(bucket.to_owned(), envelope.request_context().cloned());
 }
 
 pub struct SRPeerBucketOpsHandler {}
@@ -8360,6 +8373,7 @@ impl Operation for SRPeerBucketOpsHandler {
                     )
                     .await
                     .map_err(ApiError::from)?;
+                finalize_site_replication_bucket_delete(&bucket, req.envelope()).await;
             }
             "force-delete-bucket" => {
                 store
@@ -8373,6 +8387,7 @@ impl Operation for SRPeerBucketOpsHandler {
                     )
                     .await
                     .map_err(ApiError::from)?;
+                finalize_site_replication_bucket_delete(&bucket, req.envelope()).await;
             }
             "purge-deleted-bucket" => {
                 purge_deleted_bucket_result(
@@ -8387,6 +8402,7 @@ impl Operation for SRPeerBucketOpsHandler {
                         )
                         .await,
                 )?;
+                finalize_site_replication_bucket_delete(&bucket, req.envelope()).await;
             }
             _ => return Err(s3_error!(InvalidRequest, "unsupported site replication bucket operation")),
         }
@@ -8421,12 +8437,26 @@ impl Operation for SRPeerReplicateBucketItemHandler {
     }
 }
 
+fn peer_idp_settings_caller_allowed(is_owner: bool, access_key: &str) -> bool {
+    is_owner || access_key == SITE_REPLICATOR_SERVICE_ACCOUNT
+}
+
+async fn authorize_peer_idp_settings_request(req: &AdminRequest, cred: &rustfs_credentials::Credentials) -> S3Result<()> {
+    let is_owner = req.req_info().is_some_and(|info| info.is_owner);
+    if peer_idp_settings_caller_allowed(is_owner, &cred.access_key) {
+        return Ok(());
+    }
+    validate_site_replication_admin_request(req, AdminAction::ServerInfoAdminAction).await?;
+    Ok(())
+}
+
 pub struct SRPeerGetIDPSettingsHandler {}
 
 #[async_trait::async_trait]
 impl Operation for SRPeerGetIDPSettingsHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
+        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
+        authorize_peer_idp_settings_request(&req, &cred).await?;
 
         owned_json_response(StatusCode::OK, &local_idp_settings())
     }
@@ -8771,7 +8801,7 @@ impl Operation for SRPeerEditHandler {
         let ilm_expiry_override = sr_edit_ilm_expiry_override(req.uri());
         let endpoint_refresh_requested = queries.get("refresh-targets").is_some_and(|value| value == "true");
         let commit_fence = peer_edit_fence(&queries);
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let (refresh_id, incoming) = if endpoint_refresh_requested {
             let refresh: EndpointRefreshRequest = read_site_replication_json(req, "", false).await?;
             (Some(refresh.id), refresh.peer)
@@ -9324,7 +9354,7 @@ impl Operation for SRRotateServiceAccountHandler {
         // stale one. (The removed process mutex used to provide this
         // exclusion as a side effect.)
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let rotation_parent = cred.access_key.clone();
         let (pending_rotation, local_peer, previous_access_key) = update_site_replication_state_when_changed(move |state| {
             if !state.enabled() {

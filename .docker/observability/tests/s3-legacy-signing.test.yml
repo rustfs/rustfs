@@ -1,0 +1,37 @@
+rule_files:
+- ../prometheus-rules/rustfs-dashboard.yml
+evaluation_interval: 30s
+tests:
+- name: signing exceptions preserve cluster, kind and catalog prefix across node restarts
+  interval: 1m
+  input_series:
+  - series: rustfs_s3_legacy_signing_total{rustfs_cluster_id="a",job="s3",instance="n1",kind="empty_region_header"}
+    values: 0+60x5
+  - series: rustfs_s3_legacy_signing_total{rustfs_cluster_id="a",job="s3",instance="n2",kind="empty_region_header"}
+    values: 0 60 120 60 120 180
+  - series: rustfs_s3_legacy_signing_total{rustfs_cluster_id="b",job="s3",instance="n1",kind="empty_region_header"}
+    values: 0+180x5
+  - series: rustfs_s3_legacy_signing_total{rustfs_cluster_id="a",job="s3",kind="base64_payload"}
+    values: 4x5
+  - series: rustfs_s3_legacy_signing_total{rustfs_cluster_id="a",job="s3",kind="catalog_s3",prefix="/iceberg/v1"}
+    values: 0+60x5
+  - series: rustfs_s3_legacy_signing_total{rustfs_cluster_id="a",job="s3",kind="catalog_s3",prefix="/_iceberg/v1"}
+    values: 0+120x5
+  - series: rustfs_s3_legacy_signing_total{job="s3",kind="empty_region_query"}
+    values: 0+60x5
+  - series: rustfs_s3_legacy_signing_total{rustfs_cluster_id="a",job="s3",kind="empty_region_form"}
+    values: _ _ _ _ _ 1
+  promql_expr_test:
+  - expr: rustfs:s3_legacy_signing:rate5m
+    eval_time: 5m
+    exp_samples:
+    - labels: 'rustfs:s3_legacy_signing:rate5m{rustfs_cluster_id="a",job="s3",kind="empty_region_header"}'
+      value: 2
+    - labels: 'rustfs:s3_legacy_signing:rate5m{rustfs_cluster_id="b",job="s3",kind="empty_region_header"}'
+      value: 3
+    - labels: 'rustfs:s3_legacy_signing:rate5m{rustfs_cluster_id="a",job="s3",kind="base64_payload"}'
+      value: 0
+    - labels: 'rustfs:s3_legacy_signing:rate5m{rustfs_cluster_id="a",job="s3",kind="catalog_s3",prefix="/iceberg/v1"}'
+      value: 1
+    - labels: 'rustfs:s3_legacy_signing:rate5m{rustfs_cluster_id="a",job="s3",kind="catalog_s3",prefix="/_iceberg/v1"}'
+      value: 2

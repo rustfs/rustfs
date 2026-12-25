@@ -292,3 +292,48 @@ fn explicit_iam_deny_overrides_bucket_policy_allow_for_all_s3_actions() {
             .expect("anonymous caller remains allowed by wildcard bucket policy");
     });
 }
+
+#[test]
+fn anonymous_list_bucket_versions_requires_explicit_grant() {
+    crate::app::gating_test_env::run_large_stack_test("anonymous-list-bucket-versions", || async {
+        let fixture = Fixture::new().await;
+        fixture
+            .set_bucket_policy(json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": ["*"]},
+                    "Action": ["s3:ListBucket"],
+                    "Resource": [format!("arn:aws:s3:::{}", fixture.bucket)]
+                }]
+            }))
+            .await;
+
+        let mut list_bucket = fixture.request(None, None);
+        authorize_request_core(&mut list_bucket, Action::S3Action(S3Action::ListBucketAction), None, false)
+            .await
+            .expect("anonymous ListBucket remains allowed by the explicit grant");
+
+        let mut list_versions = fixture.request(None, None);
+        let error = authorize_request_core(&mut list_versions, Action::S3Action(S3Action::ListBucketVersionsAction), None, false)
+            .await
+            .expect_err("ListBucket must not grant anonymous ListBucketVersions");
+        assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+
+        fixture
+            .set_bucket_policy(json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": ["*"]},
+                    "Action": ["s3:ListBucketVersions"],
+                    "Resource": [format!("arn:aws:s3:::{}", fixture.bucket)]
+                }]
+            }))
+            .await;
+        let mut explicit_versions = fixture.request(None, None);
+        authorize_request_core(&mut explicit_versions, Action::S3Action(S3Action::ListBucketVersionsAction), None, false)
+            .await
+            .expect("an explicit ListBucketVersions grant still allows anonymous version listing");
+    });
+}

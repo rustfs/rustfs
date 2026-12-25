@@ -1029,6 +1029,9 @@ pub struct ScannerBucketScanPlan {
     /// coordinator restart or a maintenance publication does not turn a
     /// resumed sweep into mixed coverage.
     checkpoint_coverage_digest: DataUsageScanPlanDigest,
+    /// Maintenance-aware coverage digest used only for buckets with active
+    /// lifecycle, hourly lifecycle, or replication rules.
+    checkpoint_maintenance_coverage_digest: Option<DataUsageScanPlanDigest>,
     /// Distributed coverage already includes the coordinator's producer generations.
     checkpoint_coverage_tracks_all_producers: bool,
     /// Coordinator's local dirty-usage generation already bound into `bucket_coverage_digest`.
@@ -1958,6 +1961,35 @@ pub(crate) async fn scanner_bucket_generation_is_retired(set: &SetDisks, bucket:
         .is_ok_and(|retired| retired)
 }
 
+/// Whether the bucket of a rejected cache save no longer exists.
+///
+/// A cache without a scanned generation is fenced only by the existence of its
+/// bucket, so `BucketNotFound` already proves the absence. Otherwise the
+/// generation needs a retirement record, because the name may be in use again.
+pub(crate) async fn rejected_save_bucket_is_gone(
+    set: &SetDisks,
+    bucket: &str,
+    cache: &DataUsageCache,
+    admitted: Option<uuid::Uuid>,
+    error: &StorageError,
+) -> bool {
+    let scanned = cache.info.scan_identity.map(|identity| identity.bucket_incarnation);
+    if scanned.is_none() && matches!(error, StorageError::BucketNotFound(_)) {
+        return true;
+    }
+    scanner_bucket_generation_is_retired(set, bucket, scanned.or(admitted)).await
+}
+
+/// Whether a finished walk lost only its cache save, to the deletion of its bucket.
+///
+/// Had the save landed first, the deletion would have removed it, so the walk's
+/// result stands either way. The deletion supersedes the cycle through the
+/// namespace activity it reports; a failed bucket would instead leave the cycle
+/// incomplete and repeat it at once.
+pub(crate) fn bucket_deletion_rejected_save(error: &StorageError, bucket_gone: bool) -> bool {
+    bucket_gone && matches!(error, StorageError::BucketNotFound(_))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScannerCycleDeferReason {
     ActivityBaselineUnavailable,
@@ -2336,8 +2368,8 @@ use guards::*;
 
 pub(crate) use cache::{
     DataUsageCacheReuseOptions, DataUsageCacheScanState, ScannerCheckpointPersistContext, ScannerCheckpointPersistResult,
-    acquire_scanner_cache_locks, completed_checkpoint_cycle_floor, current_cache_root_or_prepare_with_generation,
-    log_saved_partial_bucket_cache, persist_scanner_checkpoint,
+    acquire_scanner_cache_locks, bucket_has_active_lifecycle, completed_checkpoint_cycle_floor,
+    current_cache_root_or_prepare_with_generation, log_saved_partial_bucket_cache, persist_scanner_checkpoint,
 };
 pub use dirty_usage::{
     ScannerDirtyUsageAckError, ScannerDirtyUsageBucket, ScannerDirtyUsageClearObserver, ScannerDirtyUsageMutationObserver,

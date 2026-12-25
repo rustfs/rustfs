@@ -671,8 +671,14 @@ fn format_expires_at(value: OffsetDateTime) -> S3Result<String> {
         .map_err(|e| s3_error!(InternalError, "failed to format token expiration: {}", e))
 }
 
-fn build_download_url(id: &str, token: &str) -> String {
-    format!("{ADMIN_PREFIX}{ADMIN_OBJECT_ZIP_DOWNLOADS_PATH}/{id}.zip?token={token}")
+fn build_download_url(req: &AdminRequest, id: &str, token: &str) -> String {
+    build_download_url_under(req.console_api_prefix(), id, token)
+}
+
+// The browser follows this URL directly. Only Console-listener requests carry the external API
+// prefix; the S3 listener serves the same route unprefixed.
+fn build_download_url_under(api_prefix: &str, id: &str, token: &str) -> String {
+    format!("{api_prefix}{ADMIN_PREFIX}{ADMIN_OBJECT_ZIP_DOWNLOADS_PATH}/{id}.zip?token={token}")
 }
 
 fn authenticate_object_zip_download_request(req: &mut AdminRequest) -> BoxFuture<'_, S3Result<()>> {
@@ -901,7 +907,7 @@ impl Operation for CreateObjectZipDownloadHandler {
         build_json_response(
             StatusCode::OK,
             &CreateObjectZipDownloadResponse {
-                download_url: build_download_url(&created.id, &created.token),
+                download_url: build_download_url(&req, &created.id, &created.token),
                 expires_at: Some(format_expires_at(created.expires_at)?),
             },
             req.headers().get("x-request-id"),
@@ -1089,6 +1095,18 @@ fn authorize_zip_items_for_download<'a>(
     })
 }
 
+fn authorize_zip_listing_prefix_for_download<'a>(
+    record: &'a ObjectZipDownloadToken,
+    prefix: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let mut req = zip_download_authorization_request(record, None)?;
+        let original_uri = req.uri().clone();
+        *req.uri_mut() = uri_with_prefix_query(&original_uri, prefix)?;
+        authorize_owned_request(&mut req, Action::S3Action(S3Action::ListBucketAction), None).await
+    })
+}
+
 fn collect_explicit_zip_items(request: &CreateObjectZipDownloadRequest) -> S3Result<Vec<ZipDownloadItem>> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
@@ -1213,6 +1231,7 @@ where
         write_zip_items(&mut zip, &record.request.bucket, &read_principal, &explicit_items).await?;
 
         for prefix in normalized_listing_prefixes(&record.request) {
+            authorize_zip_listing_prefix_for_download(record, &prefix).await?;
             let mut continuation_token = None;
             loop {
                 let listed = store
@@ -1500,6 +1519,7 @@ mod tests {
                 .await
                 .expect("attach policy");
             let credentials = iam.get_user(access_key).await.expect("load user").credentials;
+            let iam_for_redemption = Arc::clone(&iam);
             // Redemption carries no server context slot, so it resolves the ambient context.
             publish_test_app_context(Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms))));
 
@@ -1515,6 +1535,40 @@ mod tests {
             let err = authorize_zip_items_for_download(&record, &[zip_item("denied/one")])
                 .await
                 .expect_err("an unreadable item is denied");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            let err = authorize_zip_listing_prefix_for_download(&record, "allowed/")
+                .await
+                .expect_err("listing a prefix requires a current ListBucket grant");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            iam_for_redemption
+                .set_policy(
+                    "zip-redeem-policy",
+                    Policy::parse_config(
+                        br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::photos"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/allowed/*"}]}"#,
+                    )
+                    .expect("parse listing policy"),
+                )
+                .await
+                .expect("grant ListBucket");
+            authorize_zip_listing_prefix_for_download(&record, "allowed/")
+                .await
+                .expect("ListBucket allows the listing prefix before revocation");
+
+            iam_for_redemption
+                .set_policy(
+                    "zip-redeem-policy",
+                    Policy::parse_config(
+                        br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/allowed/*"}]}"#,
+                    )
+                    .expect("parse object-only policy"),
+                )
+                .await
+                .expect("revoke ListBucket");
+            let err = authorize_zip_listing_prefix_for_download(&record, "allowed/")
+                .await
+                .expect_err("ListBucket revoked after token creation must deny listing");
             assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
 
             if let Some(previous) = previous {
@@ -1694,9 +1748,65 @@ mod tests {
         assert!(!created.id.is_empty());
         assert!(!created.token.is_empty());
         assert_eq!(created.expires_at, now + OBJECT_ZIP_DOWNLOAD_TOKEN_TTL);
-        let download_url = build_download_url(&created.id, &created.token);
+        let download_url = build_download_url_under("", &created.id, &created.token);
         assert!(download_url.starts_with("/rustfs/admin/v3/object-zip-downloads/"));
         assert!(download_url.ends_with(&format!(".zip?token={}", created.token)));
+    }
+
+    #[test]
+    fn build_download_url_includes_console_api_prefix() {
+        assert_eq!(
+            build_download_url_under("", "id", "tok"),
+            "/rustfs/admin/v3/object-zip-downloads/id.zip?token=tok"
+        );
+        assert_eq!(
+            build_download_url_under("/tools/rustfs/api", "id", "tok"),
+            "/tools/rustfs/api/rustfs/admin/v3/object-zip-downloads/id.zip?token=tok"
+        );
+    }
+
+    #[test]
+    fn build_download_url_uses_console_api_prefix_only_on_console_listener() {
+        const CHILD_ENV: &str = "RUSTFS_TEST_ZIP_DOWNLOAD_CONSOLE_LISTENER_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "build_download_url_uses_console_api_prefix_only_on_console_listener",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env(rustfs_config::ENV_RUSTFS_CONSOLE_API_PREFIX, "/tools/rustfs/api")
+                .env_remove(rustfs_config::ENV_RUSTFS_CONSOLE_PREFIX)
+                .output()
+                .expect("run isolated ZIP download URL prefix test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use crate::admin::operation::test_support::TestRequest;
+
+        crate::server::init_console_prefix().expect("console API prefix initializes");
+        assert_eq!(crate::server::console_api_prefix(), Some("/tools/rustfs/api"));
+        let s3_request = TestRequest::new(Method::POST, "/rustfs/admin/v3/object-zip-downloads")
+            .console_enabled(false)
+            .build();
+        let console_request = TestRequest::new(Method::POST, "/rustfs/admin/v3/object-zip-downloads")
+            .console_enabled(true)
+            .build();
+
+        assert_eq!(
+            build_download_url(&s3_request, "id", "tok"),
+            "/rustfs/admin/v3/object-zip-downloads/id.zip?token=tok"
+        );
+        assert_eq!(
+            build_download_url(&console_request, "id", "tok"),
+            "/tools/rustfs/api/rustfs/admin/v3/object-zip-downloads/id.zip?token=tok"
+        );
     }
 
     #[test]
@@ -2363,6 +2473,12 @@ mod tests {
         assert!(
             scope_block.contains("authorize_object_zip_download_list_prefix"),
             "prefix list authorization should bind body prefixes into s3:prefix conditions"
+        );
+
+        let generate_block = extract_block_between_markers(src, "fn generate_zip_archive", "fn write_zip_items");
+        assert!(
+            generate_block.contains("authorize_zip_listing_prefix_for_download(record, &prefix).await?;"),
+            "redemption must re-authorize ListBucket for every listed prefix before enumerating it"
         );
     }
 

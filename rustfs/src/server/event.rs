@@ -18,7 +18,7 @@ use super::{
 };
 use crate::init::reconcile_persisted_bucket_notification_configurations;
 use crate::storage_api::server::event::{
-    EventArgs as EcstoreEventArgs, read_existing_server_config_no_lock, register_event_dispatch_hook,
+    EventArgs as EcstoreEventArgs, read_existing_server_config_no_lock, register_event_dispatch_hook, spawn_delivery,
     with_server_config_read_lock,
 };
 use rustfs_notify::{EventArgs as NotifyEventArgs, NotificationError, NotificationRuntimeState, NotificationSystem};
@@ -150,16 +150,19 @@ fn parse_host_and_port(host: String) -> (String, u16) {
     }
 }
 
+fn dispatch_ecstore_event(args: EcstoreEventArgs) {
+    let Some(notify_args) = convert_ecstore_event_args(args) else {
+        return;
+    };
+    let notify = runtime_sources::current_notify_interface();
+    spawn_delivery(async move {
+        notify.notify(notify_args).await;
+    });
+}
+
 fn install_ecstore_event_dispatch_hook() {
     ECSTORE_EVENT_DISPATCH_HOOK.get_or_init(|| {
-        let installed = register_event_dispatch_hook(|args| {
-            let Some(notify_args) = convert_ecstore_event_args(args) else {
-                return;
-            };
-            spawn(async move {
-                runtime_sources::current_notify_interface().notify(notify_args).await;
-            });
-        });
+        let installed = register_event_dispatch_hook(dispatch_ecstore_event);
 
         if !installed {
             warn!("ECStore event dispatch hook was already registered");
@@ -473,16 +476,20 @@ mod tests {
         set_persisted_module_switches,
     };
     use super::{
-        convert_ecstore_object_info, init_event_notifier_with_store, mark_bucket_notification_rules_reconciled,
-        parse_host_and_port, run_persisted_event_notifier_reconciler, should_reconcile_bucket_notification_rules,
-        with_notify_runtime_reconcile_lock,
+        convert_ecstore_object_info, init_event_notifier_with_store, install_ecstore_event_dispatch_hook,
+        mark_bucket_notification_rules_reconciled, parse_host_and_port, run_persisted_event_notifier_reconciler,
+        should_reconcile_bucket_notification_rules, with_notify_runtime_reconcile_lock,
     };
+    use crate::runtime_sources::NotifyInterface;
     use crate::server::is_event_notifier_reconciled;
+    use crate::storage_api::server::event::EventArgs as EcstoreEventArgs;
     use crate::storage_api::server::event::StorageObjectInfo;
     use crate::storage_api::server::event::contract::lifecycle::TransitionedObject;
+    use crate::storage_api::server::event::send_event;
+    use crate::storage_api::startup::shutdown::drain_background_deliveries;
     use jiff::Timestamp;
-    use rustfs_notify::NotificationError;
-    use rustfs_notify::NotificationRuntimeState;
+    use rustfs_notify::{EventArgs as NotifyEventArgs, NotificationError, NotificationRuntimeState};
+    use rustfs_targets::{EventName as TargetEventName, arn::TargetID};
     use serial_test::serial;
     use std::{
         collections::HashMap,
@@ -496,6 +503,67 @@ mod tests {
     use time::{Duration, OffsetDateTime};
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
+
+    struct BlockingEventNotify {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        delivered: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl NotifyInterface for BlockingEventNotify {
+        async fn notify(&self, _args: NotifyEventArgs) {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.delivered.store(true, Ordering::Release);
+        }
+
+        async fn validate_event_specific_rules(
+            &self,
+            _bucket_name: &str,
+            _region: &str,
+            _event_rules: &[(Vec<TargetEventName>, String, String, Vec<TargetID>)],
+        ) -> Result<(), NotificationError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ecstore_event_dispatch_hook_tracks_delivery_until_notify_completes() {
+        assert!(drain_background_deliveries(StdDuration::from_secs(5)).await);
+        let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let delivered = Arc::new(AtomicBool::new(false));
+        let context = Arc::new(
+            crate::app::gating_test_env::app_context_from_current_environment(&ambient).with_test_notify_interface(Arc::new(
+                BlockingEventNotify {
+                    started: Arc::clone(&started),
+                    release: Arc::clone(&release),
+                    delivered: Arc::clone(&delivered),
+                },
+            )),
+        );
+        crate::runtime_sources::with_test_global_app_context(context, async move {
+            install_ecstore_event_dispatch_hook();
+            let bucket = format!("hook-delivery-{}", uuid::Uuid::new_v4().simple());
+            send_event(EcstoreEventArgs {
+                event_name: "s3:ObjectCreated:Put".to_string(),
+                bucket_name: bucket,
+                ..Default::default()
+            });
+            started.notified().await;
+            assert!(
+                !drain_background_deliveries(StdDuration::from_millis(20)).await,
+                "a pending ecstore event notification must stay tracked by the delivery drain"
+            );
+            release.notify_one();
+            assert!(drain_background_deliveries(StdDuration::from_secs(1)).await);
+            assert!(delivered.load(Ordering::Acquire));
+        })
+        .await;
+    }
 
     #[tokio::test]
     #[serial]

@@ -118,6 +118,7 @@ pub(crate) mod contract {
     }
 }
 
+pub(crate) use rustfs_ecstore::api::object::CurrentObjectSnapshot;
 pub(crate) type StorageDeletedObject = contract::object::DeletedObject;
 pub(crate) type StorageObjectInfo = super::ObjectInfo;
 pub(crate) type StorageObjectLockDeleteOptions = contract::object::ObjectLockDeleteOptions;
@@ -186,7 +187,7 @@ pub(crate) mod access_consumer {
         has_write_offset_bytes_header, load_bucket_generation, missing_req_info_error, table_data_plane_content_mutation,
     };
     pub(crate) use super::super::authorization_actions::{
-        delete_object_authorize_action, versioned_read_action, versioned_tagging_action,
+        delete_object_authorize_action, versioned_acl_action, versioned_read_action, versioned_tagging_action,
     };
     pub(crate) use super::super::denial_audit::DenialAuditor;
     pub(crate) use super::super::helper::{AuditRequestView, DenialScope};
@@ -280,12 +281,14 @@ pub(crate) mod head_prefix_consumer {
 }
 
 pub(crate) mod helper_consumer {
+    pub(crate) use super::super::helper::{
+        DetachedMutationOwnerGuard, OperationHelper, build_owned_event_resp_elements, drain_background_deliveries,
+        run_owned_mutation, spawn_background_with_context, spawn_delivery, spawn_delivery_with_context,
+        spawn_detached_mutation_owner,
+    };
     #[cfg(test)]
     pub(crate) use super::super::helper::{
         MutationCompletionProbe, capture_mutation_event_for_test, pause_committed_mutation_for_test,
-    };
-    pub(crate) use super::super::helper::{
-        OperationHelper, build_owned_event_resp_elements, run_owned_mutation, spawn_background_with_context,
     };
 
     pub(crate) type StorageObjectInfo = super::StorageObjectInfo;
@@ -556,8 +559,9 @@ pub(crate) mod ecstore_bucket {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::bucket::lifecycle::tier_delete_journal::test_util::install_all_v6_fleet_capability_proof;
     pub(crate) use rustfs_ecstore::api::bucket::{
-        BucketIncarnationFenceGuard, bandwidth, bucket_target_sys, durability, etag, lifecycle, lockless_cache, metadata,
-        metadata_sys, migration, object_lock, policy_sys, remote_s3_client, replication, tagging, target, utils,
+        BucketIncarnationFenceGuard, ManagedBucketRetirementOutcome, bandwidth, bucket_target_sys, durability, etag, lifecycle,
+        lockless_cache, metadata, metadata_sys, migration, object_lock, policy_sys, remote_s3_client, replication, tagging,
+        target, utils,
     };
     pub(crate) use rustfs_ecstore::api::bucket::{config_parse_mode, quota, versioning, versioning_sys};
 }
@@ -634,7 +638,7 @@ pub(crate) mod ecstore_disk {
         QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo, RenameDataResp, SnapshotLeaseToken,
         UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path,
-        require_source_condition, validate_batch_read_version_item_count, validate_format_control_path,
+        require_source_condition, validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
         with_background_resource_unit, with_remote_background_io,
     };
     #[cfg(test)]
@@ -665,6 +669,8 @@ pub(crate) mod ecstore_error {
 }
 
 pub(crate) mod ecstore_event {
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::event::send_event;
     pub(crate) use rustfs_ecstore::api::event::{EventArgs, register_event_dispatch_hook};
 }
 
@@ -767,7 +773,7 @@ pub(crate) mod ecstore_rpc {
         NetworkPeerProbeClient, NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
         PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN,
         PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
-        PeerDriveAdmissionView, PeerRestClient, PeerS3Client, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
+        PeerDriveAdmissionView, PeerLiveEventsFilter, PeerRestClient, PeerS3Client, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
         SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamAuthVersion, StreamResponseAuthDomain,
         StreamResponseAuthSealer, StreamResponseAuthVersion, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer,
         decode_heal_bucket_rpc_options, hash_canonical_body, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted,
@@ -1695,7 +1701,14 @@ pub(crate) fn shutdown_background_services() {
 }
 
 pub(crate) fn wait_for_detached_mutations(timeout: std::time::Duration) -> BoxFuture<'static, bool> {
-    Box::pin(async move { ecstore_global::wait_for_detached_mutations(timeout).await })
+    Box::pin(async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        if !super::helper::drain_detached_mutation_owners(timeout).await {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        ecstore_global::wait_for_detached_mutations(remaining).await
+    })
 }
 
 pub(crate) fn shutdown_background_monitors() {
@@ -2290,6 +2303,7 @@ pub(crate) mod managed {
     pub(crate) use rustfs_heal_contracts::heal_channel::HealOpts;
 
     pub(crate) type BucketIncarnationFenceGuard = ecstore_bucket::BucketIncarnationFenceGuard;
+    pub(crate) type ManagedBucketRetirementOutcome = ecstore_bucket::ManagedBucketRetirementOutcome;
     #[cfg(test)]
     pub(crate) use rustfs_table_catalog::ManagedBucketStorage;
 
@@ -2346,6 +2360,44 @@ pub(crate) mod managed {
         store.recover_managed_bucket_cleanup(identity, abort_creation, authorize, finalize)
     }
 
+    pub(crate) fn recover_retired_managed_bucket_cleanup<'a, V, VFut, C, CFut, Fin, FinFut>(
+        store: &'a ECStore,
+        identity: &'a BucketHandle,
+        verify_committed_unbind: V,
+        prepare_catalog: C,
+        finalize: Fin,
+    ) -> super::BoxFuture<'a, Result<ManagedBucketRetirementOutcome>>
+    where
+        V: FnOnce(Arc<BucketIncarnationFenceGuard>) -> VFut + Send + 'a,
+        VFut: std::future::Future<Output = Result<bool>> + Send + 'a,
+        C: FnOnce(Arc<BucketIncarnationFenceGuard>) -> CFut + Send + 'a,
+        CFut: std::future::Future<Output = Result<()>> + Send + 'a,
+        Fin: FnOnce() -> FinFut + Send + 'a,
+        FinFut: std::future::Future<Output = Result<()>> + Send + 'a,
+    {
+        store.recover_retired_managed_bucket_cleanup(identity, verify_committed_unbind, prepare_catalog, finalize)
+    }
+
+    pub(crate) fn retire_managed_bucket_with_precheck<'a, P, PFut, F, Fut, E>(
+        store: &'a Arc<ECStore>,
+        identity: &'a BucketHandle,
+        precheck: P,
+        commit_unbind: F,
+    ) -> super::BoxFuture<'a, core::result::Result<(), ManagedBucketPrecheckError<E, StorageError>>>
+    where
+        P: FnOnce(&BucketMetadata) -> PFut + Send + 'a,
+        PFut: std::future::Future<Output = core::result::Result<(), E>> + Send + 'a,
+        E: Send + 'a,
+        F: FnOnce(Arc<BucketIncarnationFenceGuard>) -> Fut + Send + 'a,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'a,
+    {
+        Box::pin(async move {
+            store
+                .retire_managed_bucket_with_precheck(identity, precheck, commit_unbind)
+                .await
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn make_managed_bucket<'a>(
         store: &'a ECStore,
@@ -2375,29 +2427,6 @@ pub(crate) mod managed {
         Box::pin(async move {
             store
                 .mutate_managed_bucket_config_with_precheck(identity, mutation, precheck)
-                .await
-        })
-    }
-
-    pub(crate) fn delete_managed_bucket_with_precheck_preparation_and_finalize<'a, P, PFut, F, Fut, Fin, FinFut, E>(
-        store: &'a Arc<ECStore>,
-        identity: &'a BucketHandle,
-        precheck: P,
-        prepare: F,
-        finalize: Fin,
-    ) -> super::BoxFuture<'a, core::result::Result<(), ManagedBucketPrecheckError<E, StorageError>>>
-    where
-        P: FnOnce(&BucketMetadata) -> PFut + Send + 'a,
-        PFut: std::future::Future<Output = core::result::Result<(), E>> + Send + 'a,
-        E: Send + 'a,
-        F: FnOnce(Arc<BucketIncarnationFenceGuard>) -> Fut + Send + 'a,
-        Fut: std::future::Future<Output = Result<()>> + Send + 'a,
-        Fin: FnOnce() -> FinFut + Send + 'a,
-        FinFut: std::future::Future<Output = Result<()>> + Send + 'a,
-    {
-        Box::pin(async move {
-            store
-                .delete_managed_bucket_with_precheck_preparation_and_finalize(identity, precheck, prepare, finalize)
                 .await
         })
     }

@@ -19,7 +19,7 @@ use rustfs_ecstore::api::disk as ecstore_disk;
 use rustfs_ecstore::api::erasure as ecstore_erasure;
 use rustfs_ecstore::fuzz_exports::fuzz_read_object_with_codec_streaming;
 use rustfs_filemeta::{FileInfo, ObjectPartInfo};
-use rustfs_storage_api::HTTPRangeSpec;
+use rustfs_storage_api::{HTTPRangeSpec, PartSlice};
 use rustfs_utils::{HashAlgorithm, get_env_bool};
 use std::io::{self, Cursor};
 use std::ops::Range;
@@ -36,11 +36,13 @@ fn assert_part_range(file: &FileInfo, locations: &[(usize, usize)], range: HTTPR
     // Expand the ranges into byte locations independently of the storage
     // methods, which calculate positions by skipping whole parts.
     for offset in [start, start + len - 1] {
-        assert_eq!(
-            file.to_part_offset(offset).expect("byte exists in an object part"),
-            locations[offset],
-            "wrong part index or part-relative offset for object byte {offset}"
-        );
+        if offset > 0 || file.parts.first().is_some_and(|part| part.size > 0) {
+            assert_eq!(
+                file.to_part_offset(offset).expect("byte exists in an object part"),
+                locations[offset],
+                "wrong part index or part-relative offset for object byte {offset}"
+            );
+        }
     }
 }
 
@@ -50,15 +52,19 @@ pub fn fuzz_multipart_read_ranges(data: &[u8]) {
         return;
     };
     let part_count = 1 + usize::from(part_count) % MAX_PARTS;
-    let Some(part_sizes) = body.get(..part_count) else { return };
-    let parts: Vec<_> = part_sizes
-        .iter()
-        .enumerate()
-        .map(|(index, &encoded_size)| ObjectPartInfo {
-            number: index + 1,
-            size: usize::from(encoded_size) + 1,
-            actual_size: i64::from(encoded_size) + 1,
-            ..Default::default()
+    let Some(part_specs) = body.get(..part_count * 2) else { return };
+    let mut next_number = 0_usize;
+    let parts: Vec<_> = part_specs
+        .chunks_exact(2)
+        .map(|chunk| {
+            let [gap, encoded_size] = [chunk[0], chunk[1]];
+            next_number += 1 + usize::from(gap % 4);
+            ObjectPartInfo {
+                number: next_number,
+                size: usize::from(encoded_size),
+                actual_size: i64::from(encoded_size),
+                ..Default::default()
+            }
         })
         .collect();
     let locations: Vec<_> = parts
@@ -76,52 +82,68 @@ pub fn fuzz_multipart_read_ranges(data: &[u8]) {
     let mut part_start = 0;
     for part in &file.parts {
         let part_end = part_start + part.size;
-        let range = HTTPRangeSpec::from_part_sizes(file.size, part.number, file.parts.iter().map(|part| part.actual_size))
-            .expect("existing nonempty part");
-        assert_part_range(&file, &locations, range, part_start..part_end);
+        let slice = PartSlice::from_numbered_parts(
+            part.number,
+            file.parts.iter().map(|entry| (entry.number, entry.actual_size)),
+        )
+        .expect("existing part must resolve");
+        if part.size == 0 {
+            assert_eq!(slice, PartSlice::Empty, "zero-byte part must resolve to PartSlice::Empty");
+        } else {
+            let PartSlice::Range(range) = slice else {
+                panic!("nonempty part {} must resolve to PartSlice::Range", part.number);
+            };
+            assert_part_range(&file, &locations, range, part_start..part_end);
+        }
         part_start = part_end;
     }
 
-    let offset = usize::from(u16::from_le_bytes([start_lo, start_hi])) % size;
-    let span = 1 + usize::from(u16::from_le_bytes([span_lo, span_hi]));
-    let end = offset + span;
-    let start = i64::try_from(offset).expect("bounded byte offset");
-    assert_part_range(
-        &file,
-        &locations,
-        HTTPRangeSpec {
-            is_suffix_length: false,
-            start,
-            end: i64::try_from(end - 1).expect("bounded byte offset"),
-        },
-        offset..end.min(size),
-    );
-    assert_part_range(
-        &file,
-        &locations,
-        HTTPRangeSpec {
-            is_suffix_length: false,
-            start,
-            end: -1,
-        },
-        offset..size,
-    );
-    assert_part_range(
-        &file,
-        &locations,
-        HTTPRangeSpec {
-            is_suffix_length: true,
-            start: -i64::try_from(span).expect("bounded suffix length"),
-            end: -1,
-        },
-        size.saturating_sub(span)..size,
-    );
-
-    for invalid_part in [0, part_count + 1] {
-        assert!(
-            HTTPRangeSpec::from_part_sizes(file.size, invalid_part, file.parts.iter().map(|part| part.actual_size)).is_none(),
-            "part selector outside the object should have no range"
+    if size > 0 {
+        let offset = usize::from(u16::from_le_bytes([start_lo, start_hi])) % size;
+        let span = 1 + usize::from(u16::from_le_bytes([span_lo, span_hi]));
+        let end = offset + span;
+        let start = i64::try_from(offset).expect("bounded byte offset");
+        assert_part_range(
+            &file,
+            &locations,
+            HTTPRangeSpec {
+                is_suffix_length: false,
+                start,
+                end: i64::try_from(end - 1).expect("bounded byte offset"),
+            },
+            offset..end.min(size),
         );
+        assert_part_range(
+            &file,
+            &locations,
+            HTTPRangeSpec {
+                is_suffix_length: false,
+                start,
+                end: -1,
+            },
+            offset..size,
+        );
+        assert_part_range(
+            &file,
+            &locations,
+            HTTPRangeSpec {
+                is_suffix_length: true,
+                start: -i64::try_from(span).expect("bounded suffix length"),
+                end: -1,
+            },
+            size.saturating_sub(span)..size,
+        );
+    }
+
+    let max_part_number = file.parts.last().map_or(0, |part| part.number);
+    for candidate in 0..=max_part_number + 1 {
+        if !file.parts.iter().any(|part| part.number == candidate) {
+            assert!(
+                PartSlice::from_numbered_parts(candidate, file.parts.iter().map(|entry| (entry.number, entry.actual_size)))
+                    .is_none(),
+                "missing sparse part {candidate} must have no slice"
+            );
+        }
     }
     let past_end = HTTPRangeSpec {
         is_suffix_length: false,
@@ -129,7 +151,9 @@ pub fn fuzz_multipart_read_ranges(data: &[u8]) {
         end: -1,
     };
     assert!(past_end.get_offset_length(file.size).is_err());
-    assert!(file.to_part_offset(size).is_err(), "the end of the object is outside all parts");
+    if size > 0 {
+        assert!(file.to_part_offset(size).is_err(), "the end of the object is outside all parts");
+    }
 }
 
 fn assert_read_quorum(error: Option<io::Error>) {
@@ -300,4 +324,18 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fuzz_multipart_read_ranges;
+
+    #[test]
+    fn fuzz_multipart_read_ranges_handles_sparse_parts_and_zero_byte_tail() {
+        // part_count = 2 (byte 1 => 1 + 1 % 8 = 2):
+        //   Part 2 (gap=1 => number=2, size=10)
+        //   Part 5 (gap=2 => number=5, size=0)
+        let input = [1, 0, 0, 1, 0, 1, 10, 2, 0];
+        fuzz_multipart_read_ranges(&input);
+    }
 }

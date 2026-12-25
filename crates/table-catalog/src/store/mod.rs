@@ -1007,6 +1007,10 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         ))
     }
 
+    async fn set_vector_bucket_retiring_state(&self, _expected: &BucketHandle, _retiring: bool) -> TableCatalogStoreResult<()> {
+        Ok(())
+    }
+
     async fn acquire_bucket_lifecycle_read(&self, _expected: &BucketHandle) -> TableCatalogStoreResult<TableCatalogLockGuard> {
         Err(TableCatalogStoreError::Unsupported(
             "bucket lifecycle validation is unavailable".to_string(),
@@ -1293,6 +1297,21 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         ))
     }
 
+    /// GET-equivalent, bounded enumeration of dotted leaves within an identifier tree,
+    /// selected before reading non-matching object metadata.
+    async fn list_catalog_identifier_tree_leaves_page(
+        &self,
+        _bucket: &str,
+        _prefix: &str,
+        _leaf: &str,
+        _start_after: Option<&str>,
+        _limit: NonZeroUsize,
+    ) -> TableCatalogStoreResult<TableCatalogCleanupPage> {
+        Err(TableCatalogStoreError::Unsupported(
+            "authoritative identifier-tree pagination is not supported by this backend".to_string(),
+        ))
+    }
+
     async fn list_objects_page(
         &self,
         bucket: &str,
@@ -1323,6 +1342,12 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
     /// enforce the caller's policy; trusted storage backends have no IAM identity.
     async fn authorize_table_warehouse_location(&self, _table_bucket: &str, _location: &str) -> TableCatalogStoreResult<()> {
         Ok(())
+    }
+
+    /// Authorize a view's caller-selected warehouse prefix, which may be deeper
+    /// than the table warehouse index depth limit.
+    async fn authorize_view_warehouse_location(&self, table_bucket: &str, location: &str) -> TableCatalogStoreResult<()> {
+        self.authorize_table_warehouse_location(table_bucket, location).await
     }
 
     fn table_publication_preparation_budget(&self) -> Arc<TablePublicationPreparation> {
@@ -2593,6 +2618,13 @@ where
             .map_err(|err| storage_error_to_catalog("validate managed bucket identity", err))
     }
 
+    async fn set_vector_bucket_retiring_state(&self, expected: &BucketHandle, retiring: bool) -> TableCatalogStoreResult<()> {
+        self.store
+            .set_vector_bucket_retiring_state(expected, retiring)
+            .await
+            .map_err(|err| storage_error_to_catalog("set retiring managed bucket state", err))
+    }
+
     async fn acquire_bucket_lifecycle_read(&self, expected: &BucketHandle) -> TableCatalogStoreResult<TableCatalogLockGuard> {
         let bucket_id = expected.storage_bucket_id().as_str();
         let guard = match self
@@ -3050,6 +3082,38 @@ where
             .list_unversioned_objects_authoritative(bucket, prefix, start_after.map(str::to_string), max_keys)
             .await
             .map_err(|err| storage_error_to_catalog("list authoritative catalog page", err))?;
+        Ok(TableCatalogCleanupPage {
+            objects: page
+                .objects
+                .into_iter()
+                .map(|object| TableCatalogCleanupObject {
+                    key: object.name,
+                    version_id: object.version_id.filter(|id| !id.is_nil()).map(|id| id.to_string()),
+                    etag: object.etag,
+                    delete_marker: object.delete_marker,
+                    mod_time: object.mod_time,
+                })
+                .collect(),
+            is_truncated: page.is_truncated,
+        })
+    }
+
+    async fn list_catalog_identifier_tree_leaves_page(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        leaf: &str,
+        start_after: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> TableCatalogStoreResult<TableCatalogCleanupPage> {
+        let max_keys = i32::try_from(limit.get())
+            .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
+        let page = self
+            .store
+            .clone()
+            .list_identifier_tree_leaves_authoritative(bucket, prefix, leaf, start_after.map(str::to_string), max_keys)
+            .await
+            .map_err(|err| storage_error_to_catalog("list authoritative identifier-tree catalog page", err))?;
         Ok(TableCatalogCleanupPage {
             objects: page
                 .objects

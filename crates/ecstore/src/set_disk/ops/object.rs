@@ -692,7 +692,7 @@ use crate::set_disk::coding;
 use crate::set_disk::core::io_primitives::GetCodecStreamingReaderBuildOutcome;
 use crate::set_disk::mem;
 use crate::set_disk::metadata_sys;
-use crate::set_disk::read::{GET_OBJECT_PATH_MID_SIZE_STREAMING, GetObjectDownstreamWriter};
+use crate::set_disk::read::{GET_OBJECT_PATH_MID_SIZE_STREAMING, GetObjectDownstreamWriter, VersionedPutTargets};
 use crate::set_disk::runtime_sources;
 use crate::storage_api_contracts::multipart::MultipartOperations;
 use crate::storage_api_contracts::object::ObjectIO;
@@ -5832,8 +5832,9 @@ impl SetDisks {
         bucket: &str,
         object: &str,
         opts: &ObjectOptions,
+        commit_disks: Option<VersionedPutTargets<'_>>,
     ) -> Result<SinglePoolPutHead> {
-        let head = self.versioned_put_head(bucket, object).await;
+        let head = self.versioned_put_head(bucket, object, commit_disks).await;
         let (previous, version) = match &head {
             Ok(snapshot) => (snapshot.fi().mod_time, Some(snapshot.fi().version_id.unwrap_or_else(Uuid::nil))),
             Err(err) if is_err_object_not_found(err) || is_err_version_not_found(err) => (None, None),
@@ -6863,7 +6864,11 @@ impl SetDisks {
             let (put_predecessors, local_head) = if let Some(store) = multipool_store {
                 (Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?), None)
             } else if Self::orders_single_pool_versions(bucket, opts, &write_context) {
-                let head = match self.single_pool_put_predecessor(bucket, object, opts).boxed().await {
+                let targets = (opts.versioned && !opts.version_suspended).then_some(VersionedPutTargets {
+                    disks: &mut shuffle_disks,
+                    write_quorum,
+                });
+                let head = match self.single_pool_put_predecessor(bucket, object, opts, targets).boxed().await {
                     // A truncated single-drive index has no version records left to order.
                     // Never discard a nonempty index: even unreadable metadata can hold inline data.
                     Err(Error::FileCorrupt)
@@ -6879,6 +6884,9 @@ impl SetDisks {
                     }
                     result => result?,
                 };
+                if shuffle_disks.iter().flatten().count() < write_quorum {
+                    return Err(Error::ErasureWriteQuorum);
+                }
                 (None, Some(head))
             } else {
                 if opts.http_preconditions.is_some()
@@ -7483,7 +7491,17 @@ impl SetDisks {
             let commit_object_lock_guard = object_lock_guard.take();
             let commit_decommission_object_lock_guard = std::mem::take(&mut decommission_object_lock_guard);
             let commit_publication_guard = publication_commit_guard.take();
-            let commit_bucket_lifecycle_guard = bucket_lifecycle_guard.take();
+            // A caller that fences another bucket's lifecycle, such as a write below
+            // that bucket's metadata prefix, lends its guard until the last drive ends.
+            // The tail alone would drop it with a slow drive still able to publish.
+            let commit_lent_fence = opts
+                .bucket_lifecycle_lock_owner
+                .clone()
+                .map(|owner| owner as Arc<dyn Send + Sync>);
+            let commit_bucket_lifecycle_guard = bucket_lifecycle_guard
+                .take()
+                .map(Arc::new)
+                .or_else(|| opts.bucket_lifecycle_lock_owner.clone());
             let commit_decommission_capacity_guard = decommission_capacity_guard.take();
             let commit_scanner_publication_scope = opts.scanner_publication_commit_scope.clone();
             // A scanner publication scope owns the movement permit until the
@@ -7842,6 +7860,7 @@ impl SetDisks {
                     .with_quorum_bounded_dispatch(bound_rename_dispatch)
                     .with_required_tail_drain(commit_write_completion != crate::object_api::WriteCompletion::Quorum)
                     .with_rollback_receipt(commit_rollback_receipt.clone())
+                    .with_lent_fence(commit_lent_fence)
                     .with_namespace_commit_guard(
                         (!is_meta_bucketname(&commit_bucket))
                             .then(|| commit_set.ctx.begin_namespace_commit_for_bucket(&commit_bucket)),
@@ -11443,6 +11462,88 @@ impl SetDisks {
         Ok(ObjectInfo::from_owned_file_info(repaired, bucket, object, true))
     }
 
+    fn observed_usage_cleanup_revision<'a>(bucket: &str, object: &str, opts: &'a ObjectOptions) -> Option<&'a str> {
+        if bucket != RUSTFS_META_BUCKET
+            || object != crate::data_usage::DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str()
+            || opts.data_movement
+            || opts.version_id.is_some()
+            || (opts.delete_prefix && !opts.delete_prefix_object)
+        {
+            return None;
+        }
+        opts.http_preconditions
+            .as_ref()?
+            .if_match
+            .as_deref()
+            .filter(|tag| !tag.is_empty())
+    }
+
+    // The scanner can defer retiring a superseded observation. A majority
+    // delete would leave the returning drive with a fragment that cannot
+    // prove the old epoch or supply a readable source for decommission.
+    async fn preflight_observed_usage_cleanup(&self, disks: &[Option<DiskStore>], revision: &str) -> Result<()> {
+        use crate::disk::{CurrentDeleteGeneration, ReadOptions, health_state::RuntimeDriveHealthState};
+
+        if disks.is_empty() || disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return Err(StorageError::ErasureWriteQuorum);
+        }
+        let object = crate::data_usage::DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str();
+        let copies = join_all(disks.iter().flatten().map(|disk| async move {
+            if disk.runtime_state() != RuntimeDriveHealthState::Online {
+                return Err(StorageError::ErasureWriteQuorum);
+            }
+            let info = match disk
+                .read_version("", RUSTFS_META_BUCKET, object, "", &ReadOptions::default())
+                .await
+            {
+                Ok(info) => info,
+                Err(DiskError::FileNotFound) => return Ok(None),
+                Err(DiskError::VolumeNotFound | DiskError::FileVersionNotFound) => return Err(StorageError::ErasureWriteQuorum),
+                Err(error) => return Err(error.into()),
+            };
+            let generation = CurrentDeleteGeneration::from_file_info(&info)?;
+            let matching = matches!(
+                &generation,
+                CurrentDeleteGeneration::Present {
+                    etag, version_id: None, delete_marker: false, transition: None, ..
+                } if etag == revision
+            );
+            if info.num_versions > 1 || !matching {
+                return Err(StorageError::PreconditionFailed);
+            }
+            Ok(Some(generation))
+        }))
+        .await;
+        let mut expected = None;
+        let mut missing = 0;
+        for copy in copies {
+            let Some(current) = copy? else {
+                missing += 1;
+                continue;
+            };
+            if expected.as_ref().is_some_and(|previous| previous != &current) {
+                return Err(StorageError::PreconditionFailed);
+            }
+            expected = Some(current);
+        }
+        let current = self.disks.read().await;
+        let unchanged = current.len() == disks.len()
+            && current.iter().zip(disks).all(|(now, observed)| {
+                matches!((now, observed), (Some(now), Some(observed))
+                    if Arc::ptr_eq(now, observed) && now.runtime_state() == RuntimeDriveHealthState::Online)
+            });
+        if !unchanged {
+            return Err(StorageError::ErasureWriteQuorum);
+        }
+        // Scanner reset interprets a file miss as a completed retirement.
+        // One missing shard cannot speak for the whole object.
+        match missing {
+            0 => Ok(()),
+            count if count == disks.len() => Err(StorageError::FileNotFound),
+            _ => Err(StorageError::ErasureWriteQuorum),
+        }
+    }
+
     #[tracing::instrument(level = "trace", skip(self, delete_marker_purge, commit_context))]
     async fn delete_object_version_with_purge(
         &self,
@@ -11479,6 +11580,15 @@ impl SetDisks {
         let transported = delete_file_info_with_replication_transport_metadata(fi);
         let fi = &transported;
         let disks = self.disk_inventory().await;
+        let observed_revision = commit_context
+            .options
+            .and_then(|opts| Self::observed_usage_cleanup_revision(bucket, object, opts));
+        if let Some(revision) = observed_revision {
+            self.preflight_observed_usage_cleanup(&disks, revision).boxed().await?;
+            if !commit_context.can_commit(bucket, object) {
+                return Err(StorageError::OperationCanceled);
+            }
+        }
         let namespace_owner = (!is_meta_bucketname(bucket)).then(|| {
             Arc::new((
                 self.ctx.begin_namespace_commit_for_bucket(bucket),
@@ -11647,6 +11757,10 @@ impl SetDisks {
 
         commit_context.ensure_transaction_lock_held(bucket, object)?;
         let mut quorum_result = resolve_tiered_decommission_write_quorum_result(&errs, write_quorum, bucket, object);
+        if observed_revision.is_some() && errs.iter().any(Option::is_some) {
+            // Reuse the staged system-object backups to undo even a minority failure.
+            quorum_result = Err(StorageError::ErasureWriteQuorum);
+        }
         if !is_meta_bucketname(bucket) && errs.iter().flatten().any(super::delete_recovery::unsupported_recovery) {
             quorum_result = Err(DiskError::UnsupportedDisk.into());
         }
@@ -12794,7 +12908,7 @@ impl SetDisks {
                 true,
                 self.default_parity_count,
                 crate::set_disk::core::metadata_read::MetadataBatching::for_delete_source(check_opts),
-                false,
+                crate::set_disk::core::metadata_read::AbsencePolicy::Wait,
             );
             #[cfg(feature = "diagnostic-read-version-caller")]
             let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
@@ -13243,7 +13357,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 && !dst_opts.replication_request
                 && !dst_opts.data_movement =>
             {
-                let previous = match self.versioned_put_head(dst_bucket, dst_object).await {
+                let previous = match self.versioned_put_head(dst_bucket, dst_object, None).await {
                     Ok(head) => head.fi().mod_time,
                     Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => None,
                     Err(err) => return Err(err),
@@ -15154,6 +15268,17 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // request metadata. Consume it before any delete-prefix fanout so it
         // cannot be persisted or treated as user metadata.
         let scanner_publication_lease_tokens = take_scanner_publication_lease_tokens(&mut opts.user_defined)?;
+        // The store already selected the pool and exact key. Use the
+        // rollback-capable single-object delete when no publication owner is
+        // involved. Only the prefix RPC carries the remote scanner lease.
+        if opts.delete_prefix
+            && scanner_publication_commit_scope.is_none()
+            && scanner_publication_lease_tokens.is_none()
+            && Self::observed_usage_cleanup_revision(bucket, object, &opts).is_some()
+        {
+            opts.delete_prefix = false;
+            opts.delete_prefix_object = false;
+        }
         let preserve_delete_replication_state = should_preserve_delete_replication_state(&opts);
         let delete_config_snapshot = if opts.delete_prefix || opts.transition.expire_restored || preserve_delete_replication_state
         {
@@ -15390,13 +15515,23 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 self.validate_bucket_incarnation(bucket, expected_incarnation_id, &opts)
                     .await?;
             }
+            let disks = self.disk_inventory().await;
+            let observed_revision = Self::observed_usage_cleanup_revision(bucket, object, &opts);
+            if let Some(revision) = observed_revision {
+                self.preflight_observed_usage_cleanup(&disks, revision)
+                    .boxed()
+                    .await
+                    .map_err(|error| to_object_err(error, vec![bucket, object]))?;
+            }
             ensure_delete_commit_locks_held(_lock_guard.as_deref(), bucket, object, &opts)?;
             begin_scanner_publication_delete_mutation(scanner_publication_commit_scope.as_ref())?;
-            self.delete_prefix_with_scanner_publication_lease(
+            Self::delete_prefix_with_scanner_publication_lease(
+                &disks,
                 bucket,
                 object,
                 scanner_publication_lease_tokens.as_ref(),
                 scanner_publication_commit_scope.clone(),
+                observed_revision.is_some(),
             )
             .await
             .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?;
@@ -15527,6 +15662,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             } else {
                 if is_err_object_not_found(err) {
                     ensure_delete_commit_locks_held(_lock_guard.as_deref(), bucket, object, &opts)?;
+                    if let Some(revision) = Self::observed_usage_cleanup_revision(bucket, object, &opts) {
+                        // The ordinary lookup can report a majority miss. Verify
+                        // absence on every drive before reporting that to reset.
+                        self.preflight_observed_usage_cleanup(&self.disk_inventory().await, revision)
+                            .boxed()
+                            .await?;
+                        return Err(StorageError::ErasureWriteQuorum);
+                    }
                     // No mutation or lock release separates discovery from this
                     // no-op. Reuse its evidence instead of probing every drive again.
                     if !no_delete_transactions_at_quorum
@@ -33669,6 +33812,126 @@ mod delete_objects_lock_gating_tests {
                 .err()
                 .is_some_and(|error| is_err_object_not_found(&error))
         );
+    }
+
+    #[tokio::test]
+    async fn observed_usage_cleanup_defers_offline_and_mismatched_replicas_before_mutation() {
+        use crate::disk::{ReadOptions, STORAGE_FORMAT_FILE};
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+
+        for (prefix, scoped) in [(false, false), (true, false), (true, true)] {
+            let (dirs, disks, set) = hermetic_set_disks(6).await;
+            let bucket = RUSTFS_META_BUCKET;
+            let object = crate::data_usage::DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str();
+            let mut reader = PutObjReader::from_vec(b"superseded scanner observation".to_vec());
+            let created = set
+                .put_object(
+                    bucket,
+                    object,
+                    &mut reader,
+                    &ObjectOptions {
+                        max_parity: true,
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("publish observation on all drives");
+            let revision = created.etag.expect("observation revision");
+            let opts = || ObjectOptions {
+                delete_prefix: prefix,
+                delete_prefix_object: prefix,
+                http_preconditions: Some(HTTPPreconditions {
+                    if_match: Some(revision.clone()),
+                    ..Default::default()
+                }),
+                scanner_publication_commit_scope: scoped.then(|| {
+                    crate::object_api::ScannerPublicationCommitScope::new_storage_owned(
+                        1,
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                        Vec::new(),
+                        Arc::new(tokio::sync::RwLock::new(()))
+                            .try_read_owned()
+                            .expect("movement permit"),
+                    )
+                }),
+                ..Default::default()
+            };
+            let metadata = |idx: usize| dirs[idx].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE);
+            let original = tokio::fs::read(metadata(0)).await.expect("original replica");
+            let offline = set.disks.write().await[0].take().expect("detach one drive");
+            assert!(set.delete_object(bucket, object, opts()).await.is_err());
+            set.disks.write().await[0] = Some(offline);
+            for idx in 0..6 {
+                assert!(metadata(idx).exists(), "a failed preflight must not delete drive {idx}");
+            }
+
+            tokio::fs::remove_file(metadata(0)).await.expect("remove one fragment");
+            let error = set
+                .delete_object(bucket, object, opts())
+                .await
+                .expect_err("a partial miss must defer retirement");
+            assert_eq!(error, StorageError::InsufficientWriteQuorum(bucket.to_owned(), object.to_owned()));
+            for idx in 1..6 {
+                assert!(metadata(idx).exists(), "a missing shard must not authorize cleanup");
+            }
+            for idx in 1..5 {
+                tokio::fs::rename(metadata(idx), metadata(idx).with_extension("held"))
+                    .await
+                    .expect("leave one surviving replica");
+            }
+            let error = set
+                .delete_object(bucket, object, opts())
+                .await
+                .expect_err("a minority fragment is not proof of absence");
+            assert!(!is_err_object_not_found(&error));
+            assert!(metadata(5).exists(), "the surviving fragment must remain untouched");
+            for idx in 1..5 {
+                tokio::fs::rename(metadata(idx).with_extension("held"), metadata(idx))
+                    .await
+                    .expect("restore the other replicas");
+            }
+            tokio::fs::write(metadata(0), &original)
+                .await
+                .expect("restore the missing fragment");
+
+            let mut changed = disks[0]
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read the returning drive");
+            changed.metadata.insert("etag".to_owned(), "different-revision".to_owned());
+            disks[0]
+                .write_metadata(bucket, bucket, object, changed)
+                .await
+                .expect("replace one revision");
+            assert!(set.delete_object(bucket, object, opts()).await.is_err());
+            for idx in 0..6 {
+                assert!(metadata(idx).exists(), "a mismatched replica must protect every copy");
+            }
+            tokio::fs::write(metadata(0), original)
+                .await
+                .expect("restore matching revision");
+            if !scoped {
+                // Five successes satisfy quorum, but the last drive reports an
+                // error after applying the deletion. Undo must restore all six.
+                crate::disk::local::set_delete_version_fail_after_commit(disks[0].path().as_path(), object);
+                assert!(set.delete_object(bucket, object, opts()).await.is_err());
+                for idx in 0..6 {
+                    assert!(metadata(idx).exists(), "undo must restore drive {idx}");
+                }
+            }
+            set.delete_object(bucket, object, opts())
+                .await
+                .expect("retire the matching observation");
+            for idx in 0..6 {
+                assert!(!metadata(idx).exists(), "drive {idx} must not retain a fragment");
+            }
+            assert!(is_err_object_not_found(
+                &set.preflight_observed_usage_cleanup(&set.disk_inventory().await, &revision)
+                    .await
+                    .expect_err("only a unanimous miss proves absence")
+            ));
+        }
     }
 
     #[tokio::test]

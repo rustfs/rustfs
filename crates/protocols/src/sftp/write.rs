@@ -207,6 +207,7 @@ pub(super) fn build_write_tombstone(
         key: key.to_string(),
         attrs: attrs.clone(),
         open_attrs: FileAttributes::empty(),
+        exclusive: false,
         phase: WritePhase::Failed {
             upload_id,
             abort_authorized,
@@ -260,12 +261,12 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
     /// OpUnsupported at OPEN so the client sees a clean error rather
     /// than a corrupted object at CLOSE.
     ///
-    /// EXCLUDE adds a HeadObject existence check so the OPEN fails
-    /// when the key already exists. The check is best-effort. A
-    /// second client racing the same path can win the PutObject
-    /// between this HEAD and the eventual CLOSE. The SFTPv3 draft
-    /// does not guarantee atomicity here and S3 has no native CAS
-    /// primitive, so the race is accepted.
+    /// EXCLUDE adds an authorized HeadObject precheck so OPEN fails early
+    /// when the key already exists, and records exclusivity on the handle
+    /// so CLOSE sends If-None-Match: * with the PutObject or
+    /// CompleteMultipartUpload. The conditional write closes the race
+    /// between OPEN and CLOSE: a competing or pre-existing object makes
+    /// CLOSE fail with a precondition error (SFTP Failure).
     pub(super) async fn open_write(
         &mut self,
         id: u32,
@@ -296,11 +297,13 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
             return Err(SftpError::code(StatusCode::OpUnsupported));
         }
 
-        if excl {
+        if excl && self.is_authorized(&S3Action::HeadObject, &bucket, Some(&object_key)).await? {
             // EXCLUDE (SSH_FXF_EXCL): check whether the object already
-            // exists. HEAD returning Ok means the key is taken. A
-            // not-found error means the key is free. Any other error is
-            // propagated rather than misinterpreted as "does not exist".
+            // exists when the caller may read it. HEAD returning Ok means the
+            // key is taken. A not-found error means the key is free. Any
+            // other error is propagated rather than misinterpreted as "does
+            // not exist". Callers without HeadObject keep the conditional
+            // PutObject/CompleteMultipartUpload exclusivity check at CLOSE.
             match self
                 .run_backend_with_err("head_object", self.storage.head_object(&bucket, &object_key, self.credentials()))
                 .await?
@@ -330,6 +333,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
             key: object_key,
             attrs,
             open_attrs,
+            exclusive: excl,
             phase: WritePhase::Buffering { part_buffer: Vec::new() },
         })?;
         Ok(Handle {
@@ -361,6 +365,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         key: &str,
         attrs: &FileAttributes,
         buffer: Vec<u8>,
+        exclusive: bool,
     ) -> Result<(), SftpError> {
         let size = buffer.len() as i64;
         let body_bytes = Bytes::from(buffer);
@@ -382,13 +387,16 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
 
             let body = body_bytes.clone();
             let streaming = ByteStream::from_bytes(body);
-            let input = PutObjectInput::builder()
+            let mut builder = PutObjectInput::builder()
                 .bucket(bucket_name(bucket, "build_put_object")?)
                 .key(object_key(key, "build_put_object")?)
                 .content_length(size)
                 .metadata(sftp_attrs_to_user_metadata(attrs).unwrap_or_default().into_iter().collect())
-                .body(streaming)
-                .build();
+                .body(streaming);
+            if exclusive {
+                builder = builder.if_none_match("*".to_owned());
+            }
+            let input = builder.build();
 
             let outcome = self
                 .run_backend_with_err("put_object", self.storage.put_object(input, self.credentials()))
@@ -571,6 +579,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         key: &str,
         upload_id: &str,
         uploaded_parts: Vec<CompletedPart>,
+        exclusive: bool,
     ) -> Result<(), SftpError> {
         self.authorize(&S3Action::CompleteMultipartUpload, bucket, Some(key)).await?;
 
@@ -583,11 +592,14 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
             })
             .collect();
 
-        let input = CompleteMultipartUploadInput::builder()
+        let mut builder = CompleteMultipartUploadInput::builder()
             .bucket(bucket_name(bucket, "build_complete_multipart_upload")?)
             .key(object_key(key, "build_complete_multipart_upload")?)
-            .multipart_upload(CompletedMultipartUpload { parts })
-            .build();
+            .multipart_upload(CompletedMultipartUpload { parts });
+        if exclusive {
+            builder = builder.if_none_match("*".to_owned());
+        }
+        let input = builder.build();
 
         let result = self
             .run_backend(
@@ -640,6 +652,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
             attrs,
             open_attrs,
             phase,
+            ..
         } = state
         else {
             return Err(SftpError::code(StatusCode::Failure));
@@ -664,16 +677,38 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         // can await without conflicting with the live &mut phase borrow.
         let bucket_owned = bucket.clone();
         let key_owned = key.clone();
+        let data_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
 
-        write_dispatch_append_bytes(phase, &data)?;
+        if !self.reserve_write_buffer(handle, data_len) {
+            tracing::warn!(
+                event = EVENT_SFTP_WRITE_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_SFTP_WRITE,
+                result = "write_buffer_budget_exhausted",
+                limit = self.write_buffer_limit,
+                requested = data_len,
+                "SFTP write buffer budget exhausted"
+            );
+            return Err(SftpError::code(StatusCode::Failure));
+        }
+        if let Err(err) = write_dispatch_append_bytes(phase, &data) {
+            self.release_write_buffer(handle, data_len);
+            return Err(err);
+        }
 
         while write_dispatch_has_full_part(phase, part_size) {
             if matches!(phase, WritePhase::Buffering { .. }) {
                 self.write_dispatch_begin_streaming(handle, phase, &bucket_owned, &key_owned, open_attrs)
                     .await?;
             }
-            self.write_dispatch_flush_one_part(phase, &bucket_owned, &key_owned, part_size)
-                .await?;
+            if let Err(err) = self
+                .write_dispatch_flush_one_part(phase, &bucket_owned, &key_owned, part_size)
+                .await
+            {
+                self.release_all_write_buffer(handle);
+                return Err(err);
+            }
+            self.release_write_buffer(handle, part_size);
         }
 
         attrs.size = Some(write_dispatch_byte_count(phase, part_size, true).unwrap_or(u64::MAX));
@@ -790,6 +825,10 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
                     return Err(SftpError::code(StatusCode::Failure));
                 }
                 let drained: Vec<u8> = part_buffer.drain(..part_size as usize).collect();
+                // The reservation for the drained part is released after upload,
+                // so drop the buffer's retained allocation instead of keeping it
+                // charged at zero.
+                part_buffer.shrink_to(0);
                 (upload_id.clone(), *abort_authorized, *next_part_number, drained)
             }
             _ => {
@@ -952,6 +991,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         part_buffer: Vec<u8>,
         mut uploaded_parts: Vec<CompletedPart>,
         next_part_number: i32,
+        exclusive: bool,
     ) -> Result<(), SftpError> {
         if !part_buffer.is_empty() {
             if next_part_number > S3_MAX_MULTIPART_PARTS {
@@ -983,7 +1023,10 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
             }
         }
 
-        if let Err(err) = self.finish_multipart_upload(bucket, key, &upload_id, uploaded_parts).await {
+        if let Err(err) = self
+            .finish_multipart_upload(bucket, key, &upload_id, uploaded_parts, exclusive)
+            .await
+        {
             self.close_abort_or_skip(bucket, key, &upload_id, abort_authorized, "CompleteMultipartUpload failure")
                 .await;
             return Err(err);
@@ -1101,7 +1144,10 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
 
         match result {
             Ok(parts) => {
-                if let Err(err) = self.finish_multipart_upload(dst_bucket, dst_key, &mp.upload_id, parts).await {
+                if let Err(err) = self
+                    .finish_multipart_upload(dst_bucket, dst_key, &mp.upload_id, parts, false)
+                    .await
+                {
                     self.close_abort_or_skip(
                         dst_bucket,
                         dst_key,
@@ -1126,11 +1172,14 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
 #[cfg(test)]
 mod tests {
     use super::super::constants::limits::S3_MAX_MULTIPART_PARTS;
-    use super::super::test_support::{TEST_PART_SIZE, build_driver, build_driver_with_timeout, write_handle};
+    use super::super::test_support::{
+        TEST_PART_SIZE, build_driver, build_driver_with_timeout, build_driver_with_write_budget, write_handle,
+    };
     use super::*;
     use crate::common::dummy_storage::{AbortCall, DummyBackend, DummyError};
     use crate::common::gateway::with_test_auth_override;
     use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+    use russh_sftp::server::Handler;
     use rustfs_credentials::Credentials;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1911,6 +1960,7 @@ mod tests {
                 vec![1u8; 16],
                 Vec::new(),
                 S3_MAX_MULTIPART_PARTS + 1,
+                false,
             )
             .await
             .expect_err("parts-limit breach must return Err");
@@ -1936,6 +1986,7 @@ mod tests {
                 vec![1u8; 16],
                 Vec::new(),
                 S3_MAX_MULTIPART_PARTS + 1,
+                false,
             ),
         )
         .await
@@ -1955,7 +2006,7 @@ mod tests {
 
         with_test_auth_override(
             |_, _, _| true,
-            driver.close_streaming("bucket", "k", "UP-COMPLETE-OK".to_string(), true, vec![0u8; 16], Vec::new(), 1),
+            driver.close_streaming("bucket", "k", "UP-COMPLETE-OK".to_string(), true, vec![0u8; 16], Vec::new(), 1, false),
         )
         .await
         .expect("close_streaming must return Ok on Complete success");
@@ -1972,7 +2023,7 @@ mod tests {
 
         let err = with_test_auth_override(
             |_, _, _| true,
-            driver.close_streaming("bucket", "k", "UP-COMPLETE-ERR".to_string(), true, vec![0u8; 16], Vec::new(), 1),
+            driver.close_streaming("bucket", "k", "UP-COMPLETE-ERR".to_string(), true, vec![0u8; 16], Vec::new(), 1, false),
         )
         .await
         .expect_err("Complete failure must propagate");
@@ -1990,7 +2041,7 @@ mod tests {
 
         let err = with_test_auth_override(
             |_, _, _| true,
-            driver.close_streaming("bucket", "k", "UP-TAIL-ERR".to_string(), true, vec![0u8; 16], Vec::new(), 1),
+            driver.close_streaming("bucket", "k", "UP-TAIL-ERR".to_string(), true, vec![0u8; 16], Vec::new(), 1, false),
         )
         .await
         .expect_err("trailing UploadPart failure must propagate");
@@ -2021,7 +2072,7 @@ mod tests {
         };
 
         driver
-            .commit_write("bucket", "k", &attrs, b"hello".to_vec())
+            .commit_write("bucket", "k", &attrs, b"hello".to_vec(), false)
             .await
             .expect("commit_write must succeed");
 
@@ -2041,7 +2092,7 @@ mod tests {
         let driver = build_driver(backend.clone(), TEST_PART_SIZE);
 
         driver
-            .commit_write("bucket", "k", &FileAttributes::empty(), b"hello".to_vec())
+            .commit_write("bucket", "k", &FileAttributes::empty(), b"hello".to_vec(), false)
             .await
             .expect("commit_write must succeed");
 
@@ -2168,6 +2219,54 @@ mod tests {
         assert_eq!(heads.len(), 1);
         assert_eq!(heads[0].bucket, "bucket");
         assert_eq!(heads[0].key, "key");
+    }
+
+    #[tokio::test]
+    async fn open_write_excl_without_head_permission_skips_probe_and_marks_exclusive() {
+        let backend = Arc::new(DummyBackend::new());
+        let mut driver = build_driver(backend.clone(), TEST_PART_SIZE);
+
+        let handle = with_test_auth_override(
+            |action, _, _| matches!(action, S3Action::PutObject),
+            driver.open_write(
+                11,
+                "/bucket/private",
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                FileAttributes::default(),
+            ),
+        )
+        .await
+        .expect("PutObject-only EXCLUDE must allocate without probing HeadObject");
+        assert!(
+            backend.head_object_calls().is_empty(),
+            "a caller without HeadObject permission must not gain an existence probe"
+        );
+        let handle_id = String::from_utf8(handle.handle.into_bytes()).expect("handle id");
+        let HandleState::Write { exclusive, .. } = driver.handles.get(&handle_id).expect("write handle") else {
+            panic!("EXCLUDE open must produce a write handle");
+        };
+        assert!(*exclusive, "EXCLUDE must be recorded for the conditional CLOSE write");
+    }
+
+    #[tokio::test]
+    async fn commit_write_exclusive_sends_if_none_match_star() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_put_object_ok();
+        backend.queue_put_object_ok();
+        let driver = build_driver(backend.clone(), TEST_PART_SIZE);
+
+        driver
+            .commit_write("bucket", "k", &FileAttributes::default(), b"exclusive".to_vec(), true)
+            .await
+            .expect("exclusive commit_write");
+        driver
+            .commit_write("bucket", "k", &FileAttributes::default(), b"normal".to_vec(), false)
+            .await
+            .expect("ordinary commit_write");
+        let calls = backend.put_object_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].if_none_match.as_deref(), Some("*"));
+        assert_eq!(calls[1].if_none_match, None);
     }
 
     #[tokio::test]
@@ -2307,7 +2406,7 @@ mod tests {
         // mapped to the wrong status" (Ok(Err) with non-Failure).
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
-            driver.commit_write("bucket", "k", &FileAttributes::default(), b"hello".to_vec()),
+            driver.commit_write("bucket", "k", &FileAttributes::default(), b"hello".to_vec(), false),
         )
         .await;
 
@@ -2361,7 +2460,7 @@ mod tests {
         let driver = build_driver(backend.clone(), TEST_PART_SIZE);
 
         driver
-            .commit_write("bucket", "k", &FileAttributes::default(), b"hello".to_vec())
+            .commit_write("bucket", "k", &FileAttributes::default(), b"hello".to_vec(), false)
             .await
             .expect("commit_write must succeed once a retry returns Ok");
         assert_eq!(
@@ -2384,7 +2483,7 @@ mod tests {
         let driver = build_driver(backend.clone(), TEST_PART_SIZE);
 
         let err = driver
-            .commit_write("bucket", "k", &FileAttributes::default(), b"hello".to_vec())
+            .commit_write("bucket", "k", &FileAttributes::default(), b"hello".to_vec(), false)
             .await
             .expect_err("commit_write must surface the final retryable error after the cap");
         assert!(matches!(err.0, StatusCode::Failure));
@@ -2412,7 +2511,7 @@ mod tests {
         let driver = build_driver(backend.clone(), TEST_PART_SIZE);
 
         let err = driver
-            .commit_write("bucket", "k", &FileAttributes::default(), b"hello".to_vec())
+            .commit_write("bucket", "k", &FileAttributes::default(), b"hello".to_vec(), false)
             .await
             .expect_err("commit_write must surface AccessDenied without retrying");
         assert!(matches!(err.0, StatusCode::PermissionDenied));
@@ -2421,5 +2520,112 @@ mod tests {
             1,
             "non-retryable error must not consume a second queued response"
         );
+    }
+
+    #[tokio::test]
+    async fn write_buffer_budget_rejects_excess_and_releases_on_flush() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_create_multipart_upload_ok("UP-BUDGET");
+        backend.queue_upload_part_ok("etag-budget-1");
+        let part_size = 1024;
+        let mut driver = build_driver_with_write_budget(backend.clone(), part_size, 1500);
+        let handle_id = driver
+            .allocate_handle(write_handle("bucket", "k", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate");
+        let mut state = driver.handles.remove(&handle_id).expect("handle");
+        let shared = Arc::clone(&driver.write_buffer_in_use);
+
+        with_test_auth_override(|_, _, _| true, driver.write_dispatch(&handle_id, &mut state, 0, vec![1u8; 1000]))
+            .await
+            .expect("write within budget must succeed");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 1000);
+
+        let err = with_test_auth_override(|_, _, _| true, driver.write_dispatch(&handle_id, &mut state, 1000, vec![2u8; 600]))
+            .await
+            .expect_err("write past the global budget must fail");
+        assert!(matches!(err.0, StatusCode::Failure));
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 1000);
+
+        with_test_auth_override(|_, _, _| true, driver.write_dispatch(&handle_id, &mut state, 1000, vec![3u8; 24]))
+            .await
+            .expect("completing the part must flush it");
+        assert_eq!(
+            shared.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "flushing a full part must release its reserved bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn flushing_multiple_handles_releases_part_buffer_capacity() {
+        let backend = Arc::new(DummyBackend::new());
+        for tag in ["a", "b"] {
+            backend.queue_create_multipart_upload_ok(format!("UP-{tag}"));
+            backend.queue_upload_part_ok(format!("etag-{tag}"));
+        }
+        let part_size = 1024;
+        let mut driver = build_driver_with_write_budget(backend, part_size, part_size * 2);
+        let handle_a = driver
+            .allocate_handle(write_handle("bucket", "k-a", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate a");
+        let handle_b = driver
+            .allocate_handle(write_handle("bucket", "k-b", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate b");
+        let mut state_a = driver.handles.remove(&handle_a).expect("handle a");
+        let mut state_b = driver.handles.remove(&handle_b).expect("handle b");
+        let shared = Arc::clone(&driver.write_buffer_in_use);
+
+        with_test_auth_override(
+            |_, _, _| true,
+            driver.write_dispatch(&handle_a, &mut state_a, 0, vec![1u8; part_size as usize]),
+        )
+        .await
+        .expect("flush handle a");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 0);
+        with_test_auth_override(
+            |_, _, _| true,
+            driver.write_dispatch(&handle_b, &mut state_b, 0, vec![2u8; part_size as usize]),
+        )
+        .await
+        .expect("flush handle b");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        for (handle, state) in [("a", &state_a), ("b", &state_b)] {
+            let HandleState::Write {
+                phase: WritePhase::Streaming { part_buffer, .. },
+                ..
+            } = state
+            else {
+                panic!("handle {handle} must remain in Streaming phase");
+            };
+            assert!(part_buffer.is_empty(), "handle {handle} drained its full part");
+            assert_eq!(
+                part_buffer.capacity(),
+                0,
+                "handle {handle} must not retain an uncharged part allocation after flush"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn close_releases_write_buffer_reservation() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_put_object_ok();
+        let mut driver = build_driver_with_write_budget(backend, 1024, 1500);
+        let handle_id = driver
+            .allocate_handle(write_handle("bucket", "k", WritePhase::Buffering { part_buffer: Vec::new() }))
+            .expect("allocate");
+        let mut state = driver.handles.remove(&handle_id).expect("handle");
+        let shared = Arc::clone(&driver.write_buffer_in_use);
+        with_test_auth_override(|_, _, _| true, driver.write_dispatch(&handle_id, &mut state, 0, vec![1u8; 500]))
+            .await
+            .expect("write within budget must succeed");
+        driver.handles.insert(handle_id.clone(), state);
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 500);
+
+        with_test_auth_override(|_, _, _| true, driver.close(1, handle_id.into()))
+            .await
+            .expect("close must succeed");
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 }

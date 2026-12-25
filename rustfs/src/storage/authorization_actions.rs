@@ -57,6 +57,16 @@ pub(crate) fn versioned_tagging_action(action: S3Action, version_id: Option<&str
     Action::S3Action(action)
 }
 
+/// An object ACL read that names a version requires `s3:GetObjectVersionAcl`; a
+/// current-object read requires `s3:GetObjectAcl`.
+pub(crate) fn versioned_acl_action(version_id: Option<&str>) -> Action {
+    Action::S3Action(if version_id.is_some() {
+        S3Action::GetObjectVersionAclAction
+    } else {
+        S3Action::GetObjectAclAction
+    })
+}
+
 pub(crate) fn post_object_authorize_action() -> Action {
     Action::S3Action(S3Action::PutObjectAction)
 }

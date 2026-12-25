@@ -673,6 +673,37 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
         }
         result
     }
+
+    fn on_job_finished(
+        &self,
+        _resource: &crate::table_catalog::VectorMaintenanceResourceV1,
+        kind: crate::table_catalog::VectorMaintenanceKind,
+        state: crate::table_catalog::VectorMaintenanceJobState,
+    ) {
+        if matches!(
+            state,
+            crate::table_catalog::VectorMaintenanceJobState::Succeeded
+                | crate::table_catalog::VectorMaintenanceJobState::PartialRecovered
+        ) && matches!(
+            kind,
+            crate::table_catalog::VectorMaintenanceKind::HistoryGc
+                | crate::table_catalog::VectorMaintenanceKind::OrphanGc
+                | crate::table_catalog::VectorMaintenanceKind::DeleteRecovery
+                | crate::table_catalog::VectorMaintenanceKind::CommitRecovery
+                | crate::table_catalog::VectorMaintenanceKind::CreateRecovery
+                | crate::table_catalog::VectorMaintenanceKind::AnnBuild
+                | crate::table_catalog::VectorMaintenanceKind::Compaction
+                | crate::table_catalog::VectorMaintenanceKind::TextBuild
+        ) {
+            self.app.vector_bucket_directory_runtime().notify_bucket_retirement();
+        }
+    }
+
+    fn on_resource_terminal(&self, _resource: &crate::table_catalog::VectorMaintenanceResourceV1) {
+        // 0-target no-op GC scans make no storage or catalog state progress and must
+        // not re-wake bucket retirement in a zero-backoff loop while sibling resources
+        // wait on retry backoff or manual review.
+    }
 }
 
 fn managed_encryption(encryption: &VectorEffectiveEncryptionV1) -> ManagedEncryption {
@@ -684,25 +715,43 @@ fn managed_encryption(encryption: &VectorEffectiveEncryptionV1) -> ManagedEncryp
 }
 
 fn maintenance_execution_error(error: impl std::error::Error + Send + Sync + 'static) -> VectorMaintenanceExecutionError {
+    use crate::table_catalog::VectorMaintenanceBudgetError::{self, Exceeded, Stopped, Unavailable};
+    let copy_budget = |b: &VectorMaintenanceBudgetError| match *b {
+        Stopped => Stopped,
+        Unavailable => Unavailable,
+        Exceeded {
+            requested_bytes,
+            limit_bytes,
+        } => Exceeded {
+            requested_bytes,
+            limit_bytes,
+        },
+    };
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    let mut budget_rejection = None;
     while let Some(err) = current {
-        if matches!(
-            err.downcast_ref::<VectorMaintenanceExecutionError>(),
-            Some(VectorMaintenanceExecutionError::Budget(
-                crate::table_catalog::VectorMaintenanceBudgetError::Stopped
-            ))
-        ) || matches!(
-            err.downcast_ref::<crate::vector::lance::LanceManifestError>(),
-            Some(crate::vector::lance::LanceManifestError::Budget(
-                crate::table_catalog::VectorMaintenanceBudgetError::Stopped
-            ))
-        ) || matches!(
-            err.downcast_ref::<crate::table_catalog::VectorMaintenanceBudgetError>(),
-            Some(crate::table_catalog::VectorMaintenanceBudgetError::Stopped)
-        ) {
-            return VectorMaintenanceExecutionError::Budget(crate::table_catalog::VectorMaintenanceBudgetError::Stopped);
+        if let Some(VectorMaintenanceExecutionError::Budget(budget)) = err.downcast_ref::<VectorMaintenanceExecutionError>() {
+            if matches!(budget, Stopped) {
+                return VectorMaintenanceExecutionError::Budget(Stopped);
+            }
+            budget_rejection.get_or_insert_with(|| copy_budget(budget));
+        } else if let Some(crate::vector::lance::LanceManifestError::Budget(budget)) =
+            err.downcast_ref::<crate::vector::lance::LanceManifestError>()
+        {
+            if matches!(budget, Stopped) {
+                return VectorMaintenanceExecutionError::Budget(Stopped);
+            }
+            budget_rejection.get_or_insert_with(|| copy_budget(budget));
+        } else if let Some(budget) = err.downcast_ref::<VectorMaintenanceBudgetError>() {
+            if matches!(budget, Stopped) {
+                return VectorMaintenanceExecutionError::Budget(Stopped);
+            }
+            budget_rejection.get_or_insert_with(|| copy_budget(budget));
         }
         current = err.source();
+    }
+    if let Some(budget) = budget_rejection {
+        return VectorMaintenanceExecutionError::Budget(budget);
     }
     VectorMaintenanceExecutionError::Executor {
         category: VectorMaintenanceFailureCode::StorageUnavailable,
