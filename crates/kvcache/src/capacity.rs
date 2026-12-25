@@ -58,13 +58,23 @@ impl FsStats for StatvfsFs {
     }
 }
 
-static RESERVATIONS: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static RESERVATIONS: LazyLock<Mutex<HashMap<u64, Arc<Mutex<u64>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn reservation_state(key: u64) -> Arc<Mutex<u64>> {
+    let mut reservations = RESERVATIONS.lock();
+    if let Some(state) = reservations.get(&key) {
+        return Arc::clone(state);
+    }
+    let state = Arc::new(Mutex::new(0));
+    reservations.insert(key, Arc::clone(&state));
+    state
+}
 
 /// Bytes reserved for segment allocations on one filesystem that are not yet
 /// reflected in filesystem usage (in-flight allocations and sparse files).
 #[derive(Debug)]
 pub(crate) struct AllocationReservation {
-    key: u64,
+    state: Arc<Mutex<u64>>,
     remaining: Mutex<u64>,
 }
 
@@ -76,13 +86,13 @@ impl AllocationReservation {
             return;
         }
         *remaining -= released;
-        release_reserved_bytes(self.key, released);
+        release_reserved_bytes(&self.state, released);
     }
 
     pub(crate) fn release_remaining(&self) {
         let remaining = std::mem::take(&mut *self.remaining.lock());
         if remaining > 0 {
-            release_reserved_bytes(self.key, remaining);
+            release_reserved_bytes(&self.state, remaining);
         }
     }
 }
@@ -93,14 +103,9 @@ impl Drop for AllocationReservation {
     }
 }
 
-fn release_reserved_bytes(key: u64, bytes: u64) {
-    let mut reserved = RESERVATIONS.lock();
-    if let Some(total) = reserved.get_mut(&key) {
-        *total = total.saturating_sub(bytes);
-        if *total == 0 {
-            reserved.remove(&key);
-        }
-    }
+fn release_reserved_bytes(state: &Mutex<u64>, bytes: u64) {
+    let mut pending = state.lock();
+    *pending = pending.saturating_sub(bytes);
 }
 
 #[cfg(unix)]
@@ -120,7 +125,7 @@ fn filesystem_key(_dir: &Path) -> Option<u64> {
     None
 }
 
-fn reserve_for_key(
+pub(crate) fn reserve_for_key(
     fs: &dyn FsStats,
     dir: &Path,
     key: u64,
@@ -128,21 +133,22 @@ fn reserve_for_key(
     high: f64,
     force: bool,
 ) -> io::Result<Option<Arc<AllocationReservation>>> {
-    // Sample filesystem usage before taking the process-wide reservation
-    // mutex so a slow statvfs on one filesystem cannot block unrelated ones.
+    // Hold the filesystem's own mutex across measurement and reservation so a
+    // slow statvfs on one filesystem cannot block unrelated ones, while its
+    // usage reading stays linearizable with reserve/release on that filesystem.
+    let state = reservation_state(key);
+    let mut pending = state.lock();
     let usage = fs.usage(dir)?;
     let total = usage.total_bytes.max(1) as f64;
     let used = usage.total_bytes.saturating_sub(usage.available_bytes);
-    let mut reserved = RESERVATIONS.lock();
-    let pending = reserved.get(&key).copied().unwrap_or(0);
-    let projected = used.saturating_add(pending).saturating_add(segment_bytes);
+    let projected = used.saturating_add(*pending).saturating_add(segment_bytes);
     if !force && (projected as f64) / total >= high {
         return Ok(None);
     }
-    reserved.insert(key, pending.saturating_add(segment_bytes));
-    drop(reserved);
+    *pending = pending.saturating_add(segment_bytes);
+    drop(pending);
     Ok(Some(Arc::new(AllocationReservation {
-        key,
+        state,
         remaining: Mutex::new(segment_bytes),
     })))
 }
@@ -233,6 +239,11 @@ mod tests {
         assert!(StatvfsFs.usage(&dir.path().join("missing")).is_err());
     }
 
+    fn reserved_bytes(key: u64) -> u64 {
+        let state = RESERVATIONS.lock().get(&key).cloned();
+        state.map_or(0, |state| *state.lock())
+    }
+
     struct FixedFs(DiskUsage);
 
     impl FsStats for FixedFs {
@@ -263,7 +274,7 @@ mod tests {
             .expect("consumed bytes free the reservation headroom");
         drop(third);
         drop(first);
-        assert!(!RESERVATIONS.lock().contains_key(&key), "reservation drops to zero");
+        assert_eq!(reserved_bytes(key), 0, "reservation drops to zero");
     }
 
     #[test]
@@ -293,7 +304,7 @@ mod tests {
         for grant in grants.into_iter().flatten() {
             drop(grant);
         }
-        assert!(!RESERVATIONS.lock().contains_key(&key));
+        assert_eq!(reserved_bytes(key), 0);
     }
 
     #[test]
@@ -306,9 +317,62 @@ mod tests {
         let forced = reserve_for_key(&fs, Path::new("unused"), key, 800, 0.7, true)
             .expect("usage")
             .expect("forced allocation reserves space above the high watermark");
-        assert_eq!(RESERVATIONS.lock().get(&key), Some(&800));
+        assert_eq!(reserved_bytes(key), 800);
         drop(forced);
-        assert!(!RESERVATIONS.lock().contains_key(&key));
+        assert_eq!(reserved_bytes(key), 0);
+    }
+
+    #[test]
+    fn filesystem_measurements_are_serialized_per_filesystem() {
+        struct OverlapDetectingFs {
+            active: std::sync::atomic::AtomicUsize,
+            overlapped: std::sync::atomic::AtomicBool,
+        }
+
+        impl FsStats for OverlapDetectingFs {
+            fn usage(&self, _dir: &Path) -> io::Result<DiskUsage> {
+                if self.active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    self.overlapped.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(DiskUsage {
+                    total_bytes: 1_000_000,
+                    available_bytes: 900_000,
+                })
+            }
+        }
+
+        let fs = OverlapDetectingFs {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            overlapped: std::sync::atomic::AtomicBool::new(false),
+        };
+        let key = 0x5eed_0005;
+        let barrier = std::sync::Barrier::new(4);
+        let grants = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let fs = &fs;
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    reserve_for_key(fs, Path::new("unused"), key, 100, 0.99, false).expect("usage")
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("reservation thread joins"))
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            !fs.overlapped.load(std::sync::atomic::Ordering::SeqCst),
+            "statvfs and reservation updates must be serialized per filesystem"
+        );
+        assert_eq!(grants.iter().filter(|grant| grant.is_some()).count(), 4);
+        for grant in grants.into_iter().flatten() {
+            drop(grant);
+        }
+        assert_eq!(reserved_bytes(key), 0);
     }
 
     #[test]
@@ -322,6 +386,6 @@ mod tests {
         let err = reserve_for_key(&FailingFs, Path::new("unused"), 0x5eed_0004, 400, 0.7, false)
             .expect_err("measurement failure must surface as an I/O error");
         assert_eq!(err.kind(), io::ErrorKind::Other);
-        assert!(!RESERVATIONS.lock().contains_key(&0x5eed_0004));
+        assert_eq!(reserved_bytes(0x5eed_0004), 0);
     }
 }

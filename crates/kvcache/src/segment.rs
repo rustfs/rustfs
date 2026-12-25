@@ -123,26 +123,15 @@ pub struct SegmentFile {
     id: SegmentId,
     path: PathBuf,
     file: File,
-    _reservation: Option<Arc<AllocationReservation>>,
 }
 
 impl SegmentFile {
     pub fn open(path: &Path, id: SegmentId, direct_io: bool) -> KvResult<Self> {
-        Self::open_with_reservation(path, id, direct_io, None)
-    }
-
-    pub(crate) fn open_with_reservation(
-        path: &Path,
-        id: SegmentId,
-        direct_io: bool,
-        reservation: Option<Arc<AllocationReservation>>,
-    ) -> KvResult<Self> {
         let file = open_options(direct_io).read(true).open(path)?;
         Ok(Self {
             id,
             path: path.to_owned(),
             file,
-            _reservation: reservation,
         })
     }
 
@@ -244,10 +233,6 @@ impl SegmentWriter {
 
     pub fn id(&self) -> SegmentId {
         self.id
-    }
-
-    pub(crate) fn reservation_token(&self) -> Option<Arc<AllocationReservation>> {
-        self.reservation.clone()
     }
 
     pub fn path(&self) -> &Path {
@@ -446,6 +431,39 @@ mod tests {
 
     fn value(seed: u8, len: usize) -> Vec<u8> {
         (0..len).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
+    }
+
+    #[test]
+    fn failed_seal_releases_the_writer_owned_reservation() {
+        use crate::capacity::{DiskUsage, FsStats, reserve_for_key};
+
+        struct FixedFs;
+        impl FsStats for FixedFs {
+            fn usage(&self, _dir: &Path) -> std::io::Result<DiskUsage> {
+                Ok(DiskUsage {
+                    total_bytes: 1_000_000,
+                    available_bytes: 900_000,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = 0x5eed_0010;
+        let reservation = reserve_for_key(&FixedFs, dir.path(), key, 512 * 1024, 0.7, false)
+            .expect("usage")
+            .expect("first reservation fits");
+        let mut writer = SegmentWriter::create(dir.path(), 9, options(512 * 1024)).expect("create");
+        writer.reservation = Some(reservation);
+        let reader = SegmentFile::open(writer.path(), 9, false).expect("reader");
+        writer.file = OpenOptions::new().read(true).open(writer.path()).expect("read-only file");
+        assert!(writer.seal(1).is_err(), "sealing through a read-only descriptor fails");
+        drop(writer);
+
+        let second = reserve_for_key(&FixedFs, dir.path(), key, 512 * 1024, 0.7, false)
+            .expect("usage")
+            .expect("dropping the failed writer releases its reservation");
+        drop(second);
+        drop(reader);
     }
 
     #[test]

@@ -418,9 +418,15 @@ impl KvStore {
                             .is_some_and(|info| expired(info.newest_write_ms))
                     });
                     if idle && let Some(mut writer) = writer_slot.take() {
-                        writer.seal(now_ms)?;
-                        if let Some(info) = state.segments.write().get_mut(&writer.id()) {
-                            info.sealed = true;
+                        match writer.seal(now_ms) {
+                            Ok(()) => {
+                                if let Some(info) = state.segments.write().get_mut(&writer.id()) {
+                                    info.sealed = true;
+                                }
+                            }
+                            Err(err) => {
+                                drive_error.get_or_insert(err);
+                            }
                         }
                     }
                 }
@@ -460,6 +466,7 @@ impl KvStore {
                     continue;
                 }
             };
+            let mut measurement_failed = false;
             if used / total >= policy.watermarks.high {
                 // A sparse spare may free no blocks. Close the file before
                 // measuring what was reclaimed, outside the spare pool lock.
@@ -488,12 +495,13 @@ impl KvStore {
                         Err(err) => {
                             state.full.store(true, Ordering::Release);
                             drive_error.get_or_insert(err.into());
+                            measurement_failed = true;
                             break;
                         }
                     }
                 }
             }
-            if used / total >= policy.watermarks.high {
+            if !measurement_failed && used / total >= policy.watermarks.high {
                 let mut candidates: Vec<SegmentStat> =
                     self.segments(drive).into_iter().filter(|segment| segment.sealed).collect();
                 candidates.sort_by_key(|segment| (segment.newest_write_ms, segment.id));
@@ -524,14 +532,17 @@ impl KvStore {
                         Err(err) => {
                             state.full.store(true, Ordering::Release);
                             drive_error.get_or_insert(err.into());
+                            measurement_failed = true;
                         }
                     }
                 }
             }
-            let full = used / total >= policy.watermarks.emergency;
-            state.full.store(full, Ordering::Release);
-            if full {
-                report.full_drives.push(drive);
+            if !measurement_failed {
+                let full = used / total >= policy.watermarks.emergency;
+                state.full.store(full, Ordering::Release);
+                if full {
+                    report.full_drives.push(drive);
+                }
             }
             first_error = first_error.or(drive_error);
         }
@@ -625,13 +636,7 @@ impl KvStore {
                     None => self.create_segment(drive, state, tombstone)?,
                 };
                 let id = writer.id();
-                let reservation = writer.reservation_token();
-                let file = Arc::new(SegmentFile::open_with_reservation(
-                    writer.path(),
-                    id,
-                    self.options.direct_io,
-                    reservation,
-                )?);
+                let file = Arc::new(SegmentFile::open(writer.path(), id, self.options.direct_io)?);
                 state.segments.write().insert(
                     id,
                     SegmentInfo {
@@ -1339,6 +1344,59 @@ mod tests {
         let fs = FakeFs::new();
         fs.set(&dirs[0], 0.95);
         assert!(matches!(store.evict(&fs, &CapacityPolicy::default(), 10), Err(KvError::Io(_))));
+        assert!(matches!(store.put(0, "new", b"x", 11), Err(KvError::CacheFull { drive: 0 })));
+    }
+
+    struct SequenceFs {
+        calls: parking_lot::Mutex<std::collections::VecDeque<std::io::Result<DiskUsage>>>,
+    }
+
+    impl SequenceFs {
+        fn new(calls: Vec<std::io::Result<DiskUsage>>) -> Self {
+            Self {
+                calls: parking_lot::Mutex::new(calls.into_iter().collect()),
+            }
+        }
+    }
+
+    impl FsStats for SequenceFs {
+        fn usage(&self, _dir: &Path) -> std::io::Result<DiskUsage> {
+            self.calls.lock().pop_front().expect("usage call queued")
+        }
+    }
+
+    #[test]
+    fn spare_measurement_failure_keeps_write_gate_closed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        assert_eq!(store.replenish_spares(1).expect("spare"), 1);
+        let total = 10 * SEGMENT;
+        let initial = DiskUsage {
+            total_bytes: total,
+            available_bytes: total - (total as f64 * 0.85) as u64,
+        };
+        let fs = SequenceFs::new(vec![Ok(initial), Err(std::io::Error::other("measurement failed"))]);
+        assert!(matches!(store.evict(&fs, &CapacityPolicy::default(), 10), Err(KvError::Io(_))));
+        assert!(store.is_full(0), "a failed post-spare measurement must keep the write gate closed");
+        assert!(matches!(store.put(0, "new", b"x", 11), Err(KvError::CacheFull { drive: 0 })));
+    }
+
+    #[test]
+    fn eviction_measurement_failure_keeps_write_gate_closed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        store.put(0, "k", &value(1, 10_000), 1).expect("put");
+        store.seal_open_segments(2).expect("seal");
+        let total = 10 * SEGMENT;
+        let initial = DiskUsage {
+            total_bytes: total,
+            available_bytes: total - (total as f64 * 0.85) as u64,
+        };
+        let fs = SequenceFs::new(vec![Ok(initial), Err(std::io::Error::other("measurement failed"))]);
+        assert!(matches!(store.evict(&fs, &CapacityPolicy::default(), 10), Err(KvError::Io(_))));
+        assert!(store.is_full(0), "a failed post-eviction measurement must keep the write gate closed");
         assert!(matches!(store.put(0, "new", b"x", 11), Err(KvError::CacheFull { drive: 0 })));
     }
 
