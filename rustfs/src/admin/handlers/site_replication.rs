@@ -1282,6 +1282,10 @@ fn remote_add_preflight_info(site: &PeerSite) -> BoxFuture<'_, S3Result<SiteRepl
         })?;
         if let Some(deployment_id) = registered_deployment {
             admin_endpoint::require_same_deployment(deployment_id, &info.deployment_id)?;
+        } else if let Some(binding) = admin_endpoint::registered_peer(&info.deployment_id).await? {
+            let mut peer = normalize_peer_site(site.clone(), false);
+            peer.deployment_id = info.deployment_id.clone();
+            binding.admin_connection(&peer)?;
         }
         if info.deployment_id.is_empty() {
             // The peer will be tracked under a locally derived fallback ID
@@ -8822,9 +8826,7 @@ impl Operation for SRPeerEditHandler {
             (None, read_site_replication_json(req, "", false).await?)
         };
 
-        if endpoint_refresh_requested && let Some(binding) = admin_endpoint::registered_peer(&incoming.deployment_id).await? {
-            binding.admin_connection(&incoming)?;
-        }
+        let registered_peers = admin_endpoint::registered_peers().await?;
 
         // Everything the delivery is checked against — the fence, the pending
         // operations, the peer it names — is read inside the transaction that
@@ -8878,6 +8880,7 @@ impl Operation for SRPeerEditHandler {
                 }
             }
             align_peer_edit_deployment_id(state, &mut incoming);
+            admin_endpoint::validate_registered_peer(&registered_peers, &incoming)?;
             if endpoint_refresh_requested
                 && pending_endpoint_refresh(state).is_some_and(|pending| commit_refresh_id.as_deref() != Some(&pending.id))
             {

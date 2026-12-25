@@ -19,8 +19,8 @@ use super::{
 };
 use crate::site_replication::HOST;
 use rustfs_site_replication::admin_endpoint::{
-    EXPECTED_DEPLOYMENT_ID, SOURCE_DEPLOYMENT_ID, find_site_admin_endpoint, load_site_admin_endpoint,
-    save_verified_site_admin_endpoint,
+    EXPECTED_DEPLOYMENT_ID, SOURCE_DEPLOYMENT_ID, SiteAdminEndpoint, find_site_admin_endpoint, load_site_admin_endpoint,
+    load_site_admin_endpoints, save_verified_site_admin_endpoint,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -155,9 +155,7 @@ pub(super) async fn site_add_management_connection(site: &PeerSite) -> S3Result<
     Ok((data, None))
 }
 
-pub(super) async fn registered_peer(
-    deployment_id: &str,
-) -> S3Result<Option<rustfs_site_replication::admin_endpoint::SiteAdminEndpoint>> {
+pub(super) async fn registered_peer(deployment_id: &str) -> S3Result<Option<SiteAdminEndpoint>> {
     match Uuid::parse_str(deployment_id) {
         Ok(id) if !id.is_nil() => load_site_admin_endpoint(&HOST, id).await,
         _ => Ok(None),
@@ -173,11 +171,23 @@ pub(super) async fn registered_local_data_origin(fallback: String) -> S3Result<S
     Ok(fallback)
 }
 
+pub(super) async fn registered_peers() -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
+    load_site_admin_endpoints(&HOST).await
+}
+
+pub(super) fn validate_registered_peer(bindings: &BTreeMap<Uuid, SiteAdminEndpoint>, peer: &PeerInfo) -> S3Result<()> {
+    if let Ok(id) = Uuid::parse_str(&peer.deployment_id)
+        && let Some(binding) = bindings.get(&id)
+    {
+        binding.admin_connection(peer)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn validate_registered_join_peers(peers: &BTreeMap<String, PeerInfo>) -> S3Result<()> {
+    let bindings = registered_peers().await?;
     for peer in peers.values() {
-        if let Some(binding) = registered_peer(&peer.deployment_id).await? {
-            binding.admin_connection(peer)?;
-        }
+        validate_registered_peer(&bindings, peer)?;
     }
     Ok(())
 }

@@ -137,7 +137,11 @@ pub fn site_admin_endpoint_from_config(bytes: Option<&[u8]>, deployment_id: Uuid
     Ok(decode_endpoints(bytes)?.remove(&deployment_id))
 }
 
-async fn load_site_admin_endpoints(host: &dyn SiteReplicationHost) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
+/// Reads a consistent snapshot for operations that validate several peers.
+///
+/// # Errors
+/// Returns an error if the registry cannot be read or decoded.
+pub async fn load_site_admin_endpoints(host: &dyn SiteReplicationHost) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
     let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
     decode_endpoints(bytes.as_deref())
 }
