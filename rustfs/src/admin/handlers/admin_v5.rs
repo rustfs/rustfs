@@ -550,7 +550,6 @@ fn all_endpoints_local(pools: &crate::storage_api::cluster::EndpointServerPools)
         })
 }
 
-#[cfg(test)]
 pub(super) fn single_node_deployment(store: &ECStore) -> bool {
     store
         .instance_endpoint_snapshot()

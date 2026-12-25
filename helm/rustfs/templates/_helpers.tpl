@@ -451,9 +451,33 @@ readinessProbe:
 {{- printf ":%d" (int .port) -}}
 {{- else -}}
 {{- if not (hasSuffix (printf ":%d" (int .port)) .address) -}}
-{{- fail (printf "config.rustfs.%s must use port %d or be unset" .key (int .port)) -}}
+{{- fail (printf "%s must use port %d or be unset" .key (int .port)) -}}
 {{- end -}}
 {{- .address -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "rustfs.validateListenerOverrides" -}}
+{{- $ports := dict "RUSTFS_ADDRESS" .Values.service.endpoint.port "RUSTFS_CONSOLE_ADDRESS" .Values.service.console.port -}}
+{{- $explicit := dict -}}
+{{- range .Values.extraEnv -}}
+  {{- if hasKey $ports .name -}}
+    {{- $key := printf "extraEnv %s" .name -}}
+    {{- if or (hasKey . "valueFrom") (not (kindIs "string" .value)) -}}
+      {{- fail (printf "%s must use a literal address" $key) -}}
+    {{- end -}}
+    {{- $_ := include "rustfs.listenAddress" (dict "address" .value "port" (get $ports .name) "key" $key) -}}
+    {{- $_ := set $explicit .name true -}}
+  {{- end -}}
+{{- end -}}
+{{- if .Values.secret.existingSecret -}}
+  {{- $secret := lookup "v1" "Secret" .Release.Namespace .Values.secret.existingSecret | default dict -}}
+  {{- $data := get $secret "data" | default dict -}}
+  {{- range $name, $port := $ports -}}
+    {{- if and (not (hasKey $explicit $name)) (hasKey $data $name) -}}
+      {{- $_ := include "rustfs.listenAddress" (dict "address" (get $data $name | b64dec) "port" $port "key" (printf "existingSecret %s" $name)) -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}
 
