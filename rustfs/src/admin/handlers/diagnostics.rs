@@ -978,7 +978,7 @@ fn run_network_speedtest() -> BoxFuture<'static, SpeedtestResponse> {
         }
         let elapsed = started.elapsed().min(NETWORK_PROBE_MAX_DURATION);
         let successful = peers.iter().filter(|peer| peer.outcome == "SUCCEEDED").count();
-        let throughput = (successful > 0 && !elapsed.is_zero()).then(|| transferred_bytes as f64 / elapsed.as_secs_f64());
+        let throughput = (successful > 0 && !elapsed.is_zero()).then_some(transferred_bytes as f64 / elapsed.as_secs_f64());
         SpeedtestResponse {
             kind: "net",
             measured: successful > 0,

@@ -662,7 +662,7 @@ mod tests {
                 .await
                 .expect("lifecycle lock");
             {
-                let mut probe = Box::pin(lifecycle_lock.get_write_lock(Duration::from_secs(1)));
+                let mut probe = std::pin::pin!(lifecycle_lock.get_write_lock(Duration::from_secs(1)));
                 assert!(
                     futures::poll!(probe.as_mut()).is_pending(),
                     "lifecycle writer must first try to acquire the lock"

@@ -1961,6 +1961,35 @@ pub(crate) async fn scanner_bucket_generation_is_retired(set: &SetDisks, bucket:
         .is_ok_and(|retired| retired)
 }
 
+/// Whether the bucket of a rejected cache save no longer exists.
+///
+/// A cache without a scanned generation is fenced only by the existence of its
+/// bucket, so `BucketNotFound` already proves the absence. Otherwise the
+/// generation needs a retirement record, because the name may be in use again.
+pub(crate) async fn rejected_save_bucket_is_gone(
+    set: &SetDisks,
+    bucket: &str,
+    cache: &DataUsageCache,
+    admitted: Option<uuid::Uuid>,
+    error: &StorageError,
+) -> bool {
+    let scanned = cache.info.scan_identity.map(|identity| identity.bucket_incarnation);
+    if scanned.is_none() && matches!(error, StorageError::BucketNotFound(_)) {
+        return true;
+    }
+    scanner_bucket_generation_is_retired(set, bucket, scanned.or(admitted)).await
+}
+
+/// Whether a finished walk lost only its cache save, to the deletion of its bucket.
+///
+/// Had the save landed first, the deletion would have removed it, so the walk's
+/// result stands either way. The deletion supersedes the cycle through the
+/// namespace activity it reports; a failed bucket would instead leave the cycle
+/// incomplete and repeat it at once.
+pub(crate) fn bucket_deletion_rejected_save(error: &StorageError, bucket_gone: bool) -> bool {
+    bucket_gone && matches!(error, StorageError::BucketNotFound(_))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScannerCycleDeferReason {
     ActivityBaselineUnavailable,

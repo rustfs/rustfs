@@ -1538,9 +1538,10 @@ pub struct ObjectOptions {
     /// Proves an upper layer holds the bucket lifecycle sentinel. A separate
     /// fence avoids recursively acquiring the read lock behind a queued writer.
     pub bucket_lifecycle_lock_fence: Option<NamespaceLockFence>,
-    /// Retains the actual lifecycle guard for an owned multipart commit. A
-    /// lock-loss fence alone does not keep a cancelled caller's lock alive. The
-    /// owner also retains the continuous incarnation-validation coverage.
+    /// Retains the actual lifecycle guard for an owned object or multipart
+    /// commit. A lock-loss fence alone does not keep a cancelled caller's lock
+    /// alive. The owner also retains the continuous incarnation-validation
+    /// coverage.
     pub bucket_lifecycle_lock_owner: Option<Arc<crate::store::BucketIncarnationFenceGuard>>,
     pub replication_request: bool,
     /// True when the inbound request carried the
