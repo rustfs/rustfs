@@ -26,7 +26,9 @@ services:
         TARGETPLATFORM: linux/amd64
     ports:
       - "9000:9000" # S3 API port
-      - "9001:9001" # Console port
+      - target: 9001
+        published: "9001"
+        host_ip: "${RUSTFS_MANAGEMENT_HOST_IP:-127.0.0.1}"
     environment:
       - RUSTFS_VOLUMES=/data/rustfs{0..3} # Define 4 storage volumes
       - RUSTFS_ADDRESS=0.0.0.0:9000
@@ -104,7 +106,9 @@ services:
       # Pure development environment
     ports:
       - "9010:9000" # S3 API port  
-      - "9011:9001" # Console port
+      - target: 9001
+        published: "9011"
+        host_ip: "${RUSTFS_MANAGEMENT_HOST_IP:-127.0.0.1}"
     environment:
       - RUSTFS_VOLUMES=/data/rustfs{0..3}
       - RUSTFS_ADDRESS=0.0.0.0:9000

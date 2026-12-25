@@ -143,10 +143,10 @@ mkdir -p data logs
 chown -R 10001:10001 data logs
 
 # Using latest version
-docker run -d -p 9000:9000 -p 9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:latest
+docker run -d -p 9000:9000 -p 127.0.0.1:9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:latest
 
 # Using specific version
-docker run -d -p 9000:9000 -p 9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:1.0.5
+docker run -d -p 9000:9000 -p 127.0.0.1:9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:1.0.5
 ```
 
 Official release images published with the current release pipeline are signed by digest with Cosign keyless signing and carry SLSA provenance and CycloneDX SBOM attestations. Verify the exact image digest from the release notes before deploying:
@@ -167,7 +167,7 @@ If you use [podman](https://github.com/containers/podman) instead of docker, you
 mkdir -p data logs
 
 # Run the container (podman will automatically set the folders ownership)
-podman run -d -p 9000:9000 -p 9001:9001 -v $(pwd)/data:/data:Z,U -v $(pwd)/logs:/logs:Z,U rustfs/rustfs:latest
+podman run -d -p 9000:9000 -p 127.0.0.1:9001:9001 -v $(pwd)/data:/data:Z,U -v $(pwd)/logs:/logs:Z,U rustfs/rustfs:latest
 ```
 
 If you enable TLS with a bind-mounted certificate directory, prepare that mount the same way:
@@ -182,6 +182,10 @@ You can also use Docker Compose. Using the `docker-compose-simple.yml` file in t
 ```bash
 docker compose -f docker-compose-simple.yml up -d
 ```
+
+The Compose examples publish S3 on the host and bind management to host loopback. With `docker-compose-simple.yml`, `RUSTFS_CONSOLE_PORT` sets the host management port while the container still listens on 9001. Set `RUSTFS_MANAGEMENT_HOST_IP` to an explicit private host address when a remote management client needs access. A proxy on a restricted container network can reach `rustfs:9001` without a host management port mapping. Use explicit port mappings with `docker run` and `podman run`; `-P` publishes the image's exposed ports automatically.
+
+Recreate the containers with `compose up -d` after changing a published address or port. To roll back, restore the previous image digest and Compose configuration, then recreate the containers with the existing data mounts.
 
 Before running Compose with host bind mounts:
 

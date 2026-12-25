@@ -24,7 +24,9 @@ services:
       - "no-new-privileges:true"
     ports:
       - "${RUSTFS_S3_PORT:-9000}:9000" # S3 API port
-      - "${RUSTFS_CONSOLE_PORT:-9001}:9001" # Console port
+      - target: 9001
+        published: "${RUSTFS_CONSOLE_PORT:-9001}"
+        host_ip: "${RUSTFS_MANAGEMENT_HOST_IP:-127.0.0.1}"
     environment:
       - RUSTFS_VOLUMES=/data
       - RUSTFS_ADDRESS=0.0.0.0:9000
