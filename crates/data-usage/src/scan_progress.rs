@@ -53,6 +53,10 @@ pub struct BucketScanProgressSource {
     pub blocker: Option<String>,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Response-only progress, deliberately separate from a bucket's total usage.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct BucketScanProgress {
@@ -68,6 +72,13 @@ pub struct BucketScanProgress {
     /// True only when every expected source completed and agrees.
     #[serde(default)]
     pub converged: bool,
+    /// Oldest scanner generation among the contributing sources. A completed
+    /// sample from an earlier generation does not complete a later scan cycle.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub scanner_epoch: u64,
+    /// Oldest scanner cycle among the contributing sources.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub scanner_cycle: u64,
     /// The dominant incomplete stage, or `unknown` when no writer reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<String>,
@@ -148,6 +159,10 @@ pub fn aggregate_bucket_scan_progress(
             _ => Some("multiple".to_owned()),
         }
     };
+    let (scanner_epoch, scanner_cycle) = selected
+        .values()
+        .map(|sample| (sample.scanner_epoch, sample.scanner_cycle))
+        .min()?;
     Some(BucketScanProgress {
         stage: if complete {
             BucketScanStage::Completed
@@ -165,6 +180,8 @@ pub fn aggregate_bucket_scan_progress(
         sources_total: u64::try_from(expected.len()).ok()?,
         partial: !complete,
         converged: complete,
+        scanner_epoch,
+        scanner_cycle,
         blocker,
     })
 }
@@ -227,6 +244,17 @@ mod tests {
         let done = aggregate_bucket_scan_progress([one, two], &[(0, 0), (0, 1)]).expect("completed");
         assert_eq!((done.objects, done.size, done.updated_at), (Some(14), Some(154), 1000));
         assert_eq!(done.stage, BucketScanStage::Completed);
+        assert_eq!((done.scanner_epoch, done.scanner_cycle), (3, 4));
+    }
+
+    #[test]
+    fn aggregate_progress_keeps_the_oldest_contributing_generation() {
+        let mut old = sample(0);
+        old.scanner_cycle = 3;
+        let current = sample(1);
+        let mixed = aggregate_bucket_scan_progress([old, current], &[(0, 0), (0, 1)]).expect("mixed progress");
+        assert_eq!((mixed.scanner_epoch, mixed.scanner_cycle), (3, 3));
+        assert_eq!(mixed.stage, BucketScanStage::Scanning);
     }
 
     #[test]
@@ -275,6 +303,7 @@ mod tests {
         assert!(!decoded.partial);
         assert!(!decoded.converged);
         assert_eq!(decoded.blocker, None);
+        assert_eq!((decoded.scanner_epoch, decoded.scanner_cycle), (0, 0));
     }
 
     #[test]

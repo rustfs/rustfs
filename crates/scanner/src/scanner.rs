@@ -1544,6 +1544,17 @@ pub async fn init_scanner_with_recovery(
     #[cfg(feature = "hotpath-alloc")]
     drop(hotpath::MeasurementGuardSync::new("cache_model.owned_copy", false, false));
 
+    if let Err(err) = refresh_scanner_runtime_config_from_global() {
+        warn!(
+            target: "rustfs::scanner",
+            event = EVENT_SCANNER_RUNTIME_CONFIG,
+            component = LOG_COMPONENT_SCANNER,
+            subsystem = LOG_SUBSYSTEM_RUNTIME,
+            state = "startup_apply_failed",
+            error = %err,
+            "Scanner runtime config apply failed at startup"
+        );
+    }
     if enabled {
         let runtime_guard = ScannerRuntimeGuard::new();
         if let Err(error) = run_scanner_usage_recovery_intents_for_startup(ctx.clone(), storeapi.clone()).await {

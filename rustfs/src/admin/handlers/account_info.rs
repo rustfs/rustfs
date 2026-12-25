@@ -560,6 +560,8 @@ mod tests {
                 sources_total: 2,
                 partial: true,
                 converged: false,
+                scanner_epoch: 0,
+                scanner_cycle: 0,
                 blocker: Some("runtime_budget".to_owned()),
             })),
             ..Default::default()
@@ -620,6 +622,8 @@ mod tests {
             sources_total: 2,
             partial: true,
             converged: false,
+            scanner_epoch: 0,
+            scanner_cycle: 0,
             blocker: Some("runtime_budget".to_owned()),
         };
         let (progress, initial_scan) = snapshot_bucket_scan_progress(Some(initial.clone()), false, Some(&observed));
@@ -699,6 +703,8 @@ mod tests {
             sources_total: 2,
             partial: true,
             converged: false,
+            scanner_epoch: 0,
+            scanner_cycle: 0,
             blocker: None,
         };
         let view = AdminUsageSnapshot {
@@ -774,6 +780,8 @@ mod tests {
             sources_total: 2,
             partial: true,
             converged: false,
+            scanner_epoch: 0,
+            scanner_cycle: 0,
             blocker: None,
         };
         let invalid_epoch = ObservedBucketUsage {
@@ -963,6 +971,8 @@ mod tests {
                 sources_total: 2,
                 partial: stage != BucketScanStage::Completed,
                 converged: stage == BucketScanStage::Completed,
+                scanner_epoch: 0,
+                scanner_cycle: 0,
                 blocker: (stage != BucketScanStage::Completed).then(|| "runtime_budget".to_owned()),
             };
             let expected = serde_json::to_value(&progress).expect("domain progress wire contract");

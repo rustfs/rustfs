@@ -1579,6 +1579,9 @@ pub struct ScannerNodeSample {
     pub last_attempt: Option<ScannerAttemptSample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<ScannerCheckpointSample>,
+    /// Scanner config keys managed by environment variables on this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_managed_config: Vec<String>,
 }
 
 /// Checkpoint progress and reuse counters reported by the current scanner coordinator.
@@ -1733,6 +1736,7 @@ mod tests {
         }))
         .expect("older peers omit checkpoint");
         assert!(legacy.checkpoint.is_none());
+        assert!(legacy.env_managed_config.is_empty());
 
         let checkpoint = ScannerCheckpointSample {
             resume_after: "bucket/prefix".to_owned(),
@@ -1751,11 +1755,13 @@ mod tests {
             epoch: Some(8),
             cycle: 40,
             checkpoint: Some(checkpoint.clone()),
+            env_managed_config: vec!["speed".to_owned(), "walkers_per_disk".to_owned()],
             ..Default::default()
         })
         .expect("checkpoint sample");
         let decoded = rmp_serde::from_slice::<ScannerNodeSample>(&encoded).expect("checkpoint round trip");
         assert_eq!(decoded.checkpoint, Some(checkpoint));
+        assert_eq!(decoded.env_managed_config, ["speed", "walkers_per_disk"]);
 
         #[derive(Deserialize)]
         struct LegacyScannerNodeSample {
@@ -1768,7 +1774,7 @@ mod tests {
             last_attempt: Option<ScannerAttemptSample>,
         }
         let legacy =
-            rmp_serde::from_slice::<LegacyScannerNodeSample>(&encoded).expect("older peers ignore the additive checkpoint field");
+            rmp_serde::from_slice::<LegacyScannerNodeSample>(&encoded).expect("older peers ignore additive scanner fields");
         assert_eq!((legacy.active, legacy.leader, legacy.cycle, legacy.epoch), (true, true, 40, Some(8)));
         assert!(legacy.started_at.is_none());
         assert_eq!(legacy.objects_scanned, 0);

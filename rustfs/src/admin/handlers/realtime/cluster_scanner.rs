@@ -64,10 +64,14 @@ pub(crate) struct Summary {
     pub(crate) last_success_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) checkpoint: Option<ScannerCheckpointSample>,
+    #[serde(skip)]
+    pub(crate) env_managed_config: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Current {
+    #[serde(skip)]
+    pub(crate) epoch: u64,
     pub(crate) cycle: u64,
     pub(crate) started_at: Timestamp,
     pub(crate) objects_scanned: u64,
@@ -76,6 +80,8 @@ pub(crate) struct Current {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct LastAttempt {
+    #[serde(skip)]
+    pub(crate) epoch: u64,
     pub(crate) cycle: u64,
     pub(crate) result: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +125,7 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
             return None;
         }
         Some(Current {
+            epoch,
             cycle: node.cycle,
             started_at,
             objects_scanned: node.objects_scanned,
@@ -135,6 +142,7 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
     let last_attempt = latest
         .filter(|a| covered && !tied && fence.is_some_and(|head| (a.epoch, a.cycle) <= head))
         .map(|a: &ScannerAttemptSample| LastAttempt {
+            epoch: a.epoch,
             cycle: a.cycle,
             result: a.result.clone(),
             partial_reason: a.partial_reason.clone(),
@@ -146,6 +154,12 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
     let checkpoint = (state != State::Unknown)
         .then(|| fenced_leader.and_then(|(_, node)| node.checkpoint.clone()))
         .flatten();
+    let mut env_managed_config: Vec<String> = samples
+        .iter()
+        .flat_map(|(_, node)| node.env_managed_config.iter().cloned())
+        .collect();
+    env_managed_config.sort_unstable();
+    env_managed_config.dedup();
     Summary {
         state,
         nodes_total: total,
@@ -156,6 +170,7 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
         last_attempt,
         last_success_at: durable.and_then(|record| record.last_success_at),
         checkpoint,
+        env_managed_config,
     }
 }
 
@@ -415,6 +430,22 @@ mod tests {
                 && json.get("leader").is_none()
                 && json.get("checkpoint").is_none()
         );
+    }
+
+    #[test]
+    fn cluster_scanner_unions_environment_managed_config_from_responded_nodes() {
+        let leader_sample = ScannerNodeSample {
+            env_managed_config: vec!["speed".into(), "delay".into()],
+            ..leader(40)
+        };
+        let follower = ScannerNodeSample {
+            env_managed_config: vec!["walkers_per_disk".into(), "speed".into()],
+            ..Default::default()
+        };
+        let status = with_fence(2, &[node("leader", leader_sample), node("follower", follower)]);
+        assert_eq!(status.env_managed_config, ["delay", "speed", "walkers_per_disk"]);
+        let json = serde_json::to_value(&status).expect("summary json");
+        assert!(json.get("env_managed_config").is_none());
     }
 
     #[test]

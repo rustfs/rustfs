@@ -57,7 +57,6 @@ const LOG_COMPONENT_SCANNER: &str = "scanner";
 #[cfg(test)]
 const LOG_SUBSYSTEM_RUNTIME: &str = "runtime";
 const LOG_SUBSYSTEM_RUNTIME_CONFIG: &str = "runtime_config";
-#[cfg(test)]
 const EVENT_SCANNER_RUNTIME_CONFIG: &str = "scanner_runtime_config";
 const EVENT_SCANNER_RUNTIME_CONFIG_PARSE: &str = "scanner_runtime_config_parse";
 
@@ -983,7 +982,26 @@ pub(crate) fn lookup_scanner_runtime_config(
     })
 }
 
+fn env_managed_config_keys() -> Vec<String> {
+    const KEYS: [(&str, &str); 9] = [
+        (SCANNER_SPEED, ENV_SCANNER_SPEED),
+        (SCANNER_DELAY, ENV_SCANNER_DELAY),
+        (SCANNER_MAX_WAIT, ENV_SCANNER_MAX_WAIT_SECS),
+        (SCANNER_CYCLE, ENV_SCANNER_CYCLE),
+        (SCANNER_MAX_CONCURRENT_SET_SCANS, ENV_SCANNER_MAX_CONCURRENT_SET_SCANS),
+        (SCANNER_MAX_CONCURRENT_DISK_SCANS, ENV_SCANNER_MAX_CONCURRENT_DISK_SCANS),
+        (SCANNER_WALKERS_PER_DISK, ENV_SCANNER_WALKERS_PER_DISK),
+        (SCANNER_DISK_IO_BUDGET_IOPS, ENV_SCANNER_DISK_IO_BUDGET_IOPS),
+        (SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC),
+    ];
+    KEYS.into_iter()
+        .filter(|(_, env_key)| rustfs_utils::get_env_opt_str(env_key).is_some())
+        .map(|(key, _)| key.to_owned())
+        .collect()
+}
+
 fn apply_resolved_runtime_config(config: Option<ScannerRuntimeConfig>) -> bool {
+    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_env_managed_config(env_managed_config_keys());
     let Ok(mut state) = SCANNER_RUNTIME_CONFIG.write() else {
         return false;
     };
@@ -1086,7 +1104,40 @@ pub(crate) fn current_scanner_runtime_config() -> ScannerRuntimeConfig {
         .unwrap_or_default()
 }
 
+fn scanner_runtime_config_applied() -> bool {
+    SCANNER_RUNTIME_CONFIG.read().map(|state| state.applied).unwrap_or(false)
+}
+
+/// Load the persisted scanner configuration even when the scanner is disabled
+/// at startup, so status and admin reads do not report process defaults.
+pub fn refresh_scanner_runtime_config_if_unapplied() {
+    if scanner_runtime_config_applied() {
+        return;
+    }
+    let Some(server_config) = current_server_config() else {
+        return;
+    };
+    match lookup_scanner_runtime_config(Some(&server_config)) {
+        Ok(resolved) => {
+            apply_resolved_runtime_config(Some(resolved));
+        }
+        Err(err) => {
+            apply_resolved_runtime_config(None);
+            warn!(
+                target: "rustfs::scanner",
+                event = EVENT_SCANNER_RUNTIME_CONFIG,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_RUNTIME_CONFIG,
+                state = "status_refresh_failed",
+                error = %err,
+                "Scanner runtime config refresh failed while reading status"
+            );
+        }
+    }
+}
+
 pub fn scanner_runtime_config_status() -> ScannerRuntimeConfigStatus {
+    refresh_scanner_runtime_config_if_unapplied();
     let config = current_scanner_runtime_config();
     ScannerRuntimeConfigStatus {
         speed: ScannerRuntimeConfigValue {

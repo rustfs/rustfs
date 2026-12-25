@@ -38,6 +38,8 @@ impl ObservedBucketUsage {
             sources_total: self.sources,
             partial: false,
             converged: true,
+            scanner_epoch: 0,
+            scanner_cycle: 0,
             blocker: None,
         })
     }

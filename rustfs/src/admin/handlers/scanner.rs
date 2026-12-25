@@ -44,8 +44,9 @@ use rustfs_config::server_config::Config as ServerConfig;
 use rustfs_config::{
     DEFAULT_DELIMITER, ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, ENV_SCANNER_DISK_IO_BUDGET_IOPS,
     ENV_SCANNER_MAX_CONCURRENT_DISK_SCANS, ENV_SCANNER_MAX_CONCURRENT_SET_SCANS, ENV_SCANNER_SPEED, ENV_SCANNER_WALKERS_PER_DISK,
-    MAX_ADMIN_REQUEST_BODY_SIZE, MAX_SCANNER_WALKERS_PER_DISK, SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, SCANNER_DISK_IO_BUDGET_IOPS,
-    SCANNER_MAX_CONCURRENT_DISK_SCANS, SCANNER_MAX_CONCURRENT_SET_SCANS, SCANNER_SPEED, SCANNER_SUB_SYS,
+    MAX_ADMIN_REQUEST_BODY_SIZE, MAX_SCANNER_WALKERS_PER_DISK, SCANNER_CYCLE, SCANNER_DELAY,
+    SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, SCANNER_DISK_IO_BUDGET_IOPS, SCANNER_MAX_CONCURRENT_DISK_SCANS,
+    SCANNER_MAX_CONCURRENT_SET_SCANS, SCANNER_MAX_WAIT, SCANNER_SPEED, SCANNER_START_DELAY, SCANNER_SUB_SYS,
     SCANNER_WALKERS_PER_DISK, ScannerSpeed,
 };
 use rustfs_credentials::Credentials;
@@ -383,6 +384,58 @@ struct ScannerBucketProgressLoad {
     estimated_total_objects: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ScannerProgressScope {
+    scanning: bool,
+    partial_idle: bool,
+    epoch: Option<u64>,
+    cycle: Option<u64>,
+}
+
+impl ScannerProgressScope {
+    fn from_summary(summary: &cluster_scanner::Summary) -> Self {
+        match summary.state {
+            cluster_scanner::State::Scanning => {
+                let current = summary.current.as_ref();
+                Self {
+                    scanning: true,
+                    partial_idle: false,
+                    epoch: current.map(|current| current.epoch),
+                    cycle: current.map(|current| current.cycle),
+                }
+            }
+            cluster_scanner::State::Idle => {
+                let resume_active = summary
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|checkpoint| !checkpoint.resume_after.is_empty());
+                if !resume_active {
+                    return Self::default();
+                }
+                let attempt = summary.last_attempt.as_ref().filter(|attempt| attempt.result == "partial");
+                Self {
+                    scanning: false,
+                    partial_idle: true,
+                    epoch: attempt.map(|attempt| attempt.epoch),
+                    cycle: attempt.map(|attempt| attempt.cycle),
+                }
+            }
+            cluster_scanner::State::Unknown => Self::default(),
+        }
+    }
+
+    fn matches(&self, sample: &BucketScanProgress) -> bool {
+        match (self.epoch, self.cycle) {
+            (Some(epoch), Some(cycle)) => sample.scanner_epoch == epoch && sample.scanner_cycle == cycle,
+            _ => false,
+        }
+    }
+
+    fn cycle_filtered(self) -> bool {
+        self.scanning || self.partial_idle
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ScannerConfigResponse {
     speed: ScannerRuntimeConfigValue<String>,
@@ -425,13 +478,29 @@ fn scanner_bucket_progress(
     names: &[String],
     progress: &HashMap<String, BucketScanProgress>,
     measured: &HashSet<&str>,
-    scanning: bool,
+    scope: ScannerProgressScope,
 ) -> ScannerBucketProgress {
     let mut completed: usize = 0;
     let mut active: usize = 0;
     for name in names {
-        match progress.get(name) {
-            Some(sample) if sample.stage != BucketScanStage::Completed && scanning => active += 1,
+        let sample = progress.get(name);
+        if scope.scanning {
+            if let Some(sample) = sample.filter(|sample| scope.matches(sample)) {
+                if sample.stage == BucketScanStage::Completed {
+                    completed += 1;
+                } else {
+                    active += 1;
+                }
+            }
+            continue;
+        }
+        if scope.partial_idle {
+            if sample.is_some_and(|sample| scope.matches(sample) && sample.stage == BucketScanStage::Completed) {
+                completed += 1;
+            }
+            continue;
+        }
+        match sample {
             Some(sample) if sample.stage == BucketScanStage::Completed => completed += 1,
             _ if measured.contains(name.as_str()) => completed += 1,
             _ => {}
@@ -446,12 +515,22 @@ fn scanner_bucket_progress(
     }
 }
 
-fn scanned_scanner_objects(names: &[String], progress: &HashMap<String, BucketScanProgress>, scanning: bool) -> Option<u64> {
+fn scanned_scanner_objects(
+    names: &[String],
+    progress: &HashMap<String, BucketScanProgress>,
+    scope: ScannerProgressScope,
+) -> Option<u64> {
     let mut total = Some(0_u64);
     for name in names {
         let count = progress
             .get(name)
-            .filter(|sample| scanning || sample.stage == BucketScanStage::Completed)
+            .filter(|sample| {
+                if scope.cycle_filtered() {
+                    scope.matches(sample)
+                } else {
+                    sample.stage == BucketScanStage::Completed
+                }
+            })
             .and_then(|sample| sample.objects)
             .unwrap_or(0);
         total = total.and_then(|sum| sum.checked_add(count));
@@ -471,16 +550,22 @@ fn estimated_scanner_total_objects(names: &[String], usage: &DataUsageInfo, meas
     total
 }
 
-async fn load_scanner_bucket_progress(store: Option<std::sync::Arc<ECStore>>, scanning: bool) -> ScannerBucketProgressLoad {
+async fn load_scanner_bucket_progress(
+    store: Option<std::sync::Arc<ECStore>>,
+    scope: ScannerProgressScope,
+) -> ScannerBucketProgressLoad {
     let Some(store) = store else {
         return ScannerBucketProgressLoad::default();
     };
-    tokio::time::timeout(SCANNER_PROGRESS_LOAD_TIMEOUT, load_scanner_bucket_progress_inner(store, scanning))
+    tokio::time::timeout(SCANNER_PROGRESS_LOAD_TIMEOUT, load_scanner_bucket_progress_inner(store, scope))
         .await
         .unwrap_or_default()
 }
 
-async fn load_scanner_bucket_progress_inner(store: std::sync::Arc<ECStore>, scanning: bool) -> ScannerBucketProgressLoad {
+async fn load_scanner_bucket_progress_inner(
+    store: std::sync::Arc<ECStore>,
+    scope: ScannerProgressScope,
+) -> ScannerBucketProgressLoad {
     let options = BucketOptions {
         cached: true,
         no_metadata: true,
@@ -520,8 +605,8 @@ async fn load_scanner_bucket_progress_inner(store: std::sync::Arc<ECStore>, scan
             estimated_total_objects,
         };
     };
-    let buckets = Some(scanner_bucket_progress(&names, &progress, &measured, scanning));
-    let scanned_objects = scanned_scanner_objects(&names, &progress, scanning);
+    let buckets = Some(scanner_bucket_progress(&names, &progress, &measured, scope));
+    let scanned_objects = scanned_scanner_objects(&names, &progress, scope);
     ScannerBucketProgressLoad {
         buckets,
         scanned_objects,
@@ -598,11 +683,14 @@ fn scanner_progress_response(
     summary: &cluster_scanner::Summary,
     loaded: ScannerBucketProgressLoad,
 ) -> ScannerProgressResponse {
+    let scope = ScannerProgressScope::from_summary(summary);
     let current = summary.current.as_ref();
     let leader_scanned = current.map(|current| current.objects_scanned).unwrap_or(0);
     let scanned = match summary.state {
         cluster_scanner::State::Scanning => Some(loaded.scanned_objects.unwrap_or(0).max(leader_scanned)),
-        cluster_scanner::State::Idle if loaded.buckets.is_some() && loaded.estimated_total_objects.is_some() => {
+        cluster_scanner::State::Idle
+            if !scope.partial_idle && loaded.buckets.is_some() && loaded.estimated_total_objects.is_some() =>
+        {
             loaded.estimated_total_objects
         }
         _ => loaded
@@ -739,10 +827,12 @@ fn scanner_config_source(status: &ScannerRuntimeConfigStatus, key: &str) -> Opti
 fn ensure_scanner_config_writable_with_status(
     status: &ScannerRuntimeConfigStatus,
     entries: &[ScannerConfigEntry],
+    cluster_env_managed: &[String],
 ) -> S3Result<()> {
     for entry in entries {
         if scanner_config_source(status, entry.key) == Some(ScannerRuntimeConfigSource::Env)
             || rustfs_utils::get_env_opt_str(entry.env_key).is_some()
+            || cluster_env_managed.iter().any(|key| key == entry.key)
         {
             return Err(s3_error!(
                 InvalidRequest,
@@ -758,6 +848,11 @@ fn ensure_scanner_config_writable_with_status(
 fn set_scanner_config_entries(config: &mut ServerConfig, entries: &[ScannerConfigEntry]) {
     let scanner = config.0.entry(SCANNER_SUB_SYS.to_owned()).or_default();
     let target = scanner.entry(DEFAULT_DELIMITER.to_owned()).or_default();
+    if entries.iter().any(|entry| entry.key == SCANNER_SPEED) {
+        for key in [SCANNER_DELAY, SCANNER_MAX_WAIT, SCANNER_CYCLE, SCANNER_START_DELAY] {
+            target.remove(key);
+        }
+    }
     for entry in entries {
         target.insert(entry.key.to_owned(), entry.value.clone());
     }
@@ -1272,7 +1367,8 @@ impl Operation for ScannerProgressHandler {
         let context = app_context_from_envelope(req.envelope());
         let store = object_store_from_envelope(req.envelope());
         let summary = cluster_scanner::read(context).await;
-        let loaded = load_scanner_bucket_progress(store, summary.state == cluster_scanner::State::Scanning).await;
+        let scope = ScannerProgressScope::from_summary(&summary);
+        let loaded = load_scanner_bucket_progress(store, scope).await;
         let response = scanner_progress_response(scanner_enabled_from_env(), &summary, loaded);
         let body = serde_json::to_vec(&response).map_err(|err| {
             S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner progress: {err}"))
@@ -1356,9 +1452,18 @@ impl Operation for ScannerConfigUpdateHandler {
             S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid scanner config request body: {err}"))
         })?;
         let entries = parse_scanner_config_update(request)?;
-        ensure_scanner_config_writable_with_status(&rustfs_scanner::scanner_runtime_config_status(), &entries)?;
+        let status = rustfs_scanner::scanner_runtime_config_status();
+        ensure_scanner_config_writable_with_status(&status, &entries, &[])?;
         let context =
             app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(InternalError, "storage layer not initialized"))?;
+        let summary = cluster_scanner::read(Some(context.clone())).await;
+        if summary.nodes_total > 0 && summary.nodes_responded < summary.nodes_total {
+            return Err(s3_error!(
+                ServiceUnavailable,
+                "scanner config update requires responses from every node to verify environment-managed settings"
+            ));
+        }
+        ensure_scanner_config_writable_with_status(&status, &entries, &summary.env_managed_config)?;
         let slot = req.envelope().server_context().cloned();
         supervise_admin_mutation("scanner config update", async move {
             crate::pool_reload::wait_or_fence_s3_write_during_cutover(slot.as_ref())
@@ -2189,6 +2294,7 @@ mod tests {
             last_attempt: None,
             last_success_at: None,
             checkpoint: None,
+            env_managed_config: Vec::new(),
         }
     }
 
@@ -2198,6 +2304,7 @@ mod tests {
         progress_summary(
             cluster_scanner::State::Scanning,
             Some(cluster_scanner::Current {
+                epoch: 9,
                 cycle: 7,
                 started_at,
                 objects_scanned,
@@ -2205,6 +2312,15 @@ mod tests {
             }),
             sampled_at,
         )
+    }
+
+    fn scanning_scope(epoch: u64, cycle: u64) -> ScannerProgressScope {
+        ScannerProgressScope {
+            scanning: true,
+            partial_idle: false,
+            epoch: Some(epoch),
+            cycle: Some(cycle),
+        }
     }
 
     #[test]
@@ -2228,6 +2344,8 @@ mod tests {
                     sources_total: 2,
                     partial: true,
                     converged: false,
+                    scanner_epoch: 9,
+                    scanner_cycle: 7,
                     blocker: None,
                 },
             ),
@@ -2242,15 +2360,164 @@ mod tests {
                     sources_total: 2,
                     partial: false,
                     converged: true,
+                    scanner_epoch: 9,
+                    scanner_cycle: 7,
                     blocker: None,
                 },
             ),
         ]);
         let measured = HashSet::from(["done", "idle"]);
-        let summary = scanner_bucket_progress(&names, &progress, &measured, true);
-        let idle = scanner_bucket_progress(&names, &progress, &measured, false);
+        let summary = scanner_bucket_progress(&names, &progress, &measured, scanning_scope(9, 7));
+        let idle = scanner_bucket_progress(&names, &progress, &measured, ScannerProgressScope::default());
         assert_eq!((idle.total, idle.completed, idle.active, idle.remaining), (5, 3, 0, 2));
-        assert_eq!((summary.total, summary.completed, summary.active, summary.remaining), (5, 3, 1, 1));
+        assert_eq!((summary.total, summary.completed, summary.active, summary.remaining), (5, 1, 1, 3));
+    }
+
+    #[test]
+    fn scanner_progress_active_rescan_does_not_count_stale_or_unvisited_buckets_completed() {
+        let names = vec![
+            "stale-complete".to_owned(),
+            "current-complete".to_owned(),
+            "active".to_owned(),
+            "unvisited".to_owned(),
+        ];
+        let progress = HashMap::from([
+            (
+                "stale-complete".to_owned(),
+                BucketScanProgress {
+                    stage: BucketScanStage::Completed,
+                    updated_at: 1,
+                    objects: Some(90),
+                    size: Some(900),
+                    sources_observed: 1,
+                    sources_total: 1,
+                    partial: false,
+                    converged: true,
+                    scanner_epoch: 9,
+                    scanner_cycle: 6,
+                    blocker: None,
+                },
+            ),
+            (
+                "current-complete".to_owned(),
+                BucketScanProgress {
+                    stage: BucketScanStage::Completed,
+                    updated_at: 2,
+                    objects: Some(20),
+                    size: Some(200),
+                    sources_observed: 1,
+                    sources_total: 1,
+                    partial: false,
+                    converged: true,
+                    scanner_epoch: 9,
+                    scanner_cycle: 7,
+                    blocker: None,
+                },
+            ),
+            (
+                "active".to_owned(),
+                BucketScanProgress {
+                    stage: BucketScanStage::Scanning,
+                    updated_at: 3,
+                    objects: Some(5),
+                    size: Some(50),
+                    sources_observed: 1,
+                    sources_total: 2,
+                    partial: true,
+                    converged: false,
+                    scanner_epoch: 9,
+                    scanner_cycle: 7,
+                    blocker: None,
+                },
+            ),
+        ]);
+        let measured = HashSet::from(["stale-complete", "current-complete", "active", "unvisited"]);
+        let scope = scanning_scope(9, 7);
+        let buckets = scanner_bucket_progress(&names, &progress, &measured, scope);
+        assert_eq!(
+            (buckets.total, buckets.completed, buckets.active, buckets.remaining),
+            (4, 1, 1, 2),
+            "a re-scan starts from only the buckets completed in its current cycle"
+        );
+        assert_eq!(
+            scanned_scanner_objects(&names, &progress, scope),
+            Some(25),
+            "stale and unvisited bucket baselines are not scanned objects for this cycle"
+        );
+    }
+
+    #[test]
+    fn scanner_progress_idle_partial_cycle_keeps_unfinished_buckets_remaining() {
+        let sampled_at = jiff::Timestamp::constant(1_700_000_100, 0);
+        let mut idle = progress_summary(cluster_scanner::State::Idle, None, sampled_at);
+        idle.last_attempt = Some(cluster_scanner::LastAttempt {
+            epoch: 9,
+            cycle: 7,
+            result: "partial".to_owned(),
+            partial_reason: Some("runtime".to_owned()),
+            duration_seconds: 60.0,
+        });
+        idle.checkpoint = Some(rustfs_madmin::metrics::ScannerCheckpointSample {
+            resume_after: "bucket-b/prefix".to_owned(),
+            reason: "runtime".to_owned(),
+            last_event: "saved".to_owned(),
+            ..Default::default()
+        });
+        let names = vec!["done".to_owned(), "old".to_owned(), "pending".to_owned()];
+        let progress = HashMap::from([
+            (
+                "done".to_owned(),
+                BucketScanProgress {
+                    stage: BucketScanStage::Completed,
+                    updated_at: 1,
+                    objects: Some(40),
+                    size: Some(400),
+                    sources_observed: 1,
+                    sources_total: 1,
+                    partial: false,
+                    converged: true,
+                    scanner_epoch: 9,
+                    scanner_cycle: 7,
+                    blocker: None,
+                },
+            ),
+            (
+                "old".to_owned(),
+                BucketScanProgress {
+                    stage: BucketScanStage::Completed,
+                    updated_at: 1,
+                    objects: Some(60),
+                    size: Some(600),
+                    sources_observed: 1,
+                    sources_total: 1,
+                    partial: false,
+                    converged: true,
+                    scanner_epoch: 9,
+                    scanner_cycle: 6,
+                    blocker: None,
+                },
+            ),
+        ]);
+        let measured = HashSet::from(["done", "old", "pending"]);
+        let scope = ScannerProgressScope::from_summary(&idle);
+        assert!(scope.partial_idle);
+        let buckets = scanner_bucket_progress(&names, &progress, &measured, scope);
+        assert_eq!((buckets.completed, buckets.active, buckets.remaining), (1, 0, 2));
+        let scanned = scanned_scanner_objects(&names, &progress, scope);
+        assert_eq!(scanned, Some(40));
+        let response = scanner_progress_response(
+            true,
+            &idle,
+            ScannerBucketProgressLoad {
+                buckets: Some(buckets),
+                scanned_objects: scanned,
+                estimated_total_objects: Some(100),
+            },
+        );
+        assert_eq!(response.objects.scanned, Some(40));
+        assert_eq!(response.objects.estimated_remaining, Some(60));
+        let buckets = response.buckets.expect("buckets");
+        assert_eq!((buckets.completed, buckets.remaining), (1, 2));
     }
 
     #[test]
@@ -2289,6 +2556,8 @@ mod tests {
             sources_total: 2,
             partial: stage != BucketScanStage::Completed,
             converged: stage == BucketScanStage::Completed,
+            scanner_epoch: 9,
+            scanner_cycle: 7,
             blocker: None,
         }
     }
@@ -2300,13 +2569,13 @@ mod tests {
             ("done".to_owned(), bucket_progress(BucketScanStage::Completed, Some(100))),
             ("active".to_owned(), bucket_progress(BucketScanStage::Scanning, Some(40))),
         ]);
-        assert_eq!(scanned_scanner_objects(&names, &progress, true), Some(140));
-        assert_eq!(scanned_scanner_objects(&names, &progress, false), Some(100));
+        assert_eq!(scanned_scanner_objects(&names, &progress, scanning_scope(9, 7)), Some(140));
+        assert_eq!(scanned_scanner_objects(&names, &progress, ScannerProgressScope::default()), Some(100));
         let overflowing = HashMap::from([
             ("done".to_owned(), bucket_progress(BucketScanStage::Completed, Some(u64::MAX))),
             ("active".to_owned(), bucket_progress(BucketScanStage::Scanning, Some(1))),
         ]);
-        assert_eq!(scanned_scanner_objects(&names, &overflowing, true), None);
+        assert_eq!(scanned_scanner_objects(&names, &overflowing, scanning_scope(9, 7)), None);
     }
 
     #[test]
@@ -2666,7 +2935,8 @@ mod tests {
         let entries = parse_scanner_config_update(update_request_with_speed()).expect("valid speed update");
         let mut status = rustfs_scanner::scanner_runtime_config_status();
         status.speed.source = ScannerRuntimeConfigSource::Env;
-        let error = ensure_scanner_config_writable_with_status(&status, &entries).expect_err("env source must reject update");
+        let error =
+            ensure_scanner_config_writable_with_status(&status, &entries, &[]).expect_err("env source must reject update");
         assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
         assert!(
             error
@@ -2674,7 +2944,66 @@ mod tests {
                 .is_some_and(|message| message.contains("RUSTFS_SCANNER_SPEED"))
         );
         status.speed.source = ScannerRuntimeConfigSource::Config;
-        ensure_scanner_config_writable_with_status(&status, &entries).expect("config source is writable");
+        let error = ensure_scanner_config_writable_with_status(&status, &entries, &["speed".to_owned()])
+            .expect_err("a peer environment override must reject the update");
+        assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+        assert!(
+            error
+                .message()
+                .is_some_and(|message| message.contains("RUSTFS_SCANNER_SPEED"))
+        );
+        ensure_scanner_config_writable_with_status(&status, &entries, &["walkers_per_disk".to_owned()])
+            .expect("unrelated cluster environment overrides do not lock this field");
+    }
+
+    #[test]
+    fn scanner_config_speed_update_clears_hidden_pacing_overrides() {
+        let entries = parse_scanner_config_update(update_request_with_speed()).expect("valid speed update");
+        let mut config = ServerConfig::new();
+        let target = config
+            .0
+            .entry(SCANNER_SUB_SYS.to_owned())
+            .or_default()
+            .entry(DEFAULT_DELIMITER.to_owned())
+            .or_default();
+        for (key, value) in [
+            (SCANNER_DELAY, "9"),
+            (SCANNER_MAX_WAIT, "30"),
+            (SCANNER_CYCLE, "600"),
+            (SCANNER_START_DELAY, "10"),
+            (SCANNER_MAX_CONCURRENT_SET_SCANS, "2"),
+        ] {
+            target.insert(key.to_owned(), value.to_owned());
+        }
+        set_scanner_config_entries(&mut config, &entries);
+        let kvs = config.get_value(SCANNER_SUB_SYS, DEFAULT_DELIMITER).expect("scanner target");
+        assert_eq!(kvs.lookup(SCANNER_SPEED), Some("fast".to_owned()));
+        assert_eq!(kvs.lookup(SCANNER_DELAY), None);
+        assert_eq!(kvs.lookup(SCANNER_MAX_WAIT), None);
+        assert_eq!(kvs.lookup(SCANNER_CYCLE), None);
+        assert_eq!(kvs.lookup(SCANNER_START_DELAY), None);
+        assert_eq!(kvs.lookup(SCANNER_MAX_CONCURRENT_SET_SCANS), Some("2".to_owned()));
+    }
+
+    #[test]
+    fn scanner_config_unrelated_update_keeps_pacing_overrides() {
+        let entries = vec![ScannerConfigEntry {
+            key: SCANNER_WALKERS_PER_DISK,
+            env_key: ENV_SCANNER_WALKERS_PER_DISK,
+            value: "3".to_owned(),
+        }];
+        let mut config = ServerConfig::new();
+        config
+            .0
+            .entry(SCANNER_SUB_SYS.to_owned())
+            .or_default()
+            .entry(DEFAULT_DELIMITER.to_owned())
+            .or_default()
+            .insert(SCANNER_DELAY.to_owned(), "9".to_owned());
+        set_scanner_config_entries(&mut config, &entries);
+        let kvs = config.get_value(SCANNER_SUB_SYS, DEFAULT_DELIMITER).expect("scanner target");
+        assert_eq!(kvs.lookup(SCANNER_DELAY), Some("9".to_owned()));
+        assert_eq!(kvs.lookup(SCANNER_WALKERS_PER_DISK), Some("3".to_owned()));
     }
 
     #[test]
@@ -2688,10 +3017,179 @@ mod tests {
                 env_key: TEST_ENV_KEY,
                 value: "2".to_owned(),
             }];
-            let error = ensure_scanner_config_writable_with_status(&status, &entries)
+            let error = ensure_scanner_config_writable_with_status(&status, &entries, &[])
                 .expect_err("raw environment presence must still lock the field");
             assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
             assert!(error.message().is_some_and(|message| message.contains(TEST_ENV_KEY)));
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn scanner_config_handlers_enforce_iam_and_report_update_capability() {
+        crate::app::gating_test_env::run_large_stack_test("scanner-config-handler-authz", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+            struct RestoreAppContext(Option<Arc<AppContext>>);
+            impl Drop for RestoreAppContext {
+                fn drop(&mut self) {
+                    if let Some(previous) = self.0.take() {
+                        publish_test_app_context(previous);
+                    }
+                }
+            }
+
+            let _restore = RestoreAppContext(crate::runtime_sources::current_app_context());
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let secret = "scanner-config-secret-1234";
+
+            for (user, policy_name, document) in [
+                (
+                    "scanner-config-non-admin",
+                    "scanner-s3-only",
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::example"]}]}"#.as_slice(),
+                ),
+                (
+                    "scanner-config-server-info",
+                    "scanner-server-info",
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ServerInfo"]}]}"#.as_slice(),
+                ),
+                (
+                    "scanner-config-only",
+                    "scanner-config-update",
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ConfigUpdate"]}]}"#.as_slice(),
+                ),
+                (
+                    "scanner-config-admin",
+                    "scanner-server-info-config-update",
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ServerInfo","admin:ConfigUpdate"]}]}"#.as_slice(),
+                ),
+            ] {
+                iam.create_user(
+                    user,
+                    &AddOrUpdateUserReq {
+                        secret_key: secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("create test user");
+                iam.set_policy(policy_name, Policy::parse_config(document).expect("parse policy"))
+                    .await
+                    .expect("save policy");
+                iam.policy_db_set(user, UserType::Reg, false, policy_name)
+                    .await
+                    .expect("attach policy");
+            }
+
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "scanner-config-root".to_owned(),
+                secret_key: "scanner-config-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            for denied_user in ["scanner-config-non-admin", "scanner-config-only"] {
+                let req = TestRequest::new(Method::GET, "/rustfs/admin/v3/scanner/config")
+                    .credentials(denied_user, secret, None)
+                    .body(Body::from(String::new()))
+                    .build();
+                let err = ScannerConfigHandler {}
+                    .call(req, Params::default())
+                    .await
+                    .expect_err("GET config requires admin:ServerInfo");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            }
+
+            for (user, expected_can_update) in [("scanner-config-server-info", false), ("scanner-config-admin", true)] {
+                let req = TestRequest::new(Method::GET, "/rustfs/admin/v3/scanner/config")
+                    .credentials(user, secret, None)
+                    .body(Body::from(String::new()))
+                    .build();
+                let response = ScannerConfigHandler {}
+                    .call(req, Params::default())
+                    .await
+                    .expect("GET config allowed");
+                let (_, _, mut body) = response.into_parts();
+                let bytes = body.store_all_limited(4096).await.expect("config body");
+                let json: serde_json::Value = serde_json::from_slice(&bytes).expect("config json");
+                assert_eq!(json["can_update"], expected_can_update, "{user}");
+            }
+
+            for denied_user in ["scanner-config-non-admin", "scanner-config-server-info"] {
+                let req = TestRequest::new(Method::PUT, "/rustfs/admin/v3/scanner/config")
+                    .credentials(denied_user, secret, None)
+                    .body(Body::from(r#"{"speed":"fast"}"#))
+                    .build();
+                let err = ScannerConfigUpdateHandler {}
+                    .call(req, Params::default())
+                    .await
+                    .expect_err("PUT config requires admin:ConfigUpdate");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            }
+
+            let unknown_caller = TestRequest::new(Method::GET, "/rustfs/admin/v3/scanner/config")
+                .credentials("scanner-config-unknown", secret, None)
+                .body(Body::from(String::new()))
+                .build();
+            let err = ScannerConfigHandler {}
+                .call(unknown_caller, Params::default())
+                .await
+                .expect_err("authentication failures must not be rewritten as AccessDenied");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidAccessKeyId);
+
+            for body in [String::new(), "{".to_owned()] {
+                let req = TestRequest::new(Method::PUT, "/rustfs/admin/v3/scanner/config")
+                    .credentials("scanner-config-admin", secret, None)
+                    .body(Body::from(body))
+                    .build();
+                let err = ScannerConfigUpdateHandler {}
+                    .call(req, Params::default())
+                    .await
+                    .expect_err("malformed config update must be rejected");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            }
+
+            let progress = TestRequest::new(Method::GET, "/rustfs/admin/v3/scanner/progress")
+                .credentials("scanner-config-non-admin", secret, None)
+                .body(Body::from(String::new()))
+                .build();
+            let err = ScannerProgressHandler {}
+                .call(progress, Params::default())
+                .await
+                .expect_err("progress requires admin:ServerInfo");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
         });
     }
 }
