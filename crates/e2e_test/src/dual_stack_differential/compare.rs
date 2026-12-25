@@ -348,11 +348,35 @@ pub(crate) fn partition_differences(
         .iter()
         .map(|diff| accepted_changes.iter().find(|rule| rule.matches(diff)))
         .collect();
-    let unruled_cases: BTreeSet<(&str, &str)> = raw
+    let mut unruled_cases: BTreeSet<(&str, &str)> = raw
         .iter()
         .zip(&matched)
         .filter_map(|(diff, rule)| rule.is_none().then_some((diff.op.as_str(), diff.case.as_str())))
         .collect();
+    let mut ruled_fields: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for rule in accepted_changes {
+        ruled_fields.entry((rule.op, rule.case)).or_default().insert(rule.field);
+    }
+    let mut matched_fields: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for (diff, rule) in raw.iter().zip(&matched) {
+        if rule.is_some() {
+            matched_fields
+                .entry((diff.op.as_str(), diff.case.as_str()))
+                .or_default()
+                .insert(diff.field.as_str());
+        }
+    }
+    for ((op, case), fields) in &ruled_fields {
+        if fields.len() <= 1 {
+            continue;
+        }
+        let complete = matched_fields
+            .get(&(*op, *case))
+            .is_some_and(|matched| fields.is_subset(matched));
+        if !complete {
+            unruled_cases.insert((*op, *case));
+        }
+    }
     let rulings: Vec<Option<&'static str>> = raw
         .iter()
         .zip(&matched)
@@ -1038,6 +1062,40 @@ mod tests {
                 b: "MalformedPolicy".into(),
             }]
         );
+    }
+
+    #[test]
+    fn accepted_reference_change_requires_every_ruled_field_for_a_multi_field_case() {
+        let reference = Observation::new("GetObjectLegalHold", "absent-key", 500, Some("InternalError".into()), []);
+        let complete = Observation::new("GetObjectLegalHold", "absent-key", 404, Some("NoSuchKey".into()), []);
+        let (unruled, accepted) = partition_differences(
+            compare(std::slice::from_ref(&reference), std::slice::from_ref(&complete)),
+            ComparisonMode::Reference,
+            ACCEPTED_REFERENCE_CHANGES,
+        );
+        assert!(unruled.is_empty(), "the complete ruled change is accepted: {unruled:?}");
+        assert_eq!(accepted.len(), 2, "both ruled fields are reported as accepted");
+
+        for (label, candidate, expected_unruled) in [
+            (
+                "status rolled back to 404 while error_code stayed at the reference value",
+                Observation::new("GetObjectLegalHold", "absent-key", 404, Some("InternalError".into()), []),
+                "status",
+            ),
+            (
+                "error_code rolled back to NoSuchKey while status stayed at the reference value",
+                Observation::new("GetObjectLegalHold", "absent-key", 500, Some("NoSuchKey".into()), []),
+                "error_code",
+            ),
+        ] {
+            let (unruled, accepted) = partition_differences(
+                compare(std::slice::from_ref(&reference), std::slice::from_ref(&candidate)),
+                ComparisonMode::Reference,
+                ACCEPTED_REFERENCE_CHANGES,
+            );
+            assert!(accepted.is_empty(), "`{label}` must not be accepted: {accepted:?}");
+            assert_eq!(fields(&unruled), [expected_unruled], "`{label}` must preserve the unruled difference");
+        }
     }
 
     #[test]
