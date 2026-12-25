@@ -19,8 +19,11 @@ fi
 dropin_dir=/etc/systemd/system/rustfs.service.d
 dropin_file=$dropin_dir/10-rustfs-package-paths.conf
 dropin_marker='# Managed by rustfs package postinst for existing configuration paths.'
+input_snapshot=
+filtered_paths_file=
+path_check_cache=
 cleanup_path_temp() {
-    if [ -n "${input_snapshot:-}" ]; then rm -f "$input_snapshot"; fi
+    if [ -n "${input_snapshot:-}" ]; then rm -rf "$input_snapshot"; fi
     if [ -n "${filtered_paths_file:-}" ]; then rm -rf "$filtered_paths_file"; fi
     if [ -n "${path_check_cache:-}" ]; then rm -rf "$path_check_cache"; fi
     input_snapshot=
@@ -75,8 +78,11 @@ path_has_symlink_component() {
 if [ -f /etc/default/rustfs ] && [ ! -L /etc/default/rustfs ]; then
 parse_failed=0
 configured_paths=
-if input_snapshot=$(mktemp "${TMPDIR:-/tmp}/rustfs-input.XXXXXX" 2>/dev/null); then
-    if ! head -c 1048577 /etc/default/rustfs > "$input_snapshot"; then
+if input_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-input.XXXXXX" 2>/dev/null); then
+    # POSIX sh only reports the last pipeline status. Check each input stage
+    # before allowing awk to publish any part of the configuration.
+    if ! head -c 1048577 /etc/default/rustfs > "$input_snapshot/raw" ||
+        ! LC_ALL=C tr '\000' '\037' < "$input_snapshot/raw" > "$input_snapshot/text"; then
         parse_failed=1
     fi
 else
@@ -84,7 +90,7 @@ else
     parse_failed=1
 fi
 if [ "$parse_failed" -eq 0 ]; then
-configured_paths=$(LC_ALL=C tr '\000' '\037' < "$input_snapshot" | awk '
+configured_paths=$(awk '
 BEGIN {
     MAX_PATHS = 10000
     MAX_RANGES = 8
@@ -553,18 +559,15 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
     pending = ""
 }
 END {
-    if (parse_fatal) exit 2
-    if (pending != "" && quote == "") {
+    if (parse_fatal || quote != "") exit 2
+    if (pending != "") {
         process_line(pending)
         if (parse_fatal) exit 2
     }
 }
-') || parse_failed=1
+' < "$input_snapshot/text") || parse_failed=1
 fi
-if [ -n "$input_snapshot" ]; then
-    rm -f "$input_snapshot"
-    input_snapshot=
-fi
+cleanup_path_temp
 if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
     if ! configured_paths=$(printf '%s\n' "$configured_paths" | LC_ALL=C sort -u); then
         echo "warning: failed to sort /etc/default/rustfs paths; keeping existing systemd path drop-in" >&2

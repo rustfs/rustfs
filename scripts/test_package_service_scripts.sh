@@ -567,6 +567,27 @@ SCRIPT
 PATH="${test_tmp}/fail-head-bin:${PATH}" run_script after-install configure 1.0.1
 [[ "$(cat "$dropin_file")" == "$driven_before" ]]
 
+# A failed NUL translation or an incomplete assignment must not publish partial paths.
+cat > "${test_tmp}/fail-bin/tr" <<'SCRIPT'
+#!/bin/sh
+printf 'RUSTFS_OBS_LOG_DIRECTORY=/srv/partial\n'
+exit 1
+SCRIPT
+/bin/chmod +x "${test_tmp}/fail-bin/tr"
+rm -f "${test_tmp}/fail-bin/awk"
+printf 'RUSTFS_VOLUMES=/srv/volume\n' > "${test_tmp}/etc/default/rustfs"
+PATH="${test_tmp}/fail-bin:${PATH}" run_script after-install configure 1.0.1
+if [[ "$(cat "$dropin_file")" != "$driven_before" ]]; then
+  echo "FAIL: failed input translation replaced the live drop-in" >&2
+  exit 1
+fi
+printf 'RUSTFS_TARGET_STORE_DIR="/srv/unfinished\n' >> "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+if [[ "$(cat "$dropin_file")" != "$driven_before" ]]; then
+  echo "FAIL: incomplete assignment replaced the live drop-in" >&2
+  exit 1
+fi
+
 # Backslash and double-quote characters cannot reach ReadWritePaths quoting.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
 RUSTFS_TARGET_STORE_DIR='/srv/bad"path'
