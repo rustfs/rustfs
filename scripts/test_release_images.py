@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise real OCI builders and promotion with explicit non-product fixtures."""
 import importlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -61,6 +62,19 @@ func main() {
             run(["docker", "buildx", "build", "--platform", "linux/amd64,linux/arm64", "--provenance=false",
                  "--build-arg", "BINARY_SOURCE=supplied", "--build-arg", "RELEASE=1.2.3", "-f", str(root / dockerfile),
                  "--output", f"type=oci,dest={archive}", str(root)], check=True, timeout=1800)
+            for docker_arch in ("amd64", "arm64"):
+                with self.subTest(docker_arch=docker_arch):
+                    image_config = json.loads(c.command([
+                        "skopeo", "inspect", "--config", "--override-os", "linux",
+                        "--override-arch", docker_arch, f"oci-archive:{archive}",
+                    ]))
+                    self.assertEqual(image_config["architecture"], docker_arch)
+                    config = image_config["config"]
+                    self.assertEqual(set(config["ExposedPorts"]), {"9000/tcp"})
+                    environment = dict(setting.split("=", 1) for setting in config["Env"])
+                    self.assertEqual(environment["RUSTFS_ADDRESS"], ":9000")
+                    self.assertEqual(environment["RUSTFS_CONSOLE_ADDRESS"], ":9001")
+                    self.assertEqual(environment["RUSTFS_ADMIN_LEGACY_ON_S3"], "false")
             c.write_json(output / f"image-{variant}-inputs.json", {"inputs_sha256": c.digest(value), "binaries": binaries})
             deliver.image_smoke(value, variant, output)
             with self.assertRaisesRegex(ValueError, "wrong version"):

@@ -183,7 +183,9 @@ You can also use Docker Compose. Using the `docker-compose-simple.yml` file in t
 docker compose -f docker-compose-simple.yml up -d
 ```
 
-The Compose examples publish S3 on the host and bind management to host loopback. With `docker-compose-simple.yml`, `RUSTFS_CONSOLE_PORT` sets the host management port while the container still listens on 9001. Set `RUSTFS_MANAGEMENT_HOST_IP` to an explicit private host address when a remote management client needs access. A proxy on a restricted container network can reach `rustfs:9001` without a host management port mapping. Use explicit port mappings with `docker run` and `podman run`; `-P` publishes the image's exposed ports automatically.
+The Compose examples publish S3 on the host and bind management to host loopback. With `docker-compose-simple.yml`, `RUSTFS_CONSOLE_PORT` sets the host management port while the container still listens on 9001. Set `RUSTFS_MANAGEMENT_HOST_IP` to an explicit private host address when a remote management client needs access. A proxy on a restricted container network can reach `rustfs:9001` without a host management port mapping.
+
+Release and source development images advertise only the S3 port for automatic publication (`-P`). Publish management explicitly with `-p 127.0.0.1:9001:9001` when the host needs access. `RUSTFS_CONSOLE_ENABLE=false` disables the web UI while preserving the management listener. With host networking, set `RUSTFS_CONSOLE_ADDRESS` to a loopback or private host address because the container binds directly on the host network. Limit access to port 9001 on shared container or Pod networks.
 
 Recreate the containers with `compose up -d` after changing a published address or port. To roll back, restore the previous image digest and Compose configuration, then recreate the containers with the existing data mounts.
 

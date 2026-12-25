@@ -220,7 +220,10 @@ WORKDIR /app
 ENV CARGO_INCREMENTAL=1
 
 # Ensure we have the same default env vars available
-ENV RUSTFS_VOLUMES="/data" \
+ENV RUSTFS_ADDRESS=":9000" \
+    RUSTFS_CONSOLE_ADDRESS=":9001" \
+    RUSTFS_ADMIN_LEGACY_ON_S3="false" \
+    RUSTFS_VOLUMES="/data" \
     RUST_LOG="warn" \
     RUSTFS_OBS_LOG_DIRECTORY="/logs" \
     RUSTFS_USERNAME="rustfs" \
@@ -230,7 +233,7 @@ ENV RUSTFS_VOLUMES="/data" \
 
 # Note: We don't COPY source here because we expect it to be mounted at /app
 # We rely on cargo run to build and run
-EXPOSE 9000 9001
+EXPOSE 9000
 
 COPY entrypoint.sh /etc/rustfs/entrypoint.sh
 COPY bootstrap/ /etc/rustfs/bootstrap/
@@ -292,7 +295,10 @@ RUN chmod +x /usr/bin/rustfs /usr/bin/rc /etc/rustfs/entrypoint.sh && \
     ln -s /etc/rustfs/entrypoint.sh /entrypoint.sh
 
 # Default environment (override in docker run/compose as needed)
-ENV RUSTFS_VOLUMES="/data" \
+ENV RUSTFS_ADDRESS=":9000" \
+    RUSTFS_CONSOLE_ADDRESS=":9001" \
+    RUSTFS_ADMIN_LEGACY_ON_S3="false" \
+    RUSTFS_VOLUMES="/data" \
     RUST_LOG="warn" \
     RUSTFS_USERNAME="rustfs" \
     RUSTFS_GROUPNAME="rustfs" \
