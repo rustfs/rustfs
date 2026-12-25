@@ -3,13 +3,16 @@
 
 //! Durable admission records for Admin v5 operations.
 
+use crate::admin::operation::AdminRequest;
 use crate::storage::storage_api::contract::list::ListOperations as _;
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
     BucketSettingsSnapshot, ReplicationRuleCommit, ReplicationRuleRequest,
 };
 use crate::storage::storage_api::{ECStore, StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
 use crate::storage::storage_api::{RUSTFS_META_BUCKET, ecstore_error::Error as StorageError, ecstore_object::WriteCompletion};
+use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -17,6 +20,20 @@ use uuid::Uuid;
 const RECORD_VERSION: u8 = 1;
 const MAX_RECORD_BYTES: usize = 4096;
 const TERMINAL_RETENTION: Duration = Duration::days(30);
+
+pub(super) fn caller_digest(req: &AdminRequest) -> S3Result<[u8; 32]> {
+    let cred = req
+        .req_info()
+        .and_then(|info| info.cred.as_ref())
+        .ok_or_else(|| s3_error!(AccessDenied))?;
+    let mut digest = Sha256::new();
+    digest.update(b"rustfs.admin.v5.operation.caller.v1\0");
+    for value in [&cred.access_key, &cred.parent_user, &cred.session_token] {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    Ok(digest.finalize().into())
+}
 
 /// Bind replays to the original resource and request without retaining request data.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -134,6 +151,15 @@ async fn read_claim(store: Arc<ECStore>, request: ReplicationRuleRequest) -> Res
 }
 
 async fn write_claim(store: Arc<ECStore>, record: &ClaimRecord, preconditions: HTTPPreconditions) -> Result<(), StorageError> {
+    write_operation_record(store, &claim_path(record.request), record, preconditions).await
+}
+
+async fn write_operation_record(
+    store: Arc<ECStore>,
+    path: &str,
+    record: &impl Serialize,
+    preconditions: HTTPPreconditions,
+) -> Result<(), StorageError> {
     let data = serde_json::to_vec(record).map_err(StorageError::other)?;
     if data.len() > MAX_RECORD_BYTES {
         return Err(StorageError::other("Admin operation admission record exceeds its size limit"));
@@ -144,7 +170,139 @@ async fn write_claim(store: Arc<ECStore>, record: &ClaimRecord, preconditions: H
         http_preconditions: Some(preconditions),
         ..Default::default()
     };
-    com::save_config_with_opts_quiet(store, &claim_path(record.request), data, &options).await
+    com::save_config_with_opts_quiet(store, path, data, &options).await
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CancelRequestKey {
+    pub caller_digest: [u8; 32],
+    pub request_id: Uuid,
+}
+
+impl CancelRequestKey {
+    fn path(self) -> String {
+        format!(
+            "admin-v5/operations/cancel/{}/{}.json",
+            faster_hex::hex_string(&self.caller_digest),
+            self.request_id
+        )
+    }
+
+    pub(super) fn attempt_path(self) -> String {
+        format!("{}:attempt", self.path())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CancelTarget {
+    Rebalance(Uuid),
+    KmsRekey(Uuid),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CancelRecord {
+    version: u8,
+    request: CancelRequestKey,
+    target: CancelTarget,
+    accepted: bool,
+}
+
+pub(super) enum CancelAdmission {
+    Pending { revision: String },
+    Accepted,
+}
+
+/// Read the recorded disposition before checking current task state. The
+/// caller must already have authorized this target, including on a replay.
+pub(super) async fn lookup_cancel_claim(
+    store: Arc<ECStore>,
+    request: CancelRequestKey,
+    target: CancelTarget,
+) -> Result<Option<CancelAdmission>, StorageError> {
+    let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
+        store,
+        &request.path(),
+        &StorageObjectOptions::default(),
+        MAX_RECORD_BYTES,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(StorageError::ConfigNotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let record: CancelRecord = serde_json::from_slice(&bytes).map_err(StorageError::other)?;
+    if record.request != request || record.version != RECORD_VERSION {
+        return Err(StorageError::other("invalid Admin operation cancellation record"));
+    }
+    if record.target != target {
+        return Err(StorageError::PreconditionFailed);
+    }
+    let admission = if record.accepted {
+        CancelAdmission::Accepted
+    } else {
+        let revision = info
+            .etag
+            .filter(|etag| !etag.is_empty())
+            .ok_or_else(|| StorageError::other("missing Admin operation cancellation revision"))?;
+        CancelAdmission::Pending { revision }
+    };
+    Ok(Some(admission))
+}
+
+/// Bind a previously unused request ID to the authorized task generation.
+/// Hold the attempt lock while admitting, dispatching and confirming.
+pub(super) async fn start_cancel_claim(
+    store: Arc<ECStore>,
+    request: CancelRequestKey,
+    target: CancelTarget,
+) -> Result<CancelAdmission, StorageError> {
+    let preconditions = HTTPPreconditions {
+        if_none_match: Some("*".to_owned()),
+        ..Default::default()
+    };
+    let record = CancelRecord {
+        version: RECORD_VERSION,
+        request,
+        target,
+        accepted: false,
+    };
+    match write_operation_record(store.clone(), &request.path(), &record, preconditions).await {
+        Ok(()) | Err(StorageError::PreconditionFailed) => lookup_cancel_claim(store, request, target)
+            .await?
+            .ok_or(StorageError::PreconditionFailed),
+        Err(error) => Err(error),
+    }
+}
+
+/// Confirm the bound cancellation only after the domain has accepted it.
+pub(super) async fn finish_cancel_claim(
+    store: Arc<ECStore>,
+    request: CancelRequestKey,
+    target: CancelTarget,
+    revision: String,
+) -> Result<(), StorageError> {
+    let preconditions = HTTPPreconditions {
+        if_match: Some(revision),
+        ..Default::default()
+    };
+    let record = CancelRecord {
+        version: RECORD_VERSION,
+        request,
+        target,
+        accepted: true,
+    };
+    match write_operation_record(store.clone(), &request.path(), &record, preconditions).await {
+        Ok(()) => Ok(()),
+        Err(StorageError::PreconditionFailed) => match lookup_cancel_claim(store, request, target).await? {
+            Some(CancelAdmission::Accepted) => Ok(()),
+            _ => Err(StorageError::PreconditionFailed),
+        },
+        Err(error) => Err(error),
+    }
 }
 
 /// Resolve a replay before applying preconditions that may have changed since admission.
@@ -403,6 +561,46 @@ mod tests {
             metadata_sys::init_bucket_metadata_sys,
         },
     };
+
+    #[tokio::test]
+    async fn cancellation_claim_replays_after_store_reopen_and_rejects_rebinding() {
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        let request = CancelRequestKey {
+            request_id: Uuid::new_v4(),
+            caller_digest: [42; 32],
+        };
+        let target = CancelTarget::Rebalance(Uuid::new_v4());
+        let first = start_cancel_claim(store.clone(), request, target).await.unwrap();
+        let CancelAdmission::Pending { revision } = first else {
+            panic!("a new cancellation must be pending");
+        };
+        assert!(matches!(
+            start_cancel_claim(store.clone(), request, CancelTarget::KmsRekey(Uuid::new_v4())).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+
+        let reopened = open_store_over_temp_disks(&dirs).await;
+        assert!(matches!(
+            lookup_cancel_claim(reopened.clone(), request, target).await.unwrap(),
+            Some(CancelAdmission::Pending { revision: observed }) if observed == revision
+        ));
+        finish_cancel_claim(reopened.clone(), request, target, revision.clone())
+            .await
+            .unwrap();
+        finish_cancel_claim(reopened.clone(), request, target, revision)
+            .await
+            .unwrap();
+        assert!(matches!(
+            start_cancel_claim(reopened.clone(), request, target).await.unwrap(),
+            CancelAdmission::Accepted
+        ));
+        let other_caller = CancelRequestKey {
+            caller_digest: [17; 32],
+            ..request
+        };
+        assert_ne!(request.attempt_path(), other_caller.attempt_path());
+        assert!(lookup_cancel_claim(reopened, other_caller, target).await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn operation_claim_is_unique_and_replay_is_bound() {

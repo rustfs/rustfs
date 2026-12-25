@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::admin_v5::deployment_methods;
-use super::operation::{caller_digest, render_operation};
+use super::operation::render_operation;
 use super::save_request::{PreparedDestination, PreparedSave, SaveRuleRequest};
 use super::{
     AdminAction, AdminRequest, AdminResourceScope, AdminResponse, BucketSettingsSnapshot, Operation, OperatorRuleContract,
@@ -13,8 +13,8 @@ use super::{
     sr_bucket_meta_item, valid_bucket,
 };
 use crate::admin::handlers::operation_claims_v5::{
-    Admission, OperationBinding, OperationReceipt, SitePropagation, SitePropagationOutcome, claim_attempt_path, claim_operation,
-    lookup_operation_claim, record_replication_commit, record_replication_conflict, record_site_propagation,
+    Admission, OperationBinding, OperationReceipt, SitePropagation, SitePropagationOutcome, caller_digest, claim_attempt_path,
+    claim_operation, lookup_operation_claim, record_replication_commit, record_replication_conflict, record_site_propagation,
     recover_replication_commit,
 };
 use crate::admin::handlers::site_replication::site_replication_peer_deployment_id_for_endpoint;

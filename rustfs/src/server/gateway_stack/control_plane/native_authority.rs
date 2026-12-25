@@ -75,6 +75,7 @@ pub(super) async fn authorize(
             | ops::get_v5_health_report::NAME
             | ops::get_v5_identity_providers::NAME
             | ops::get_v5_identity_providers_by_provider::NAME
+            | ops::get_v5_kms_rekey_status::NAME
             | ops::get_v5_module_switches::NAME
             | ops::get_v5_notification_targets::NAME
             | ops::get_v5_operations::NAME
@@ -115,6 +116,7 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_replication_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
+            | ops::post_v5_operations_by_operation_cancel::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
     ) {
@@ -294,6 +296,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_identity_providers_by_provider::NAME => {
             Some((ops::get_v5_identity_providers_by_provider::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
+        ops::get_v5_kms_rekey_status::NAME => Some((ops::get_v5_kms_rekey_status::AUTH, None)),
         ops::get_v5_module_switches::NAME => Some((ops::get_v5_module_switches::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_notification_targets::NAME => {
             Some((ops::get_v5_notification_targets::AUTH, Some(AdminAction::GetBucketTargetAction)))
@@ -335,6 +338,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_access_keys_search::NAME => {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
+        ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
         ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME => Some((
             ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::AUTH,
             None,
@@ -849,6 +853,18 @@ mod tests {
             request.action = "admin:SetTier";
             assert!(permission(&request).is_err());
         }
+    }
+
+    #[test]
+    fn v5_operation_cancellation_defers_only_its_declared_run_permissions() {
+        use ops::post_v5_operations_by_operation_cancel as cancel;
+        let mut request = route(cancel::NAME, cancel::AUTH, None);
+        for action in ["admin:Rebalance", "kms:Rekey"] {
+            request.action = action;
+            assert_eq!(permission(&request).unwrap(), Permission::SectionRead);
+        }
+        request.action = "s3:GetReplicationConfiguration";
+        assert!(permission(&request).is_err());
     }
 
     #[test]

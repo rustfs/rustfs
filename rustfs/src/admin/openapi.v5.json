@@ -39,15 +39,49 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read a current receipt owned by the caller after checking read permission on its original resource. Initially supports replication rule saves. Expired receipts and receipts for deleted or recreated buckets return 404.",
+        "description": "Read a replication rule save receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^save-replication-rule-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(save-replication-rule|rebalance|kms-rekey)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
         ],
         "responses": {
           "200": {
             "description": "The operation and its current state.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
           },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/operations/{operation}:cancel": {
+      "post": {
+        "operationId": "CancelOperation",
+        "description": "Request cancellation of the identified generation. Rebalance requires admin:Rebalance, and a KMS rekey sweep requires kms:Rekey. Success acknowledges the request. Poll the operation for its outcome.",
+        "parameters": [
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(rebalance|kms-rekey)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "requestId": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Optional UUIDv4 for this logical cancellation. Reusing the ID for another target returns 409."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The cancellation request was accepted.",
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}
+          },
+          "409": {"$ref": "#/components/responses/Error"},
           "default": {"$ref": "#/components/responses/Error"}
         }
       }
@@ -1366,6 +1400,19 @@
             "default": {
               "$ref": "#/components/responses/Error"
             }
+          }
+        }
+      },
+      "/kms/rekeyStatus": {
+        "get": {
+          "operationId": "GetKmsRekeyStatus",
+          "description": "Read the serving instance's KMS rekey progress and named run. Requires kms:Rekey.",
+          "responses": {
+            "200": {
+              "description": "The current KMS rekey run.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RekeyStatus"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
           }
         }
       },
@@ -3143,7 +3190,11 @@
           "name": {"type": "string", "pattern": "^operations/[^/]+$"},
           "done": {"type": "boolean"},
           "metadata": {"$ref": "#/components/schemas/OperationMetadata"},
-          "response": {"$ref": "#/components/schemas/SavedReplicationRule"},
+          "response": {"oneOf": [
+            {"$ref": "#/components/schemas/SavedReplicationRule"},
+            {"$ref": "#/components/schemas/Rebalance"},
+            {"$ref": "#/components/schemas/RekeyStatus"}
+          ]},
           "error": {"$ref": "#/components/schemas/RpcStatus"}
         },
         "if": {"properties": {"done": {"const": true}}},
@@ -3152,10 +3203,10 @@
       },
       "OperationMetadata": {
         "type": "object",
-        "required": ["target", "state", "createTime", "resultsAvailable", "cancelable"],
+        "required": ["target", "state", "resultsAvailable", "cancelable"],
         "properties": {
           "target": {"type": "string"},
-          "state": {"type": "string", "enum": ["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED"]},
+          "state": {"type": "string", "enum": ["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "UNKNOWN"]},
           "createTime": {"type": "string", "format": "date-time"},
           "updateTime": {"type": "string", "format": "date-time"},
           "resultsAvailable": {"type": "boolean"},
@@ -3771,6 +3822,24 @@
             }
           }
         },
+        "RekeyStatus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "operation", "progress"],
+          "properties": {
+            "name": {"type": "string", "const": "kms/rekeyStatus"},
+            "operation": {"type": "string", "pattern": "^operations/kms-rekey-[^/]+$"},
+            "progress": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "completed"],
+              "properties": {
+                "state": {"type": "string", "enum": ["RUNNING", "SUCCEEDED", "PARTIAL", "CANCELLED"]},
+                "completed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+              }
+            }
+          }
+        },
         "Rebalance": {
           "type": "object",
           "additionalProperties": false,
@@ -3785,6 +3854,7 @@
               "type": "string",
               "const": "rebalance"
             },
+            "operation": {"type": "string", "pattern": "^operations/rebalance-[^/]+$"},
             "state": {
               "type": "string",
               "enum": [

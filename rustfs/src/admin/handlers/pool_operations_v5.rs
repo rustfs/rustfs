@@ -14,6 +14,7 @@
 
 //! Read projections shared by the authorized operations view and singleton routes.
 
+use super::operation_cancel_v5::rebalance_operation_name;
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::rebalance::{
     RebalStatus, RebalanceMeta, RebalanceStats, RebalanceStopPropagationRecord, decode_rebalance_stop_propagation_record,
@@ -170,6 +171,9 @@ fn rebalance_view(deployment: Uuid, names: &[String], meta: &RebalanceMeta, same
         "name":"rebalance", "state":state, "pools":pools, "pendingTerminalReload":pending,
         "poolBinding": if current { "CURRENT" } else { "HISTORICAL" },
     });
+    if let Some(name) = rebalance_operation_name(&meta.id) {
+        result["operation"] = json!(name);
+    }
     if let Some(record) = propagation {
         let mut summary = json!({
             "stopFailureCount":record.stop_failures.len(),
@@ -311,6 +315,14 @@ mod tests {
         assert_eq!(pending["pendingCommit"], true);
         assert!(!pending.to_string().contains("private"));
         assert!(pending.get("operation").is_none() && pending.get("planId").is_none());
+    }
+
+    #[test]
+    fn operation_name_is_from_the_persisted_run_generation() {
+        let mut meta = run(RebalStatus::Started);
+        meta.id = Uuid::new_v4().to_string();
+        let view = rebalance_view(Uuid::new_v4(), &names(), &meta, true).expect("current run");
+        assert_eq!(view["operation"], format!("operations/rebalance-{}", meta.id));
     }
 
     #[test]

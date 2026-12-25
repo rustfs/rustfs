@@ -3440,14 +3440,6 @@ impl NotificationSys {
 
     pub fn stop_rebalance_failures<'a>(&'a self, expected_rebalance_id: Option<&'a str>) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            info!(
-                event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                action = "stop_rebalance",
-                state = "started",
-                "notification peer propagation"
-            );
             let Some(store) = runtime_sources::object_store_handle() else {
                 error!(
                     event = EVENT_NOTIFICATION_PEER_PROPAGATION,
@@ -3460,6 +3452,25 @@ impl NotificationSys {
                 );
                 return Err(Error::other("stop_rebalance: object layer not initialized"));
             };
+            self.stop_rebalance_failures_for_store(&store, expected_rebalance_id).await
+        })
+    }
+
+    /// Stop the named run on the request's storage instance and its remote peers.
+    pub fn stop_rebalance_failures_for_store<'a>(
+        &'a self,
+        store: &'a Arc<crate::store::ECStore>,
+        expected_rebalance_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            info!(
+                event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                action = "stop_rebalance",
+                state = "started",
+                "notification peer propagation"
+            );
 
             let mut failures = Vec::new();
 

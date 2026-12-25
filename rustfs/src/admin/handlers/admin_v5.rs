@@ -31,6 +31,7 @@ use super::{
     object_entries_v5::ListObjectEntriesV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
     on_demand_migration::{BucketMigrationRead, CancelBucketBackfillV5Handler},
+    operation_cancel_v5::{CancelOperationV5Handler, GetKmsRekeyStatusV5Handler},
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pools_v5::PoolRead,
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
@@ -77,6 +78,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetOperationV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/operations", AdminOperation(&ListOperationsV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/operations/{operation}:cancel",
+        AdminOperation(&CancelOperationV5Handler),
+    )?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/operations/{operation}/results",
@@ -201,6 +207,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&PoolRead::ListDecommissions),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/rebalance", AdminOperation(&PoolRead::GetRebalance))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/kms/rekeyStatus",
+        AdminOperation(&GetKmsRekeyStatusV5Handler),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/storage", AdminOperation(&GetStorageV5Handler))?;
     router.insert(
         Method::GET,
@@ -533,6 +544,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
     let methods = [
         "GetApiCapabilities",
         "GetOperation",
+        "CancelOperation",
         "ListOperations",
         "ListOperationResults",
         "GetBucketQuota",
@@ -574,6 +586,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetPoolMaintenance",
         "ListDecommissions",
         "GetRebalance",
+        "GetKmsRekeyStatus",
         "GetStorage",
         "GetClusterSnapshot",
         "GetDataUsage",
