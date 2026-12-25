@@ -138,6 +138,10 @@ impl AdminRequest {
         std::mem::take(&mut self.body)
     }
 
+    pub(crate) fn body_is_known_empty(&self) -> bool {
+        http_body::Body::size_hint(&self.body).exact() == Some(0)
+    }
+
     #[cfg_attr(
         not(test),
         expect(

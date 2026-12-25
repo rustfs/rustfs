@@ -5,9 +5,10 @@ use super::{
     AdminRequest, AdminResponse, BucketSettingsSnapshot, Operation, Params, READ_RULES, S3Result, StatusCode,
     authenticate_settings_request, authorize_bucket_setting_read, json, owned_json_response, s3_error, valid_bucket,
 };
+use crate::admin::handlers::operation_cancel_v5::{parse_target, read_managed_operation};
 use crate::admin::handlers::operation_claims_v5::{
-    OperationReceipt, SitePropagation, SitePropagationOutcome, list_replication_operation_ids, read_replication_operation,
-    replication_operation_resource,
+    OperationReceipt, SitePropagation, SitePropagationOutcome, caller_digest, list_replication_operation_ids,
+    read_replication_operation, replication_operation_resource,
 };
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use crate::admin::storage_api::runtime::ECStore;
@@ -15,7 +16,6 @@ use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleRe
 use rustfs_s3_types::S3ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::{Uuid, Variant, Version};
@@ -84,20 +84,6 @@ fn operation_id(name: &str) -> Option<Uuid> {
         && parsed.get_version() == Some(Version::Random)
         && parsed.hyphenated().to_string() == id)
         .then_some(parsed)
-}
-
-pub(super) fn caller_digest(req: &AdminRequest) -> S3Result<[u8; 32]> {
-    let cred = req
-        .req_info()
-        .and_then(|info| info.cred.as_ref())
-        .ok_or_else(|| s3_error!(AccessDenied))?;
-    let mut digest = Sha256::new();
-    digest.update(b"rustfs.admin.v5.operation.caller.v1\0");
-    for value in [&cred.access_key, &cred.parent_user, &cred.session_token] {
-        digest.update((value.len() as u64).to_be_bytes());
-        digest.update(value.as_bytes());
-    }
-    Ok(digest.finalize().into())
 }
 
 fn time_string(time: OffsetDateTime) -> S3Result<String> {
@@ -248,7 +234,12 @@ impl Operation for GetOperationV5Handler {
             return Err(s3_error!(InvalidArgument, "operation reads take no query parameters"));
         }
         let not_found = || s3_error!(NoSuchKey, "operation not found");
-        let id = params.get("operation").and_then(operation_id).ok_or_else(not_found)?;
+        let name = params.get("operation").ok_or_else(not_found)?;
+        if let Some(target) = parse_target(name) {
+            let operation = read_managed_operation(&req, &store, name, target).await?;
+            return owned_json_response(StatusCode::OK, &operation);
+        }
+        let id = operation_id(name).ok_or_else(not_found)?;
         let request = ReplicationRuleRequest {
             id,
             caller_digest: caller_digest(&req)?,

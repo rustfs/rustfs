@@ -1616,7 +1616,8 @@ impl ECStore {
         })
     }
 
-    pub fn cancel_rebalance_admission_for_id<'a>(&'a self, expected_id: &'a str) -> BoxFuture<'a, Result<()>> {
+    /// Close admission for the identified run. A terminal run needs no stop propagation.
+    pub fn cancel_rebalance_admission_for_id<'a>(&'a self, expected_id: &'a str) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let _start_guard = self.start_gate.lock().await;
             let mut rebalance_meta = self.rebalance_meta.write().await;
@@ -1625,15 +1626,13 @@ impl ECStore {
                 .as_mut()
                 .ok_or_else(|| rebalance_metadata_not_initialized_error("cancel rebalance admission"))?;
             if meta.stopped_at.is_some() || (!is_rebalance_conflicting_with_decommission(meta) && !meta.stop_requested) {
-                return Err(Error::other(format!(
-                    "inactive rebalance rejected while cancelling admission: {expected_id}"
-                )));
+                return Ok(false);
             }
             meta.stop_requested = true;
             meta.cancel
                 .get_or_insert_with(tokio_util::sync::CancellationToken::new)
                 .cancel();
-            Ok(())
+            Ok(true)
         })
     }
 

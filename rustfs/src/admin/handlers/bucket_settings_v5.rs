@@ -210,7 +210,7 @@ struct BucketTag {
     value: String,
 }
 
-fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(decoder: D) -> Result<Option<T>, D::Error> {
+pub(super) fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(decoder: D) -> Result<Option<T>, D::Error> {
     T::deserialize(decoder).map(Some)
 }
 
