@@ -14,7 +14,7 @@
 
 //! Over-the-wire smoke net for the embedded console listener (backlog#1154
 //! peri-4). Exercises the public console endpoints, protected admin routes,
-//! and same-origin S3 requests issued by the embedded Console.
+//! and S3 requests in both legacy and split-listener deployments.
 //!
 //! Pinned wire contract (real binary, real TCP):
 //!   * `/rustfs/console/version` and `/rustfs/console/license` answer 200 JSON
@@ -25,8 +25,8 @@
 //!   * unauthenticated admin API requests are denied with 403 AccessDenied.
 //!   * the same console endpoint supports authorized S3 operations and
 //!     presigned downloads while protecting private objects and the Console origin.
-//!   * a listener with the console disabled (the main S3 port here) does not
-//!     serve the unauthenticated console endpoints at all.
+//!   * a split data listener serves S3 operations and streams, while the
+//!     management listener serves signed APIs independently of the static UI.
 
 use crate::common::{
     AdminTransport, RustFSTestEnvironment, admin_create_user_via, build_test_s3_config, init_logging, local_http_client,
@@ -352,5 +352,182 @@ async fn test_console_over_the_wire_smoke() -> TestResult {
     );
 
     env.stop_server();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_console_over_the_wire_split_listeners() -> TestResult {
+    init_logging();
+
+    for ui_enabled in [true, false] {
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
+        let console_flag = if ui_enabled { "true" } else { "false" };
+        env.start_rustfs_server_without_cleanup_with_env(&[("RUSTFS_CONSOLE_ENABLE", console_flag)])
+            .await?;
+
+        let client = local_http_client();
+        let management = env.management_url()?;
+        let version_path = "/rustfs/console/version";
+        let page = client.get(format!("{management}/rustfs/console/")).send().await?;
+        let version = client.get(format!("{management}{version_path}")).send().await?;
+        if ui_enabled {
+            assert_eq!(version.status(), StatusCode::OK);
+            // A source build can omit the Console archive.
+            assert!(matches!(page.status(), StatusCode::OK | StatusCode::NOT_FOUND));
+            if page.status() == StatusCode::OK {
+                assert!(page.headers()[header::CONTENT_TYPE].to_str()?.starts_with("text/html"));
+            }
+            assert!(!page.text().await?.contains("<Error>"));
+        } else {
+            assert_eq!(version.status(), StatusCode::NOT_FOUND);
+            assert_eq!(page.status(), StatusCode::NOT_FOUND);
+        }
+        let data_version = client.get(format!("{}{version_path}", env.url)).send().await?;
+        assert_eq!(data_version.status(), StatusCode::FORBIDDEN);
+
+        let capabilities = format!("{management}/rustfs/admin/v5/apiCapabilities");
+        let unsigned = client.get(&capabilities).send().await?;
+        assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unsigned.json::<serde_json::Value>().await?["error"]["status"], "UNAUTHENTICATED");
+        let auth =
+            signed_request_with_client(&client, http::Method::GET, &capabilities, &env.access_key, &env.secret_key, None, None)
+                .await?;
+        assert_eq!(auth.status(), StatusCode::OK);
+        assert_eq!(auth.json::<serde_json::Value>().await?["name"], "apiCapabilities");
+
+        let data = env.create_s3_client();
+        let bucket = "console-split-listeners";
+        let key = "document.pdf";
+        let pdf = b"%PDF-1.7\n%%EOF";
+        let list_query = "/?max-buckets=1000&x-id=ListBuckets";
+        let events_path = format!("/{bucket}?events=s3%3AObjectCreated%3A%2A&ping=1");
+        data.create_bucket().bucket(bucket).send().await?;
+        let buckets = data.list_buckets().send().await?;
+        assert!(buckets.buckets().iter().any(|entry| entry.name() == Some(bucket)));
+
+        let mut events = signed_request_with_client(
+            &client,
+            http::Method::GET,
+            &format!("{}{events_path}", env.url),
+            &env.access_key,
+            &env.secret_key,
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(events.status(), StatusCode::OK);
+        assert_eq!(events.headers()[header::CONTENT_TYPE], "text/event-stream");
+        assert!(!events.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+
+        data.put_object()
+            .bucket(bucket)
+            .key(key)
+            .content_type("application/pdf")
+            .cache_control("max-age=600")
+            .body(ByteStream::from_static(pdf))
+            .send()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut pending = Vec::new();
+            while let Some(chunk) = events.chunk().await? {
+                pending.extend_from_slice(&chunk);
+                for line in pending.split_inclusive(|byte| *byte == b'\n') {
+                    if !line.ends_with(b"\n") {
+                        break;
+                    }
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    let payload: serde_json::Value = serde_json::from_slice(line)?;
+                    if payload["Records"].as_array().is_some_and(|records| {
+                        records.iter().any(|record| {
+                            record["eventName"] == "s3:ObjectCreated:Put"
+                                && record["s3"]["bucket"]["name"] == bucket
+                                && record["s3"]["object"]["key"] == key
+                        })
+                    }) {
+                        return Ok::<_, Box<dyn Error + Send + Sync>>(());
+                    }
+                }
+                let incomplete = pending.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+                pending.drain(..incomplete);
+            }
+            Err("notification stream closed before the matching PutObject event".into())
+        })
+        .await??;
+        drop(events);
+
+        let expiry = PresigningConfig::expires_in(Duration::from_secs(300))?;
+        let download = data
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .response_content_disposition("attachment; filename=\"document.pdf\"")
+            .presigned(expiry.clone())
+            .await?;
+        let response = client.get(download.uri()).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.url().origin(), reqwest::Url::parse(&env.url)?.origin());
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/pdf");
+        assert_eq!(response.headers()[header::CONTENT_DISPOSITION], "attachment; filename=\"document.pdf\"");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "max-age=600");
+        let etag = response.headers()[header::ETAG].clone();
+        assert_eq!(response.bytes().await?.as_ref(), pdf);
+
+        let partial = client.get(download.uri()).header(header::RANGE, "bytes=0-4").send().await?;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.headers()[header::CONTENT_RANGE], format!("bytes 0-4/{}", pdf.len()));
+        assert_eq!(partial.headers()[header::CONTENT_TYPE], "application/pdf");
+        assert!(!partial.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        assert_eq!(partial.bytes().await?.as_ref(), &pdf[..5]);
+
+        let cached = client
+            .get(download.uri())
+            .header(header::IF_NONE_MATCH, etag.clone())
+            .send()
+            .await?;
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert!(!cached.headers().contains_key(header::CONTENT_TYPE));
+        assert_eq!(cached.headers()[header::CACHE_CONTROL], "max-age=600");
+        assert_eq!(cached.headers()[header::ETAG], etag);
+        assert!(cached.bytes().await?.is_empty());
+
+        for (method, path) in [
+            (http::Method::PUT, "/console-must-not-create-bucket".to_owned()),
+            (http::Method::GET, list_query.to_owned()),
+            (http::Method::GET, events_path),
+            (http::Method::GET, format!("/{bucket}/{key}")),
+        ] {
+            let response = signed_request_with_client(
+                &client,
+                method.clone(),
+                &format!("{management}{path}"),
+                &env.access_key,
+                &env.secret_key,
+                None,
+                None,
+            )
+            .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        let management_s3 = Client::from_conf(build_test_s3_config(
+            &management,
+            &env.access_key,
+            &env.secret_key,
+            None,
+            "console-smoke-split",
+        ));
+        let misplaced = management_s3.get_object().bucket(bucket).key(key).presigned(expiry).await?;
+        assert_eq!(client.get(misplaced.uri()).send().await?.status(), StatusCode::NOT_FOUND);
+
+        let buckets = data.list_buckets().send().await?;
+        assert!(
+            !buckets
+                .buckets()
+                .iter()
+                .any(|entry| entry.name() == Some("console-must-not-create-bucket"))
+        );
+        env.stop_server();
+    }
     Ok(())
 }
