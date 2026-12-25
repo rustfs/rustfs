@@ -18,7 +18,7 @@ tag="$1"
 asset="$2"
 
 case "${tag}" in
-  ""|*/*|*..*|*[!0-9A-Za-z._-]*)
+  ""|.|-*|.*|*/*|*..*|*[!0-9A-Za-z._-]*)
     echo "Invalid release tag: ${tag}" >&2
     exit 2
     ;;
@@ -46,6 +46,16 @@ case "${tag}" in
     esac
     printf '%s\n' "${digest}"
     exit 0
+    ;;
+esac
+
+version="${tag#v}"
+case "${asset}" in
+  rustfs-linux-x86_64-musl-v"${version}".zip|rustfs-linux-aarch64-musl-v"${version}".zip|rustfs-linux-x86_64-gnu-v"${version}".zip|rustfs-linux-aarch64-gnu-v"${version}".zip)
+    ;;
+  *)
+    echo "Signed release asset ${asset} does not match release ${tag}" >&2
+    exit 1
     ;;
 esac
 

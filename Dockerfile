@@ -51,9 +51,11 @@ RUN set -eux; \
       fi; \
     fi; \
     if [ -z "$TAG" ] || [ -z "$RELEASE_JSON" ]; then echo "Failed to resolve release metadata" >&2; exit 1; fi; \
+    case "$TAG" in ""|.|-*|.*|*/*|*..*|*[!0-9A-Za-z._-]*) echo "Invalid release tag: $TAG" >&2; exit 1 ;; esac; \
     echo "Using tag: $TAG (arch pattern: $ARCH_SUBSTR)"; \
-    ASSET_JSON="$(printf '%s' "$RELEASE_JSON" | jq -c --arg arch "$ARCH_SUBSTR" '.assets[] | select((.name | contains($arch)) and (.name | endswith(".zip"))) | {name: .name, url: .browser_download_url, digest: .digest}' | head -n 1)"; \
-    if [ -z "$ASSET_JSON" ]; then echo "Failed to locate release asset for $ARCH_SUBSTR at tag $TAG" >&2; exit 1; fi; \
+    ASSET_NAME="rustfs-linux-${ARCH_SUBSTR}-v${TAG#v}.zip"; \
+    ASSET_JSON="$(printf '%s' "$RELEASE_JSON" | jq -c --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | {name: .name, url: .browser_download_url, digest: .digest}' | head -n 1)"; \
+    if [ -z "$ASSET_JSON" ]; then echo "Failed to locate release asset $ASSET_NAME for $ARCH_SUBSTR at tag $TAG" >&2; exit 1; fi; \
     ASSET_NAME="$(printf '%s' "$ASSET_JSON" | jq -r '.name // empty')"; \
     URL="$(printf '%s' "$ASSET_JSON" | jq -r '.url // empty')"; \
     DIGEST="$(printf '%s' "$ASSET_JSON" | jq -r '.digest // empty')"; \

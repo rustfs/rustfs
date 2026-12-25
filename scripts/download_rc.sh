@@ -23,7 +23,7 @@ esac
 
 validate_tag() {
   case "$1" in
-    ""|*/*|*..*|*[!0-9A-Za-z._-]*)
+    ""|.|-*|.*|*/*|*..*|*[!0-9A-Za-z._-]*)
       echo "Invalid release tag: '$1'" >&2
       exit 1
       ;;
@@ -41,7 +41,12 @@ REQUESTED_TAG=""
 if [ "$RELEASE" = "latest" ]; then
   RELEASE_JSON=$(curl -fsSL https://api.github.com/repos/rustfs/cli/releases/latest)
 else
+  if [ -z "$RELEASE" ]; then
+    echo "Release tag must not be empty" >&2
+    exit 1
+  fi
   REQUESTED_TAG="$RELEASE"
+  validate_tag "$REQUESTED_TAG"
   case "$REQUESTED_TAG" in v*) ;; *) REQUESTED_TAG="v$REQUESTED_TAG" ;; esac
   validate_tag "$REQUESTED_TAG"
   RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/rustfs/cli/releases/tags/$REQUESTED_TAG")

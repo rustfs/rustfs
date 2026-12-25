@@ -122,6 +122,20 @@ class DownloadVerificationTests(unittest.TestCase):
 
     def test_signed_release_fails_closed(self):
         (self.fixtures / "SHA256SUMS").write_text(f"{'b' * 64}  rustfs-linux-x86_64-musl-v2.0.0.zip\n")
+        (self.fixtures / "SHA256SUMS.sigstore.json").write_text("{}")
+        for tag, asset in [
+            ("2.0.0", "rustfs-linux-x86_64-musl-latest.zip"),
+            ("2.0.0", "rustfs-linux-x86_64-musl-v2.0.1.zip"),
+            ("v2.0.0", "rustfs-linux-aarch64-gnu-v2.0.1.zip"),
+        ]:
+            replay = self.run_verify(tag, asset)
+            self.assertNotEqual(replay.returncode, 0, f"{tag} {asset}")
+            self.assertIn("does not match release", replay.stderr)
+        for bad_tag in [".", "-2.0.0", ".hidden", "v1..2"]:
+            invalid = self.run_verify(bad_tag, "rustfs-linux-x86_64-musl-v2.0.0.zip")
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("Invalid release tag", invalid.stderr)
+
         missing = self.run_verify("2.0.0", "rustfs-linux-x86_64-musl-v2.0.0.zip", FAKE_CURL_MISSING="SHA256SUMS.sigstore.json")
         self.assertNotEqual(missing.returncode, 0)
 
@@ -281,6 +295,27 @@ class DownloadVerificationTests(unittest.TestCase):
         )
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn("Invalid release tag", invalid.stderr)
+
+        empty = subprocess.run(
+            ["sh", str(DOWNLOAD_RC), "amd64", "gnu", "", str(output)],
+            capture_output=True,
+            text=True,
+            env=self.env(),
+            check=False,
+        )
+        self.assertNotEqual(empty.returncode, 0)
+        self.assertIn("Release tag must not be empty", empty.stderr)
+        for tag in [".", ".hidden", "-9.9.9"]:
+            rejected = subprocess.run(
+                ["sh", str(DOWNLOAD_RC), "amd64", "gnu", tag, str(output)],
+                capture_output=True,
+                text=True,
+                env=self.env(),
+                check=False,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("Invalid release tag", rejected.stderr)
+        self.assertFalse(self.cosign_log.exists())
 
     def test_cli_cosign_download_uses_host_arch(self):
         if shutil.which("jq") is None:
