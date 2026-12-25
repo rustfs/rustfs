@@ -106,6 +106,7 @@ native_routes!(
     get_v5_notification_targets::GetV5NotificationTargets,
     get_v5_operations::GetV5Operations,
     get_v5_operations_by_operation::GetV5OperationsByOperation,
+    get_v5_operations_by_operation_results::GetV5OperationsByOperationResults,
     get_v5_policies::GetV5Policies,
     get_v5_policies_by_policy::GetV5PoliciesByPolicy,
     get_v5_pool_maintenance::GetV5PoolMaintenance,

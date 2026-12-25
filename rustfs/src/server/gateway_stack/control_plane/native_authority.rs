@@ -79,6 +79,7 @@ pub(super) async fn authorize(
             | ops::get_v5_notification_targets::NAME
             | ops::get_v5_operations::NAME
             | ops::get_v5_operations_by_operation::NAME
+            | ops::get_v5_operations_by_operation_results::NAME
             | ops::get_v5_policies::NAME
             | ops::get_v5_policies_by_policy::NAME
             | ops::get_v5_pool_maintenance::NAME
@@ -299,6 +300,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::get_v5_operations::NAME => Some((ops::get_v5_operations::AUTH, None)),
         ops::get_v5_operations_by_operation::NAME => Some((ops::get_v5_operations_by_operation::AUTH, None)),
+        ops::get_v5_operations_by_operation_results::NAME => Some((ops::get_v5_operations_by_operation_results::AUTH, None)),
         ops::get_v5_policies::NAME => Some((ops::get_v5_policies::AUTH, Some(AdminAction::ListUserPoliciesAdminAction))),
         ops::get_v5_policies_by_policy::NAME => {
             Some((ops::get_v5_policies_by_policy::AUTH, Some(AdminAction::GetPolicyAdminAction)))
@@ -854,7 +856,7 @@ mod tests {
         use ops::{
             get_v5_cluster as cluster, get_v5_cluster_snapshot as snapshot, get_v5_data_usage as usage,
             get_v5_health_report as health, get_v5_operations as operations, get_v5_operations_by_operation as operation,
-            get_v5_storage as storage,
+            get_v5_operations_by_operation_results as operation_results, get_v5_storage as storage,
             post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys,
             post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key as vector_query,
         };
@@ -867,6 +869,7 @@ mod tests {
             (usage::NAME, usage::AUTH, None),
             (operations::NAME, operations::AUTH, None),
             (operation::NAME, operation::AUTH, None),
+            (operation_results::NAME, operation_results::AUTH, None),
             (vector_keys::NAME, vector_keys::AUTH, None),
             (vector_query::NAME, vector_query::AUTH, None),
         ] {
