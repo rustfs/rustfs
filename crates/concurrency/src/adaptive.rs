@@ -697,8 +697,8 @@ mod tests {
         use std::task::{Context, Poll, Waker};
         let gate = AdaptiveAdmission::new(NonZeroU16::new(8).expect("bounded test owner"), 1);
         let held = gate.acquire().await;
-        let mut first = Box::pin(gate.acquire());
-        let mut second = Box::pin(gate.acquire());
+        let mut first = std::pin::pin!(gate.acquire());
+        let mut second = std::pin::pin!(gate.acquire());
         let mut context = Context::from_waker(Waker::noop());
         assert!(first.as_mut().poll(&mut context).is_pending());
         assert!(second.as_mut().poll(&mut context).is_pending());
@@ -722,7 +722,7 @@ mod tests {
         let gate = AdaptiveAdmission::new(NonZeroU16::new(8).expect("bounded test owner"), 0);
         let mut head = Box::pin(gate.acquire());
         let mut middle = Box::pin(gate.acquire());
-        let mut tail = Box::pin(gate.acquire());
+        let mut tail = std::pin::pin!(gate.acquire());
         let mut context = Context::from_waker(Waker::noop());
         assert!(head.as_mut().poll(&mut context).is_pending());
         assert!(middle.as_mut().poll(&mut context).is_pending());
@@ -756,7 +756,7 @@ mod tests {
         use std::task::{Context, Poll, Waker};
         let gate = AdaptiveAdmission::new(NonZeroU16::new(2).expect("two units"), 0);
         let mut head = Box::pin(gate.acquire());
-        let mut next = Box::pin(gate.acquire());
+        let mut next = std::pin::pin!(gate.acquire());
         let mut context = Context::from_waker(Waker::noop());
         assert!(head.as_mut().poll(&mut context).is_pending());
         assert!(next.as_mut().poll(&mut context).is_pending());
@@ -774,8 +774,8 @@ mod tests {
     async fn one_resize_serves_multiple_fifo_turns_but_stored_wakes_cannot_bypass_expiry() {
         use std::task::{Context, Poll, Waker};
         let gate = AdaptiveAdmission::new(NonZeroU16::new(2).expect("two units"), 0);
-        let mut first = Box::pin(gate.acquire());
-        let mut second = Box::pin(gate.acquire());
+        let mut first = std::pin::pin!(gate.acquire());
+        let mut second = std::pin::pin!(gate.acquire());
         let mut context = Context::from_waker(Waker::noop());
         assert!(first.as_mut().poll(&mut context).is_pending());
         assert!(second.as_mut().poll(&mut context).is_pending());
@@ -789,7 +789,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         drop(one);
         drop(two);
-        let mut expired = Box::pin(gate.acquire());
+        let mut expired = std::pin::pin!(gate.acquire());
         assert!(expired.as_mut().poll(&mut context).is_pending(), "stored wake is not a fresh lease");
         gate.set_sampled_limit(1, Duration::from_secs(1));
         let Poll::Ready(renewed) = expired.as_mut().poll(&mut context) else {

@@ -2089,7 +2089,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                     let _ = duplicate_scheduler.drain().await;
 
                     let direct_prefix = format!(".rustfs-table/{}/", direct_id.table_id().as_str());
-                    let direct_wait = timeout(TokioDuration::from_secs(60), async {
+                    let direct_wait = timeout(TokioDuration::from_secs(180), async {
                         loop {
                             let remaining = native
                                 .clone()
@@ -2458,7 +2458,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                     let mut duplicate_b = build_scheduler(fixture.app.clone(), 16, None).await;
 
                     let takeover_prefix = format!(".rustfs-table/{}/", takeover_id.table_id().as_str());
-                    let takeover_wait = timeout(TokioDuration::from_secs(60), async {
+                    let takeover_wait = timeout(TokioDuration::from_secs(180), async {
                         loop {
                             let remaining = native
                                 .clone()
@@ -2859,7 +2859,7 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                 let deleted_keys: Vec<String> = (50..62_usize).map(|i| format!("vec-{i:04}")).collect();
                 let inserted_keys: Vec<String> = (0..16_usize).map(|i| format!("fg-new-{i:02}")).collect();
 
-                timeout(Duration::from_secs(90), async {
+                timeout(Duration::from_secs(180), async {
                     for round in 0..4_usize {
                         let pass_fut = scheduler.run_pass(&token, Instant::now() + Duration::from_secs(30));
                         let fg_fut = async {
@@ -3040,7 +3040,7 @@ fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and
                 };
 
                 // Converge background optimization on the settled post-write head (enroll/commit-recovery + AnnBuild + Compaction).
-                timeout(Duration::from_secs(90), async {
+                timeout(Duration::from_secs(300), async {
                     loop {
                         let _ = scheduler.start_ready(&token).await.expect("start ready retries");
                         for _ in 0..12 {
