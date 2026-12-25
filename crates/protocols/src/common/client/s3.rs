@@ -193,9 +193,7 @@ pub trait StorageBackend: Send + Sync {
     /// Create a new bucket.
     async fn create_bucket(&self, bucket: &str, credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error>;
     /// Create a bucket only when it does not already exist, rejecting a competing or existing bucket.
-    async fn create_bucket_if_absent(&self, bucket: &str, credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error> {
-        self.create_bucket(bucket, credentials).await
-    }
+    async fn create_bucket_if_absent(&self, bucket: &str, credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error>;
     /// Delete a bucket (must be empty)
     async fn delete_bucket(&self, bucket: &str, credentials: &Credentials) -> Result<DeleteBucketOutput, Self::Error>;
     /// Server-side copy of an object from one bucket+key to another.

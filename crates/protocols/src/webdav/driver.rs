@@ -1084,12 +1084,20 @@ where
         self.session_context.credentials()
     }
 
-    fn is_missing_head_object_error(error: &str) -> bool {
-        let lower = error.to_ascii_lowercase();
-        lower.contains("nosuchkey")
-            || lower.contains("notfound")
-            || lower.contains("not found")
-            || lower.contains("status code: 404")
+    fn is_missing_head_object_error<E: std::fmt::Display + 'static>(error: &E) -> bool {
+        let any = error as &dyn std::any::Any;
+        if let Some(err) = any.downcast_ref::<rustfs_s3_types::S3Error>() {
+            return matches!(err.code(), S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchBucket);
+        }
+        #[cfg(test)]
+        if let Some(err) = any.downcast_ref::<crate::common::dummy_storage::DummyError>() {
+            return matches!(
+                err,
+                crate::common::dummy_storage::DummyError::NoSuchKey(_)
+                    | crate::common::dummy_storage::DummyError::NoSuchBucket(_)
+            );
+        }
+        false
     }
 
     async fn prefix_has_entries(&self, bucket: &str, prefix: &str) -> FsResult<bool> {
@@ -1102,7 +1110,10 @@ where
         self.storage
             .authorize_list_objects(&self.session_context, &list_input)
             .await
-            .map_err(|_| FsError::Forbidden)?;
+            .map_err(|error| match error {
+                AuthorizationError::AccessDenied => FsError::Forbidden,
+                AuthorizationError::IamUnavailable => FsError::GeneralFailure,
+            })?;
 
         let output = self
             .storage
@@ -1240,20 +1251,21 @@ where
     async fn probe_head_object(&self, bucket: &str, key: &str) -> FsResult<HeadObjectProbe> {
         let credentials = self.credentials();
 
-        if self
+        match self
             .storage
             .authorize_operation(&self.session_context, &S3Action::HeadObject, bucket, Some(key))
             .await
-            .is_err()
         {
-            return Ok(HeadObjectProbe::Forbidden);
+            Ok(()) => {}
+            Err(AuthorizationError::AccessDenied) => return Ok(HeadObjectProbe::Forbidden),
+            Err(AuthorizationError::IamUnavailable) => return Err(FsError::GeneralFailure),
         }
 
         match self.storage.head_object(bucket, key, credentials).await {
             Ok(output) => Ok(HeadObjectProbe::Found(Box::new(output))),
             Err(e) => {
                 let err_msg = e.to_string();
-                if Self::is_missing_head_object_error(&err_msg) {
+                if Self::is_missing_head_object_error(&e) {
                     Ok(HeadObjectProbe::Missing)
                 } else {
                     error!(
@@ -2996,6 +3008,9 @@ mod tests {
     #[tokio::test]
     async fn mkcol_bucket_write_only_create_only_conflict_returns_exists() {
         let backend = DummyBackend::new();
+        // A write-only caller must not probe HeadBucket: if it did, this queued
+        // Ok would turn the first create into Exists before create_bucket_if_absent.
+        backend.queue_head_bucket_ok();
         backend.queue_create_bucket_err(DummyError::BucketAlreadyExists("bucket".to_string()));
         let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
         let path = DavPath::new("/bucket/").expect("path");
@@ -3050,10 +3065,53 @@ mod tests {
             .await
             .expect("write-only caller can create a missing marker");
         assert!(backend.head_object_calls().is_empty());
+        assert!(backend.list_objects_calls().is_empty());
         let puts = backend.put_object_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0].key, "private/");
         assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_implicit_directory_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_not_found();
+        backend.queue_list_objects_v2_ok_with_keys(&["dir/file"]);
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/dir").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "implicit directory must report Exists");
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_head_object_text_not_found_is_not_treated_as_missing() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_err(DummyError::Injected("backend node not found".to_owned()));
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/dir").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::GeneralFailure)));
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_probe_iam_outage_is_general_failure() {
+        let backend = DummyBackend::new();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+
+        let probe = with_test_iam_unavailable(driver.probe_head_object("bucket", "dir")).await;
+        assert!(matches!(probe, Err(FsError::GeneralFailure)));
+        assert!(backend.head_object_calls().is_empty());
+
+        let list = with_test_iam_unavailable(driver.prefix_has_entries("bucket", "dir/")).await;
+        assert!(matches!(list, Err(FsError::GeneralFailure)));
+        assert!(backend.list_objects_calls().is_empty());
     }
 
     #[tokio::test]
@@ -3187,6 +3245,14 @@ mod tests {
 
         async fn create_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error> {
             unreachable!("parse_path tests should not hit storage")
+        }
+
+        async fn create_bucket_if_absent(
+            &self,
+            bucket: &str,
+            credentials: &Credentials,
+        ) -> Result<CreateBucketOutput, Self::Error> {
+            self.create_bucket(bucket, credentials).await
         }
 
         async fn delete_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<DeleteBucketOutput, Self::Error> {
@@ -3543,6 +3609,14 @@ mod tests {
 
         async fn create_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error> {
             unreachable!("create_bucket is not used in rename regression tests")
+        }
+
+        async fn create_bucket_if_absent(
+            &self,
+            bucket: &str,
+            credentials: &Credentials,
+        ) -> Result<CreateBucketOutput, Self::Error> {
+            self.create_bucket(bucket, credentials).await
         }
 
         async fn delete_bucket(&self, bucket: &str, _credentials: &Credentials) -> Result<DeleteBucketOutput, Self::Error> {
