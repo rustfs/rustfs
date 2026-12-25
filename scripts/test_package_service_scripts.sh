@@ -490,6 +490,47 @@ if ! sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_
   exit 1
 fi
 
+
+# Writable leaf directories below root-owned safe ancestors remain writable;
+# writable strict ancestors and symlink leaves are rejected, and the leaf is not cached.
+mock_stat_dir="${test_tmp}/stat-mock"
+/bin/mkdir -p "$mock_stat_dir" "${test_tmp}/sandbox/root-owned/leaf-volume" "${test_tmp}/sandbox/root-owned/writable-parent/leaf-volume" "${test_tmp}/sandbox/root-owned/cached-leaf"
+cat > "$mock_stat_dir/stat" <<'SCRIPT'
+#!/bin/sh
+for arg in "$@"; do path=$arg; done
+case "$path" in
+    */writable-parent) printf '1000 770\n' ;;
+    *) printf '0 755\n' ;;
+esac
+SCRIPT
+/bin/chmod +x "$mock_stat_dir/stat"
+leaf_path="${test_tmp}/sandbox/root-owned/leaf-volume"
+if env PATH="$mock_stat_dir:/usr/bin:/bin:/usr/sbin:/sbin" /bin/sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "$leaf_path"; then
+  echo "FAIL: writable leaf volume was rejected under root-owned ancestors" >&2
+  exit 1
+fi
+if ! env PATH="$mock_stat_dir:/usr/bin:/bin:/usr/sbin:/sbin" /bin/sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_tmp}/sandbox/root-owned/writable-parent/leaf-volume"; then
+  echo "FAIL: writable strict ancestor was accepted" >&2
+  exit 1
+fi
+leaf_cache="${test_tmp}/leaf-cache"
+/bin/mkdir -p "$leaf_cache"
+cached_leaf="${test_tmp}/sandbox/root-owned/cached-leaf"
+if env PATH="$mock_stat_dir:/usr/bin:/bin:/usr/sbin:/sbin" /bin/sh -c '. "$1"; path_check_cache=$3; path_has_symlink_component "$2"' _ "$helper_script" "$cached_leaf" "$leaf_cache"; then
+  echo "FAIL: cached leaf path was rejected before symlink check" >&2
+  exit 1
+fi
+if [ -e "${leaf_cache}${cached_leaf}" ]; then
+  echo "FAIL: path_has_symlink_component cached the leaf component" >&2
+  exit 1
+fi
+rm -rf "$cached_leaf"
+ln -s /etc "$cached_leaf"
+if ! env PATH="$mock_stat_dir:/usr/bin:/bin:/usr/sbin:/sbin" /bin/sh -c '. "$1"; path_check_cache=$3; path_has_symlink_component "$2"' _ "$helper_script" "$cached_leaf" "$leaf_cache"; then
+  echo "FAIL: path_has_symlink_component missed a leaf symlink" >&2
+  exit 1
+fi
+
 # Restore a normal configuration before the parser failure test.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
 RUSTFS_OBS_LOG_DIRECTORY=/srv/rustfs-logs
@@ -507,6 +548,37 @@ chmod +x "${test_tmp}/fail-bin/awk"
 : > "$PACKAGE_SCRIPT_LOG"
 PATH="${test_tmp}/fail-bin:${PATH}" run_script after-install configure 1.0.1
 [[ "$(cat "$dropin_file")" == "$driven_before" ]]
+
+# A NUL byte anywhere in the bounded input fails closed and preserves the drop-in.
+driven_before=$(cat "$dropin_file")
+printf 'RUSTFS_VOLUMES="/e\000tc"\n' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
+
+# A head read failure must preserve the drop-in instead of treating config as empty.
+driven_before=$(cat "$dropin_file")
+/bin/mkdir -p "${test_tmp}/fail-head-bin"
+cat > "${test_tmp}/fail-head-bin/head" <<'SCRIPT'
+#!/bin/sh
+printf 'RUSTFS_OBS_LOG_DIRECTORY=/srv/partial\n'
+exit 1
+SCRIPT
+/bin/chmod +x "${test_tmp}/fail-head-bin/head"
+PATH="${test_tmp}/fail-head-bin:${PATH}" run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
+
+# Backslash and double-quote characters cannot reach ReadWritePaths quoting.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_TARGET_STORE_DIR='/srv/bad"path'
+RUSTFS_KMS_KEY_DIR='/srv/bad\path'
+ENVEOF
+run_script after-install configure 1.0.1
+[[ ! -e "$dropin_file" ]]
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_OBS_LOG_DIRECTORY=/srv/rustfs-logs
+ENVEOF
+run_script after-install configure 1.0.1
+[[ -f "$dropin_file" ]]
 
 # Symlinked drop-in files and directories must not be followed or written.
 rm -f "$dropin_file"

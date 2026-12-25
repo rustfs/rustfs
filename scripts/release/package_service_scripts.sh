@@ -19,6 +19,18 @@ fi
 dropin_dir=/etc/systemd/system/rustfs.service.d
 dropin_file=$dropin_dir/10-rustfs-package-paths.conf
 dropin_marker='# Managed by rustfs package postinst for existing configuration paths.'
+cleanup_path_temp() {
+    if [ -n "${input_snapshot:-}" ]; then rm -f "$input_snapshot"; fi
+    if [ -n "${filtered_paths_file:-}" ]; then rm -rf "$filtered_paths_file"; fi
+    if [ -n "${path_check_cache:-}" ]; then rm -rf "$path_check_cache"; fi
+    input_snapshot=
+    filtered_paths_file=
+    path_check_cache=
+}
+trap cleanup_path_temp EXIT
+trap 'cleanup_path_temp; trap - HUP; kill -s HUP $$' HUP
+trap 'cleanup_path_temp; trap - INT; kill -s INT $$' INT
+trap 'cleanup_path_temp; trap - TERM; kill -s TERM $$' TERM
 path_has_symlink_component() {
     path=$1
     prefix=
@@ -30,7 +42,7 @@ path_has_symlink_component() {
         esac
         [ -n "$component" ] || continue
         prefix="$prefix/$component"
-        if [ -n "${path_check_cache:-}" ] && [ -e "$path_check_cache$prefix" ]; then
+        if [ -n "$rest" ] && [ -n "${path_check_cache:-}" ] && [ -e "$path_check_cache$prefix" ]; then
             continue
         fi
         if [ -L "$prefix" ]; then
@@ -38,6 +50,9 @@ path_has_symlink_component() {
         fi
         if [ ! -e "$prefix" ]; then
             return 1
+        fi
+        if [ -z "$rest" ]; then
+            continue
         fi
         metadata=$(stat -c '%u %a' "$prefix" 2>/dev/null) || metadata=$(stat -f '%u %Lp' "$prefix" 2>/dev/null) || return 0
         owner=${metadata%% *}
@@ -59,7 +74,17 @@ path_has_symlink_component() {
 }
 if [ -f /etc/default/rustfs ] && [ ! -L /etc/default/rustfs ]; then
 parse_failed=0
-configured_paths=$(head -c 1048577 /etc/default/rustfs | awk '
+configured_paths=
+if input_snapshot=$(mktemp "${TMPDIR:-/tmp}/rustfs-input.XXXXXX" 2>/dev/null); then
+    if ! head -c 1048577 /etc/default/rustfs > "$input_snapshot"; then
+        parse_failed=1
+    fi
+else
+    input_snapshot=
+    parse_failed=1
+fi
+if [ "$parse_failed" -eq 0 ]; then
+configured_paths=$(LC_ALL=C tr '\000' '\037' < "$input_snapshot" | awk '
 BEGIN {
     MAX_PATHS = 10000
     MAX_RANGES = 8
@@ -104,6 +129,7 @@ function valid_path(path,    n, parts, i, comp) {
     if (path == "" || path == "/" || substr(path, 1, 1) != "/") return 0
     if (length(path) > MAX_PATH_LEN) return 0
     if (path ~ /[\001-\037\177]/) return 0
+    if (index(path, "\\") > 0 || index(path, "\"") > 0) return 0
     if (path ~ /\/\//) return 0
     if (is_protected_path(path)) return 0
     n = split(path, parts, "/")
@@ -444,6 +470,10 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
     }
 }
 {
+    if (index($0, "\037") > 0) {
+        parse_fatal = 1
+        exit 2
+    }
     raw = $0
     sub(/\r$/, "", raw)
     total_bytes += length(raw) + 1
@@ -530,6 +560,11 @@ END {
     }
 }
 ') || parse_failed=1
+fi
+if [ -n "$input_snapshot" ]; then
+    rm -f "$input_snapshot"
+    input_snapshot=
+fi
 if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
     if ! configured_paths=$(printf '%s\n' "$configured_paths" | LC_ALL=C sort -u); then
         echo "warning: failed to sort /etc/default/rustfs paths; keeping existing systemd path drop-in" >&2
@@ -544,7 +579,6 @@ fi
 if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
     filtered_paths_file=$(mktemp "${TMPDIR:-/tmp}/rustfs-paths.XXXXXX")
     path_check_cache=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-path-cache.XXXXXX")
-    trap 'if [ -n "${filtered_paths_file:-}" ]; then rm -rf "$filtered_paths_file"; fi; if [ -n "${path_check_cache:-}" ]; then rm -rf "$path_check_cache"; fi' EXIT HUP INT TERM
     while IFS= read -r path; do
         [ -n "$path" ] || continue
         case $path in
@@ -559,9 +593,7 @@ if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
 $configured_paths
 EOF
     configured_paths=$(cat "$filtered_paths_file")
-    rm -rf "$filtered_paths_file" "$path_check_cache"
-    filtered_paths_file=
-    path_check_cache=
+    cleanup_path_temp
 fi
 if [ -n "$configured_paths" ]; then
     if [ ! -L "$dropin_dir" ] && { [ ! -e "$dropin_dir" ] || [ -d "$dropin_dir" ]; } && [ ! -L "$dropin_file" ]; then
@@ -574,8 +606,6 @@ if [ -n "$configured_paths" ]; then
             awk '
 function quote_write_path(path) {
     if (path ~ /^[A-Za-z0-9._+@:={}\/-]+$/) return "-" path
-    gsub(/\\/, "\\\\", path)
-    gsub(/"/, "\\\"", path)
     gsub(/%/, "%%", path)
     return "\"-" path "\""
 }
