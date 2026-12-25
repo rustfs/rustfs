@@ -366,6 +366,8 @@ fn replication_extension_policy_action(route: ReplicationExtRoute) -> Action {
     }
 }
 
+/// Fixed upper bound for the `older-than` reset window: 36,600 days
+/// (3,162,240,000 seconds), independent of calendar-year length.
 const MAX_RESET_OLDER_THAN_DAYS: i64 = 36_600;
 
 fn parse_reset_start_target(uri: &Uri) -> S3Result<ReplicationResetStartRequest> {
@@ -383,7 +385,7 @@ fn parse_reset_start_target(uri: &Uri) -> S3Result<ReplicationResetStartRequest>
             if duration > time::Duration::days(MAX_RESET_OLDER_THAN_DAYS) {
                 return Err(S3Error::with_message(
                     S3ErrorCode::InvalidRequest,
-                    "invalid older-than query parameter: duration must not exceed 100 years",
+                    "invalid older-than query parameter: duration must not exceed 36600 days",
                 ));
             }
             let reset_before = now.checked_sub(duration).ok_or_else(|| {
