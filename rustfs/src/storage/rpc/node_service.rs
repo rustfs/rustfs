@@ -12172,6 +12172,94 @@ mod tests {
         assert!(delete_response.error.is_some());
     }
 
+    const INVALID_DELETE_VOLUMES: &[&str] = &[
+        ".rustfs.sys",
+        ".minio.sys",
+        ".rustfs.sys/tmp",
+        "./.rustfs.sys",
+        "bucket/../.minio.sys",
+        "bucket/child",
+        r"bucket\child",
+        ".RUSTFS.SYS",
+        "./.rustfs.sys/multipart",
+        ".rustfs.sys/multipart/",
+        "ab",
+    ];
+
+    #[tokio::test]
+    async fn test_delete_volume_rejects_reserved_and_invalid_names() {
+        let service = create_test_node_service();
+
+        for volume in INVALID_DELETE_VOLUMES.iter().copied().chain([".rustfs.sys/multipart"]) {
+            let request = Request::new(DeleteVolumeRequest {
+                disk: "invalid-disk-path".to_string(),
+                volume: volume.to_string(),
+                force: true,
+            });
+            let response = service
+                .delete_volume(request)
+                .await
+                .expect("delete_volume RPC returns a response")
+                .into_inner();
+            assert!(!response.success, "delete_volume must reject {volume}");
+            assert!(
+                response
+                    .error
+                    .expect("rejection carries a disk error")
+                    .error_info
+                    .contains("Invalid arguments specified"),
+                "delete_volume must reject {volume} before disk lookup"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_paths_rejects_control_volumes_but_allows_multipart_staging() {
+        let service = create_test_node_service();
+
+        for &volume in INVALID_DELETE_VOLUMES {
+            let request = Request::new(DeletePathsRequest {
+                disk: "invalid-disk-path".to_string(),
+                volume: volume.to_string(),
+                paths: vec!["format.json".to_string()],
+            });
+            let response = service
+                .delete_paths(request)
+                .await
+                .expect("delete_paths RPC returns a response")
+                .into_inner();
+            assert!(!response.success, "delete_paths must reject {volume}");
+            assert!(
+                response
+                    .error
+                    .expect("rejection carries a disk error")
+                    .error_info
+                    .contains("Invalid arguments specified"),
+                "delete_paths must reject {volume} before disk lookup"
+            );
+        }
+
+        let request = Request::new(DeletePathsRequest {
+            disk: "invalid-disk-path".to_string(),
+            volume: ".rustfs.sys/multipart".to_string(),
+            paths: vec!["upload/xl.meta".to_string()],
+        });
+        let response = service
+            .delete_paths(request)
+            .await
+            .expect("delete_paths RPC returns a response")
+            .into_inner();
+        assert!(!response.success, "invalid disk still fails after validation");
+        assert!(
+            response
+                .error
+                .expect("disk lookup error")
+                .error_info
+                .contains("cannot find disk"),
+            "multipart staging volume passes volume validation and reaches disk lookup"
+        );
+    }
+
     #[tokio::test]
     async fn test_disk_info_invalid_disk() {
         let service = create_test_node_service();

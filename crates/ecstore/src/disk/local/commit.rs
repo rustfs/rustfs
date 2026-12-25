@@ -1037,6 +1037,11 @@ impl LocalDisk {
             #[cfg(test)]
             let root_owned = self.root.clone();
 
+            let inline_sync = self
+                .inline_sync
+                .as_ref()
+                .filter(|_| flat_inline_tmp && !no_inline && sync_metadata_files && sync_commit_directories)
+                .cloned();
             let fused_attempt = move |is_cancelled: &dyn Fn() -> bool| -> std::io::Result<FusedCommitAttempt> {
                 if let Some((source_directory, _)) = has_data_dir_path_owned.as_ref()
                     && let Err(err) = Self::reject_imported_multipart_anchor_std(source_directory)
@@ -1178,6 +1183,11 @@ impl LocalDisk {
                 }
                 .map_err(std::io::Error::other)?;
                 let destination_was_absent = old_destination_file.is_none();
+                // Register before preparing the file so a lone write never
+                // waits for potential future arrivals. Early returns drop both tickets.
+                let sync = inline_sync.as_ref().filter(|_| destination_was_absent);
+                let file_sync = sync.map(|stages| stages.file.enter());
+                let directory_sync = sync.map(|stages| stages.directory.enter());
                 let skip_parent = if destination_was_absent {
                     dst_volume_dir_owned.as_path()
                 } else {
@@ -1223,6 +1233,9 @@ impl LocalDisk {
                     staged_rollback_path = Some(StagedRollbackBackup(backup_path));
                 }
 
+                if let Some(pending) = file_sync {
+                    pending.arrive();
+                }
                 if no_inline {
                     let presynced_data_dir = sync_data_shards
                         && !probe_active
@@ -1429,6 +1442,9 @@ impl LocalDisk {
                     return Ok(FusedCommitAttempt::CommitErr(DiskError::Unexpected));
                 }
 
+                if let Some(pending) = directory_sync {
+                    pending.arrive();
+                }
                 if durability.syncs_metadata_commit_directory(rollback_data_dir.is_some()) {
                     if staged_rollback_path.is_none()
                         && rollback_data_dir.is_none()

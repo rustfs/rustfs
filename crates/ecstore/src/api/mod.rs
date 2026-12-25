@@ -538,7 +538,7 @@ pub mod disk {
         QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RenameDataResp, STORAGE_FORMAT_FILE, SnapshotLeaseToken,
         UNCLEAN_SHUTDOWN_MARKER_PATH, UpdateMetadataOpts, VolumeInfo, WalkDirOptions, is_quota_mutation_fence_path, new_disk,
-        validate_batch_read_version_item_count, validate_format_control_path,
+        validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
     };
     pub use crate::disk::{BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION, can_coalesce_file_writer_bytes, write_file_writer_bytes};
     pub use crate::disk::{
@@ -667,15 +667,16 @@ pub mod object {
         ERASURE_ALGORITHM, EcBlockSizeHintError, EcBlockSizeHintIgnoreReason, EcBlockSizeHintOutcome, EncryptionResolutionError,
         EncryptionResolutionErrorKind, GetObjectBodyCacheHook, GetObjectBodyCacheHookLookup, GetObjectBodySource,
         GetObjectReadCondition, GetObjectReadMetadata, GetObjectReader, GetObjectSink, GetObjectSinkSegmentFactory,
-        GetObjectSinkSegments, GetObjectSinkStream, GetObjectSinkWriter, NamespaceLockFence, ObjectEncryptionResolver,
-        ObjectInfo, ObjectLockConfigSnapshot, ObjectMutationHook, ObjectOptions, PutObjReader, QuotaAdmission,
-        RangedDecompressReader, ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition,
-        ResolvedEcBlockSize, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY, ScannerPublicationCommitScope,
-        ScannerPublicationCommitStartError, ScannerPublicationCommitState, ShardIntegrityWriteMode, StreamConsumer,
-        SwiftExpirationTarget, WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len,
-        is_supported_ec_block_size, lookup_get_object_body_cache_hook, notify_bucket_delete, parse_ec_block_size_hint,
-        register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint, take_ec_block_size_hint,
-        unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
+        GetObjectSinkSegments, GetObjectSinkStream, GetObjectSinkWriter, HourlyExpiryTarget as CurrentObjectSnapshot,
+        NamespaceLockFence, ObjectEncryptionResolver, ObjectInfo, ObjectLockConfigSnapshot, ObjectMutationHook, ObjectOptions,
+        PutObjReader, QuotaAdmission, RangedDecompressReader, ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest,
+        ReplicaTagRepairCondition, ResolvedEcBlockSize, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY,
+        ScannerPublicationCommitScope, ScannerPublicationCommitStartError, ScannerPublicationCommitState,
+        ShardIntegrityWriteMode, StreamConsumer, SwiftExpirationTarget, WriteCommitGuard, WriteCompletion,
+        get_object_body_cache_plaintext_len, is_supported_ec_block_size, lookup_get_object_body_cache_hook, notify_bucket_delete,
+        parse_ec_block_size_hint, register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint,
+        take_ec_block_size_hint, unregister_get_object_body_cache_hook, unregister_object_mutation_hook,
+        with_get_object_read_condition,
     };
     pub use crate::store::{
         ActiveMultipartPart, CompletedMultipartObject, PrepareSelectObjectSnapshotError, PreparedGetObjectReader,

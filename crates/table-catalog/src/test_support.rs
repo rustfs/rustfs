@@ -1140,6 +1140,35 @@ impl TableCatalogObjectBackend for TestCatalogObjectBackend {
         Ok(TableCatalogCleanupPage { objects, is_truncated })
     }
 
+    async fn list_catalog_identifier_tree_leaves_page(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        leaf: &str,
+        start_after: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> TableCatalogStoreResult<TableCatalogCleanupPage> {
+        let mut objects = self.list_objects_for_cleanup(bucket, prefix).await?;
+        objects.retain(|object| {
+            let Some(relative) = object.key.strip_prefix(prefix) else {
+                return false;
+            };
+            let mut components = relative.split('/');
+            components.next_back() == Some(leaf)
+                && components.all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                })
+        });
+        objects.sort_by(|left, right| left.key.cmp(&right.key));
+        objects.retain(|object| start_after.is_none_or(|after| object.key.as_str() > after));
+        let is_truncated = objects.len() >= limit.get();
+        objects.truncate(limit.get());
+        Ok(TableCatalogCleanupPage { objects, is_truncated })
+    }
+
     async fn ensure_no_multipart_uploads(&self, _bucket: &str) -> TableCatalogStoreResult<()> {
         Ok(())
     }

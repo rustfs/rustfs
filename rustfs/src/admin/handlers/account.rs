@@ -47,6 +47,7 @@ use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
+use rustfs_iam::error::{Error as IamError, is_err_config_not_found, is_err_no_such_policy, is_err_no_such_user};
 use rustfs_iam::mfa::service as mfa_service;
 use rustfs_iam::sys::is_rustfs_oidc_claims;
 use rustfs_madmin::account::{AccountMfaSummary, ChangePasswordRequest, IdentityType, SelfAccountInfo, SetUserSecretKeyRequest};
@@ -69,6 +70,24 @@ pub fn register_account_route(r: &mut S3Router<AdminOperation>) -> std::io::Resu
     r.insert(Method::POST, ACCOUNT_PASSWORD_ROUTE, AdminOperation(&ChangeOwnPasswordHandler {}))?;
 
     Ok(())
+}
+
+/// Records absent builtin identity or policy data that legitimately falls
+/// back to a federated/STS or empty-policy view. Any other IAM error is a
+/// backend failure rather than absence.
+fn is_absent_identity_record(error: &IamError) -> bool {
+    is_err_no_such_user(error) || is_err_config_not_found(error) || matches!(error, IamError::IAMActionNotAllowed)
+}
+
+fn is_absent_policy_record(error: &IamError) -> bool {
+    is_err_no_such_policy(error)
+        || is_err_no_such_user(error)
+        || is_err_config_not_found(error)
+        || matches!(error, IamError::IAMActionNotAllowed)
+}
+
+fn account_info_iam_unavailable() -> rustfs_s3_types::S3Error {
+    s3::error(S3ErrorCode::ServiceUnavailable, "failed to load account information from IAM")
 }
 
 /// `GET /rustfs/admin/v3/account/info`
@@ -97,9 +116,11 @@ impl Operation for SelfAccountInfoHandler {
         } else {
             match iam_store.get_user_info(&caller.access_key).await {
                 Ok(info) => (info.status.as_ref().to_string(), info.member_of.unwrap_or_default(), true),
-                // A federated session has no builtin user record; that is not an
-                // error, it just means there is nothing builtin to report.
-                Err(_) => ("enabled".to_string(), Vec::new(), false),
+                // A federated, STS, or service-account session has no builtin
+                // user record; that is not an error, it just means there is
+                // nothing builtin to report.
+                Err(error) if is_absent_identity_record(&error) => ("enabled".to_string(), Vec::new(), false),
+                Err(_) => return Err(account_info_iam_unavailable()),
             }
         };
 
@@ -107,20 +128,22 @@ impl Operation for SelfAccountInfoHandler {
             let (sts_policies, has_sts_mapping) = iam_store
                 .sts_policy_db_get_with_identity_mapping(&caller.access_key, &caller.credentials.groups)
                 .await
-                .unwrap_or_default();
+                .map_err(|_| account_info_iam_unavailable())?;
             if is_oidc || !has_builtin_user || has_sts_mapping {
                 sts_policies
             } else {
-                iam_store
-                    .policy_db_get(&caller.access_key, &caller.credentials.groups)
-                    .await
-                    .unwrap_or(sts_policies)
+                match iam_store.policy_db_get(&caller.access_key, &caller.credentials.groups).await {
+                    Ok(policies) => policies,
+                    Err(error) if is_absent_policy_record(&error) => sts_policies,
+                    Err(_) => return Err(account_info_iam_unavailable()),
+                }
             }
         } else {
-            iam_store
-                .policy_db_get(&caller.access_key, &caller.credentials.groups)
-                .await
-                .unwrap_or_default()
+            match iam_store.policy_db_get(&caller.access_key, &caller.credentials.groups).await {
+                Ok(policies) => policies,
+                Err(error) if is_absent_policy_record(&error) => Vec::new(),
+                Err(_) => return Err(account_info_iam_unavailable()),
+            }
         };
 
         // Reported inline rather than behind a second round trip, so a client
@@ -720,6 +743,20 @@ mod tests {
                 .expect("handler must broadcast the rotation to peer sites");
             assert!(revoke < broadcast, "{marker}: peer broadcast must not delay the local session revocation");
         }
+    }
+
+    #[test]
+    fn self_account_info_absorbs_only_absent_iam_records() {
+        assert!(is_absent_identity_record(&IamError::NoSuchUser("federated".to_string())));
+        assert!(is_absent_identity_record(&IamError::ConfigNotFound));
+        assert!(is_absent_identity_record(&IamError::IAMActionNotAllowed));
+        assert!(!is_absent_identity_record(&IamError::StringError("backend offline".to_string())));
+
+        assert!(is_absent_policy_record(&IamError::NoSuchPolicy));
+        assert!(is_absent_policy_record(&IamError::NoSuchUser("federated".to_string())));
+        assert!(is_absent_policy_record(&IamError::ConfigNotFound));
+        assert!(is_absent_policy_record(&IamError::IAMActionNotAllowed));
+        assert!(!is_absent_policy_record(&IamError::StringError("backend offline".to_string())));
     }
 
     #[test]
