@@ -35,6 +35,7 @@ use std::time::Duration;
 
 /// Default admin API path prefix on a RustFS endpoint.
 pub const DEFAULT_ADMIN_API_PREFIX: &str = "/rustfs/admin";
+const MINIO_ADMIN_API_PREFIX: &str = "/minio/admin";
 /// Default SigV4 region when the server has no explicit region configured.
 pub const DEFAULT_REGION: &str = "us-east-1";
 
@@ -356,17 +357,36 @@ pub struct AdminClient {
 }
 
 impl AdminClient {
-    /// Build a client for `endpoint` (e.g. `http://127.0.0.1:9000`) using root
-    /// or admin credentials. Requests are SigV4-signed with the same scheme
-    /// the server's admin router authenticates.
+    /// Build a client for the management origin (e.g. `http://127.0.0.1:9001`)
+    /// using root or admin credentials. Configure a reverse proxy's full
+    /// path prefix with [`Self::with_api_prefix`]. Requests are SigV4-signed
+    /// for that origin and redirects are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint is not an HTTP(S) origin or the HTTP
+    /// client cannot be initialized.
     pub fn new(endpoint: &str, access_key: &str, secret_key: &str) -> Result<Self, AdminClientError> {
         let url = reqwest::Url::parse(endpoint).map_err(|err| AdminClientError::InvalidEndpoint(err.to_string()))?;
-        if url.host_str().is_none() {
-            return Err(AdminClientError::InvalidEndpoint("endpoint has no host".to_string()));
+        let has_origin_shape = endpoint.split_once("://").is_some_and(|(_, authority)| {
+            let authority = authority.strip_suffix('/').unwrap_or(authority);
+            !authority.is_empty() && !authority.contains(['/', '\\', '@'])
+        });
+        if !has_origin_shape
+            || !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(AdminClientError::InvalidEndpoint(
+                "expected an HTTP(S) management origin; configure the API path separately".to_string(),
+            ));
         }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(AdminClientError::Transport)?;
         Ok(Self {
@@ -393,7 +413,11 @@ impl AdminClient {
         self
     }
 
-    /// Override the admin API path prefix (defaults to `/rustfs/admin`).
+    /// Override the full admin API path prefix (defaults to `/rustfs/admin`).
+    /// With `/proxy/rustfs/admin` or `/proxy/minio/admin`, the proxy or
+    /// server must remove the outer path before authentication. The SDK
+    /// sends the full path and signs the path after that removal. Other
+    /// prefixes are signed as sent.
     pub fn with_api_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.api_prefix = prefix.into();
         self
@@ -546,7 +570,13 @@ impl AdminClient {
     }
 
     /// Signed GET returning a decoded JSON body; escape hatch for endpoints
-    /// this client does not wrap yet.
+    /// this client does not wrap yet. Pass a path under the configured API
+    /// prefix, such as `/v3/scanner/status`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid path, a transport failure, an HTTP
+    /// error or redirect, or an invalid JSON response.
     pub async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, AdminClientError> {
         let url = self.url_for(path, &[])?;
         let request = self.sign_and_build(Method::GET, url, Vec::new(), None).await?;
@@ -567,10 +597,33 @@ impl AdminClient {
     }
 
     pub(crate) fn url_for(&self, path: &str, query: &[(&str, String)]) -> Result<reqwest::Url, AdminClientError> {
+        let invalid_path = || AdminClientError::InvalidEndpoint("expected a path under the configured API prefix".to_string());
+        let prefix = self.api_prefix.trim_end_matches('/');
+        let route = path.split_once('?').map_or(path, |(route, _)| route);
+        if !prefix.starts_with('/')
+            || prefix.contains("//")
+            || prefix.contains(['?', '#'])
+            || !route.starts_with('/')
+            || route.starts_with("//")
+            || path.contains('#')
+            || [prefix, DEFAULT_ADMIN_API_PREFIX, MINIO_ADMIN_API_PREFIX]
+                .iter()
+                .any(|&prefix| {
+                    route
+                        .strip_prefix(prefix)
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                })
+        {
+            return Err(invalid_path());
+        }
         let mut url = self
             .endpoint
-            .join(&format!("{}{}", self.api_prefix.trim_end_matches('/'), path))
+            .join(&format!("{prefix}{path}"))
             .map_err(|err| AdminClientError::InvalidEndpoint(err.to_string()))?;
+        // Refuse paths that URL parsing would normalize before signing.
+        if url.path() != format!("{prefix}{route}") {
+            return Err(invalid_path());
+        }
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (key, value) in query {
@@ -591,13 +644,25 @@ impl AdminClient {
         body: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<reqwest::Request, AdminClientError> {
-        let authority = match (url.host_str(), url.port_or_known_default()) {
+        let authority = match (url.host_str(), url.port()) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_string(),
             _ => return Err(AdminClientError::InvalidEndpoint("endpoint has no authority".to_string())),
         };
+        let api_prefix = self.api_prefix.trim_end_matches('/');
+        let proxy_prefix = [DEFAULT_ADMIN_API_PREFIX, MINIO_ADMIN_API_PREFIX]
+            .into_iter()
+            .find_map(|admin_prefix| api_prefix.strip_suffix(admin_prefix))
+            .unwrap_or_default();
+        let signing_path = url
+            .path()
+            .strip_prefix(proxy_prefix)
+            .ok_or_else(|| AdminClientError::InvalidEndpoint("request is outside the configured proxy prefix".to_string()))?;
+        let mut signing_url = url.clone();
+        signing_url.set_path(signing_path);
         let mut builder = http::Request::builder()
             .method(method.clone())
-            .uri(url.as_str())
+            .uri(signing_url.as_str())
             .header(http::header::HOST, &authority)
             .header("x-amz-content-sha256", rustfs_signer::constants::UNSIGNED_PAYLOAD);
         if let Some(content_type) = content_type {
@@ -625,11 +690,6 @@ impl AdminClient {
             .map_err(AdminClientError::Transport)?;
         let headers = request.headers_mut();
         for (name, value) in signed.headers().iter() {
-            // HOST is owned by the HTTP client; the signed value above was
-            // built from the same URL authority, so they always agree.
-            if name == http::header::HOST {
-                continue;
-            }
             headers.insert(name, value.clone());
         }
         Ok(request)
@@ -654,7 +714,7 @@ impl AdminClient {
     pub(crate) async fn execute_no_content(&self, request: reqwest::Request) -> Result<(), AdminClientError> {
         let response = self.http.execute(request).await?;
         let status = response.status();
-        if !status.is_success() {
+        if status != http::StatusCode::NO_CONTENT {
             let bytes = response.bytes().await?;
             return Err(AdminClientError::HttpStatus {
                 status: status.as_u16(),
@@ -922,8 +982,105 @@ mod tests {
 
     #[test]
     fn invalid_endpoint_is_rejected_without_io() {
-        let err = AdminClient::new("not a url", "ak", "sk").unwrap_err();
-        assert!(matches!(err, AdminClientError::InvalidEndpoint(_)));
+        for endpoint in [
+            "not a url",
+            "ftp://localhost",
+            "http://localhost/proxy",
+            "http://localhost/proxy/..",
+            "http://localhost/?query",
+            "http://localhost/#fragment",
+            "http://user@localhost",
+        ] {
+            assert!(
+                matches!(AdminClient::new(endpoint, "ak", "sk"), Err(AdminClientError::InvalidEndpoint(_))),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_admin_paths_are_rejected_before_request() {
+        let client = AdminClient::new("http://localhost:9001", "ak", "sk").expect("valid origin");
+        for prefix in [
+            "https://other.example/admin",
+            "//other.example",
+            "/a/../admin",
+            "/admin?x",
+            "/admin#x",
+        ] {
+            let client = client.clone().with_api_prefix(prefix);
+            assert!(
+                matches!(client.url_for("/v3/info", &[]), Err(AdminClientError::InvalidEndpoint(_))),
+                "{prefix}"
+            );
+        }
+        let client = client.with_api_prefix("/proxy/rustfs/admin/");
+        for path in [
+            "https://other.example/admin",
+            "//other.example/admin",
+            "/../../info",
+            "/%2e%2e/info",
+            "/rustfs/admin/v3/info",
+            "/proxy/rustfs/admin/v3/info",
+        ] {
+            assert!(matches!(client.url_for(path, &[]), Err(AdminClientError::InvalidEndpoint(_))), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_request_uses_canonical_host() {
+        for (origin, host) in [
+            ("https://example.com:443", "example.com"),
+            ("http://[::1]:9001", "[::1]:9001"),
+            ("http://[::1]:80", "[::1]"),
+        ] {
+            let client = AdminClient::new(origin, "ak", "sk").expect("valid origin");
+            let url = client.url_for("/v3/info", &[]).expect("valid route");
+            let request = client
+                .sign_and_build(http::Method::GET, url, Vec::new(), None)
+                .await
+                .expect("signed request");
+            assert_eq!(request.headers()[http::header::HOST], host);
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_signed_requests_to_the_configured_admin_prefix() {
+        let server = TestServer::spawn("{}", 200).await;
+        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk")
+            .expect("valid management origin")
+            .with_api_prefix("/proxy%20prefix/rustfs/admin/")
+            .with_region("us-west-2")
+            .with_session_token("test-token");
+
+        let _: serde_json::Value = client.get_json("/v3/info?limit=1").await.expect("management response");
+        let request = server.recorded();
+        assert_eq!(request.path, "/proxy%20prefix/rustfs/admin/v3/info");
+        assert_eq!(request.query, "limit=1");
+        assert_eq!(request.header("host"), Some(server.addr.to_string()));
+        assert_eq!(request.header("x-amz-security-token").as_deref(), Some("test-token"));
+        let authorization = request.header("authorization").expect("signed authorization");
+        assert!(authorization.contains("/us-west-2/s3/aws4_request"));
+        assert!(authorization.contains("x-amz-security-token"));
+    }
+
+    #[tokio::test]
+    async fn does_not_follow_redirects_and_rejects_html_for_no_content() {
+        let target = TestServer::spawn("{}", 200).await;
+        let redirect = TestServer::spawn_with_headers("", 307, &format!("location: http://{}/\r\n", target.addr)).await;
+        let client = AdminClient::new(&format!("http://{}", redirect.addr), "ak", "sk").expect("valid management origin");
+        assert!(matches!(
+            client.get_json::<serde_json::Value>("/v3/info").await,
+            Err(AdminClientError::HttpStatus { status: 307, .. })
+        ));
+        assert_eq!(target.request_count(), 0);
+
+        let static_site = TestServer::spawn("<html>Console</html>", 200).await;
+        let client = AdminClient::new(&format!("http://{}", static_site.addr), "ak", "sk").expect("valid management origin");
+        assert!(matches!(
+            client.delete_on_demand_migration("bucket").await,
+            Err(AdminClientError::HttpStatus { status: 200, .. })
+        ));
     }
 
     #[tokio::test]
