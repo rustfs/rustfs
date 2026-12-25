@@ -2165,10 +2165,27 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
     .await;
     assert_eq!(ap_pol_status, 200, "put AP policy: {ap_pol_body}");
 
-    // Duplicate <Policy> leaf element must fail closed with 400 MalformedXML without overwriting policy.
+    // Duplicate <Policy> carrying distinct valid proposed policy must fail closed with 400 MalformedXML
+    // and leave the previously stored AP policy intact (verified via GetAccessPointPolicy).
+    let proposed_ap_policy_json = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Sid": "ProposedReplacementMustNotPersist",
+            "Effect": "Allow",
+            "Principal": { "AWS": ["*"] },
+            "Action": ["s3express:CreateSession"],
+            "Resource": [&ap_arn]
+        }]
+    })
+    .to_string();
+    let proposed_ap_policy_escaped = proposed_ap_policy_json
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
     let dup_ap_pol_xml: &'static [u8] = Box::leak(
         format!(
-            "<PutAccessPointPolicyRequest><Policy>{ap_policy_xml_escaped}</Policy><Policy>{ap_policy_xml_escaped}</Policy></PutAccessPointPolicyRequest>"
+            "<PutAccessPointPolicyRequest><Policy>{proposed_ap_policy_escaped}</Policy><Policy>{proposed_ap_policy_escaped}</Policy></PutAccessPointPolicyRequest>"
         )
         .into_bytes()
         .into_boxed_slice(),
@@ -2187,8 +2204,26 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         dup_pol_body.contains("<Code>MalformedXML</Code>"),
         "expected MalformedXML: {dup_pol_body}"
     );
+    let (get_pol_status, get_pol_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::GET,
+        &format!("/v20180820/accesspoint/{ap_name}/policy"),
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        b"",
+    )
+    .await;
+    assert_eq!(get_pol_status, 200, "GetAccessPointPolicy after rejected update: {get_pol_body}");
+    let persisted_ap_policy =
+        rustfs_s3express::control::parse_access_point_policy_xml(get_pol_body.as_bytes()).expect("parse persisted AP policy XML");
+    assert_eq!(
+        persisted_ap_policy, ap_policy_json,
+        "rejected duplicate <Policy> must not overwrite persisted AP policy"
+    );
+    assert!(!persisted_ap_policy.contains("ProposedReplacementMustNotPersist"));
 
-    // Literal tag key/value round-trip (significant surrounding whitespace + XML entities) and duplicate <Key> rejection.
+    // Literal tag key/value round-trip (significant surrounding whitespace + XML entities) and pre/post state check
+    // on malformed TagResource carrying a distinct valid tag alongside duplicate <Key>.
     let encoded_ap_arn = ap_arn.replace(':', "%3A").replace('/', "%2F");
     let tag_path = format!("/v20180820/tags/{encoded_ap_arn}");
     let tag_xml = br#"<TagResourceRequest xmlns="http://awss3control.amazonaws.com/doc/2018-08-20/"><Tags><Tag><Key>  env &amp; tier  </Key><Value>  &quot;prod&quot;  </Value></Tag><Tag><Key> ws-only </Key><Value>   </Value></Tag></Tags></TagResourceRequest>"#;
@@ -2218,7 +2253,7 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
     assert_eq!(roundtripped_tags.get("  env & tier  ").map(String::as_str), Some("  \"prod\"  "));
     assert_eq!(roundtripped_tags.get(" ws-only ").map(String::as_str), Some("   "));
 
-    let dup_tag_xml = br#"<TagResourceRequest xmlns="http://awss3control.amazonaws.com/doc/2018-08-20/"><Tags><Tag><Key>a</Key><Key>b</Key><Value>v</Value></Tag></Tags></TagResourceRequest>"#;
+    let dup_tag_xml = br#"<TagResourceRequest xmlns="http://awss3control.amazonaws.com/doc/2018-08-20/"><Tags><Tag><Key>mutated-key</Key><Value>must-not-persist</Value></Tag><Tag><Key>a</Key><Key>b</Key><Value>v</Value></Tag></Tags></TagResourceRequest>"#;
     let (dup_tag_status, dup_tag_body) = send_s3_control_signed(
         &endpoint,
         http::Method::POST,
@@ -2232,6 +2267,144 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
     assert!(
         dup_tag_body.contains("<Code>MalformedXML</Code>"),
         "expected MalformedXML: {dup_tag_body}"
+    );
+    let (post_dup_tags_status, post_dup_tags_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::GET,
+        &tag_path,
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        b"",
+    )
+    .await;
+    assert_eq!(
+        post_dup_tags_status, 200,
+        "ListTagsForResource after rejected TagResource: {post_dup_tags_body}"
+    );
+    let post_dup_tags = rustfs_s3express::control::parse_tag_resource_xml(post_dup_tags_body.as_bytes())
+        .expect("parse post-rejection ListTagsForResource XML");
+    assert_eq!(
+        post_dup_tags, roundtripped_tags,
+        "rejected TagResource must preserve exact pre-existing tags"
+    );
+
+    // Literal-whitespace PutAccessPointScope + rejected duplicate <Scope> pre/post state check +
+    // signed session allow/deny authorization controls tying parsed literal scope directly to authz.
+    let scope_path = format!("/v20180820/accesspoint/{ap_name}/scope");
+    let lit_scope_xml = br#"<PutAccessPointScopeRequest xmlns="http://awss3control.amazonaws.com/doc/2018-08-20/"><Scope><Permissions><Permission>GetObject</Permission><Permission>PutObject</Permission></Permissions><Prefixes><Prefix>  lit &amp; dir/</Prefix></Prefixes></Scope></PutAccessPointScopeRequest>"#;
+    let (put_scope_status, put_scope_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::PUT,
+        &scope_path,
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        lit_scope_xml,
+    )
+    .await;
+    assert_eq!(put_scope_status, 200, "PutAccessPointScope literal prefix: {put_scope_body}");
+    let (get_scope_status, get_scope_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::GET,
+        &scope_path,
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        b"",
+    )
+    .await;
+    assert_eq!(get_scope_status, 200, "GetAccessPointScope: {get_scope_body}");
+    let persisted_scope = rustfs_s3express::control::parse_access_point_scope_xml(get_scope_body.as_bytes())
+        .expect("parse GetAccessPointScope XML");
+    assert_eq!(persisted_scope.permissions, vec!["GetObject", "PutObject"]);
+    assert_eq!(persisted_scope.prefixes, vec!["  lit & dir/"]);
+
+    let dup_scope_xml = br#"<PutAccessPointScopeRequest xmlns="http://awss3control.amazonaws.com/doc/2018-08-20/"><Scope><Permissions><Permission>DeleteObject</Permission></Permissions><Prefixes><Prefix>other/</Prefix></Prefixes></Scope><Scope><Permissions><Permission>GetObject</Permission></Permissions></Scope></PutAccessPointScopeRequest>"#;
+    let (dup_scope_status, dup_scope_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::PUT,
+        &scope_path,
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        dup_scope_xml,
+    )
+    .await;
+    assert_eq!(dup_scope_status, 400, "duplicate <Scope> must return 400: {dup_scope_body}");
+    assert!(
+        dup_scope_body.contains("<Code>MalformedXML</Code>"),
+        "expected MalformedXML: {dup_scope_body}"
+    );
+    let (post_scope_status, post_scope_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::GET,
+        &scope_path,
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        b"",
+    )
+    .await;
+    assert_eq!(post_scope_status, 200, "GetAccessPointScope after rejected update: {post_scope_body}");
+    let post_scope = rustfs_s3express::control::parse_access_point_scope_xml(post_scope_body.as_bytes())
+        .expect("parse post-rejection GetAccessPointScope XML");
+    assert_eq!(
+        post_scope, persisted_scope,
+        "rejected PutAccessPointScope must leave persisted literal scope unchanged"
+    );
+
+    let ap_lit_sess = root
+        .create_session()
+        .bucket(&ap_name)
+        .session_mode(SessionMode::ReadWrite)
+        .customize()
+        .config_override(disable_express_auto_session())
+        .send()
+        .await
+        .expect("create session on literal-scoped directory AP")
+        .credentials
+        .expect("session credentials");
+    let (lit_put_status, lit_put_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::PUT,
+        &format!("/{ap_name}/%20%20lit%20%26%20dir/allowed.txt"),
+        &ap_lit_sess,
+        b"literal-scope-ok",
+    )
+    .await;
+    assert_eq!(
+        lit_put_status, 200,
+        "PutObject matching literal leading-space prefix must be allowed: {lit_put_body}"
+    );
+    let (lit_get_status, lit_get_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::GET,
+        &format!("/{ap_name}/%20%20lit%20%26%20dir/allowed.txt"),
+        &ap_lit_sess,
+        b"",
+    )
+    .await;
+    assert_eq!(lit_get_status, 200, "GetObject matching literal prefix must succeed: {lit_get_body}");
+    assert_eq!(lit_get_body, "literal-scope-ok");
+    let (trimmed_put_status, trimmed_put_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::PUT,
+        &format!("/{ap_name}/lit%20%26%20dir/no-leading-space.txt"),
+        &ap_lit_sess,
+        b"must-be-denied",
+    )
+    .await;
+    assert_eq!(
+        trimmed_put_status, 403,
+        "PutObject omitting literal leading spaces must be denied: {trimmed_put_body}"
+    );
+    let (del_denied_status, del_denied_body) = send_express_session_signed(
+        &endpoint,
+        http::Method::DELETE,
+        &format!("/{ap_name}/%20%20lit%20%26%20dir/allowed.txt"),
+        &ap_lit_sess,
+        b"",
+    )
+    .await;
+    assert_eq!(
+        del_denied_status, 403,
+        "DeleteObject from rejected duplicate <Scope> must remain denied: {del_denied_body}"
     );
 
     let sa_ap_deny = outcome(
