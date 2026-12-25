@@ -23,6 +23,8 @@ OLD_IMAGE="${OLD_IMAGE:-rustfs/rustfs:latest}"
 NEW_IMAGE="${NEW_IMAGE:-rustfs/rustfs:latest}"
 COLD_IMAGE="${COLD_IMAGE:-${NEW_IMAGE}}"
 BASE_PORT="${BASE_PORT:-19400}"
+ADMIN_BASE_PORT="${ADMIN_BASE_PORT:-19500}"
+OLD_ADMIN_MODE="${OLD_ADMIN_MODE:-}"
 OUT_DIR="${OUT_DIR:-${PROJECT_ROOT}/target/manual-transition-1508-docker/$(date +%Y%m%dT%H%M%S)}"
 KEEP_UP=false
 ROLLBACK_PHASE="${ROLLBACK_PHASE:-after-terminal}"
@@ -57,7 +59,10 @@ Options:
   --old-image <image>          Old RustFS image for node1 and rollback node2
   --new-image <image>          New RustFS image for node2-node4
   --cold-image <image>         Cold-tier RustFS image (default: new image)
-  --base-port <port>           Host port base; cold uses base, hot nodes use base+1..4
+  --base-port <port>           Localhost S3 port base; cold uses base, hot nodes use base+1..4
+  --admin-base-port <port>     Localhost admin port base; hot nodes use base+1..4
+  --old-admin-mode <mode>      Old image admin mode: shared or dedicated
+                               Defaults to dedicated for the same image reference, shared otherwise
   --out-dir <path>             Artifact output directory
   --object-count <n>           Non-empty probe object count
   --tier <name>                Remote tier name
@@ -68,7 +73,7 @@ Options:
   -h, --help                   Show help
 
 Environment:
-  PROJECT_NAME OLD_IMAGE NEW_IMAGE COLD_IMAGE BASE_PORT OUT_DIR KEEP_UP
+  PROJECT_NAME OLD_IMAGE NEW_IMAGE COLD_IMAGE BASE_PORT ADMIN_BASE_PORT OLD_ADMIN_MODE OUT_DIR KEEP_UP
   HOT_ACCESS_KEY HOT_SECRET_KEY COLD_ACCESS_KEY COLD_SECRET_KEY
   TIER_NAME TIER_BUCKET TIER_PREFIX JOB_BUCKET JOB_PREFIX OBJECT_COUNT
   ROLLBACK_PHASE WAIT_TIMEOUT_SECS POLL_SECONDS TRANSITION_WORKERS
@@ -173,6 +178,14 @@ parse_args() {
         BASE_PORT="$(arg_value "$1" "${2:-}")"
         shift 2
         ;;
+      --admin-base-port)
+        ADMIN_BASE_PORT="$(arg_value "$1" "${2:-}")"
+        shift 2
+        ;;
+      --old-admin-mode)
+        OLD_ADMIN_MODE="$(arg_value "$1" "${2:-}")"
+        shift 2
+        ;;
       --out-dir)
         OUT_DIR="$(arg_value "$1" "${2:-}")"
         shift 2
@@ -231,6 +244,16 @@ hot_endpoint() {
   printf 'http://127.0.0.1:%s' "$((BASE_PORT + node_index))"
 }
 
+hot_admin_endpoint() {
+  local node_index="$1"
+  local mode="${2:-dedicated}"
+  if [[ "$mode" == shared ]]; then
+    hot_endpoint "$node_index"
+  else
+    printf 'http://127.0.0.1:%s' "$((ADMIN_BASE_PORT + node_index))"
+  fi
+}
+
 cold_endpoint() {
   printf 'http://127.0.0.1:%s' "$BASE_PORT"
 }
@@ -245,13 +268,37 @@ cleanup() {
 }
 
 write_compose_file() {
-  local node1_image
+  local node1_image node1_environment node1_admin_mapping=""
   COMPOSE_FILE="${OUT_DIR}/compose.yml"
   node1_image="$OLD_IMAGE"
+  node1_environment='*hot-env'
   if [[ "$OLD_NODE_PHASE" == "before-job" ]]; then
     node1_image="$NEW_IMAGE"
   fi
+  if [[ "$OLD_NODE_PHASE" == "before-job" || "$OLD_ADMIN_MODE" == dedicated ]]; then
+    node1_environment='*hot-admin-env'
+    node1_admin_mapping="      - \"127.0.0.1:$((ADMIN_BASE_PORT + 1)):9001\""
+  fi
   cat >"$COMPOSE_FILE" <<EOF
+x-hot-env: &hot-env
+  RUSTFS_ADDRESS: ":9000"
+  RUSTFS_ACCESS_KEY: "${HOT_ACCESS_KEY}"
+  RUSTFS_SECRET_KEY: "${HOT_SECRET_KEY}"
+  RUSTFS_VOLUMES: "$(hot_volumes)"
+  RUSTFS_SCANNER_ENABLED: "false"
+  RUSTFS_SCANNER_CYCLE: "3600"
+  RUSTFS_SCANNER_START_DELAY_SECS: "3600"
+  RUSTFS_MAX_TRANSITION_WORKERS: "${TRANSITION_WORKERS}"
+  RUSTFS_TRANSITION_QUEUE_CAPACITY: "${TRANSITION_QUEUE_CAPACITY}"
+  RUSTFS_TEST_FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT: "${FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT}"
+  RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
+  RUSTFS_OBS_LOGGER_LEVEL: "warn"
+x-hot-admin-env: &hot-admin-env
+  <<: *hot-env
+  RUSTFS_CONSOLE_ENABLE: "false"
+  RUSTFS_CONSOLE_ADDRESS: "0.0.0.0:9001"
+  RUSTFS_ADMIN_LEGACY_ON_S3: "false"
+
 services:
   cold:
     image: ${COLD_IMAGE}
@@ -270,7 +317,7 @@ services:
       - cold_data_2:/data/rustfs2
       - cold_data_3:/data/rustfs3
     ports:
-      - "${BASE_PORT}:9000"
+      - "127.0.0.1:${BASE_PORT}:9000"
     networks:
       - rustfs-1508-net
 
@@ -278,26 +325,15 @@ services:
     image: ${node1_image}
     hostname: node1
     user: "0:0"
-    environment: &hot-env
-      - RUSTFS_ADDRESS=:9000
-      - RUSTFS_ACCESS_KEY=${HOT_ACCESS_KEY}
-      - RUSTFS_SECRET_KEY=${HOT_SECRET_KEY}
-      - RUSTFS_VOLUMES=$(hot_volumes)
-      - RUSTFS_SCANNER_ENABLED=false
-      - RUSTFS_SCANNER_CYCLE=3600
-      - RUSTFS_SCANNER_START_DELAY_SECS=3600
-      - RUSTFS_MAX_TRANSITION_WORKERS=${TRANSITION_WORKERS}
-      - RUSTFS_TRANSITION_QUEUE_CAPACITY=${TRANSITION_QUEUE_CAPACITY}
-      - RUSTFS_TEST_FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT=${FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT}
-      - RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true
-      - RUSTFS_OBS_LOGGER_LEVEL=warn
+    environment: ${node1_environment}
     volumes:
       - node1_data_0:/data/rustfs0
       - node1_data_1:/data/rustfs1
       - node1_data_2:/data/rustfs2
       - node1_data_3:/data/rustfs3
     ports:
-      - "$((BASE_PORT + 1)):9000"
+      - "127.0.0.1:$((BASE_PORT + 1)):9000"
+${node1_admin_mapping}
     networks:
       - rustfs-1508-net
 
@@ -305,14 +341,15 @@ services:
     image: ${NEW_IMAGE}
     hostname: node2
     user: "0:0"
-    environment: *hot-env
+    environment: *hot-admin-env
     volumes:
       - node2_data_0:/data/rustfs0
       - node2_data_1:/data/rustfs1
       - node2_data_2:/data/rustfs2
       - node2_data_3:/data/rustfs3
     ports:
-      - "$((BASE_PORT + 2)):9000"
+      - "127.0.0.1:$((BASE_PORT + 2)):9000"
+      - "127.0.0.1:$((ADMIN_BASE_PORT + 2)):9001"
     networks:
       - rustfs-1508-net
 
@@ -320,14 +357,15 @@ services:
     image: ${NEW_IMAGE}
     hostname: node3
     user: "0:0"
-    environment: *hot-env
+    environment: *hot-admin-env
     volumes:
       - node3_data_0:/data/rustfs0
       - node3_data_1:/data/rustfs1
       - node3_data_2:/data/rustfs2
       - node3_data_3:/data/rustfs3
     ports:
-      - "$((BASE_PORT + 3)):9000"
+      - "127.0.0.1:$((BASE_PORT + 3)):9000"
+      - "127.0.0.1:$((ADMIN_BASE_PORT + 3)):9001"
     networks:
       - rustfs-1508-net
 
@@ -335,14 +373,15 @@ services:
     image: ${NEW_IMAGE}
     hostname: node4
     user: "0:0"
-    environment: *hot-env
+    environment: *hot-admin-env
     volumes:
       - node4_data_0:/data/rustfs0
       - node4_data_1:/data/rustfs1
       - node4_data_2:/data/rustfs2
       - node4_data_3:/data/rustfs3
     ports:
-      - "$((BASE_PORT + 4)):9000"
+      - "127.0.0.1:$((BASE_PORT + 4)):9000"
+      - "127.0.0.1:$((ADMIN_BASE_PORT + 4)):9001"
     networks:
       - rustfs-1508-net
 
@@ -379,7 +418,7 @@ curl_signed() {
   local method="$3"
   local url="$4"
   shift 4
-  curl -sS --aws-sigv4 "$AWS_SIGV4_SCOPE" --user "${access_key}:${secret_key}" -X "$method" "$url" "$@"
+  curl --noproxy '*' -sS --aws-sigv4 "$AWS_SIGV4_SCOPE" --user "${access_key}:${secret_key}" -X "$method" "$url" "$@"
 }
 
 curl_hot() {
@@ -406,7 +445,7 @@ wait_http_ok() {
   local start now code
   start="$(date +%s)"
   while true; do
-    code="$(curl -sS -o /dev/null -w '%{http_code}' "$url" || true)"
+    code="$(curl --noproxy '*' --max-time 3 -sS -o /dev/null -w '%{http_code}' "$url" || true)"
     printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$url" "$code" >>"${OUT_DIR}/health-${tag}.log"
     if [[ "$code" == "200" ]]; then
       return 0
@@ -422,12 +461,15 @@ wait_http_ok() {
 
 wait_cluster_ready() {
   local index endpoint
-  wait_http_ok "$(cold_endpoint)/health" "cold-live"
-  wait_http_ok "$(cold_endpoint)/health/ready" "cold-ready"
+  wait_http_ok "$(cold_endpoint)/health" "cold-live" || return 1
+  wait_http_ok "$(cold_endpoint)/health/ready" "cold-ready" || return 1
   for index in 1 2 3 4; do
     endpoint="$(hot_endpoint "$index")"
-    wait_http_ok "${endpoint}/health" "node${index}-live"
-    wait_http_ok "${endpoint}/health/ready" "node${index}-ready"
+    wait_http_ok "${endpoint}/health" "node${index}-live" || return 1
+    wait_http_ok "${endpoint}/health/ready" "node${index}-ready" || return 1
+    if [[ "$index" != 1 || "$OLD_NODE_PHASE" == before-job || "$OLD_ADMIN_MODE" == dedicated ]]; then
+      wait_http_ok "$(hot_admin_endpoint "$index")/health/ready" "node${index}-admin-ready" || return 1
+    fi
   done
 }
 
@@ -455,7 +497,7 @@ add_tier() {
   }
 }
 EOF
-  curl_hot PUT "$(hot_endpoint 2)/rustfs/admin/v3/tier" \
+  curl_hot PUT "$(hot_admin_endpoint 2)/rustfs/admin/v3/tier" \
     -H 'Content-Type: application/json' \
     --data-binary "@${body}" \
     -o "${OUT_DIR}/add-tier.response" \
@@ -464,21 +506,28 @@ EOF
 
 put_lifecycle() {
   local lifecycle="${OUT_DIR}/lifecycle.xml"
+  local checksum
   cat >"$lifecycle" <<EOF
-<LifecycleConfiguration>
+<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Rule>
     <ID>manual-transition-1508</ID>
-    <Filter><Prefix>${JOB_PREFIX}/</Prefix></Filter>
+    <Filter><And><Prefix>${JOB_PREFIX}/</Prefix><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></And></Filter>
     <Status>Enabled</Status>
     <Transition><Days>0</Days><StorageClass>${TIER_NAME}</StorageClass></Transition>
   </Rule>
 </LifecycleConfiguration>
 EOF
+  checksum="$(openssl dgst -sha256 -binary "$lifecycle" | openssl base64 -A)"
   curl_hot PUT "$(hot_endpoint 2)/${JOB_BUCKET}?lifecycle" \
     -H 'Content-Type: application/xml' \
+    -H "x-amz-checksum-sha256: ${checksum}" \
     --data-binary "@${lifecycle}" \
     -o "${OUT_DIR}/put-lifecycle.response" \
     -w "%{http_code}\n" >"${OUT_DIR}/put-lifecycle.http_code"
+  if [[ "$(cat "${OUT_DIR}/put-lifecycle.http_code")" != 200 ]]; then
+    log_error "S3 rejected the lifecycle fixture; see ${OUT_DIR}/put-lifecycle.response"
+    return 1
+  fi
 }
 
 seed_objects() {
@@ -500,7 +549,7 @@ start_transition_job() {
   query="${query}&prefix=$(url_encode "${JOB_PREFIX}/")"
   query="${query}&tier=$(url_encode "$TIER_NAME")"
   query="${query}&dryRun=false&maxObjects=${OBJECT_COUNT}&mode=async"
-  curl_hot POST "$(hot_endpoint 2)/rustfs/admin/v3/ilm/transition/run?${query}" \
+  curl_hot POST "$(hot_admin_endpoint 2)/rustfs/admin/v3/ilm/transition/run?${query}" \
     -o "${OUT_DIR}/run-response.json" \
     -w "%{http_code}\n" >"${OUT_DIR}/run-response.http_code" || true
   response="$(cat "${OUT_DIR}/run-response.json" 2>/dev/null || true)"
@@ -513,18 +562,24 @@ start_transition_job() {
   printf '%s\n' "$job_id" >"${OUT_DIR}/job-id.txt"
 }
 
-replace_node2_with_old_image() {
-  local network
-  network="$(network_name)"
-  log_info "Replacing node2 with old image ${OLD_IMAGE} for ${ROLLBACK_PHASE} rollback readback"
-  compose stop node2 >/dev/null
-  compose rm -f node2 >/dev/null
+replace_hot_node_with_old_image() {
+  local index="$1"
+  local suffix="$2"
+  local node="node${index}"
+  local -a ports=(-p "127.0.0.1:$((BASE_PORT + index)):9000")
+  if [[ "$OLD_ADMIN_MODE" == dedicated ]]; then
+    ports+=(-p "127.0.0.1:$((ADMIN_BASE_PORT + index)):9001"
+      -e RUSTFS_CONSOLE_ENABLE=false -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 -e RUSTFS_ADMIN_LEGACY_ON_S3=false)
+  fi
+  log_info "Replacing ${node} with old image ${OLD_IMAGE} (${suffix})"
+  compose stop "$node" >/dev/null
+  compose rm -f "$node" >/dev/null
   docker run -d \
-    --name "${PROJECT_NAME}-node2-rollback-old" \
-    --network "$network" \
-    --network-alias node2 \
+    --name "${PROJECT_NAME}-${node}-${suffix}" \
+    --network "$(network_name)" \
+    --network-alias "$node" \
     --user 0:0 \
-    -p "$((BASE_PORT + 2)):9000" \
+    "${ports[@]}" \
     -e RUSTFS_ADDRESS=:9000 \
     -e RUSTFS_ACCESS_KEY="$HOT_ACCESS_KEY" \
     -e RUSTFS_SECRET_KEY="$HOT_SECRET_KEY" \
@@ -537,48 +592,17 @@ replace_node2_with_old_image() {
     -e RUSTFS_TEST_FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT="$FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT" \
     -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true \
     -e RUSTFS_OBS_LOGGER_LEVEL=warn \
-    -v "${PROJECT_NAME}_node2_data_0:/data/rustfs0" \
-    -v "${PROJECT_NAME}_node2_data_1:/data/rustfs1" \
-    -v "${PROJECT_NAME}_node2_data_2:/data/rustfs2" \
-    -v "${PROJECT_NAME}_node2_data_3:/data/rustfs3" \
-    "$OLD_IMAGE" >/dev/null
-}
-
-replace_node1_with_old_image() {
-  local network
-  network="$(network_name)"
-  log_info "Replacing node1 with old image ${OLD_IMAGE} before manual transition job"
-  compose stop node1 >/dev/null
-  compose rm -f node1 >/dev/null
-  docker run -d \
-    --name "${PROJECT_NAME}-node1-before-job-old" \
-    --network "$network" \
-    --network-alias node1 \
-    --user 0:0 \
-    -p "$((BASE_PORT + 1)):9000" \
-    -e RUSTFS_ADDRESS=:9000 \
-    -e RUSTFS_ACCESS_KEY="$HOT_ACCESS_KEY" \
-    -e RUSTFS_SECRET_KEY="$HOT_SECRET_KEY" \
-    -e RUSTFS_VOLUMES="$(hot_volumes)" \
-    -e RUSTFS_SCANNER_ENABLED=false \
-    -e RUSTFS_SCANNER_CYCLE=3600 \
-    -e RUSTFS_SCANNER_START_DELAY_SECS=3600 \
-    -e RUSTFS_MAX_TRANSITION_WORKERS="$TRANSITION_WORKERS" \
-    -e RUSTFS_TRANSITION_QUEUE_CAPACITY="$TRANSITION_QUEUE_CAPACITY" \
-    -e RUSTFS_TEST_FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT="$FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT" \
-    -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true \
-    -e RUSTFS_OBS_LOGGER_LEVEL=warn \
-    -v "${PROJECT_NAME}_node1_data_0:/data/rustfs0" \
-    -v "${PROJECT_NAME}_node1_data_1:/data/rustfs1" \
-    -v "${PROJECT_NAME}_node1_data_2:/data/rustfs2" \
-    -v "${PROJECT_NAME}_node1_data_3:/data/rustfs3" \
+    -v "${PROJECT_NAME}_node${index}_data_0:/data/rustfs0" \
+    -v "${PROJECT_NAME}_node${index}_data_1:/data/rustfs1" \
+    -v "${PROJECT_NAME}_node${index}_data_2:/data/rustfs2" \
+    -v "${PROJECT_NAME}_node${index}_data_3:/data/rustfs3" \
     "$OLD_IMAGE" >/dev/null
 }
 
 poll_terminal_status() {
   local job_id="$1"
   local status_url status_json terminal_state
-  status_url="$(hot_endpoint 3)/rustfs/admin/v3/ilm/transition/jobs/${job_id}"
+  status_url="$(hot_admin_endpoint 3)/rustfs/admin/v3/ilm/transition/jobs/${job_id}"
   for _ in $(seq 1 "$POLL_SECONDS"); do
     status_json="$(curl_hot GET "$status_url")"
     printf '%s\n' "$status_json" >"${OUT_DIR}/status-terminal.json"
@@ -597,10 +621,14 @@ poll_terminal_status() {
 
 capture_old_node_readback() {
   local job_id="$1"
-  curl_hot GET "$(hot_endpoint 1)/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
+  local node2_mode="$OLD_ADMIN_MODE"
+  if [[ "$ROLLBACK_PHASE" == none ]]; then
+    node2_mode=dedicated
+  fi
+  curl_hot GET "$(hot_admin_endpoint 1 "$OLD_ADMIN_MODE")/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
     -o "${OUT_DIR}/old-node-status.response" \
     -w "%{http_code}\n" >"${OUT_DIR}/old-node-status.http_code" || true
-  curl_hot GET "$(hot_endpoint 2)/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
+  curl_hot GET "$(hot_admin_endpoint 2 "$node2_mode")/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
     -o "${OUT_DIR}/rollback-node2-status.response" \
     -w "%{http_code}\n" >"${OUT_DIR}/rollback-node2-status.http_code" || true
 }
@@ -730,6 +758,8 @@ cold_image=${COLD_IMAGE}
 old_image_id=$(image_id "${OUT_DIR}/old-image.inspect.json")
 new_image_id=$(image_id "${OUT_DIR}/new-image.inspect.json")
 base_port=${BASE_PORT}
+admin_base_port=${ADMIN_BASE_PORT}
+old_admin_mode=${OLD_ADMIN_MODE}
 tier=${TIER_NAME}
 job_bucket=${JOB_BUCKET}
 job_prefix=${JOB_PREFIX}
@@ -766,12 +796,29 @@ EOF
 main() {
   parse_args "$@"
   parse_positive_int "--base-port" "$BASE_PORT"
+  parse_positive_int "--admin-base-port" "$ADMIN_BASE_PORT"
+  if (( BASE_PORT < 1024 || BASE_PORT > 65531 || ADMIN_BASE_PORT < 1023 || ADMIN_BASE_PORT > 65531 ||
+        (BASE_PORT < ADMIN_BASE_PORT + 5 && ADMIN_BASE_PORT < BASE_PORT + 4) )); then
+    log_error "S3 and admin localhost port ranges must fit and not overlap"
+    return 1
+  fi
+  if [[ -z "$OLD_ADMIN_MODE" ]]; then
+    OLD_ADMIN_MODE=shared
+    if [[ "$OLD_IMAGE" == "$NEW_IMAGE" ]]; then
+      OLD_ADMIN_MODE=dedicated
+    fi
+  fi
+  if [[ "$OLD_ADMIN_MODE" != shared && "$OLD_ADMIN_MODE" != dedicated ]]; then
+    log_error "--old-admin-mode must be shared or dedicated"
+    return 1
+  fi
   parse_positive_int "--object-count" "$OBJECT_COUNT"
   validate_rollback_phase
   validate_old_node_phase
   require_cmd docker
   require_cmd curl
   require_cmd jq
+  require_cmd openssl
 
   mkdir -p "$OUT_DIR"
   write_compose_file
@@ -796,17 +843,20 @@ main() {
   seed_objects
   put_lifecycle
   if [[ "$OLD_NODE_PHASE" == "before-job" ]]; then
-    replace_node1_with_old_image
+    replace_hot_node_with_old_image 1 before-job-old
     wait_http_ok "$(hot_endpoint 1)/health" "node1-old-live" || true
     wait_http_ok "$(hot_endpoint 1)/health/ready" "node1-old-ready" || true
+    if [[ "$OLD_ADMIN_MODE" == dedicated ]]; then
+      wait_http_ok "$(hot_admin_endpoint 1)/health/ready" "node1-old-admin-ready" || true
+    fi
   fi
   if start_transition_job; then
     if [[ "$ROLLBACK_PHASE" == "in-flight" ]]; then
-      replace_node2_with_old_image
+      replace_hot_node_with_old_image 2 rollback-old
     fi
     poll_terminal_status "$(cat "${OUT_DIR}/job-id.txt")" || true
     if [[ "$ROLLBACK_PHASE" == "after-terminal" ]]; then
-      replace_node2_with_old_image
+      replace_hot_node_with_old_image 2 rollback-old
       wait_http_ok "$(hot_endpoint 2)/health" "rollback-node2-live" || true
     fi
     capture_old_node_readback "$(cat "${OUT_DIR}/job-id.txt")"
