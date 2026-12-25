@@ -300,7 +300,6 @@ proptest = "1"
 
 # Time and Date
 chrono = { version = "=0.4.45" }
-humantime = "2.4.0"
 jiff = { version = "1.1.1" }
 time = { version = "0.3.55" }
 

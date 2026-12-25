@@ -11768,7 +11768,6 @@ name = "rustfs-madmin"
 version = "1.1.0"
 dependencies = [
  "http",
- "humantime",
  "hyper",
  "jiff 1.1.1",
  "reqwest",
