@@ -113,7 +113,7 @@ async fn four_node_bucket_replication_converges_to_peer_cluster() -> TestResult 
 #[tokio::test]
 async fn four_node_quota_changes_refresh_peers_before_response() -> TestResult {
     init_logging();
-    let mut dist = DistCluster::start(DistLayout::FourByFour).await?;
+    let mut dist = DistCluster::start_with_management(DistLayout::FourByFour, &[]).await?;
     let bucket = unique_bucket("quota-refresh");
     dist.create_bucket(&bucket).await?;
     let native_path = format!("/rustfs/admin/v3/quota/{bucket}");
@@ -121,11 +121,25 @@ async fn four_node_quota_changes_refresh_peers_before_response() -> TestResult {
     let compat_get = format!("/rustfs/admin/v3/get-bucket-quota?bucket={bucket}");
     let complete_reload = serde_json::json!({"status": "complete", "unconfirmed_peers": []});
 
+    // Sign a valid quota write against each data authority before checking the peer caches.
+    for node in &dist.cluster.nodes {
+        let (status, body) = admin_request(
+            &node.url,
+            Method::PUT,
+            &native_path,
+            Some(serde_json::json!({"quota": 1024, "quota_type": "HARD"}).to_string()),
+            &dist.cluster.access_key,
+            &dist.cluster.secret_key,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "quota write on data listener {}: {body}", node.address);
+    }
+
     // Warm every node's no-quota cache. The compatibility GET does not
     // depend on a scanner usage snapshot for this newly created bucket.
     for node in &dist.cluster.nodes {
         let (status, body) = admin_request(
-            &node.url,
+            &node.admin_url(),
             Method::GET,
             &compat_get,
             None,
@@ -145,7 +159,7 @@ async fn four_node_quota_changes_refresh_peers_before_response() -> TestResult {
         Duration::from_secs(30),
         || async {
             let (status, body) = admin_request(
-                &dist.cluster.nodes[0].url,
+                &dist.cluster.nodes[0].admin_url(),
                 Method::PUT,
                 &native_path,
                 Some(serde_json::json!({"quota": 8192, "quota_type": "HARD"}).to_string()),
@@ -200,7 +214,7 @@ async fn four_node_quota_changes_refresh_peers_before_response() -> TestResult {
         // No polling: a successful mutation waits for healthy peers to reload.
         for (index, node) in dist.cluster.nodes.iter().enumerate() {
             let (status, body) = admin_request(
-                &node.url,
+                &node.admin_url(),
                 Method::GET,
                 &compat_get,
                 None,
@@ -217,7 +231,7 @@ async fn four_node_quota_changes_refresh_peers_before_response() -> TestResult {
             );
             if expected.is_some() {
                 let (status, body) = admin_request(
-                    &node.url,
+                    &node.admin_url(),
                     Method::GET,
                     &native_path,
                     None,
@@ -259,7 +273,7 @@ async fn four_node_quota_changes_refresh_peers_before_response() -> TestResult {
     );
     for node in dist.cluster.nodes.iter().take(3) {
         let (status, body) = admin_request(
-            &node.url,
+            &node.admin_url(),
             Method::GET,
             &compat_get,
             None,
@@ -275,13 +289,41 @@ async fn four_node_quota_changes_refresh_peers_before_response() -> TestResult {
             "GET must not report a mutation outcome: {body}"
         );
     }
+    let management_url = dist.cluster.nodes[3].admin_url();
+    let management_address: std::net::SocketAddr = management_url
+        .strip_prefix("http://")
+        .ok_or("four-node fixture requires an HTTP management listener")?
+        .parse()?;
+    let occupied = std::net::TcpListener::bind(management_address)?;
+    let error = dist
+        .cluster
+        .start_node(3)
+        .await
+        .expect_err("occupied management port must prevent node startup");
+    assert!(error.to_string().contains("exited before TCP readiness"), "{error}");
+    drop(occupied);
+
+    dist.cluster.start_node(3).await?;
+    assert_eq!(dist.cluster.nodes[3].admin_url(), management_url);
+    let (status, body) = admin_request(
+        &management_url,
+        Method::GET,
+        &compat_get,
+        None,
+        &dist.cluster.access_key,
+        &dist.cluster.secret_key,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(response["quota"], 0, "restarted peer must load the cleared quota");
     Ok(())
 }
 
 #[tokio::test]
 async fn four_node_four_drive_hard_quota_rejects_over_limit_put() -> TestResult {
     init_logging();
-    let dist = DistCluster::start_with_env(DistLayout::FourByFour, FAST_DATA_USAGE_SCANNER_ENV).await?;
+    let dist = DistCluster::start_with_management(DistLayout::FourByFour, FAST_DATA_USAGE_SCANNER_ENV).await?;
     let bucket = unique_bucket("quota");
     dist.create_bucket(&bucket).await?;
     // A bucket without a quota reports usage only once a snapshot covers it.

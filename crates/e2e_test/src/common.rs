@@ -1526,6 +1526,7 @@ impl ClusterTopology {
 pub struct ClusterNode {
     pub address: String,
     pub url: String,
+    management_address: Option<SocketAddr>,
     /// Primary data directory for the node. For single-drive nodes this is the
     /// node's only drive; for multi-drive nodes it is the first drive. Kept as a
     /// stable field so existing single-drive tests continue to compile.
@@ -1535,6 +1536,18 @@ pub struct ClusterNode {
     /// Index of the pool this node belongs to.
     pub pool_idx: usize,
     pub process: Option<Child>,
+}
+
+impl ClusterNode {
+    fn management_url(&self) -> Option<String> {
+        let scheme = if self.url.starts_with("https://") { "https" } else { "http" };
+        self.management_address.map(|address| format!("{scheme}://{address}"))
+    }
+
+    /// Use the dedicated management listener when configured, or the shared listener on legacy fixtures.
+    pub(crate) fn admin_url(&self) -> String {
+        self.management_url().unwrap_or_else(|| self.url.clone())
+    }
 }
 
 /// Encode a local drive as a URL path without letting its drive letter join the port.
@@ -1656,6 +1669,7 @@ impl RustFSTestClusterEnvironment {
             nodes.push(ClusterNode {
                 address,
                 url,
+                management_address: None,
                 data_dir: data_dirs[0].clone(),
                 data_dirs,
                 pool_idx,
@@ -1683,6 +1697,43 @@ impl RustFSTestClusterEnvironment {
             tls_ca_pem: None,
             retain_data: false,
         })
+    }
+
+    /// Allocate a distinct management listener for each stopped node, retaining it across restarts.
+    pub(crate) async fn enable_management_listeners(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !self.all_stopped() {
+            return Err("configure cluster management listeners before starting nodes".into());
+        }
+        if self.nodes.first().is_some_and(|node| node.management_address.is_some()) {
+            return Ok(());
+        }
+
+        let data_ports = self.allocated_ports()?;
+        let mut excluded: Vec<_> = data_ports
+            .iter()
+            .flat_map(|port| [port.saturating_sub(1), *port, port.saturating_add(1)])
+            .collect();
+        let mut management_addresses = Vec::with_capacity(self.nodes.len());
+        for _ in &self.nodes {
+            let port = RustFSTestEnvironment::find_available_port_excluding(&excluded).await?;
+            excluded.push(port);
+            management_addresses.push(SocketAddr::from(([127, 0, 0, 1], port)));
+        }
+        for (node, address) in self.nodes.iter_mut().zip(management_addresses) {
+            node.management_address = Some(address);
+        }
+        Ok(())
+    }
+
+    fn allocated_ports(&self) -> Result<Vec<u16>, std::net::AddrParseError> {
+        let mut ports = Vec::with_capacity(self.nodes.len() * 2);
+        for node in &self.nodes {
+            ports.push(node.address.parse::<SocketAddr>()?.port());
+            if let Some(address) = node.management_address {
+                ports.push(address.port());
+            }
+        }
+        Ok(ports)
     }
 
     /// Preserve this cluster's directories, including evidence from failed tests.
@@ -1918,8 +1969,8 @@ impl RustFSTestClusterEnvironment {
             self.spawn_node(node_idx, binary_path, &volumes_arg)?;
         }
 
-        for (i, node) in self.nodes.iter().enumerate() {
-            self.wait_for_node_ready(&node.address, i).await?;
+        for node_idx in 0..self.nodes.len() {
+            self.wait_for_node_ready(node_idx).await?;
         }
 
         for node_idx in 0..self.nodes.len() {
@@ -1941,7 +1992,7 @@ impl RustFSTestClusterEnvironment {
         let binary_path = rustfs_binary_path();
         let volumes_arg = self.build_volumes_arg();
         self.spawn_node(node_idx, &binary_path, &volumes_arg)?;
-        self.wait_for_node_ready(&self.nodes[node_idx].address, node_idx).await
+        self.wait_for_node_ready(node_idx).await
     }
 
     /// Start one stopped cluster node with a specific RustFS binary while
@@ -1954,7 +2005,7 @@ impl RustFSTestClusterEnvironment {
         let volumes_arg = self.build_volumes_arg();
         self.spawn_node(node_idx, binary_path, &volumes_arg)?;
 
-        self.wait_for_node_ready(&self.nodes[node_idx].address, node_idx).await?;
+        self.wait_for_node_ready(node_idx).await?;
         self.wait_for_node_service_ready(node_idx).await?;
         Ok(())
     }
@@ -1992,6 +2043,11 @@ impl RustFSTestClusterEnvironment {
         for (key, value) in &self.node_extra_env[node_idx] {
             command.env(key, value);
         }
+        if let Some(management_address) = node.management_address {
+            command
+                .env("RUSTFS_CONSOLE_ADDRESS", management_address.to_string())
+                .env("RUSTFS_ADMIN_LEGACY_ON_S3", "false");
+        }
         capture_command_logs(&mut command, log_path.as_deref())?;
 
         #[cfg(windows)]
@@ -2011,8 +2067,16 @@ impl RustFSTestClusterEnvironment {
     ///
     /// Attempts to establish a TCP connection to the node's address, retries up to 60 times
     /// with a 1-second interval between attempts. Fails if the port is unreachable after all retries.
-    async fn wait_for_node_ready(&self, address: &str, idx: usize) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    async fn wait_for_node_ready(&mut self, idx: usize) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let node = &mut self.nodes[idx];
         for attempt in 0..60 {
+            if let Some(process) = &mut node.process
+                && let Some(status) = process.try_wait()?
+            {
+                node.process = None;
+                return Err(format!("cluster node {idx} exited before TCP readiness: {status}").into());
+            }
+            let address = &node.address;
             if TcpStream::connect(address).await.is_ok() {
                 info!("Node {} ({}) TCP ready after {} attempts", idx, address, attempt + 1);
                 return Ok(());
@@ -2028,19 +2092,40 @@ impl RustFSTestClusterEnvironment {
     /// retries up to 120 times with a 1-second interval between attempts.
     async fn wait_for_node_service_ready(&mut self, node_idx: usize) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let client = self.create_s3_client(node_idx)?;
+        let management = if let Some(url) = self.nodes[node_idx].management_url() {
+            let mut client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(2));
+            if let Some(ca_pem) = &self.tls_ca_pem {
+                client = client.add_root_certificate(reqwest::Certificate::from_pem(ca_pem)?);
+            }
+            Some((client.build()?, format!("{url}/health/ready")))
+        } else {
+            None
+        };
         let mut last_error = None;
+        let mut last_management_error = None;
 
         for attempt in 0..120 {
             match client.list_buckets().send().await {
                 Ok(_) => {
-                    info!("Cluster node {} service ready after {} attempts", node_idx, attempt + 1);
-                    return Ok(());
+                    last_error = None;
+                    if let Some((http, url)) = &management {
+                        last_management_error = match http.get(url).send().await {
+                            Ok(response) if response.status() == StatusCode::OK => None,
+                            Ok(response) => Some(response.status().to_string()),
+                            Err(error) => Some(error.to_string()),
+                        };
+                    }
+                    if last_management_error.is_none() {
+                        info!("Cluster node {} service ready after {} attempts", node_idx, attempt + 1);
+                        return Ok(());
+                    }
                 }
-                Err(err) => {
-                    last_error = Some(err);
-                    sleep(Duration::from_secs(1)).await;
-                }
+                Err(err) => last_error = Some(err),
             }
+            sleep(Duration::from_secs(1)).await;
         }
 
         let last_error = last_error.as_ref().map(list_buckets_readiness_error);
@@ -2054,7 +2139,7 @@ impl RustFSTestClusterEnvironment {
             None => "not started".to_string(),
         };
         Err(format!(
-            "Cluster node {node_idx} service failed to become ready; last ListBuckets error={last_error:?}; process_status={process_status}; capture_log_path={:?}",
+            "Cluster node {node_idx} service failed to become ready; last ListBuckets error={last_error:?}; management readiness error={last_management_error:?}; process_status={process_status}; capture_log_path={:?}",
             self.node_capture_log_paths[node_idx]
         )
         .into())
@@ -2223,8 +2308,16 @@ impl RustFSTestClusterEnvironment {
         }
 
         let new_idx = self.nodes.len();
-        let port = RustFSTestEnvironment::find_available_port().await?;
+        let mut excluded = self.allocated_ports()?;
+        let port = RustFSTestEnvironment::find_available_port_excluding(&excluded).await?;
         let address = format!("127.0.0.1:{port}");
+        let management_address = if self.nodes.first().is_some_and(|node| node.management_address.is_some()) {
+            excluded.extend([port.saturating_sub(1), port, port.saturating_add(1)]);
+            let management_port = RustFSTestEnvironment::find_available_port_excluding(&excluded).await?;
+            Some(SocketAddr::from(([127, 0, 0, 1], management_port)))
+        } else {
+            None
+        };
         let data_dirs: Vec<String> = (0..self.topology.drives_per_node)
             .map(|drive| format!("{}/node{}/drive{}", self.temp_dir, new_idx, drive))
             .collect();
@@ -2235,6 +2328,7 @@ impl RustFSTestClusterEnvironment {
         self.nodes.push(ClusterNode {
             url: format!("{}://{address}", if self.tls_ca_pem.is_some() { "https" } else { "http" }),
             address,
+            management_address,
             data_dir: data_dirs[0].clone(),
             data_dirs,
             pool_idx: pools.len(),
@@ -2971,6 +3065,7 @@ mod tests {
                 ClusterNode {
                     url: format!("http://{}", address),
                     address,
+                    management_address: None,
                     data_dir: data_dirs[0].clone(),
                     data_dirs,
                     pool_idx: pool_of_node[i],

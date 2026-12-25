@@ -92,6 +92,13 @@ impl DistCluster {
         Ok(dist)
     }
 
+    pub async fn start_with_management(layout: DistLayout, extra_env: &[(&str, &str)]) -> TestResult<Self> {
+        let mut dist = Self::new_stopped_with_env(layout, extra_env).await?;
+        dist.cluster.enable_management_listeners().await?;
+        dist.cluster.start().await?;
+        Ok(dist)
+    }
+
     /// Allocate ports and data dirs without spawning processes.
     ///
     /// Upgrade tests configure capture logs, then start a pinned previous
@@ -541,7 +548,7 @@ pub(crate) async fn cluster_admin(
     body: Option<String>,
 ) -> TestResult<(StatusCode, String)> {
     admin_request(
-        &cluster.nodes[0].url,
+        &cluster.nodes[0].admin_url(),
         method,
         path_and_query,
         body,
@@ -706,12 +713,10 @@ pub(crate) async fn quota_stats_on_every_node(
     bucket: &str,
 ) -> TestResult<Vec<(StatusCode, String)>> {
     let path = format!("/rustfs/admin/v3/quota-stats/{bucket}");
-    try_join_all(
-        cluster
-            .nodes
-            .iter()
-            .map(|node| admin_request(&node.url, Method::GET, &path, None, &cluster.access_key, &cluster.secret_key)),
-    )
+    try_join_all(cluster.nodes.iter().map(|node| {
+        let path = path.as_str();
+        async move { admin_request(&node.admin_url(), Method::GET, path, None, &cluster.access_key, &cluster.secret_key).await }
+    }))
     .await
 }
 
