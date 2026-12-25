@@ -422,10 +422,17 @@ async fn standard_commit_accepts_only_exact_retries_of_legacy_untrimmed_metadata
 }
 
 async fn retry_result(table: &TestTable, request: Value) -> S3Result<RestCommitTableResponse> {
-    let backend = trusted_table_commit_backend(&table.backend);
+    retry_result_with(table, &trusted_table_commit_backend(&table.backend), request).await
+}
+
+async fn retry_result_with(
+    table: &TestTable,
+    backend: &TableCommitObjectBackend<TestTableCatalogObjectBackend>,
+    request: Value,
+) -> S3Result<RestCommitTableResponse> {
     let result = commit_table_response(
         &table.store,
-        &backend,
+        backend,
         BUCKET,
         &table.namespace,
         "events",
@@ -1054,4 +1061,126 @@ async fn legacy_explicit_commit_retry_still_requires_previous_metadata() {
         .await
         .expect_err("legacy replay must load the missing base");
     assert_eq!(error.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct BaselineCommitLog {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vector_commit_binding: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vector_resource_mutation: Option<Value>,
+    version: u16,
+    commit_id: String,
+    idempotency_key: Option<String>,
+    table_id: String,
+    operation: String,
+    expected_version_token: String,
+    new_version_token: String,
+    previous_metadata_location: String,
+    new_metadata_location: String,
+    #[serde(default)]
+    requirements: Vec<Value>,
+    status: crate::table_catalog::CommitLogStatus,
+    writer: Option<String>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn rolling_upgrade_commit_logs_omit_request_fingerprints_by_default() {
+    use crate::app::storage_api::test::RUSTFS_META_BUCKET;
+
+    for explicit in [false, true] {
+        for use_env_default in [false, true] {
+            let table = TestTable::new().await;
+            let backend = if use_env_default {
+                temp_env::with_var_unset(
+                    crate::table_catalog::ENV_TABLE_CATALOG_COMMIT_REQUEST_FINGERPRINT_FLEET_CONFIRMED,
+                    || TableCommitObjectBackend::preauthorized(table.backend.clone()),
+                )
+            } else {
+                TableCommitObjectBackend::rolling_upgrade(table.backend.clone())
+            };
+            assert!(!backend.commit_request_fingerprint_fleet_confirmed);
+            let request = if explicit {
+                seed_explicit_commit_target(&table).await.1
+            } else {
+                update_properties("standard-commit", json!({"owner": "rolling"}))
+            };
+            let committed = table.commit_with(&backend, request).await;
+            let entry = table
+                .store
+                .load_table(BUCKET, "analytics", "events")
+                .await
+                .expect("read table")
+                .expect("table exists");
+            let path = table
+                .store
+                .paths
+                .commit_log_entry_path(BUCKET, &entry.table_id, &committed.commit_id);
+            let raw = table
+                .backend
+                .read_object(RUSTFS_META_BUCKET, &path)
+                .await
+                .expect("read raw commit log")
+                .expect("commit log exists");
+            let json: Value = serde_json::from_slice(&raw.data).expect("commit JSON");
+            assert!(json.get("request_fingerprint").is_none());
+            let baseline: BaselineCommitLog =
+                serde_json::from_slice(&raw.data).expect("strict baseline reader accepts commit log");
+            assert_eq!(baseline.commit_id, committed.commit_id);
+            assert_eq!(baseline.status, crate::table_catalog::CommitLogStatus::Committed);
+            assert_eq!(serde_json::to_value(baseline).expect("serialize baseline log"), json);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rolling_upgrade_replays_fingerprinted_commits_after_base_cleanup() {
+    for explicit in [false, true] {
+        let table = TestTable::new().await;
+        let request = if explicit {
+            seed_explicit_commit_target(&table).await.1
+        } else {
+            update_properties("standard-fingerprinted", retention_properties("1"))
+        };
+        let committed = table
+            .commit_with(&TableCommitObjectBackend::trusted(table.backend.clone()), request.clone())
+            .await;
+        let entry = table
+            .store
+            .load_table(BUCKET, "analytics", "events")
+            .await
+            .expect("read table")
+            .expect("table exists");
+        let log = table
+            .store
+            .get_commit_by_id(BUCKET, &entry.table_id, &committed.commit_id)
+            .await
+            .expect("commit lookup")
+            .expect("commit exists");
+        assert!(log.request_fingerprint.is_some());
+        let head = table.commit(update_properties("advance", json!({"owner": "current"}))).await;
+        assert!(!table.exists(&log.previous_metadata_location).await);
+
+        let replay = table
+            .commit_with(&TableCommitObjectBackend::rolling_upgrade(table.backend.clone()), request.clone())
+            .await;
+        assert_eq!(replay.commit_id, committed.commit_id);
+        assert_eq!(replay.generation, head.generation);
+        assert_eq!(replay.metadata_location, head.metadata_location);
+        assert_eq!(replay.metadata, head.metadata);
+        let mut changed = request;
+        if explicit {
+            changed["writer"] = json!("changed");
+        } else {
+            changed["updates"][0]["updates"]["owner"] = json!("changed");
+        }
+        let error = retry_result_with(&table, &TableCommitObjectBackend::rolling_upgrade(table.backend.clone()), changed)
+            .await
+            .expect_err("fingerprinted retry must reject a changed request during rollback");
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    }
 }

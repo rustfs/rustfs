@@ -35,6 +35,20 @@ pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
         authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>>;
 
+    /// Drains one bounded batch using the supplied clock to determine retry eligibility.
+    ///
+    /// # Errors
+    /// Propagates catalog storage and validation errors.
+    fn drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        budget: PostCommitMetadataCleanupBudget,
+        authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>>;
+
     /// Drains one bounded batch using maintenance authority. Unchecked handoffs
     /// require deletion to be enabled and the worker to be unpaused.
     ///
@@ -321,6 +335,26 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             table,
             budget,
             authorizer,
+        ))
+    }
+
+    fn drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        budget: PostCommitMetadataCleanupBudget,
+        authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>> {
+        Box::pin(super::post_commit_cleanup::drain_backlog_at(
+            self,
+            table_bucket,
+            namespace,
+            table,
+            budget,
+            authorizer,
+            now,
         ))
     }
 
@@ -2133,6 +2167,20 @@ pub trait IcebergConfiguredTableMaintenanceExt<B: TableCatalogObjectBackend> {
         authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>>;
 
+    /// Drains one bounded batch using the supplied clock to determine retry eligibility.
+    ///
+    /// # Errors
+    /// Propagates catalog storage and validation errors.
+    fn drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        budget: PostCommitMetadataCleanupBudget,
+        authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>>;
+
     /// Drains one bounded batch of previously authorized cleanup work.
     ///
     /// # Errors
@@ -2219,6 +2267,27 @@ impl<B: TableCatalogObjectBackend> IcebergConfiguredTableMaintenanceExt<B> for C
                 table,
                 budget,
                 authorizer,
+            ),
+        }
+    }
+
+    fn drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        budget: PostCommitMetadataCleanupBudget,
+        authorizer: &'a dyn PostCommitMetadataCleanupAuthorizer,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult>> {
+        match self {
+            Self::ObjectBacked(store) => store.drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer_at(
+                table_bucket,
+                namespace,
+                table,
+                budget,
+                authorizer,
+                now,
             ),
         }
     }

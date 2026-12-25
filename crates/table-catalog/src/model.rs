@@ -339,6 +339,15 @@ pub enum TableMetadataCleanupAuthorization {
     RequiresMaintenanceOrCallerAuth,
 }
 
+/// A transient metadata cleanup failure waiting for another attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableMetadataCleanupRetry {
+    pub key: String,
+    pub attempts: u16,
+    pub next_retry_after_unix_seconds: i64,
+}
+
 /// Deferred metadata cleanup for one table incarnation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -353,6 +362,8 @@ pub struct TableMetadataCleanupBacklog {
     pub pending_candidates: Vec<String>,
     #[serde(default)]
     pub pending_pages: Vec<String>,
+    #[serde(default)]
+    pub deferred_retries: Vec<TableMetadataCleanupRetry>,
 }
 
 /// An exact page of deferred candidates for one table incarnation.

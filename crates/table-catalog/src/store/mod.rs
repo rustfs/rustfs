@@ -1644,6 +1644,7 @@ impl TableCatalogObjectPaths {
         let namespace = parse_namespace_for_store(&backlog.namespace)?;
         let table = parse_table_for_store(&backlog.table)?;
         let mut page_ids = BTreeSet::new();
+        let mut retry_keys = BTreeSet::new();
         if backlog.version != TABLE_CATALOG_ENTRY_VERSION
             || backlog.table_bucket != table_bucket
             || backlog.table_id.is_empty()
@@ -1653,6 +1654,12 @@ impl TableCatalogObjectPaths {
                 .pending_candidates
                 .iter()
                 .any(|key| CatalogObjectKey::try_new(key.clone()).is_err())
+            || backlog.deferred_retries.len() > BACKLOG_MAX_EXPLICIT_CANDIDATES
+            || backlog.deferred_retries.iter().any(|entry| {
+                CatalogObjectKey::try_new(entry.key.clone()).is_err()
+                    || !(1..=BACKLOG_MAX_RETRY_ATTEMPTS).contains(&entry.attempts)
+                    || !retry_keys.insert(&entry.key)
+            })
             || backlog.pending_pages.len() > BACKLOG_MAX_PAGES
             || backlog
                 .pending_pages

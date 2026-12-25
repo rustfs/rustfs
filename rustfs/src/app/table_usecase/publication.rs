@@ -21,6 +21,9 @@ pub(crate) trait TableCommitRequestAuthorizer: Send {
 pub(crate) trait TableCommitGraphPublication:
     IcebergGraphPublication + crate::table_catalog::PostCommitMetadataCleanupAuthorizer
 {
+    fn emit_commit_request_fingerprint(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -75,6 +78,7 @@ pub(crate) struct TableCommitObjectBackend<B> {
     authorization_error: Arc<tokio::sync::Mutex<Option<S3Error>>>,
     pub(crate) publication: Arc<parking_lot::Mutex<TableCommitPublicationState>>,
     pub(crate) publication_fence_fleet_confirmed: bool,
+    pub(crate) commit_request_fingerprint_fleet_confirmed: bool,
     graph_observer: IcebergGraphObserverId,
     pub(crate) preparation: Arc<crate::table_catalog::TablePublicationPreparation>,
 }
@@ -83,13 +87,19 @@ impl<B> TableCommitObjectBackend<B>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    fn new(backend: B, authorization: TableCommitObjectAuthorization, publication_fence_fleet_confirmed: bool) -> Self {
+    fn new(
+        backend: B,
+        authorization: TableCommitObjectAuthorization,
+        publication_fence_fleet_confirmed: bool,
+        commit_request_fingerprint_fleet_confirmed: bool,
+    ) -> Self {
         Self {
             backend,
             authorization,
             authorization_error: Arc::new(tokio::sync::Mutex::new(None)),
             publication: Arc::new(parking_lot::Mutex::new(TableCommitPublicationState::default())),
             publication_fence_fleet_confirmed,
+            commit_request_fingerprint_fleet_confirmed,
             graph_observer: IcebergGraphObserverId::new(),
             preparation: Arc::new(crate::table_catalog::TablePublicationPreparation::default()),
         }
@@ -100,6 +110,7 @@ where
             backend,
             TableCommitObjectAuthorization::Request(Arc::new(tokio::sync::Mutex::new(Box::new(authorizer)))),
             rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, false),
+            rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_COMMIT_REQUEST_FINGERPRINT_FLEET_CONFIRMED, false),
         )
     }
 
@@ -108,17 +119,18 @@ where
             backend,
             TableCommitObjectAuthorization::Preauthorized,
             rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, false),
+            rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_COMMIT_REQUEST_FINGERPRINT_FLEET_CONFIRMED, false),
         )
     }
 
     #[cfg(test)]
     pub(crate) fn trusted(backend: B) -> Self {
-        Self::new(backend, TableCommitObjectAuthorization::Preauthorized, true)
+        Self::new(backend, TableCommitObjectAuthorization::Preauthorized, true, true)
     }
 
     #[cfg(test)]
     pub(crate) fn rolling_upgrade(backend: B) -> Self {
-        Self::new(backend, TableCommitObjectAuthorization::Preauthorized, false)
+        Self::new(backend, TableCommitObjectAuthorization::Preauthorized, false, false)
     }
 
     #[cfg(test)]
@@ -133,6 +145,7 @@ where
                 authorized_objects,
                 denied_object,
             },
+            true,
             true,
         )
     }
@@ -748,7 +761,12 @@ impl<B: crate::table_catalog::TableCatalogObjectBackend> IcebergGraphPublication
     }
 }
 
-impl<B: crate::table_catalog::TableCatalogObjectBackend> TableCommitGraphPublication for TableCommitObjectBackend<B> {}
+impl<B: crate::table_catalog::TableCatalogObjectBackend> TableCommitGraphPublication for TableCommitObjectBackend<B> {
+    fn emit_commit_request_fingerprint(&self) -> bool {
+        // RUSTFS_COMPAT_TODO(table-commit-request-fingerprint-v1): Older nodes reject unknown CommitLogEntry fields during rolling upgrades. Remove after every supported direct-upgrade and rollback release deserializes CommitLogEntry.request_fingerprint and the default has been flipped on.
+        self.commit_request_fingerprint_fleet_confirmed
+    }
+}
 
 #[async_trait::async_trait]
 impl<B: crate::table_catalog::TableCatalogObjectBackend> crate::table_catalog::PostCommitMetadataCleanupAuthorizer

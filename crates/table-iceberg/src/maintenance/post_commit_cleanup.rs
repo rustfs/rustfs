@@ -126,6 +126,38 @@ pub(crate) fn warn_metadata_cleanup(bucket: &str, object: Option<&str>, result: 
     );
 }
 
+fn retry_backoff_seconds(attempts: u16) -> i64 {
+    let shift = u32::from(attempts.saturating_sub(1)).min(16);
+    BACKLOG_RETRY_INITIAL_BACKOFF_SECONDS
+        .saturating_mul(1_i64 << shift)
+        .min(BACKLOG_RETRY_MAX_BACKOFF_SECONDS)
+}
+
+fn enqueue_deferred_retries(
+    deferred_retries: &mut Vec<TableMetadataCleanupRetry>,
+    retryable: Vec<String>,
+    now_unix: i64,
+) -> (bool, Vec<String>) {
+    let mut added = false;
+    let mut overflow = Vec::new();
+    for key in retryable {
+        if deferred_retries.iter().any(|entry| entry.key == key) {
+            continue;
+        }
+        if deferred_retries.len() >= BACKLOG_MAX_EXPLICIT_CANDIDATES {
+            overflow.push(key);
+            continue;
+        }
+        deferred_retries.push(TableMetadataCleanupRetry {
+            key,
+            attempts: 1,
+            next_retry_after_unix_seconds: now_unix.saturating_add(retry_backoff_seconds(1)),
+        });
+        added = true;
+    }
+    (added, overflow)
+}
+
 struct MetadataCleanupBatch<'a, B> {
     backend: &'a B,
     publication: &'a (dyn TableCommitPublication + Sync),
@@ -513,26 +545,23 @@ pub(crate) async fn cleanup_dropped_metadata<'a, B: TableCatalogObjectBackend>(
         deleted: progress.deleted,
         remaining: false,
     };
-    let pending: Vec<_> = progress
-        .retryable
+    let valid_pending = |object: &String| {
+        !batch.direct_retained.contains(object)
+            && is_valid_table_metadata_location_for_entry(&live, object)
+            && CatalogObjectKey::try_new(object.clone()).is_ok()
+    };
+    let pending: Vec<_> = candidates
+        .objects
         .into_iter()
-        .chain(
-            candidates
-                .objects
-                .into_iter()
-                .zip(candidates.authorized)
-                .skip(progress.processed)
-                .filter(|(_, allowed)| *allowed)
-                .map(|(object, _)| object),
-        )
+        .zip(candidates.authorized)
+        .skip(progress.processed)
+        .filter(|(_, allowed)| *allowed)
+        .map(|(object, _)| object)
         .chain(later)
-        .filter(|object| {
-            !batch.direct_retained.contains(object)
-                && is_valid_table_metadata_location_for_entry(&live, object)
-                && CatalogObjectKey::try_new(object.clone()).is_ok()
-        })
+        .filter(valid_pending)
         .collect();
-    if pending.is_empty() {
+    let inline_retryable: Vec<_> = progress.retryable.into_iter().filter(valid_pending).collect();
+    if pending.is_empty() && inline_retryable.is_empty() {
         return Ok(outcome);
     }
 
@@ -555,6 +584,7 @@ pub(crate) async fn cleanup_dropped_metadata<'a, B: TableCatalogObjectBackend>(
                 authorization,
                 pending_candidates: Vec::new(),
                 pending_pages: Vec::new(),
+                deferred_retries: Vec::new(),
             },
             TableCatalogPutPrecondition::IfAbsent,
         ),
@@ -562,8 +592,16 @@ pub(crate) async fn cleanup_dropped_metadata<'a, B: TableCatalogObjectBackend>(
     if authorization == TableMetadataCleanupAuthorization::RequiresMaintenanceOrCallerAuth {
         backlog.authorization = authorization;
     }
+    let (_, overflow) = enqueue_deferred_retries(
+        &mut backlog.deferred_retries,
+        inline_retryable,
+        OffsetDateTime::now_utc().unix_timestamp(),
+    );
     let mut seen: BTreeSet<_> = backlog.pending_candidates.iter().cloned().collect();
-    let mut pending = pending.into_iter().filter(|object| seen.insert(object.clone()));
+    let mut pending = pending
+        .into_iter()
+        .chain(overflow)
+        .filter(|object| seen.insert(object.clone()));
     let free_slots = BACKLOG_MAX_EXPLICIT_CANDIDATES - backlog.pending_candidates.len();
     backlog.pending_candidates.extend(pending.by_ref().take(free_slots));
     let mut pending = pending.peekable();
@@ -648,6 +686,20 @@ pub(crate) async fn drain_backlog<'a, B: TableCatalogObjectBackend>(
     budget: PostCommitMetadataCleanupBudget,
     authorizer: &'a (dyn PostCommitMetadataCleanupAuthorizer + 'a),
 ) -> TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult> {
+    drain_backlog_at(store, bucket, namespace, table, budget, authorizer, OffsetDateTime::now_utc()).await
+}
+
+/// Drains fresh candidates while retry slots are available, otherwise drains due retries using the supplied clock.
+pub(crate) async fn drain_backlog_at<'a, B: TableCatalogObjectBackend>(
+    store: &'a ObjectTableCatalogStore<B>,
+    bucket: &'a str,
+    namespace: &'a str,
+    table: &'a str,
+    budget: PostCommitMetadataCleanupBudget,
+    authorizer: &'a (dyn PostCommitMetadataCleanupAuthorizer + 'a),
+    now: OffsetDateTime,
+) -> TableCatalogStoreResult<TableMetadataCleanupBacklogDrainResult> {
+    let now_unix = now.unix_timestamp();
     let limit = budget.validate()?;
     let namespace = parse_namespace_for_store(namespace)?;
     let table = parse_table_for_store(table)?;
@@ -660,28 +712,60 @@ pub(crate) async fn drain_backlog<'a, B: TableCatalogObjectBackend>(
     let Some((peek, peek_etag)) = read_backlog(store, bucket, &path).await? else {
         return Ok(TableMetadataCleanupBacklogDrainResult::default());
     };
-    let peek_page = if peek.pending_candidates.is_empty()
-        && entry.state == TableCatalogEntryState::Active
-        && peek.matches_table(&entry)
+    enum DrainTarget {
+        PendingCandidates,
+        PendingPage,
+        DeferredRetries,
+    }
+    let free_retry_slots = BACKLOG_MAX_EXPLICIT_CANDIDATES.saturating_sub(peek.deferred_retries.len());
+    let fresh_limit = limit.get().min(free_retry_slots);
+    let (target, objects, peek_page) = if free_retry_slots > 0 && !peek.pending_candidates.is_empty() {
+        (
+            DrainTarget::PendingCandidates,
+            peek.pending_candidates.iter().take(fresh_limit).cloned().collect(),
+            None,
+        )
+    } else if free_retry_slots > 0
         && let Some(page_id) = peek.pending_pages.first()
     {
-        let page_path = store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
-            bucket,
-            &namespace,
-            &table,
-            &entry.table_id,
-            page_id,
-        );
-        let page = read_backlog_page(store, &peek, &page_path).await;
-        Some((page_path, page))
+        let peek_page = if entry.state == TableCatalogEntryState::Active && peek.matches_table(&entry) {
+            let page_path = store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
+                bucket,
+                &namespace,
+                &table,
+                &entry.table_id,
+                page_id,
+            );
+            let page = read_backlog_page(store, &peek, &page_path).await;
+            Some((page_path, page))
+        } else {
+            None
+        };
+        let objects = match &peek_page {
+            Some((_, Ok(Some((page, _))))) => page.candidates.iter().take(fresh_limit).cloned().collect(),
+            _ => Vec::new(),
+        };
+        (DrainTarget::PendingPage, objects, peek_page)
     } else {
-        None
+        let due_keys: Vec<_> = peek
+            .deferred_retries
+            .iter()
+            .filter(|entry| entry.next_retry_after_unix_seconds <= now_unix)
+            .take(limit.get())
+            .map(|entry| entry.key.clone())
+            .collect();
+        if due_keys.is_empty()
+            && !peek.deferred_retries.is_empty()
+            && entry.state == TableCatalogEntryState::Active
+            && peek.matches_table(&entry)
+        {
+            return Ok(TableMetadataCleanupBacklogDrainResult {
+                remaining: true,
+                ..Default::default()
+            });
+        }
+        (DrainTarget::DeferredRetries, due_keys, None)
     };
-    let objects = match &peek_page {
-        Some((_, Ok(Some((page, _))))) => &page.candidates,
-        _ => &peek.pending_candidates,
-    };
-    let objects: Vec<_> = objects.iter().take(limit.get()).cloned().collect();
     let candidates = if authorizer.is_preauthorized() {
         CleanupCandidates {
             authorized: vec![true; objects.len()],
@@ -704,7 +788,7 @@ pub(crate) async fn drain_backlog<'a, B: TableCatalogObjectBackend>(
     if etag != peek_etag || backlog != peek {
         return Ok(changed);
     }
-    let etag = backlog_etag(etag)?;
+    let mut etag = backlog_etag(etag)?;
     let fence = table_maintenance_mutation_fence(Some(&publication), &entry)?
         .ok_or_else(|| TableCatalogStoreError::Internal("metadata cleanup requires storage fencing".into()))?;
     let batch = match live.as_ref() {
@@ -727,6 +811,7 @@ pub(crate) async fn drain_backlog<'a, B: TableCatalogObjectBackend>(
             }
         }
         backlog.pending_candidates.clear();
+        backlog.deferred_retries.clear();
         backlog.pending_pages.drain(..limit.get().min(backlog.pending_pages.len()));
         if backlog.pending_pages.is_empty() {
             delete_backlog_record(store, &path, &etag, &fence).await?;
@@ -756,7 +841,7 @@ pub(crate) async fn drain_backlog<'a, B: TableCatalogObjectBackend>(
             (None, None) => {
                 // A previous drain can delete the page before updating the backlog index.
                 backlog.pending_pages.remove(0);
-                let remaining = !backlog.pending_pages.is_empty();
+                let remaining = !backlog.pending_pages.is_empty() || !backlog.deferred_retries.is_empty();
                 if remaining {
                     put_backlog(store, &path, &backlog, TableCatalogPutPrecondition::IfMatch(etag), &batch.fence).await?;
                 } else {
@@ -772,81 +857,72 @@ pub(crate) async fn drain_backlog<'a, B: TableCatalogObjectBackend>(
     }
     store.ensure_exclusive_metadata_cleanup_scope(batch.entry, true).await?;
     let progress = batch.apply(&candidates, budget, false).await?;
-    if let Some((page_path, mut page, page_etag)) = page_batch {
-        let original_len = page.candidates.len();
-        let all_remaining_retryable = progress.processed == original_len && !progress.retryable.is_empty();
-        let unchanged = all_remaining_retryable && progress.retryable == page.candidates;
-        page.candidates.drain(..progress.processed);
-        page.candidates.extend(progress.retryable);
-        if !page.candidates.is_empty() {
-            if !unchanged {
+    match target {
+        DrainTarget::PendingPage => {
+            let Some((page_path, mut page, page_etag)) = page_batch else {
+                return Ok(changed);
+            };
+            page.candidates.drain(..progress.processed);
+            let (added_retries, overflow) = enqueue_deferred_retries(&mut backlog.deferred_retries, progress.retryable, now_unix);
+            debug_assert!(overflow.is_empty());
+            page.candidates.extend(overflow);
+            // Persist the retry handoff before removing the corresponding page candidates.
+            if added_retries {
+                put_backlog(store, &path, &backlog, TableCatalogPutPrecondition::IfMatch(etag.clone()), &batch.fence).await?;
+                if page.candidates.is_empty() {
+                    etag = backlog_etag(
+                        store
+                            .backend
+                            .object_metadata(store.catalog_bucket(), &path)
+                            .await?
+                            .and_then(|m| m.etag),
+                    )?;
+                }
+            }
+            if !page.candidates.is_empty() {
                 put_backlog_page(store, &page_path, &page, TableCatalogPutPrecondition::IfMatch(page_etag), &batch.fence).await?;
+                return Ok(TableMetadataCleanupBacklogDrainResult {
+                    inspected: progress.inspected,
+                    deleted: progress.deleted,
+                    read_bytes: progress.read_bytes,
+                    remaining: true,
+                });
             }
-            if all_remaining_retryable && backlog.pending_pages.len() > 1 {
-                backlog.pending_pages.rotate_left(1);
-                put_backlog(store, &path, &backlog, TableCatalogPutPrecondition::IfMatch(etag), &batch.fence).await?;
-            }
-            return Ok(TableMetadataCleanupBacklogDrainResult {
-                inspected: progress.inspected,
-                deleted: progress.deleted,
-                read_bytes: progress.read_bytes,
-                remaining: true,
+            delete_backlog_record(store, &page_path, &page_etag, &batch.fence).await?;
+            backlog.pending_pages.remove(0);
+        }
+        DrainTarget::PendingCandidates => {
+            backlog.pending_candidates.drain(..progress.processed);
+            let (_, overflow) = enqueue_deferred_retries(&mut backlog.deferred_retries, progress.retryable, now_unix);
+            debug_assert!(overflow.is_empty());
+            backlog.pending_candidates.extend(overflow);
+        }
+        DrainTarget::DeferredRetries => {
+            let processed: BTreeSet<_> = candidates.objects.iter().take(progress.processed).collect();
+            let retryable_set: BTreeSet<_> = progress.retryable.into_iter().collect();
+            let mut rescheduled = Vec::new();
+            backlog.deferred_retries.retain_mut(|entry| {
+                if !processed.contains(&entry.key) {
+                    return true;
+                }
+                if retryable_set.contains(&entry.key) {
+                    if entry.attempts >= BACKLOG_MAX_RETRY_ATTEMPTS {
+                        warn_metadata_cleanup(bucket, Some(&entry.key), "retry_exhausted");
+                    } else {
+                        entry.attempts += 1;
+                        entry.next_retry_after_unix_seconds = now_unix.saturating_add(retry_backoff_seconds(entry.attempts));
+                        rescheduled.push(entry.clone());
+                    }
+                }
+                false
             });
+            backlog.deferred_retries.extend(rescheduled);
         }
-        delete_backlog_record(store, &page_path, &page_etag, &batch.fence).await?;
-        backlog.pending_pages.remove(0);
-        let remaining = !backlog.pending_candidates.is_empty() || !backlog.pending_pages.is_empty();
-        if remaining {
-            put_backlog(store, &path, &backlog, TableCatalogPutPrecondition::IfMatch(etag), &batch.fence).await?;
-        } else {
-            delete_backlog_record(store, &path, &etag, &batch.fence).await?;
-        }
-        return Ok(TableMetadataCleanupBacklogDrainResult {
-            inspected: progress.inspected,
-            deleted: progress.deleted,
-            read_bytes: progress.read_bytes,
-            remaining,
-        });
     }
-    let original_len = backlog.pending_candidates.len();
-    let all_remaining_retryable = progress.processed == original_len && !progress.retryable.is_empty();
-    let unchanged = all_remaining_retryable && progress.retryable == backlog.pending_candidates;
-    backlog.pending_candidates.drain(..progress.processed);
-    backlog.pending_candidates.extend(progress.retryable);
-    if all_remaining_retryable && !backlog.pending_pages.is_empty() && backlog.pending_pages.len() < BACKLOG_MAX_PAGES {
-        // Move persistently failing inline entries behind healthy pages to prevent cross-page starvation.
-        let retry_page = TableMetadataCleanupBacklogPage {
-            version: TABLE_CATALOG_ENTRY_VERSION,
-            page_id: Uuid::new_v4().to_string(),
-            table_bucket: backlog.table_bucket.clone(),
-            namespace: backlog.namespace.clone(),
-            table: backlog.table.clone(),
-            table_id: backlog.table_id.clone(),
-            table_uuid: backlog.table_uuid.clone(),
-            candidates: std::mem::take(&mut backlog.pending_candidates),
-        };
-        let retry_page_path = store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
-            bucket,
-            &namespace,
-            &table,
-            &batch.entry.table_id,
-            &retry_page.page_id,
-        );
-        put_backlog_page(store, &retry_page_path, &retry_page, TableCatalogPutPrecondition::IfAbsent, &batch.fence).await?;
-        backlog.pending_pages.push(retry_page.page_id);
-        put_backlog(store, &path, &backlog, TableCatalogPutPrecondition::IfMatch(etag), &batch.fence).await?;
-        return Ok(TableMetadataCleanupBacklogDrainResult {
-            inspected: progress.inspected,
-            deleted: progress.deleted,
-            read_bytes: progress.read_bytes,
-            remaining: true,
-        });
-    }
-    let remaining = !backlog.pending_candidates.is_empty() || !backlog.pending_pages.is_empty();
+    let remaining =
+        !backlog.pending_candidates.is_empty() || !backlog.pending_pages.is_empty() || !backlog.deferred_retries.is_empty();
     if remaining {
-        if !unchanged {
-            put_backlog(store, &path, &backlog, TableCatalogPutPrecondition::IfMatch(etag), &batch.fence).await?;
-        }
+        put_backlog(store, &path, &backlog, TableCatalogPutPrecondition::IfMatch(etag), &batch.fence).await?;
     } else {
         delete_backlog_record(store, &path, &etag, &batch.fence).await?;
     }

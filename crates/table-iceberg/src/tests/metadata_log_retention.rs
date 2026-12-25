@@ -305,6 +305,79 @@ impl CleanupTable {
             .expect("get backlog")
     }
 
+    async fn drain_at(
+        &self,
+        budget: PostCommitMetadataCleanupBudget,
+        now: OffsetDateTime,
+    ) -> TableMetadataCleanupBacklogDrainResult {
+        self.store
+            .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer_at(
+                CLEANUP_BUCKET,
+                "sales",
+                "orders",
+                budget,
+                &PreauthorizedMetadataCleanupAuthorizer,
+                now,
+            )
+            .await
+            .expect("drain backlog")
+    }
+
+    async fn seed_backlog(&self, pending_candidates: Vec<String>, pages: Vec<Vec<String>>) -> TableMetadataCleanupBacklog {
+        let namespace = Namespace::parse("sales").expect("namespace");
+        let name = IdentifierSegment::parse("orders").expect("table");
+        let mut backlog = TableMetadataCleanupBacklog {
+            version: TABLE_CATALOG_ENTRY_VERSION,
+            table_bucket: CLEANUP_BUCKET.to_string(),
+            namespace: self.entry.namespace.clone(),
+            table: self.entry.table.clone(),
+            table_id: self.entry.table_id.clone(),
+            table_uuid: self.entry.table_uuid.clone(),
+            authorization: TableMetadataCleanupAuthorization::Authorized,
+            pending_candidates,
+            pending_pages: Vec::new(),
+            deferred_retries: Vec::new(),
+        };
+        for candidates in pages {
+            let page_id = Uuid::new_v4().to_string();
+            let path = self.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
+                CLEANUP_BUCKET,
+                &namespace,
+                &name,
+                &self.entry.table_id,
+                &page_id,
+            );
+            let page = TableMetadataCleanupBacklogPage {
+                version: TABLE_CATALOG_ENTRY_VERSION,
+                page_id: page_id.clone(),
+                table_bucket: backlog.table_bucket.clone(),
+                namespace: backlog.namespace.clone(),
+                table: backlog.table.clone(),
+                table_id: backlog.table_id.clone(),
+                table_uuid: backlog.table_uuid.clone(),
+                candidates,
+            };
+            self.backend
+                .put_json(self.store.catalog_bucket(), &path, serde_json::to_value(page).expect("serialize page"))
+                .await;
+            backlog.pending_pages.push(page_id);
+        }
+        let path = self.store.paths.table_maintenance_metadata_cleanup_backlog_path(
+            CLEANUP_BUCKET,
+            &namespace,
+            &name,
+            &self.entry.table_id,
+        );
+        self.backend
+            .put_json(
+                self.store.catalog_bucket(),
+                &path,
+                serde_json::to_value(&backlog).expect("serialize backlog"),
+            )
+            .await;
+        backlog
+    }
+
     async fn exists(&self, key: &str) -> bool {
         self.backend.object_exists(CLEANUP_BUCKET, key).await.expect("object lookup")
     }
@@ -359,10 +432,12 @@ impl PostCommitMetadataCleanupAuthorizer for DenyCleanupCandidate<'_> {
 async fn backlog_drain_admits_one_oversized_file_and_revalidates_disabled_cleanup() {
     let table = CleanupTable::new().await;
     let keys = table.seed_candidates(280).await;
-    assert_eq!(table.inline(keys.clone()).await.deleted, 16);
+    table.backend.fail_delete_attempt(CLEANUP_BUCKET, &keys[0], 1).await;
+    assert_eq!(table.inline(keys.clone()).await.deleted, 15);
     let backlog = table.backlog().await.expect("deferred batch");
     assert_eq!(backlog.pending_candidates, keys[16..272]);
     assert_eq!(backlog.pending_pages.len(), 1);
+    assert_eq!(backlog.deferred_retries[0].key, keys[0]);
     let page_path = table.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
         CLEANUP_BUCKET,
         &Namespace::parse("sales").expect("namespace"),
@@ -628,8 +703,11 @@ async fn rollback_commit_revalidates_direct_history_during_publication() {
 async fn backlog_follows_rename_backup_restore_and_drop() {
     let table = CleanupTable::new().await;
     let keys = table.seed_candidates(280).await;
+    table.backend.fail_delete_attempt(CLEANUP_BUCKET, &keys[0], 1).await;
     assert!(table.inline(keys.clone()).await.remaining);
     let original = table.backlog().await.expect("original backlog");
+    assert_eq!(original.deferred_retries.len(), 1);
+    assert_eq!(original.deferred_retries[0].key, keys[0]);
     assert_eq!(original.pending_pages.len(), 1);
     let page_id = &original.pending_pages[0];
     let archive = Namespace::parse("archive").expect("destination namespace");
@@ -652,6 +730,7 @@ async fn backlog_follows_rename_backup_restore_and_drop() {
     assert_eq!(renamed.table, "renamed");
     assert_eq!(renamed.namespace, "archive");
     assert_eq!(renamed.table_id, table.entry.table_id);
+    assert_eq!(renamed.deferred_retries, original.deferred_retries);
     let namespace = Namespace::parse("sales").expect("namespace");
     let source = IdentifierSegment::parse("orders").expect("source table");
     let destination = IdentifierSegment::parse("renamed").expect("destination table");
@@ -792,6 +871,7 @@ async fn empty_bucket_retirement_accepts_a_historical_cleanup_backlog() {
             serde_json::to_value(&page).expect("serialize page"),
         )
         .await;
+    let retry_key = table.key("retry.metadata.json");
     let backlog = TableMetadataCleanupBacklog {
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: CLEANUP_BUCKET.to_string(),
@@ -802,6 +882,11 @@ async fn empty_bucket_retirement_accepts_a_historical_cleanup_backlog() {
         pending_candidates: vec![],
         authorization: TableMetadataCleanupAuthorization::Authorized,
         pending_pages: vec![page_id],
+        deferred_retries: vec![TableMetadataCleanupRetry {
+            key: retry_key,
+            attempts: 2,
+            next_retry_after_unix_seconds: 42,
+        }],
     };
     table
         .backend
@@ -891,29 +976,31 @@ async fn durable_drain_retains_transient_failures_and_retries_them_on_the_next_b
     table.backend.fail_delete_attempt(CLEANUP_BUCKET, &keys[16], 1).await;
     table.backend.fail_next_read(CLEANUP_BUCKET, &keys[17]).await;
 
-    let first = table
-        .store
-        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
-        .await
-        .expect("first drain with transient errors should succeed");
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let first = table.drain_at(PostCommitMetadataCleanupBudget::MAINTENANCE, now).await;
     assert_eq!(first.deleted, 2);
     assert!(first.remaining);
     assert!(table.exists(&keys[16]).await);
     assert!(table.exists(&keys[17]).await);
     assert!(!table.exists(&keys[18]).await);
     assert!(!table.exists(&keys[19]).await);
-    let retained = table
-        .backlog()
-        .await
-        .expect("transient failures must stay in the backlog")
-        .pending_candidates;
-    assert_eq!(retained, vec![keys[17].clone(), keys[16].clone()]);
+    let retained = table.backlog().await.expect("transient failures must stay in the backlog");
+    assert!(retained.pending_candidates.is_empty());
+    assert_eq!(
+        retained.deferred_retries,
+        [17, 16].map(|index| TableMetadataCleanupRetry {
+            key: keys[index].clone(),
+            attempts: 1,
+            next_retry_after_unix_seconds: BACKLOG_RETRY_INITIAL_BACKOFF_SECONDS,
+        })
+    );
 
     let retry = table
-        .store
-        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
-        .await
-        .expect("retry drain should delete previously failed objects");
+        .drain_at(
+            PostCommitMetadataCleanupBudget::MAINTENANCE,
+            now + Duration::seconds(BACKLOG_RETRY_INITIAL_BACKOFF_SECONDS),
+        )
+        .await;
     assert_eq!(retry.deleted, 2);
     assert!(!retry.remaining);
     assert!(table.backlog().await.is_none());
@@ -923,7 +1010,7 @@ async fn durable_drain_retains_transient_failures_and_retries_them_on_the_next_b
 }
 
 #[tokio::test]
-async fn paged_drain_moves_transient_delete_failure_to_page_tail_and_inline_failure_hands_off() {
+async fn paged_drain_defers_transient_delete_failure_and_inline_failure_hands_off() {
     // 1. Transient inline delete failure hands off to durable backlog and succeeds on drain.
     let inline_table = CleanupTable::new().await;
     let inline_keys = inline_table.seed_candidates(2).await;
@@ -936,25 +1023,24 @@ async fn paged_drain_moves_transient_delete_failure_to_page_tail_and_inline_fail
     assert!(inline_result.remaining);
     assert!(inline_table.exists(&inline_keys[0]).await);
     assert!(!inline_table.exists(&inline_keys[1]).await);
-    assert_eq!(
-        inline_table
-            .backlog()
-            .await
-            .expect("inline transient failure should enqueue for retry")
-            .pending_candidates,
-        vec![inline_keys[0].clone()]
-    );
-    let retried = inline_table
-        .store
-        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+    let backlog = inline_table
+        .backlog()
         .await
-        .expect("drain should retry inline failure");
+        .expect("inline transient failure should enqueue for retry");
+    assert!(backlog.pending_candidates.is_empty());
+    assert!(backlog.pending_pages.is_empty());
+    assert_eq!(backlog.deferred_retries.len(), 1);
+    let retry = &backlog.deferred_retries[0];
+    assert_eq!(retry.key, inline_keys[0]);
+    assert_eq!(retry.attempts, 1);
+    let due = OffsetDateTime::from_unix_timestamp(retry.next_retry_after_unix_seconds).expect("retry time");
+    let retried = inline_table.drain_at(PostCommitMetadataCleanupBudget::MAINTENANCE, due).await;
     assert_eq!(retried.deleted, 1);
     assert!(!retried.remaining);
     assert!(!inline_table.exists(&inline_keys[0]).await);
     assert!(inline_table.backlog().await.is_none());
 
-    // 2. Paged backlog keeps transient delete failure at the tail without blocking remaining page items.
+    // 2. Paged backlog defers transient delete failure without blocking remaining page items.
     let paged = CleanupTable::new().await;
     let keys = paged.seed_candidates(276).await;
     assert_eq!(paged.inline(keys.clone()).await.deleted, 16);
@@ -977,50 +1063,28 @@ async fn paged_drain_moves_transient_delete_failure_to_page_tail_and_inline_fail
         batch_size: 2,
         ..PostCommitMetadataCleanupBudget::MAINTENANCE
     };
-    let batch1 = paged
-        .store
-        .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
-            CLEANUP_BUCKET,
-            "sales",
-            "orders",
-            small_budget,
-            &PreauthorizedMetadataCleanupAuthorizer,
-        )
-        .await
-        .expect("paged drain with transient failure");
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let batch1 = paged.drain_at(small_budget, now).await;
     assert_eq!(batch1.deleted, 1);
     assert!(batch1.remaining);
     assert!(paged.exists(failed_key).await);
     assert!(!paged.exists(&keys[273]).await);
 
-    // Next batch processes keys[274..276] ahead of the retried tail key (no head-of-line blocking).
-    let batch2 = paged
-        .store
-        .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
-            CLEANUP_BUCKET,
-            "sales",
-            "orders",
-            small_budget,
-            &PreauthorizedMetadataCleanupAuthorizer,
-        )
-        .await
-        .expect("second paged batch deletes healthy keys first");
+    // Next batch processes keys[274..276] ahead of the deferred retry (no head-of-line blocking).
+    let batch2 = paged.drain_at(small_budget, now).await;
     assert_eq!(batch2.deleted, 2);
     assert!(batch2.remaining);
     assert!(paged.exists(failed_key).await);
 
-    // Final batch retries failed_key, deletes it, and cleans up both page and backlog index.
+    let backlog = paged.backlog().await.expect("only retry remains");
+    assert!(backlog.pending_pages.is_empty());
+    assert_eq!(backlog.deferred_retries.len(), 1);
+    assert_eq!(&backlog.deferred_retries[0].key, failed_key);
+
+    // Final batch retries failed_key and cleans up the backlog index.
     let batch3 = paged
-        .store
-        .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
-            CLEANUP_BUCKET,
-            "sales",
-            "orders",
-            small_budget,
-            &PreauthorizedMetadataCleanupAuthorizer,
-        )
-        .await
-        .expect("final paged batch retries and succeeds");
+        .drain_at(small_budget, now + Duration::seconds(BACKLOG_RETRY_INITIAL_BACKOFF_SECONDS))
+        .await;
     assert_eq!(batch3.deleted, 1);
     assert!(!batch3.remaining);
     assert!(!paged.exists(failed_key).await);
@@ -1028,122 +1092,350 @@ async fn paged_drain_moves_transient_delete_failure_to_page_tail_and_inline_fail
 }
 
 #[tokio::test]
-async fn persistent_failure_rotates_behind_healthy_pages_instead_of_starving_them() {
+async fn full_deferred_retry_queue_preserves_fresh_and_inline_candidates() {
+    let table = CleanupTable::new().await;
+    let cap = BACKLOG_MAX_EXPLICIT_CANDIDATES;
+    let keys = table.seed_candidates(cap + 20).await;
+    let pending_count = cap - 6;
+    let fresh = &keys[cap..cap + 10];
+    let inline = &keys[cap + 10..];
+    let original = table
+        .seed_backlog(keys[..pending_count].to_vec(), vec![keys[pending_count..cap + 10].to_vec()])
+        .await;
+    for key in keys[..cap].iter().chain(inline) {
+        table.backend.fail_delete_attempt(CLEANUP_BUCKET, key, 1).await;
+    }
+
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let budget = PostCommitMetadataCleanupBudget::MAINTENANCE;
+    for chunk in keys[..pending_count].chunks(budget.batch_size) {
+        let result = table.drain_at(budget, now).await;
+        assert_eq!((result.inspected, result.deleted), (chunk.len(), 0));
+        assert!(result.remaining);
+    }
+    // Only six retry slots remain, so the other ten page candidates must stay pending.
+    let result = table.drain_at(budget, now).await;
+    assert_eq!((result.inspected, result.deleted), (cap - pending_count, 0));
+    assert!(result.remaining);
+    let full = table.backlog().await.expect("full retry queue");
+    assert_eq!(
+        full.deferred_retries,
+        keys[..cap]
+            .iter()
+            .map(|key| TableMetadataCleanupRetry {
+                key: key.clone(),
+                attempts: 1,
+                next_retry_after_unix_seconds: BACKLOG_RETRY_INITIAL_BACKOFF_SECONDS,
+            })
+            .collect::<Vec<_>>()
+    );
+    assert!(full.pending_candidates.is_empty());
+    assert_eq!(full.pending_pages, original.pending_pages);
+    let page_path = table.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
+        CLEANUP_BUCKET,
+        &Namespace::parse("sales").expect("namespace"),
+        &IdentifierSegment::parse("orders").expect("table"),
+        &table.entry.table_id,
+        &full.pending_pages[0],
+    );
+    let page = table
+        .backend
+        .read_object(table.store.catalog_bucket(), &page_path)
+        .await
+        .expect("read pending page")
+        .expect("page remains");
+    let page: TableMetadataCleanupBacklogPage = serde_json::from_slice(&page.data).expect("decode pending page");
+    assert_eq!(page.candidates, fresh);
+
+    // A full cooling queue must not even read the pending page.
+    let (puts, deletes, write_locks, read_locks) = {
+        let state = table.backend.state.lock().await;
+        (
+            state.put_attempts.clone(),
+            state.delete_attempts.clone(),
+            state.write_lock_acquisitions.clone(),
+            state.read_lock_acquisitions.clone(),
+        )
+    };
+    table.backend.reset_call_counts().await;
+    let cooling = table.drain_at(budget, now + Duration::seconds(4)).await;
+    assert_eq!(
+        cooling,
+        TableMetadataCleanupBacklogDrainResult {
+            remaining: true,
+            ..Default::default()
+        }
+    );
+    {
+        let state = table.backend.state.lock().await;
+        assert_eq!(state.read_calls, 2); // Table entry and backlog index only.
+        assert_eq!(state.metadata_calls, 0);
+        assert_eq!(state.put_attempts, puts);
+        assert_eq!(state.delete_attempts, deletes);
+        assert_eq!(state.write_lock_acquisitions, write_locks);
+        assert_eq!(state.read_lock_acquisitions, read_locks);
+    }
+
+    // Further inline failures must survive saturation as pending candidates.
+    let result = table.inline(inline.to_vec()).await;
+    assert_eq!((result.inspected, result.deleted), (inline.len(), 0));
+    assert!(result.remaining);
+    let backlog = table.backlog().await.expect("inline overflow retained");
+    assert_eq!(backlog.deferred_retries, full.deferred_retries);
+    assert_eq!(backlog.pending_pages, full.pending_pages);
+    assert_eq!(backlog.pending_candidates, inline);
+
+    // Recover storage and drain due retries before the pending work can resume.
+    let due = now + Duration::seconds(BACKLOG_RETRY_INITIAL_BACKOFF_SECONDS);
+    let first = table.drain_at(budget, due).await;
+    assert_eq!(first.deleted, budget.batch_size);
+    assert!(first.remaining);
+    let backlog = table.backlog().await.expect("remaining work after freeing retry slots");
+    assert_eq!(backlog.deferred_retries.len(), cap - budget.batch_size);
+    assert_eq!(backlog.pending_candidates, inline);
+    assert_eq!(backlog.pending_pages, full.pending_pages);
+    let mut deleted = first.deleted;
+    for expected in [inline.len(), fresh.len()] {
+        let result = table.drain_at(budget, due).await;
+        assert_eq!(result.deleted, expected);
+        assert!(result.remaining);
+        deleted += result.deleted;
+    }
+    for chunk in keys[budget.batch_size..cap].chunks(budget.batch_size) {
+        let result = table.drain_at(budget, due).await;
+        assert_eq!(result.deleted, chunk.len());
+        deleted += result.deleted;
+        assert_eq!(result.remaining, deleted < keys.len());
+    }
+    assert_eq!(deleted, keys.len());
+    assert!(table.backlog().await.is_none());
+    for key in &keys {
+        assert!(!table.exists(key).await, "{key} should be deleted after storage recovers");
+    }
+}
+
+#[tokio::test]
+async fn persistent_failure_defers_behind_healthy_pages_without_starving_them() {
     let table = CleanupTable::new().await;
     let keys = table.seed_candidates(3).await;
+    let original = table
+        .seed_backlog(vec![keys[0].clone()], vec![vec![keys[1].clone()], vec![keys[2].clone()]])
+        .await;
+    for key in &keys[..2] {
+        table.backend.fail_delete_attempt(CLEANUP_BUCKET, key, 1).await;
+    }
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let budget = PostCommitMetadataCleanupBudget::MAINTENANCE;
+    let step1 = table.drain_at(budget, now).await;
+    assert_eq!(step1.deleted, 0);
+    assert!(step1.remaining);
+    let after1 = table.backlog().await.expect("backlog after step1");
+    assert!(after1.pending_candidates.is_empty());
+    assert_eq!(after1.pending_pages, original.pending_pages);
+    assert_eq!(after1.deferred_retries[0].key, keys[0]);
+
+    let step2 = table.drain_at(budget, now).await;
+    assert_eq!(step2.deleted, 0);
+    assert!(step2.remaining);
+    let after2 = table.backlog().await.expect("backlog after step2");
+    assert_eq!(after2.pending_pages, original.pending_pages[1..]);
+    assert_eq!(after2.deferred_retries.len(), 2);
+    assert_eq!(after2.deferred_retries[1].key, keys[1]);
+
+    let step3 = table.drain_at(budget, now).await;
+    assert_eq!(step3.deleted, 1);
+    assert!(step3.remaining);
+    assert!(!table.exists(&keys[2]).await);
+    let after3 = table.backlog().await.expect("only retries remain");
+    assert!(after3.pending_pages.is_empty());
+    assert_eq!(after3.deferred_retries, after2.deferred_retries);
+
+    let step4 = table.drain_at(budget, now + Duration::seconds(5)).await;
+    assert_eq!(step4.deleted, 2);
+    assert!(!step4.remaining);
+    assert!(table.backlog().await.is_none());
+}
+
+#[tokio::test]
+async fn retry_handoff_survives_an_interrupted_last_page_index_update() {
+    let table = CleanupTable::new().await;
+    let keys = table.seed_candidates(1).await;
+    let original = table.seed_backlog(vec![], vec![keys.clone()]).await;
     let namespace = Namespace::parse("sales").expect("namespace");
     let name = IdentifierSegment::parse("orders").expect("table");
-    let page_1_id = Uuid::new_v4().to_string();
-    let page_2_id = Uuid::new_v4().to_string();
-    for (page_id, key) in [(&page_1_id, &keys[1]), (&page_2_id, &keys[2])] {
-        let page_path = table.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
-            CLEANUP_BUCKET,
-            &namespace,
-            &name,
-            &table.entry.table_id,
-            page_id,
-        );
-        let page = TableMetadataCleanupBacklogPage {
-            version: TABLE_CATALOG_ENTRY_VERSION,
-            page_id: page_id.clone(),
-            table_bucket: CLEANUP_BUCKET.to_string(),
-            namespace: table.entry.namespace.clone(),
-            table: table.entry.table.clone(),
-            table_id: table.entry.table_id.clone(),
-            table_uuid: table.entry.table_uuid.clone(),
-            candidates: vec![key.clone()],
-        };
-        table
-            .backend
-            .put_json(
-                table.store.catalog_bucket(),
-                &page_path,
-                serde_json::to_value(page).expect("serialize page"),
-            )
-            .await;
-    }
-    let backlog_path = table.store.paths.table_maintenance_metadata_cleanup_backlog_path(
+    let path = table.store.paths.table_maintenance_metadata_cleanup_backlog_path(
         CLEANUP_BUCKET,
         &namespace,
         &name,
         &table.entry.table_id,
     );
-    let backlog = TableMetadataCleanupBacklog {
-        version: TABLE_CATALOG_ENTRY_VERSION,
-        table_bucket: CLEANUP_BUCKET.to_string(),
-        namespace: table.entry.namespace.clone(),
-        table: table.entry.table.clone(),
-        table_id: table.entry.table_id.clone(),
-        table_uuid: table.entry.table_uuid.clone(),
-        authorization: TableMetadataCleanupAuthorization::Authorized,
-        pending_candidates: vec![keys[0].clone()],
-        pending_pages: vec![page_1_id.clone(), page_2_id.clone()],
-    };
-    table
-        .backend
-        .put_json(
-            table.store.catalog_bucket(),
-            &backlog_path,
-            serde_json::to_value(backlog).expect("serialize backlog"),
-        )
-        .await;
-
-    // Inline candidate fails transiently: rotates into a tail page behind page_1 and page_2.
+    let page_path = table.store.paths.table_maintenance_metadata_cleanup_backlog_page_path(
+        CLEANUP_BUCKET,
+        &namespace,
+        &name,
+        &table.entry.table_id,
+        &original.pending_pages[0],
+    );
     table.backend.fail_delete_attempt(CLEANUP_BUCKET, &keys[0], 1).await;
-    // Page 1 also fails on its first delete: rotates behind page_2 and the retried inline page.
-    table.backend.fail_delete_attempt(CLEANUP_BUCKET, &keys[1], 1).await;
-
-    let step1 = table
+    // The first backlog write must persist the retry before the page is deleted.
+    // Interrupt the second write, which removes the deleted page from the index.
+    table.backend.fail_put_attempt(table.store.catalog_bucket(), &path, 2).await;
+    let budget = PostCommitMetadataCleanupBudget::MAINTENANCE;
+    let now = OffsetDateTime::UNIX_EPOCH;
+    table
         .store
-        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
+        .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer_at(
+            CLEANUP_BUCKET,
+            "sales",
+            "orders",
+            budget,
+            &PreauthorizedMetadataCleanupAuthorizer,
+            now,
+        )
         .await
-        .expect("step1 rotates failing inline candidate to tail page");
-    assert_eq!(step1.deleted, 0);
-    assert!(step1.remaining);
-    let after1 = table.backlog().await.expect("backlog after step1");
-    assert!(after1.pending_candidates.is_empty());
-    assert_eq!(after1.pending_pages.len(), 3);
-    assert_eq!(after1.pending_pages[0], page_1_id);
-    assert_eq!(after1.pending_pages[1], page_2_id);
+        .expect_err("interrupt the page index update");
+    assert!(
+        !table
+            .backend
+            .object_exists(table.store.catalog_bucket(), &page_path)
+            .await
+            .expect("page lookup")
+    );
+    let interrupted = table.backlog().await.expect("retry handoff must be durable");
+    assert_eq!(interrupted.pending_pages, original.pending_pages);
+    assert_eq!(interrupted.deferred_retries[0].key, keys[0]);
 
-    let step2 = table
-        .store
-        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
-        .await
-        .expect("step2 rotates failing page_1 behind page_2");
-    assert_eq!(step2.deleted, 0);
-    assert!(step2.remaining);
-    let after2 = table.backlog().await.expect("backlog after step2");
-    assert_eq!(after2.pending_pages[0], page_2_id);
-    assert_eq!(after2.pending_pages.last(), Some(&page_1_id));
+    let recovered = table.drain_at(budget, now).await;
+    assert_eq!(
+        recovered,
+        TableMetadataCleanupBacklogDrainResult {
+            remaining: true,
+            ..Default::default()
+        }
+    );
+    let backlog = table.backlog().await.expect("recover index without discarding the retry");
+    assert!(backlog.pending_pages.is_empty());
+    assert_eq!(backlog.deferred_retries, interrupted.deferred_retries);
 
-    // Healthy page_2 is deleted without being starved by failing keys[0] or keys[1].
-    let step3 = table
-        .store
-        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
-        .await
-        .expect("step3 deletes healthy page_2");
-    assert_eq!(step3.deleted, 1);
-    assert!(step3.remaining);
-    assert!(!table.exists(&keys[2]).await);
-
-    // Subsequent drains retry keys[0] and keys[1], delete both, and clear the backlog.
-    let step4 = table
-        .store
-        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
-        .await
-        .expect("step4 retries keys[0]");
-    assert_eq!(step4.deleted, 1);
-    assert!(step4.remaining);
-    assert!(!table.exists(&keys[0]).await);
-
-    let step5 = table
-        .store
-        .drain_table_metadata_cleanup_backlog_batch(CLEANUP_BUCKET, "sales", "orders")
-        .await
-        .expect("step5 retries keys[1] and clears backlog");
-    assert_eq!(step5.deleted, 1);
-    assert!(!step5.remaining);
-    assert!(!table.exists(&keys[1]).await);
+    let retry = table.drain_at(budget, now + Duration::seconds(5)).await;
+    assert_eq!(retry.deleted, 1);
+    assert!(!retry.remaining);
     assert!(table.backlog().await.is_none());
+    assert!(!table.exists(&keys[0]).await);
+}
+
+#[tokio::test]
+async fn byte_limited_failures_drain_fresh_candidates_even_at_the_page_cap() {
+    for page_count in [1, BACKLOG_MAX_PAGES] {
+        let table = CleanupTable::new().await;
+        let keys = table.seed_candidates(page_count + 2).await;
+        let candidate = json!({"table-uuid": table.entry.table_uuid, "padding": "x".repeat(135)});
+        let size = serde_json::to_vec(&candidate).expect("candidate bytes").len();
+        let budget = PostCommitMetadataCleanupBudget {
+            batch_size: 2,
+            max_read_bytes: 250,
+            ..PostCommitMetadataCleanupBudget::MAINTENANCE
+        };
+        assert!(size <= budget.max_read_bytes && 2 * size > budget.max_read_bytes);
+        for key in &keys[..2] {
+            table.backend.put_json(CLEANUP_BUCKET, key, candidate.clone()).await;
+            table.backend.fail_delete_attempt(CLEANUP_BUCKET, key, 1).await;
+        }
+        let original = table
+            .seed_backlog(keys[..2].to_vec(), keys[2..].iter().map(|key| vec![key.clone()]).collect())
+            .await;
+        let now = OffsetDateTime::UNIX_EPOCH;
+        for index in 0..2 {
+            let drained = table.drain_at(budget, now).await;
+            assert_eq!((drained.inspected, drained.deleted), (1, 0));
+            assert!(drained.remaining);
+            let backlog = table.backlog().await.expect("deferred failures");
+            assert_eq!(backlog.pending_candidates, keys[index + 1..2]);
+            assert_eq!(backlog.pending_pages, original.pending_pages);
+            assert_eq!(backlog.deferred_retries.len(), index + 1);
+            assert_eq!(backlog.deferred_retries[index].key, keys[index]);
+        }
+        let drained = table.drain_at(budget, now).await;
+        assert_eq!(drained.deleted, 1);
+        assert!(drained.remaining);
+        assert!(!table.exists(&keys[2]).await);
+        let backlog = table.backlog().await.expect("retries remain");
+        assert_eq!(backlog.pending_pages, original.pending_pages[1..]);
+        assert_eq!(backlog.deferred_retries.len(), 2);
+        assert!(table.exists(&keys[0]).await);
+        assert!(table.exists(&keys[1]).await);
+    }
+}
+
+#[tokio::test]
+async fn deferred_retry_cooldown_has_no_metadata_io_or_catalog_writes_and_exhausts_at_cap() {
+    let table = CleanupTable::new().await;
+    let keys = table.seed_candidates(1).await;
+    let key = &keys[0];
+    table.seed_backlog(keys.clone(), vec![]).await;
+    for attempt in 1..=usize::from(BACKLOG_MAX_RETRY_ATTEMPTS) + 1 {
+        table.backend.fail_delete_attempt(CLEANUP_BUCKET, key, attempt).await;
+    }
+
+    let budget = PostCommitMetadataCleanupBudget::MAINTENANCE;
+    let mut now = OffsetDateTime::UNIX_EPOCH;
+    let fresh = table.drain_at(budget, now).await;
+    assert_eq!((fresh.inspected, fresh.deleted), (1, 0));
+    assert!(fresh.remaining);
+    for (attempts, delay) in [(1, 5), (2, 10), (3, 20)] {
+        let backlog = table.backlog().await.expect("retry remains");
+        assert_eq!(
+            backlog.deferred_retries,
+            vec![TableMetadataCleanupRetry {
+                key: key.clone(),
+                attempts,
+                next_retry_after_unix_seconds: now.unix_timestamp() + delay,
+            }]
+        );
+        assert!(backlog.pending_candidates.is_empty());
+        assert!(backlog.pending_pages.is_empty());
+
+        // Only the catalog peek is necessary while the retry is cooling down.
+        let (puts, deletes, reads, locks) = {
+            let state = table.backend.state.lock().await;
+            (
+                state.put_attempts.clone(),
+                state.delete_attempts.clone(),
+                state.read_attempts.clone(),
+                state.write_lock_acquisitions.clone(),
+            )
+        };
+        table.backend.reset_call_counts().await;
+        let cooling = table.drain_at(budget, now + Duration::seconds(delay - 1)).await;
+        assert_eq!(
+            cooling,
+            TableMetadataCleanupBacklogDrainResult {
+                remaining: true,
+                ..Default::default()
+            }
+        );
+        {
+            let state = table.backend.state.lock().await;
+            assert_eq!(state.put_attempts, puts);
+            assert_eq!(state.delete_attempts, deletes);
+            assert_eq!(state.write_lock_acquisitions, locks);
+            assert_eq!(state.metadata_calls, 0);
+            for (object, count) in &state.read_attempts {
+                if object.0 == CLEANUP_BUCKET {
+                    assert_eq!(Some(count), reads.get(object));
+                }
+            }
+        }
+        now += Duration::seconds(delay);
+        let retry = table.drain_at(budget, now).await;
+        assert_eq!((retry.inspected, retry.deleted), (1, 0));
+        assert_eq!(retry.remaining, attempts < BACKLOG_MAX_RETRY_ATTEMPTS);
+    }
+    assert!(table.backlog().await.is_none());
+    assert!(table.exists(key).await);
+    let state = table.backend.state.lock().await;
+    assert_eq!(
+        state.delete_attempts.get(&(CLEANUP_BUCKET.to_string(), key.clone())),
+        Some(&(usize::from(BACKLOG_MAX_RETRY_ATTEMPTS) + 1))
+    );
 }

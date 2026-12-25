@@ -847,7 +847,9 @@ where
                 "commit retry does not match the original request",
             ));
         }
-        request.request_fingerprint = Some(explicit_fp.clone());
+        if let Some(commit) = &existing_commit {
+            request.request_fingerprint.clone_from(&commit.request_fingerprint);
+        }
         if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&current, &request.new_metadata_location) {
             return Err(s3_error!(InvalidRequest, "metadata location must be inside the table metadata directory"));
         }
@@ -869,7 +871,6 @@ where
         validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
         let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
         if let Some(existing_commit) = existing_commit {
-            request.request_fingerprint.clone_from(&existing_commit.request_fingerprint);
             request.requirements = replay_commit_requirements(&existing_commit, &client_requirements, &target_metadata)?;
             if !crate::table_catalog::commit_log_matches_request(&existing_commit, &request, &current.table_id) {
                 return Err(iceberg_rest_error(
@@ -905,6 +906,7 @@ where
             return commit_table_replay_response(metadata_backend, bucket, result, &committed_metadata_location, target_metadata)
                 .await;
         }
+        request.request_fingerprint = metadata_backend.emit_commit_request_fingerprint().then_some(explicit_fp);
         if request.operation == "rollback" {
             observe_rollback_target_history(metadata_backend, &current, &request.new_metadata_location, &target_metadata).await?;
         }
@@ -976,7 +978,10 @@ where
         validate_table_snapshot_commit_conflicts(metadata_backend, bucket, &current, &expected_metadata, &request.updates)
             .await?;
         validate_metadata_matches_current_metadata(&expected_metadata, &next_metadata)?;
-        let request_fingerprint = standard_commit_request_fingerprint(&request)?;
+        let request_fingerprint = metadata_backend
+            .emit_commit_request_fingerprint()
+            .then(|| standard_commit_request_fingerprint(&request))
+            .transpose()?;
         let (commit_id, metadata_file_token) = standard_commit_ids(request.commit_id.or_else(|| request.idempotency_key.clone()));
         let next_generation = current.generation.saturating_add(1);
         let mut next_metadata_location = crate::table_catalog::table_metadata_file_path_for_entry(
@@ -1064,7 +1069,7 @@ where
         let table_bucket_fence_required = table_warehouse_location_changes(&current, &next_metadata)?;
 
         let commit_request = crate::table_catalog::TableCommitRequest {
-            request_fingerprint: Some(request_fingerprint),
+            request_fingerprint,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
             table: table.to_string(),
