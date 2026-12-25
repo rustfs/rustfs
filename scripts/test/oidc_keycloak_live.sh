@@ -149,7 +149,6 @@ start_rustfs_site() {
     RUSTFS_IDENTITY_OPENID_ROLE_POLICY=consoleAdmin \
     "${RUSTFS_BINARY}" --address "127.0.0.1:${port}" "${data_dir}" \
     >>"${log_file}" 2>&1 &
-  echo $!
 }
 
 wait_rustfs_ready() {
@@ -170,10 +169,21 @@ wait_rustfs_ready() {
   curl --noproxy '*' -fsS "${origin}/health/ready" >/dev/null
 }
 
-RUSTFS_PID="$(start_rustfs_site "${RUSTFS_PORT}" "${WORK_DIR}/rustfs-data" "${WORK_DIR}/rustfs.log")"
-RUSTFS_PEER_PID="$(start_rustfs_site "${RUSTFS_PEER_PORT}" "${WORK_DIR}/rustfs-peer-data" "${WORK_DIR}/rustfs-peer.log")"
-wait_rustfs_ready "${RUSTFS_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
-wait_rustfs_ready "${RUSTFS_PEER_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
+# Start both processes as children of this shell so stop_pid can wait for shutdown.
+start_origin() {
+  start_rustfs_site "${RUSTFS_PORT}" "${WORK_DIR}/rustfs-data" "${WORK_DIR}/rustfs.log"
+  RUSTFS_PID=$!
+  wait_rustfs_ready "${RUSTFS_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
+}
+
+start_peer() {
+  start_rustfs_site "${RUSTFS_PEER_PORT}" "${WORK_DIR}/rustfs-peer-data" "${WORK_DIR}/rustfs-peer.log"
+  RUSTFS_PEER_PID=$!
+  wait_rustfs_ready "${RUSTFS_PEER_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
+}
+
+start_origin
+start_peer
 
 # Configure the Keycloak client's exact Console callback URI and back-channel logout endpoint,
 # and pair the two RustFS sites in a site-replication group using stdlib SigV4 signing.
@@ -431,13 +441,21 @@ assert_session_revoked() {
   local access_key="$2"
   local secret_key="$3"
   local session_token="$4"
-  local label="$5"
+  local expires_at="$5"
+  local label="$6"
   local out_file="${WORK_DIR}/s3-revoked-${label}.json"
   for _ in $(seq 1 90); do
     if ! s3_list_buckets "${origin}" "${access_key}" "${secret_key}" "${session_token}" "${out_file}"; then
-      if grep -Eq 'InvalidAccessKeyId|AccessDenied|ExpiredToken' "${out_file}.err"; then
+      # Check after the request because a key that expires in flight can also disappear.
+      if (( $(date +%s) >= expires_at )); then
+        echo "session ${label} expired before revocation could be verified" >&2
+        exit 1
+      fi
+      if grep -Fq '(InvalidAccessKeyId)' "${out_file}.err"; then
         return 0
       fi
+      echo "unexpected ListBuckets failure while verifying revocation of ${label}" >&2
+      exit 1
     fi
     sleep 0.5
   done
@@ -462,6 +480,7 @@ assert_session_active "${RUSTFS_PEER_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_
 
 console_auth_code_login() {
   python3 - "${RUSTFS_ORIGIN}" "${KEYCLOAK_ORIGIN}" <<'PY'
+import datetime
 import html
 import html.parser
 import json
@@ -604,7 +623,9 @@ assert len(created_session_ids) == 1, (
 )
 kc_session_id = created_session_ids[0]
 
-print("\t".join([params["accessKey"], params["secretKey"], params["sessionToken"], kc_session_id]))
+expiration = datetime.datetime.fromisoformat(params["expiration"].replace("Z", "+00:00"))
+assert expiration.tzinfo is not None, "Console expiration must specify a time zone"
+print("\t".join([params["accessKey"], params["secretKey"], params["sessionToken"], kc_session_id, str(int(expiration.timestamp()))]))
 PY
 }
 
@@ -649,8 +670,8 @@ PY
 }
 
 # 1. Real authorization-code browser Console logins (two distinct IdP sessions for alice).
-IFS=$'\t' read -r CONSOLE1_AK CONSOLE1_SK CONSOLE1_ST CONSOLE1_SID < <(console_auth_code_login)
-IFS=$'\t' read -r CONSOLE2_AK CONSOLE2_SK CONSOLE2_ST CONSOLE2_SID < <(console_auth_code_login)
+IFS=$'\t' read -r CONSOLE1_AK CONSOLE1_SK CONSOLE1_ST CONSOLE1_SID CONSOLE1_EXPIRES_AT < <(console_auth_code_login)
+IFS=$'\t' read -r CONSOLE2_AK CONSOLE2_SK CONSOLE2_ST CONSOLE2_SID CONSOLE2_EXPIRES_AT < <(console_auth_code_login)
 [[ "${CONSOLE1_SID}" != "${CONSOLE2_SID}" ]] || {
   echo "expected two independent browser logins to establish distinct Keycloak session IDs" >&2
   exit 1
@@ -665,8 +686,8 @@ assert_session_active "${RUSTFS_PEER_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" 
 #    while Console session #2 (different sid) and the independent AssumeRoleWithWebIdentity
 #    grant both remain valid across both sites.
 keycloak_terminate_session "${CONSOLE1_SID}" "false"
-assert_session_revoked "${RUSTFS_ORIGIN}" "${CONSOLE1_AK}" "${CONSOLE1_SK}" "${CONSOLE1_ST}" "console1-site1"
-assert_session_revoked "${RUSTFS_PEER_ORIGIN}" "${CONSOLE1_AK}" "${CONSOLE1_SK}" "${CONSOLE1_ST}" "console1-site2"
+assert_session_revoked "${RUSTFS_ORIGIN}" "${CONSOLE1_AK}" "${CONSOLE1_SK}" "${CONSOLE1_ST}" "${CONSOLE1_EXPIRES_AT}" "console1-site1"
+assert_session_revoked "${RUSTFS_PEER_ORIGIN}" "${CONSOLE1_AK}" "${CONSOLE1_SK}" "${CONSOLE1_ST}" "${CONSOLE1_EXPIRES_AT}" "console1-site2"
 assert_session_active "${RUSTFS_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-still-active-site1"
 assert_session_active "${RUSTFS_PEER_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-still-active-site2"
 assert_session_active "${RUSTFS_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-after-logout1-site1"
@@ -678,19 +699,22 @@ stop_pid "${RUSTFS_PEER_PID}"
 RUSTFS_PEER_PID=""
 
 keycloak_terminate_session "${CONSOLE2_SID}" "true"
-assert_session_revoked "${RUSTFS_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-site1-while-peer-down"
+assert_session_revoked "${RUSTFS_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "${CONSOLE2_EXPIRES_AT}" "console2-site1-while-peer-down"
 
-# Bring the peer site back online, then restart site 1 to prove both local cutoff durability
-# and startup retry-queue replay convergence to the recovered peer site.
-RUSTFS_PEER_PID="$(start_rustfs_site "${RUSTFS_PEER_PORT}" "${WORK_DIR}/rustfs-peer-data" "${WORK_DIR}/rustfs-peer.log")"
-wait_rustfs_ready "${RUSTFS_PEER_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
-
+# Restart the origin with the peer still offline. Only the persisted local state is available.
 stop_pid "${RUSTFS_PID}"
-RUSTFS_PID="$(start_rustfs_site "${RUSTFS_PORT}" "${WORK_DIR}/rustfs-data" "${WORK_DIR}/rustfs.log")"
-wait_rustfs_ready "${RUSTFS_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
+start_origin
+assert_session_revoked "${RUSTFS_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "${CONSOLE2_EXPIRES_AT}" "console2-site1-after-restart"
+assert_session_active "${RUSTFS_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-site1-after-restart"
 
-assert_session_revoked "${RUSTFS_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-site1-after-restart"
-assert_session_revoked "${RUSTFS_PEER_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-site2-after-retry-convergence"
+# Hold the origin down until the peer proves it still accepts the grant. Starting the
+# origin again triggers IAM replay immediately instead of waiting for the ten-minute timer.
+stop_pid "${RUSTFS_PID}"
+RUSTFS_PID=""
+start_peer
+assert_session_active "${RUSTFS_PEER_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "console2-site2-before-replay"
+start_origin
+assert_session_revoked "${RUSTFS_PEER_ORIGIN}" "${CONSOLE2_AK}" "${CONSOLE2_SK}" "${CONSOLE2_ST}" "${CONSOLE2_EXPIRES_AT}" "console2-site2-after-retry-convergence"
 
 # 4. The independent AssumeRoleWithWebIdentity session remains valid on both sites throughout.
 assert_session_active "${RUSTFS_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-final-site1"
