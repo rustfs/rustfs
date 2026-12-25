@@ -463,7 +463,23 @@ struct ListingMetadataRead {
     counts_toward_limit: bool,
 }
 
-type ListingMetadataItem = core::result::Result<ListingMetadataRead, ReadAllError>;
+/// One item produced by a listing metadata batch.
+enum ListingMetadataItem {
+    /// Object metadata was read.
+    Object(ListingMetadataRead),
+    /// The entry has no object metadata and is a directory. A recursive walk
+    /// that asked for the plain-directory prefetch gets the directory entries,
+    /// read in the same blocking call as the failed metadata probe, so the
+    /// descending frame does not open and enumerate the directory again.
+    PlainDirectory { entries: Vec<String>, complete: bool },
+    /// The metadata read failed.
+    Failed(ReadAllError),
+}
+
+/// Entries a recursive walk reads, in the probe's own blocking call, to prove a
+/// directory without object metadata is empty or to hand its complete listing
+/// to the descending frame. Larger directories are read by that frame instead.
+const PLAIN_DIR_PREFETCH_LIMIT: usize = 64;
 
 struct ListingMetadataBatch {
     volume_dir: PathBuf,
@@ -800,15 +816,57 @@ fn stream_listing_metadata_batch(
             break;
         }
         let res = read(object_name);
-        if let Ok(read) = &res {
-            buffered_bytes = buffered_bytes.saturating_add(read.bytes.len());
-        }
-        let stop = res.as_ref().map_or(true, |read| read.has_namespace_child_candidate)
-            || buffered_bytes >= LISTING_META_BATCH_MAX_BYTES;
+        let stop = match &res {
+            ListingMetadataItem::Object(read) => {
+                buffered_bytes = buffered_bytes.saturating_add(read.bytes.len());
+                read.has_namespace_child_candidate || buffered_bytes >= LISTING_META_BATCH_MAX_BYTES
+            }
+            ListingMetadataItem::PlainDirectory { .. } | ListingMetadataItem::Failed(_) => true,
+        };
         if tx.send(res).is_err() || stop {
             break;
         }
     }
+}
+
+fn is_missing_listing_metadata(err: &ReadAllError) -> bool {
+    match err {
+        ReadAllError::Open(err) => err.kind() == ErrorKind::NotFound,
+        ReadAllError::Disk(DiskError::FileNotFound | DiskError::IsNotRegular) => true,
+        ReadAllError::Disk(_) => false,
+    }
+}
+
+/// Lists at most `limit` entries of `dir`, encoding subdirectories with a
+/// trailing `/` like `read_dir_entries_with_walk_stall`. `None` when the
+/// directory cannot be listed; the caller then reports the original error.
+fn read_plain_directory_listing(dir: &Path, limit: usize, cancelled: impl Fn() -> bool) -> Option<(Vec<String>, bool)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut names = Vec::new();
+    let mut complete = true;
+    for entry in entries {
+        if cancelled() {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let file_type = entry.file_type().ok()?;
+        if file_type.is_file() {
+            names.push(name);
+        } else if file_type.is_dir() {
+            names.push(format!("{name}{SLASH_SEPARATOR}"));
+        } else {
+            continue;
+        }
+        if names.len() >= limit {
+            complete = false;
+            break;
+        }
+    }
+    Some((names, complete))
 }
 
 fn parse_listing_metadata_bytes(bytes: &[u8]) -> (Option<FileMeta>, Vec<Uuid>, bool) {
@@ -14823,14 +14881,18 @@ impl LocalDisk {
 
     async fn read_listing_metadata(&self, volume: &str, object_name: &str) -> Result<ListingMetadataRead> {
         let mut batch = self
-            .spawn_listing_metadata_batch(volume, vec![object_name.to_owned()], None)
+            .spawn_listing_metadata_batch(volume, vec![object_name.to_owned()], None, 0)
             .await?;
         let raw = batch
             .rx
             .recv()
             .await
             .ok_or_else(|| DiskError::other("listing metadata batch closed unexpectedly"))?;
-        self.resolve_read_all_result(volume, &batch.volume_dir, raw).await
+        match raw {
+            ListingMetadataItem::Object(read) => Ok(read),
+            ListingMetadataItem::PlainDirectory { .. } => Err(DiskError::FileNotFound),
+            ListingMetadataItem::Failed(err) => self.resolve_read_all_result(volume, &batch.volume_dir, Err(err)).await,
+        }
     }
 
     async fn spawn_listing_metadata_batch(
@@ -14838,6 +14900,7 @@ impl LocalDisk {
         volume: &str,
         object_names: Vec<String>,
         stall: Option<Duration>,
+        plain_dir_prefetch: usize,
     ) -> Result<ListingMetadataBatch> {
         let io_permit = with_walk_stall_deadline(stall, acquire_context_disk_io_permit())
             .await?
@@ -14848,12 +14911,19 @@ impl LocalDisk {
         let mount_lease = self.mount_lease.clone();
         let volume_str = volume.to_owned();
         let root = self.publication_root.clone();
-        let use_object_cache = dir_listing_cache::objects_enabled();
         let remaining = object_names.len();
+        // Multi-object batches amortize the object listing cache stamps over
+        // the batch. A single-object batch stamps a parent O_PATH handle, probes
+        // its filesystem and double-stats just to remember one read, so it only
+        // pays when the object is already cached (e.g. a multi-object batch read
+        // it earlier in this walk). Otherwise read the directory straight.
+        let objects_enabled = dir_listing_cache::objects_enabled();
+        let batch_uses_object_cache = objects_enabled && remaining > 1;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(spawn_blocking_with_disk_io_permit(io_permit, move || {
             let mut stamper = ListingStamper::default();
             let mut read_entry = |object_dir: &Path| {
+                let use_object_cache = batch_uses_object_cache || (objects_enabled && dir_listing_cache::has_object(object_dir));
                 let mut read = if use_object_cache {
                     read_listing_metadata_entry_cached(&root, object_dir, &mut stamper)
                 } else {
@@ -14879,26 +14949,45 @@ impl LocalDisk {
                 #[cfg(target_os = "linux")]
                 {
                     if let Err(err) = check_local_disk_object_path_components(&io_root, &bucket_path, &object_dir) {
-                        return Err(ReadAllError::Disk(err));
+                        return ListingMetadataItem::Failed(ReadAllError::Disk(err));
                     }
                     match read_entry(&object_dir) {
-                        Ok(read) => Ok(read),
+                        Ok(read) => ListingMetadataItem::Object(read),
                         Err(err) => {
                             if let Err(path_err) =
                                 check_local_disk_valid_object_path_at(&io_root, &mount_lease, &bucket_path, &object_dir)
                             {
-                                Err(ReadAllError::Disk(path_err))
-                            } else {
-                                Err(err)
+                                return ListingMetadataItem::Failed(ReadAllError::Disk(path_err));
                             }
+                            if plain_dir_prefetch > 0
+                                && is_missing_listing_metadata(&err)
+                                && let Some((entries, complete)) =
+                                    read_plain_directory_listing(&object_dir, plain_dir_prefetch, || tx.is_closed())
+                            {
+                                return ListingMetadataItem::PlainDirectory { entries, complete };
+                            }
+                            ListingMetadataItem::Failed(err)
                         }
                     }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
                     match check_local_disk_valid_object_path(&io_root, &bucket_path, &object_dir) {
-                        Ok(()) => read_entry(&object_dir),
-                        Err(err) => Err(ReadAllError::Disk(err)),
+                        Ok(()) => match read_entry(&object_dir) {
+                            Ok(read) => ListingMetadataItem::Object(read),
+                            Err(err) => {
+                                if plain_dir_prefetch > 0
+                                    && is_missing_listing_metadata(&err)
+                                    && let Some((entries, complete)) =
+                                        read_plain_directory_listing(&object_dir, plain_dir_prefetch, || tx.is_closed())
+                                {
+                                    ListingMetadataItem::PlainDirectory { entries, complete }
+                                } else {
+                                    ListingMetadataItem::Failed(err)
+                                }
+                            }
+                        },
+                        Err(err) => ListingMetadataItem::Failed(ReadAllError::Disk(err)),
                     }
                 }
             });
@@ -16392,6 +16481,10 @@ impl LocalDisk {
         });
         let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip));
         let mut ancestors = Vec::new();
+        // Directory listings read while proving a plain directory has no object
+        // metadata, reused by the frame that descends into it instead of listing
+        // the same directory again (`(pending name, entries)`).
+        let mut prefetched_dirs: Vec<(String, Vec<String>)> = Vec::new();
 
         'walk: loop {
             let mut frame = if let Some((current, skip_current_dir_object, multipart_dir_to_skip)) = next_dir.take() {
@@ -16420,9 +16513,16 @@ impl LocalDisk {
                 // `read_dir_entries_with_walk_stall` so wide prefixes can still be handled
                 // as a single logical read in API semantics.
                 let dir_path_abs = self.io_get_object_path(&opts.bucket, current.trim_start_matches(SLASH_SEPARATOR))?;
+                // Entries already read while proving this plain directory has no
+                // object metadata. Reusing them avoids opening and enumerating the
+                // directory a second time for the descent.
+                let prefetched = prefetched_dirs.iter().position(|(name, _)| name == &current);
+                let prefetched = prefetched.map(|index| prefetched_dirs.swap_remove(index).1);
                 // Large plain directories are served from a sorted listing, shared
-                // with later pages while the directory stays unchanged.
-                let listing_slot = if opts.identifier_tree_leaf.is_none() && dir_listing_cache::enabled() {
+                // with later pages while the directory stays unchanged. A prefetched
+                // directory is small enough that the listing cache would not keep it.
+                let listing_slot = if prefetched.is_none() && opts.identifier_tree_leaf.is_none() && dir_listing_cache::enabled()
+                {
                     dir_listing_cache::directory_slot(&dir_path_abs)
                 } else {
                     None
@@ -16442,7 +16542,9 @@ impl LocalDisk {
                     .map(dir_listing_cache::ReadTicket::start);
                 let read_dir_started =
                     (listing.is_none() && rustfs_io_metrics::get_stage_metrics_enabled()).then(std::time::Instant::now);
-                let read_dir_result = if listing.is_some() {
+                let read_dir_result = if let Some(entries) = prefetched {
+                    Ok(entries)
+                } else if listing.is_some() {
                     Ok(Vec::new())
                 } else if let Some(leaf) = opts.identifier_tree_leaf.as_deref() {
                     read_identifier_tree_entries(&dir_path_abs, leaf, stall).await
@@ -16800,6 +16902,15 @@ impl LocalDisk {
                     meta.name.push_str(GLOBAL_DIR_SUFFIX_WITH_SLASH);
                 }
 
+                // Entries read by a fused plain-directory probe below, when the
+                // metadata batch reports that this entry is a directory without
+                // object metadata.
+                let mut probed_plain_dir: Option<(Vec<String>, bool)> = None;
+                let plain_dir_prefetch = if opts.recursive && opts.identifier_tree_leaf.is_none() {
+                    PLAIN_DIR_PREFETCH_LIMIT
+                } else {
+                    0
+                };
                 let metadata_read = if !is_dir_obj {
                     async {
                         let mut spawned = false;
@@ -16815,7 +16926,10 @@ impl LocalDisk {
                                 if let Some(raw_res) = next_res {
                                     batch.remaining -= 1;
                                     let stop = batch.remaining == 0
-                                        || raw_res.as_ref().map_or(true, |r| r.has_namespace_child_candidate);
+                                        || match &raw_res {
+                                            ListingMetadataItem::Object(read) => read.has_namespace_child_candidate,
+                                            ListingMetadataItem::PlainDirectory { .. } | ListingMetadataItem::Failed(_) => true,
+                                        };
                                     let volume_dir = batch.volume_dir.clone();
                                     if stop {
                                         *prefetched_batch = None;
@@ -16841,8 +16955,13 @@ impl LocalDisk {
                             if !batchable {
                                 read_ahead.clear();
                                 *prefetched_batch = Some(
-                                    self.spawn_listing_metadata_batch(&opts.bucket, vec![meta.name.clone()], stall)
-                                        .await?,
+                                    self.spawn_listing_metadata_batch(
+                                        &opts.bucket,
+                                        vec![meta.name.clone()],
+                                        stall,
+                                        plain_dir_prefetch,
+                                    )
+                                    .await?,
                                 );
                                 continue;
                             }
@@ -16865,8 +16984,10 @@ impl LocalDisk {
                                     .take(batch_size)
                                     .map(|c| path_join_buf(&[current.as_str(), c.as_str()]))
                                     .collect();
-                                *prefetched_batch =
-                                    Some(self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?);
+                                *prefetched_batch = Some(
+                                    self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall, plain_dir_prefetch)
+                                        .await?,
+                                );
                             }
                             if read_ahead_slot.is_some() {
                                 // Read the next entries ahead, never more than this
@@ -16891,7 +17012,8 @@ impl LocalDisk {
                                     let len = batch_names.len();
                                     read_ahead.push_back((
                                         next,
-                                        self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?,
+                                        self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall, plain_dir_prefetch)
+                                            .await?,
                                     ));
                                     #[cfg(test)]
                                     LISTING_READ_AHEAD_STARTED.with(|started| started.set(started.get() + 1));
@@ -16910,8 +17032,15 @@ impl LocalDisk {
                             }
                         };
                         match raw_res {
-                            Ok(read) => Ok(read),
-                            Err(err) => {
+                            ListingMetadataItem::Object(read) => Ok(read),
+                            ListingMetadataItem::PlainDirectory { entries, complete } => {
+                                probed_plain_dir = Some((entries, complete));
+                                // No object metadata here: the same outcome the
+                                // unresolved probe error used to report, without
+                                // the volume access fallback probe.
+                                Err(DiskError::FileNotFound)
+                            }
+                            ListingMetadataItem::Failed(err) => {
                                 with_walk_stall_timeout(stall, self.resolve_read_all_result(&opts.bucket, &volume_dir, Err(err)))
                                     .await
                             }
@@ -17024,10 +17153,40 @@ impl LocalDisk {
                             if is_dir_obj {
                                 continue;
                             }
-                            let empty = {
-                                let _io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-                                with_walk_stall_deadline(stall, is_empty_dir(self.io_get_object_path(&opts.bucket, &meta.name)?))
+                            // A recursive walk descends into this directory anyway. The
+                            // metadata probe already read up to PLAIN_DIR_PREFETCH_LIMIT
+                            // entries of it in its own blocking call; reuse them instead
+                            // of an emptiness probe followed by a second, complete listing
+                            // of the same directory. Only when that fused read failed (for
+                            // example the directory could not be listed) fall back to the
+                            // previous bounded probe.
+                            let (prefetched_entries, dir_nonempty) = if let Some((entries, complete)) = probed_plain_dir.take() {
+                                if complete { (Some(entries), false) } else { (None, true) }
+                            } else if opts.recursive {
+                                let dir_path =
+                                    self.io_get_object_path(&opts.bucket, meta.name.trim_start_matches(SLASH_SEPARATOR))?;
+                                let limit = i32::try_from(PLAIN_DIR_PREFETCH_LIMIT).unwrap_or(i32::MAX);
+                                match read_dir_entries_with_walk_stall(&dir_path, limit, stall, opts.local_walk_progress.as_ref())
+                                    .await
+                                {
+                                    Ok(entries) if entries.len() < PLAIN_DIR_PREFETCH_LIMIT => (Some(entries), false),
+                                    Ok(_) => (None, true),
+                                    Err(_) => (None, false),
+                                }
+                            } else {
+                                (None, false)
+                            };
+                            let empty = match &prefetched_entries {
+                                Some(entries) => entries.is_empty(),
+                                None if dir_nonempty => false,
+                                None => {
+                                    let _io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+                                    with_walk_stall_deadline(
+                                        stall,
+                                        is_empty_dir(self.io_get_object_path(&opts.bucket, &meta.name)?),
+                                    )
                                     .await?
+                                }
                             };
                             meta.name.push_str(SLASH_SEPARATOR);
                             if empty {
@@ -17065,7 +17224,7 @@ impl LocalDisk {
                                 schedule_dir(
                                     dir_stack,
                                     PendingDirectory {
-                                        name: meta.name,
+                                        name: meta.name.clone(),
                                         skip_object: false,
                                         skip_data_dirs: None,
                                         scan_required: true,
@@ -17074,6 +17233,16 @@ impl LocalDisk {
                                         verified_empty: false,
                                     },
                                 );
+                                if opts.recursive
+                                    && let Some(entries) = prefetched_entries
+                                {
+                                    // Bound what one level may hold; an evicted entry
+                                    // only costs the descending frame a fresh read.
+                                    if prefetched_dirs.len() >= 16 {
+                                        prefetched_dirs.remove(0);
+                                    }
+                                    prefetched_dirs.push((meta.name, entries));
+                                }
                             }
 
                             continue;
