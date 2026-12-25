@@ -5,6 +5,7 @@ COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.decommission.yml}"
 SERVICE_NAME="${SERVICE_NAME:-rustfs-decommission-latest}"
 MC_ALIAS_NAME="${MC_ALIAS_NAME:-rustfs-decom}"
 S3_ENDPOINT="${S3_ENDPOINT:-http://127.0.0.1:9100}"
+export DECOM_ADMIN_ENDPOINT="${DECOM_ADMIN_ENDPOINT:-http://127.0.0.1:9101}"
 ACCESS_KEY="${ACCESS_KEY:-rustfsadmin}"
 SECRET_KEY="${SECRET_KEY:-rustfsadmin}"
 DOCKERFILE_PATH="${DOCKERFILE_PATH:-Dockerfile.decommission-local}"
@@ -29,6 +30,7 @@ Environment:
   DOCKER_IMAGE_NAME        Image tag to build/use. Default: ${DOCKER_IMAGE_NAME}
   MC_ALIAS_NAME            mc alias to create. Default: ${MC_ALIAS_NAME}
   S3_ENDPOINT              RustFS S3 endpoint. Default: ${S3_ENDPOINT}
+  DECOM_ADMIN_ENDPOINT     RustFS management URL. Default: ${DECOM_ADMIN_ENDPOINT}
   POOL0_CMDLINE            First pool cmdline. Default: ${POOL0_CMDLINE}
   POOL1_CMDLINE            Second pool cmdline. Default: ${POOL1_CMDLINE}
   HEALTH_TIMEOUT_SECONDS   Wait timeout. Default: ${HEALTH_TIMEOUT_SECONDS}
@@ -118,12 +120,14 @@ Local Docker decommission environment:
   dockerfile   : ${DOCKERFILE_PATH}
   image        : ${DOCKER_IMAGE_NAME}
   mc alias     : ${MC_ALIAS_NAME}
-  endpoint     : ${S3_ENDPOINT}
+  S3 endpoint  : ${S3_ENDPOINT}
+  management   : ${DECOM_ADMIN_ENDPOINT}
   pool 0       : ${POOL0_CMDLINE}
   pool 1       : ${POOL1_CMDLINE}
 
 Recommended manual flow:
   ./scripts/test/decommission_validation.sh prepare ${MC_ALIAS_NAME}
+  export DECOM_ADMIN_ENDPOINT=${DECOM_ADMIN_ENDPOINT}
   ./scripts/test/decommission_validation.sh start ${MC_ALIAS_NAME} '${POOL1_CMDLINE}'
   ./scripts/test/decommission_validation.sh wait ${MC_ALIAS_NAME} '${POOL1_CMDLINE}' 900
   ./scripts/test/decommission_validation.sh verify ${MC_ALIAS_NAME}

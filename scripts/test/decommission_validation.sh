@@ -12,8 +12,10 @@ Usage:
   decommission_validation.sh cancel <alias> [pool-cmdline]
 
 Environment:
-  DECOM_STATE_DIR   Directory for generated state files. Default: .tmp/decommission-validation
-  DECOM_ADMIN_API   Admin API mode: auto, mc, rustfs. Default: auto
+  DECOM_STATE_DIR       Directory for generated state files. Default: .tmp/decommission-validation
+  DECOM_ADMIN_API       Admin API mode: auto, mc, rustfs. Default: auto
+  DECOM_ADMIN_ENDPOINT  RustFS management URL. In auto mode, setting it selects RustFS.
+                        Without it, auto uses the mc admin protocol.
 
 Examples:
   ./scripts/test/decommission_validation.sh prepare rustfs
@@ -55,10 +57,6 @@ admin_alias() {
     printf '%s\n' "$1"
 }
 
-admin_api_mode() {
-    printf '%s\n' "${DECOM_ADMIN_API:-auto}"
-}
-
 mc_alias_field() {
     local alias_name="$1"
     local field="$2"
@@ -87,22 +85,17 @@ urlencode() {
     python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$raw"
 }
 
-rustfs_admin_base() {
-    local alias_name="$1"
-    local url
-    url="$(mc_alias_field "$alias_name" "URL")"
-    if [[ -z "$url" ]]; then
-        echo "unable to resolve mc alias URL for ${alias_name}" >&2
-        exit 1
-    fi
-    printf '%s/rustfs/admin/v3' "${url%/}"
-}
-
 rustfs_admin_request() {
     local alias_name="$1"
     local method="$2"
     local path="$3"
     local access_key secret_key
+
+    if [[ $# -eq 4 ]]; then
+        local encoded_pool
+        encoded_pool="$(urlencode "$4")" || return
+        path+="?pool=${encoded_pool}"
+    fi
 
     access_key="$(mc_alias_field "$alias_name" "accessKey")"
     secret_key="$(mc_alias_field "$alias_name" "secretKey")"
@@ -119,37 +112,37 @@ rustfs_admin_request() {
         --access_key "$access_key" \
         --secret_key "$secret_key" \
         -X "$method" \
-        "$(rustfs_admin_base "$alias_name")${path}"
+        "${DECOM_ADMIN_ENDPOINT%/}/rustfs/admin/v3${path}"
 }
 
-detect_admin_api() {
-    local alias_name="$1"
-    local requested
-    requested="$(admin_api_mode)"
+select_admin_api() {
+    local mode="${DECOM_ADMIN_API:-auto}"
+    if [[ "$mode" == auto ]]; then
+        mode=mc
+        if [[ -n "${DECOM_ADMIN_ENDPOINT:-}" ]]; then
+            mode=rustfs
+        fi
+    fi
 
-    case "$requested" in
-        mc|rustfs)
-            printf '%s\n' "$requested"
-            return
+    case "$mode" in
+        mc)
+            require_bin mc
             ;;
-        auto)
+        rustfs)
+            if [[ -z "${DECOM_ADMIN_ENDPOINT:-}" ]]; then
+                echo "set DECOM_ADMIN_ENDPOINT to the RustFS management URL" >&2
+                return 1
+            fi
+            require_bin mc
+            require_bin awscurl
             ;;
         *)
-            echo "unsupported DECOM_ADMIN_API mode: ${requested}" >&2
-            exit 1
+            echo "unsupported DECOM_ADMIN_API mode: ${mode}" >&2
+            return 1
             ;;
     esac
 
-    if ! command -v awscurl >/dev/null 2>&1; then
-        printf 'mc\n'
-        return
-    fi
-
-    if rustfs_admin_request "$alias_name" GET "/pools/list" >/dev/null 2>&1; then
-        printf 'rustfs\n'
-    else
-        printf 'mc\n'
-    fi
+    printf '%s\n' "$mode"
 }
 
 write_state() {
@@ -221,15 +214,13 @@ start_decommission() {
     local alias_name="$1"
     local pool_cmdline="$2"
     local mode
-    mode="$(detect_admin_api "$alias_name")"
+    mode="$(select_admin_api)"
 
     case "$mode" in
         rustfs)
-            require_bin awscurl
-            rustfs_admin_request "$alias_name" POST "/pools/decommission?pool=${pool_cmdline}"
+            rustfs_admin_request "$alias_name" POST "/pools/decommission" "$pool_cmdline"
             ;;
         mc)
-            require_bin mc
             mc admin decommission start "$(admin_alias "$alias_name")" "$pool_cmdline"
             ;;
     esac
@@ -239,15 +230,13 @@ status_decommission() {
     local alias_name="$1"
     local pool_cmdline="$2"
     local mode
-    mode="$(detect_admin_api "$alias_name")"
+    mode="$(select_admin_api)"
 
     case "$mode" in
         rustfs)
-            require_bin awscurl
-            rustfs_admin_request "$alias_name" GET "/pools/status?pool=${pool_cmdline}"
+            rustfs_admin_request "$alias_name" GET "/pools/status" "$pool_cmdline"
             ;;
         mc)
-            require_bin mc
             mc admin decommission status "$(admin_alias "$alias_name")" "$pool_cmdline"
             ;;
     esac
@@ -271,16 +260,15 @@ wait_decommission() {
     local interval=5
     local mode
 
-    mode="$(detect_admin_api "$alias_name")"
+    mode="$(select_admin_api)"
 
     while (( elapsed < timeout_seconds )); do
         local json_output
         case "$mode" in
             rustfs)
-                json_output="$(rustfs_admin_request "$alias_name" GET "/pools/status?pool=${pool_cmdline}" 2>/dev/null || true)"
+                json_output="$(rustfs_admin_request "$alias_name" GET "/pools/status" "$pool_cmdline" 2>/dev/null || true)"
                 ;;
             mc)
-                require_bin mc
                 json_output="$(mc admin decommission status --json "$(admin_alias "$alias_name")" "$pool_cmdline" 2>/dev/null || true)"
                 ;;
         esac
@@ -350,19 +338,17 @@ cancel_decommission() {
     local alias_name="$1"
     local pool_cmdline="${2:-}"
     local mode
-    mode="$(detect_admin_api "$alias_name")"
+    mode="$(select_admin_api)"
 
     case "$mode" in
         rustfs)
-            require_bin awscurl
             if [[ -n "$pool_cmdline" ]]; then
-                rustfs_admin_request "$alias_name" POST "/pools/cancel?pool=${pool_cmdline}"
+                rustfs_admin_request "$alias_name" POST "/pools/cancel" "$pool_cmdline"
             else
                 rustfs_admin_request "$alias_name" POST "/pools/cancel"
             fi
             ;;
         mc)
-            require_bin mc
             if [[ -n "$pool_cmdline" ]]; then
                 mc admin decommission cancel "$(admin_alias "$alias_name")" "$pool_cmdline"
             else

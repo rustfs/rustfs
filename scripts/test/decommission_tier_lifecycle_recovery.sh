@@ -7,6 +7,7 @@ TIER_SERVICE_NAME="${TIER_SERVICE_NAME:-rustfs-decommission-tier}"
 MC_ALIAS_NAME="${MC_ALIAS_NAME:-rustfs-decom}"
 TIER_ALIAS_NAME="${TIER_ALIAS_NAME:-rustfs-decom-tier}"
 S3_ENDPOINT="${S3_ENDPOINT:-http://127.0.0.1:9100}"
+export DECOM_ADMIN_ENDPOINT="${DECOM_ADMIN_ENDPOINT:-http://127.0.0.1:9101}"
 TIER_ENDPOINT="${TIER_ENDPOINT:-http://127.0.0.1:9200}"
 TIER_ENDPOINT_FROM_RUSTFS="${TIER_ENDPOINT_FROM_RUSTFS:-http://rustfs-decommission-tier:9000}"
 ACCESS_KEY="${ACCESS_KEY:-rustfsadmin}"
@@ -47,6 +48,7 @@ Environment:
   MC_ALIAS_NAME             RustFS mc alias. Default: rustfs-decom
   TIER_ALIAS_NAME           tier backend mc alias. Default: rustfs-decom-tier
   S3_ENDPOINT               RustFS endpoint from host. Default: http://127.0.0.1:9100
+  DECOM_ADMIN_ENDPOINT      RustFS management URL. Default: http://127.0.0.1:9101
   TIER_ENDPOINT             MinIO tier endpoint from host. Default: http://127.0.0.1:9200
   TIER_ENDPOINT_FROM_RUSTFS MinIO endpoint reachable by RustFS container.
   TIER_NAME                 RustFS tier name. Must be uppercase. Default: COLDTIER
@@ -158,7 +160,7 @@ admin_request() {
     local method="$1"
     local path="$2"
     local body_file="${3:-}"
-    local url="${S3_ENDPOINT%/}/rustfs/admin/v3${path}"
+    local url="${DECOM_ADMIN_ENDPOINT%/}/rustfs/admin/v3${path}"
 
     if [[ -n "$body_file" ]]; then
         local body

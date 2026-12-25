@@ -68,6 +68,7 @@ Clean up all generated containers, data, logs, and state:
 
 ## Useful Overrides
 
+- `S3_ENDPOINT` and `DECOM_ADMIN_ENDPOINT` default to `http://127.0.0.1:9100` and `http://127.0.0.1:9101` respectively. Set both explicitly if the fixture uses different ports.
 - `OBJECT_COUNT=100` increases objects per prefix.
 - `TRANSITION_DAYS=0` keeps transition immediate.
 - `EXPIRY_DAYS=0` keeps expiry immediate for local validation.
