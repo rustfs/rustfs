@@ -2207,6 +2207,19 @@ pub struct GetLiveEventsRequest {
     /// instead of replaying retained pre-subscription history.
     #[prost(bool, tag = "5")]
     pub head_only: bool,
+    /// Optional listener filter. Responders skip retained events that do not
+    /// match before counting them toward limit; empty fields and zero masks match
+    /// everything so older callers and responders remain compatible.
+    #[prost(string, tag = "6")]
+    pub filter_bucket: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub filter_prefix: ::prost::alloc::string::String,
+    #[prost(string, tag = "8")]
+    pub filter_suffix: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "9")]
+    pub event_mask_lo: u64,
+    #[prost(uint64, tag = "10")]
+    pub event_mask_hi: u64,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

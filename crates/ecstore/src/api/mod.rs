@@ -755,7 +755,7 @@ pub mod rpc {
         PEER_REST_POOL_RELOAD_PAYLOAD, PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID,
         PEER_REST_SCANNER_RESET_YIELD_TOKEN, PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL,
         PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerCapabilityBitsetObservation, PeerDriveAdmissionView,
-        PeerFleetCapabilityObservation, PeerRestClient, PeerS3Client, RPC_CAPABILITY_BITSET_HEADER,
+        PeerFleetCapabilityObservation, PeerLiveEventsFilter, PeerRestClient, PeerS3Client, RPC_CAPABILITY_BITSET_HEADER,
         RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1, RpcReplayCacheAdmissionError, S3PeerSys,
         SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM, SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing,
         ScannerDirtyUsageAcknowledgement, ScannerPeerActivity, ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot,

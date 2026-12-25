@@ -454,6 +454,10 @@ pub mod test_auth_override {
         /// IAM-outage branch without standing up a real degraded IAM
         /// fixture. Takes precedence over the Allow/Deny OVERRIDE.
         static IAM_UNAVAILABLE: Cell<bool> = const { Cell::new(false) };
+
+        /// Per-thread IAM-unavailable injection for one action, leaving
+        /// other action decisions to the normal override or IAM path.
+        static IAM_UNAVAILABLE_FOR: RefCell<Option<S3Action>> = const { RefCell::new(None) };
     }
 
     /// Consult the per-thread overrides. IamUnavailable takes
@@ -465,6 +469,9 @@ pub mod test_auth_override {
     /// fast path.
     pub(super) fn consult(action: &S3Action, bucket: &str, object: Option<&str>) -> Option<Result<(), AuthorizationError>> {
         if IAM_UNAVAILABLE.with(|c| c.get()) {
+            return Some(Err(AuthorizationError::IamUnavailable));
+        }
+        if IAM_UNAVAILABLE_FOR.with(|cell| cell.borrow().as_ref().is_some_and(|unavailable| unavailable == action)) {
             return Some(Err(AuthorizationError::IamUnavailable));
         }
         OVERRIDE.with(|cell| {
@@ -503,6 +510,23 @@ pub mod test_auth_override {
         body.await
     }
 
+    /// Inject IamUnavailable for one action inside the supplied async body,
+    /// leaving other action decisions to the normal override or IAM path.
+    pub async fn with_test_auth_unavailable_for<Fut, R>(action: S3Action, body: Fut) -> R
+    where
+        Fut: std::future::Future<Output = R>,
+    {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                IAM_UNAVAILABLE_FOR.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        IAM_UNAVAILABLE_FOR.with(|cell| *cell.borrow_mut() = Some(action));
+        let _reset = Reset;
+        body.await
+    }
+
     /// Inject AuthorizationError::IamUnavailable for every
     /// authorize_operation call inside the supplied async body, then
     /// clear the flag on scope exit (Drop guard handles the panic
@@ -529,7 +553,7 @@ pub mod test_auth_override {
 /// common::gateway::with_test_auth_override rather than nesting
 /// the submodule path.
 #[cfg(test)]
-pub use test_auth_override::{with_test_auth_override, with_test_iam_unavailable};
+pub use test_auth_override::{with_test_auth_override, with_test_auth_unavailable_for, with_test_iam_unavailable};
 
 #[cfg(test)]
 mod tests {

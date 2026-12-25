@@ -207,6 +207,10 @@ jobs:
           SSE_KEY="$(head -c 32 /dev/zero | base64 -w0)"
           docker network inspect rustfs-net >/dev/null 2>&1 || docker network create rustfs-net
           docker rm -f rustfs-single >/dev/null 2>&1 || true
+          # The image runs as UID 10001; give the bind-mounted data directory
+          # that ownership so the server can create its drive directories.
+          mkdir -p /tmp/rustfs-single
+          sudo chown -R 10001:10001 /tmp/rustfs-single
           # The four disks share one physical device on the runner (a single
           # loopback filesystem), so the local physical-disk-independence guard
           # would refuse to start. Bypass it — this is the CI use case the guard
