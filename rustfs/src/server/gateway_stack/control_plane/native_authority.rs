@@ -77,6 +77,8 @@ pub(super) async fn authorize(
             | ops::get_v5_identity_providers_by_provider::NAME
             | ops::get_v5_module_switches::NAME
             | ops::get_v5_notification_targets::NAME
+            | ops::get_v5_operations::NAME
+            | ops::get_v5_operations_by_operation::NAME
             | ops::get_v5_policies::NAME
             | ops::get_v5_policies_by_policy::NAME
             | ops::get_v5_pool_maintenance::NAME
@@ -110,6 +112,7 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
             | ops::post_v5_buckets_by_bucket_quota_clear::NAME
             | ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME
+            | ops::post_v5_buckets_by_bucket_replication_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
@@ -294,6 +297,8 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_notification_targets::NAME => {
             Some((ops::get_v5_notification_targets::AUTH, Some(AdminAction::GetBucketTargetAction)))
         }
+        ops::get_v5_operations::NAME => Some((ops::get_v5_operations::AUTH, None)),
+        ops::get_v5_operations_by_operation::NAME => Some((ops::get_v5_operations_by_operation::AUTH, None)),
         ops::get_v5_policies::NAME => Some((ops::get_v5_policies::AUTH, Some(AdminAction::ListUserPoliciesAdminAction))),
         ops::get_v5_policies_by_policy::NAME => {
             Some((ops::get_v5_policies_by_policy::AUTH, Some(AdminAction::GetPolicyAdminAction)))
@@ -403,6 +408,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_buckets_by_bucket_quota_clear::NAME => Some(ops::post_v5_buckets_by_bucket_quota_clear::AUTH),
         ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME => {
             Some(ops::post_v5_buckets_by_bucket_replication_remove_rule::AUTH)
+        }
+        ops::post_v5_buckets_by_bucket_replication_save_rule::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_replication_save_rule::AUTH)
         }
         ops::post_v5_buckets_by_bucket_settings_clear::NAME => Some(ops::post_v5_buckets_by_bucket_settings_clear::AUTH),
         _ => None,
@@ -802,18 +810,22 @@ mod tests {
     }
 
     #[test]
-    fn v5_bucket_replication_remove_rule_requires_the_bound_write_action() {
-        use ops::post_v5_buckets_by_bucket_replication_remove_rule as remove;
+    fn v5_bucket_replication_rule_changes_require_the_bound_write_action() {
+        use ops::{
+            post_v5_buckets_by_bucket_replication_remove_rule as remove, post_v5_buckets_by_bucket_replication_save_rule as save,
+        };
         let bucket = BucketName::new("photos").unwrap();
         let other = BucketName::new("different").unwrap();
-        let mut request = route(remove::NAME, remove::AUTH, Some(&bucket));
-        assert_eq!(remove::AUTH.actions(), &["s3:PutReplicationConfiguration"]);
-        assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
-        request.route_bucket = Some(&other);
-        assert!(permission(&request).is_err());
-        request.route_bucket = Some(&bucket);
-        request.action = "s3:GetReplicationConfiguration";
-        assert!(permission(&request).is_err());
+        for (name, auth) in [(remove::NAME, remove::AUTH), (save::NAME, save::AUTH)] {
+            let mut request = route(name, auth, Some(&bucket));
+            assert_eq!(auth.actions(), &["s3:PutReplicationConfiguration"]);
+            assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
+            request.route_bucket = Some(&other);
+            assert!(permission(&request).is_err());
+            request.route_bucket = Some(&bucket);
+            request.action = "s3:GetReplicationConfiguration";
+            assert!(permission(&request).is_err());
+        }
     }
 
     #[test]
@@ -841,7 +853,8 @@ mod tests {
     fn v5_service_reads_validate_scope_before_dispatching_independent_sections() {
         use ops::{
             get_v5_cluster as cluster, get_v5_cluster_snapshot as snapshot, get_v5_data_usage as usage,
-            get_v5_health_report as health, get_v5_storage as storage,
+            get_v5_health_report as health, get_v5_operations as operations, get_v5_operations_by_operation as operation,
+            get_v5_storage as storage,
             post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys,
             post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key as vector_query,
         };
@@ -852,6 +865,8 @@ mod tests {
             (health::NAME, health::AUTH, Some(AdminAction::HealthInfoAdminAction)),
             (snapshot::NAME, snapshot::AUTH, None),
             (usage::NAME, usage::AUTH, None),
+            (operations::NAME, operations::AUTH, None),
+            (operation::NAME, operation::AUTH, None),
             (vector_keys::NAME, vector_keys::AUTH, None),
             (vector_query::NAME, vector_query::AUTH, None),
         ] {
