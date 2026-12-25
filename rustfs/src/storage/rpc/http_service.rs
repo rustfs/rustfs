@@ -3813,6 +3813,26 @@ mod tests {
                 .await
                 .expect("unsigned HEAD response should drain");
 
+            let mut wrong_method_request = Request::builder()
+                .method(Method::HEAD)
+                .uri(&uri)
+                .header(http::header::HOST, addr.to_string())
+                .body(Empty::<Bytes>::new())
+                .expect("wrong-method HEAD request should build");
+            wrong_method_request
+                .headers_mut()
+                .extend(gen_signature_headers(&uri, &Method::GET).expect("GET signature should build"));
+            let response = sender
+                .send_request(wrong_method_request)
+                .await
+                .expect("wrong-method HEAD request should complete");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "GET-signed HEAD {path}");
+            response
+                .into_body()
+                .collect()
+                .await
+                .expect("wrong-method HEAD response should drain");
+
             let mut signed_request = Request::builder()
                 .method(Method::HEAD)
                 .uri(&uri)
