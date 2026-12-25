@@ -29,6 +29,15 @@ const ACCESS_KEY: &str = "hot-reload-e2e-admin";
 const SECRET_KEY: &str = "hot-reload-e2e-secret";
 const REGION: &str = "us-east-1";
 
+fn find_distinct_port(used_ports: &[u16]) -> u16 {
+    loop {
+        let port = find_available_port().expect("available loopback port");
+        if used_ports.iter().all(|used| port.abs_diff(*used) > 1) {
+            return port;
+        }
+    }
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     faster_hex::hex_string(digest.as_slice())
@@ -163,6 +172,7 @@ fn e2e_peer_node_daemon_helper() {
     }
     common::run_embedded_test(|| async {
         let addr = std::env::var("RUSTFS_E2E_PEER_ADDR").expect("RUSTFS_E2E_PEER_ADDR");
+        let management_addr = std::env::var("RUSTFS_E2E_PEER_MANAGEMENT_ADDR").expect("RUSTFS_E2E_PEER_MANAGEMENT_ADDR");
         let vols_raw = std::env::var("RUSTFS_E2E_PEER_VOLUMES_JSON").expect("RUSTFS_E2E_PEER_VOLUMES_JSON");
         let ready_file = PathBuf::from(std::env::var("RUSTFS_E2E_PEER_READY_FILE").expect("RUSTFS_E2E_PEER_READY_FILE"));
         let stop_file = PathBuf::from(std::env::var("RUSTFS_E2E_PEER_STOP_FILE").expect("RUSTFS_E2E_PEER_STOP_FILE"));
@@ -170,6 +180,7 @@ fn e2e_peer_node_daemon_helper() {
 
         let server = RustFSServerBuilder::new()
             .address(addr)
+            .management_address(management_addr)
             .access_key(ACCESS_KEY)
             .secret_key(SECRET_KEY)
             .region(REGION)
@@ -238,6 +249,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         let port = find_available_port().expect("find available port");
         let server = RustFSServerBuilder::new()
             .address(format!("127.0.0.1:{port}"))
+            .management_address(format!("127.0.0.1:{}", find_distinct_port(&[port])))
             .access_key(ACCESS_KEY)
             .secret_key(SECRET_KEY)
             .region(REGION)
@@ -246,6 +258,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
             .await
             .expect("start embedded RustFS server with 4-drive erasure pool");
         let endpoint = server.endpoint();
+        let management = server.management_endpoint().expect("management listener");
         let client = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(60))
@@ -275,7 +288,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         ] {
             let (status, body) = signed_json_post(
                 &client,
-                &endpoint,
+                &management,
                 path,
                 serde_json::json!({
                     "mode": "expand",
@@ -291,7 +304,10 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         }
 
         // 3. Inspect baseline maintenance status.
-        let (status, baseline) = signed_json_get(&client, &endpoint, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (wrong_listener, _) =
+            signed_http(&client, &endpoint, Method::GET, "/rustfs/admin/v3/pools/maintenance/status", Vec::new()).await;
+        assert_eq!(wrong_listener, StatusCode::NOT_FOUND);
+        let (status, baseline) = signed_json_get(&client, &management, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK, "maintenance status should return 200: {baseline}");
         assert_eq!(baseline["active"], false);
         assert_eq!(baseline["activePoolCount"], 1);
@@ -301,7 +317,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         // 4. Enter expand maintenance mode (passing exact configured `configFilePath` is allowed seamlessly).
         let (status, entered) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/enter",
             serde_json::json!({
                 "mode": "expand",
@@ -336,7 +352,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         // 6. Negative checks: invalid syntax, duplicate endpoints, and undersized stripe must fail closed.
         let (status, bad_syntax) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/config/check",
             serde_json::json!({ "mode": "expand", "volumesSpec": "\"unclosed-quote" }),
         )
@@ -347,7 +363,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
 
         let (status, bad_dup) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/config/check",
             serde_json::json!({ "mode": "expand", "volumes": [pool0_spec.clone(), pool0_spec.clone()] }),
         )
@@ -357,7 +373,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
 
         let (status, bad_stripe) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/config/check",
             serde_json::json!({ "mode": "expand", "volumes": [pool0_spec.clone(), bad_pool_spec] }),
         )
@@ -368,7 +384,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         // Attempting exit+reload with invalid volumes must fail closed (412) without mutating live pools.
         let (status, _) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": true, "mode": "expand", "volumes": [pool0_spec.clone(), pool0_spec.clone()] }),
         )
@@ -381,7 +397,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         std::fs::write(&fault_file, b"fail_persist_maintenance\n").expect("arm persist fault");
         let (status, abort_failed) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": false }),
         )
@@ -391,7 +407,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
             StatusCode::INTERNAL_SERVER_ERROR,
             "abort must fail closed when durable tombstone write fails: {abort_failed}"
         );
-        let (status, still_active) = signed_json_get(&client, &endpoint, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (status, still_active) = signed_json_get(&client, &management, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(still_active["active"], true, "failed abort must leave maintenance active");
         assert_eq!(still_active["configFileLocked"], true);
@@ -399,7 +415,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         std::fs::write(&fault_file, b"").expect("clear persist fault");
         let (status, aborted) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": false }),
         )
@@ -411,7 +427,8 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         assert_eq!(aborted["newPoolCount"], 1);
         assert_eq!(aborted["newGeneration"], gen_before);
 
-        let (status, post_abort_status) = signed_json_get(&client, &endpoint, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (status, post_abort_status) =
+            signed_json_get(&client, &management, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             post_abort_status["active"], false,
@@ -421,7 +438,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         // 8. Re-enter expand maintenance, edit config file via atomic rename, verify drift + read-only preflight + live hot-reload!
         let (status, _) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/enter",
             serde_json::json!({ "mode": "expand" }),
         )
@@ -433,20 +450,20 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
             .expect("write tmp env config");
         std::fs::rename(&tmp_cfg, &config_file).expect("atomic rename env config");
 
-        let (status, drift_status) = signed_json_get(&client, &endpoint, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (status, drift_status) = signed_json_get(&client, &management, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(drift_status["configFileChanged"], true, "status must detect atomic-renamed config");
         assert_eq!(drift_status["configFileLocked"], true, "sidecar lock must survive atomic rename");
 
         let (status, check_ok) =
-            signed_json_post(&client, &endpoint, "/rustfs/admin/v3/pools/config/check", serde_json::json!({})).await;
+            signed_json_post(&client, &management, "/rustfs/admin/v3/pools/config/check", serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK, "config check failed: {check_ok}");
         assert_eq!(check_ok["valid"], true, "config check should pass: {check_ok}");
         assert_eq!(check_ok["canExitMaintenance"], true);
         assert_eq!(check_ok["transitionKind"], "expand");
 
         let (status, preflight_ok) =
-            signed_json_post(&client, &endpoint, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
+            signed_json_post(&client, &management, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK, "preflight failed: {preflight_ok}");
         assert_eq!(preflight_ok["ready"], true, "preflight should pass: {preflight_ok}");
         assert_eq!(preflight_ok["readyForHotReload"], true);
@@ -461,7 +478,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
 
         let (status, expanded) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": true }),
         )
@@ -477,7 +494,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         assert!(gen_after_expand > gen_before);
 
         // Verify /pools/list reflects 2 pools and both old & new S3 objects are intact.
-        let (status, pools_list) = signed_json_get(&client, &endpoint, "/rustfs/admin/v3/pools/list").await;
+        let (status, pools_list) = signed_json_get(&client, &management, "/rustfs/admin/v3/pools/list").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(pools_list.as_array().map(Vec::len), Some(2), "pools/list must show 2 pools: {pools_list}");
 
@@ -499,19 +516,19 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         // 9. Verify rebalance is blocked during maintenance mode.
         let (status, _) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/enter",
             serde_json::json!({ "mode": "decommission" }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, _) = signed_http(&client, &endpoint, Method::POST, "/rustfs/admin/v3/rebalance/start", Vec::new()).await;
+        let (status, _) = signed_http(&client, &management, Method::POST, "/rustfs/admin/v3/rebalance/start", Vec::new()).await;
         assert_eq!(status, StatusCode::CONFLICT, "rebalance start must be blocked during maintenance mode");
 
         // Removing Pool 0 BEFORE decommission completes must be rejected by config/check!
         let (status, undrained_check) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/config/check",
             serde_json::json!({ "mode": "decommission", "volumes": [pool1_spec.clone()] }),
         )
@@ -522,7 +539,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         // 10. Drain Pool 0 via decommission, then hot-reload to remove Pool 0 with zero downtime!
         let (status, _) = signed_http(
             &client,
-            &endpoint,
+            &management,
             Method::POST,
             "/rustfs/admin/v3/pools/decommission?pool=0&by-id=true",
             Vec::new(),
@@ -533,7 +550,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (status, dec) =
-                signed_json_get(&client, &endpoint, "/rustfs/admin/v3/decommission/status?pool=0&by-id=true").await;
+                signed_json_get(&client, &management, "/rustfs/admin/v3/decommission/status?pool=0&by-id=true").await;
             assert_eq!(status, StatusCode::OK, "decommission status poll failed: {dec}");
             if dec["decommissionInfo"]["complete"] == true || dec["complete"] == true {
                 break;
@@ -545,13 +562,13 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         std::fs::write(&config_file, format!("RUSTFS_VOLUMES=\"{pool1_spec}\"\n"))
             .expect("update env config file for decommission removal");
 
-        let dec_preflight = removal_preflight(&client, &endpoint, deadline).await;
+        let dec_preflight = removal_preflight(&client, &management, deadline).await;
         assert_eq!(dec_preflight["ready"], true, "decommission preflight should pass: {dec_preflight}");
         assert_eq!(dec_preflight["readyForHotReload"], true);
 
         let (status, retired) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": true }),
         )
@@ -565,7 +582,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         assert_eq!(retired["newPoolCount"], 1);
         assert!(retired["newGeneration"].as_u64().unwrap_or(0) > gen_after_expand);
 
-        let (status, final_pools) = signed_json_get(&client, &endpoint, "/rustfs/admin/v3/pools/list").await;
+        let (status, final_pools) = signed_json_get(&client, &management, "/rustfs/admin/v3/pools/list").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             final_pools.as_array().map(Vec::len),
@@ -645,10 +662,9 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         }
 
         let port1 = find_available_port().expect("port1");
-        let mut port2 = find_available_port().expect("port2");
-        while port2 == port1 {
-            port2 = find_available_port().expect("distinct port2");
-        }
+        let port2 = find_distinct_port(&[port1]);
+        let management_port1 = find_distinct_port(&[port1, port2]);
+        let management_port2 = find_distinct_port(&[port1, port2, management_port1]);
 
         let pool0_spec = format!("http://127.0.0.1:{port1}{}/d{{1...4}}", p0_dir.display());
         let pool1_spec = format!("http://127.0.0.1:{port2}{}/d{{1...4}}", p1_dir.display());
@@ -665,6 +681,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
             .env("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", "true")
             .env("RUSTFS_E2E_PEER_DAEMON", "1")
             .env("RUSTFS_E2E_PEER_ADDR", format!("127.0.0.1:{port2}"))
+            .env("RUSTFS_E2E_PEER_MANAGEMENT_ADDR", format!("127.0.0.1:{management_port2}"))
             .env(
                 "RUSTFS_E2E_PEER_VOLUMES_JSON",
                 serde_json::to_string(&initial_vols).expect("serialize initial vols"),
@@ -683,6 +700,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         // Start Node 1 concurrently so both nodes form distributed quorum.
         let server1 = RustFSServerBuilder::new()
             .address(format!("127.0.0.1:{port1}"))
+            .management_address(format!("127.0.0.1:{management_port1}"))
             .access_key(ACCESS_KEY)
             .secret_key(SECRET_KEY)
             .region(REGION)
@@ -699,6 +717,8 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
 
         let ep1 = server1.endpoint();
         let ep2 = format!("http://127.0.0.1:{port2}");
+        let management1 = server1.management_endpoint().expect("node1 management listener");
+        let management2 = format!("http://127.0.0.1:{management_port2}");
         let node2_host_port = format!("127.0.0.1:{port2}");
         let client = Client::builder()
             .no_proxy()
@@ -716,7 +736,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         // 1. Enter `expand` maintenance mode on Node 1 and verify peer sync to Node 2.
         let (status, entered) = signed_json_post(
             &client,
-            &ep1,
+            &management1,
             "/rustfs/admin/v3/pools/maintenance/enter",
             serde_json::json!({ "mode": "expand", "reason": "maintainer blocker #1 e2e" }),
         )
@@ -724,7 +744,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         assert_eq!(status, StatusCode::OK, "enter maintenance on node1: {entered}");
         assert_eq!(entered["active"], true);
 
-        let (status, status_node2) = signed_json_get(&client, &ep2, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (status, status_node2) = signed_json_get(&client, &management2, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK, "status on node2: {status_node2}");
         assert_eq!(status_node2["active"], true, "maintenance state must sync to peer node2");
 
@@ -734,7 +754,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         std::fs::write(&node2_cfg, &expanded_env).expect("stage node2 3-pool env");
 
         let (status, preflight) =
-            signed_json_post(&client, &ep1, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
+            signed_json_post(&client, &management1, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK, "distributed preflight http status: {preflight}");
         assert_eq!(preflight["ready"], true, "distributed preflight must pass: {preflight}");
         assert_eq!(preflight["nodes"].as_array().map(Vec::len), Some(2));
@@ -744,7 +764,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
 
         let (status, partial) = signed_json_post(
             &client,
-            &ep1,
+            &management1,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": true }),
         )
@@ -763,7 +783,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         assert!(target_gen >= 1);
 
         // Verify Node 1 exposes durable `pendingCommit` listing Node 2 in `unacknowledgedPeers`.
-        let (status, pending_status) = signed_json_get(&client, &ep1, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (status, pending_status) = signed_json_get(&client, &management1, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(pending_status["active"], true);
         assert_eq!(pending_status["pendingCommit"]["targetGeneration"], target_gen);
@@ -776,7 +796,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         // Non-forced abort while `pendingCommit` is active must return 409 Conflict.
         let (abort_status, _) = signed_json_post(
             &client,
-            &ep1,
+            &management1,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": false }),
         )
@@ -784,7 +804,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         assert_eq!(abort_status, StatusCode::CONFLICT);
 
         // Node 2 has not yet switched pools (still at 2 pools).
-        let (status, n2_before_retry) = signed_json_get(&client, &ep2, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (status, n2_before_retry) = signed_json_get(&client, &management2, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(n2_before_retry["activePoolCount"], 2);
 
@@ -792,7 +812,7 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         std::fs::write(&node2_fault, b"").expect("clear fail_peer_commit on node2");
         let (status, converged) = signed_json_post(
             &client,
-            &ep1,
+            &management1,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": true }),
         )
@@ -804,14 +824,14 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
         assert_eq!(converged["newGeneration"], target_gen);
 
         // 5. Confirm BOTH Node 1 and Node 2 converged to identical `topologyGeneration` and 3 active pools!
-        let (status, n1_final) = signed_json_get(&client, &ep1, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (status, n1_final) = signed_json_get(&client, &management1, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(n1_final["active"], false);
         assert!(n1_final.get("pendingCommit").is_none_or(serde_json::Value::is_null));
         assert_eq!(n1_final["activePoolCount"], 3);
         assert_eq!(n1_final["topologyGeneration"], target_gen);
 
-        let (status, n2_final) = signed_json_get(&client, &ep2, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (status, n2_final) = signed_json_get(&client, &management2, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(n2_final["active"], false);
         assert_eq!(n2_final["activePoolCount"], 3);
@@ -884,6 +904,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         let port = find_available_port().expect("port");
         let server = RustFSServerBuilder::new()
             .address(format!("127.0.0.1:{port}"))
+            .management_address(format!("127.0.0.1:{}", find_distinct_port(&[port])))
             .access_key(ACCESS_KEY)
             .secret_key(SECRET_KEY)
             .region(REGION)
@@ -892,13 +913,14 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
             .await
             .expect("start 1-pool server");
         let endpoint = server.endpoint();
+        let management = server.management_endpoint().expect("management listener");
         let client = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(60))
             .build()
             .expect("http client");
 
-        let (status, baseline) = signed_json_get(&client, &endpoint, "/rustfs/admin/v3/pools/maintenance/status").await;
+        let (status, baseline) = signed_json_get(&client, &management, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK);
         let pid_initial = baseline["processPid"].as_u64().expect("processPid");
 
@@ -970,7 +992,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         // Expand 1 -> 2 pools while concurrent S3 PUT/GET/CreateBucket runs!
         let (status, _) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/enter",
             serde_json::json!({ "mode": "expand" }),
         )
@@ -978,12 +1000,12 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         assert_eq!(status, StatusCode::OK);
         std::fs::write(&config_file, format!("RUSTFS_VOLUMES=\"{pool0_spec} {pool1_spec}\"\n")).expect("write 2-pool config");
         let (status, pf_1_to_2) =
-            signed_json_post(&client, &endpoint, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
+            signed_json_post(&client, &management, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(pf_1_to_2["ready"], true, "1->2 preflight: {pf_1_to_2}");
         let (status, ex_1_to_2) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": true }),
         )
@@ -997,7 +1019,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         // Expand 2 -> 3 pools while concurrent S3 PUT/GET/CreateBucket runs!
         let (status, _) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/enter",
             serde_json::json!({ "mode": "expand" }),
         )
@@ -1006,12 +1028,12 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         std::fs::write(&config_file, format!("RUSTFS_VOLUMES=\"{pool0_spec} {pool1_spec} {pool2_spec}\"\n"))
             .expect("write 3-pool config");
         let (status, pf_2_to_3) =
-            signed_json_post(&client, &endpoint, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
+            signed_json_post(&client, &management, "/rustfs/admin/v3/pools/preflight", serde_json::json!({})).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(pf_2_to_3["ready"], true, "2->3 preflight: {pf_2_to_3}");
         let (status, ex_2_to_3) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": true }),
         )
@@ -1029,7 +1051,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         // Decommission Pool 0 on the 3-pool cluster (`[Pool 0, Pool 1, Pool 2]`)!
         let (status, _) = signed_http(
             &client,
-            &endpoint,
+            &management,
             Method::POST,
             "/rustfs/admin/v3/pools/decommission?pool=0&by-id=true",
             Vec::new(),
@@ -1040,7 +1062,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             let (status, dec) =
-                signed_json_get(&client, &endpoint, "/rustfs/admin/v3/decommission/status?pool=0&by-id=true").await;
+                signed_json_get(&client, &management, "/rustfs/admin/v3/decommission/status?pool=0&by-id=true").await;
             assert_eq!(status, StatusCode::OK);
             if dec["decommissionInfo"]["complete"] == true || dec["complete"] == true {
                 break;
@@ -1052,7 +1074,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         // Verify completed-decommission pool blocks `expand` before Pool 0 is removed (`R-P1-9`).
         let (status, blocked_expand) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/config/check",
             serde_json::json!({
                 "mode": "expand",
@@ -1069,7 +1091,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         // Enter `decommission` maintenance mode for 3 -> 2 Pool-0 removal (surviving Pool 1 & Pool 2 shift indices `1->0`, `2->1`!).
         let (status, _) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/enter",
             serde_json::json!({ "mode": "decommission" }),
         )
@@ -1079,7 +1101,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         // Surviving pool reordering (`[Pool 2, Pool 1]`) MUST be rejected!
         let (status, reordered_check) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/config/check",
             serde_json::json!({ "mode": "decommission", "volumes": [pool2_spec.clone(), pool1_spec.clone()] }),
         )
@@ -1118,12 +1140,12 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
 
         std::fs::write(&config_file, format!("RUSTFS_VOLUMES=\"{pool1_spec} {pool2_spec}\"\n"))
             .expect("write 3->2 decommission config");
-        let pf_3_to_2 = removal_preflight(&client, &endpoint, deadline).await;
+        let pf_3_to_2 = removal_preflight(&client, &management, deadline).await;
         assert_eq!(pf_3_to_2["ready"], true, "3->2 preflight failed: {pf_3_to_2}");
 
         let (status, ex_3_to_2) = signed_json_post(
             &client,
-            &endpoint,
+            &management,
             "/rustfs/admin/v3/pools/maintenance/exit",
             serde_json::json!({ "apply": true }),
         )
@@ -1142,7 +1164,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
         recorded_objects.extend(cutover_written);
 
         // Verify surviving pools list (`[pool1, pool2]` shifted to indices 0 and 1).
-        let (status, pools_after) = signed_json_get(&client, &endpoint, "/rustfs/admin/v3/pools/list").await;
+        let (status, pools_after) = signed_json_get(&client, &management, "/rustfs/admin/v3/pools/list").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(pools_after.as_array().map(Vec::len), Some(2), "pools/list after 3->2: {pools_after}");
 
@@ -1167,7 +1189,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
             assert_eq!(got.as_ref(), payload.as_slice());
         }
 
-        let (info_status, info_json) = signed_json_get(&client, &endpoint, "/rustfs/admin/v3/info").await;
+        let (info_status, info_json) = signed_json_get(&client, &management, "/rustfs/admin/v3/info").await;
         assert_eq!(
             info_status,
             StatusCode::OK,
