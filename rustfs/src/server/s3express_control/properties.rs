@@ -130,7 +130,14 @@ proptest! {
     fn policy_xml_preserves_json_document(id in "[a-zA-Z0-9]{1,16}") {
         let policy = serde_json::json!({"Version":"2012-10-17", "Id":id, "Statement":[]}).to_string();
         let xml = format!("<PutAccessPointPolicyRequest><Policy>{policy}</Policy></PutAccessPointPolicyRequest>");
-        prop_assert_eq!(parse_access_point_policy_xml(xml.as_bytes()).expect("policy"), policy);
+        prop_assert_eq!(parse_access_point_policy_xml(xml.as_bytes()).expect("policy"), policy.clone());
+        let escaped = policy
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
+        let escaped_xml = format!("<PutAccessPointPolicyRequest><Policy>{escaped}</Policy></PutAccessPointPolicyRequest>");
+        prop_assert_eq!(parse_access_point_policy_xml(escaped_xml.as_bytes()).expect("escaped policy"), policy);
     }
 
     #[test]

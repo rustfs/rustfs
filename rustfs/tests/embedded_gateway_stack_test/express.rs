@@ -2144,8 +2144,13 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
         ]
     })
     .to_string();
+    let ap_policy_xml_escaped = ap_policy_json
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
     let put_ap_pol_xml: &'static [u8] = Box::leak(
-        format!("<PutAccessPointPolicyRequest><Policy>{ap_policy_json}</Policy></PutAccessPointPolicyRequest>")
+        format!("<PutAccessPointPolicyRequest><Policy>{ap_policy_xml_escaped}</Policy></PutAccessPointPolicyRequest>")
             .into_bytes()
             .into_boxed_slice(),
     );
