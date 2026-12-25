@@ -11770,6 +11770,7 @@ dependencies = [
  "http",
  "hyper",
  "jiff 1.1.1",
+ "proptest",
  "reqwest",
  "rmp-serde",
  "rustfs-signer",

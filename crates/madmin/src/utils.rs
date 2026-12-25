@@ -23,7 +23,7 @@ fn duration_overflow() -> String {
 fn duration_unit_ns(unit: &str) -> Option<u128> {
     let nanos = match unit {
         "ns" | "nsec" | "nanos" => 1,
-        "us" | "usec" | "µs" => 1_000,
+        "us" | "usec" | "µs" | "μs" => 1_000,
         "ms" | "msec" | "millis" => 1_000_000,
         "s" | "sec" | "secs" | "second" | "seconds" => NANOS_PER_SECOND,
         "m" | "min" | "mins" | "minute" | "minutes" => 60 * NANOS_PER_SECOND,
@@ -37,29 +37,108 @@ fn duration_unit_ns(unit: &str) -> Option<u128> {
     Some(nanos)
 }
 
+fn skip_whitespace(input: &str, index: &mut usize) {
+    let bytes = input.as_bytes();
+    while *index < bytes.len() {
+        let byte = bytes[*index];
+        if byte.is_ascii_whitespace() {
+            *index += 1;
+        } else if byte >= 0x80 {
+            let Some(ch) = input[*index..].chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() {
+                *index += ch.len_utf8();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_fraction(input: &str, index: &mut usize) -> Result<(u128, u128), String> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    *index += 1;
+
+    let mut total_digits: u128 = 0;
+    let mut numerator: u128 = 0;
+    let mut started = false;
+    let mut pending_zeros: u32 = 0;
+    let mut trailing_zeros: u32 = 0;
+    let mut digit_seen = false;
+
+    while *index < len {
+        let byte = bytes[*index];
+        if byte.is_ascii_digit() {
+            digit_seen = true;
+            let digit = u128::from(byte - b'0');
+            total_digits = total_digits.checked_add(1).ok_or_else(duration_overflow)?;
+            if !started {
+                if digit != 0 {
+                    started = true;
+                    numerator = digit;
+                }
+            } else if digit == 0 {
+                pending_zeros = pending_zeros.checked_add(1).ok_or_else(duration_overflow)?;
+                trailing_zeros = trailing_zeros.saturating_add(1);
+            } else {
+                for _ in 0..pending_zeros {
+                    numerator = numerator.checked_mul(10).ok_or_else(duration_overflow)?;
+                }
+                pending_zeros = 0;
+                trailing_zeros = 0;
+                numerator = numerator
+                    .checked_mul(10)
+                    .and_then(|value| value.checked_add(digit))
+                    .ok_or_else(duration_overflow)?;
+            }
+            *index += 1;
+        } else {
+            let before = *index;
+            skip_whitespace(input, index);
+            if *index == before {
+                break;
+            }
+        }
+    }
+
+    if !digit_seen {
+        return Err("invalid duration fraction".to_string());
+    }
+    if !started {
+        return Ok((0, 1));
+    }
+    let exponent = total_digits
+        .checked_sub(u128::from(trailing_zeros))
+        .ok_or_else(duration_overflow)?;
+    let exponent = u32::try_from(exponent).map_err(|_| duration_overflow())?;
+    let denominator = 10u128.checked_pow(exponent).ok_or_else(duration_overflow)?;
+    Ok((numerator, denominator))
+}
+
 /// Parse a human duration such as `1h30m` into a `Duration` using checked arithmetic.
 ///
 /// The parser intentionally avoids `humantime::parse_duration`, whose `add_current`
 /// path panics on inputs such as `1000000000ns`.
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
-    let input = s.trim();
-    if input == "0" {
+    if s == "0" {
         return Ok(Duration::ZERO);
     }
-    if input.is_empty() {
+    if s.is_empty() {
         return Err("empty duration".to_string());
     }
 
-    let bytes = input.as_bytes();
+    let bytes = s.as_bytes();
     let len = bytes.len();
     let mut index = 0;
     let mut total_ns: u128 = 0;
     let mut parsed_any = false;
 
     while index < len {
-        while index < len && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
+        skip_whitespace(s, &mut index);
         if index >= len {
             break;
         }
@@ -75,56 +154,40 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
                     .and_then(|value| value.checked_add(u128::from(byte - b'0')))
                     .ok_or_else(duration_overflow)?;
                 index += 1;
-            } else if byte.is_ascii_whitespace() {
-                // humantime ignores whitespace inside a number ("1 000s").
-                index += 1;
             } else {
-                break;
+                let before = index;
+                skip_whitespace(s, &mut index);
+                if index == before {
+                    break;
+                }
             }
         }
         if !has_digit {
             return Err("expected a duration number".to_string());
         }
 
-        let mut fraction_numerator: u128 = 0;
-        let mut fraction_denominator: u128 = 1;
-        let mut has_fraction = false;
-        while index < len && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if index < len && bytes[index] == b'.' {
-            has_fraction = true;
-            index += 1;
-            while index < len {
-                let byte = bytes[index];
-                if byte.is_ascii_digit() {
-                    fraction_numerator = fraction_numerator
-                        .checked_mul(10)
-                        .and_then(|value| value.checked_add(u128::from(byte - b'0')))
-                        .ok_or_else(duration_overflow)?;
-                    fraction_denominator = fraction_denominator.checked_mul(10).ok_or_else(duration_overflow)?;
-                    index += 1;
-                } else if byte.is_ascii_whitespace() {
-                    index += 1;
-                } else {
-                    break;
-                }
-            }
-            if fraction_denominator == 1 {
-                return Err("invalid duration fraction".to_string());
-            }
-        }
+        skip_whitespace(s, &mut index);
+        let fraction = if index < len && bytes[index] == b'.' {
+            Some(parse_fraction(s, &mut index)?)
+        } else {
+            None
+        };
 
-        while index < len && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
+        skip_whitespace(s, &mut index);
         let unit_start = index;
         while index < len {
             let byte = bytes[index];
             if byte.is_ascii_alphabetic() {
                 index += 1;
-            } else if byte == 0xc2 && index + 1 < len && bytes[index + 1] == 0xb5 {
-                index += 2;
+            } else if byte >= 0x80 {
+                let Some(ch) = s[index..].chars().next() else {
+                    break;
+                };
+                if matches!(ch, 'µ' | 'μ') {
+                    index += ch.len_utf8();
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
@@ -132,11 +195,11 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         if index == unit_start {
             return Err("missing duration unit".to_string());
         }
-        let unit = &input[unit_start..index];
+        let unit = &s[unit_start..index];
         let unit_ns = duration_unit_ns(unit).ok_or_else(|| format!("unknown duration unit: {unit}"))?;
 
         let mut term_ns = integer.checked_mul(unit_ns).ok_or_else(duration_overflow)?;
-        if has_fraction {
+        if let Some((fraction_numerator, fraction_denominator)) = fraction {
             if unit_ns == 1 {
                 return Err("sub-nanosecond duration is not supported".to_string());
             }
@@ -206,5 +269,27 @@ mod test {
         assert!(parse_duration("18446744073709551616s").is_err());
         assert!(parse_duration("1x").is_err());
         assert!(parse_duration("").is_err());
+    }
+
+    #[test]
+    fn test_parse_dur_unicode_whitespace_and_units() {
+        assert_eq!(parse_duration("1µs"), Ok(Duration::from_micros(1)));
+        assert_eq!(parse_duration("1μs"), Ok(Duration::from_micros(1)));
+        assert_eq!(parse_duration("1\u{00a0}s"), Ok(Duration::from_secs(1)));
+        assert_eq!(parse_duration("\u{2003}1\t000\u{2003}s\u{00a0}"), Ok(Duration::from_secs(1000)));
+        assert!(parse_duration(" 0 ").is_err());
+        assert_eq!(parse_duration(" 0s "), Ok(Duration::ZERO));
+    }
+
+    #[test]
+    fn test_parse_dur_fractional_trailing_zeros() {
+        assert_eq!(parse_duration("0.5y"), Ok(Duration::from_secs(15_778_800)));
+        assert_eq!(
+            parse_duration("0.5000000000000000000000000000000000000000y"),
+            Ok(Duration::from_secs(15_778_800))
+        );
+        assert_eq!(parse_duration("1.0000000000000000000000000000000000000000s"), Ok(Duration::from_secs(1)));
+        assert_eq!(parse_duration("0.0000000000000000000000000000000000000000s"), Ok(Duration::ZERO));
+        assert!(parse_duration("0.0000000000000000000000000000000000000001s").is_err());
     }
 }

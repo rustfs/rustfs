@@ -51,5 +51,6 @@ time = { workspace = true, features = ["parsing", "formatting", "macros", "serde
 doctest = false
 
 [dev-dependencies]
+proptest.workspace = true
 rmp-serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
