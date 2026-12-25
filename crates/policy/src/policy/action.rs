@@ -286,6 +286,14 @@ impl TryFrom<&str> for Action {
     }
 }
 
+impl std::str::FromStr for Action {
+    type Err = Error;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 /// S3 Vectors actions from the fixed 2025-07-15 service model.
 #[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, IntoStaticStr, Debug, Copy, EnumString)]
 #[serde(try_from = "&str", into = "&str")]
