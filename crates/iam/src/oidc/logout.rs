@@ -92,10 +92,12 @@ impl<'a> SignedLogout<'a> {
             || !is_provider_signature(&header.alg)
             || header.extra.contains_key("crit")
             || header.extra.contains_key("b64")
-            || header
-                .typ
-                .as_ref()
-                .is_some_and(|typ| !typ.eq_ignore_ascii_case("logout+jwt") && !typ.eq_ignore_ascii_case("JWT"))
+            || header.typ.as_ref().is_some_and(|typ| {
+                // RFC 7515 §4.1.9 permits omitting the application/ prefix.
+                !["logout+jwt", "application/logout+jwt", "jwt", "application/jwt"]
+                    .iter()
+                    .any(|allowed| typ.eq_ignore_ascii_case(allowed))
+            })
         {
             return None;
         }
@@ -233,7 +235,9 @@ mod tests {
             )
             .is_some()
         };
-        assert!(accepts(header.clone(), valid.clone()));
+        for typ in ["logout+jwt", "application/logout+jwt", "JWT", "Application/JWT"] {
+            assert!(accepts(json!({"alg":"ES256", "typ":typ}), valid.clone()), "{typ}");
+        }
         for key in ["iss", "aud", "iat", "exp", "events", "jti", "sid"] {
             let mut payload = valid.clone();
             payload.as_object_mut().unwrap().remove(key);
@@ -262,6 +266,8 @@ mod tests {
             json!({"alg":"none"}),
             json!({"alg":"HS256"}),
             json!({"alg":"ES256","typ":"at+jwt"}),
+            json!({"alg":"ES256","typ":"application/at+jwt"}),
+            json!({"alg":"ES256","typ":"text/logout+jwt"}),
             json!({"alg":"ES256","crit":["custom"]}),
             json!({"alg":"ES256","kid":null}),
         ] {
