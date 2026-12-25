@@ -1074,6 +1074,13 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                             let io = snapshot.io_snapshot();
                             bytes_read = bytes_read.saturating_add(io.read_bytes);
                             io_read_ops = io_read_ops.saturating_add(io.read_ops);
+                            if matches!(err, VectorDatasetError::TextQuerySaturated) {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::ServiceUnavailable,
+                                    "Vector service is temporarily overloaded",
+                                )
+                                .into());
+                            }
                             return Err(err.into());
                         }
                     };

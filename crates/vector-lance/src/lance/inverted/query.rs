@@ -204,12 +204,13 @@ impl TextSource<'_> {
             }
             .into());
         }
+        // The caller already pins a snapshot under bucket and GC read locks. Never queue
+        // behind another bucket while holding those locks. A saturated request can retry.
         let permit = Arc::new(
             self.budget
                 .clone()
-                .acquire_many_owned(u32::try_from(units).map_err(|_| DatasetError::InvalidOffset)?)
-                .await
-                .map_err(|_| DatasetError::InvalidOffset)?,
+                .try_acquire_many_owned(u32::try_from(units).map_err(|_| DatasetError::InvalidOffset)?)
+                .map_err(|_| DatasetError::TextQuerySaturated)?,
         );
         let terms: Vec<Arc<HashSet<String>>> = stats
             .values()

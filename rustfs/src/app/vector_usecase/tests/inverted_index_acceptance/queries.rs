@@ -10,7 +10,7 @@ async fn ok(client: &SigV4WireClient, operation: &str, body: Value) -> Value {
     response.json
 }
 
-async fn seed_index(client: &SigV4WireClient) -> String {
+async fn seed_index(client: &SigV4WireClient) -> (String, String) {
     let bucket = format!("inverted-pages-{}", Uuid::new_v4().simple());
     ok(client, "CreateVectorBucket", json!({"vectorBucketName": bucket})).await;
     let created = ok(
@@ -36,7 +36,39 @@ async fn seed_index(client: &SigV4WireClient) -> String {
         }).collect();
         ok(client, "PutVectors", json!({"indexArn": arn, "vectors": vectors})).await;
     }
-    arn.to_owned()
+    (bucket, arn.to_owned())
+}
+
+#[test]
+#[serial_test::serial]
+fn inverted_query_saturation_returns_503_without_blocking_delete() {
+    run_inverted_index_test("inverted-query-saturation", || async {
+        let fixture = Fixture::new().await;
+        let server = SdkServer::new(&fixture).await;
+        let client = server.wire_client(&fixture.credentials);
+        let result = AssertUnwindSafe(async {
+            let (bucket, arn) = seed_index(&client).await;
+            let query = json!({"indexArn": arn, "topK": 1, "queryTexts": [{"metadataKey": "title", "text": "fern"}]});
+            ok(&client, "QueryVectors", query.clone()).await;
+            let held = fixture.app.vector_numeric_proof_cache().saturate_text_query_budget_for_test();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let response = client.call("QueryVectors", query).await;
+                assert_eq!(response.status, http::StatusCode::SERVICE_UNAVAILABLE, "{}", response.json);
+                ok(&client, "DeleteIndex", json!({"indexArn": arn})).await;
+                ok(&client, "DeleteVectorBucket", json!({"vectorBucketName": bucket})).await;
+            })
+            .await
+            .expect("deletion must complete without releasing the saturated query budget");
+            drop(held);
+        })
+        .catch_unwind()
+        .await;
+        server.finish().await;
+        cleanup_iam(&fixture).await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    });
 }
 
 async fn check_query_pages(fixture: &Fixture, client: &SigV4WireClient, mut query: Value) -> (Value, Value) {
@@ -148,7 +180,7 @@ fn inverted_queries_keep_scores_across_nodes_and_compaction() {
         let writer = first.wire_client(&fixture.credentials);
         let reader = second.wire_client(&fixture.credentials);
         let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(120), async {
-            let arn = seed_index(&writer).await;
+            let (_, arn) = seed_index(&writer).await;
             let text = json!({"indexArn": arn, "topK": 102, "returnScores": true, "returnMetadata": true,
                 "returnDistance": true, "queryTexts": [{"metadataKey": "title", "text": "fern"}]});
             let mut hybrid = text.clone();
