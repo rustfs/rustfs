@@ -88,9 +88,9 @@ fn classify_dummy_error(err: &crate::common::dummy_storage::DummyError) -> Backe
         }
         crate::common::dummy_storage::DummyError::AccessDenied(_) => BackendErrorKind::PermissionDenied,
         crate::common::dummy_storage::DummyError::NoSuchUpload(_) => BackendErrorKind::NoSuchUpload,
-        crate::common::dummy_storage::DummyError::Injected(_) | crate::common::dummy_storage::DummyError::Unconfigured(_) => {
-            BackendErrorKind::Other
-        }
+        crate::common::dummy_storage::DummyError::BucketAlreadyExists(_)
+        | crate::common::dummy_storage::DummyError::Injected(_)
+        | crate::common::dummy_storage::DummyError::Unconfigured(_) => BackendErrorKind::Other,
     }
 }
 

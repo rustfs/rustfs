@@ -990,8 +990,7 @@ async fn activation_does_not_wait_behind_a_queued_backup() {
     let bucket = anonymous_writable_bucket(&store, "enable-backup").await;
     leave_enabling(&store, &bucket).await;
     let (catalog, publication) = table_catalog_for(&store);
-    let entry = catalog.get_table_bucket_versioned(&bucket).await.expect("read entry");
-    let version = entry.expect("entry").1;
+    let entry = catalog.get_table_bucket(&bucket).await.expect("read entry").expect("entry");
     publication.begin_table_bucket(&bucket).await.expect("publication fence");
 
     let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(Arc::clone(&store));
@@ -1005,6 +1004,19 @@ async fn activation_does_not_wait_behind_a_queued_backup() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(!backup.is_finished(), "the backup queues behind the completion");
 
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        catalog.put_table_bucket_with_publication(entry, &publication),
+    )
+    .await
+    .expect("publishing the enabling entry must not wait behind the queued backup")
+    .expect("publish enabling entry");
+    let version = catalog
+        .get_table_bucket_versioned(&bucket)
+        .await
+        .expect("read entry")
+        .expect("entry")
+        .1;
     let activated = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         catalog.activate_enabling_table_bucket(&bucket, version.as_deref(), Some(&publication)),

@@ -53,6 +53,14 @@ impl TryFrom<&str> for AccountStatus {
     }
 }
 
+impl std::str::FromStr for AccountStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_from(s)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum UserAuthType {
     #[serde(rename = "builtin")]

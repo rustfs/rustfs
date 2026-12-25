@@ -4,6 +4,12 @@ kind: TLSRoute
 metadata:
   name: {{ include "rustfs.fullname" . }}-tlsroute
   namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rustfs.gatewayApiLabels" (dict "context" .) | nindent 4 }}
+  {{- with (include "rustfs.gatewayApiAnnotations" (dict "context" .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   parentRefs:
     {{- if .Values.gatewayApi.existingGateway.name }}

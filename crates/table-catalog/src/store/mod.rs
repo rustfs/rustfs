@@ -188,6 +188,18 @@ pub trait TableCatalogStore: Send + Sync {
 
     async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()>;
 
+    /// Write an enablement transition under the caller's publication lease. A store
+    /// that cannot propagate the lease to the mutation must reject the transition.
+    async fn put_table_bucket_with_publication(
+        &self,
+        _entry: TableBucketEntry,
+        _publication: &dyn TableCommitPublication,
+    ) -> TableCatalogStoreResult<()> {
+        Err(TableCatalogStoreError::Unsupported(
+            "fenced table bucket writes are unavailable".to_string(),
+        ))
+    }
+
     async fn ensure_table_bucket(&self, _entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
         Err(TableCatalogStoreError::Unsupported(
             "table bucket initialization is not supported by this catalog store".to_string(),
@@ -1974,6 +1986,16 @@ where
     async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
         match self {
             Self::ObjectBacked(store) => store.put_table_bucket(entry).await,
+        }
+    }
+
+    async fn put_table_bucket_with_publication(
+        &self,
+        entry: TableBucketEntry,
+        publication: &dyn TableCommitPublication,
+    ) -> TableCatalogStoreResult<()> {
+        match self {
+            Self::ObjectBacked(store) => store.put_table_bucket_with_publication(entry, publication).await,
         }
     }
 

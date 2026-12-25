@@ -212,7 +212,7 @@ impl BucketIncarnationFenceGuard {
         Ok(current)
     }
 
-    fn ensure_held(&self) -> Result<()> {
+    pub(super) fn ensure_held(&self) -> Result<()> {
         if self.is_lock_lost() {
             return Err(StorageError::NamespaceLockQuorumUnavailable {
                 mode: "bucket_incarnation_validation",
@@ -238,6 +238,13 @@ impl BucketIncarnationFenceGuard {
         if let Some(guard) = self.namespace_lock_guard() {
             opts.add_bucket_lifecycle_lock_guard(guard);
         }
+    }
+
+    /// Like [`Self::attach_to_object_options`], and hand the guard itself to the
+    /// write, so a cancelled caller cannot release it under a detached commit.
+    pub fn attach_owner_to_object_options(self: Arc<Self>, opts: &mut crate::object_api::ObjectOptions) {
+        self.attach_to_object_options(opts);
+        opts.bucket_lifecycle_lock_owner = Some(self);
     }
 
     /// Expose the loss signal of the retained lifecycle guard to an outer publication owner.

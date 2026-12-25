@@ -942,11 +942,8 @@ async fn disable_table_bucket_preserves_objects_and_can_be_reenabled() {
     enable_table_bucket_response(&enablement, &catalog, &publication, &bucket)
         .await
         .unwrap();
-    let rejected = object_store
-        .update_bucket_metadata_config_validated(&bucket, crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG, Vec::new(), || {
-            Err(crate::app::storage_api::table_usecase::StorageError::other("lost publication fence"))
-        })
-        .await;
+    // A delayed rollback from the released publication cannot remove the active marker.
+    let rejected = set_table_bucket_marker(&object_store, &bucket, &publication, false).await;
     assert!(rejected.is_err());
     assert!(
         object_store
@@ -969,6 +966,10 @@ async fn disable_table_bucket_preserves_objects_and_can_be_reenabled() {
         .await
         .unwrap();
     assert!(!response.enabled);
+    let stale = enabled_table_bucket_response(&catalog, &bucket)
+        .await
+        .expect_err("a request finishing after disablement must not report successful enablement");
+    assert_eq!(stale.status_code(), Some(StatusCode::CONFLICT));
     assert!(ensure_table_bucket_entry(&catalog, &bucket, true).await.is_err());
     assert!(
         !object_store
@@ -1265,7 +1266,7 @@ fn enable_table_bucket_response_publishes_the_marker_before_the_enabling_entry()
         .find("TableCommitPublication::begin_table_bucket(publication, bucket)")
         .expect("enable should acquire the table-bucket publication fence");
     let marker_write = block
-        .find("enable_table_bucket_marker(object_store, bucket).await?;")
+        .find("set_table_bucket_marker(object_store, bucket, publication, true).await?;")
         .expect("enable should write the metadata marker");
     let enabling_entry = block
         .find("entry.state = Enabling;")
