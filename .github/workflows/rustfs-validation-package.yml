@@ -125,10 +125,11 @@ jobs:
            Candidate package for RustFS validation only.
           CONTROLEOF
           printf '%s\n' /etc/default/rustfs > "${package_dir}/DEBIAN/conffiles"
+          ./scripts/release/package_service_scripts.sh before-install > "${package_dir}/DEBIAN/preinst"
           ./scripts/release/package_service_scripts.sh after-install > "${package_dir}/DEBIAN/postinst"
           ./scripts/release/package_service_scripts.sh before-remove > "${package_dir}/DEBIAN/prerm"
           ./scripts/release/package_service_scripts.sh after-remove > "${package_dir}/DEBIAN/postrm"
-          chmod 755 "${package_dir}/DEBIAN/postinst" "${package_dir}/DEBIAN/prerm" "${package_dir}/DEBIAN/postrm"
+          chmod 755 "${package_dir}/DEBIAN/preinst" "${package_dir}/DEBIAN/postinst" "${package_dir}/DEBIAN/prerm" "${package_dir}/DEBIAN/postrm"
           cp LICENSE README.md "${package_dir}/usr/share/doc/rustfs/"
           fakeroot dpkg-deb --build "${package_dir}" "${package_file}"
           test -s "${package_file}"
