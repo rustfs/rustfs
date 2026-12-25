@@ -11095,6 +11095,15 @@ impl LocalDisk {
         local_disk_bucket_path(&self.root, bucket)
     }
 
+    /// Validate a shard read path before reserving staging capacity.
+    ///
+    /// # Errors
+    /// Rejects noncanonical volume or key segments.
+    #[cfg(target_os = "linux")]
+    pub fn validate_shard_for_read(&self, volume: &str, key: &str) -> std::io::Result<()> {
+        shard::validate(volume, key)
+    }
+
     /// Open a shard relative to this disk's mount lease and a pinned volume.
     /// The caller must run the open and subsequent reads on a blocking thread.
     ///

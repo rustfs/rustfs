@@ -7101,7 +7101,7 @@ pub(in crate::disk) fn open_linux_relative(
 }
 
 #[cfg(target_os = "linux")]
-fn open_linux_relative_legacy(
+pub(in crate::disk) fn open_linux_relative_legacy(
     directory: &std::fs::File,
     relative: &Path,
     flags: rustix::fs::OFlags,

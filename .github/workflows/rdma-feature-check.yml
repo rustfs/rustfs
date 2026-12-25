@@ -11,9 +11,12 @@ on:
     paths:
       - "crates/nixl/**"
       - "crates/ecstore/src/disk/local/shard.rs"
+      - "crates/ecstore/src/disk/local.rs"
+      - "crates/ecstore/src/disk/os.rs"
       - "crates/cuobject/**"
       - "crates/cuobject-sys/**"
       - "rustfs/src/storage/rpc/nixl*"
+      - "rustfs/src/storage/rpc/mod.rs"
       - "rustfs/src/app/object/cuobject.rs"
       - "rustfs/src/app/object/get.rs"
       - "rustfs/src/app/object/put.rs"
