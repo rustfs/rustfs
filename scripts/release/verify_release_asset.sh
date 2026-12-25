@@ -18,6 +18,13 @@ tag="$1"
 asset="$2"
 
 case "${tag}" in
+  ""|*/*|*..*|*[!0-9A-Za-z._-]*)
+    echo "Invalid release tag: ${tag}" >&2
+    exit 2
+    ;;
+esac
+
+case "${tag}" in
   1.1.0|v1.1.0)
     case "${asset}" in
       rustfs-linux-x86_64-musl-v1.1.0.zip|rustfs-linux-x86_64-musl-latest.zip)

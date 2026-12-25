@@ -103,6 +103,10 @@ class DownloadVerificationTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("not a pinned pre-signing artifact", bad.stderr)
 
+        bad_tag = self.run_verify("../evil", "rustfs-linux-x86_64-musl-v1.1.0.zip")
+        self.assertNotEqual(bad_tag.returncode, 0)
+        self.assertIn("Invalid release tag", bad_tag.stderr)
+
     def test_signed_release_verifies_bundle_and_reads_signed_digest(self):
         digest = "a" * 64
         (self.fixtures / "SHA256SUMS").write_text(f"{digest}  rustfs-linux-x86_64-musl-v2.0.0.zip\n")
@@ -200,6 +204,88 @@ class DownloadVerificationTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(missing.returncode, 0)
+
+    def write_host_uname(self, system, machine):
+        path = self.fake_bin / "uname"
+        path.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            f"  -s) echo {system} ;;\n"
+            f"  -m) echo {machine} ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n"
+        )
+        path.chmod(0o755)
+
+    def test_cli_rejects_untrusted_or_mismatched_tags(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq is required for download_rc.sh")
+        output = self.root / "out-rc"
+
+        (self.fixtures / "api-latest.json").write_text(
+            json.dumps({"tag_name": "../evil)$|^\\S+$|^(", "assets": []})
+        )
+        latest = subprocess.run(
+            ["sh", str(DOWNLOAD_RC), "amd64", "gnu", "latest", str(output)],
+            capture_output=True,
+            text=True,
+            env=self.env(),
+            check=False,
+        )
+        self.assertNotEqual(latest.returncode, 0)
+        self.assertIn("Invalid release tag", latest.stderr)
+        self.assertFalse(self.cosign_log.exists())
+
+        asset = "rustfs-cli-linux-amd64-gnu-v0.1.40.tar.gz"
+        digest, _ = self.write_cli_archive(asset)
+        self.write_cli_release("v0.1.40", asset, digest)
+        mismatch = subprocess.run(
+            ["sh", str(DOWNLOAD_RC), "amd64", "gnu", "v9.9.9", str(output)],
+            capture_output=True,
+            text=True,
+            env=self.env(),
+            check=False,
+        )
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("does not match requested", mismatch.stderr)
+
+        invalid = subprocess.run(
+            ["sh", str(DOWNLOAD_RC), "amd64", "gnu", "v9.9.9/../bad", str(output)],
+            capture_output=True,
+            text=True,
+            env=self.env(),
+            check=False,
+        )
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("Invalid release tag", invalid.stderr)
+
+    def test_cli_cosign_download_uses_host_arch(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq is required for download_rc.sh")
+        output = self.root / "out-rc"
+        for host_machine, target_arch, libc, expected_asset in [
+            ("x86_64", "arm64", "gnu", "cosign-linux-amd64"),
+            ("aarch64", "amd64", "gnu", "cosign-linux-arm64"),
+        ]:
+            asset = f"rustfs-cli-linux-{target_arch}-{libc}-v9.9.9.tar.gz"
+            digest, _ = self.write_cli_archive(asset)
+            self.write_cli_release("v9.9.9", asset, digest)
+            self.write_host_uname("Linux", host_machine)
+            cosign = self.fake_bin / "cosign"
+            hidden = self.fake_bin / "cosign.hidden"
+            cosign.rename(hidden)
+            try:
+                result = subprocess.run(
+                    ["sh", str(DOWNLOAD_RC), target_arch, libc, "v9.9.9", str(output)],
+                    capture_output=True,
+                    text=True,
+                    env=self.env(FAKE_CURL_MISSING=expected_asset),
+                    check=False,
+                )
+            finally:
+                hidden.rename(cosign)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected_asset, result.stderr)
 
 
 if __name__ == "__main__":

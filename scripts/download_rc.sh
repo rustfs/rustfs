@@ -21,18 +21,38 @@ case "$LIBC" in
   *) echo "Unsupported rc libc: '$LIBC'" >&2; exit 1 ;;
 esac
 
+validate_tag() {
+  case "$1" in
+    ""|*/*|*..*|*[!0-9A-Za-z._-]*)
+      echo "Invalid release tag: '$1'" >&2
+      exit 1
+      ;;
+  esac
+}
+
+escape_re2() {
+  printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
+}
+
 TEMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TEMP_DIR"' EXIT HUP INT TERM
 
+REQUESTED_TAG=""
 if [ "$RELEASE" = "latest" ]; then
   RELEASE_JSON=$(curl -fsSL https://api.github.com/repos/rustfs/cli/releases/latest)
 else
-  TAG="$RELEASE"
-  case "$TAG" in v*) ;; *) TAG="v$TAG" ;; esac
-  RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/rustfs/cli/releases/tags/$TAG")
+  REQUESTED_TAG="$RELEASE"
+  case "$REQUESTED_TAG" in v*) ;; *) REQUESTED_TAG="v$REQUESTED_TAG" ;; esac
+  validate_tag "$REQUESTED_TAG"
+  RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/rustfs/cli/releases/tags/$REQUESTED_TAG")
 fi
 
 TAG=$(printf '%s' "$RELEASE_JSON" | jq -er '.tag_name')
+validate_tag "$TAG"
+if [ -n "$REQUESTED_TAG" ] && [ "$TAG" != "$REQUESTED_TAG" ]; then
+  echo "Release API tag '$TAG' does not match requested tag '$REQUESTED_TAG'" >&2
+  exit 1
+fi
 ASSET_NAME="rustfs-cli-linux-${ARCH}${LIBC_SUFFIX}-${TAG}.tar.gz"
 ASSET_JSON=$(printf '%s' "$RELEASE_JSON" | jq -cer --arg name "$ASSET_NAME" '.assets[] | select(.name == $name)')
 ASSET_URL=$(printf '%s' "$ASSET_JSON" | jq -er '.browser_download_url')
@@ -60,7 +80,21 @@ case "$TAG" in
       if command -v cosign >/dev/null 2>&1; then
         COSIGN="cosign"
       else
-        case "$ARCH" in
+        HOST_OS=$(uname -s)
+        if [ "$HOST_OS" != "Linux" ]; then
+          echo "Cannot download cosign automatically on host OS '$HOST_OS'; install cosign or set COSIGN_BIN" >&2
+          exit 1
+        fi
+        HOST_ARCH=$(uname -m)
+        case "$HOST_ARCH" in
+          x86_64|amd64) HOST_ARCH="amd64" ;;
+          aarch64|arm64) HOST_ARCH="arm64" ;;
+          *)
+            echo "Unsupported host architecture for cosign download: '$HOST_ARCH'" >&2
+            exit 1
+            ;;
+        esac
+        case "$HOST_ARCH" in
           amd64)
             COSIGN_SHA256="51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"
             COSIGN_ASSET="cosign-linux-amd64"
@@ -79,7 +113,7 @@ case "$TAG" in
     CLI_RELEASE_BASE="https://github.com/rustfs/cli/releases/download/${TAG}"
     curl -fsSL "${CLI_RELEASE_BASE}/SHA256SUMS" -o "$TEMP_DIR/SHA256SUMS"
     curl -fsSL "${CLI_RELEASE_BASE}/SHA256SUMS.sigstore.json" -o "$TEMP_DIR/SHA256SUMS.sigstore.json"
-    TAG_PATTERN=$(printf '%s' "$TAG" | sed 's/[.]/\\./g')
+    TAG_PATTERN=$(escape_re2 "$TAG")
     IDENTITY_REGEXP="^https://github\\.com/rustfs/cli/\\.github/workflows/release\\.yml@refs/(tags/${TAG_PATTERN}|heads/main)\$"
     "$COSIGN" verify-blob \
       --bundle "$TEMP_DIR/SHA256SUMS.sigstore.json" \
