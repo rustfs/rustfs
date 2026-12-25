@@ -22,6 +22,7 @@ use tokio::net::TcpStream;
 type HmacSha256 = Hmac<Sha256>;
 
 const DEVNULL_PATH: &str = "/rustfs/admin/v3/speedtest/client/devnull";
+const MINIO_DEVNULL_PATH: &str = "/minio/admin/v3/speedtest/client/devnull";
 
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     bytes.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
@@ -108,25 +109,50 @@ async fn wait_for_ready(client: &Client, endpoint: &str) {
 
 #[tokio::test]
 async fn diagnostic_handlers_enforce_advertised_runtime_contract() {
-    let port = match find_available_port() {
+    let s3_port = match find_available_port() {
         Ok(port) => port,
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
         Err(err) => panic!("find free port: {err}"),
     };
+    let management_port = loop {
+        let port = find_available_port().expect("find free management port");
+        if port != s3_port {
+            break port;
+        }
+    };
     let server = RustFSServerBuilder::new()
-        .address(format!("127.0.0.1:{port}"))
+        .address(format!("127.0.0.1:{s3_port}"))
+        .management_address(format!("127.0.0.1:{management_port}"))
         .access_key("diagnostic-e2e-access")
         .secret_key("diagnostic-e2e-secret")
         .build()
         .await
         .expect("start embedded server");
-    let endpoint = server.endpoint();
+    let s3_endpoint = server.endpoint();
+    let endpoint = server.management_endpoint().expect("embedded management endpoint");
     let client = Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
         .expect("HTTP client");
+    wait_for_ready(&client, &s3_endpoint).await;
     wait_for_ready(&client, &endpoint).await;
+
+    for path in [DEVNULL_PATH, MINIO_DEVNULL_PATH] {
+        let wrong_listener = signed_bytes_request(
+            &client,
+            &s3_endpoint,
+            Method::POST,
+            path,
+            server.access_key(),
+            server.secret_key(),
+            b"bounded",
+        )
+        .await;
+        assert_eq!(wrong_listener.status(), reqwest::StatusCode::NOT_FOUND, "data listener: {path}");
+        assert!(!wrong_listener.headers().contains_key(reqwest::header::LOCATION));
+    }
 
     let response = signed_bytes_request(
         &client,
@@ -151,7 +177,7 @@ async fn diagnostic_handlers_enforce_advertised_runtime_contract() {
         &client,
         &endpoint,
         Method::POST,
-        "/minio/admin/v3/speedtest/client/devnull",
+        MINIO_DEVNULL_PATH,
         server.access_key(),
         server.secret_key(),
         &sha256_hex(&payload),
@@ -240,7 +266,9 @@ async fn diagnostic_handlers_enforce_advertised_runtime_contract() {
     let stalled = tokio::time::timeout(Duration::from_secs(10), async {
         let mut stalled = Vec::with_capacity(4);
         for _ in 0..4 {
-            let socket = TcpStream::connect(("127.0.0.1", port)).await.expect("connect stalled upload");
+            let socket = TcpStream::connect(("127.0.0.1", management_port))
+                .await
+                .expect("connect stalled upload");
             let mut socket = BufReader::new(socket);
             socket.write_all(head.as_bytes()).await.expect("send stalled upload headers");
             // HTTP/1.1 sends Continue when the server polls the body. The streamed handler
