@@ -327,7 +327,7 @@ pub mod bucket {
             AUDITED_REPLICA_REPAIR_PATH, AuditedReplicaRepairKind, LegacyChecksumReceipt, LegacyReplicaRepairEvidence,
             LegacyReplicaVersionSnapshot, REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_EVIDENCE_SHA256,
             REPLICA_REPAIR_GUARDED_DIGEST_HEADER, REPLICA_TAG_REPAIR_PATH, ReplicaMetadataReport, ReplicaTagRepairRequest,
-            inspect_legacy_replica_metadata,
+            SiteReplicaRepairEndpoint, SiteReplicaRepairEndpointResolver, inspect_legacy_replica_metadata,
         };
         pub use crate::bucket::replication::{
             BucketReplicationResyncStatus, BucketReplicationStat, BucketReplicationStats, BucketStats,
