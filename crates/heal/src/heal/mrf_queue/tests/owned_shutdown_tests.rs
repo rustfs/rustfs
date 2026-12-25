@@ -255,3 +255,469 @@ async fn owned_mrf_real_consumer_joins_with_live_static_senders() {
         .expect("actual consumer joined");
     println!("MRF_OWNED_CONSUMER_CHILD_OK");
 }
+
+#[derive(Clone, Default)]
+struct StartupRetryMetricsRecorder {
+    checkpoint_readable_bits: StdArc<std::sync::atomic::AtomicU64>,
+    retry_recovered: StdArc<std::sync::atomic::AtomicU64>,
+    retry_failed: StdArc<std::sync::atomic::AtomicU64>,
+    durable_admission_failed: StdArc<std::sync::atomic::AtomicU64>,
+}
+
+struct AtomicGaugeHandle(StdArc<std::sync::atomic::AtomicU64>);
+
+impl metrics::GaugeFn for AtomicGaugeHandle {
+    fn increment(&self, value: f64) {
+        let current = f64::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed));
+        self.0
+            .store((current + value).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn decrement(&self, value: f64) {
+        let current = f64::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed));
+        self.0
+            .store((current - value).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn set(&self, value: f64) {
+        self.0.store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl StartupRetryMetricsRecorder {
+    fn checkpoint_readable(&self) -> f64 {
+        f64::from_bits(self.checkpoint_readable_bits.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl metrics::Recorder for StartupRetryMetricsRecorder {
+    fn describe_counter(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
+    fn describe_gauge(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
+    fn describe_histogram(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
+
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        match key.name() {
+            "rustfs_heal_mrf_replay_retry_total" => {
+                let result = key.labels().find(|l| l.key() == "result").map(metrics::Label::value);
+                match result {
+                    Some("recovered") => metrics::Counter::from_arc(self.retry_recovered.clone()),
+                    Some("failed") => metrics::Counter::from_arc(self.retry_failed.clone()),
+                    _ => metrics::Counter::noop(),
+                }
+            }
+            "rustfs_heal_mrf_durable_admission_failed_total" => {
+                metrics::Counter::from_arc(self.durable_admission_failed.clone())
+            }
+            _ => metrics::Counter::noop(),
+        }
+    }
+
+    fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        if key.name() == "rustfs_heal_mrf_checkpoint_readable" {
+            return metrics::Gauge::from_arc(StdArc::new(AtomicGaugeHandle(self.checkpoint_readable_bits.clone())));
+        }
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+async fn query_active_responsibilities(
+    lifecycle: &mpsc::Sender<MrfLifecycleCommand>,
+) -> Result<MrfLegacyResponsibilitySnapshot, MrfLifecycleControlError> {
+    let (response, rx) = tokio::sync::oneshot::channel();
+    lifecycle
+        .send(MrfLifecycleCommand::ListActive {
+            after: None,
+            limit: 32,
+            response,
+            _permit: crate::heal::mrf_queue::management::read_permit().expect("MRF management read permit"),
+        })
+        .await
+        .expect("send ListActive");
+    rx.await.expect("receive ListActive reply")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn owned_mrf_startup_checkpoint_failure_recovers_on_backoff_without_restart() {
+    const BUCKET: &str = "mrf-startup-retry-10949";
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("mrf_startup_retry_10949")
+        .build()
+        .await;
+    env.make_bucket(BUCKET, false).await;
+    let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+    let incarnation = storage
+        .mrf_bucket_incarnation_id(BUCKET)
+        .await
+        .expect("read bucket incarnation")
+        .expect("persisted bucket incarnation");
+
+    let mut seed_runtime = empty_runtime(16);
+    let mut prior = intent(BUCKET, "committed-before-restart", 0);
+    prior.kind = MrfKind::PartialWrite;
+    prior.version_id = None;
+    seed_runtime
+        .admit_partial_write(prior, Some(incarnation))
+        .expect("seed durable responsibility");
+    assert!(seed_runtime.flush().await, "persist committed MRF checkpoint before restart");
+    drop(seed_runtime);
+
+    let mut blocked = BlockedMetadata(Vec::new());
+    for root in &env.disk_paths {
+        let original = root.join(RUSTFS_META_BUCKET);
+        let held = root.join("mrf-startup-held-metadata");
+        assert!(!held.exists());
+        fs::rename(&original, &held).expect("hold metadata directory across startup");
+        blocked.0.push((original.clone(), held));
+        fs::write(&original, b"transient startup mount obstacle").expect("block startup checkpoint read");
+    }
+
+    let recorder = StartupRetryMetricsRecorder::default();
+    let consumer_recorder = recorder.clone();
+
+    let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
+    let (incoming, receiver) = mpsc::channel(16);
+    let (durable, durable_receiver) = mpsc::channel(16);
+    let (lifecycle, lifecycle_receiver) = mpsc::channel(16);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let consumer_stop = stop.clone();
+    let consumer = tokio::spawn(async move {
+        let mut inner = Box::pin(run_mrf_consumer_with_stop(
+            manager,
+            receiver,
+            durable_receiver,
+            lifecycle_receiver,
+            Some(consumer_stop),
+        ));
+        futures::future::poll_fn(|cx| metrics::with_local_recorder(&consumer_recorder, || inner.as_mut().poll(cx))).await;
+    });
+
+    // 1. While `.rustfs.sys` is blocked at startup, the consumer must fail closed:
+    //    `ListActive` reports `CheckpointUnreadable`, `rustfs_heal_mrf_checkpoint_readable == 0.0`,
+    //    and durable partial-write admissions return `Err(Persistence)` and increment the failure counter.
+    assert!(matches!(
+        tokio::time::timeout(StdDuration::from_secs(10), query_active_responsibilities(&lifecycle))
+            .await
+            .expect("ListActive responds while checkpoint is unreadable"),
+        Err(MrfLifecycleControlError::CheckpointUnreadable)
+    ));
+    assert_eq!(recorder.checkpoint_readable(), 0.0);
+
+    let mut rejected = intent(BUCKET, "rejected-while-unreadable", 0);
+    rejected.kind = MrfKind::PartialWrite;
+    rejected.version_id = None;
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    durable
+        .send(MrfDurableSubmission {
+            intent: rejected,
+            source_bucket_incarnation_id: Some(incarnation),
+            response: reply,
+        })
+        .await
+        .expect("submit durable partial write while checkpoint unreadable");
+    assert!(matches!(
+        tokio::time::timeout(StdDuration::from_secs(10), ack)
+            .await
+            .expect("durable rejection reply")
+            .expect("oneshot reply delivered"),
+        Err(MrfDurableAdmissionError::Persistence)
+    ));
+    assert!(
+        recorder.durable_admission_failed.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "rejected durable admission must increment rustfs_heal_mrf_durable_admission_failed_total"
+    );
+
+    // Queue a live best-effort hint while unreadable; it must be preserved across replay recovery.
+    incoming
+        .send(intent(BUCKET, "best-effort-during-outage", 0))
+        .await
+        .expect("enqueue best-effort hint while unreadable");
+
+    // 2. Restore `.rustfs.sys` without restarting the consumer. Automatic backoff retry
+    //    must recover the pre-existing responsibility and re-enable durable partial-write repair.
+    drop(blocked);
+
+    let recovered_snapshot = tokio::time::timeout(StdDuration::from_secs(10), async {
+        loop {
+            if let Ok(snapshot) = query_active_responsibilities(&lifecycle).await {
+                break snapshot;
+            }
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("live MRF consumer must recover checkpoint readability on backoff without restart");
+
+    assert_eq!(recorder.checkpoint_readable(), 1.0);
+    assert!(
+        recorder.retry_recovered.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "recovery must increment rustfs_heal_mrf_replay_retry_total{{result=\"recovered\"}}"
+    );
+    assert!(
+        recovered_snapshot
+            .responsibilities
+            .iter()
+            .any(|entry| entry.object == "committed-before-restart" && entry.source_bucket_incarnation_id == Some(incarnation)),
+        "pre-existing committed responsibility must be replayed and adopted after recovery: {:?}",
+        recovered_snapshot.responsibilities
+    );
+
+    // 3. New durable partial-write admissions must now succeed on the same running consumer.
+    let mut post_recovery = intent(BUCKET, "admitted-after-recovery", 0);
+    post_recovery.kind = MrfKind::PartialWrite;
+    post_recovery.version_id = None;
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    durable
+        .send(MrfDurableSubmission {
+            intent: post_recovery,
+            source_bucket_incarnation_id: Some(incarnation),
+            response: reply,
+        })
+        .await
+        .expect("submit durable partial write after recovery");
+    assert_eq!(
+        tokio::time::timeout(StdDuration::from_secs(10), ack)
+            .await
+            .expect("post-recovery durable ack")
+            .expect("oneshot reply delivered"),
+        Ok(())
+    );
+
+    let updated = query_active_responsibilities(&lifecycle)
+        .await
+        .expect("ListActive after post-recovery admission");
+    let keys: std::collections::BTreeSet<_> = updated.responsibilities.iter().map(|r| r.object.as_str()).collect();
+    assert!(keys.contains("committed-before-restart"));
+    assert!(keys.contains("admitted-after-recovery"));
+
+    stop.cancel();
+    tokio::time::timeout(StdDuration::from_secs(10), consumer)
+        .await
+        .expect("consumer stops cleanly")
+        .expect("consumer joins cleanly");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn owned_mrf_legacy_journal_transient_read_error_fails_closed_and_recovers() {
+    const BUCKET: &str = "mrf-legacy-retry-10949";
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("mrf_legacy_retry_10949")
+        .build()
+        .await;
+    env.make_bucket(BUCKET, false).await;
+    let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+
+    // Write only a legacy scoped journal (`.heal-mrf-scoped.journal`) with no committed snapshot manifests.
+    let legacy_intent = intent(BUCKET, "legacy-scoped-obligation", 0);
+    let mut legacy_bytes = Vec::new();
+    assert!(encode_intent(&legacy_intent, &mut legacy_bytes));
+    assert!(write_journal(MRF_SCOPED_JOURNAL_PATH, &bytes::Bytes::from(legacy_bytes)).await);
+    assert!(
+        snapshot::inspect_local_committed_snapshot(MrfConsumerConfig::default().journal_max_bytes)
+            .await
+            .expect("inspect clean manifests")
+            .is_none()
+    );
+
+    let mut blocked = BlockedMetadata(Vec::new());
+    for root in &env.disk_paths {
+        let original = root.join(RUSTFS_META_BUCKET);
+        let held = root.join("mrf-legacy-held-metadata");
+        assert!(!held.exists());
+        fs::rename(&original, &held).expect("hold metadata directory across startup");
+        blocked.0.push((original.clone(), held));
+        fs::write(&original, b"transient legacy journal read error").expect("block startup legacy read");
+    }
+
+    let recorder = StartupRetryMetricsRecorder::default();
+    let consumer_recorder = recorder.clone();
+    // Pause manager admissions by stopping the manager so replayed ordinary intents stay observable or cleanly replay.
+    let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
+    manager.stop().await.expect("stop manager so replayed legacy ordinary intent remains retained in queue");
+
+    let (_incoming, receiver) = mpsc::channel(16);
+    let (_durable, durable_receiver) = mpsc::channel(16);
+    let (lifecycle, lifecycle_receiver) = mpsc::channel(16);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let consumer_stop = stop.clone();
+    let consumer = tokio::spawn(async move {
+        let mut inner = Box::pin(run_mrf_consumer_with_stop(
+            manager,
+            receiver,
+            durable_receiver,
+            lifecycle_receiver,
+            Some(consumer_stop),
+        ));
+        futures::future::poll_fn(|cx| metrics::with_local_recorder(&consumer_recorder, || inner.as_mut().poll(cx))).await;
+    });
+
+    // Must fail closed (`CheckpointUnreadable`) rather than treating unreadable disks as `Ok(None)`.
+    assert!(matches!(
+        tokio::time::timeout(StdDuration::from_secs(10), query_active_responsibilities(&lifecycle))
+            .await
+            .expect("ListActive responds while legacy journal unreadable"),
+        Err(MrfLifecycleControlError::CheckpointUnreadable)
+    ));
+    assert_eq!(recorder.checkpoint_readable(), 0.0);
+
+    drop(blocked);
+
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        loop {
+            if query_active_responsibilities(&lifecycle).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("legacy journal replay recovers once disk becomes readable");
+
+    assert_eq!(recorder.checkpoint_readable(), 1.0);
+    assert!(recorder.retry_recovered.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+
+    stop.cancel();
+    tokio::time::timeout(StdDuration::from_secs(10), consumer)
+        .await
+        .expect("consumer stops cleanly")
+        .expect("consumer joins cleanly");
+
+    let committed = snapshot::inspect_local_committed_snapshot(MrfConsumerConfig::default().journal_max_bytes)
+        .await
+        .expect("inspect migrated committed snapshot")
+        .expect("replayed legacy obligation persisted to committed successor");
+    let (decoded, truncated) = decode_journal(committed.payload());
+    assert_eq!(truncated, 0);
+    assert!(
+        decoded.iter().any(|item| item.object.as_ref() == "legacy-scoped-obligation"),
+        "legacy scoped journal obligation must survive transient startup read failure: {decoded:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn owned_mrf_permanent_checkpoint_corruption_stays_closed_and_untouched_across_retries() {
+    const BUCKET: &str = "mrf-corrupt-stay-closed-10949";
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("mrf_corrupt_stay_closed_10949")
+        .build()
+        .await;
+    env.make_bucket(BUCKET, false).await;
+    let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+    let incarnation = storage
+        .mrf_bucket_incarnation_id(BUCKET)
+        .await
+        .expect("read bucket incarnation")
+        .expect("persisted bucket incarnation");
+
+    let mut seed_runtime = empty_runtime(8);
+    let mut prior = intent(BUCKET, "corrupt-protected", 0);
+    prior.kind = MrfKind::PartialWrite;
+    prior.version_id = None;
+    seed_runtime
+        .admit_partial_write(prior, Some(incarnation))
+        .expect("seed durable responsibility");
+    assert!(seed_runtime.flush().await, "persist committed MRF checkpoint");
+    drop(seed_runtime);
+
+    // Corrupt `.heal-mrf-snapshot.0.bin` on every replica (matching auto-testing F07) and record all bytes.
+    let tracked_names = [
+        ".heal-mrf-commit.0.bin",
+        ".heal-mrf-snapshot.0.bin",
+        ".heal-mrf-lifecycle.0.bin",
+        MRF_SCOPED_JOURNAL_PATH,
+        MRF_JOURNAL_PATH,
+    ];
+    let mut expected_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut corrupted_replicas = 0usize;
+    for root in &env.disk_paths {
+        let payload_path = root.join(RUSTFS_META_BUCKET).join(".heal-mrf-snapshot.0.bin");
+        if payload_path.exists() {
+            let mut raw = fs::read(&payload_path).expect("read committed snapshot payload");
+            let last = raw.last_mut().expect("non-empty committed snapshot payload");
+            *last ^= 0x01;
+            fs::write(&payload_path, &raw).expect("inject 1-bit payload corruption");
+            corrupted_replicas += 1;
+        }
+        for rel in tracked_names {
+            let full = root.join(RUSTFS_META_BUCKET).join(rel);
+            if full.exists() {
+                expected_files.push((full.clone(), fs::read(&full).expect("snapshot pre-startup bytes")));
+            }
+        }
+    }
+    assert!(corrupted_replicas > 0, "at least one committed snapshot replica must be corrupted");
+
+    let recorder = StartupRetryMetricsRecorder::default();
+    let consumer_recorder = recorder.clone();
+    let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
+    let (_incoming, receiver) = mpsc::channel(8);
+    let (durable, durable_receiver) = mpsc::channel(8);
+    let (lifecycle, lifecycle_receiver) = mpsc::channel(8);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let consumer_stop = stop.clone();
+    let consumer = tokio::spawn(async move {
+        let mut inner = Box::pin(run_mrf_consumer_with_stop(
+            manager,
+            receiver,
+            durable_receiver,
+            lifecycle_receiver,
+            Some(consumer_stop),
+        ));
+        futures::future::poll_fn(|cx| metrics::with_local_recorder(&consumer_recorder, || inner.as_mut().poll(cx))).await;
+    });
+
+    // Wait across at least 2 background retry ticks (0.5s + 1.0s) and prove it remains failed-closed.
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        while recorder.retry_failed.load(std::sync::atomic::Ordering::Relaxed) < 2 {
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("consumer executes bounded background retries on corrupt checkpoint");
+
+    assert_eq!(recorder.checkpoint_readable(), 0.0);
+    assert_eq!(recorder.retry_recovered.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(matches!(
+        query_active_responsibilities(&lifecycle).await,
+        Err(MrfLifecycleControlError::CheckpointUnreadable)
+    ));
+
+    let mut candidate = intent(BUCKET, "must-remain-refused", 0);
+    candidate.kind = MrfKind::PartialWrite;
+    candidate.version_id = None;
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    durable
+        .send(MrfDurableSubmission {
+            intent: candidate,
+            source_bucket_incarnation_id: Some(incarnation),
+            response: reply,
+        })
+        .await
+        .expect("submit durable partial write against corrupt checkpoint");
+    assert!(matches!(
+        ack.await.expect("corrupt checkpoint rejection reply"),
+        Err(MrfDurableAdmissionError::Persistence)
+    ));
+
+    stop.cancel();
+    tokio::time::timeout(StdDuration::from_secs(10), consumer)
+        .await
+        .expect("consumer stops cleanly")
+        .expect("consumer joins cleanly");
+
+    for (path, before) in expected_files {
+        assert_eq!(
+            fs::read(&path).expect("corrupt evidence file must remain present"),
+            before,
+            "corrupt MRF checkpoint artifact {} must remain byte-for-byte untouched across retries and shutdown",
+            path.display()
+        );
+    }
+}
+

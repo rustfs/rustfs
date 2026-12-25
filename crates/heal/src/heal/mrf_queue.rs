@@ -70,6 +70,8 @@ pub(super) const MRF_JOURNAL_RECOVERY_DISK_TIMEOUT: Duration = Duration::from_se
 const MRF_HELD_ABSENCE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const MRF_HELD_ABSENCE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MRF_BUCKET_RETIREMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MRF_REPLAY_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MRF_REPLAY_RETRY_INLINE_WAIT: Duration = Duration::from_millis(50);
 const MRF_LIFECYCLE_LIST_MAX_LIMIT: usize = 256;
 
 static GLOBAL_MRF_LIFECYCLE_SENDER: std::sync::OnceLock<mpsc::Sender<MrfLifecycleCommand>> = std::sync::OnceLock::new();
@@ -1333,6 +1335,7 @@ where
     completed.into_iter().map(|(_, disk, outcome)| (disk, outcome)).collect()
 }
 
+#[cfg(test)]
 async fn read_journal(path: &str) -> Option<Vec<u8>> {
     let disks = journal_disks().await;
     let results =
@@ -1340,6 +1343,43 @@ async fn read_journal(path: &str) -> Option<Vec<u8>> {
     results
         .into_iter()
         .find_map(|(_, res)| res.ok().and_then(Result::ok).map(|bytes| bytes.to_vec()))
+}
+
+async fn read_journal_for_replay(path: &str) -> Result<Option<Vec<u8>>, snapshot::SnapshotError> {
+    let disks = journal_disks().await;
+    let results =
+        journal_disk_io_all_bounded(&disks, |disk| async move { disk.read_all(super::RUSTFS_META_BUCKET, path).await }).await;
+    let mut selected = None;
+    let mut timed_out = false;
+    let mut disk_error = None;
+    for (_, res) in results {
+        match res {
+            Ok(Ok(bytes)) => {
+                if selected.is_none() {
+                    selected = Some(bytes.to_vec());
+                }
+            }
+            Ok(Err(super::DiskError::FileNotFound | super::DiskError::VolumeNotFound)) => {}
+            Ok(Err(err)) => {
+                if disk_error.is_none() {
+                    disk_error = Some(err);
+                }
+            }
+            Err(_) => timed_out = true,
+        }
+    }
+    if timed_out {
+        Err(snapshot::SnapshotError::Read(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "MRF legacy journal read timed out",
+        )))
+    } else if let Some(bytes) = selected {
+        Ok(Some(bytes))
+    } else if let Some(err) = disk_error {
+        Err(snapshot::SnapshotError::Disk(err))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn read_mrf_lifecycle_checkpoint(
@@ -1722,6 +1762,20 @@ impl MrfRuntime {
         let adopted_leases: HashSet<_> = self.partial_writes.intents().filter_map(|intent| intent.lease).collect();
         self.durable_replay_anchors
             .retain(|anchor| !anchor.kind.is_durable() || !adopted_leases.contains(&anchor.lease));
+    }
+
+    fn adopt_replay_outcome(&mut self, replay: ReplayOutcome) {
+        self.journal_on_disk = replay.journal_on_disk;
+        self.retain_replay_journal = replay.retain_journal_for_replay;
+        self.replay_readable = replay.source_readable;
+        self.durable_replay_anchors = replay.durable_replay_anchors;
+        self.replay_cleanup = replay.cleanup;
+        self.next_checkpoint_sequence = replay.next_checkpoint_sequence;
+        self.lifecycle_format_version = replay.lifecycle_format_version;
+        self.adopt_replayed_partial_writes(replay.partial_writes);
+        self.partial_writes.admission_log.has_segments = replay.admission_segments && !self.retain_replay_journal;
+        self.restore_management_history(replay.history, replay.cleanup);
+        self.dirty |= self.queue.depth() > 0 || self.partial_writes.depth() > 0;
     }
 
     fn admit_partial_write(
@@ -3048,6 +3102,8 @@ impl MrfRuntime {
         gauge!("rustfs_heal_mrf_queue_depth").set(metric_f64(self.queue.depth() + self.partial_writes.depth()));
         gauge!("rustfs_heal_mrf_queue_bytes").set(metric_f64(self.queue.bytes() + self.partial_writes.bytes()));
         let lifecycle = self.partial_writes.lifecycle_summary();
+        let checkpoint_readable = self.replay_readable && self.partial_writes.management_history.is_readable();
+        gauge!("rustfs_heal_mrf_checkpoint_readable").set(if checkpoint_readable { 1.0 } else { 0.0 });
         gauge!("rustfs_heal_mrf_unverified_legacy").set(metric_f64(lifecycle.held_count));
         gauge!("rustfs_heal_mrf_legacy_generation_unknown").set(metric_f64(lifecycle.legacy_generation_unknown_count));
         gauge!("rustfs_heal_mrf_bucket_incarnation_changed").set(metric_f64(lifecycle.bucket_incarnation_changed_count));
@@ -3185,6 +3241,7 @@ struct ReplayOutcome {
     admission_segments: bool,
     retain_journal_for_replay: bool,
     source_readable: bool,
+    replay_error: Option<String>,
     durable_replay_anchors: Vec<MrfDurableRepairAnchor>,
     partial_writes: Vec<(MrfIntent, Option<ResponsibilityCheckpoint>)>,
     cleanup: Option<ReplayCleanup>,
@@ -3394,9 +3451,9 @@ async fn read_replay_source(
     // The scoped file is a complete authoritative legacy snapshot. Fall back
     // to the v1 mirror only when the authoritative path is unavailable;
     // merging both files could combine records from different flush epochs.
-    let data = match read_journal(MRF_SCOPED_JOURNAL_PATH).await {
+    let data = match read_journal_for_replay(MRF_SCOPED_JOURNAL_PATH).await? {
         Some(data) => data,
-        None => match read_journal(MRF_JOURNAL_PATH).await {
+        None => match read_journal_for_replay(MRF_JOURNAL_PATH).await? {
             Some(data) => data,
             None => return Ok(None),
         },
@@ -3463,43 +3520,55 @@ async fn replay_into_with_admission_log(
     journal_max_bytes: usize,
     admission_log_enabled: bool,
 ) -> ReplayOutcome {
-    let source = match read_replay_source(journal_max_bytes, journal_max_bytes.saturating_mul(4), admission_log_enabled).await {
-        Ok(Some(source)) => source,
-        Ok(None) => {
-            return ReplayOutcome {
-                history: Ok(None),
-                replayed: 0,
-                journal_on_disk: false,
-                admission_segments: false,
-                retain_journal_for_replay: false,
-                source_readable: true,
-                durable_replay_anchors: Vec::new(),
-                partial_writes: Vec::new(),
-                cleanup: None,
-                next_checkpoint_sequence: 1,
-                lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
-            };
-        }
+    match read_replay_source(journal_max_bytes, journal_max_bytes.saturating_mul(4), admission_log_enabled).await {
+        Ok(source) => apply_replay_source(source, manager, queue, backoff_until, journal_max_bytes).await,
         Err(err) => {
+            let err_text = err.to_string();
             tracing::warn!(
                 target: "rustfs::heal::mrf",
                 error = %err,
                 "MRF committed replay checkpoint could not be inspected"
             );
-            return ReplayOutcome {
+            ReplayOutcome {
                 history: Ok(None),
                 replayed: 0,
                 journal_on_disk: true,
                 admission_segments: false,
                 retain_journal_for_replay: true,
                 source_readable: false,
+                replay_error: Some(err_text),
                 durable_replay_anchors: Vec::new(),
                 partial_writes: Vec::new(),
                 cleanup: None,
                 next_checkpoint_sequence: 1,
                 lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
-            };
+            }
         }
+    }
+}
+
+async fn apply_replay_source(
+    source: Option<ReplaySource>,
+    manager: &Arc<HealManager>,
+    queue: &mut MrfQueue,
+    backoff_until: &mut Option<HealInstant>,
+    journal_max_bytes: usize,
+) -> ReplayOutcome {
+    let Some(source) = source else {
+        return ReplayOutcome {
+            history: Ok(None),
+            replayed: 0,
+            journal_on_disk: false,
+            admission_segments: false,
+            retain_journal_for_replay: false,
+            source_readable: true,
+            replay_error: None,
+            durable_replay_anchors: Vec::new(),
+            partial_writes: Vec::new(),
+            cleanup: None,
+            next_checkpoint_sequence: 1,
+            lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+        };
     };
     let source_admission_segments = source.admission_segments;
     let cleanup = source.cleanup;
@@ -3655,11 +3724,110 @@ async fn replay_into_with_admission_log(
         admission_segments,
         retain_journal_for_replay,
         source_readable: true,
+        replay_error: None,
         durable_replay_anchors,
         partial_writes,
         cleanup: journal_on_disk.then_some(cleanup),
         next_checkpoint_sequence,
         lifecycle_format_version: source.lifecycle_format_version,
+    }
+}
+
+fn compute_mrf_replay_retry_backoff(attempts: u32, base: Duration) -> Duration {
+    let floor = base.max(Duration::from_millis(50));
+    let factor = 1u32.checked_shl(attempts.min(16)).unwrap_or(u32::MAX);
+    floor.saturating_mul(factor).min(MRF_REPLAY_RETRY_MAX_BACKOFF)
+}
+
+fn spawn_mrf_replay_retry_probe(
+    probe_set: &mut tokio::task::JoinSet<Result<Option<ReplaySource>, MrfReplayError>>,
+    runtime: &MrfRuntime,
+    last_probe_at: &mut HealInstant,
+) {
+    if runtime.replay_readable || !probe_set.is_empty() {
+        return;
+    }
+    let max_bytes = runtime.config.journal_max_bytes;
+    let admission_log_enabled = runtime.config.admission_log_enabled;
+    *last_probe_at = runtime.clock().now_instant();
+    probe_set.spawn(async move { read_replay_source(max_bytes, max_bytes.saturating_mul(4), admission_log_enabled).await });
+}
+
+async fn complete_mrf_replay_retry(
+    joined: Result<Result<Option<ReplaySource>, MrfReplayError>, tokio::task::JoinError>,
+    runtime: &mut MrfRuntime,
+    manager: &Arc<HealManager>,
+    attempts: &mut u32,
+    next_retry: &mut HealInstant,
+    last_error: &mut Option<String>,
+) {
+    match joined {
+        Ok(Ok(source)) => {
+            let mut buffered_live = Vec::with_capacity(runtime.queue.depth());
+            while let Some(intent) = runtime.queue.pop_front() {
+                buffered_live.push(intent);
+            }
+            let replay = apply_replay_source(
+                source,
+                manager,
+                &mut runtime.queue,
+                &mut runtime.backoff_until,
+                runtime.config.journal_max_bytes,
+            )
+            .await;
+            let replayed = replay.replayed;
+            runtime.adopt_replay_outcome(replay);
+            runtime.new_since_flush = 0;
+            for intent in buffered_live {
+                runtime.admit_best_effort(intent);
+            }
+            runtime.dirty |= runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0;
+            *last_error = None;
+            counter!("rustfs_heal_mrf_replay_retry_total", "result" => "recovered").increment(1);
+            tracing::info!(
+                target: "rustfs::heal::mrf",
+                attempts = attempts.saturating_add(1),
+                replayed,
+                "MRF committed replay checkpoint recovered after startup retry"
+            );
+            if runtime.dirty {
+                runtime.flush().await;
+            }
+            runtime.dispatch(manager.as_ref()).await;
+            runtime.publish_metrics();
+        }
+        Ok(Err(err)) => {
+            *attempts = attempts.saturating_add(1);
+            *next_retry = runtime.clock().now_instant() + compute_mrf_replay_retry_backoff(*attempts, runtime.config.flush_interval);
+            counter!("rustfs_heal_mrf_replay_retry_total", "result" => "failed").increment(1);
+            let err_text = err.to_string();
+            if last_error.as_deref() != Some(err_text.as_str()) {
+                tracing::warn!(
+                    target: "rustfs::heal::mrf",
+                    error = %err,
+                    attempts = *attempts,
+                    "MRF committed replay checkpoint retry failed"
+                );
+                *last_error = Some(err_text);
+            }
+            runtime.publish_metrics();
+        }
+        Err(join_err) => {
+            *attempts = attempts.saturating_add(1);
+            *next_retry = runtime.clock().now_instant() + compute_mrf_replay_retry_backoff(*attempts, runtime.config.flush_interval);
+            counter!("rustfs_heal_mrf_replay_retry_total", "result" => "failed").increment(1);
+            let err_text = join_err.to_string();
+            if last_error.as_deref() != Some(err_text.as_str()) {
+                tracing::warn!(
+                    target: "rustfs::heal::mrf",
+                    error = %join_err,
+                    attempts = *attempts,
+                    "MRF committed replay checkpoint retry task failed"
+                );
+                *last_error = Some(err_text);
+            }
+            runtime.publish_metrics();
+        }
     }
 }
 
@@ -3703,7 +3871,7 @@ async fn run_mrf_consumer_with_stop(
 
     // Replay reads the journal and re-arms intents. The startup journal stays
     // on disk whenever any replayed intent still needs a successor snapshot.
-    let replay = replay_into_with_admission_log(
+    let mut replay = replay_into_with_admission_log(
         &manager,
         &mut runtime.queue,
         &mut runtime.backoff_until,
@@ -3711,20 +3879,8 @@ async fn run_mrf_consumer_with_stop(
         runtime.config.admission_log_enabled,
     )
     .await;
-    runtime.journal_on_disk = replay.journal_on_disk;
-    runtime.retain_replay_journal = replay.retain_journal_for_replay;
-    runtime.replay_readable = replay.source_readable;
-    runtime.durable_replay_anchors = replay.durable_replay_anchors;
-    runtime.replay_cleanup = replay.cleanup;
-    runtime.next_checkpoint_sequence = replay.next_checkpoint_sequence;
-    runtime.lifecycle_format_version = replay.lifecycle_format_version;
-    runtime.adopt_replayed_partial_writes(replay.partial_writes);
-    runtime.partial_writes.admission_log.has_segments = replay.admission_segments && !runtime.retain_replay_journal;
-    runtime.restore_management_history(replay.history, replay.cleanup);
-    // Anything still pending (e.g. the manager was full and backoff armed)
-    // must be re-persisted by the next flush before replay can delete the
-    // startup anchor.
-    runtime.dirty |= runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0;
+    let mut last_replay_error = replay.replay_error.take();
+    runtime.adopt_replay_outcome(replay);
     // Publish the first successor immediately instead of waiting for the
     // periodic tick. Replay is a crash-recovery boundary: a restarted process
     // must establish its pending successor before any admission retry or
@@ -3742,6 +3898,10 @@ async fn run_mrf_consumer_with_stop(
     let mut held_probe = tokio::task::JoinSet::new();
     let mut retirement_probe = tokio::task::JoinSet::new();
     let mut online_drive_probe = tokio::task::JoinSet::new();
+    let mut replay_retry_probe = tokio::task::JoinSet::new();
+    let mut replay_retry_attempts: u32 = 0;
+    let mut last_replay_probe_at = heal_runtime.now_instant();
+    let mut next_replay_retry = last_replay_probe_at + compute_mrf_replay_retry_backoff(0, runtime.config.flush_interval);
     let mut next_held_probe = heal_runtime.now_instant();
     let peer_recovery_notify = Arc::new(tokio::sync::Notify::new());
     let durable_discharge_notify = Arc::new(tokio::sync::Notify::new());
@@ -3787,6 +3947,7 @@ async fn run_mrf_consumer_with_stop(
                         return;
                     }
                     for submission in durable_batch.drain(..) {
+                        counter!("rustfs_heal_mrf_durable_admission_failed_total").increment(1);
                         let _ = submission.response.send(Err(MrfDurableAdmissionError::Persistence));
                     }
                 }
@@ -3823,6 +3984,31 @@ async fn run_mrf_consumer_with_stop(
                     }
                     return;
                 }
+                if !runtime.replay_readable {
+                    let now = heal_runtime.now_instant();
+                    if replay_retry_probe.is_empty()
+                        && now.saturating_duration_since(last_replay_probe_at) >= runtime.config.flush_interval
+                    {
+                        spawn_mrf_replay_retry_probe(&mut replay_retry_probe, &runtime, &mut last_replay_probe_at);
+                    }
+                    if !replay_retry_probe.is_empty()
+                        && let Ok(Some(result)) = tokio::time::timeout(
+                            runtime.config.flush_interval.min(MRF_REPLAY_RETRY_INLINE_WAIT),
+                            replay_retry_probe.join_next(),
+                        )
+                        .await
+                    {
+                        complete_mrf_replay_retry(
+                            result,
+                            &mut runtime,
+                            &manager,
+                            &mut replay_retry_attempts,
+                            &mut next_replay_retry,
+                            &mut last_replay_error,
+                        )
+                        .await;
+                    }
+                }
                 histogram!("rustfs_heal_mrf_durable_batch_size").record(metric_f64(received));
                 let mut responses = Vec::with_capacity(received);
                 let mut admission_records = Vec::new();
@@ -3837,7 +4023,10 @@ async fn run_mrf_consumer_with_stop(
                             }
                             responses.push(submission.response);
                         }
-                        Err(err) => { let _ = submission.response.send(Err(err)); }
+                        Err(err) => {
+                            counter!("rustfs_heal_mrf_durable_admission_failed_total").increment(1);
+                            let _ = submission.response.send(Err(err));
+                        }
                     }
                 }
                 let mut appended = false;
@@ -3851,6 +4040,10 @@ async fn run_mrf_consumer_with_stop(
                     let result = if persisted { "persisted" } else { "failed" };
                     histogram!("rustfs_heal_mrf_durable_flush_seconds", "result" => result)
                         .record(flush_started.elapsed().as_secs_f64());
+                    if !persisted {
+                        counter!("rustfs_heal_mrf_durable_admission_failed_total")
+                            .increment(u64::try_from(responses.len()).unwrap_or(u64::MAX));
+                    }
                     for response in responses {
                         let _ = response.send(if persisted { Ok(()) } else { Err(MrfDurableAdmissionError::Persistence) });
                     }
@@ -3874,6 +4067,11 @@ async fn run_mrf_consumer_with_stop(
                 runtime.handle_lifecycle_command(&manager, command).await;
             }
             _ = peer_recovery_notify.notified() => {
+                if !runtime.replay_readable {
+                    spawn_mrf_replay_retry_probe(&mut replay_retry_probe, &runtime, &mut last_replay_probe_at);
+                    runtime.publish_metrics();
+                    continue;
+                }
                 runtime.backoff_until = None;
                 runtime.discharge_durable_replay_anchors();
                 let in_flight = manager.try_in_flight_durable_mrf_anchors();
@@ -3971,6 +4169,17 @@ async fn run_mrf_consumer_with_stop(
                 };
                 counter!("rustfs_heal_mrf_held_absence_probe_total", "result" => result).increment(1);
             }
+            Some(result) = replay_retry_probe.join_next(), if !replay_retry_probe.is_empty() => {
+                complete_mrf_replay_retry(
+                    result,
+                    &mut runtime,
+                    &manager,
+                    &mut replay_retry_attempts,
+                    &mut next_replay_retry,
+                    &mut last_replay_error,
+                )
+                .await;
+            }
             Some(result) = online_drive_probe.join_next(), if !online_drive_probe.is_empty() => {
                 let Ok(counts) = result else {
                     continue;
@@ -3982,6 +4191,9 @@ async fn run_mrf_consumer_with_stop(
                     {
                         recovered_scopes.insert(scope);
                     }
+                }
+                if !runtime.replay_readable && !recovered_scopes.is_empty() {
+                    spawn_mrf_replay_retry_probe(&mut replay_retry_probe, &runtime, &mut last_replay_probe_at);
                 }
                 if runtime.partial_writes.depth() > 0 && !recovered_scopes.is_empty() {
                     let in_flight = manager.try_in_flight_durable_mrf_anchors();
@@ -3998,12 +4210,15 @@ async fn run_mrf_consumer_with_stop(
                 // no longer answers. Run it beside the loop so durable admissions,
                 // which committed writes await, are not queued behind it.
                 if online_drive_probe.is_empty()
-                    && (runtime.partial_writes.depth() > 0 || !observed_online_drives.is_empty())
+                    && (!runtime.replay_readable || runtime.partial_writes.depth() > 0 || !observed_online_drives.is_empty())
                 {
                     let manager = manager.clone();
                     online_drive_probe.spawn(async move { manager.online_drive_counts_by_set().await });
                 }
                 let now = heal_runtime.now_instant();
+                if !runtime.replay_readable && now >= next_replay_retry {
+                    spawn_mrf_replay_retry_probe(&mut replay_retry_probe, &runtime, &mut last_replay_probe_at);
+                }
                 let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
                 let (retirement, held) = runtime.partial_writes.plan_maintenance(
                     runtime.replay_readable && retirement_probe.is_empty(),
@@ -4127,12 +4342,17 @@ async fn finalize_mrf_consumer(
         match runtime.admit_partial_write(submission.intent, submission.source_bucket_incarnation_id) {
             Ok(()) => responses.push(submission.response),
             Err(error) => {
+                counter!("rustfs_heal_mrf_durable_admission_failed_total").increment(1);
                 let _ = submission.response.send(Err(error));
             }
         }
     }
     let needs_flush = runtime.dirty || runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0;
     let persisted = !needs_flush || runtime.flush().await;
+    if !persisted {
+        counter!("rustfs_heal_mrf_durable_admission_failed_total")
+            .increment(u64::try_from(responses.len()).unwrap_or(u64::MAX));
+    }
     for response in responses {
         let _ = response.send(if persisted {
             Ok(())
