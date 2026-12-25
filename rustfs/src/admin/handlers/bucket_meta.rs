@@ -1046,7 +1046,7 @@ fn apply_imported_bucket_config(
     bucket_metadatas: &mut HashMap<String, BucketMetadata>,
     bucket_name: &str,
     conf_name: &str,
-    content: Vec<u8>,
+    mut content: Vec<u8>,
     update_at: OffsetDateTime,
 ) -> Result<bool, String> {
     macro_rules! validated_config {
@@ -1059,6 +1059,15 @@ fn apply_imported_bucket_config(
         }};
     }
 
+    if conf_name == BUCKET_TARGETS_FILE {
+        let mut targets: BucketTargets = serde_json::from_slice(&content).map_err(|error| error.to_string())?;
+        if targets.targets.iter().any(|target| target.replica_repair_endpoint.is_some()) {
+            for target in &mut targets.targets {
+                target.replica_repair_endpoint = None;
+            }
+            content = serde_json::to_vec(&targets).map_err(|error| error.to_string())?;
+        }
+    }
     let store: fn(&mut BucketMetadata, Vec<u8>, OffsetDateTime) = match conf_name {
         BUCKET_NOTIFICATION_CONFIG => validated_config!(
             deserialize::<PersistedNotificationConfiguration>,
@@ -1099,11 +1108,10 @@ fn apply_imported_bucket_config(
                 replication_config_updated_at
             )
         }
-        BUCKET_TARGETS_FILE => validated_config!(
-            serde_json::from_slice::<BucketTargets>,
-            bucket_targets_config_json,
-            bucket_targets_config_updated_at
-        ),
+        BUCKET_TARGETS_FILE => |metadata, payload, updated_at| {
+            metadata.bucket_targets_config_json = payload;
+            metadata.bucket_targets_config_updated_at = updated_at;
+        },
         _ => return Ok(false),
     };
 

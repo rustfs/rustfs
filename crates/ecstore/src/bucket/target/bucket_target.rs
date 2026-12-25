@@ -23,6 +23,7 @@ use std::{
 };
 use time::OffsetDateTime;
 use url::Url;
+use uuid::Uuid;
 
 const REDACTED_CREDENTIAL: &str = "<redacted>";
 const GO_YEAR_ONE_START_UNIX_SECONDS: i64 = -62_135_596_800;
@@ -200,7 +201,37 @@ impl fmt::Display for BucketTargetType {
     }
 }
 
-// Define BucketTarget structure
+/// A management origin independently verified against the target's data listener.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplicaRepairEndpoint {
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<Uuid>,
+}
+
+impl ReplicaRepairEndpoint {
+    /// Validate and normalize an explicitly supplied HTTP(S) origin.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid or non-origin URL.
+    pub fn parse(origin: &str) -> Result<Self> {
+        let (scheme, _) = split_endpoint_scheme(origin);
+        if scheme.is_none() {
+            return Err(Error::other("replica repair management endpoint requires a scheme"));
+        }
+        let url = Url::parse(origin.trim()).map_err(Error::other)?;
+        crate::bucket::remote_s3_client::validate_endpoint_origin(&url).map_err(Error::other)?;
+        if url.port() == Some(0) {
+            return Err(Error::other("replica repair management endpoint requires a valid port"));
+        }
+        Ok(Self {
+            origin: url.origin().ascii_serialization(),
+            deployment_id: None,
+        })
+    }
+}
+
 #[derive(Deserialize, Serialize, Default, Clone)]
 pub struct BucketTarget {
     #[serde(rename = "sourcebucket", default)]
@@ -263,6 +294,9 @@ pub struct BucketTarget {
 
     #[serde(alias = "deploymentID", default)]
     pub deployment_id: String,
+
+    #[serde(rename = "replicaRepairEndpoint", default, skip_serializing_if = "Option::is_none")]
+    pub replica_repair_endpoint: Option<ReplicaRepairEndpoint>,
 
     #[serde(default)]
     pub edge: bool,
@@ -653,6 +687,10 @@ mod tests {
                 max: Duration::from_millis(500),
             },
             deployment_id: "deploy-789".to_string(),
+            replica_repair_endpoint: Some(ReplicaRepairEndpoint {
+                origin: "https://management.example.com".to_owned(),
+                deployment_id: Some(Uuid::from_u128(27)),
+            }),
             edge: true,
             edge_sync_before_expiry: false,
             offline_count: 10,
@@ -663,6 +701,7 @@ mod tests {
 
         // Deserialize from JSON
         let deserialized: BucketTarget = serde_json::from_str(&json).expect("Failed to deserialize from JSON");
+        assert_eq!(original.replica_repair_endpoint, deserialized.replica_repair_endpoint);
 
         // Verify key fields are equal
         assert_eq!(original.source_bucket, deserialized.source_bucket);

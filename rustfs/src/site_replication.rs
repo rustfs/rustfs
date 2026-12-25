@@ -43,6 +43,7 @@ use futures::future::BoxFuture;
 use http::{HeaderMap, Uri};
 use hyper::StatusCode;
 use rustfs_config::{DEFAULT_CONSOLE_ADDRESS, ENV_RUSTFS_CONSOLE_ADDRESS};
+use rustfs_ecstore::api::bucket::target::ReplicaRepairEndpoint;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_iam::store::{MappedPolicy, UserType, sr_wire_user_type};
 use rustfs_iam::sys::SITE_REPLICATOR_SERVICE_ACCOUNT;
@@ -56,7 +57,8 @@ use rustfs_site_replication::host::{
     SiteReplicationIamInfoSnapshot,
 };
 use rustfs_site_replication::target::{
-    SiteBucketTarget, SiteBucketTargetType, SiteBucketTargets, SiteTargetCredentials, SiteTargetLatencyStat,
+    SiteBucketTarget, SiteBucketTargetType, SiteBucketTargets, SiteReplicaRepairEndpoint, SiteTargetCredentials,
+    SiteTargetLatencyStat,
 };
 use rustfs_tls_runtime::{GlobalPublishedOutboundTlsState, TlsGeneration};
 use serde::Serialize;
@@ -747,6 +749,7 @@ fn bucket_target_to_site(target: BucketTarget) -> SiteBucketTarget {
         online,
         latency,
         deployment_id,
+        replica_repair_endpoint,
         edge,
         edge_sync_before_expiry,
         offline_count,
@@ -794,6 +797,10 @@ fn bucket_target_to_site(target: BucketTarget) -> SiteBucketTarget {
             max: latency.max,
         },
         deployment_id,
+        replica_repair_endpoint: replica_repair_endpoint.map(|binding| SiteReplicaRepairEndpoint {
+            origin: binding.origin,
+            deployment_id: binding.deployment_id,
+        }),
         edge,
         edge_sync_before_expiry,
         offline_count,
@@ -826,6 +833,7 @@ fn site_to_bucket_target(target: SiteBucketTarget) -> BucketTarget {
         online,
         latency,
         deployment_id,
+        replica_repair_endpoint,
         edge,
         edge_sync_before_expiry,
         offline_count,
@@ -873,6 +881,10 @@ fn site_to_bucket_target(target: SiteBucketTarget) -> BucketTarget {
             max: latency.max,
         },
         deployment_id,
+        replica_repair_endpoint: replica_repair_endpoint.map(|binding| ReplicaRepairEndpoint {
+            origin: binding.origin,
+            deployment_id: binding.deployment_id,
+        }),
         edge,
         edge_sync_before_expiry,
         offline_count,

@@ -776,6 +776,7 @@ mod tests {
             arn: "arn:replication:target".to_owned(),
             reset_id: String::new(),
             site_peer_deployment_id: String::new(),
+            replica_repair_endpoint: None,
             secure,
             health_check_duration: std::time::Duration::from_secs(5),
             replicate_sync: false,

@@ -459,7 +459,10 @@ fn target(row: &BucketMetadata, target: &BucketTarget) -> Value {
             "bucket": target.target_bucket,
             "region": (!target.region.is_empty()).then_some(&target.region),
         })),
-        "options": {"replicationSync": target.replication_sync},
+        "options": without_nulls(json!({
+            "replicationSync": target.replication_sync,
+            "adminEndpoint": target.replica_repair_endpoint.as_ref().and_then(|endpoint| endpoint.deployment_id.map(|_| &endpoint.origin)),
+        })),
         "state": "UNKNOWN",
         "etag": etag,
     }))

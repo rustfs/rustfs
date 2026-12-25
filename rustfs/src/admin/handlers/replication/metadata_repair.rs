@@ -35,7 +35,8 @@ use crate::storage::storage_api::contract::object::ObjectOperations as _;
 use crate::storage::storage_api::ecstore_object::ReplicaTagRepairCondition;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use matchit::Params;
-use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_ecstore::api::bucket::replication::{REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_GUARDED_DIGEST_HEADER};
+use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
 use rustfs_s3_types::{Body, S3Result, s3_error};
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -65,14 +66,18 @@ fn required_query(uri: &Uri, name: &str) -> S3Result<String> {
 }
 
 fn expected_source_deployment(uri: &Uri) -> S3Result<Option<Uuid>> {
-    match query_values_exact(uri, "sourceDeploymentId").as_slice() {
+    expected_repair_deployment(uri, "sourceDeploymentId")
+}
+
+fn expected_repair_deployment(uri: &Uri, parameter: &str) -> S3Result<Option<Uuid>> {
+    match query_values_exact(uri, parameter).as_slice() {
         [] => Ok(None),
         [value] => Uuid::parse_str(value)
             .ok()
             .filter(|id| !id.is_nil())
             .map(Some)
-            .ok_or_else(|| s3_error!(InvalidRequest, "sourceDeploymentId must be a non-null UUID")),
-        _ => Err(s3_error!(InvalidRequest, "sourceDeploymentId must occur once")),
+            .ok_or_else(|| s3_error!(InvalidRequest, "{parameter} must be a non-null UUID")),
+        _ => Err(s3_error!(InvalidRequest, "{parameter} must occur once")),
     }
 }
 
@@ -104,12 +109,16 @@ async fn authorize_legacy_replica_scope(req: &AdminRequest, action: AdminAction,
 }
 
 fn verify_source_deployment(expected: Uuid, actual: Option<String>) -> S3Result<()> {
+    verify_repair_deployment(expected, actual, "source")
+}
+
+fn verify_repair_deployment(expected: Uuid, actual: Option<String>, side: &str) -> S3Result<()> {
     let id = actual
         .and_then(|value| Uuid::parse_str(&value).ok())
         .filter(|id| !id.is_nil())
-        .ok_or_else(|| s3_error!(ServiceUnavailable, "source deployment ID is unavailable"))?;
+        .ok_or_else(|| s3_error!(ServiceUnavailable, "{side} deployment ID is unavailable"))?;
     if expected != id {
-        return Err(s3_error!(PreconditionFailed, "source deployment ID does not match"));
+        return Err(s3_error!(PreconditionFailed, "{side} deployment ID does not match"));
     }
     Ok(())
 }
@@ -213,7 +222,11 @@ async fn read_repair_body(req: &mut AdminRequest) -> S3Result<bytes::Bytes> {
 }
 
 fn check_signed_evidence(headers: &HeaderMap, body: &[u8]) -> S3Result<()> {
-    let digest_headers = headers.get_all(REPLICA_REPAIR_EVIDENCE_SHA256);
+    check_signed_evidence_with_header(headers, body, REPLICA_REPAIR_EVIDENCE_SHA256)
+}
+
+fn check_signed_evidence_with_header(headers: &HeaderMap, body: &[u8], digest_header: &str) -> S3Result<()> {
+    let digest_headers = headers.get_all(digest_header);
     let mut digest_headers = digest_headers.iter();
     let digest = digest_headers.next().and_then(|value| value.to_str().ok());
     let auth_headers = headers.get_all(http::header::AUTHORIZATION);
@@ -224,8 +237,7 @@ fn check_signed_evidence(headers: &HeaderMap, body: &[u8]) -> S3Result<()> {
         .and_then(rustfs_gateway::sig::SigV4HeaderCoverage::parse);
     if digest_headers.next().is_some()
         || auth_headers.next().is_some()
-        || !authorization
-            .is_some_and(|auth| auth.algorithm() == "AWS4-HMAC-SHA256" && auth.covers_header(REPLICA_REPAIR_EVIDENCE_SHA256))
+        || !authorization.is_some_and(|auth| auth.algorithm() == "AWS4-HMAC-SHA256" && auth.covers_header(digest_header))
         || !rustfs_utils::crypto::hex_sha256(body, |value| Some(value) == digest)
     {
         return Err(s3_error!(AccessDenied, "replica repair evidence requires a signed body digest"));
@@ -260,6 +272,30 @@ fn decode_replica_tag_repair(data: &[u8]) -> S3Result<ReplicaTagRepairRequest> {
     Ok(repair)
 }
 
+async fn confirm_replica_repair_destination(req: &AdminRequest, bucket: &str, expected: Option<Uuid>) -> S3Result<AdminResponse> {
+    let expected = expected.ok_or_else(|| s3_error!(InvalidRequest, "destinationDeploymentId is required"))?;
+    authorize_admin_envelope_with_context_and_scope(
+        req.envelope(),
+        vec![Action::S3Action(S3Action::GetBucketVersioningAction)],
+        AdminResourceScope::bucket(bucket),
+    )
+    .await?;
+    verify_repair_deployment(expected, request_deployment_id(req), "destination")?;
+    let mut headers = HeaderMap::new();
+    let confirmed = HeaderValue::from_str(&expected.to_string()).map_err(|_| s3_error!(InternalError))?;
+    headers.insert(REPLICA_REPAIR_DEPLOYMENT_HEADER, confirmed);
+    Ok(AdminResponse::with_headers(StatusCode::NO_CONTENT, Body::empty(), headers))
+}
+
+fn check_destination_evidence(req: &AdminRequest, body: &[u8], expected: Option<Uuid>) -> S3Result<()> {
+    let header = if expected.is_some() {
+        REPLICA_REPAIR_GUARDED_DIGEST_HEADER
+    } else {
+        REPLICA_REPAIR_EVIDENCE_SHA256
+    };
+    check_signed_evidence_with_header(req.headers(), body, header)
+}
+
 struct ApplyReplicaTags;
 
 #[async_trait::async_trait]
@@ -268,6 +304,10 @@ impl Operation for ApplyReplicaTags {
         let bucket = params
             .get("bucket")
             .ok_or_else(|| s3_error!(InvalidRequest, "bucket is required"))?;
+        let expected = expected_repair_deployment(req.uri(), "destinationDeploymentId")?;
+        if query_value_exact(req.uri(), "verifyDestination").as_deref() == Some("true") {
+            return confirm_replica_repair_destination(&req, bucket, expected).await;
+        }
         let credentials = req
             .credentials()
             .ok_or_else(|| s3_error!(AccessDenied, "signature is required"))?;
@@ -278,7 +318,7 @@ impl Operation for ApplyReplicaTags {
             .cloned()
             .ok_or_else(|| s3_error!(ServiceUnavailable, "server context is unavailable"))?;
         let body = read_repair_body(&mut req).await?;
-        check_signed_evidence(req.headers(), &body)?;
+        check_destination_evidence(&req, &body, expected)?;
         let repair = decode_replica_tag_repair(&body)?;
         crate::storage::storage_api::access_consumer::check_object_args(bucket, &repair.key).map_err(ApiError::from)?;
         let version_id = repair.version_id.to_string();
@@ -297,6 +337,9 @@ impl Operation for ApplyReplicaTags {
         });
         authorize_replica_tag_repair(req.envelope_mut(), &server, bucket, &repair.key, &version_id, requested_tags).await?;
 
+        if let Some(expected) = expected {
+            verify_repair_deployment(expected, request_deployment_id(&req), "destination")?;
+        }
         let store = object_store_from_envelope(req.envelope())
             .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is unavailable"))?;
         reject_veeam_sosapi_mutation(|| Some(store.clone()), bucket, &repair.key).await?;
@@ -327,12 +370,13 @@ impl Operation for ApplyAuditedReplicaMetadata {
         let bucket = params
             .get("bucket")
             .ok_or_else(|| s3_error!(InvalidRequest, "bucket is required"))?;
+        let expected = expected_repair_deployment(req.uri(), "destinationDeploymentId")?;
         let credentials = req
             .credentials()
             .ok_or_else(|| s3_error!(AccessDenied, "signature is required"))?;
         let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
         let body = read_repair_body(&mut req).await?;
-        check_signed_evidence(req.headers(), &body)?;
+        check_destination_evidence(&req, &body, expected)?;
         let evidence = decode_repair_evidence(&body)?;
         let key = &evidence.key;
         crate::storage::storage_api::access_consumer::check_object_args(bucket, key).map_err(ApiError::from)?;
@@ -375,6 +419,9 @@ impl Operation for ApplyAuditedReplicaMetadata {
             }
         }
 
+        if let Some(expected) = expected {
+            verify_repair_deployment(expected, request_deployment_id(&req), "destination")?;
+        }
         let store = object_store_from_envelope(req.envelope())
             .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is unavailable"))?;
         reject_veeam_sosapi_mutation(|| Some(store.clone()), bucket, key).await?;
@@ -482,6 +529,30 @@ mod tests {
         let req = TestRequest::new(Method::POST, "/rustfs/admin/v3/replication/replica-metadata/destination").build();
         let result = ApplyAuditedReplicaMetadata.call(req, params).await;
         assert!(matches!(result, Err(error) if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied));
+    }
+
+    #[test]
+    fn guarded_replica_destination_requires_its_own_signed_digest() {
+        let deployment = Uuid::from_u128(5);
+        let uri: Uri = format!("/?destinationDeploymentId={deployment}")
+            .parse()
+            .expect("destination query");
+        assert_eq!(expected_repair_deployment(&uri, "destinationDeploymentId").unwrap(), Some(deployment));
+        let body = b"exact replica repair evidence";
+        let digest = rustfs_utils::crypto::hex_sha256(body, str::to_owned);
+        let request = TestRequest::new(Method::POST, uri)
+            .header(REPLICA_REPAIR_GUARDED_DIGEST_HEADER, &digest)
+            .header(
+                "authorization",
+                &format!(
+                    "AWS4-HMAC-SHA256 Credential=test/20261207/us-east-1/s3/aws4_request, SignedHeaders=host;{REPLICA_REPAIR_GUARDED_DIGEST_HEADER}, Signature={}",
+                    "0".repeat(64)
+                )
+            )
+            .build();
+        assert!(check_destination_evidence(&request, body, Some(deployment)).is_ok());
+        assert!(check_destination_evidence(&request, body, None).is_err());
+        assert!(check_destination_evidence(&request, b"other evidence", Some(deployment)).is_err());
     }
 
     #[test]

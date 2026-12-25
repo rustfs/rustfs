@@ -20,6 +20,7 @@ use std::fmt::{self, Display};
 use std::str::FromStr;
 use std::time::Duration;
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 const REDACTED_CREDENTIAL: &str = "<redacted>";
 
@@ -79,6 +80,12 @@ impl Display for SiteBucketTargetType {
     }
 }
 
+#[derive(Clone)]
+pub struct SiteReplicaRepairEndpoint {
+    pub origin: String,
+    pub deployment_id: Option<Uuid>,
+}
+
 #[derive(Default, Clone)]
 pub struct SiteBucketTarget {
     pub source_bucket: String,
@@ -105,6 +112,7 @@ pub struct SiteBucketTarget {
     pub online: bool,
     pub latency: SiteTargetLatencyStat,
     pub deployment_id: String,
+    pub replica_repair_endpoint: Option<SiteReplicaRepairEndpoint>,
     pub edge: bool,
     pub edge_sync_before_expiry: bool,
     pub offline_count: u64,

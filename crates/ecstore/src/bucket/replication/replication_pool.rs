@@ -5732,6 +5732,7 @@ mod tests {
             arn: arn.clone(),
             reset_id: String::new(),
             site_peer_deployment_id: String::new(),
+            replica_repair_endpoint: None,
             secure: false,
             health_check_duration: Duration::from_secs(5),
             replicate_sync: false,

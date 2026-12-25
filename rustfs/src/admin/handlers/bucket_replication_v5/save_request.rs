@@ -13,6 +13,7 @@ use crate::admin::storage_api::bucket::{
 };
 use crate::app::bucket_usecase::validate_replication_config_targets;
 use crate::app::storage_api::bucket::replication::validate_replication_config_structure;
+use rustfs_ecstore::api::bucket::target::ReplicaRepairEndpoint;
 use rustfs_gateway_types::dto::StorageClass;
 use rustfs_gateway_types::persistence::{
     PersistedOptionalReplicationStatus, PersistedReplicationAnd, PersistedReplicationDestination, PersistedReplicationFilter,
@@ -305,6 +306,8 @@ struct TargetOptions {
     skip_tls_verify: Option<bool>,
     ca_cert_pem: Option<String>,
     path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admin_endpoint: Option<String>,
 }
 
 impl TargetOptions {
@@ -315,6 +318,7 @@ impl TargetOptions {
             && self.skip_tls_verify.is_none()
             && self.ca_cert_pem.is_none()
             && self.path.is_none()
+            && self.admin_endpoint.is_none()
     }
 
     fn apply(self, target: &mut BucketTarget) -> S3Result<()> {
@@ -338,6 +342,19 @@ impl TargetOptions {
         }
         if let Some(path) = self.path {
             target.path = path;
+        }
+        if let Some(origin) = self.admin_endpoint {
+            target.replica_repair_endpoint = if origin.is_empty() {
+                None
+            } else {
+                let mut binding = ReplicaRepairEndpoint::parse(&origin)
+                    .map_err(|_| s3_error!(InvalidArgument, "adminEndpoint must be an HTTP or HTTPS origin"))?;
+                binding.deployment_id = target
+                    .replica_repair_endpoint
+                    .as_ref()
+                    .and_then(|previous| previous.deployment_id);
+                Some(binding)
+            };
         }
         Ok(())
     }
@@ -403,13 +420,20 @@ impl TargetPatch {
             target.credentials = Some(credentials.validate()?);
         } else {
             let current_origin = current.url().ok().map(|url| url.origin());
+            let admin_origin_changed = target.replica_repair_endpoint.as_ref().is_some_and(|binding| {
+                current
+                    .replica_repair_endpoint
+                    .as_ref()
+                    .is_none_or(|previous| previous.origin != binding.origin)
+            });
             if current_origin.as_ref() != Some(&origin)
+                || admin_origin_changed
                 || current.skip_tls_verify != target.skip_tls_verify
                 || current.ca_cert_pem != target.ca_cert_pem
             {
                 return Err(s3_error!(
                     InvalidArgument,
-                    "provide replacement credentials when changing the target origin or TLS trust settings"
+                    "provide replacement credentials when changing a target origin or its TLS trust settings"
                 ));
             }
         }
@@ -761,6 +785,43 @@ mod tests {
             .unwrap();
         assert_eq!(updated.endpoint, "other.test");
         assert_eq!(updated.credentials.unwrap().access_key, "new-key");
+    }
+
+    #[test]
+    fn target_admin_endpoint_changes_require_credentials_and_keep_the_expected_deployment() {
+        let deployment = Uuid::from_u128(27);
+        let current = BucketTarget {
+            endpoint: "https://s3.example.test".to_owned(),
+            replica_repair_endpoint: Some(ReplicaRepairEndpoint {
+                origin: "https://old-admin.example.test".to_owned(),
+                deployment_id: Some(deployment),
+            }),
+            ..Default::default()
+        };
+        let mut patch = json!({"options":{"adminEndpoint":"https://new-admin.example.test"}});
+        assert!(
+            serde_json::from_value::<TargetPatch>(patch.clone())
+                .unwrap()
+                .prepare(&current)
+                .is_err()
+        );
+        patch["credentials"] = json!({"accessKey":"new-key","secretKey":"new-test-value"});
+        let updated = serde_json::from_value::<TargetPatch>(patch)
+            .unwrap()
+            .prepare(&current)
+            .unwrap();
+        let binding = updated.replica_repair_endpoint.as_ref().unwrap();
+        assert_eq!(binding.origin, "https://new-admin.example.test");
+        assert_eq!(binding.deployment_id, Some(deployment));
+        assert_eq!(updated.url().unwrap().origin().ascii_serialization(), "https://s3.example.test");
+
+        let clear: TargetPatch = serde_json::from_value(json!({"options":{"adminEndpoint":""}})).unwrap();
+        assert_eq!(serde_json::to_value(&clear).unwrap()["options"]["adminEndpoint"], "");
+        assert!(clear.prepare(&current).unwrap().replica_repair_endpoint.is_none());
+
+        let unchanged: TargetPatch = serde_json::from_value(json!({"options":{"replicationSync":true}})).unwrap();
+        let serialized = serde_json::to_value(&unchanged).unwrap();
+        assert!(serialized["options"].get("adminEndpoint").is_none());
     }
 
     #[test]

@@ -543,6 +543,7 @@ impl RemoteTargetRequest {
             // value.
             latency: LatencyStat::default(),
             deployment_id: self.deployment_id,
+            replica_repair_endpoint: None,
             edge: self.edge,
             edge_sync_before_expiry: self.edge_sync_before_expiry,
             offline_count: self.offline_count,
@@ -990,6 +991,7 @@ impl Operation for SetRemoteTargetHandler {
                         target.skip_tls_verify = remote_target.skip_tls_verify;
                         target.ca_cert_pem = remote_target.ca_cert_pem.clone();
                         target.deployment_id = remote_target.deployment_id.clone();
+                        target.replica_repair_endpoint = None;
                     }
                     TargetUpdateOp::Sync => target.replication_sync = remote_target.replication_sync,
                     TargetUpdateOp::Proxy => target.disable_proxy = remote_target.disable_proxy,
@@ -998,7 +1000,12 @@ impl Operation for SetRemoteTargetHandler {
                     // on one fixed interval, the heartbeat does not read it.
                     TargetUpdateOp::HealthCheck => target.health_check_duration = remote_target.health_check_duration,
                     TargetUpdateOp::Bandwidth => target.bandwidth_limit = remote_target.bandwidth_limit,
-                    TargetUpdateOp::Path => target.path = remote_target.path.clone(),
+                    TargetUpdateOp::Path => {
+                        if target.path != remote_target.path {
+                            target.replica_repair_endpoint = None;
+                        }
+                        target.path = remote_target.path.clone();
+                    }
                 }
             }
 

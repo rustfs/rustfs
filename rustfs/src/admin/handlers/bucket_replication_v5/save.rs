@@ -32,11 +32,11 @@ use url::Host;
 pub(in crate::admin::handlers) struct SaveBucketReplicationRuleV5Handler;
 
 impl PreparedSave {
-    async fn validate_target_change(&self, bucket: &str) -> S3Result<()> {
-        let PreparedDestination::Replace { targets, index } = &self.destination else {
+    async fn validate_target_change(&mut self, bucket: &str) -> S3Result<()> {
+        let PreparedDestination::Replace { targets, index } = &mut self.destination else {
             return Ok(());
         };
-        let target = &targets.targets[*index];
+        let target = &mut targets.targets[*index];
         let endpoint = target
             .url()
             .map_err(|_| s3_error!(InvalidArgument, "invalid replication target endpoint"))?;
@@ -50,10 +50,15 @@ impl PreparedSave {
         {
             return Err(s3_error!(InvalidRequest, "a replication target cannot point to the source bucket"));
         }
-        BucketTargetSys::get()
+        let targets = BucketTargetSys::get();
+        targets
             .validate_target(bucket, target)
             .await
-            .map_err(|_| s3_error!(InvalidRequest, "the replication target could not be validated"))
+            .map_err(|_| s3_error!(InvalidRequest, "the replication target could not be validated"))?;
+        targets
+            .bind_replica_repair_endpoint(target)
+            .await
+            .map_err(|_| s3_error!(InvalidRequest, "the replication target management endpoint could not be verified"))
     }
 }
 
@@ -151,7 +156,7 @@ async fn save_rule(
         }
     }
 
-    let plan = match input.prepare(row) {
+    let mut plan = match input.prepare(row) {
         Ok(plan) => plan,
         Err(error)
             if prior.is_some()

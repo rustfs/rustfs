@@ -74,7 +74,8 @@ pub(crate) use replication_filemeta_boundary::{
 };
 pub(crate) use replication_lifecycle_bridge::ReplicationLifecycleBridge;
 pub use replication_metadata_repair::{
-    REPLICA_TAG_REPAIR_PATH, ReplicaMetadataReport, ReplicaTagRepairRequest, inspect_legacy_replica_metadata,
+    REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_GUARDED_DIGEST_HEADER, REPLICA_TAG_REPAIR_PATH, ReplicaMetadataReport,
+    ReplicaTagRepairRequest, inspect_legacy_replica_metadata,
 };
 pub(crate) use replication_migration_bridge::ReplicationMigrationBridge;
 pub use replication_object_bridge::ReplicationObjectBridge;

@@ -3436,7 +3436,7 @@
         "properties": {
           "source": {"type": "object", "additionalProperties": false, "required": ["provider", "endpoint", "bucket"], "properties": {"provider": {"const": "S3"}, "endpoint": {"type": "string", "format": "uri"}, "bucket": {"type": "string"}, "region": {"type": "string"}}},
           "credentials": {"type": "object", "writeOnly": true, "additionalProperties": false, "required": ["accessKey", "secretKey"], "properties": {"accessKey": {"type": "string"}, "secretKey": {"type": "string"}, "sessionToken": {"type": "string"}, "expiration": {"type": "string", "format": "date-time"}}},
-          "options": {"type": "object", "additionalProperties": false, "properties": {"replicationSync": {"type": "boolean"}, "bandwidthLimit": {"type": "integer", "format": "int64", "minimum": 0}, "disableProxy": {"type": "boolean"}, "skipTlsVerify": {"type": "boolean"}, "caCertPem": {"type": "string"}, "path": {"type": "string"}}}
+          "options": {"type": "object", "additionalProperties": false, "properties": {"replicationSync": {"type": "boolean"}, "bandwidthLimit": {"type": "integer", "format": "int64", "minimum": 0}, "disableProxy": {"type": "boolean"}, "skipTlsVerify": {"type": "boolean"}, "caCertPem": {"type": "string"}, "path": {"type": "string"}, "adminEndpoint": {"type": "string", "description": "Optional HTTP(S) origin for replica metadata repair. Empty clears the binding."}}}
         }
       },
       "RemoveBucketReplicationRuleRequest": {
@@ -3474,7 +3474,7 @@
       "BucketReplicationTarget": {
         "type": "object",
         "required": ["name", "arn", "source", "state", "etag"],
-        "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {"replicationSync": {"type": "boolean"}}}}
+        "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {"replicationSync": {"type": "boolean"}, "adminEndpoint": {"type": "string", "format": "uri"}}}}
       },
       "ListReplicationTargetsResponse": {
         "type": "object",

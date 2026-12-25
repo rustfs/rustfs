@@ -10198,6 +10198,7 @@ mod tests {
             arn: format!("arn:rustfs:replication:us-east-1:target:{}", Uuid::new_v4()),
             reset_id: String::new(),
             site_peer_deployment_id: String::new(),
+            replica_repair_endpoint: None,
             secure: false,
             health_check_duration: std::time::Duration::from_secs(5),
             replicate_sync: false,
