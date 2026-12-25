@@ -1,5 +1,10 @@
 {{- if and .Values.ingress.enabled (eq .Values.ingress.className "contour") }}
+{{- $seen := dict }}
 {{- range $index, $host := include "rustfs.ingressHosts" . | fromJsonArray }}
+{{- if hasKey $seen $host.host }}
+{{- fail (printf "Contour host %s must only be declared once" $host.host) }}
+{{- end }}
+{{- $_ := set $seen $host.host true }}
 {{- if $index }}
 ---
 {{- end }}
@@ -18,7 +23,11 @@ spec:
     fqdn: {{ $host.host | quote }}
     {{- if $.Values.ingress.tls.enabled }}
     tls:
+      {{- if $.Values.ingress.tls.existingSecret.enabled }}
+      secretName: {{ required "ingress.tls.existingSecret.name must be set when ingress.tls.existingSecret.enabled is true" $.Values.ingress.tls.existingSecret.name | quote }}
+      {{- else }}
       secretName: {{ include "rustfs.fullname" $ }}-tls
+      {{- end }}
     {{- end }}
   routes:
     {{- range $host.paths }}

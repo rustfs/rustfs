@@ -1,5 +1,5 @@
 {{- $hosts := include "rustfs.ingressHosts" . | fromJsonArray }}
-{{- if and .Values.ingress.enabled $hosts -}}
+{{- if and .Values.ingress.enabled $hosts (ne .Values.ingress.className "contour") -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

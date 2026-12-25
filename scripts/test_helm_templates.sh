@@ -1188,16 +1188,44 @@ fi
 yq eval -e 'select(.kind == "HTTPRoute" and .metadata.name == "rustfs-redirect") |
   (.spec.hostnames | length) == 1 and .spec.hostnames[0] == "s3.example.test"' - <<<"$local_gateway" >/dev/null
 
-trusted_proxy=$(render_chart --set service.console.publishViaProxy=true --set ingress.className=contour \
-  --set gatewayApi.enabled=true --set gatewayApi.listeners.tls.enabled=true)
+trusted_ingress=$(render_chart --set service.console.publishViaProxy=true --set ingress.className=nginx)
 yq eval -e 'select(.kind == "Ingress") |
-  .spec.rules[0].http.paths[0].backend.service.name == "rustfs-management"' - <<<"$trusted_proxy" >/dev/null
+  .spec.rules[0].http.paths[0].backend.service.name == "rustfs-management"' - <<<"$trusted_ingress" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPProxy")] | length == 0' - <<<"$trusted_ingress" >/dev/null
+
+trusted_contour=$(render_chart --set service.console.publishViaProxy=true --set ingress.className=contour \
+  --set service.console.port=19001 --set service.endpoint.port=19000 \
+  --set ingress.tls.enabled=true --set ingress.tls.existingSecret.enabled=true \
+  --set ingress.tls.existingSecret.name=rustfs-ingress-cert)
+yq eval-all -e '[select(.kind == "Ingress")] | length == 0' - <<<"$trusted_contour" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPProxy")] | length == 2' - <<<"$trusted_contour" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPProxy") | .metadata.name] | unique | length == 2' - <<<"$trusted_contour" >/dev/null
+yq eval-all -e '[.. | select(tag == "!!map") | keys | select(length != (unique | length))] |
+  length == 0' - <<<"$trusted_contour" >/dev/null
 yq eval -e 'select(.kind == "HTTPProxy" and .spec.virtualhost.fqdn == "console.rustfs.com") |
-  .spec.routes[0].services[0].name == "rustfs-management"' - <<<"$trusted_proxy" >/dev/null
+  .spec.routes[0].services[0].name == "rustfs-management" and .spec.routes[0].services[0].port == 19001 and
+  .spec.virtualhost.tls.secretName == "rustfs-ingress-cert"' - <<<"$trusted_contour" >/dev/null
 yq eval -e 'select(.kind == "HTTPProxy" and .spec.virtualhost.fqdn == "endpoint.rustfs.com") |
-  .spec.routes[0].services[0].name == "rustfs-svc"' - <<<"$trusted_proxy" >/dev/null
+  .spec.routes[0].services[0].name == "rustfs-svc" and .spec.routes[0].services[0].port == 19000 and
+  .spec.virtualhost.tls.secretName == "rustfs-ingress-cert"' - <<<"$trusted_contour" >/dev/null
+
+private_contour=$(render_chart --set ingress.className=contour)
+yq eval-all -e '[select(.kind == "HTTPProxy")] | length == 1' - <<<"$private_contour" >/dev/null
+yq eval -e 'select(.kind == "HTTPProxy" and .spec.virtualhost.fqdn == "endpoint.rustfs.com") |
+  .spec.routes[0].services[0].name == "rustfs-svc"' - <<<"$private_contour" >/dev/null
+disabled_contour=$(render_chart --set ingress.className=contour --set ingress.enabled=false)
+yq eval-all -e '[select(.kind == "Ingress" or .kind == "HTTPProxy")] | length == 0' - <<<"$disabled_contour" >/dev/null
+if duplicate_contour=$(render_chart --set ingress.className=contour --set service.console.publishViaProxy=true \
+  --set-json 'ingress.hosts=[{"host":"shared.example.test","paths":[{"path":"/s3","servicePort":"endpoint"}]},{"host":"shared.example.test","paths":[{"path":"/console","servicePort":"console"}]}]' 2>&1) ||
+  [[ "$duplicate_contour" != *"Contour host shared.example.test must only be declared once"* ]]; then
+  echo "Contour must reject duplicate host declarations" >&2
+  exit 1
+fi
+
+trusted_gateway=$(render_chart --set service.console.publishViaProxy=true --set ingress.enabled=false \
+  --set gatewayApi.enabled=true --set gatewayApi.listeners.tls.enabled=true)
 yq eval -e 'select(.kind == "TLSRoute") |
-  .spec.rules[0].backendRefs[0].name == "rustfs-management"' - <<<"$trusted_proxy" >/dev/null
+  .spec.rules[0].backendRefs[0].name == "rustfs-management"' - <<<"$trusted_gateway" >/dev/null
 
 distributed_management=$(helm template rustfs "$CHART_DIR" --set secret.allowInsecureDefaults=true)
 yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-headless") |
