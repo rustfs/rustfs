@@ -27,7 +27,7 @@
 //! digest does not match. Raw `xl.meta`, object contents, drive paths,
 //! endpoints, user metadata, and encryption keys are never archive entries.
 
-use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_scope};
+use crate::admin::auth::{AdminResourceScope, authenticate_envelope_credentials, validate_admin_request_with_bucket_object};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::storage_api::access::spawn_traced;
@@ -565,9 +565,10 @@ fn inspect_archive_gate_actions() -> Vec<Action> {
 #[async_trait::async_trait]
 impl Operation for InspectArchiveHandler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        if req.credentials().is_none() {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(AccessDenied, "Signature is required"));
-        }
+        };
+        let (cred, owner) = authenticate_envelope_credentials(input_cred).await?;
 
         let body = req
             .take_body()
@@ -576,13 +577,17 @@ impl Operation for InspectArchiveHandler {
             .map_err(|_| s3_error!(InvalidRequest, "failed to read inspect archive request"))?;
         let request: InspectArchiveRequest =
             serde_json::from_slice(&body).map_err(|_| s3_error!(InvalidRequest, "inspect archive request must be valid JSON"))?;
-        request.validate()?;
-        authorize_admin_envelope_with_scope(
-            req.envelope(),
+        validate_admin_request_with_bucket_object(
+            req.headers(),
+            &cred,
+            owner,
+            false,
             inspect_archive_gate_actions(),
+            req.envelope(),
             AdminResourceScope::bucket_object(&request.bucket, &request.object),
         )
         .await?;
+        request.validate()?;
         let public_key = parse_public_key(&request.public_key_pem)?;
         let deadline = tokio::time::Instant::now() + INSPECT_ARCHIVE_MAX_DURATION;
         let artifacts = collect_drive_artifacts(&request.bucket, &request.object, deadline).await?;
@@ -996,10 +1001,21 @@ mod tests {
         assert_eq!(error.message(), Some("Signature is required"));
     }
 
-    /// The handler authorizes through the shared admin gate with the parsed target
-    /// scope and still derives its action vector from `inspect_archive_gate_actions()`.
+    /// The handler authenticates credentials before reading the bounded body,
+    /// authorizes through the shared admin gate scoped to the parsed bucket/object,
+    /// and derives its action vector from `inspect_archive_gate_actions()`
+    /// (rustfs/backlog#1829, GHSA-6277-8w5w-jjmv, GHSA-cq6h-74cc-3235).
     #[test]
     fn ghsa_6277_inspect_archive_handler_scopes_gate_to_target() {
+        assert_inspect_archive_handler_scoped_gate();
+    }
+
+    #[test]
+    fn ghsa_cq6h_inspect_archive_handler_scopes_gate_to_requested_bucket_and_object() {
+        assert_inspect_archive_handler_scoped_gate();
+    }
+
+    fn assert_inspect_archive_handler_scoped_gate() {
         let production = include_str!("inspect_archive.rs")
             .split("\n#[cfg(test)]\n")
             .next()
@@ -1010,7 +1026,12 @@ mod tests {
             .1;
 
         assert_eq!(
-            block.matches("authorize_admin_envelope_with_scope(").count(),
+            block.matches("authenticate_envelope_credentials(").count(),
+            1,
+            "InspectArchiveHandler must authenticate credentials before reading the body"
+        );
+        assert_eq!(
+            block.matches("validate_admin_request_with_bucket_object(").count(),
             1,
             "InspectArchiveHandler must use exactly one scoped shared gate"
         );
@@ -1028,10 +1049,10 @@ mod tests {
         );
         assert!(
             block.contains("AdminResourceScope::bucket_object(&request.bucket, &request.object)"),
-            "InspectArchiveHandler must authorize the parsed bucket and object"
+            "InspectArchiveHandler must scope InspectDataAction to the requested bucket and object"
         );
         assert!(
-            block.find("authorize_admin_envelope_with_scope(") < block.find("collect_drive_artifacts("),
+            block.find("validate_admin_request_with_bucket_object(") < block.find("collect_drive_artifacts("),
             "InspectArchiveHandler must authorize before reading drive artifacts"
         );
         assert_eq!(

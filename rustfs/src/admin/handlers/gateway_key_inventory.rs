@@ -500,6 +500,17 @@ mod tests {
         assert!(production.contains("AdminResourceScope::bucket_object(&bucket, &object.name)"));
         assert!(!production.contains("authorize_admin_envelope("));
     }
+
+    #[test]
+    fn ghsa_cq6h_gateway_key_inventory_scopes_inspect_data_to_bucket() {
+        let production = include_str!("gateway_key_inventory.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("validate_admin_request_with_bucket_object("));
+        assert!(production.contains("AdminResourceScope::bucket(&bucket)"));
+        assert!(production.contains("AdminResourceScope::bucket(bucket)"));
+    }
 }
 
 #[cfg(all(test, not(feature = "license")))]

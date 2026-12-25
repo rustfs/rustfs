@@ -223,6 +223,16 @@ mod tests {
         assert!(production.contains("AdminResourceScope::bucket_object(bucket, prefix)"));
         assert!(production.contains("AdminResourceScope::bucket(bucket)"));
     }
+
+    #[test]
+    fn ghsa_cq6h_integrity_handlers_scope_actions_to_the_request_bucket() {
+        let production = include_str!("integrity.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("authorize_admin_envelope_with_scope("));
+        assert!(production.contains("AdminResourceScope::bucket(bucket)"));
+    }
 }
 
 #[cfg(test)]

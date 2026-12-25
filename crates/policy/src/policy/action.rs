@@ -760,6 +760,23 @@ impl AdminAction {
                     | AdminAction::SetBucketTargetAction
                     | AdminAction::GetBucketTargetAction
                     | AdminAction::InspectDataAction
+                    | AdminAction::SetBucketOnDemandMigrationAction
+                    | AdminAction::GetBucketOnDemandMigrationAction
+                    | AdminAction::ReplicationDiff
+                    | AdminAction::RepairReplicationMetadata
+                    | AdminAction::GetReplicationMetricsAction
+                    | AdminAction::ImportBucketMetadataAction
+                    | AdminAction::ExportBucketMetadataAction
+                    | AdminAction::RecoverOrphanedBucketAction
+                    | AdminAction::ConfigUpdateAdminAction
+                    | AdminAction::DescribeBatchJobAction
+                    | AdminAction::StartBatchJobAction
+                    | AdminAction::CancelBatchJobAction
+                    | AdminAction::ListBatchJobsAction
+                    | AdminAction::ForceUnlockAdminAction
+                    | AdminAction::HealAdminAction
+                    | AdminAction::SetTierAction
+                    | AdminAction::ListTierAction
             )
     }
 

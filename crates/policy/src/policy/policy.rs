@@ -2837,7 +2837,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_bucket_and_object_scoped_admin_actions_enforce_resource_bounds() -> Result<()> {
+    async fn ghsa_cq6h_bucket_scoped_admin_actions_enforce_resource_bounds() -> Result<()> {
         use crate::policy::action::{Action, AdminAction};
 
         let conditions = HashMap::new();
@@ -2848,6 +2848,23 @@ mod test {
             ("admin:SetBucketQuota", AdminAction::SetBucketQuotaAdminAction),
             ("admin:GetBucketTarget", AdminAction::GetBucketTargetAction),
             ("admin:SetBucketTarget", AdminAction::SetBucketTargetAction),
+            ("admin:SetBucketOnDemandMigration", AdminAction::SetBucketOnDemandMigrationAction),
+            ("admin:GetBucketOnDemandMigration", AdminAction::GetBucketOnDemandMigrationAction),
+            ("admin:ReplicationDiff", AdminAction::ReplicationDiff),
+            ("admin:RepairReplicationMetadata", AdminAction::RepairReplicationMetadata),
+            ("admin:GetReplicationMetrics", AdminAction::GetReplicationMetricsAction),
+            ("admin:ImportBucketMetadata", AdminAction::ImportBucketMetadataAction),
+            ("admin:ExportBucketMetadata", AdminAction::ExportBucketMetadataAction),
+            ("admin:RecoverOrphanedBucket", AdminAction::RecoverOrphanedBucketAction),
+            ("admin:ConfigUpdate", AdminAction::ConfigUpdateAdminAction),
+            ("admin:DescribeBatchJob", AdminAction::DescribeBatchJobAction),
+            ("admin:StartBatchJob", AdminAction::StartBatchJobAction),
+            ("admin:CancelBatchJob", AdminAction::CancelBatchJobAction),
+            ("admin:ListBatchJobs", AdminAction::ListBatchJobsAction),
+            ("admin:ForceUnlock", AdminAction::ForceUnlockAdminAction),
+            ("admin:Heal", AdminAction::HealAdminAction),
+            ("admin:SetTier", AdminAction::SetTierAction),
+            ("admin:ListTier", AdminAction::ListTierAction),
         ] {
             let scoped_doc = format!(
                 r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["arn:aws:s3:::allowed-bucket"]}}]}}"#
@@ -2880,15 +2897,178 @@ mod test {
                 );
             }
 
+            let denied_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["*"]}},{{"Effect":"Deny","Action":["{action_name}"],"Resource":["arn:aws:s3:::victim-bucket/*"]}}]}}"#
+            );
+            let denied_policy = Policy::parse_config(denied_doc.as_bytes())?;
+            assert!(
+                denied_policy.is_allowed(&allowed_args).await,
+                "{action_name} broad allow must keep allowed-bucket"
+            );
+            let victim = Args {
+                bucket: "victim-bucket",
+                object: "secret",
+                ..allowed_args
+            };
+            assert!(
+                !denied_policy.is_allowed(&victim).await,
+                "{action_name} must honor a Deny on the victim bucket ARN"
+            );
+            let victim_bucket = Args {
+                bucket: "victim-bucket",
+                object: "",
+                ..allowed_args
+            };
+            assert!(
+                !denied_policy.is_allowed(&victim_bucket).await,
+                "{action_name} must honor a bucket wildcard Deny for a bucket-scoped request"
+            );
+
+            let scoped_wildcard_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["arn:aws:s3:::allowed-bucket/*"]}}]}}"#
+            );
+            let scoped_wildcard = Policy::parse_config(scoped_wildcard_doc.as_bytes())?;
+            assert!(
+                scoped_wildcard.is_allowed(&allowed_args).await,
+                "{action_name} bucket wildcard Resource must allow the bucket-scoped request"
+            );
+            let other = Args {
+                bucket: "other-bucket",
+                ..allowed_args
+            };
+            assert!(
+                !scoped_wildcard.is_allowed(&other).await,
+                "{action_name} bucket wildcard Resource must deny another bucket"
+            );
+
+            let not_resource_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"NotResource":["arn:aws:s3:::victim-bucket/*"]}}]}}"#
+            );
+            let not_resource = Policy::parse_config(not_resource_doc.as_bytes())?;
+            assert!(
+                not_resource.is_allowed(&allowed_args).await,
+                "{action_name} NotResource grant must keep allowed-bucket"
+            );
+            assert!(
+                !not_resource.is_allowed(&victim).await,
+                "{action_name} must exclude a victim bucket named in NotResource"
+            );
+            assert!(
+                !not_resource.is_allowed(&victim_bucket).await,
+                "{action_name} bucket wildcard NotResource must exclude the victim bucket"
+            );
+
+            // Bare-bucket Deny (`arn:aws:s3:::victim-bucket`) and bare-bucket
+            // NotResource must also block/exclude both bucket-only and
+            // object/prefix-scoped admin requests on `victim-bucket`.
+            let bare_denied_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["*"]}},{{"Effect":"Deny","Action":["{action_name}"],"Resource":["arn:aws:s3:::victim-bucket"]}}]}}"#
+            );
+            let bare_denied = Policy::parse_config(bare_denied_doc.as_bytes())?;
+            assert!(
+                bare_denied.is_allowed(&allowed_args).await,
+                "{action_name} bare-bucket Deny must keep allowed-bucket"
+            );
+            assert!(
+                !bare_denied.is_allowed(&victim_bucket).await,
+                "{action_name} bare-bucket Deny must block bucket-scoped request"
+            );
+            assert!(
+                !bare_denied.is_allowed(&victim).await,
+                "{action_name} bare-bucket Deny must block object/prefix-scoped request"
+            );
+
+            let bare_not_resource_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"NotResource":["arn:aws:s3:::victim-bucket"]}}]}}"#
+            );
+            let bare_not_resource = Policy::parse_config(bare_not_resource_doc.as_bytes())?;
+            assert!(
+                bare_not_resource.is_allowed(&allowed_args).await,
+                "{action_name} bare-bucket NotResource must keep allowed-bucket"
+            );
+            assert!(
+                !bare_not_resource.is_allowed(&victim_bucket).await,
+                "{action_name} bare-bucket NotResource must exclude victim-bucket"
+            );
+            assert!(
+                !bare_not_resource.is_allowed(&victim).await,
+                "{action_name} bare-bucket NotResource must exclude objects/prefixes in victim-bucket"
+            );
+
+            // Red-Team path-cleaning escape attempts (`../allowed-bucket/secret`, `a/..`, `.`)
+            // must never cross into `allowed-bucket` or evade a `victim-bucket` Deny / NotResource.
+            let deny_except_allowed_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["*"]}},{{"Effect":"Deny","Action":["{action_name}"],"NotResource":["arn:aws:s3:::allowed-bucket/*"]}}]}}"#
+            );
+            let deny_except_allowed = Policy::parse_config(deny_except_allowed_doc.as_bytes())?;
+            for traversal_object in ["../allowed-bucket/secret", "sub/../../allowed-bucket/secret", "a/..", "."] {
+                let escaped = Args {
+                    bucket: "victim-bucket",
+                    object: traversal_object,
+                    ..allowed_args
+                };
+                assert!(
+                    !scoped_wildcard.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not match allowed-bucket/*"
+                );
+                assert!(
+                    !denied_policy.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not evade victim-bucket/* Deny"
+                );
+                assert!(
+                    !bare_denied.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not evade victim-bucket Deny"
+                );
+                assert!(
+                    !not_resource.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not evade victim-bucket/* NotResource"
+                );
+                assert!(
+                    !deny_except_allowed.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not jump into NotResource exemption"
+                );
+            }
+
+            // Built-in `consoleAdmin` plus `Resource: ["arn:aws:s3:::*"]` and `Resource: ["*"]`
+            // must keep authorizing global (`bucket == ""`) and scoped admin calls.
+            let console_admin = &crate::policy::default::DEFAULT_POLICIES
+                .iter()
+                .find(|(name, _)| *name == "consoleAdmin")
+                .expect("built-in consoleAdmin policy")
+                .1;
+            let s3_wildcard_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["arn:aws:s3:::*"]}}]}}"#
+            );
+            let s3_wildcard = Policy::parse_config(s3_wildcard_doc.as_bytes())?;
+            let star_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["*"]}}]}}"#
+            );
+            let star = Policy::parse_config(star_doc.as_bytes())?;
             let unscoped_doc =
                 format!(r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"]}}]}}"#);
             let unscoped = Policy::parse_config(unscoped_doc.as_bytes())?;
-            for bucket in ["allowed-bucket", "other-bucket", ""] {
-                let args = Args { bucket, ..allowed_args };
-                assert!(
-                    unscoped.is_allowed(&args).await,
-                    "resource-less {action_name} statement must keep authorizing `{bucket}`"
-                );
+            for (bucket, object) in [
+                ("allowed-bucket", ""),
+                ("allowed-bucket", "key"),
+                ("other-bucket", ""),
+                ("", ""),
+            ] {
+                let args = Args {
+                    bucket,
+                    object,
+                    ..allowed_args
+                };
+                for (label, policy) in [
+                    ("consoleAdmin", console_admin),
+                    ("arn:aws:s3:::*", &s3_wildcard),
+                    ("*", &star),
+                    ("resource-less", &unscoped),
+                ] {
+                    assert!(
+                        policy.is_allowed(&args).await,
+                        "{label} {action_name} must keep authorizing `{bucket}/{object}`"
+                    );
+                }
             }
         }
 
