@@ -988,6 +988,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/site-replication/admin-endpoint",
+        SITE_REPLICATION_ADD,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
         HttpMethod::Put,
         "/rustfs/admin/v3/site-replication/admin-endpoint",
         SITE_REPLICATION_ADD,

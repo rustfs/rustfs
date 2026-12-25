@@ -528,6 +528,11 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
     for (method, path, operation) in [
         (Method::PUT, "/v3/site-replication/add", AdminOperation(&SiteReplicationAddHandler {})),
         (
+            Method::GET,
+            "/v3/site-replication/admin-endpoint",
+            AdminOperation(&admin_endpoint::GetSiteAdminEndpointHandler),
+        ),
+        (
             Method::PUT,
             "/v3/site-replication/admin-endpoint",
             AdminOperation(&admin_endpoint::SiteAdminEndpointHandler),

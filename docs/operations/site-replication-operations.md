@@ -29,6 +29,8 @@ The JSON request takes `dataEndpoint`, `adminEndpoint`, `accessKey`, `secretKey`
 
 Registration succeeds when signed requests to both origins confirm the same deployment UUID. Use revision `0` for the first registration and the last returned revision for replacement. The response returns `deploymentId` and `revision`. Confirm the ID against your deployment inventory before moving on to the next site.
 
+To read the current revision, send a signed `GET /rustfs/admin/v3/site-replication/admin-endpoint?deploymentId=<uuid>` with the same permission. The response includes `deploymentId`, `dataEndpoint`, `adminEndpoint`, and `revision`. A missing registration returns HTTP 404 with `NoSuchKey`.
+
 For a management address change, register the replacement on each participating site with the same data origin and current revision. Before disabling the shared listener, verify both directions and confirm the original S3 origins in the topology. Only administration and guarded replica repair use the registered management transport.
 
 ## Routine checks

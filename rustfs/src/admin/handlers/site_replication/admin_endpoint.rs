@@ -17,6 +17,7 @@ use super::{
     SRInfo, StatusCode, current_deployment_id, current_region, owned_json_response, read_site_replication_json,
     reject_site_replicator_on_public_admin, s3_error, site_replication_client_for, validate_site_replication_admin_request,
 };
+use crate::admin::handlers::pagination_v5::parse_query;
 use crate::site_replication::HOST;
 use rustfs_site_replication::admin_endpoint::{
     EXPECTED_DEPLOYMENT_ID, SOURCE_DEPLOYMENT_ID, SiteAdminEndpoint, find_site_admin_endpoint, load_site_admin_endpoint,
@@ -42,6 +43,46 @@ struct RegisterAdminEndpoint {
 }
 
 pub(super) struct SiteAdminEndpointHandler;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AdminEndpointQuery {
+    deployment_id: Uuid,
+}
+
+pub(super) struct GetSiteAdminEndpointHandler;
+
+#[async_trait::async_trait]
+impl Operation for GetSiteAdminEndpointHandler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let credential = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
+        reject_site_replicator_on_public_admin(&credential)?;
+        let deployment_id = registration_deployment_id(req.uri().query())?;
+        let binding = load_site_admin_endpoint(&HOST, deployment_id)
+            .await?
+            .ok_or_else(|| s3_error!(NoSuchKey, "site replication management registration not found"))?;
+        owned_json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "deploymentId": binding.deployment_id(),
+                "dataEndpoint": binding.data_origin(),
+                "adminEndpoint": binding.admin_origin(),
+                "revision": binding.revision(),
+            }),
+        )
+    }
+}
+
+fn registration_deployment_id(query: Option<&str>) -> S3Result<Uuid> {
+    let AdminEndpointQuery { deployment_id } = parse_query(query)?;
+    if deployment_id.is_nil() {
+        return Err(s3_error!(
+            InvalidArgument,
+            "site replication registration requires a non-null deployment ID"
+        ));
+    }
+    Ok(deployment_id)
+}
 
 #[async_trait::async_trait]
 impl Operation for SiteAdminEndpointHandler {
@@ -220,6 +261,24 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn registration_lookup_requires_one_valid_deployment_id(hi: u64, lo: u64) {
+            let deployment_id = Uuid::from_u64_pair(hi, lo);
+            prop_assume!(!deployment_id.is_nil());
+            let query = format!("deploymentId={deployment_id}");
+            prop_assert_eq!(registration_deployment_id(Some(&query)).ok(), Some(deployment_id));
+            for bad in [
+                format!("{query}&{query}"),
+                format!("{query}&extra=value"),
+                "deploymentId=%FF".into(),
+                format!("deploymentId={}", Uuid::nil()),
+                String::new(),
+            ] {
+                let error = registration_deployment_id(Some(&bad)).expect_err("invalid selector");
+                prop_assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+            }
+        }
+
         #[test]
         fn registration_rejects_unknown_fields(field in "invalid[A-Z]{1,10}") {
             let mut input = serde_json::json!({

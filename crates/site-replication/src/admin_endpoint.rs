@@ -45,6 +45,11 @@ impl SiteAdminEndpoint {
         &self.data_origin
     }
 
+    /// The canonical management origin proven at registration.
+    pub fn admin_origin(&self) -> &str {
+        &self.admin_origin
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision.get()
     }
