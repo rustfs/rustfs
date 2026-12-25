@@ -467,31 +467,132 @@ struct ListingMetadataRead {
 enum ListingMetadataItem {
     /// Object metadata was read.
     Object(ListingMetadataRead),
-    /// The entry has no object metadata and is a directory. A recursive walk
-    /// that asked for the plain-directory prefetch gets the directory entries,
-    /// read in the same blocking call as the failed metadata probe, so the
-    /// descending frame does not open and enumerate the directory again.
-    PlainDirectory {
-        entries: Vec<String>,
-        complete: bool,
-        /// Object metadata of this plain directory's own children, read in the
-        /// same blocking call when the listing is complete and tiny. The walker
-        /// consumes these instead of dispatching another metadata batch for each
-        /// child (e.g. the single `content` directory of a small-object layout).
-        children: Vec<(String, ListingMetadataRead)>,
-    },
+    /// The entry has no object metadata: it is a plain directory whose listing
+    /// a fused probe read in the same blocking call as the failed metadata
+    /// probe, so the descending frame does not enumerate the directory again.
+    PlainDirectory(PrefetchedPlainDir),
     /// The metadata read failed.
     Failed(ReadAllError),
 }
 
-/// Entries a recursive walk reads, in the probe's own blocking call, to prove a
-/// directory without object metadata is empty or to hand its complete listing
-/// to the descending frame. Larger directories are read by that frame instead.
-const PLAIN_DIR_PREFETCH_LIMIT: usize = 64;
+impl ListingMetadataItem {
+    /// Bytes of an object item's metadata, for test assertions.
+    #[cfg(test)]
+    fn object_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Object(read) => Some(&read.bytes),
+            Self::PlainDirectory(_) | Self::Failed(_) => None,
+        }
+    }
 
-/// A complete plain-directory listing with at most this many entries also has
-/// its children's object metadata read in the probe's blocking call.
-const PLAIN_DIR_CHILD_PREFETCH_LIMIT: usize = 4;
+    /// Whether a consumer that received this item must stop using the rest of
+    /// its batch. Reading continues past a plain directory: the following
+    /// names are read next and their results buffered for the walker, which
+    /// descends into each directory in order.
+    fn ends_batch(&self) -> bool {
+        match self {
+            Self::Object(read) => read.has_namespace_child_candidate,
+            Self::PlainDirectory(_) => false,
+            Self::Failed(_) => true,
+        }
+    }
+}
+
+/// Object metadata read while probing the children of a plain directory.
+struct PrefetchedChild {
+    /// The child's object name relative to the bucket.
+    object_name: String,
+    read: ListingMetadataRead,
+}
+
+/// A plain directory listed by a fused metadata probe, with metadata already
+/// read for its tiny children.
+struct PrefetchedPlainDir {
+    /// Directory entries as `read_dir_entries_with_walk_stall` encodes them:
+    /// subdirectories end with `/`.
+    entries: Vec<String>,
+    /// Whether `entries` is the whole listing rather than a truncated probe.
+    complete: bool,
+    /// Empty unless the listing is complete and small (see [`PlainDirPrefetch`]).
+    children: Vec<PrefetchedChild>,
+}
+
+impl PrefetchedPlainDir {
+    /// Whether the probe read the whole listing. A truncated listing only
+    /// proves the directory has entries.
+    fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Bytes this listing holds; charged to the batch's byte budget.
+    fn buffered_bytes(&self) -> usize {
+        self.entries.iter().map(String::len).sum::<usize>()
+            + self
+                .children
+                .iter()
+                .map(|child| child.object_name.len() + child.read.bytes.len())
+                .sum::<usize>()
+    }
+}
+
+/// Bounded prefetch a recursive walk asks its blocking metadata probe to do
+/// when an entry turns out to be a plain directory (no `xl.meta`). Without it,
+/// a small-object layout reads each object's parent directory three times: the
+/// failed metadata probe, an emptiness check, and the descent's listing.
+#[derive(Clone, Copy, Debug)]
+struct PlainDirPrefetch {
+    /// Most entries read while probing. Fewer entries than this is the whole
+    /// listing; reaching the limit proves only that the directory is not empty.
+    max_entries: usize,
+    /// A complete listing with at most this many entries also has its
+    /// directory children's metadata read in the probe's blocking call, so the
+    /// descending frame needs no second blocking dispatch for them.
+    max_children: usize,
+}
+
+impl PlainDirPrefetch {
+    /// The prefetch a recursive walk requests.
+    const RECURSIVE: Self = Self {
+        max_entries: 64,
+        max_children: 4,
+    };
+}
+
+/// Plain-directory listings read by fused probes and not yet consumed by the
+/// frame descending into them, keyed by the pending directory name.
+#[derive(Default)]
+struct PendingPlainDirs {
+    dirs: Vec<(String, PrefetchedPlainDir)>,
+}
+
+impl PendingPlainDirs {
+    /// A walk keeps at most this many unconsumed listings. An evicted listing
+    /// only costs its frame a fresh listing of the directory.
+    const CAPACITY: usize = 16;
+
+    fn push(&mut self, pending_name: String, listing: PrefetchedPlainDir) {
+        if self.dirs.len() >= Self::CAPACITY {
+            self.dirs.remove(0);
+        }
+        self.dirs.push((pending_name, listing));
+    }
+
+    fn take(&mut self, pending_name: &str) -> Option<PrefetchedPlainDir> {
+        let index = self.dirs.iter().position(|(name, _)| name == pending_name)?;
+        Some(self.dirs.swap_remove(index).1)
+    }
+}
+
+/// What the fused probe of a plain directory established, carried from the
+/// metadata batch to the branch that schedules the directory's descent.
+enum ProbedPlainDir {
+    /// The probe read the whole listing.
+    Complete(PrefetchedPlainDir),
+    /// The listing was truncated at its limit: the directory has entries.
+    NonEmpty,
+    /// The directory could not be listed; probe emptiness separately.
+    Unknown,
+}
 
 struct ListingMetadataBatch {
     volume_dir: PathBuf,
@@ -831,9 +932,13 @@ fn stream_listing_metadata_batch(
         let stop = match &res {
             ListingMetadataItem::Object(read) => {
                 buffered_bytes = buffered_bytes.saturating_add(read.bytes.len());
-                read.has_namespace_child_candidate || buffered_bytes >= LISTING_META_BATCH_MAX_BYTES
+                res.ends_batch() || buffered_bytes >= LISTING_META_BATCH_MAX_BYTES
             }
-            ListingMetadataItem::PlainDirectory { .. } | ListingMetadataItem::Failed(_) => true,
+            ListingMetadataItem::PlainDirectory(listing) => {
+                buffered_bytes = buffered_bytes.saturating_add(listing.buffered_bytes());
+                buffered_bytes >= LISTING_META_BATCH_MAX_BYTES
+            }
+            ListingMetadataItem::Failed(_) => true,
         };
         if tx.send(res).is_err() || stop {
             break;
@@ -879,6 +984,59 @@ fn read_plain_directory_listing(dir: &Path, limit: usize, cancelled: impl Fn() -
         }
     }
     Some((names, complete))
+}
+
+/// After an object-metadata probe failed on `object_dir` with a missing-metadata
+/// error, lists the plain directory in the probe's own blocking call. When the
+/// listing is complete and at most `prefetch.max_children` entries, the
+/// metadata of its directory children is read too. `None` when the directory
+/// cannot be listed; the caller then reports the original probe error.
+fn prefetch_plain_directory<F, V>(
+    io_root: &Path,
+    volume: &str,
+    object_name: &str,
+    object_dir: &Path,
+    prefetch: PlainDirPrefetch,
+    read_entry: &mut F,
+    validate_child: &V,
+    cancelled: impl Fn() -> bool,
+) -> Option<PrefetchedPlainDir>
+where
+    F: FnMut(&Path) -> core::result::Result<ListingMetadataRead, ReadAllError>,
+    V: Fn(&Path, &Path) -> bool,
+{
+    let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled)?;
+    let mut children = Vec::new();
+    if complete && entries.len() <= prefetch.max_children {
+        for entry in &entries {
+            if cancelled() {
+                break;
+            }
+            // Only directories can hold object metadata.
+            let Some(child) = entry.strip_suffix(SLASH_SEPARATOR) else {
+                continue;
+            };
+            if child.is_empty() {
+                continue;
+            }
+            let child_object = path_join_buf(&[object_name, child]);
+            let (child_bucket, child_dir) = build_local_disk_object_path(io_root, volume, &child_object);
+            if !validate_child(&child_bucket, &child_dir) {
+                continue;
+            }
+            if let Ok(read) = read_entry(&child_dir) {
+                children.push(PrefetchedChild {
+                    object_name: child_object,
+                    read,
+                });
+            }
+        }
+    }
+    Some(PrefetchedPlainDir {
+        entries,
+        complete,
+        children,
+    })
 }
 
 fn parse_listing_metadata_bytes(bytes: &[u8]) -> (Option<FileMeta>, Vec<Uuid>, bool) {
@@ -14893,7 +15051,7 @@ impl LocalDisk {
 
     async fn read_listing_metadata(&self, volume: &str, object_name: &str) -> Result<ListingMetadataRead> {
         let mut batch = self
-            .spawn_listing_metadata_batch(volume, vec![object_name.to_owned()], None, 0)
+            .spawn_listing_metadata_batch(volume, vec![object_name.to_owned()], None, None)
             .await?;
         let raw = batch
             .rx
@@ -14902,7 +15060,9 @@ impl LocalDisk {
             .ok_or_else(|| DiskError::other("listing metadata batch closed unexpectedly"))?;
         match raw {
             ListingMetadataItem::Object(read) => Ok(read),
-            ListingMetadataItem::PlainDirectory { .. } => Err(DiskError::FileNotFound),
+            // No prefetch is requested here, so a plain directory can only
+            // surface as the missing metadata it is reported as.
+            ListingMetadataItem::PlainDirectory(_) => Err(DiskError::FileNotFound),
             ListingMetadataItem::Failed(err) => self.resolve_read_all_result(volume, &batch.volume_dir, Err(err)).await,
         }
     }
@@ -14912,7 +15072,7 @@ impl LocalDisk {
         volume: &str,
         object_names: Vec<String>,
         stall: Option<Duration>,
-        plain_dir_prefetch: usize,
+        plain_dir_prefetch: Option<PlainDirPrefetch>,
     ) -> Result<ListingMetadataBatch> {
         let io_permit = with_walk_stall_deadline(stall, acquire_context_disk_io_permit())
             .await?
@@ -14956,112 +15116,52 @@ impl LocalDisk {
                 }
                 Ok(read)
             };
+            // A prefetched child path must still be a valid object path before its
+            // metadata is read; the probe's own error classification does the same.
+            #[cfg(target_os = "linux")]
+            let validate_child = |bucket_path: &Path, dir: &Path| {
+                check_local_disk_object_path_components(&io_root, bucket_path, dir).is_ok()
+                    && check_local_disk_valid_object_path_at(&io_root, &mount_lease, bucket_path, dir).is_ok()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let validate_child =
+                |bucket_path: &Path, dir: &Path| check_local_disk_valid_object_path(&io_root, bucket_path, dir).is_ok();
             stream_listing_metadata_batch(&object_names, tx.clone(), |object_name| {
                 let (bucket_path, object_dir) = build_local_disk_object_path(&io_root, &volume_str, object_name);
                 #[cfg(target_os = "linux")]
-                {
-                    if let Err(err) = check_local_disk_object_path_components(&io_root, &bucket_path, &object_dir) {
-                        return ListingMetadataItem::Failed(ReadAllError::Disk(err));
-                    }
-                    match read_entry(&object_dir) {
-                        Ok(read) => ListingMetadataItem::Object(read),
-                        Err(err) => {
-                            if let Err(path_err) =
-                                check_local_disk_valid_object_path_at(&io_root, &mount_lease, &bucket_path, &object_dir)
-                            {
-                                return ListingMetadataItem::Failed(ReadAllError::Disk(path_err));
-                            }
-                            if plain_dir_prefetch > 0
-                                && is_missing_listing_metadata(&err)
-                                && let Some((entries, complete)) =
-                                    read_plain_directory_listing(&object_dir, plain_dir_prefetch, || tx.is_closed())
-                            {
-                                let mut children = Vec::new();
-                                if complete && entries.len() <= PLAIN_DIR_CHILD_PREFETCH_LIMIT {
-                                    for entry in &entries {
-                                        if tx.is_closed() {
-                                            break;
-                                        }
-                                        let Some(child) = entry.strip_suffix(SLASH_SEPARATOR) else {
-                                            continue;
-                                        };
-                                        if child.is_empty() {
-                                            continue;
-                                        }
-                                        let child_object = path_join_buf(&[object_name, child]);
-                                        let (child_bucket, child_dir) =
-                                            build_local_disk_object_path(&io_root, &volume_str, &child_object);
-                                        if check_local_disk_object_path_components(&io_root, &child_bucket, &child_dir).is_err()
-                                            || check_local_disk_valid_object_path_at(
-                                                &io_root,
-                                                &mount_lease,
-                                                &child_bucket,
-                                                &child_dir,
-                                            )
-                                            .is_err()
-                                        {
-                                            continue;
-                                        }
-                                        if let Ok(read) = read_entry(&child_dir) {
-                                            children.push((child_object, read));
-                                        }
-                                    }
-                                }
-                                return ListingMetadataItem::PlainDirectory {
-                                    entries,
-                                    complete,
-                                    children,
-                                };
-                            }
-                            ListingMetadataItem::Failed(err)
-                        }
-                    }
-                }
+                let precheck = check_local_disk_object_path_components(&io_root, &bucket_path, &object_dir).map(|_| ());
                 #[cfg(not(target_os = "linux"))]
-                {
-                    match check_local_disk_valid_object_path(&io_root, &bucket_path, &object_dir) {
-                        Ok(()) => match read_entry(&object_dir) {
-                            Ok(read) => ListingMetadataItem::Object(read),
-                            Err(err) => {
-                                if plain_dir_prefetch > 0
-                                    && is_missing_listing_metadata(&err)
-                                    && let Some((entries, complete)) =
-                                        read_plain_directory_listing(&object_dir, plain_dir_prefetch, || tx.is_closed())
-                                {
-                                    let mut children = Vec::new();
-                                    if complete && entries.len() <= PLAIN_DIR_CHILD_PREFETCH_LIMIT {
-                                        for entry in &entries {
-                                            if tx.is_closed() {
-                                                break;
-                                            }
-                                            let Some(child) = entry.strip_suffix(SLASH_SEPARATOR) else {
-                                                continue;
-                                            };
-                                            if child.is_empty() {
-                                                continue;
-                                            }
-                                            let child_object = path_join_buf(&[object_name, child]);
-                                            let (child_bucket, child_dir) =
-                                                build_local_disk_object_path(&io_root, &volume_str, &child_object);
-                                            if check_local_disk_valid_object_path(&io_root, &child_bucket, &child_dir).is_err() {
-                                                continue;
-                                            }
-                                            if let Ok(read) = read_entry(&child_dir) {
-                                                children.push((child_object, read));
-                                            }
-                                        }
-                                    }
-                                    ListingMetadataItem::PlainDirectory {
-                                        entries,
-                                        complete,
-                                        children,
-                                    }
-                                } else {
-                                    ListingMetadataItem::Failed(err)
-                                }
-                            }
-                        },
-                        Err(err) => ListingMetadataItem::Failed(ReadAllError::Disk(err)),
+                let precheck = check_local_disk_valid_object_path(&io_root, &bucket_path, &object_dir);
+                if let Err(err) = precheck {
+                    return ListingMetadataItem::Failed(ReadAllError::Disk(err));
+                }
+                match read_entry(&object_dir) {
+                    Ok(read) => ListingMetadataItem::Object(read),
+                    Err(err) => {
+                        // A failed read may mean the path is no longer a valid object
+                        // path; confirm that before treating it as missing metadata.
+                        #[cfg(target_os = "linux")]
+                        if let Err(path_err) =
+                            check_local_disk_valid_object_path_at(&io_root, &mount_lease, &bucket_path, &object_dir)
+                        {
+                            return ListingMetadataItem::Failed(ReadAllError::Disk(path_err));
+                        }
+                        if let Some(prefetch) = plain_dir_prefetch
+                            && is_missing_listing_metadata(&err)
+                            && let Some(listing) = prefetch_plain_directory(
+                                &io_root,
+                                &volume_str,
+                                object_name,
+                                &object_dir,
+                                prefetch,
+                                &mut read_entry,
+                                &validate_child,
+                                || tx.is_closed(),
+                            )
+                        {
+                            return ListingMetadataItem::PlainDirectory(listing);
+                        }
+                        ListingMetadataItem::Failed(err)
                     }
                 }
             });
@@ -16516,6 +16616,8 @@ impl LocalDisk {
             read_ahead: std::collections::VecDeque<(usize, ListingMetadataBatch)>,
             adaptive_batch_cap: usize,
             cached_tail: Option<CachedDirTail>,
+            /// Child object metadata that came with this frame's prefetched listing.
+            prefetched_children: Vec<PrefetchedChild>,
         }
 
         // Explicit directory markers and real directories can resolve to the same logical path.
@@ -16555,13 +16657,9 @@ impl LocalDisk {
         });
         let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip));
         let mut ancestors = Vec::new();
-        // Directory listings read while proving a plain directory has no object
-        // metadata, reused by the frame that descends into it instead of listing
-        // the same directory again (`(pending name, entries, child reads)`).
-        let mut prefetched_dirs: Vec<(String, Vec<String>, Vec<(String, ListingMetadataRead)>)> = Vec::new();
-        // Child object metadata that came with the listing of the frame being
-        // walked, keyed by the child's object name. Consumed once per child.
-        let mut prefetched_children: Vec<(String, ListingMetadataRead)> = Vec::new();
+        // Listings read by fused probes, waiting for the frame that descends into
+        // each directory instead of enumerating the same directory again.
+        let mut pending_plain_dirs = PendingPlainDirs::default();
 
         'walk: loop {
             let mut frame = if let Some((current, skip_current_dir_object, multipart_dir_to_skip)) = next_dir.take() {
@@ -16590,15 +16688,11 @@ impl LocalDisk {
                 // `read_dir_entries_with_walk_stall` so wide prefixes can still be handled
                 // as a single logical read in API semantics.
                 let dir_path_abs = self.io_get_object_path(&opts.bucket, current.trim_start_matches(SLASH_SEPARATOR))?;
-                // Entries already read while proving this plain directory has no
-                // object metadata. Reusing them avoids opening and enumerating the
-                // directory a second time for the descent.
-                let prefetched = prefetched_dirs.iter().position(|(name, _, _)| name == &current);
-                let prefetched = prefetched.map(|index| prefetched_dirs.swap_remove(index));
-                let prefetched = prefetched.map(|(_, entries, children)| {
-                    prefetched_children.extend(children);
-                    entries
-                });
+                // A listing read by the fused probe that proved this plain directory
+                // has no object metadata, reused here instead of enumerating again.
+                let (prefetched, prefetched_children) = pending_plain_dirs
+                    .take(&current)
+                    .map_or((None, Vec::new()), |listing| (Some(listing.entries), listing.children));
                 // Large plain directories are served from a sorted listing, shared
                 // with later pages while the directory stays unchanged. A prefetched
                 // directory is small enough that the listing cache would not keep it.
@@ -16844,6 +16938,7 @@ impl LocalDisk {
                     read_ahead: std::collections::VecDeque::new(),
                     adaptive_batch_cap: WALK_DIR_BATCH_SIZE,
                     cached_tail,
+                    prefetched_children,
                 }
             } else if let Some(parent) = ancestors.pop() {
                 parent
@@ -16863,6 +16958,7 @@ impl LocalDisk {
                     read_ahead,
                     adaptive_batch_cap,
                     cached_tail,
+                    prefetched_children,
                 } = &mut frame;
 
                 if *entry_idx >= entries.len()
@@ -16983,21 +17079,18 @@ impl LocalDisk {
                     meta.name.push_str(GLOBAL_DIR_SUFFIX_WITH_SLASH);
                 }
 
-                // Entries read by a fused plain-directory probe below, when the
+                // Outcome of the fused plain-directory probe below, when the
                 // metadata batch reports that this entry is a directory without
                 // object metadata.
-                let mut probed_plain_dir: Option<(Vec<String>, bool, Vec<(String, ListingMetadataRead)>)> = None;
-                let plain_dir_prefetch = if opts.recursive && opts.identifier_tree_leaf.is_none() {
-                    PLAIN_DIR_PREFETCH_LIMIT
-                } else {
-                    0
-                };
-                // The complete listing of this frame's parent may already carry
-                // this child's metadata from the fused probe below.
-                let prefetched_child = prefetched_children.iter().position(|(name, _)| name == &meta.name);
-                let prefetched_child = prefetched_child.map(|index| prefetched_children.swap_remove(index).1);
-                let metadata_read = if let Some(read) = prefetched_child {
-                    Ok(read)
+                let mut probed_plain_dir: Option<ProbedPlainDir> = None;
+                let plain_dir_prefetch =
+                    (opts.recursive && opts.identifier_tree_leaf.is_none()).then_some(PlainDirPrefetch::RECURSIVE);
+                // The listing this frame came from may already carry this child's
+                // metadata from the fused probe.
+                let prefetched_child = prefetched_children.iter().position(|child| child.object_name == meta.name);
+                let prefetched_child = prefetched_child.map(|index| prefetched_children.swap_remove(index));
+                let metadata_read = if let Some(child) = prefetched_child {
+                    Ok(child.read)
                 } else if !is_dir_obj {
                     async {
                         let mut spawned = false;
@@ -17012,11 +17105,7 @@ impl LocalDisk {
                                 };
                                 if let Some(raw_res) = next_res {
                                     batch.remaining -= 1;
-                                    let stop = batch.remaining == 0
-                                        || match &raw_res {
-                                            ListingMetadataItem::Object(read) => read.has_namespace_child_candidate,
-                                            ListingMetadataItem::PlainDirectory { .. } | ListingMetadataItem::Failed(_) => true,
-                                        };
+                                    let stop = batch.remaining == 0 || raw_res.ends_batch();
                                     let volume_dir = batch.volume_dir.clone();
                                     if stop {
                                         *prefetched_batch = None;
@@ -17120,12 +17209,13 @@ impl LocalDisk {
                         };
                         match raw_res {
                             ListingMetadataItem::Object(read) => Ok(read),
-                            ListingMetadataItem::PlainDirectory {
-                                entries,
-                                complete,
-                                children,
-                            } => {
-                                probed_plain_dir = Some((entries, complete, children));
+                            ListingMetadataItem::PlainDirectory(listing) => {
+                                let listing = if listing.is_complete() {
+                                    ProbedPlainDir::Complete(listing)
+                                } else {
+                                    ProbedPlainDir::NonEmpty
+                                };
+                                probed_plain_dir = Some(listing);
                                 // No object metadata here: the same outcome the
                                 // unresolved probe error used to report, without
                                 // the volume access fallback probe.
@@ -17239,44 +17329,54 @@ impl LocalDisk {
                             if opts.identifier_tree_leaf.is_some() {
                                 continue;
                             }
-                            *adaptive_batch_cap = 1;
                             // A directory marker without metadata is not a physical prefix.
                             if is_dir_obj {
+                                *adaptive_batch_cap = 1;
                                 continue;
                             }
+                            // A fused plain-directory listing came from the same batch
+                            // machinery as objects and keeps its batch size so following
+                            // siblings are read together; other metadata errors shrink it.
+                            if probed_plain_dir.is_none() {
+                                *adaptive_batch_cap = 1;
+                            }
                             // A recursive walk descends into this directory anyway. The
-                            // metadata probe already read up to PLAIN_DIR_PREFETCH_LIMIT
-                            // entries of it in its own blocking call; reuse them instead
-                            // of an emptiness probe followed by a second, complete listing
-                            // of the same directory. Only when that fused read failed (for
-                            // example the directory could not be listed) fall back to the
-                            // previous bounded probe.
-                            let (prefetched_entries, dir_nonempty, child_reads) = if let Some((entries, complete, children)) =
-                                probed_plain_dir.take()
-                            {
-                                if complete {
-                                    (Some(entries), false, children)
-                                } else {
-                                    (None, true, Vec::new())
-                                }
-                            } else if opts.recursive {
-                                let dir_path =
-                                    self.io_get_object_path(&opts.bucket, meta.name.trim_start_matches(SLASH_SEPARATOR))?;
-                                let limit = i32::try_from(PLAIN_DIR_PREFETCH_LIMIT).unwrap_or(i32::MAX);
-                                match read_dir_entries_with_walk_stall(&dir_path, limit, stall, opts.local_walk_progress.as_ref())
+                            // metadata probe already listed it up to the prefetch limit
+                            // in its own blocking call; reuse that listing instead of an
+                            // emptiness probe followed by a second, complete listing.
+                            // Without one (non-recursive walk, or the fused listing
+                            // failed) probe as before.
+                            let probed = match probed_plain_dir.take() {
+                                Some(probed) => probed,
+                                None if opts.recursive => {
+                                    let dir_path =
+                                        self.io_get_object_path(&opts.bucket, meta.name.trim_start_matches(SLASH_SEPARATOR))?;
+                                    let limit = i32::try_from(PlainDirPrefetch::RECURSIVE.max_entries).unwrap_or(i32::MAX);
+                                    match read_dir_entries_with_walk_stall(
+                                        &dir_path,
+                                        limit,
+                                        stall,
+                                        opts.local_walk_progress.as_ref(),
+                                    )
                                     .await
-                                {
-                                    Ok(entries) if entries.len() < PLAIN_DIR_PREFETCH_LIMIT => (Some(entries), false, Vec::new()),
-                                    Ok(_) => (None, true, Vec::new()),
-                                    Err(_) => (None, false, Vec::new()),
+                                    {
+                                        Ok(entries) if entries.len() < PlainDirPrefetch::RECURSIVE.max_entries => {
+                                            ProbedPlainDir::Complete(PrefetchedPlainDir {
+                                                entries,
+                                                complete: true,
+                                                children: Vec::new(),
+                                            })
+                                        }
+                                        Ok(_) => ProbedPlainDir::NonEmpty,
+                                        Err(_) => ProbedPlainDir::Unknown,
+                                    }
                                 }
-                            } else {
-                                (None, false, Vec::new())
+                                None => ProbedPlainDir::Unknown,
                             };
-                            let empty = match &prefetched_entries {
-                                Some(entries) => entries.is_empty(),
-                                None if dir_nonempty => false,
-                                None => {
+                            let empty = match &probed {
+                                ProbedPlainDir::Complete(listing) => listing.entries.is_empty(),
+                                ProbedPlainDir::NonEmpty => false,
+                                ProbedPlainDir::Unknown => {
                                     let _io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
                                     with_walk_stall_deadline(
                                         stall,
@@ -17330,15 +17430,8 @@ impl LocalDisk {
                                         verified_empty: false,
                                     },
                                 );
-                                if opts.recursive
-                                    && let Some(entries) = prefetched_entries
-                                {
-                                    // Bound what one level may hold; an evicted entry
-                                    // only costs the descending frame a fresh read.
-                                    if prefetched_dirs.len() >= 16 {
-                                        prefetched_dirs.remove(0);
-                                    }
-                                    prefetched_dirs.push((meta.name, entries, child_reads));
+                                if let ProbedPlainDir::Complete(listing) = probed {
+                                    pending_plain_dirs.push(meta.name, listing);
                                 }
                             }
 
