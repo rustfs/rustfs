@@ -1,9 +1,10 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! End-to-end acceptance tests for Issue #3557 PR 06: persisted full-text inverted index
-//! construction, multi-batch TextBuild recovery under concurrent writes/crashes, SSE encryption,
-//! storage quota enforcement, compaction coverage updates, pagination snapshot protection, and GC.
+//! Acceptance tests for inverted index construction, queries, recovery, encryption, quotas,
+//! compaction, pagination snapshot protection and GC.
+
+mod queries;
 
 use super::compat_harness::{SdkServer, cleanup_iam, signed_tcp_socket_call};
 use super::sdk_acceptance::encryption::EncryptionFixture;
@@ -1036,6 +1037,82 @@ fn pr06_sse_encrypted_inverted_index_ciphertext_at_rest_and_quota_exhaustion_rej
     });
 }
 
+fn maintenance_controls(maint_cfg: &VectorMaintenanceRuntimeConfig) -> impl Fn() -> VectorMaintenanceControl {
+    let budgets = crate::table_catalog::VectorMaintenanceBudgets::new(maint_cfg, None).unwrap();
+    move || {
+        VectorMaintenanceControl::new(
+            CancellationToken::new(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            budgets.clone(),
+        )
+    }
+}
+
+async fn compact_inverted_index(fixture: &Fixture, arn: &str) {
+    let maint_cfg = VectorMaintenanceRuntimeConfig::default();
+    let (_backend, exec_ctx) = maintenance::execution_context(fixture.app.clone(), &maint_cfg).await.unwrap();
+    let fresh_control = maintenance_controls(&maint_cfg);
+
+    let (catalog, entry_v3) = fixture.index_entry(arn).await;
+    let resource_id = entry_v3.head().resource_identity().clone();
+    let maint_resource =
+        VectorMaintenanceResourceV1::try_new(&resource_id, entry_v3.head().namespace(), entry_v3.head().name()).unwrap();
+    let head_v3 = VectorMaintenanceHeadV1::from_entry(&entry_v3).unwrap();
+    if *head_v3.entry_version() == 3 {
+        let enroll_id = vector_maintenance_enroll_commit_id(&resource_id, &head_v3).unwrap();
+        let res = execute_vector_maintenance_action(
+            (*catalog).clone(),
+            VectorMaintenancePreparationAction::EnrollCurrent {
+                expected: Box::new(entry_v3),
+                commit_id: enroll_id,
+            },
+            VectorMaintenanceExecutionContext {
+                identity: exec_ctx.identity.clone(),
+                source: exec_ctx.source.clone(),
+                executor: exec_ctx.executor.clone(),
+            },
+            fresh_control(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, VectorMaintenanceWorkerResult::Prepared));
+    }
+
+    let (_, enrolled_entry) = fixture.index_entry(arn).await;
+    let compaction_spec = VectorMaintenanceSemanticSpec::try_new(
+        maint_resource.clone(),
+        VectorMaintenanceKind::Compaction,
+        VectorMaintenanceOrigin::Periodic,
+        VectorMaintenanceInputV1::try_new(Some(VectorMaintenanceHeadV1::from_entry(&enrolled_entry).unwrap()), None, None)
+            .unwrap(),
+        exec_ctx.identity.clone(),
+        None,
+        maint_cfg.job_policy().unwrap(),
+    )
+    .unwrap();
+    let compaction_job = catalog
+        .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(compaction_spec).unwrap())
+        .await
+        .unwrap();
+    let comp_outcome = execute_vector_maintenance_job(
+        (*catalog).clone(),
+        maint_resource,
+        *compaction_job.job().job_id(),
+        VectorMaintenanceWorker::try_new("inverted-compactor".into(), Uuid::new_v4(), exec_ctx.identity.clone()).unwrap(),
+        exec_ctx,
+        fresh_control(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            comp_outcome,
+            VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
+        ),
+        "{comp_outcome:?}"
+    );
+}
+
 #[test]
 #[serial_test::serial]
 fn pr06_compaction_updates_coverage_and_pagination_snapshot_protects_inverted_files_until_gc_reclaims() {
@@ -1102,86 +1179,19 @@ fn pr06_compaction_updates_coverage_and_pagination_snapshot_protects_inverted_fi
             };
             assert_eq!(pre_compaction_rfts.len(), 6);
 
-            // Enroll index in v4 maintenance and execute `VectorMaintenanceKind::Compaction`!
+            compact_inverted_index(&fixture, &arn).await;
             let maint_cfg = VectorMaintenanceRuntimeConfig::default();
             let (_backend, exec_ctx) = maintenance::execution_context(fixture.app.clone(), &maint_cfg).await.unwrap();
-            let budgets = crate::table_catalog::VectorMaintenanceBudgets::new(&maint_cfg, None).unwrap();
-            let fresh_control = || {
-                VectorMaintenanceControl::new(
-                    CancellationToken::new(),
-                    tokio::time::Instant::now() + Duration::from_secs(30),
-                    budgets.clone(),
-                )
-            };
-
-            let (catalog, entry_v3) = fixture.index_entry(&arn).await;
-            let resource_id = entry_v3.head().resource_identity().clone();
+            let fresh_control = maintenance_controls(&maint_cfg);
+            let (catalog, enrolled_entry) = fixture.index_entry(&arn).await;
+            let resource_id = enrolled_entry.head().resource_identity().clone();
             let storage_bucket = resource_id.storage_bucket_id().to_owned();
-            let maint_resource =
-                VectorMaintenanceResourceV1::try_new(&resource_id, entry_v3.head().namespace(), entry_v3.head().name()).unwrap();
-            let head_v3 = VectorMaintenanceHeadV1::from_entry(&entry_v3).unwrap();
-            if *head_v3.entry_version() == 3 {
-                let enroll_id = vector_maintenance_enroll_commit_id(&resource_id, &head_v3).unwrap();
-                let res = execute_vector_maintenance_action(
-                    (*catalog).clone(),
-                    VectorMaintenancePreparationAction::EnrollCurrent {
-                        expected: Box::new(entry_v3),
-                        commit_id: enroll_id,
-                    },
-                    VectorMaintenanceExecutionContext {
-                        identity: exec_ctx.identity.clone(),
-                        source: exec_ctx.source.clone(),
-                        executor: exec_ctx.executor.clone(),
-                    },
-                    fresh_control(),
-                )
-                .await
-                .unwrap();
-                assert!(matches!(res, VectorMaintenanceWorkerResult::Prepared));
-            }
-
-            // Run Compaction job on the 3-fragment FTS dataset!
-            let (_, enrolled_entry) = fixture.index_entry(&arn).await;
-            let compaction_spec = VectorMaintenanceSemanticSpec::try_new(
-                maint_resource.clone(),
-                VectorMaintenanceKind::Compaction,
-                VectorMaintenanceOrigin::Periodic,
-                VectorMaintenanceInputV1::try_new(
-                    Some(VectorMaintenanceHeadV1::from_entry(&enrolled_entry).unwrap()),
-                    None,
-                    None,
-                )
-                .unwrap(),
-                exec_ctx.identity.clone(),
-                None,
-                maint_cfg.job_policy().unwrap(),
+            let maint_resource = VectorMaintenanceResourceV1::try_new(
+                &resource_id,
+                enrolled_entry.head().namespace(),
+                enrolled_entry.head().name(),
             )
             .unwrap();
-            let compaction_job = catalog
-                .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(compaction_spec).unwrap())
-                .await
-                .unwrap();
-            let comp_outcome = execute_vector_maintenance_job(
-                (*catalog).clone(),
-                maint_resource.clone(),
-                *compaction_job.job().job_id(),
-                VectorMaintenanceWorker::try_new("pr06-compactor".into(), Uuid::new_v4(), exec_ctx.identity.clone()).unwrap(),
-                VectorMaintenanceExecutionContext {
-                    identity: exec_ctx.identity.clone(),
-                    source: exec_ctx.source.clone(),
-                    executor: exec_ctx.executor.clone(),
-                },
-                fresh_control(),
-            )
-            .await
-            .unwrap();
-            assert!(
-                matches!(
-                    comp_outcome,
-                    VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
-                ),
-                "{comp_outcome:?}"
-            );
 
             // Verify compacted dataset has 1 fragment, brand-new `.rfts` coverage, and matches ground truth!
             let (snapshot_pinned_manifest, compacted_title_rfts) = {

@@ -827,6 +827,28 @@ async fn inverted_index_unpublished_candidates_invisible_and_tampered_artifact_f
             assert_eq!(inv.artifacts.len(), 1);
             assert!(committed_rfts_before.contains(inv.artifacts[0].object_key(&resource).unwrap().as_str()));
 
+            let (hits, observation) = snap.search_text(&[("title", "beta")], NonZeroUsize::MIN, None).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].key, "k2", "an unpublished deletion must not affect the ranking");
+            assert_eq!(observation.indexed_fragments, 1);
+            assert_eq!(observation.text_rows_scanned, 0);
+
+            let source = crate::lance::inverted::query::TextSource {
+                dataset: &snap.dataset,
+                objects: reader.managed_store_for_test(),
+                resource: &resource,
+                config: &snap.info().index.search,
+            };
+            let before = snap.io_snapshot();
+            let (reread, observed) = source
+                .search(&inv, &[("title", "beta")], NonZeroUsize::MIN, None, 0)
+                .await
+                .unwrap();
+            assert_eq!(reread[0].scores, hits[0].scores);
+            assert_eq!(reread[0].key, hits[0].key);
+            assert_eq!(observed, observation);
+            assert!(snap.io_snapshot().read_bytes - before.read_bytes >= inv.artifacts[0].size_bytes * 2);
+
             let denied = snap.try_read_bound_auxiliary_object(&unpublished_key).await.unwrap_err();
             assert!(
                 matches!(denied, LanceManifestError::ReferenceMismatch { .. }),
@@ -859,6 +881,11 @@ async fn inverted_index_unpublished_candidates_invisible_and_tampered_artifact_f
         {
             let (reader, _) = reopen_maintenance_adapter(&fixture).await;
             let snap = reader.open_current(&access, &resource).await.unwrap();
+            let result = snap.search_text(&[("title", "beta")], NonZeroUsize::MIN, None).await;
+            assert!(matches!(
+                result,
+                Err(super::super::DatasetError::Manifest(LanceManifestError::DigestMismatch))
+            ));
             let err = snap.read_inverted_index().await.unwrap_err();
             assert!(
                 matches!(err, super::super::DatasetError::Manifest(LanceManifestError::DigestMismatch)),
@@ -2134,3 +2161,6 @@ async fn historical_maintenance_recovery_after_metadata_update_and_zero_live_row
     .await
     .expect("historical recovery and 0-live-row activation test timed out");
 }
+
+#[path = "inverted_query_tests.rs"]
+mod inverted_query_tests;

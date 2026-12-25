@@ -4,6 +4,8 @@
 //! Persisted binary format (`RFSVINV1`) for per-field, per-fragment immutable
 //! full-text inverted index artifacts.
 
+use std::collections::HashSet;
+
 use bytes::{Bytes, BytesMut};
 use lance_table::format::{DeletionFile, DeletionFileType};
 use serde::{Deserialize, Serialize};
@@ -464,7 +466,7 @@ impl FragmentInvertedIndex {
     /// truncated, trailing, or structurally invalid content.
     pub fn decode(bytes: &[u8], expected_file_sha256: Option<&[u8; 32]>) -> Result<Self, LanceManifestError> {
         let mut terms = Vec::new();
-        let (header, stats, doc_lengths, ()) = Self::read_wire(bytes, expected_file_sha256, Some(&mut terms), |_| Ok(()))?;
+        let (header, stats, doc_lengths, ()) = Self::read_wire(bytes, expected_file_sha256, Some(&mut terms), None, |_| Ok(()))?;
         Ok(Self {
             header,
             live_rows: stats.live_rows,
@@ -481,14 +483,15 @@ impl FragmentInvertedIndex {
         expected_file_sha256: &[u8; 32],
         reserve: impl FnOnce(usize) -> Result<R, LanceManifestError>,
     ) -> Result<(FragmentInvertedHeader, FragmentBm25Stats, R), LanceManifestError> {
-        let (header, stats, _, reservation) = Self::read_wire(bytes, Some(expected_file_sha256), None, reserve)?;
+        let (header, stats, _, reservation) = Self::read_wire(bytes, Some(expected_file_sha256), None, None, reserve)?;
         Ok((header, stats, reservation))
     }
 
-    fn read_wire<R>(
+    pub(super) fn read_wire<R>(
         bytes: &[u8],
         expected_file_sha256: Option<&[u8; 32]>,
         mut terms: Option<&mut Vec<InvertedTermEntry>>,
+        requested: Option<&HashSet<String>>,
         reserve: impl FnOnce(usize) -> Result<R, LanceManifestError>,
     ) -> Result<(FragmentInvertedHeader, FragmentBm25Stats, Vec<RowFieldLength>, R), LanceManifestError> {
         if bytes.len() > MAX_INVERTED_ARTIFACT_BYTES {
@@ -628,7 +631,7 @@ impl FragmentInvertedIndex {
         }
         let mut validator = PostingValidator::new(&header, &stats, &doc_lengths)?;
         if let Some(entries) = &mut terms {
-            entries.reserve_exact(term_count_usize);
+            entries.reserve_exact(requested.map_or(term_count_usize, |set| set.len().min(term_count_usize)));
         }
         for _ in 0..term_count_usize {
             let term = cursor.read_str_u16()?;
@@ -642,7 +645,8 @@ impl FragmentInvertedIndex {
                     reason: "inverted artifact truncated in postings list",
                 });
             }
-            let mut postings = terms.as_ref().map(|_| Vec::with_capacity(postings_count));
+            let mut postings =
+                (terms.is_some() && requested.is_none_or(|set| set.contains(term))).then(|| Vec::with_capacity(postings_count));
             for _ in 0..postings_count {
                 let posting = InvertedPosting {
                     row_offset: cursor.read_u32()?,
@@ -864,6 +868,11 @@ mod tests {
                 FragmentInvertedIndex::verify_wire(&bytes, &digest, |_| Ok(())),
                 Err(LanceManifestError::CorruptManifest { .. })
             ));
+            let requested = HashSet::from(["amber".to_owned()]);
+            assert!(matches!(
+                FragmentInvertedIndex::read_wire(&bytes, Some(&digest), Some(&mut Vec::new()), Some(&requested), |_| Ok(())),
+                Err(LanceManifestError::CorruptManifest { .. })
+            ));
             assert!(matches!(
                 FragmentInvertedIndex::decode(&bytes, Some(&digest)),
                 Err(LanceManifestError::CorruptManifest { .. })
@@ -1031,6 +1040,14 @@ mod tests {
             prop_assert_eq!(stats, artifact.stats());
             let names = header.table_id.len() + header.field_name.len() + header.language.as_deref().map_or(0, str::len);
             prop_assert_eq!(scratch_bytes, names + artifact.doc_lengths.len() * 12);
+            let requested: HashSet<_> = artifact.terms.iter().step_by(2).map(|entry| entry.term.clone()).collect();
+            let mut selected = Vec::new();
+            let (_, projected_stats, lengths, ()) = FragmentInvertedIndex::read_wire(
+                &bytes, Some(&sha256), Some(&mut selected), Some(&requested), |_| Ok(()),
+            ).expect("project selected terms");
+            prop_assert_eq!(projected_stats, artifact.stats());
+            prop_assert_eq!(lengths, &artifact.doc_lengths[..]);
+            prop_assert_eq!(selected, artifact.terms.iter().step_by(2).cloned().collect::<Vec<_>>());
             let decoded = FragmentInvertedIndex::decode(&bytes, Some(&sha256)).expect("decode proptest artifact");
             prop_assert_eq!(decoded, artifact);
         }

@@ -51,16 +51,17 @@ pub(super) fn filter_expr(filter: ValidatedFilter) -> Expr {
     function.call(vec![col(FILTER_METADATA_COLUMN)])
 }
 
+pub(super) fn matches_filter(bytes: Option<&[u8]>, filter: &ValidatedFilter) -> Result<bool, serde_json::Error> {
+    let metadata = bytes
+        .map(serde_json::from_slice::<Map<String, Value>>)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(filter.matches(&metadata))
+}
+
 fn evaluate_filter_array(metadata: &ArrayRef, filter: &ValidatedFilter) -> Result<BooleanArray, DataFusionError> {
-    let empty = Map::new();
-    let eval_slice = |bytes: Option<&[u8]>| -> Result<bool, DataFusionError> {
-        let Some(bytes) = bytes else {
-            return Ok(filter.matches(&empty));
-        };
-        let value =
-            serde_json::from_slice::<Map<String, Value>>(bytes).map_err(|source| DataFusionError::External(Box::new(source)))?;
-        Ok(filter.matches(&value))
-    };
+    let eval_slice =
+        |bytes: Option<&[u8]>| matches_filter(bytes, filter).map_err(|source| DataFusionError::External(Box::new(source)));
 
     let values: Vec<bool> = if let Some(strings) = metadata.as_any().downcast_ref::<StringArray>() {
         strings

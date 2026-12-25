@@ -50,6 +50,7 @@ pub use object_store::ManagedObjectIoSnapshot;
 pub use schema::VectorDistanceMetric;
 pub use schema::{SearchConfiguration, TextBuild, VectorIndexManifestSpec, VectorIndexMode};
 mod text;
+pub use inverted::query::TextQueryObservation;
 pub use text::TextMatch;
 
 use std::{
