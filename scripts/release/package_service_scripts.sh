@@ -30,18 +30,36 @@ path_has_symlink_component() {
         esac
         [ -n "$component" ] || continue
         prefix="$prefix/$component"
+        if [ -n "${path_check_cache:-}" ] && [ -e "$path_check_cache$prefix" ]; then
+            continue
+        fi
         if [ -L "$prefix" ]; then
             return 0
         fi
         if [ ! -e "$prefix" ]; then
             return 1
         fi
+        metadata=$(stat -c '%u %a' "$prefix" 2>/dev/null) || metadata=$(stat -f '%u %Lp' "$prefix" 2>/dev/null) || return 0
+        owner=${metadata%% *}
+        mode=${metadata#* }
+        [ "$owner" = 0 ] || return 0
+        last_two=$mode
+        while [ "${#last_two}" -gt 2 ]; do last_two=${last_two#?}; done
+        group_digit=${last_two%?}
+        other_digit=${last_two#?}
+        case "2367" in
+            *"$group_digit"*) return 0 ;;
+            *"$other_digit"*) return 0 ;;
+        esac
+        if [ -n "${path_check_cache:-}" ]; then
+            mkdir -p "$path_check_cache$prefix" 2>/dev/null || true
+        fi
     done
     return 1
 }
 if [ -f /etc/default/rustfs ] && [ ! -L /etc/default/rustfs ]; then
 parse_failed=0
-configured_paths=$(awk '
+configured_paths=$(head -c 1048577 /etc/default/rustfs | awk '
 BEGIN {
     MAX_PATHS = 10000
     MAX_RANGES = 8
@@ -53,6 +71,7 @@ BEGIN {
     MAX_TOKEN_LEN = 4096
     MAX_TOKEN_CHUNKS = 128
     MAX_TOKENS = 10000
+    MAX_WORDS = 10000
     MAX_EXPANSIONS = MAX_PATHS * 10
     budget = MAX_PATHS
     pending = ""
@@ -61,6 +80,7 @@ BEGIN {
     continuations = 0
     total_bytes = 0
     token_total = 0
+    word_total = 0
     expansion_total = 0
     parse_fatal = 0
 }
@@ -72,11 +92,12 @@ function normalize_path(path) {
     return path
 }
 function is_protected_path(path) {
-    if (path ~ /^\/(usr|home|root|proc|sys|dev|boot|run|bin|sbin)(\/|$)/) return 1
+    if (path ~ /^\/(usr|home|root|proc|sys|dev|boot|run|bin|sbin|efi|snap|nix|sysroot|ostree)(\/|$)/) return 1
     if (path ~ /^\/lib[^\/]*(\/|$)/) return 1
     if (path ~ /^\/(var|tmp)(\/|$)/) return 1
     if (path ~ /^\/var\/(tmp|run|lock|lib|log|spool|cache|backups)(\/|$)/) return 1
     if (path ~ /^\/etc(\/|$)/) return 1
+    if (path ~ /^\/(opt|srv|mnt|media)$/) return 1
     return 0
 }
 function valid_path(path,    n, parts, i, comp) {
@@ -238,7 +259,10 @@ function emit_token(token, is_url,    path, slash, count, k, ok, p, new_count, t
     count = range_plan(path)
     if (count <= 0 || count > MAX_PATHS) return 0
     if (path in expanded_patterns) return 1
+    if (budget <= 0) return 0
     if (expansion_total + count > MAX_EXPANSIONS) return 0
+    expansion_total += count
+    expanded_patterns[path] = 1
     tmp_n = 0
     build_overflow = 0
     build_paths(path)
@@ -266,8 +290,6 @@ function emit_token(token, is_url,    path, slash, count, k, ok, p, new_count, t
     }
     for (p in token_seen) seen[p] = 1
     budget -= new_count
-    expansion_total += tmp_n
-    expanded_patterns[path] = 1
     return 1
 }
 function emit_literal_path(token,    path) {
@@ -408,6 +430,10 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
             count = split(tokens[k], words, /[[:space:]]+/)
             for (j = 1; j <= count; j++) {
                 if (words[j] == "") continue
+                if (++word_total > MAX_WORDS) {
+                    parse_fatal = 1
+                    return 0
+                }
                 if (words[j] ~ /^https?:\/\//) emit_token(words[j], 1)
                 else if (substr(words[j], 1, 1) == "/") emit_token(words[j], 0)
             }
@@ -503,7 +529,7 @@ END {
         if (parse_fatal) exit 2
     }
 }
-' /etc/default/rustfs) || parse_failed=1
+') || parse_failed=1
 if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
     if ! configured_paths=$(printf '%s\n' "$configured_paths" | LC_ALL=C sort -u); then
         echo "warning: failed to sort /etc/default/rustfs paths; keeping existing systemd path drop-in" >&2
@@ -516,23 +542,26 @@ if [ "$parse_failed" -ne 0 ]; then
     configured_paths=
 fi
 if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
-    filtered_paths=
+    filtered_paths_file=$(mktemp "${TMPDIR:-/tmp}/rustfs-paths.XXXXXX")
+    path_check_cache=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-path-cache.XXXXXX")
+    trap 'if [ -n "${filtered_paths_file:-}" ]; then rm -rf "$filtered_paths_file"; fi; if [ -n "${path_check_cache:-}" ]; then rm -rf "$path_check_cache"; fi' EXIT HUP INT TERM
     while IFS= read -r path; do
         [ -n "$path" ] || continue
+        case $path in
+            /data/rustfs|/data/rustfs/*|/opt/rustfs|/opt/rustfs/*|/var/lib/rustfs|/var/lib/rustfs/*|/var/log/rustfs|/var/log/rustfs/*|/etc/default/rustfs) continue ;;
+        esac
         if path_has_symlink_component "$path"; then
-            echo "warning: ignoring configured path with symlink component: $path" >&2
+            echo "warning: ignoring configured path with unsafe or symlinked component: $path" >&2
             continue
         fi
-        if [ -z "$filtered_paths" ]; then
-            filtered_paths=$path
-        else
-            filtered_paths="$filtered_paths
-$path"
-        fi
+        printf '%s\n' "$path" >> "$filtered_paths_file"
     done <<EOF
 $configured_paths
 EOF
-    configured_paths=$filtered_paths
+    configured_paths=$(cat "$filtered_paths_file")
+    rm -rf "$filtered_paths_file" "$path_check_cache"
+    filtered_paths_file=
+    path_check_cache=
 fi
 if [ -n "$configured_paths" ]; then
     if [ ! -L "$dropin_dir" ] && { [ ! -e "$dropin_dir" ] || [ -d "$dropin_dir" ]; } && [ ! -L "$dropin_file" ]; then
@@ -543,17 +572,12 @@ if [ -n "$configured_paths" ]; then
             printf '%s\n' "$dropin_marker"
             printf '[Service]\n'
             awk '
-function quote_write_path(path,    i, n, ch, out) {
+function quote_write_path(path) {
     if (path ~ /^[A-Za-z0-9._+@:={}\/-]+$/) return "-" path
-    out = ""
-    n = length(path)
-    for (i = 1; i <= n; i++) {
-        ch = substr(path, i, 1)
-        if (ch == "\\" || ch == "\"") out = out "\\" ch
-        else if (ch == "%") out = out "%%"
-        else out = out ch
-    }
-    return "\"-" out "\""
+    gsub(/\\/, "\\\\", path)
+    gsub(/"/, "\\\"", path)
+    gsub(/%/, "%%", path)
+    return "\"-" path "\""
 }
 { if ($0 != "") print "ReadWritePaths=" quote_write_path($0) }
 ' <<EOF

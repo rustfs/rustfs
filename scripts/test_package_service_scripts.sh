@@ -397,7 +397,7 @@ diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 # Protected system paths and overlong brace-group tokens are rejected; duplicates
 # are deduplicated before consuming path budget.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
-RUSTFS_VOLUMES="/etc /etc/systemd/system //etc /var /var/tmp /var/tmp/rustfs /usr /home /root /proc /sys /dev /boot /run /var/log/rustfs /bin /sbin /lib /lib32 /lib64 /libx32 /var/run /var/lock /tmp /var/lib /var/lib/rustfs /var/log /var/spool /var/cache /var/backups"
+RUSTFS_VOLUMES="/etc /etc/systemd/system //etc /var /var/tmp /var/tmp/rustfs /usr /home /root /proc /sys /dev /boot /run /var/log/rustfs /bin /sbin /lib /lib32 /lib64 /libx32 /var/run /var/lock /tmp /var/lib /var/lib/rustfs /var/log /var/spool /var/cache /var/backups /opt /srv /mnt /media /efi /snap /nix /sysroot /ostree"
 RUSTFS_VOLUMES="http://node1:9000/mnt/shared http://node2:9000/mnt/shared http://node3:9000/mnt/shared /mnt/{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}"
 RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs
 ENVEOF
@@ -406,6 +406,21 @@ cat > "${test_tmp}/expected-dropin" <<'DROPIN'
 # Managed by rustfs package postinst for existing configuration paths.
 [Service]
 ReadWritePaths=-/mnt/shared
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# Paths already covered by the static unit are skipped; only custom paths are emitted.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/data/rustfs /data/rustfs/vol{1...4} /opt/rustfs /opt/rustfs/deploy/data /srv/custom-static"
+RUSTFS_TARGET_STORE_DIR=/var/lib/rustfs
+RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs
+RUSTFS_TLS_PUBLISH_DIR=/etc/default/rustfs
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/srv/custom-static
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 
@@ -456,14 +471,22 @@ if grep -Fq "sandbox/base/escape" "$dropin_file"; then
   echo "FAIL: symlinked configured path escaped into the drop-in" >&2
   exit 1
 fi
+if grep -Fq "sandbox/base/safe" "$dropin_file"; then
+  echo "FAIL: path under a non-root-owned or writable ancestor entered the drop-in" >&2
+  exit 1
+fi
 helper_script="${test_tmp}/path_has_symlink_component.sh"
 sed -n '/^path_has_symlink_component()/,/^}/p' "${test_tmp}/after-install" > "$helper_script"
 if ! sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_tmp}/sandbox/base/escape"; then
   echo "FAIL: path_has_symlink_component missed a symlink component" >&2
   exit 1
 fi
-if sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_tmp}/sandbox/base/safe"; then
-  echo "FAIL: path_has_symlink_component rejected a real directory" >&2
+if sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "/mnt/root-owned-safe-path"; then
+  echo "FAIL: path_has_symlink_component rejected a path below root-owned ancestors" >&2
+  exit 1
+fi
+if ! sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_tmp}/sandbox/base/safe"; then
+  echo "FAIL: path_has_symlink_component accepted a path below a writable or non-root ancestor" >&2
   exit 1
 fi
 
