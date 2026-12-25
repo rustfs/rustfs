@@ -266,6 +266,13 @@ S3_TLS_DIR=""
 RUSTFS_KMS_ARGS=()
 S3TESTS_KMS_HOST_KEY_DIR="${S3TESTS_KMS_KEY_DIR:-${DATA_BASE}/kms-keys/${CONTAINER_NAME}}"
 S3TESTS_KMS_RUNTIME_KEY_DIR="${S3TESTS_KMS_HOST_KEY_DIR}"
+DOCKER_DATA_DIR="/tmp/${CONTAINER_NAME}"
+DOCKER_DATA_DIR_TEMP=false
+if [ "${DEPLOY_MODE}" = "docker" ] && [ -e "${DOCKER_DATA_DIR}" ] && [ ! -w "${DOCKER_DATA_DIR}" ]; then
+    DOCKER_DATA_DIR="$(mktemp -d "/tmp/${CONTAINER_NAME}.XXXXXX")"
+    DOCKER_DATA_DIR_TEMP=true
+    log_warn "Using fresh Docker data directory ${DOCKER_DATA_DIR}; existing /tmp/${CONTAINER_NAME} is not writable by the host user"
+fi
 
 if [ "${DEPLOY_MODE}" != "existing" ] && [ -z "${RUSTFS_SSE_S3_MASTER_KEY:-}" ]; then
     export RUSTFS_SSE_S3_MASTER_KEY="${S3TESTS_LOCAL_SSE_MASTER_KEY_DEFAULT}"
@@ -353,6 +360,9 @@ cleanup() {
     if [ "${DEPLOY_MODE}" = "docker" ]; then
         docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
         docker network rm "${NETWORK_NAME}" >/dev/null 2>&1 || true
+        if [ "${DOCKER_DATA_DIR_TEMP:-false}" = "true" ]; then
+            rm -rf -- "${DOCKER_DATA_DIR}"
+        fi
     elif [ "${DEPLOY_MODE}" = "build" ] || [ "${DEPLOY_MODE}" = "binary" ]; then
         if [ -n "${RUSTFS_PID}" ]; then
             log_info "Stopping RustFS process (PID: ${RUSTFS_PID})..."
@@ -381,7 +391,7 @@ prepare_s3tests_local_kms() {
         return 1
     fi
     if [ "${DEPLOY_MODE}" = "docker" ] && [ -z "${S3TESTS_KMS_KEY_DIR:-}" ]; then
-        S3TESTS_KMS_HOST_KEY_DIR="/tmp/${CONTAINER_NAME}/kms-keys"
+        S3TESTS_KMS_HOST_KEY_DIR="${DOCKER_DATA_DIR}/kms-keys"
         S3TESTS_KMS_RUNTIME_KEY_DIR="/data/kms-keys"
     fi
 
@@ -599,7 +609,7 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
 
     # Prepare the host bind mount and run as the host user so the container
     # can write the data directory while the image default stays non-root.
-    mkdir -p "/tmp/${CONTAINER_NAME}"
+    mkdir -p "${DOCKER_DATA_DIR}"
 
     # Start RustFS container
     log_info "Starting RustFS container..."
@@ -620,7 +630,7 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
         -e RUSTFS_SCANNER_START_DELAY_SECS="${RUSTFS_SCANNER_START_DELAY_SECS}" \
         -e RUSTFS_SCANNER_CYCLE="${RUSTFS_SCANNER_CYCLE}" \
         -e RUSTFS_VOLUMES="/data/rustfs0 /data/rustfs1 /data/rustfs2 /data/rustfs3" \
-        -v "/tmp/${CONTAINER_NAME}:/data" \
+        -v "${DOCKER_DATA_DIR}:/data" \
         rustfs-ci || {
         log_error "Failed to start container"
         docker logs "${CONTAINER_NAME}" || true
