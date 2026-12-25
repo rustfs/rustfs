@@ -1,24 +1,30 @@
 {{- if .Values.gatewayApi.enabled }}
-{{- $routes := list (dict "name" "route" "hostname" .Values.gatewayApi.hostname "port" .Values.service.console.port) }}
+{{- $routes := list (dict "name" "route" "hostname" .Values.gatewayApi.hostname "port" .Values.service.console.port "metadata" (default (dict) .Values.gatewayApi.route)) }}
 {{- with .Values.gatewayApi.endpointHostname }}
 {{- if eq . $.Values.gatewayApi.hostname }}
 {{- fail "gatewayApi.endpointHostname must differ from gatewayApi.hostname" }}
 {{- end }}
-{{- $routes = append $routes (dict "name" "endpoint-route" "hostname" . "port" $.Values.service.endpoint.port) }}
+{{- $routes = append $routes (dict "name" "endpoint-route" "hostname" . "port" $.Values.service.endpoint.port "metadata" (default (dict) $.Values.gatewayApi.endpointRoute)) }}
 {{- end }}
 {{- range $routes }}
 {{- if eq .name "endpoint-route" }}
 ---
+{{- end }}
+{{- $defaultAnnotations := dict }}
+{{- if and (eq $.Values.gatewayApi.gatewayClass "contour") (eq .name "route") }}
+{{- $_ := set $defaultAnnotations "projectcontour.io/upstream-hash-policy" "cookie" }}
 {{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: {{ include "rustfs.fullname" $ }}-{{ .name }}
   namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "rustfs.gatewayApiLabels" (dict "context" $ "labels" .metadata.labels) | nindent 4 }}
+  {{- with (include "rustfs.gatewayApiAnnotations" (dict "context" $ "defaults" $defaultAnnotations "annotations" .metadata.annotations)) }}
   annotations:
-    {{- if and (eq $.Values.gatewayApi.gatewayClass "contour") (eq .name "route") }}
-    projectcontour.io/upstream-hash-policy: "cookie"
-    {{- end }}
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   parentRefs:
     {{- if $.Values.gatewayApi.existingGateway.name }}
@@ -49,6 +55,12 @@ kind: HTTPRoute
 metadata:
   name: {{ include "rustfs.fullname" . }}-redirect
   namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rustfs.gatewayApiLabels" (dict "context" .) | nindent 4 }}
+  {{- with (include "rustfs.gatewayApiAnnotations" (dict "context" .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   parentRefs:
     {{- if .Values.gatewayApi.existingGateway.name }}
