@@ -21,9 +21,82 @@ dropin_file=$dropin_dir/10-rustfs-package-paths.conf
 dropin_marker='# Managed by rustfs package postinst for existing configuration paths.'
 if [ -f /etc/default/rustfs ] && [ ! -L /etc/default/rustfs ]; then
 configured_paths=$(awk '
-function expand(tok,    rstart, rlen, pre, mid, rest, parts, first, last, i, a, b) {
+BEGIN {
+    MAX_PATHS = 256
+    budget = MAX_PATHS
+}
+function normalize_path(path) {
+    while (length(path) > 1 && substr(path, length(path), 1) == "/") {
+        path = substr(path, 1, length(path) - 1)
+    }
+    return path
+}
+function has_forbidden_chars(path) {
+    if (path ~ /[[:space:]]/ || path ~ /[\001-\037\177]/) return 1
+    if (path ~ /["\\$%]/) return 1
+    if (index(path, "\047") > 0) return 1
+    return 0
+}
+function template_safe(path,    n, parts, i, comp) {
+    if (path == "" || substr(path, 1, 1) != "/") return 0
+    if (has_forbidden_chars(path)) return 0
+    if (path !~ /^[A-Za-z0-9._+@:={}\/-]+$/) return 0
+    n = split(path, parts, "/")
+    for (i = 2; i <= n; i++) {
+        comp = parts[i]
+        if (comp == ".." || comp == ".") return 0
+    }
+    return 1
+}
+function safe_path(path,    n, parts, i, comp) {
+    path = normalize_path(path)
+    if (path == "" || path == "/") return 0
+    if (substr(path, 1, 1) != "/") return 0
+    if (has_forbidden_chars(path)) return 0
+    if (path !~ /^[A-Za-z0-9._+@:=\/-]+$/) return 0
+    n = split(path, parts, "/")
+    for (i = 2; i <= n; i++) {
+        comp = parts[i]
+        if (comp == ".." || comp == ".") return 0
+    }
+    return 1
+}
+function pad_width(first, last) {
+    if ((first ~ /^0[0-9]+$/) || (last ~ /^0[0-9]+$/)) {
+        return length(first) > length(last) ? length(first) : length(last)
+    }
+    return 0
+}
+function format_number(n, width,    s) {
+    s = n ""
+    while (width > 0 && length(s) < width) {
+        s = "0" s
+    }
+    return s
+}
+function range_count(tok,    rstart, rlen, pre, mid, rest, parts, first, last, a, b, cnt, rest_count) {
+    if (!match(tok, /\{[^{}]+\.\.\.[^{}]+\}/)) return 1
+    rstart = RSTART
+    rlen = RLENGTH
+    pre = substr(tok, 1, rstart - 1)
+    mid = substr(tok, rstart + 1, rlen - 2)
+    rest = substr(tok, rstart + rlen)
+    if (split(mid, parts, /\.\.\./) != 2) return 0
+    first = parts[1]
+    last = parts[2]
+    if (first !~ /^[0-9]+$/ || last !~ /^[0-9]+$/) return 0
+    if (length(first) > 6 || length(last) > 6) return 0
+    a = first + 0
+    b = last + 0
+    cnt = (a <= b) ? (b - a + 1) : (a - b + 1)
+    if (cnt > MAX_PATHS) return 0
+    rest_count = range_count(pre rest)
+    if (rest_count == 0 || cnt * rest_count > MAX_PATHS) return 0
+    return cnt * rest_count
+}
+function build_paths(tok,    rstart, rlen, pre, mid, rest, parts, first, last, a, b, width, i) {
     if (!match(tok, /\{[^{}]+\.\.\.[^{}]+\}/)) {
-        print tok
+        tmp_paths[++tmp_n] = tok
         return
     }
     rstart = RSTART
@@ -32,55 +105,85 @@ function expand(tok,    rstart, rlen, pre, mid, rest, parts, first, last, i, a, 
     mid = substr(tok, rstart + 1, rlen - 2)
     rest = substr(tok, rstart + rlen)
     if (split(mid, parts, /\.\.\./) != 2) {
-        print tok
+        tmp_paths[++tmp_n] = tok
         return
     }
     first = parts[1]
     last = parts[2]
-    if (first !~ /^[0-9]+$/ || last !~ /^[0-9]+$/) {
-        print tok
-        return
-    }
     a = first + 0
     b = last + 0
+    width = pad_width(first, last)
     if (a <= b) {
-        for (i = a; i <= b; i++) expand(pre i rest)
+        for (i = a; i <= b; i++) build_paths(pre format_number(i, width) rest)
     } else {
-        for (i = a; i >= b; i--) expand(pre i rest)
+        for (i = a; i >= b; i--) build_paths(pre format_number(i, width) rest)
     }
 }
-function add_path(path) {
-    if (path == "" || path == "/" || path ~ /\$/ || path ~ /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\// || substr(path, 1, 1) != "/") return
-    sub(/\/+$/, "", path)
-    if (path != "") print path
+function emit_token(token, is_url,    path, slash, count, k, ok, p) {
+    path = token
+    if (is_url) {
+        sub(/^https?:\/\//, "", path)
+        slash = index(path, "/")
+        if (slash == 0) return 0
+        path = substr(path, slash)
+    }
+    if (!template_safe(path)) return 0
+    count = range_count(path)
+    if (count <= 0 || count > budget) return 0
+    tmp_n = 0
+    build_paths(path)
+    ok = 1
+    for (k = 1; k <= tmp_n; k++) {
+        p = normalize_path(tmp_paths[k])
+        if (!safe_path(p)) {
+            ok = 0
+            break
+        }
+        tmp_paths[k] = p
+    }
+    if (!ok) return 0
+    for (k = 1; k <= tmp_n; k++) print tmp_paths[k]
+    budget -= tmp_n
+    return 1
 }
-/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
 {
-    line = $0
+    raw = $0
+    sub(/\r$/, "", raw)
+    line = raw
     sub(/^[[:space:]]+/, "", line)
+    if (line == "" || line ~ /^[#;]/) next
     if (line ~ /^RUSTFS_VOLUMES[[:space:]]*=/) kind = "volumes"
     else if (line ~ /^RUSTFS_TARGET_STORE_DIR[[:space:]]*=/) kind = "path"
-    else if (line ~ /^RUSTFS_[A-Z0-9_]*_QUEUE_DIR[[:space:]]*=/) kind = "path"
     else if (line ~ /^RUSTFS_OBS_LOG_DIRECTORY[[:space:]]*=/) kind = "path"
+    else if (line ~ /^RUSTFS_KMS_KEY_DIR[[:space:]]*=/) kind = "path"
+    else if (line ~ /^RUSTFS_[A-Z0-9_]*_QUEUE_DIR(_[A-Z0-9_]+)?[[:space:]]*=/) kind = "path"
     else next
-    sub(/^[^=]*=/, "", line)
-    sub(/^[[:space:]]+/, "", line)
-    sub(/[[:space:]]+$/, "", line)
-    if (length(line) >= 2) {
-        first_char = substr(line, 1, 1)
-        if ((first_char == "\"" || first_char == "\047") && substr(line, length(line), 1) == first_char) {
-            line = substr(line, 2, length(line) - 2)
-        }
+    eq = index(line, "=")
+    value = substr(line, eq + 1)
+    sub(/^[[:space:]]+/, "", value)
+    sub(/[[:space:]]+$/, "", value)
+    if (value == "") next
+    first_char = substr(value, 1, 1)
+    if (first_char == "\"" || first_char == "\047") {
+        if (length(value) < 2 || substr(value, length(value), 1) != first_char) next
+        value = substr(value, 2, length(value) - 2)
+        if (index(value, first_char) > 0) next
+    } else if (value ~ /["\047]/) {
+        next
     }
     if (kind == "volumes") {
-        count = split(line, tokens, /[[:space:]]+/)
+        count = split(value, tokens, /[[:space:]]+/)
         for (j = 1; j <= count; j++) {
             token = tokens[j]
-            if (token == "" || token ~ /\$/ || token ~ /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\// || substr(token, 1, 1) != "/") continue
-            expand(token)
+            if (token == "") continue
+            if (token ~ /^https?:\/\//) {
+                emit_token(token, 1)
+            } else if (substr(token, 1, 1) == "/") {
+                emit_token(token, 0)
+            }
         }
     } else {
-        add_path(line)
+        emit_token(value, 0)
     }
 }' /etc/default/rustfs 2>/dev/null | sort -u || true)
 if [ -n "$configured_paths" ]; then
@@ -91,14 +194,18 @@ if [ -n "$configured_paths" ]; then
     done <<EOF
 $configured_paths
 EOF
-    mkdir -p "$dropin_dir"
-    dropin_tmp="${dropin_file}.tmp.$$"
-    {
-        printf '%s\n' "$dropin_marker"
-        printf 'ReadWritePaths=%s\n' "${write_paths# }"
-    } > "$dropin_tmp"
-    mv "$dropin_tmp" "$dropin_file"
-elif [ -f "$dropin_file" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
+    if [ ! -L "$dropin_dir" ] && { [ ! -e "$dropin_dir" ] || [ -d "$dropin_dir" ]; } && [ ! -L "$dropin_file" ]; then
+        mkdir -p "$dropin_dir"
+        dropin_tmp=$(mktemp "${dropin_dir}/.10-rustfs-package-paths.conf.XXXXXX")
+        chmod 0644 "$dropin_tmp"
+        {
+            printf '%s\n' "$dropin_marker"
+            printf '[Service]\n'
+            printf 'ReadWritePaths=%s\n' "${write_paths# }"
+        } > "$dropin_tmp"
+        mv -f "$dropin_tmp" "$dropin_file"
+    fi
+elif [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
     rm -f "$dropin_file"
 fi
 fi
@@ -158,6 +265,12 @@ SCRIPT
     cat <<'SCRIPT'
 #!/bin/sh
 set -e
+dropin_dir=/etc/systemd/system/rustfs.service.d
+dropin_file=$dropin_dir/10-rustfs-package-paths.conf
+dropin_marker='# Managed by rustfs package postinst for existing configuration paths.'
+if [ "${1:-}" != upgrade ] && [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
+    rm -f "$dropin_file"
+fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
 fi

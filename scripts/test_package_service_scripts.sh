@@ -141,18 +141,53 @@ dropin_file="${test_tmp}/etc/systemd/system/rustfs.service.d/10-rustfs-package-p
 # Existing custom volume, state, queue, and log paths must stay writable after an upgrade.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
 RUSTFS_ACCESS_KEY=upgrade-key
-RUSTFS_VOLUMES="/mnt/disk{1...4}/rustfs /srv/rustfs-drive http://node{1...4}:9000/data"
+RUSTFS_VOLUMES="/mnt/disk{01...04}/rustfs /srv/rustfs-drive http://node{1...4}:9000/mounts/disk{1...4}"
 RUSTFS_TARGET_STORE_DIR=/srv/rustfs-state
 RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/notify-webhook
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/notify-webhook-primary
+RUSTFS_AUDIT_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/audit-webhook-primary
+RUSTFS_KMS_KEY_DIR=/srv/kms-keys
 RUSTFS_OBS_LOG_DIRECTORY=/srv/rustfs-logs
 ENVEOF
 : > "$PACKAGE_SCRIPT_LOG"
 run_script after-install configure 1.0.0
 cat > "${test_tmp}/expected-dropin" <<'DROPIN'
 # Managed by rustfs package postinst for existing configuration paths.
-ReadWritePaths=-/mnt/disk1/rustfs -/mnt/disk2/rustfs -/mnt/disk3/rustfs -/mnt/disk4/rustfs -/srv/notify-webhook -/srv/rustfs-drive -/srv/rustfs-logs -/srv/rustfs-state
+[Service]
+ReadWritePaths=-/mnt/disk01/rustfs -/mnt/disk02/rustfs -/mnt/disk03/rustfs -/mnt/disk04/rustfs -/mounts/disk1 -/mounts/disk2 -/mounts/disk3 -/mounts/disk4 -/srv/audit-webhook-primary -/srv/kms-keys -/srv/notify-webhook -/srv/notify-webhook-primary -/srv/rustfs-drive -/srv/rustfs-logs -/srv/rustfs-state
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+grep -Fxq '[Service]' "$dropin_file"
+
+# systemd-analyze verify must accept the generated section; a missing [Service]
+# header would leave ReadWritePaths in [Install] and make verify fail.
+if command -v systemd-analyze >/dev/null 2>&1; then
+  verify_unit="${test_tmp}/verify-rustfs.service"
+  {
+    printf '[Unit]\nDescription=rustfs package drop-in verification\n\n[Service]\nExecStart=/bin/true\n\n[Install]\nWantedBy=multi-user.target\n'
+    cat "$dropin_file"
+  } > "$verify_unit"
+  if ! systemd-analyze verify "$verify_unit" > "${test_tmp}/verify.log" 2>&1; then
+    cat "${test_tmp}/verify.log" >&2
+    echo "FAIL: systemd-analyze verify rejected generated drop-in" >&2
+    exit 1
+  fi
+fi
+
+# Upgrades preserve the managed drop-in; uninstall removes it.
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-remove upgrade 1.0.1
+[[ -f $dropin_file ]]
+assert_log 'systemctl daemon-reload'
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-remove remove
+[[ ! -e $dropin_file ]]
+assert_log 'systemctl daemon-reload'
+
+# Recreate the drop-in before checking that an unset configuration removes it.
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-install configure 1.0.1
+[[ -f $dropin_file ]]
 
 # An unset configuration removes only the managed compatibility drop-in.
 : > "${test_tmp}/etc/default/rustfs"
@@ -169,5 +204,34 @@ if grep -Fq "chmod 660" "$perm_log"; then
   echo "FAIL: after-install mutated symlinked /etc/default/rustfs" >&2
   exit 1
 fi
+
+# Unsafe paths must be rejected or safely ignored while zero-padding is preserved.
+rm -f "${test_tmp}/etc/default/rustfs"
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/ /srv/../etc /data /data 226/NAMESPACE -/etc http://node{1...4}:9000/mounts/disk{01...04}"
+RUSTFS_TARGET_STORE_DIR=/srv/state /etc
+RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs # inline comment
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/../escape
+RUSTFS_KMS_KEY_DIR=/srv/kms{1...300}
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/data -/mounts/disk01 -/mounts/disk02 -/mounts/disk03 -/mounts/disk04
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# Symlinked drop-in files and directories must not be followed or written.
+rm -f "$dropin_file"
+printf 'keep\n' > "${test_tmp}/dropin-target"
+ln -s "${test_tmp}/dropin-target" "$dropin_file"
+run_script after-install configure 1.0.1
+[[ "$(cat "${test_tmp}/dropin-target")" == "keep" ]]
+rm -f "$dropin_file"
+mv "${test_tmp}/etc/systemd/system/rustfs.service.d" "${test_tmp}/real-dropin-dir"
+ln -s "${test_tmp}/real-dropin-dir" "${test_tmp}/etc/systemd/system/rustfs.service.d"
+run_script after-install configure 1.0.1
+[[ ! -e "${test_tmp}/real-dropin-dir/10-rustfs-package-paths.conf" ]]
 
 echo "PASS package service script contract"

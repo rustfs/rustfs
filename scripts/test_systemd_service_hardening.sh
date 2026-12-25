@@ -40,7 +40,7 @@ assert_setting ProtectControlGroups true
 assert_setting ProtectProc invisible
 assert_setting LockPersonality true
 assert_setting MemoryDenyWriteExecute true
-assert_setting RestrictAddressFamilies "AF_INET AF_INET6 AF_UNIX"
+assert_setting RestrictAddressFamilies "AF_INET AF_INET6 AF_UNIX AF_NETLINK"
 assert_setting RestrictNamespaces true
 assert_setting RestrictRealtime true
 assert_setting RestrictSUIDSGID true
