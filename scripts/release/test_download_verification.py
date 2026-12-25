@@ -205,6 +205,29 @@ class DownloadVerificationTests(unittest.TestCase):
         )
         self.assertNotEqual(missing.returncode, 0)
 
+        (self.fixtures / "SHA256SUMS.sigstore.json").write_text("{}")
+        (self.fixtures / "SHA256SUMS").write_text(f"{digest2}  {asset2}\n")
+        self.write_cli_release("v9.9.9", asset2, "c" * 64)
+        api_mismatch = subprocess.run(
+            ["sh", str(DOWNLOAD_RC), "amd64", "gnu", "v9.9.9", str(output)],
+            capture_output=True,
+            text=True,
+            env=self.env(),
+            check=False,
+        )
+        self.assertNotEqual(api_mismatch.returncode, 0, "API digest must match the verified SHA256SUMS digest")
+        self.assertIn("does not match the verified digest", api_mismatch.stderr)
+
+        self.write_cli_release("v9.9.9", asset2, digest2)
+        bad_signature = subprocess.run(
+            ["sh", str(DOWNLOAD_RC), "amd64", "gnu", "v9.9.9", str(output)],
+            capture_output=True,
+            text=True,
+            env=self.env(FAKE_COSIGN_FAIL="1"),
+            check=False,
+        )
+        self.assertNotEqual(bad_signature.returncode, 0, "failing Cosign verification must stop the download")
+
     def write_host_uname(self, system, machine):
         path = self.fake_bin / "uname"
         path.write_text(

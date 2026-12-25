@@ -26,7 +26,7 @@ tmp="$(mktemp "${TMPDIR:-/tmp}/cosign.XXXXXX")"
 trap 'rm -f "${tmp}"' EXIT
 
 curl --fail --location --retry 3 --output "${tmp}" "${url}"
-printf '%s  %s\n' "${sha256}" "${tmp}" | sha256sum --check -
+printf '%s  %s\n' "${sha256}" "${tmp}" | sha256sum -c -
 mkdir -p "$(dirname "${destination}")"
 cp "${tmp}" "${destination}"
 chmod 0755 "${destination}"
