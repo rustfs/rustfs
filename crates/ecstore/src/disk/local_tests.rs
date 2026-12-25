@@ -10650,6 +10650,42 @@ async fn test_delete_version_undo_restores_backup_when_other_versions_remain() {
 }
 
 #[tokio::test]
+async fn delete_version_accepts_v1_4_and_preserves_corrupt_metadata() {
+    let dir = tempfile::tempdir().expect("create disk root");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("disk root")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "bucket";
+    let object = "v14-object";
+    ensure_test_volume(&disk, bucket).await;
+    let data_dir = Uuid::new_v4();
+    let fi = test_file_info(object, Uuid::new_v4(), Some(data_dir), None);
+    let root = dir.path().join(bucket).join(object);
+    let path = root.join(STORAGE_FORMAT_FILE);
+    let payload = root.join(data_dir.to_string());
+    fs::create_dir_all(&payload).await.expect("create data directory");
+    fs::write(payload.join("part.1"), [42]).await.expect("write part");
+    let mut bytes = test_meta(fi.clone());
+    bytes[6..8].copy_from_slice(&4u16.to_le_bytes());
+    let mut corrupt = bytes.clone();
+    *corrupt.last_mut().expect("CRC trailer") ^= 1;
+    fs::write(&path, &corrupt).await.expect("write bad CRC");
+    let err = disk
+        .delete_version(bucket, object, fi.clone(), false, DeleteOptions::default())
+        .await
+        .expect_err("corrupt metadata must block deletion");
+    assert!(matches!(err, DiskError::FileCorrupt), "unexpected error: {err:?}");
+    assert_eq!(fs::read(&path).await.expect("preserved metadata"), corrupt);
+    assert_eq!(fs::read(payload.join("part.1")).await.expect("preserved part"), [42]);
+
+    fs::write(&path, bytes).await.expect("write valid v1.4 metadata");
+    disk.delete_version(bucket, object, fi, false, DeleteOptions::default())
+        .await
+        .expect("delete v1.4 object");
+    assert!(!path.exists());
+    assert!(!payload.exists());
+}
+
+#[tokio::test]
 async fn test_delete_versions_ignores_missing_non_deleted_version_and_deletes_existing() {
     use tempfile::tempdir;
 
@@ -14134,6 +14170,17 @@ async fn read_listing_metadata_bytes_covers_large_envelope_versions_and_non_recu
     assert_eq!(decoded_large.versions.len(), 48);
     assert!(decoded_large.data.as_slice().is_empty());
 
+    let mut later = full_large.clone();
+    later[6..8].copy_from_slice(&4u16.to_le_bytes());
+    let later_path = dir.path().join("v14-meta");
+    fs::write(&later_path, &later).await.expect("write v1.4 file");
+    let (envelope, _) = read_listing_metadata_bytes_std(std::fs::File::open(&later_path))
+        .ok()
+        .expect("read v1.4 listing envelope");
+    assert_eq!(envelope.len(), expected_envelope.len(), "listing must omit the 32 KiB inline body");
+    assert_eq!(envelope, later[..expected_envelope.len()]);
+    assert_eq!(FileMeta::load(&envelope).expect("decode v1.4").versions.len(), 48);
+
     // 4. Legacy v1.0 (> 4 KiB whole-file continuation), v1.1 (minor < 2, no CRC),
     // v1.2 (minor == 2, 5-byte CRC retained), and truncated header (want > size fallback).
     let mut v10_buf = b"XL2 ".to_vec();
@@ -14175,6 +14222,13 @@ async fn read_listing_metadata_bytes_covers_large_envelope_versions_and_non_recu
         .ok()
         .expect("read v1.2");
     assert_eq!(v12_got, &v12_buf[..8 + 5 + 10 + 5]);
+
+    v12_buf[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
+    fs::write(&later_path, &v12_buf).await.expect("write later minor");
+    let (later_small, _) = read_listing_metadata_bytes_std(std::fs::File::open(&later_path))
+        .ok()
+        .expect("read small envelope with later minor");
+    assert_eq!(later_small, v12_buf[..8 + 5 + 10 + 5]);
 
     let mut claimed_oversize = b"XL2 ".to_vec();
     claimed_oversize.extend_from_slice(&1u16.to_le_bytes());
@@ -18420,9 +18474,69 @@ async fn test_delete_volume() {
 
     disk.make_volumes(volumes.clone()).await.expect("operation should succeed");
 
-    disk.delete_volume("a", true).await.expect("operation should succeed");
+    disk.delete_volume("a123", true).await.expect("operation should succeed");
 
     let _ = fs::remove_dir_all(&p).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_operations_reject_reserved_control_volumes() {
+    let dir = tempfile::tempdir().expect("disk directory");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("native local disk");
+    let meta = dir.path().join(crate::disk::RUSTFS_META_BUCKET);
+    std::fs::create_dir_all(&meta).expect("meta dir");
+    std::fs::write(meta.join("format.json"), b"{}").expect("format control");
+    std::fs::create_dir_all(dir.path().join(crate::disk::RUSTFS_META_TMP_BUCKET)).expect("tmp dir");
+    let child = dir.path().join("bucket/child");
+    std::fs::create_dir_all(&child).expect("bucket child");
+    std::fs::write(child.join("format.json"), b"object").expect("bucket object");
+
+    for volume in [
+        crate::disk::RUSTFS_META_BUCKET,
+        crate::disk::MIGRATING_META_BUCKET,
+        crate::disk::RUSTFS_META_TMP_BUCKET,
+        "./.rustfs.sys",
+        "bucket/../.rustfs.sys",
+        ".RUSTFS.SYS",
+        "bucket/child",
+        "./.rustfs.sys/multipart",
+    ] {
+        assert!(
+            disk.delete_volume(volume, true).await.is_err(),
+            "delete_volume must refuse reserved volume {volume}"
+        );
+        assert!(
+            disk.delete_paths(volume, &["format.json".to_string()]).await.is_err(),
+            "delete_paths must refuse reserved volume {volume}"
+        );
+    }
+    assert!(meta.exists(), "reserved metadata directory must survive");
+    assert!(meta.join("format.json").exists(), "metadata file must survive");
+    assert!(child.join("format.json").exists(), "a nested path cannot be treated as a volume");
+
+    assert!(disk.delete_volume("ab", true).await.is_err());
+    assert!(disk.delete_paths("ab", &["file".to_string()]).await.is_err());
+
+    let hash = "a".repeat(64);
+    let upload = format!("{}x{}", Uuid::new_v4(), Uuid::new_v4());
+    let staging = dir
+        .path()
+        .join(crate::disk::RUSTFS_META_MULTIPART_BUCKET)
+        .join(&hash)
+        .join(&upload);
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("xl.meta"), b"part").expect("staging file");
+    assert!(
+        disk.delete_volume(crate::disk::RUSTFS_META_MULTIPART_BUCKET, true)
+            .await
+            .is_err()
+    );
+    disk.delete_paths(crate::disk::RUSTFS_META_MULTIPART_BUCKET, &[format!("{hash}/{upload}/xl.meta")])
+        .await
+        .expect("multipart staging cleanup must remain allowed");
+    assert!(!staging.join("xl.meta").exists());
 }
 
 #[tokio::test]
@@ -18526,6 +18640,75 @@ async fn get_object_path_for_io_rejects_symlink_leaf() {
     symlink(&outside_file, root_dir.path().join("bucket/object")).expect("object symlink should be created");
 
     assert!(matches!(disk.get_object_path_for_io("bucket", "object"), Err(DiskError::InvalidPath)));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn read_version_distinguishes_inaccessible_drive_from_denied_prefix() {
+    use crate::disk::error_reduce::{OBJECT_OP_IGNORED_ERRS, reduce_read_quorum_errs};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    // Root bypasses mode bits. Run the entire fixture as its unprivileged owner.
+    if rustix::process::geteuid().is_root() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "disk::local::test::read_version_distinguishes_inaccessible_drive_from_denied_prefix",
+            ])
+            .gid(65534)
+            .uid(65534)
+            .output()
+            .expect("run unprivileged regression");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "unprivileged regression failed: {output:?}"
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("disk root");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+    ensure_test_volume(&disk, "bucket").await;
+    let prefix = dir.path().join("bucket/object");
+    fs::create_dir_all(&prefix).await.expect("object prefix");
+    let version = Uuid::new_v4();
+    let metadata = test_meta(test_file_info("object", version, None, Some(Bytes::from_static(b"inline"))));
+    fs::write(prefix.join(STORAGE_FORMAT_FILE), metadata)
+        .await
+        .expect("object metadata");
+    let version_id = version.to_string();
+    for read_data in [false, true] {
+        let opts = ReadOptions {
+            read_data,
+            ..Default::default()
+        };
+        for (blocked, expected) in [
+            (prefix.as_path(), DiskError::FileAccessDenied),
+            (dir.path(), DiskError::DiskAccessDenied),
+        ] {
+            let original = fs::metadata(blocked).await.expect("directory mode").permissions();
+            fs::set_permissions(blocked, std::fs::Permissions::from_mode(0o000))
+                .await
+                .expect("deny traversal");
+            let result = disk.read_version("", "bucket", "object", &version_id, &opts).await;
+            fs::set_permissions(blocked, original).await.expect("restore traversal");
+            let error = result.expect_err("metadata must be inaccessible");
+            assert_eq!(error, expected, "blocked={blocked:?} read_data={read_data}");
+            if blocked == dir.path() {
+                assert_eq!(
+                    reduce_read_quorum_errs(&[Some(error)], OBJECT_OP_IGNORED_ERRS, 1),
+                    Some(DiskError::ErasureReadQuorum)
+                );
+            }
+        }
+        let restored = disk
+            .read_version("", "bucket", "object", &version_id, &opts)
+            .await
+            .expect("restored version");
+        assert_eq!(restored.version_id, Some(version));
+    }
 }
 
 #[cfg(unix)]
@@ -21566,6 +21749,7 @@ fn cancelled_whole_file_io_retains_only_its_native_device() {
                 std::fs::write(dir.path().join("bucket/object"), CONTENT).expect("object");
                 let path = disk.io_get_object_open_path("bucket", "object").expect("native path");
                 let _sync_probe = durable_rename.then(|| os::file_sync_probe::set_blocking(&disk.root));
+                let queue = Arc::downgrade(&disk.blocking_queue);
                 let wrapper = LocalDiskWrapper::new(Arc::new(disk), false);
                 let first = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
                 let second = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
@@ -21640,7 +21824,18 @@ fn cancelled_whole_file_io_retains_only_its_native_device() {
                 } else {
                     release_tx.send(()).expect("release native work before assertions");
                 }
-                tokio::task::spawn_blocking(|| ()).await.expect("native read queue drained");
+                if conditional {
+                    // Draining the caller's Tokio pool cannot fence a dedicated fsync worker.
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while queue.strong_count() != 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("conditional write worker released the fixture queue");
+                } else {
+                    tokio::task::spawn_blocking(|| ()).await.expect("native read queue drained");
+                }
                 assert_eq!([node.snapshot().active, first.snapshot().active, second.snapshot().active], [0, 0, 0]);
                 assert_eq!(node.completed(), Some(0), "cancellation is not completed work");
                 assert_eq!(
@@ -26106,6 +26301,43 @@ async fn conditional_file_update_dir_fsync_failure_restores_previous_bytes() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn conditional_mrf_manifest_uses_one_fsync_job_per_mutation() {
+    use tempfile::tempdir;
+
+    const MANIFEST: &str = ".heal-mrf-commit.0.bin";
+    let _mode = durability_mode_override::set(DurabilityMode::Relaxed);
+    let dir = tempdir().expect("create manifest disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open manifest disk");
+    disk.wait_for_multipart_index_bootstrap().await;
+    disk.wait_for_startup_cleanup().await;
+    let first = Bytes::from_static(b"first");
+    let second = Bytes::from_static(b"second");
+
+    for (expected, replacement) in [
+        (None, Some(first.clone())),
+        (Some(first), Some(second.clone())),
+        (Some(second), None),
+    ] {
+        let jobs = disk.blocking_queue.submitted_jobs_for_test();
+        let fsync_jobs = disk.blocking_queue.submitted_fsync_jobs_for_test();
+        assert_eq!(
+            disk.compare_and_update_file(RUSTFS_META_BUCKET, MANIFEST, expected, replacement)
+                .await
+                .expect("commit MRF manifest mutation"),
+            ConditionalFileUpdate::Updated
+        );
+        assert_eq!(
+            disk.blocking_queue.submitted_fsync_jobs_for_test() - fsync_jobs,
+            1,
+            "MRF manifest syncs must stay off the foreground blocking pool even under relaxed durability"
+        );
+        assert_eq!(disk.blocking_queue.submitted_jobs_for_test() - jobs, 1);
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn conditional_mrf_manifest_dir_fsync_failure_keeps_recovery_anchors() {
@@ -27597,6 +27829,13 @@ fn read_metadata_only_from_reader_handles_short_reads_large_envelopes_and_errors
     .expect("read_metadata_only_from_reader on small meta");
     assert!(!size_fn_called, "small (<4 KiB) envelope must not call size_fn / fstat");
     assert_eq!(actual_small, expected_small);
+
+    let mut later = small_full.clone();
+    later[6..8].copy_from_slice(&4u16.to_le_bytes());
+    let mut reader = std::io::Cursor::new(&later);
+    let envelope = read_metadata_only_from_reader(&mut reader, |_| panic!("v1.4 small envelope should skip fstat"))
+        .expect("read v1.4 small envelope");
+    assert_eq!(envelope, later[..expected_small.len()]);
 
     // 2. Large (> 4 KiB) envelope with 48 versions + trailing 8 KiB inline payload across 512-byte short reads:
     // must call size_fn once and match read_xl_meta_no_data_sync byte-for-byte.

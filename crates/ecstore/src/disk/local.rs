@@ -34,6 +34,8 @@ mod delete_timing;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
 mod fd_cache_tests;
+#[cfg(any(target_os = "linux", test))]
+mod inline_sync;
 mod multipart_index;
 pub(in crate::disk) mod multipart_source_abort;
 mod multipart_source_recovery;
@@ -484,8 +486,30 @@ impl Drop for ListingReadAhead<'_> {
 
 const LISTING_META_INITIAL_READ_BYTES: usize = 4 << 10;
 
+#[cfg(target_os = "linux")]
+fn classify_published_open_error(root: &os::PublicationRoot, path: &Path, error: IoError) -> IoError {
+    use rustix::fs::{Access, AtFlags, accessat};
+
+    // A failed lookup of xl.meta alone cannot distinguish a denied prefix from
+    // a drive that lost search permission. Confirm the latter on the same
+    // pinned mount before reporting an unavailable disk to the quorum reducer.
+    if error.raw_os_error() == Some(libc::EACCES)
+        && path.ends_with(STORAGE_FORMAT_FILE)
+        && let Ok(relative) = path.strip_prefix(root.io_path())
+        && let Some(bucket) = relative.iter().next().and_then(|name| name.to_str())
+        && !crate::bucket::utils::is_meta_bucketname(bucket)
+        && relative.iter().nth(2).is_some()
+        && accessat(root.directory().as_ref(), ".", Access::EXEC_OK, AtFlags::EACCESS) == Err(rustix::io::Errno::ACCESS)
+    {
+        return DiskError::DiskAccessDenied.into();
+    }
+    error
+}
+
 fn read_published_file<T>(root: &os::PublicationRoot, path: &Path, read: impl FnOnce(std::io::Result<std::fs::File>) -> T) -> T {
     let opened = root.open_readonly(path);
+    #[cfg(target_os = "linux")]
+    let opened = opened.map_err(|error| classify_published_open_error(root, path, error));
     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
     if opened.is_ok() {
         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::MetadataReadAfterOpen, path);
@@ -598,7 +622,7 @@ fn read_metadata_only_from_reader<R: std::io::Read>(
             }
             Ok(read_bytes) => {
                 n += read_bytes;
-                if let Ok((tmp_buf, 1, minor @ 1..=3)) = FileMeta::check_xl2_v1(&initial_buf[..n])
+                if let Ok((tmp_buf, 1, minor @ 1..)) = FileMeta::check_xl2_v1(&initial_buf[..n])
                     && let Ok((sz, rest)) = FileMeta::read_bytes_header(tmp_buf)
                 {
                     let header_len = n - rest.len();
@@ -671,7 +695,7 @@ fn read_listing_metadata_bytes_std(
             }
             Ok(read_bytes) => {
                 n += read_bytes;
-                if let Ok((tmp_buf, 1, minor @ 1..=3)) = FileMeta::check_xl2_v1(&initial_buf[..n])
+                if let Ok((tmp_buf, 1, minor @ 1..)) = FileMeta::check_xl2_v1(&initial_buf[..n])
                     && let Ok((sz, rest)) = FileMeta::read_bytes_header(tmp_buf)
                 {
                     let header_len = n - rest.len();
@@ -707,7 +731,7 @@ fn read_listing_metadata_bytes_std(
         let size = usize::try_from(metadata.len()).map_err(|err| ReadAllError::Disk(DiskError::other(err)))?;
         let want = match (major, minor) {
             (1, 0) => Some(size),
-            (1, 1..=3) => FileMeta::read_bytes_header(tmp_buf).ok().and_then(|(sz, rest)| {
+            (1, 1..) => FileMeta::read_bytes_header(tmp_buf).ok().and_then(|(sz, rest)| {
                 let header_len = initial_buf.len() - rest.len();
                 let crc_len = if minor >= 2 { 5 } else { 0 };
                 (sz as usize).checked_add(header_len)?.checked_add(crc_len)
@@ -9548,6 +9572,8 @@ pub struct LocalDisk {
     exit_signal: Option<tokio::sync::broadcast::Sender<()>>,
     io_backend: Arc<dyn LocalIoBackend>,
     file_sync_permits: Arc<Semaphore>,
+    #[cfg(target_os = "linux")]
+    inline_sync: Option<Arc<inline_sync::InlineSync>>,
     blocking_queue: Arc<os::DiskBlockingQueue>,
     snapshot_leases: Arc<ParkingLotMutex<SnapshotLeaseRegistry>>,
     volume_mutation_fences: Arc<VolumeMutationFenceRegistry>,
@@ -10470,6 +10496,8 @@ impl LocalDisk {
             )
             .await,
             file_sync_permits: os::disk_file_sync_limiter(&root),
+            #[cfg(target_os = "linux")]
+            inline_sync: None,
             blocking_queue,
             snapshot_leases: Arc::new(ParkingLotMutex::new(SnapshotLeaseRegistry::default())),
             volume_mutation_fences: volume_mutation_fence_registry(&root),
@@ -10483,6 +10511,10 @@ impl LocalDisk {
         disk.major = info.major;
         disk.minor = info.minor;
         disk.fstype = info.fstype;
+        #[cfg(target_os = "linux")]
+        {
+            disk.inline_sync = inline_sync::InlineSync::for_filesystem(&disk.fstype);
+        }
 
         // if root {
         //     return Err(Error::new(DiskError::DriveIsRoot));
@@ -18197,17 +18229,20 @@ impl DiskAPI for LocalDisk {
             }
             Ok(())
         };
+        #[cfg(any(unix, windows))]
+        let file_path = self.io_get_object_path(volume, path)?;
+        #[cfg(any(unix, windows))]
+        let sync_metadata = effective_durability(volume).syncs_recovery_protocol_state();
+
         #[cfg(unix)]
-        {
+        let operation = {
             use std::io::Write as _;
 
-            let file_path = self.io_get_object_path(volume, path)?;
             let path = path.to_string();
-            let sync_metadata = effective_durability(volume).syncs_recovery_protocol_state();
             os::record_native_publication(&file_path);
             #[cfg(target_os = "linux")]
             let mount_lease = self.mount_lease.clone();
-            return Ok(spawn_blocking_with_disk_io_permit(None, move || {
+            move |_: &dyn Fn() -> bool| {
                 #[cfg(target_os = "linux")]
                 let _mount_lease = mount_lease;
                 let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([file_path.as_path()]);
@@ -18325,17 +18360,13 @@ impl DiskAPI for LocalDisk {
                 })();
                 drop(lock);
                 result
-            })
-            .await
-            .map_err(DiskError::from)??);
-        }
+            }
+        };
 
         #[cfg(windows)]
-        {
-            let file_path = self.io_get_object_path(volume, path)?;
-            let sync_metadata = effective_durability(volume).syncs_recovery_protocol_state();
+        let operation = {
             let publication_root = self.publication_root.clone();
-            return Ok(spawn_blocking_with_disk_io_permit(None, move || {
+            move |_: &dyn Fn() -> bool| {
                 #[cfg(test)]
                 run_owned_file_before_open(&file_path);
                 os::compare_and_update_control_file(
@@ -18346,9 +18377,19 @@ impl DiskAPI for LocalDisk {
                     &publication_root,
                     commit_allowed,
                 )
-            })
-            .await
-            .map_err(DiskError::from)??);
+            }
+        };
+
+        #[cfg(any(unix, windows))]
+        {
+            // Only scoped writes are cancellable at commit_allowed. Ordinary CAS
+            // must finish even when the queue's response receiver has gone away.
+            let result = if sync_metadata {
+                self.blocking_queue.run_fsync_cancellable(operation).await
+            } else {
+                self.blocking_queue.run_cancellable(operation).await
+            };
+            result.map_err(DiskError::from)
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -20342,6 +20383,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_paths(&self, volume: &str, paths: &[String]) -> Result<()> {
+        super::validate_delete_volume(volume, true)?;
         for path in paths {
             pool_meta_native::reject_raw_path(&self.root, volume, path)?;
             multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
@@ -20973,6 +21015,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
+        super::validate_delete_volume(volume, false)?;
         let p = self.io_get_bucket_path(volume)?;
         invalidate_append_directory_synced(&self.append_directory_synced, &p);
         // Deferred cleanup can recheck a retired generation under its metadata

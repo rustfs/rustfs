@@ -19,7 +19,7 @@
 use super::io_primitives::{disk_call_counters, rename_fanout_barrier};
 use super::metadata_quorum::{
     MetadataAbsenceTally, MetadataDiskObservation, MetadataQuorumAccumulator, is_metadata_fanout_ignored_error,
-    metadata_early_stop_candidate_matches,
+    metadata_early_stop_candidate_matches, versioned_put_absence,
 };
 use crate::diagnostics::get::{
     GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_BODY_VERIFY, GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_DELETED,
@@ -264,6 +264,37 @@ impl From<&BatchReadVersionItem> for ExpectedBatchReadVersionItem {
             path: item.path.clone(),
             version_id: item.version_id.clone(),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::set_disk) enum AbsencePolicy<'a> {
+    Wait,
+    ReturnWhenDecided,
+    VersionedPutHead {
+        staged: &'a [Option<DiskStore>],
+        write_quorum: usize,
+    },
+}
+
+impl AbsencePolicy<'_> {
+    fn can_commit_absence(self, slots: &[MetadataDiskObservation], disks: &[Option<DiskStore>], parity: usize) -> bool {
+        let Self::VersionedPutHead { staged, write_quorum } = self else {
+            return false;
+        };
+        // The storage class used for this write can require more shards than
+        // the default read policy. Failed staging slots cannot publish either.
+        versioned_put_absence(slots, parity)
+            && slots
+                .iter()
+                .filter(|slot| {
+                    matches!(slot.result, Some(Err(DiskError::FileNotFound)))
+                        && disks[slot.disk_index]
+                            .as_ref()
+                            .is_some_and(|disk| staged.iter().flatten().any(|target| Arc::ptr_eq(disk, target)))
+                })
+                .count()
+                >= write_quorum
     }
 }
 
@@ -1163,7 +1194,7 @@ impl SetDisks {
             true,
             0,
             MetadataBatching::Disabled,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
     }
@@ -1238,16 +1269,16 @@ impl SetDisks {
             caller_allows_early_stop,
             default_parity_count,
             MetadataBatching::Disabled,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
     }
 
     /// The metadata fan-out behind an object lookup (`get_object_fileinfo*`).
     ///
-    /// With `allow_absence_cutoff` it stops waiting for slower drives once a
-    /// strict majority reports the key absent (see `MetadataAbsenceTally`).
-    /// Only callers that report that not-found answer unchanged may set it.
+    /// Ordinary lookups may return a decided absence immediately. A versioned
+    /// PUT instead dispatches every drive and gives outstanding reads the same
+    /// grace as a matching head before validating the final observations.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::set_disk) async fn read_metadata_for_object_lookup(
         disks: &[Option<DiskStore>],
@@ -1259,7 +1290,7 @@ impl SetDisks {
         caller_allows_early_stop: bool,
         default_parity_count: usize,
         batching: MetadataBatching,
-        allow_absence_cutoff: bool,
+        absence_policy: AbsencePolicy<'_>,
     ) -> disk::error::Result<MetadataReadResult> {
         Self::read_metadata_inner(
             disks,
@@ -1274,7 +1305,7 @@ impl SetDisks {
             caller_allows_early_stop,
             default_parity_count,
             batching,
-            allow_absence_cutoff,
+            absence_policy,
         )
         .await
     }
@@ -1305,7 +1336,7 @@ impl SetDisks {
             MetadataBatching::Disabled,
             false,
             0,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
     }
@@ -1329,11 +1360,7 @@ impl SetDisks {
         caller_allows_early_stop: bool,
         default_parity_count: usize,
         batching: MetadataBatching,
-        // Stop waiting once the not-found answer is decided. Only callers that
-        // report that answer unchanged may set this; absence proofs that need
-        // every drive (versioned PUT heads, clean-absence checks, replication
-        // proxy fallbacks) keep waiting.
-        allow_absence_cutoff: bool,
+        absence_policy: AbsencePolicy<'_>,
     ) -> disk::error::Result<MetadataReadResult> {
         let early_stop_enabled =
             caller_allows_early_stop && observe && (is_get_metadata_early_stop_enabled() || is_version_early_stop_enabled());
@@ -1352,7 +1379,7 @@ impl SetDisks {
                 non_inline_data_read_early_stop_allowed(read_data, bucket, object),
                 default_parity_count,
                 batching,
-                allow_absence_cutoff,
+                matches!(absence_policy, AbsencePolicy::ReturnWhenDecided),
             )
             .await;
         }
@@ -1378,7 +1405,7 @@ impl SetDisks {
             batching,
             true,
             default_parity_count,
-            allow_absence_cutoff,
+            absence_policy,
         )
         .await
     }
@@ -1397,7 +1424,7 @@ impl SetDisks {
         batching: MetadataBatching,
         allow_straggler_cutoff: bool,
         default_parity_count: usize,
-        allow_absence_cutoff: bool,
+        absence_policy: AbsencePolicy<'_>,
     ) -> disk::error::Result<MetadataReadResult> {
         let timing_enabled = observe && rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = timing_enabled.then(Instant::now);
@@ -1563,7 +1590,7 @@ impl SetDisks {
                         slots[index].result = Some(Err(DiskError::Unexpected));
                     }
                 }
-                if allow_absence_cutoff
+                if matches!(absence_policy, AbsencePolicy::ReturnWhenDecided)
                     && !pending.is_empty()
                     && absence.is_decided(disks.len(), default_parity_count, !version_id.is_empty())
                 {
@@ -1575,9 +1602,10 @@ impl SetDisks {
                     break;
                 }
                 if grace_sleep.is_none()
-                    && !conflicting
                     && !pending.is_empty()
-                    && required_quorum.is_some_and(|quorum| matching_votes >= quorum)
+                    && ((!conflicting && required_quorum.is_some_and(|quorum| matching_votes >= quorum))
+                        || (absence.is_decided(disks.len(), default_parity_count, false)
+                            && absence_policy.can_commit_absence(&slots, disks, default_parity_count)))
                 {
                     grace_sleep.set(Some(tokio::time::sleep(FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE)));
                 }
@@ -2428,7 +2456,7 @@ mod tests {
             };
 
             let before_fill = tokio::time::Instant::now();
-            let mut last = Box::pin(enqueue_coalesced_read_version(disk, item(), &opts, MetadataBatching::Get));
+            let mut last = std::pin::pin!(enqueue_coalesced_read_version(disk, item(), &opts, MetadataBatching::Get));
             let _ = futures::poll!(last.as_mut());
             for _ in 0..4 {
                 if delayed_flush.is_finished() {

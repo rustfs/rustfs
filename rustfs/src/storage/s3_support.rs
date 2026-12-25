@@ -414,7 +414,7 @@ pub(crate) fn validate_object_key(key: &str, operation: &str) -> S3Result<()> {
     // the bare key `__XLDIR__` makes the walk schedule the directory it is
     // scanning as its own child until the stack overflows, and keys below a
     // `*__XLDIR__/` segment vanish from listings and quota accounting.
-    if key.contains(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
+    if rustfs_utils::path::contains_dir_marker(key) {
         return Err(S3Error::with_message(
             S3ErrorCode::InvalidArgument,
             "Object key contains a reserved directory marker",
@@ -1176,13 +1176,23 @@ mod object_key_admission_tests {
             "prefix__XLDIR__/object",
             "object__XLDIR__",
             "a/__XLDIR__/b",
+            "dir/__XLDIR__/child",
         ] {
             for operation in ["PutObject", "COPY (dest)", "CreateMultipartUpload", "CompleteMultipartUpload"] {
                 assert!(validate_object_key(key, operation).is_err(), "{operation}: {key}");
             }
         }
-        for key in ["ordinary/key", "xldir", "__xldir__", "directory/", "unicode-中文"] {
+        for key in ["ordinary/key", "xldir", "directory/", "unicode-中文"] {
             assert!(validate_object_key(key, "PutObject").is_ok(), "{key}");
         }
+        assert_eq!(
+            validate_object_key("__xldir__", "PutObject").is_ok(),
+            !cfg!(target_os = "windows"),
+            "case variants are reserved only where storage decodes the marker case-insensitively"
+        );
+        assert_eq!(
+            validate_object_key("prefix/__Xldir__/object", "PutObject").is_ok(),
+            !cfg!(target_os = "windows")
+        );
     }
 }

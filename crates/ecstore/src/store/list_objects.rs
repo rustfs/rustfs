@@ -35,7 +35,7 @@ use crate::error::{
     Error, Result, StorageError, is_all_disk_not_found, is_all_not_found, is_all_volume_not_found, to_object_err,
 };
 use crate::object_api::{ObjectInfo, ObjectOptions};
-use crate::set_disk::SetDisks;
+use crate::set_disk::{KeyAbsence, SetDisks};
 use crate::storage_api_contracts::list::{
     AuthoritativeListOperations, ListObjectsInfo as StorageListObjectsInfo, StorageListObjectVersionsInfo,
     StorageListObjectsV2Info, StorageObjectInfoOrErr, StorageWalkOptions, VersionMarker, WalkVersionsSortOrder,
@@ -1672,7 +1672,9 @@ impl ECStore {
             .acquire_object_read_lock_if_needed("lifecycle_versions", bucket, &disk_object, &mut opts)
             .await?;
 
-        let versions = self.read_object_version_history(bucket, object, &[]).await?;
+        let versions = self
+            .read_object_version_history(bucket, object, &[], KeyAbsence::EveryDrive)
+            .await?;
         if self.pools.is_empty()
             || bucket_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
             || opts
@@ -1691,11 +1693,45 @@ impl ECStore {
             .collect())
     }
 
+    /// Every version of `object`, including those with a pending purge, which
+    /// listings leave out. Metadata that cannot be read is an error, never a
+    /// shorter history.
+    ///
+    /// Takes no namespace lock: a replication worker calls this while its
+    /// source reader holds the read lock, and a second one could wait behind a
+    /// queued writer. Without the lock a concurrent metadata update can leave
+    /// the drives briefly without a read quorum, so a failure is tried again.
+    pub(crate) async fn read_replication_version_history(&self, bucket: &str, object: &str) -> Result<Vec<ObjectInfo>> {
+        const ATTEMPTS: u32 = 3;
+        const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+        let retired = self.completed_decommission_pools().await;
+        let mut attempt = 1;
+        let versions = loop {
+            match self
+                .read_object_version_history(bucket, object, &retired, KeyAbsence::Quorum)
+                .await
+            {
+                Ok(versions) => break versions,
+                Err(error) if attempt == ATTEMPTS => return Err(error),
+                Err(_) => {
+                    attempt += 1;
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+            }
+        };
+        Ok(versions
+            .into_iter()
+            .map(|version| ObjectInfo::from_owned_file_info(version, bucket, object, false))
+            .collect())
+    }
+
     pub(super) async fn read_object_version_history(
         &self,
         bucket: &str,
         object: &str,
         retired: &[usize],
+        absence: KeyAbsence,
     ) -> Result<Vec<rustfs_filemeta::FileInfo>> {
         // As with version listings, include every physical set: migration can
         // leave a key's history in more than its current hash destination.
@@ -1705,7 +1741,7 @@ impl ECStore {
             .enumerate()
             .filter(|(index, _)| !retired.contains(index))
             .flat_map(|(_, pool)| &pool.disk_set)
-            .map(|set| set.read_object_version_history(bucket, object));
+            .map(|set| set.read_object_version_history(bucket, object, absence));
         let mut entries = Vec::new();
         for result in join_all(reads).await {
             if let Some(entry) = result.map_err(|error| to_object_err(error.into(), vec![bucket, object]))? {

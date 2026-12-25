@@ -20,7 +20,10 @@ use std::collections::HashMap;
 use time::OffsetDateTime;
 
 use super::key_name::KeyName;
-use super::{addr::AddrFunc, binary::BinaryFunc, bool_null::BoolFunc, date::DateFunc, number::NumberFunc, string::StringFunc};
+use super::{
+    addr::AddrFunc, binary::BinaryFunc, bool_null::BoolFunc, bool_null::key_empty_string_is_absent, date::DateFunc,
+    number::NumberFunc, string::StringFunc,
+};
 use crate::policy::function::Quantifier;
 
 #[derive(Clone, Deserialize, Debug)]
@@ -212,36 +215,11 @@ impl Condition {
     }
 
     pub fn has_any_key_in(&self, values: &HashMap<String, Vec<String>>) -> bool {
-        use Condition::*;
-        match self {
-            StringEquals(s)
-            | StringNotEquals(s)
-            | StringEqualsIgnoreCase(s)
-            | StringNotEqualsIgnoreCase(s)
-            | StringLike(s)
-            | StringNotLike(s)
-            | ArnLike(s)
-            | ArnNotLike(s)
-            | ArnEquals(s)
-            | ArnNotEquals(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            BinaryEquals(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            IpAddress(s) | NotIpAddress(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            Null(s) | Bool(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            NumericEquals(s)
-            | NumericNotEquals(s)
-            | NumericLessThan(s)
-            | NumericLessThanEquals(s)
-            | NumericGreaterThan(s)
-            | NumericGreaterThanIfExists(s)
-            | NumericGreaterThanEquals(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            DateEquals(s)
-            | DateNotEquals(s)
-            | DateLessThan(s)
-            | DateLessThanEquals(s)
-            | DateGreaterThan(s)
-            | DateGreaterThanEquals(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            IfExists(inner) => inner.has_any_key_in(values),
-        }
+        self.keys().into_iter().any(|key| {
+            values
+                .get(&key.name())
+                .is_some_and(|present| !key_empty_string_is_absent(key) || present.iter().any(|value| !value.is_empty()))
+        })
     }
 
     pub fn references_key_name(&self, key_name: &KeyName) -> bool {
@@ -660,6 +638,25 @@ mod tests {
         assert!(
             !cond.evaluate_with_resolver(Quantifier::None, &values, None).await,
             "IfExists should delegate to inner and return false when values differ"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_if_exists_treats_only_empty_source_ip_as_absent() {
+        let source_ip: Functions = serde_json::from_slice(br#"{"NullIfExists":{"aws:SourceIp":"false"}}"#)
+            .expect("NullIfExists with aws:SourceIp parses");
+        let values = HashMap::from([("SourceIp".to_string(), vec![String::new()])]);
+        assert!(
+            source_ip.evaluate(&values).await,
+            "empty aws:SourceIp must be absent for IfExists and Null consistently"
+        );
+
+        let user_agent: Functions = serde_json::from_slice(br#"{"NullIfExists":{"aws:UserAgent":"true"}}"#)
+            .expect("NullIfExists with aws:UserAgent parses");
+        let values = HashMap::from([("UserAgent".to_string(), vec![String::new()])]);
+        assert!(
+            !user_agent.evaluate(&values).await,
+            "empty values for other keys remain present for IfExists and Null"
         );
     }
 }

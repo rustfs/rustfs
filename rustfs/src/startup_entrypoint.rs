@@ -2208,7 +2208,7 @@ fn run_server<'a>(
         let startup_plan = match crate::pool_reload::verify_startup_peer_topology_agreement_pre_store(
             &server_ctx,
             &endpoint_pools,
-            &instance_ctx,
+            &readiness,
             &storage_shutdown_token,
         )
         .await
