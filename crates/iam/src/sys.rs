@@ -3104,16 +3104,16 @@ where
         if !Policy::default().is_allowed(&shape_args).await {
             return Err(IamError::InvalidArgument);
         }
-        if let Some(policy) = resource_policy {
-            if let Err(error) = policy.is_valid() {
-                let tolerated = matches!(args.action, Action::S3Action(_))
-                    && matches!(
-                        &error,
-                        rustfs_policy::error::Error::PolicyError(rustfs_policy::policy::Error::KmsUnsupportedInBucketPolicy)
-                    );
-                if !tolerated {
-                    return Err(error.into());
-                }
+        if let Some(policy) = resource_policy
+            && let Err(error) = policy.is_valid()
+        {
+            let tolerated = matches!(args.action, Action::S3Action(_))
+                && matches!(
+                    &error,
+                    rustfs_policy::error::Error::PolicyError(rustfs_policy::policy::Error::KmsUnsupportedInBucketPolicy)
+                );
+            if !tolerated {
+                return Err(error.into());
             }
         }
 
