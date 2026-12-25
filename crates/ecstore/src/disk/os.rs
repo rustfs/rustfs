@@ -7101,13 +7101,16 @@ pub(in crate::disk) fn open_linux_relative(
 }
 
 #[cfg(target_os = "linux")]
-fn open_linux_relative_legacy(
+pub(in crate::disk) fn open_linux_relative_legacy(
     directory: &std::fs::File,
     relative: &Path,
     flags: rustix::fs::OFlags,
     mode: rustix::fs::Mode,
 ) -> io::Result<std::fs::File> {
     use rustix::fs::OFlags;
+    if linux_relative_path_has_invalid_component(relative) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative disk path"));
+    }
 
     let mut parent = None;
     let mut components = relative
@@ -16379,6 +16382,11 @@ mod fd_relative_tests {
         assert_eq!(bytes, b"data");
         for relative in ["link/data", "parent/link"] {
             assert!(open_linux_relative_legacy(root.directory(), Path::new(relative), flags, Mode::empty()).is_err());
+        }
+        for relative in ["../data", "/parent/data", "parent/../data"] {
+            let error = open_linux_relative_legacy(root.directory(), Path::new(relative), flags, Mode::empty())
+                .expect_err("invalid relative component");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
     }
 
