@@ -142,19 +142,22 @@ fn payload() -> Vec<u8> {
     (0..OBJECT_SIZE).map(|i| (i % 251) as u8).collect()
 }
 
-/// Sign and send an admin request in-process (no `awscurl`).
-///
-/// Thin wrapper over [`crate::common::admin_request`], kept local so the call
-/// sites below keep their `Option<&str>` body shape.
+/// Sign requests for the hot server's management listener, including status polling and cancellation.
 async fn signed_admin_request(
-    base_url: &str,
+    hot: &RustFSTestEnvironment,
     method: Method,
     path: &str,
     body: Option<&str>,
-    access_key: &str,
-    secret_key: &str,
 ) -> Result<(reqwest::StatusCode, String), Box<dyn std::error::Error + Send + Sync>> {
-    crate::common::admin_request(base_url, method, path, body.map(str::to_string), access_key, secret_key).await
+    crate::common::admin_request(
+        &hot.management_url()?,
+        method,
+        path,
+        body.map(str::to_string),
+        &hot.access_key,
+        &hot.secret_key,
+    )
+    .await
 }
 
 /// Wire `hot` -> `cold` as a `TierType::RustFS` remote tier via `AddTier`.
@@ -182,21 +185,12 @@ async fn add_rustfs_tier(hot: &RustFSTestEnvironment, cold: &RustFSTestEnvironme
     let mut recovery_changed = false;
     loop {
         if recovery_changed {
-            let (status, _) =
-                signed_admin_request(&hot.url, Method::GET, &verify_path, None, &hot.access_key, &hot.secret_key).await?;
+            let (status, _) = signed_admin_request(hot, Method::GET, &verify_path, None).await?;
             if status.is_success() {
                 return Ok(());
             }
         }
-        let (status, resp) = signed_admin_request(
-            &hot.url,
-            Method::PUT,
-            "/rustfs/admin/v3/tier",
-            Some(&body),
-            &hot.access_key,
-            &hot.secret_key,
-        )
-        .await?;
+        let (status, resp) = signed_admin_request(hot, Method::PUT, "/rustfs/admin/v3/tier", Some(&body)).await?;
         if status.is_success() {
             return Ok(());
         }
@@ -225,7 +219,7 @@ async fn clear_rustfs_tiers_force(hot: &RustFSTestEnvironment) -> TestResult {
     loop {
         let rand = clear_tiers_confirmation_token(OffsetDateTime::now_utc());
         let path = format!("/rustfs/admin/v3/tier/clear?rand={rand}&force=true");
-        let (status, resp) = signed_admin_request(&hot.url, Method::POST, &path, None, &hot.access_key, &hot.secret_key).await?;
+        let (status, resp) = signed_admin_request(hot, Method::POST, &path, None).await?;
         if status.is_success() {
             return Ok(());
         }
@@ -528,7 +522,7 @@ async fn manual_transition_run_with_max_and_continuation(
         path.push_str("&continuationToken=");
         path.push_str(&urlencoding::encode(token));
     }
-    let (status, body) = signed_admin_request(&hot.url, Method::POST, &path, None, &hot.access_key, &hot.secret_key).await?;
+    let (status, body) = signed_admin_request(hot, Method::POST, &path, None).await?;
     if !status.is_success() {
         return Err(format!("manual transition run failed: status={status}, body={body}").into());
     }
@@ -560,7 +554,7 @@ async fn manual_transition_async_run_raw(
     let path = format!(
         "/rustfs/admin/v3/ilm/transition/run?bucket={bucket}&prefix={prefix}&tier={tier}&dryRun={dry_run}&maxObjects={max_objects}&mode=async"
     );
-    signed_admin_request(&hot.url, Method::POST, &path, None, &hot.access_key, &hot.secret_key).await
+    signed_admin_request(hot, Method::POST, &path, None).await
 }
 
 async fn manual_transition_job_status(
@@ -577,15 +571,14 @@ async fn manual_transition_job_status_raw(
     hot: &RustFSTestEnvironment,
     status_endpoint: &str,
 ) -> Result<(reqwest::StatusCode, String), Box<dyn std::error::Error + Send + Sync>> {
-    signed_admin_request(&hot.url, Method::GET, status_endpoint, None, &hot.access_key, &hot.secret_key).await
+    signed_admin_request(hot, Method::GET, status_endpoint, None).await
 }
 
 async fn manual_transition_job_cancel(
     hot: &RustFSTestEnvironment,
     status_endpoint: &str,
 ) -> Result<ManualTransitionJobStatusResponse, Box<dyn std::error::Error + Send + Sync>> {
-    let (status, body) =
-        signed_admin_request(&hot.url, Method::DELETE, status_endpoint, None, &hot.access_key, &hot.secret_key).await?;
+    let (status, body) = signed_admin_request(hot, Method::DELETE, status_endpoint, None).await?;
     assert_eq!(status, reqwest::StatusCode::OK, "manual transition job cancel response: {body}");
     assert_manual_transition_job_response_contract(&body, "manual transition job cancel response")?;
     Ok(serde_json::from_str(&body)?)
@@ -683,7 +676,7 @@ async fn scanner_transition_queue_state(
     hot: &RustFSTestEnvironment,
 ) -> Result<ScannerTransitionQueueState, Box<dyn std::error::Error + Send + Sync>> {
     let path = "/rustfs/admin/v3/scanner/status";
-    let (status, body) = signed_admin_request(&hot.url, Method::GET, path, None, &hot.access_key, &hot.secret_key).await?;
+    let (status, body) = signed_admin_request(hot, Method::GET, path, None).await?;
     if !status.is_success() {
         return Err(format!("scanner status failed: status={status}, body={body}").into());
     }
@@ -885,7 +878,7 @@ async fn test_hermetic_transition_main_path() -> TestResult {
 
     // Hot/source server. A 1s scanner cycle is a backstop; transition is
     // primarily driven immediately by the multipart completion path.
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &[("RUSTFS_SCANNER_CYCLE", "1")]).await?;
     let hot_client = hot.create_s3_client();
 
@@ -977,7 +970,7 @@ async fn test_hermetic_transition_overwrite_and_self_copy() -> TestResult {
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, crate::common::FAST_DATA_USAGE_SCANNER_ENV).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -1058,7 +1051,7 @@ async fn test_hermetic_transition_restore_failure_expiry_and_retry() -> TestResu
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     // Revisit the restored key every cycle; the default 16-cycle sampling is
     // independent of the accelerated lifecycle clock used by this fixture.
     start_tier_source(
@@ -1196,7 +1189,7 @@ async fn test_manual_transition_run_black_box_semantics() -> TestResult {
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &[("RUSTFS_SCANNER_ENABLED", "false"), ("RUSTFS_SCANNER_CYCLE", "3600")]).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -1330,7 +1323,7 @@ async fn test_manual_transition_async_job_status_polling() -> TestResult {
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &[("RUSTFS_SCANNER_ENABLED", "false"), ("RUSTFS_SCANNER_CYCLE", "3600")]).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -1428,7 +1421,7 @@ async fn test_manual_transition_async_limit_reports_terminal_partial() -> TestRe
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &[("RUSTFS_SCANNER_ENABLED", "false"), ("RUSTFS_SCANNER_CYCLE", "3600")]).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -1589,7 +1582,7 @@ async fn test_manual_transition_async_scope_conflicts_report_active_job() -> Tes
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(
         &mut hot,
         &[
@@ -1699,7 +1692,7 @@ async fn test_manual_transition_async_different_buckets_admit_concurrently() -> 
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &[("RUSTFS_SCANNER_ENABLED", "false"), ("RUSTFS_SCANNER_CYCLE", "3600")]).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -1819,7 +1812,7 @@ async fn test_manual_transition_async_tier_failure_reports_terminal_partial() ->
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &[("RUSTFS_SCANNER_ENABLED", "false"), ("RUSTFS_SCANNER_CYCLE", "3600")]).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -1911,7 +1904,7 @@ async fn test_manual_transition_async_worker_failure_reports_terminal_partial() 
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &[("RUSTFS_SCANNER_ENABLED", "false"), ("RUSTFS_SCANNER_CYCLE", "3600")]).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -2003,7 +1996,7 @@ async fn test_manual_transition_async_active_cancel_reports_terminal_cancelled()
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(
         &mut hot,
         &[
@@ -2109,7 +2102,7 @@ async fn test_manual_transition_async_cancel_after_process_restart_recovers_term
         ("RUSTFS_MAX_TRANSITION_WORKERS", "1"),
         ("RUSTFS_TRANSITION_QUEUE_CAPACITY", "512"),
     ];
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &restart_env).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -2225,26 +2218,18 @@ async fn test_manual_transition_async_cancel_after_process_restart_recovers_term
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_manual_transition_job_status_cancel_reject_unknown_jobs() -> TestResult {
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     hot.start_rustfs_server_with_env(vec![], &[("RUSTFS_SCANNER_ENABLED", "false"), ("RUSTFS_SCANNER_CYCLE", "3600")])
         .await?;
 
     for method in [Method::GET, Method::DELETE] {
-        let (status, body) = signed_admin_request(
-            &hot.url,
-            method.clone(),
-            "/rustfs/admin/v3/ilm/transition/jobs/not-a-uuid",
-            None,
-            &hot.access_key,
-            &hot.secret_key,
-        )
-        .await?;
+        let (status, body) =
+            signed_admin_request(&hot, method.clone(), "/rustfs/admin/v3/ilm/transition/jobs/not-a-uuid", None).await?;
         assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{method} invalid job id response: {body}");
         assert!(body.contains("InvalidArgument"), "{method} invalid job id body: {body}");
 
         let missing_endpoint = "/rustfs/admin/v3/ilm/transition/jobs/11111111-1111-4111-8111-111111111111";
-        let (status, body) =
-            signed_admin_request(&hot.url, method.clone(), missing_endpoint, None, &hot.access_key, &hot.secret_key).await?;
+        let (status, body) = signed_admin_request(&hot, method.clone(), missing_endpoint, None).await?;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{method} missing job response: {body}");
         assert!(body.contains("NoSuchKey"), "{method} missing job body: {body}");
     }
@@ -2261,7 +2246,7 @@ async fn test_manual_transition_run_contract_no_status_cancel_fields() -> TestRe
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &[("RUSTFS_SCANNER_ENABLED", "false"), ("RUSTFS_SCANNER_CYCLE", "3600")]).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -2269,12 +2254,10 @@ async fn test_manual_transition_run_contract_no_status_cancel_fields() -> TestRe
     hot_client.create_bucket().bucket("ilm7-manual-contract").send().await?;
 
     let (status, body) = signed_admin_request(
-        &hot.url,
+        &hot,
         Method::POST,
         "/rustfs/admin/v3/ilm/transition/run?bucket=ilm7-manual-contract",
         None,
-        &hot.access_key,
-        &hot.secret_key,
     )
     .await?;
     assert_eq!(status, reqwest::StatusCode::OK, "manual transition contract call should still be OK");
@@ -2299,7 +2282,7 @@ async fn test_manual_transition_run_continuation_token_resumes_without_raw_marke
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(&mut hot, &[("RUSTFS_SCANNER_ENABLED", "false"), ("RUSTFS_SCANNER_CYCLE", "3600")]).await?;
     let hot_client = hot.create_s3_client();
     add_rustfs_tier(&hot, &cold).await?;
@@ -2385,7 +2368,7 @@ async fn test_manual_transition_run_queue_pressure_partial() -> TestResult {
     let cold_client = cold.create_s3_client();
     cold_client.create_bucket().bucket(TIER_BUCKET).send().await?;
 
-    let mut hot = RustFSTestEnvironment::new().await?;
+    let mut hot = RustFSTestEnvironment::new_with_management().await?;
     start_tier_source(
         &mut hot,
         &[

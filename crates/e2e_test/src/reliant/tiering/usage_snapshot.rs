@@ -68,7 +68,7 @@ async fn run_hot_bucket_snapshot(churn: LifecycleChurn) -> TestResult {
 
     let directory = tempfile::tempdir()?;
     let barrier = ScannerBarrier::new(directory.path().to_owned(), uuid::Uuid::new_v4().simple().to_string());
-    let mut source = RustFSTestEnvironment::new().await?;
+    let mut source = RustFSTestEnvironment::new_with_management().await?;
     source
         .start_rustfs_server_without_cleanup_with_env(&[
             ALLOW_LOOPBACK_TIER_ENDPOINT_ENV,
