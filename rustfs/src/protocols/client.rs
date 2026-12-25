@@ -2239,9 +2239,22 @@ mod bucket_tests {
             .map_or(0, |row| row.total)
     }
 
-    fn outcome<T: std::fmt::Debug>(result: &rustfs_s3_types::S3Result<T>) -> serde_json::Value {
+    fn check_created(output: gateway_dto::CreateBucketOutput) {
+        assert_eq!(output.location, None);
+        assert_eq!(output.bucket_arn, None);
+    }
+
+    fn check_head(output: gateway_dto::HeadBucketOutput) {
+        assert_eq!(output.bucket_region, "us-east-1");
+        assert_eq!(output.bucket_arn, None);
+        assert_eq!(output.bucket_location_type, None);
+        assert_eq!(output.bucket_location_name, None);
+        assert_eq!(output.access_point_alias, None);
+    }
+
+    fn outcome(result: rustfs_s3_types::S3Result<()>) -> serde_json::Value {
         match result {
-            Ok(output) => serde_json::json!({"output": format!("{output:?}")}),
+            Ok(()) => serde_json::json!({"ok": true}),
             Err(error) => {
                 serde_json::json!({"code": format!("{:?}",error.code()), "message": error.message(), "status": error.status_code().map(|status|status.as_u16()), "headers": format!("{:?}",error.headers())})
             }
@@ -2278,7 +2291,7 @@ mod bucket_tests {
                 "bucket-",
             ] {
                 let before = count(S3Operation::CreateBucket);
-                let answer = outcome(&backend.create_bucket(name, &root).await);
+                let answer = outcome(backend.create_bucket(name, &root).await.map(check_created));
                 let present = target.object_store().get_bucket_info(name, &Default::default()).await.is_ok();
                 observations.push((name, answer, count(S3Operation::CreateBucket) - before, present));
             }
@@ -2290,9 +2303,10 @@ mod bucket_tests {
             let uninstalled = ProtocolStorageClient::new(ServerContextSlot::new());
             let before = count(S3Operation::CreateBucket);
             let fallback = outcome(
-                &uninstalled
+                uninstalled
                     .create_bucket("protocol-fallback-created", &rustfs_credentials::Credentials::default())
-                    .await,
+                    .await
+                    .map(check_created),
             );
             let fallback_present = ambient
                 .object_store()
@@ -2300,7 +2314,7 @@ mod bucket_tests {
                 .await
                 .is_ok();
             let actual = serde_json::json!({"rows": observations, "ambient_created":ambient_created,"fallback":fallback,"fallback_present":fallback_present,"fallback_count":count(S3Operation::CreateBucket)-before});
-            let expected: serde_json::Value = serde_json::from_str(r#"{"ambient_created":false,"fallback":{"output":"Output { location: None }"},"fallback_count":1,"fallback_present":true,"rows":[["protocol-created",{"output":"Output { location: None }"},1,true],["protocol-created",{"output":"Output { location: None }"},1,true],["xn--reserved",{"output":"Output { location: None }"},1,true],["",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,true],["bad\u0000bucket",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,false],["a",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,false],["a/b",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,false],["bad_bucket",{"code":"InvalidBucketName","headers":"None","message":"The specified bucket is not valid.","status":400},1,false],["127.0.0.1",{"code":"InvalidBucketName","headers":"None","message":"The specified bucket is not valid.","status":400},1,false],["bucket-",{"code":"InvalidBucketName","headers":"None","message":"The specified bucket is not valid.","status":400},1,false]]}"#).expect("measured CreateBucket answers");
+            let expected: serde_json::Value = serde_json::from_str(r#"{"ambient_created":false,"fallback":{"ok":true},"fallback_count":1,"fallback_present":true,"rows":[["protocol-created",{"ok":true},1,true],["protocol-created",{"ok":true},1,true],["xn--reserved",{"ok":true},1,true],["",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,true],["bad\u0000bucket",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,false],["a",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,false],["a/b",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,false],["bad_bucket",{"code":"InvalidBucketName","headers":"None","message":"The specified bucket is not valid.","status":400},1,false],["127.0.0.1",{"code":"InvalidBucketName","headers":"None","message":"The specified bucket is not valid.","status":400},1,false],["bucket-",{"code":"InvalidBucketName","headers":"None","message":"The specified bucket is not valid.","status":400},1,false]]}"#).expect("measured CreateBucket answers");
             assert_eq!(actual, expected, "CreateBucket answers, counts and bound storage match measured main");
         });
     }
@@ -2343,7 +2357,7 @@ mod bucket_tests {
             ] {
                 let before = count(S3Operation::HeadBucket);
                 let result = backend.head_bucket(bucket, &root).await;
-                observations.push(("head", bucket, outcome(&result), count(S3Operation::HeadBucket) - before));
+                observations.push(("head", bucket, outcome(result.map(check_head)), count(S3Operation::HeadBucket) - before));
             }
             for bucket in [
                 "protocol-bucket-full",
@@ -2355,7 +2369,7 @@ mod bucket_tests {
             ] {
                 let before = count(S3Operation::DeleteBucket);
                 let result = backend.delete_bucket(bucket, &root).await;
-                observations.push(("delete", bucket, outcome(&result), count(S3Operation::DeleteBucket) - before));
+                observations.push(("delete", bucket, outcome(result.map(|_| ())), count(S3Operation::DeleteBucket) - before));
             }
 
             let full_present = store
@@ -2379,17 +2393,17 @@ mod bucket_tests {
                 .await
                 .is_ok();
             let expected: serde_json::Value = serde_json::from_str(r#"[
-["head","protocol-bucket-full",{"output":"Output { bucket_region: \"us-east-1\" }"},1],
+["head","protocol-bucket-full",{"ok":true},1],
 ["head","protocol-bucket-missing",{"code":"NoSuchBucket","headers":"None","message":"The specified bucket does not exist","status":404},1],
 ["head","xn--reserved",{"code":"NoSuchBucket","headers":"None","message":"The specified bucket does not exist","status":404},1],
-["head","",{"output":"Output { bucket_region: \"us-east-1\" }"},1],
+["head","",{"ok":true},1],
 ["head","bad\u0000bucket",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1],
 ["delete","protocol-bucket-full",{"code":"BucketNotEmpty","headers":"None","message":"The bucket you tried to delete is not empty","status":409},1],
 ["delete","protocol-bucket-missing",{"code":"NoSuchBucket","headers":"None","message":"The specified bucket does not exist","status":404},1],
 ["delete","xn--reserved",{"code":"InternalError","headers":"None","message":"failed to convert DeleteBucket bucket through the gateway compatibility seam: invalid BucketName: the name uses a reserved form [rule: aws:bucketnamingrules]","status":500},0],
 ["delete","",{"code":"InternalError","headers":"None","message":"failed to convert DeleteBucket bucket through the gateway compatibility seam: invalid BucketName: the name is empty [rule: aws:bucketnamingrules]","status":500},0],
 ["delete","bad\u0000bucket",{"code":"InternalError","headers":"None","message":"failed to convert DeleteBucket bucket through the gateway compatibility seam: invalid BucketName: the name contains a NUL byte [rule: aws:bucketnamingrules]","status":500},0],
-["delete","protocol-bucket-empty",{"output":"Output"},1]
+["delete","protocol-bucket-empty",{"ok":true},1]
 ]"#).expect("baseline answers");
             assert_eq!(
                 (
@@ -2458,16 +2472,19 @@ mod bucket_tests {
             let uninstalled = ProtocolStorageClient::new(ServerContextSlot::new());
             let mut heads = Vec::new();
             for name in [bucket, ""] {
-                heads.push((name, outcome(&uninstalled.head_bucket(name, &root).await)));
+                heads.push((name, outcome(uninstalled.head_bucket(name, &root).await.map(check_head))));
             }
-            let deleted = outcome(&uninstalled.delete_bucket(bucket, &root).await);
+            let deleted = outcome(uninstalled.delete_bucket(bucket, &root).await.map(|_| ()));
             let present = ambient
                 .object_store()
                 .get_bucket_info(bucket, &Default::default())
                 .await
                 .is_ok();
             let actual = serde_json::json!({"heads":heads,"delete":deleted,"present":present});
-            let expected: serde_json::Value = serde_json::from_str(r#"{"heads":[["protocol-bucket-bound",{"output":"Output { bucket_region: \"us-east-1\" }"}],["",{"output":"Output { bucket_region: \"us-east-1\" }"}]],"delete":{"output":"Output"},"present":false}"#).expect("measured compatibility context answers");
+            let expected: serde_json::Value = serde_json::from_str(
+                r#"{"heads":[["protocol-bucket-bound",{"ok":true}],["",{"ok":true}]],"delete":{"ok":true},"present":false}"#,
+            )
+            .expect("measured compatibility context answers");
             assert_eq!(
                 actual, expected,
                 "uninstalled context preserves measured compatibility answers and store state"
@@ -2482,7 +2499,7 @@ mod bucket_tests {
         let mut observations = Vec::new();
         for name in ["a", "a/b", "bad_bucket", "127.0.0.1", "bucket-"] {
             let before = count(S3Operation::DeleteBucket);
-            let current = outcome(&backend.delete_bucket(name, &credentials).await);
+            let current = outcome(backend.delete_bucket(name, &credentials).await.map(|_| ()));
             observations.push((name, current, count(S3Operation::DeleteBucket) - before));
         }
         let expected: serde_json::Value = serde_json::from_str(r#"[

@@ -328,7 +328,7 @@ mod tests {
                     weak: true,
                 }),
                 last_modified_time: Some((946_684_800, 0)),
-                size: Some(-19),
+                size: Some(19),
             };
             let second = DeleteBatchEntry {
                 key: "second".to_owned(),
@@ -344,8 +344,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn delete_objects_sets_the_batch_target_and_carries_frozen_entries() {
+    async fn send_delete_batch(body: String) -> (StatusCode, Bytes) {
         let access = "batch-fixture";
         let secret = "fixture-delete-batch-secret";
         let credentials = StaticCredentials::new().with(Credentials::new(access, secret.as_bytes()).unwrap());
@@ -358,12 +357,6 @@ mod tests {
             .build()
             .unwrap();
 
-        let first = concat!(
-            "<Object><Key>first</Key><VersionId>null</VersionId><ETag>W/&quot;weak-tag&quot;</ETag>",
-            "<LastModifiedTime>Sat, 01 Jan 2000 00:00:00 GMT</LastModifiedTime><Size>-19</Size></Object>"
-        );
-        let second = "<Object><Key>second</Key><ETag>*</ETag><Size>0</Size></Object>";
-        let body = format!("<Delete>{first}{second}{first}<Quiet>true</Quiet></Delete>");
         let mut headers = HeaderMap::new();
         let checksum = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, body.as_bytes()).unwrap();
         headers.insert("x-amz-checksum-crc32", checksum.encoded.parse().unwrap());
@@ -373,6 +366,31 @@ mod tests {
         let response = service.call(request).await;
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn delete_objects_sets_the_batch_target_and_carries_frozen_entries() {
+        let first = concat!(
+            "<Object><Key>first</Key><VersionId>null</VersionId><ETag>W/&quot;weak-tag&quot;</ETag>",
+            "<LastModifiedTime>Sat, 01 Jan 2000 00:00:00 GMT</LastModifiedTime><Size>19</Size></Object>"
+        );
+        let second = "<Object><Key>second</Key><ETag>*</ETag><Size>0</Size></Object>";
+        let body = format!("<Delete>{first}{second}{first}<Quiet>true</Quiet></Delete>");
+        let (status, body) = send_delete_batch(body).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+
+    #[tokio::test]
+    async fn delete_objects_rejects_a_batch_with_a_negative_size() {
+        let body = concat!(
+            "<Delete><Object><Key>first</Key><Size>0</Size></Object>",
+            "<Object><Key>second</Key><Size>-19</Size></Object></Delete>"
+        );
+        let (status, body) = send_delete_batch(body.to_owned()).await;
+        let body = std::str::from_utf8(&body).unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("<Code>InvalidArgument</Code>"), "{body}");
+        assert!(body.contains("<Resource>Size</Resource>"), "{body}");
     }
 }
