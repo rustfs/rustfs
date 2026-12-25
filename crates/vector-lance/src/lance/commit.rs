@@ -1315,14 +1315,58 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         super::text::search(&self.dataset, &self.info.index.search, fields, top_k, filter).await
     }
 
+    /// Search live rows of this committed snapshot, using the persisted inverted index
+    /// for covered fragments and scanning the remaining fragments.
+    ///
+    /// # Errors
+    /// Returns an error for invalid fields or limits, unavailable or inconsistent
+    /// committed data, or a lost operation guard. No partial ranking is returned.
+    pub fn search_text<'a>(
+        &'a self,
+        fields: &'a [(&'a str, &'a str)],
+        top_k: std::num::NonZeroUsize,
+        filter: Option<crate::filter::ValidatedFilter>,
+    ) -> BoxFuture<'a, Result<(Vec<super::TextMatch>, super::TextQueryObservation), DatasetError>> {
+        Box::pin(async move {
+            let result = if let Some(manifest) = self.inverted_manifest()? {
+                let source = super::inverted::query::TextSource {
+                    dataset: &self.dataset,
+                    objects: &self.owner.objects,
+                    resource: &self.owner.resource,
+                    config: &self.info.index.search,
+                };
+                source
+                    .search(&manifest, fields, top_k, filter, super::inverted::query::PROJECTION_CACHE_BYTES)
+                    .await?
+            } else {
+                let (matches, rows_read) =
+                    super::text::search_with_rows_read(&self.dataset, &self.info.index.search, fields, top_k, filter).await?;
+                let observed = super::TextQueryObservation {
+                    rows_read,
+                    text_rows_scanned: rows_read,
+                    indexed_fragments: 0,
+                    scanned_fragments: if rows_read == 0 {
+                        0
+                    } else {
+                        self.dataset.manifest().fragments.len() as u64
+                    },
+                };
+                (matches, observed)
+            };
+            self.owner.check_guard()?;
+            Ok(result)
+        })
+    }
+
     pub async fn text_matches_with_observation(
         &self,
         fields: &[(&str, &str)],
         top_k: std::num::NonZeroUsize,
         filter: Option<crate::filter::ValidatedFilter>,
     ) -> Result<(Vec<super::TextMatch>, u64), DatasetError> {
-        self.owner.check_guard()?;
-        super::text::search_with_rows_read(&self.dataset, &self.info.index.search, fields, top_k, filter).await
+        self.search_text(fields, top_k, filter)
+            .await
+            .map(|(matches, obs)| (matches, obs.rows_read))
     }
 
     pub fn query_matches<'a>(

@@ -7,6 +7,7 @@
 pub(crate) mod builder;
 pub(crate) mod coverage;
 pub mod format;
+pub(super) mod query;
 
 pub use builder::build_ground_truth_from_dataset;
 pub use coverage::{FieldInvertedConfiguration, InvertedArtifactRef, InvertedIndexManifest};
