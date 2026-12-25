@@ -48,10 +48,10 @@ The example currently sets:
 RUSTFS_VOLUMES = "/srv/rustfs/vol{1...4}";
 RUSTFS_ADDRESS = "0.0.0.0:9000";
 RUSTFS_CONSOLE_ENABLE = "true";
-RUSTFS_CONSOLE_ADDRESS = "0.0.0.0:9001";
+RUSTFS_CONSOLE_ADDRESS = "127.0.0.1:9001";
 ```
 
-Update these values to match your storage topology and exposure policy.
+Use an explicit private address when management clients connect from another host. With `RUSTFS_ADMIN_LEGACY_ON_S3=false`, the management API stays on `RUSTFS_CONSOLE_ADDRESS` when `RUSTFS_CONSOLE_ENABLE=false` disables the static site.
 
 ## 4. Wire secrets through runtime files
 

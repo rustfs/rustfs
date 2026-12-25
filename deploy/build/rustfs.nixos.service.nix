@@ -32,7 +32,7 @@ in
     environment = {
       RUSTFS_ADDRESS = "0.0.0.0:9000";
       RUSTFS_CONSOLE_ENABLE = "true";
-      RUSTFS_CONSOLE_ADDRESS = "0.0.0.0:9001";
+      RUSTFS_CONSOLE_ADDRESS = "127.0.0.1:9001";
       RUSTFS_VOLUMES = "${dataDir}/vol{1...4}";
     };
 

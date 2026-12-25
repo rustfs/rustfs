@@ -58,13 +58,13 @@ in
     consoleEnable = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Whether to enable the management console.";
+      description = "Whether to serve the Console static site.";
     };
 
     consoleAddress = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1:9001";
-      description = "Address on which the management console listens.";
+      description = "Listen address for the Console and the management API in split mode.";
     };
 
     accessKeyFile = lib.mkOption {
