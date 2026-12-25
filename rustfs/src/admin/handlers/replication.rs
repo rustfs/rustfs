@@ -240,6 +240,8 @@ enum TargetUpdateOp {
     Sync,
     /// Per-target read-proxy opt-out (`disableProxy`).
     Proxy,
+    /// TLS verification setting (`skipTlsVerify` / madmin-go v4 `insecureTLS`).
+    Tls,
     /// The interval `healthCheckDuration` records for the target.
     HealthCheck,
     Bandwidth,
@@ -251,6 +253,7 @@ fn parse_remote_target_update_ops(queries: &HashMap<String, String>) -> S3Result
         ("creds", TargetUpdateOp::Credentials),
         ("sync", TargetUpdateOp::Sync),
         ("proxy", TargetUpdateOp::Proxy),
+        ("tls", TargetUpdateOp::Tls),
         ("healthcheck", TargetUpdateOp::HealthCheck),
         ("bandwidth", TargetUpdateOp::Bandwidth),
         ("path", TargetUpdateOp::Path),
@@ -303,6 +306,18 @@ fn reject_site_replication_peer_connection_update(
             target.arn
         ),
     ))
+}
+
+async fn ensure_not_site_replication_peer_connection_update(target: &BucketTarget) -> S3Result<()> {
+    let matched_peer_deployment_id = if target.deployment_id.trim().is_empty() {
+        match site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, true)).await {
+            Some(deployment_id) => Some(deployment_id),
+            None => site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, false)).await,
+        }
+    } else {
+        None
+    };
+    reject_site_replication_peer_connection_update(target, matched_peer_deployment_id.as_deref())
 }
 
 /// MinIO's error code for a locked source bucket whose replication destination
@@ -399,7 +414,8 @@ struct RemoteTargetRequest {
     replication_sync: bool,
     #[serde(alias = "storageclass", default)]
     storage_class: String,
-    #[serde(rename = "skipTlsVerify", default)]
+    // Accept madmin-go v4's `insecureTLS` JSON tag alongside RustFS's `skipTlsVerify`.
+    #[serde(rename = "skipTlsVerify", alias = "insecureTLS", default)]
     skip_tls_verify: bool,
     #[serde(rename = "caCertPem", default)]
     ca_cert_pem: String,
@@ -969,20 +985,7 @@ impl Operation for SetRemoteTargetHandler {
                         // NAT/rewritten address) and either scheme derivation
                         // of the stored endpoint (a stale `secure` flag must not
                         // bypass the guard via a default-port mismatch).
-                        let matched_peer_deployment_id = if target.deployment_id.trim().is_empty() {
-                            match site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, true))
-                                .await
-                            {
-                                Some(deployment_id) => Some(deployment_id),
-                                None => {
-                                    site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, false))
-                                        .await
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        reject_site_replication_peer_connection_update(&target, matched_peer_deployment_id.as_deref())?;
+                        ensure_not_site_replication_peer_connection_update(&target).await?;
                         target.credentials = remote_target.credentials.clone();
                         target.endpoint = remote_target.endpoint.clone();
                         target.secure = remote_target.secure;
@@ -993,6 +996,10 @@ impl Operation for SetRemoteTargetHandler {
                     }
                     TargetUpdateOp::Sync => target.replication_sync = remote_target.replication_sync,
                     TargetUpdateOp::Proxy => target.disable_proxy = remote_target.disable_proxy,
+                    TargetUpdateOp::Tls => {
+                        ensure_not_site_replication_peer_connection_update(&target).await?;
+                        target.skip_tls_verify = remote_target.skip_tls_verify;
+                    }
                     // Recorded and listed, as on create. Like MinIO, which
                     // keeps this value on the target and probes every target
                     // on one fixed interval, the heartbeat does not read it.
@@ -1000,6 +1007,9 @@ impl Operation for SetRemoteTargetHandler {
                     TargetUpdateOp::Bandwidth => target.bandwidth_limit = remote_target.bandwidth_limit,
                     TargetUpdateOp::Path => target.path = remote_target.path.clone(),
                 }
+            }
+            if update_ops.contains(&TargetUpdateOp::Tls) {
+                validate_remote_target_tls_settings(&target)?;
             }
 
             warn!(
@@ -1933,6 +1943,7 @@ mod tests {
             ("creds", "true"),
             ("sync", "true"),
             ("proxy", "true"),
+            ("tls", "true"),
             ("healthcheck", "true"),
             ("bandwidth", "true"),
             ("path", "true"),
@@ -1944,6 +1955,7 @@ mod tests {
                 TargetUpdateOp::Credentials,
                 TargetUpdateOp::Sync,
                 TargetUpdateOp::Proxy,
+                TargetUpdateOp::Tls,
                 TargetUpdateOp::HealthCheck,
                 TargetUpdateOp::Bandwidth,
                 TargetUpdateOp::Path
@@ -2692,6 +2704,61 @@ mod tests {
             credentials.expiration.is_none(),
             "Go zero-value expiration is an unset sentinel and must not be persisted"
         );
+    }
+
+    #[test]
+    fn remote_target_request_accepts_madmin_v4_insecure_tls() {
+        // madmin-go v4 BucketTarget has an untagged `InsecureTLS bool `json:"insecureTLS"``
+        // field (no `omitempty`), so Terraform/OpenTofu providers and newer mc
+        // clients always send `"insecureTLS":false` or `"insecureTLS":true`.
+        let v4_http_create = r#"{"sourcebucket":"","endpoint":"192.168.1.10:9000","credentials":{"accessKey":"access","secretKey":"secret","expiration":"0001-01-01T00:00:00Z"},"targetbucket":"target","secure":false,"path":"auto","api":"s3v4","type":"replication","replicationSync":false,"healthCheckDuration":60000000000,"disableProxy":false,"resetBeforeDate":"0001-01-01T00:00:00Z","totalDowntime":0,"lastOnline":"0001-01-01T00:00:00Z","isOnline":false,"latency":{"curr":0,"avg":0,"max":0},"edge":false,"edgeSyncBeforeExpiry":false,"offlineCount":0,"insecureTLS":false}"#;
+        let target = serde_json::from_str::<RemoteTargetRequest>(v4_http_create)
+            .expect("madmin-go v4 BucketTarget with insecureTLS=false must deserialize")
+            .into_bucket_target()
+            .expect("madmin-go v4 create payload must pass semantic validation");
+        validate_remote_target_tls_settings(&target).expect("insecureTLS=false on HTTP target must pass TLS validation");
+        assert!(!target.skip_tls_verify);
+
+        let mut https_request = valid_remote_target_request();
+        https_request["insecureTLS"] = serde_json::json!(true);
+        let https_target = serde_json::from_value::<RemoteTargetRequest>(https_request)
+            .expect("madmin-go v4 insecureTLS=true should deserialize")
+            .into_bucket_target()
+            .expect("HTTPS target with insecureTLS=true should convert");
+        validate_remote_target_tls_settings(&https_target).expect("HTTPS target with insecureTLS=true must pass TLS validation");
+        assert!(https_target.skip_tls_verify);
+
+        let mut http_insecure_request = valid_remote_target_request();
+        http_insecure_request["secure"] = serde_json::json!(false);
+        http_insecure_request["insecureTLS"] = serde_json::json!(true);
+        let http_insecure_target = serde_json::from_value::<RemoteTargetRequest>(http_insecure_request)
+            .expect("insecureTLS=true should deserialize before TLS validation")
+            .into_bucket_target()
+            .expect("target conversion precedes TLS validation");
+        let err = validate_remote_target_tls_settings(&http_insecure_target)
+            .expect_err("HTTP target must still reject insecureTLS=true");
+        assert!(err.to_string().contains("skipTlsVerify requires an HTTPS remote target"));
+
+        // Reject ambiguous payloads that specify both field names at once.
+        let mut conflicting = valid_remote_target_request();
+        conflicting["skipTlsVerify"] = serde_json::json!(true);
+        conflicting["insecureTLS"] = serde_json::json!(false);
+        assert!(
+            serde_json::from_value::<RemoteTargetRequest>(conflicting).is_err(),
+            "conflicting skipTlsVerify and insecureTLS keys must be rejected"
+        );
+
+        // madmin-go v4 `UpdateRemoteTarget(..., InsecureTLSUpdateType)` sends `?update=true&tls=true`.
+        let update_body = serde_json::json!({
+            "arn": "arn:rustfs:replication:us-east-1:dep:target",
+            "type": "replication",
+            "insecureTLS": true
+        });
+        let updated = serde_json::from_value::<RemoteTargetRequest>(update_body)
+            .expect("tls-only update body should deserialize")
+            .into_update_bucket_target(&[TargetUpdateOp::Tls])
+            .expect("tls-only update must not require credentials");
+        assert!(updated.skip_tls_verify);
     }
 
     #[test]
@@ -4066,6 +4133,62 @@ mod target_repair_tests {
                 .expect("the created target should be stored");
             assert_eq!(stored.endpoint, server.endpoint);
             assert!(!stored.secure, "the explicit http:// scheme should decide `secure`");
+
+            // A madmin-go v4 payload always carries `"insecureTLS"`: creating an
+            // HTTP target with `"insecureTLS": false` succeeds, while `?update=true&tls=true`
+            // with `"insecureTLS": true` rejects enabling insecure TLS on an HTTP target.
+            let mut madmin_v4_create = remote_target_admin_json(&target).expect("serialize target request");
+            if let Some(obj) = madmin_v4_create.as_object_mut() {
+                obj.remove("skipTlsVerify");
+                obj.insert("insecureTLS".to_string(), serde_json::json!(false));
+            }
+            let create_response = SetRemoteTargetHandler {}
+                .call(
+                    request(Method::PUT, "", serde_json::to_vec(&madmin_v4_create).expect("encode madmin v4 create")),
+                    Params::new(),
+                )
+                .await
+                .expect("madmin-go v4 create payload with insecureTLS=false must succeed");
+            let (create_status, _, _) = create_response.into_parts();
+            assert_eq!(create_status, StatusCode::OK);
+
+            let mut madmin_v4_update = serde_json::json!({
+                "arn": arn,
+                "type": "replication",
+                "insecureTLS": true
+            });
+            let error = SetRemoteTargetHandler {}
+                .call(
+                    request(
+                        Method::PUT,
+                        "update=true&tls=true",
+                        serde_json::to_vec(&madmin_v4_update).expect("encode tls update"),
+                    ),
+                    Params::new(),
+                )
+                .await
+                .expect_err("tls=true update must reject insecureTLS=true on an HTTP target");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+            assert!(
+                error.to_string().contains("skipTlsVerify requires an HTTPS remote target"),
+                "unexpected error: {error}"
+            );
+
+            // Clearing via `"insecureTLS": false` on `?update=true&tls=true` succeeds.
+            madmin_v4_update["insecureTLS"] = serde_json::json!(false);
+            let response = SetRemoteTargetHandler {}
+                .call(
+                    request(
+                        Method::PUT,
+                        "update=true&tls=true",
+                        serde_json::to_vec(&madmin_v4_update).expect("encode tls clear"),
+                    ),
+                    Params::new(),
+                )
+                .await
+                .expect("tls=true update with insecureTLS=false must succeed on HTTP target");
+            let (status, _, _) = response.into_parts();
+            assert_eq!(status, StatusCode::OK);
         })
         .await;
     }

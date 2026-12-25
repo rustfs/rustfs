@@ -237,7 +237,9 @@ pub struct BucketTarget {
     pub replication_sync: bool,
     #[serde(alias = "storageclass", default)]
     pub storage_class: String,
-    #[serde(rename = "skipTlsVerify", default)]
+    // Accept madmin-go v4's `insecureTLS` JSON tag alongside RustFS's
+    // `skipTlsVerify` without changing the persisted wire key.
+    #[serde(rename = "skipTlsVerify", alias = "insecureTLS", default)]
     pub skip_tls_verify: bool,
     #[serde(rename = "caCertPem", default)]
     pub ca_cert_pem: String,
@@ -763,6 +765,7 @@ mod tests {
                 "replicationSync": true,
                 "bandwidthlimit": 107374182400i64,
                 "storageclass": "STANDARD",
+                "insecureTLS": true,
                 "resetID": "reset-789",
                 "deploymentID": "deploy-123"
             }]
@@ -772,8 +775,13 @@ mod tests {
         let target = &targets.targets[0];
         assert_eq!(target.bandwidth_limit, 107374182400);
         assert_eq!(target.storage_class, "STANDARD");
+        assert!(target.skip_tls_verify);
         assert_eq!(target.reset_id, "reset-789");
         assert_eq!(target.deployment_id, "deploy-123");
+
+        let serialized = serde_json::to_value(target).expect("target should serialize");
+        assert_eq!(serialized["skipTlsVerify"], true);
+        assert!(serialized.get("insecureTLS").is_none());
         assert_eq!(
             target
                 .credentials
