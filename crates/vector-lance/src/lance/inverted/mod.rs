@@ -236,13 +236,14 @@ pub struct InvertedGroundTruthReport {
     pub field_stats: BTreeMap<String, FieldCorpusBm25Stats>,
 }
 
-/// Read, checksum-verify, and decode one persisted [`InvertedArtifactRef`] from managed storage.
-pub(in crate::lance) async fn read_and_verify_artifact(
+/// Keep the budgeted input alive until the blocking checksum and validation work exits,
+/// even when the caller cancels the waiting task.
+async fn read_artifact<T: Send + 'static>(
     objects: &ManagedObjectStore,
     resource: &CatalogResourceIdentity,
     artifact_ref: &InvertedArtifactRef,
-    expected_language: Option<&str>,
-) -> Result<FragmentInvertedIndex, LanceManifestError> {
+    parse: impl FnOnce(&[u8], &[u8; 32]) -> Result<T, LanceManifestError> + Send + 'static,
+) -> Result<T, LanceManifestError> {
     let key = artifact_ref.object_key(resource)?;
     let expected_sha256 = artifact_ref.content_sha256_bytes()?;
     let bytes = objects.read_data_bytes(&key, MAX_INVERTED_ARTIFACT_BYTES as u64).await?;
@@ -252,9 +253,36 @@ pub(in crate::lance) async fn read_and_verify_artifact(
             actual: bytes.len() as u64,
         });
     }
-    let decoded = FragmentInvertedIndex::decode(&bytes, Some(&expected_sha256))?;
-    artifact_ref.verify_decoded(&decoded, resource, expected_language)?;
-    Ok(decoded)
+    objects.check_admission()?;
+    let parsed = tokio::task::spawn_blocking(move || parse(&bytes, &expected_sha256))
+        .await
+        .map_err(|source| LanceManifestError::Storage {
+            operation: "verify fragment inverted index artifact",
+            source: Box::new(source),
+        })??;
+    objects.check_admission()?;
+    Ok(parsed)
+}
+
+/// Validate a candidate for publication or recovery without materializing the dictionary.
+pub(in crate::lance) async fn verify_candidate_artifact(
+    objects: &ManagedObjectStore,
+    resource: &CatalogResourceIdentity,
+    artifact_ref: &InvertedArtifactRef,
+    expected_language: Option<&str>,
+) -> Result<(), LanceManifestError> {
+    let control = objects.maintenance_control().cloned();
+    let (header, stats, _reservation) = read_artifact(objects, resource, artifact_ref, move |bytes, digest| {
+        FragmentInvertedIndex::verify_wire(bytes, digest, |size| {
+            control
+                .as_ref()
+                .map(|control| control.reserve_memory(size as u64))
+                .transpose()
+                .map_err(LanceManifestError::from)
+        })
+    })
+    .await?;
+    artifact_ref.verify_summary(&header, &stats, resource, expected_language)
 }
 
 /// Read and verify every inverted index artifact referenced by `inverted_manifest`.
@@ -273,7 +301,11 @@ pub(in crate::lance) async fn read_snapshot_inverted_index(
             .ok_or(LanceManifestError::ReferenceMismatch {
                 reason: "inverted artifact field configuration is missing",
             })?;
-        let decoded = read_and_verify_artifact(objects, resource, artifact_ref, field_cfg.language.as_deref()).await?;
+        let decoded = read_artifact(objects, resource, artifact_ref, |bytes, digest| {
+            FragmentInvertedIndex::decode(bytes, Some(digest))
+        })
+        .await?;
+        artifact_ref.verify_decoded(&decoded, resource, field_cfg.language.as_deref())?;
         if fragments
             .insert((artifact_ref.field_name.clone(), artifact_ref.fragment_id), decoded)
             .is_some()

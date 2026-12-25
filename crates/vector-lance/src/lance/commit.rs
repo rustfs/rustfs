@@ -2229,7 +2229,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                         .ok_or(LanceManifestError::ReferenceMismatch {
                             reason: "candidate inverted artifact references an unconfigured field",
                         })?;
-                    super::inverted::read_and_verify_artifact(
+                    super::inverted::verify_candidate_artifact(
                         &self.objects,
                         &self.resource,
                         artifact,
@@ -3791,6 +3791,12 @@ fn expected_inverted_plan_matches_candidate(
                     .reused_artifacts
                     .iter()
                     .all(|reused| inv.artifact_for(&reused.field_name, reused.fragment_id) == Some(reused))
+                && plan.pending_fragments.iter().all(|pending| {
+                    pending
+                        .fields
+                        .iter()
+                        .all(|field| inv.artifact_for(&field.field_name, pending.fragment.id).is_some())
+                })
         }
         _ => false,
     }
@@ -4443,6 +4449,60 @@ impl ReferenceSet {
         self.bytes = bytes;
         Ok(())
     }
+}
+
+#[test]
+fn inverted_plan_rejects_same_count_with_a_substituted_fragment() {
+    use super::inverted::coverage::plan_inverted_coverage_transition;
+    use super::{InvertedArtifactRef, InvertedIndexManifest, SearchConfiguration, VectorIndexMode};
+    use lance_table::format::Fragment;
+
+    let search = SearchConfiguration {
+        mode: VectorIndexMode::Enhanced,
+        fields: BTreeMap::from([("body".to_owned(), None), ("title".to_owned(), None)]),
+        build: None,
+    };
+    let fragments = [0, 1].map(|id| {
+        let mut fragment = Fragment::new(id);
+        fragment.physical_rows = Some(1);
+        fragment
+    });
+    // Only the appended fragment needs coverage. The legacy fragment is still searchable by scan.
+    let plan = plan_inverted_coverage_transition(None, Some(&search), &fragments[..1], &search, &fragments, true)
+        .expect("plan first activation");
+    let planned = plan.as_ref().expect("activated");
+    let mut candidate = InvertedIndexManifest {
+        encoding_version: 1,
+        bucket_incarnation: uuid::Uuid::from_u128(1),
+        table_id: uuid::Uuid::from_u128(2).to_string(),
+        next_config_version: planned.next_config_version,
+        fields: planned.fields.clone(),
+        artifacts: planned
+            .fields
+            .iter()
+            .map(|(field, config)| InvertedArtifactRef {
+                artifact_id: uuid::Uuid::new_v4(),
+                field_name: field.clone(),
+                field_config_version: config.config_version,
+                fragment_id: 1,
+                physical_rows: 1,
+                deletion: None,
+                live_rows: 1,
+                num_docs: 0,
+                total_tokens: 0,
+                term_count: 0,
+                size_bytes: 128,
+                content_sha256: "a".repeat(64),
+            })
+            .collect(),
+    };
+    candidate.validate(None, Some(&search), &fragments).expect("valid coverage");
+    assert!(expected_inverted_plan_matches_candidate(&plan, &Some(candidate.clone())));
+    candidate.artifacts[1].fragment_id = 0;
+    candidate
+        .validate(None, Some(&search), &fragments)
+        .expect("structurally valid substitution");
+    assert!(!expected_inverted_plan_matches_candidate(&plan, &Some(candidate)));
 }
 
 #[test]

@@ -163,6 +163,140 @@ pub struct FragmentInvertedIndex {
     pub terms: Vec<InvertedTermEntry>,
 }
 
+/// Validate the same row and posting invariants for in-memory writers and wire readers.
+/// Only the previous term and a counter per document survive between posting lists.
+struct PostingValidator<'a> {
+    doc_lengths: &'a [RowFieldLength],
+    observed_doc_tokens: Vec<u32>,
+    physical_rows: u32,
+    prev_term: Option<&'a str>,
+    prev_posting_offset: Option<u32>,
+}
+
+impl<'a> PostingValidator<'a> {
+    fn new(
+        header: &FragmentInvertedHeader,
+        stats: &FragmentBm25Stats,
+        doc_lengths: &'a [RowFieldLength],
+    ) -> Result<Self, LanceManifestError> {
+        let corrupt = |reason| LanceManifestError::CorruptManifest { reason };
+        if header.bucket_incarnation.is_nil()
+            || header.table_id.is_empty()
+            || header.table_id.len() > usize::from(u16::MAX)
+            || header.field_config_version == 0
+            || header.fragment_id > u64::from(u32::MAX)
+            || header.physical_rows == 0
+        {
+            return Err(corrupt("inverted artifact header identity or fragment range is invalid"));
+        }
+        let field_chars = header.field_name.chars().count();
+        if !(1..=63).contains(&field_chars) || header.field_name.len() > usize::from(u16::MAX) {
+            return Err(LanceManifestError::SchemaMismatch {
+                reason: "inverted artifact field name length is invalid",
+            });
+        }
+        if let Some(lang) = header.language.as_deref()
+            && !matches!(lang, "en" | "fr" | "es" | "pt" | "it" | "de" | "nl" | "zh" | "ja" | "ko")
+        {
+            return Err(LanceManifestError::SchemaMismatch {
+                reason: "inverted artifact analyzer language is unsupported",
+            });
+        }
+        let max_live_rows = if let Some(deletion) = &header.deletion {
+            if deletion.read_version == 0 || deletion.num_deleted_rows > header.physical_rows {
+                return Err(corrupt("inverted artifact deletion state is invalid"));
+            }
+            header.physical_rows - deletion.num_deleted_rows
+        } else {
+            header.physical_rows
+        };
+        if stats.live_rows > max_live_rows {
+            return Err(corrupt("inverted artifact live row count exceeds fragment capacity"));
+        }
+        if stats.num_docs > stats.live_rows {
+            return Err(corrupt("inverted artifact field doc count exceeds live rows"));
+        }
+        if stats.num_docs == 0 && (stats.total_tokens != 0 || stats.term_count != 0) {
+            return Err(corrupt("empty inverted artifact carries non-zero tokens or terms"));
+        }
+
+        let mut prev_doc_offset: Option<u32> = None;
+        let mut expected_total_tokens = 0_u64;
+        for entry in doc_lengths {
+            if entry.row_offset >= header.physical_rows
+                || entry.field_len == 0
+                || prev_doc_offset.is_some_and(|prev| entry.row_offset <= prev)
+            {
+                return Err(corrupt("inverted artifact doc length table is unsorted or out of bounds"));
+            }
+            prev_doc_offset = Some(entry.row_offset);
+            expected_total_tokens = expected_total_tokens
+                .checked_add(u64::from(entry.field_len))
+                .ok_or_else(|| corrupt("inverted artifact total token count overflowed"))?;
+        }
+        if expected_total_tokens != stats.total_tokens {
+            return Err(corrupt("inverted artifact total_tokens differs from doc_lengths sum"));
+        }
+
+        Ok(Self {
+            doc_lengths,
+            observed_doc_tokens: vec![0; doc_lengths.len()],
+            physical_rows: header.physical_rows,
+            prev_term: None,
+            prev_posting_offset: None,
+        })
+    }
+
+    fn begin_term(&mut self, term: &'a str, doc_freq: u32) -> Result<usize, LanceManifestError> {
+        if term.is_empty() || term.len() > MAX_TERM_BYTES || self.prev_term.is_some_and(|prev| term <= prev) {
+            return Err(LanceManifestError::CorruptManifest {
+                reason: "inverted artifact term dictionary is empty, oversized, or unsorted",
+            });
+        }
+        let count = usize::try_from(doc_freq).map_err(|_| LanceManifestError::CorruptManifest {
+            reason: "inverted artifact postings count exceeds address space",
+        })?;
+        if count == 0 || count > self.doc_lengths.len() {
+            return Err(LanceManifestError::CorruptManifest {
+                reason: "inverted artifact doc_freq differs from postings length",
+            });
+        }
+        self.prev_term = Some(term);
+        self.prev_posting_offset = None;
+        Ok(count)
+    }
+
+    fn observe(&mut self, posting: InvertedPosting) -> Result<(), LanceManifestError> {
+        let corrupt = |reason| LanceManifestError::CorruptManifest { reason };
+        if posting.tf == 0
+            || posting.row_offset >= self.physical_rows
+            || self.prev_posting_offset.is_some_and(|prev| posting.row_offset <= prev)
+        {
+            return Err(corrupt("inverted artifact postings are unsorted or contain zero tf"));
+        }
+        self.prev_posting_offset = Some(posting.row_offset);
+        let doc_idx = self
+            .doc_lengths
+            .binary_search_by_key(&posting.row_offset, |doc| doc.row_offset)
+            .map_err(|_| corrupt("inverted artifact posting references a missing or deleted row"))?;
+        self.observed_doc_tokens[doc_idx] = self.observed_doc_tokens[doc_idx]
+            .checked_add(posting.tf)
+            .ok_or_else(|| corrupt("inverted artifact per-row token sum overflowed"))?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), LanceManifestError> {
+        for (doc, observed) in self.doc_lengths.iter().zip(self.observed_doc_tokens) {
+            if doc.field_len != observed {
+                return Err(LanceManifestError::CorruptManifest {
+                    reason: "inverted artifact per-row field_len differs from postings tf sum",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 impl FragmentInvertedIndex {
     /// Return the fragment-level BM25 statistics summarized by this artifact.
     pub fn stats(&self) -> FragmentBm25Stats {
@@ -205,104 +339,18 @@ impl FragmentInvertedIndex {
     /// frequency, or aggregate token count violates the persisted format contract.
     pub fn validate(&self) -> Result<(), LanceManifestError> {
         let corrupt = |reason| LanceManifestError::CorruptManifest { reason };
-        if self.header.bucket_incarnation.is_nil()
-            || self.header.table_id.is_empty()
-            || self.header.table_id.len() > usize::from(u16::MAX)
-            || self.header.field_config_version == 0
-            || self.header.fragment_id > u64::from(u32::MAX)
-            || self.header.physical_rows == 0
-        {
-            return Err(corrupt("inverted artifact header identity or fragment range is invalid"));
-        }
-        let field_chars = self.header.field_name.chars().count();
-        if !(1..=63).contains(&field_chars) || self.header.field_name.len() > usize::from(u16::MAX) {
-            return Err(LanceManifestError::SchemaMismatch {
-                reason: "inverted artifact field name length is invalid",
-            });
-        }
-        if let Some(lang) = self.header.language.as_deref()
-            && !matches!(lang, "en" | "fr" | "es" | "pt" | "it" | "de" | "nl" | "zh" | "ja" | "ko")
-        {
-            return Err(LanceManifestError::SchemaMismatch {
-                reason: "inverted artifact analyzer language is unsupported",
-            });
-        }
-        let max_live_rows = if let Some(deletion) = &self.header.deletion {
-            if deletion.read_version == 0 || deletion.num_deleted_rows > self.header.physical_rows {
-                return Err(corrupt("inverted artifact deletion state is invalid"));
-            }
-            self.header.physical_rows - deletion.num_deleted_rows
-        } else {
-            self.header.physical_rows
-        };
-        if self.live_rows > max_live_rows {
-            return Err(corrupt("inverted artifact live row count exceeds fragment capacity"));
-        }
-        let num_docs = u32::try_from(self.doc_lengths.len()).map_err(|_| corrupt("inverted artifact doc count overflow"))?;
-        if num_docs > self.live_rows {
-            return Err(corrupt("inverted artifact field doc count exceeds live rows"));
-        }
-        let _ = u32::try_from(self.terms.len()).map_err(|_| corrupt("inverted artifact term count overflow"))?;
-        if num_docs == 0 && (self.total_tokens != 0 || !self.terms.is_empty()) {
-            return Err(corrupt("empty inverted artifact carries non-zero tokens or terms"));
-        }
-
-        let mut prev_doc_offset: Option<u32> = None;
-        let mut expected_total_tokens = 0_u64;
-        for entry in &self.doc_lengths {
-            if entry.row_offset >= self.header.physical_rows
-                || entry.field_len == 0
-                || prev_doc_offset.is_some_and(|prev| entry.row_offset <= prev)
-            {
-                return Err(corrupt("inverted artifact doc length table is unsorted or out of bounds"));
-            }
-            prev_doc_offset = Some(entry.row_offset);
-            expected_total_tokens = expected_total_tokens
-                .checked_add(u64::from(entry.field_len))
-                .ok_or_else(|| corrupt("inverted artifact total token count overflowed"))?;
-        }
-        if expected_total_tokens != self.total_tokens {
-            return Err(corrupt("inverted artifact total_tokens differs from doc_lengths sum"));
-        }
-
-        let mut observed_doc_tokens = vec![0_u32; self.doc_lengths.len()];
-        let mut prev_term: Option<&[u8]> = None;
-        for term_entry in &self.terms {
-            let term_bytes = term_entry.term.as_bytes();
-            if term_bytes.is_empty() || term_bytes.len() > MAX_TERM_BYTES || prev_term.is_some_and(|prev| term_bytes <= prev) {
-                return Err(corrupt("inverted artifact term dictionary is empty, oversized, or unsorted"));
-            }
-            prev_term = Some(term_bytes);
-            if term_entry.doc_freq == 0
-                || term_entry.doc_freq > num_docs
-                || usize::try_from(term_entry.doc_freq).ok() != Some(term_entry.postings.len())
-            {
+        u32::try_from(self.doc_lengths.len()).map_err(|_| corrupt("inverted artifact doc count overflow"))?;
+        u32::try_from(self.terms.len()).map_err(|_| corrupt("inverted artifact term count overflow"))?;
+        let mut validator = PostingValidator::new(&self.header, &self.stats(), &self.doc_lengths)?;
+        for entry in &self.terms {
+            if validator.begin_term(&entry.term, entry.doc_freq)? != entry.postings.len() {
                 return Err(corrupt("inverted artifact doc_freq differs from postings length"));
             }
-            let mut prev_posting_offset: Option<u32> = None;
-            for posting in &term_entry.postings {
-                if posting.tf == 0
-                    || posting.row_offset >= self.header.physical_rows
-                    || prev_posting_offset.is_some_and(|prev| posting.row_offset <= prev)
-                {
-                    return Err(corrupt("inverted artifact postings are unsorted or contain zero tf"));
-                }
-                prev_posting_offset = Some(posting.row_offset);
-                let doc_idx = self
-                    .doc_lengths
-                    .binary_search_by_key(&posting.row_offset, |doc| doc.row_offset)
-                    .map_err(|_| corrupt("inverted artifact posting references a missing or deleted row"))?;
-                observed_doc_tokens[doc_idx] = observed_doc_tokens[doc_idx]
-                    .checked_add(posting.tf)
-                    .ok_or_else(|| corrupt("inverted artifact per-row token sum overflowed"))?;
+            for &posting in &entry.postings {
+                validator.observe(posting)?;
             }
         }
-        for (doc, observed) in self.doc_lengths.iter().zip(observed_doc_tokens) {
-            if doc.field_len != observed {
-                return Err(corrupt("inverted artifact per-row field_len differs from postings tf sum"));
-            }
-        }
-        Ok(())
+        validator.finish()
     }
 
     /// Encode this validated inverted index into immutable bytes and return `(bytes, file_sha256)`.
@@ -415,6 +463,34 @@ impl FragmentInvertedIndex {
     /// [`LanceManifestError::CorruptManifest`] or [`LanceManifestError::UnsupportedFormat`] on
     /// truncated, trailing, or structurally invalid content.
     pub fn decode(bytes: &[u8], expected_file_sha256: Option<&[u8; 32]>) -> Result<Self, LanceManifestError> {
+        let mut terms = Vec::new();
+        let (header, stats, doc_lengths, ()) = Self::read_wire(bytes, expected_file_sha256, Some(&mut terms), |_| Ok(()))?;
+        Ok(Self {
+            header,
+            live_rows: stats.live_rows,
+            total_tokens: stats.total_tokens,
+            doc_lengths,
+            terms,
+        })
+    }
+
+    /// Verify a candidate without retaining the term dictionary, strings or postings.
+    /// The caller keeps the reservation alive through the final reference check.
+    pub(super) fn verify_wire<R>(
+        bytes: &[u8],
+        expected_file_sha256: &[u8; 32],
+        reserve: impl FnOnce(usize) -> Result<R, LanceManifestError>,
+    ) -> Result<(FragmentInvertedHeader, FragmentBm25Stats, R), LanceManifestError> {
+        let (header, stats, _, reservation) = Self::read_wire(bytes, Some(expected_file_sha256), None, reserve)?;
+        Ok((header, stats, reservation))
+    }
+
+    fn read_wire<R>(
+        bytes: &[u8],
+        expected_file_sha256: Option<&[u8; 32]>,
+        mut terms: Option<&mut Vec<InvertedTermEntry>>,
+        reserve: impl FnOnce(usize) -> Result<R, LanceManifestError>,
+    ) -> Result<(FragmentInvertedHeader, FragmentBm25Stats, Vec<RowFieldLength>, R), LanceManifestError> {
         if bytes.len() > MAX_INVERTED_ARTIFACT_BYTES {
             return Err(LanceManifestError::ReadLimitExceeded {
                 length: bytes.len() as u64,
@@ -508,6 +584,28 @@ impl FragmentInvertedIndex {
                 reason: "inverted artifact truncated in doc length table",
             });
         }
+        // The bounded wire table has eight bytes per row. Charge both row arrays
+        // and the header strings before making any heap allocations.
+        let name_bytes = table_id.len() + field_name.len() + language.map_or(0, str::len);
+        let row_bytes = size_of::<RowFieldLength>() + size_of::<u32>();
+        let reservation = reserve(name_bytes + num_docs_usize * row_bytes)?;
+        let header = FragmentInvertedHeader {
+            bucket_incarnation,
+            table_id: table_id.to_owned(),
+            field_name: field_name.to_owned(),
+            language: language.map(str::to_owned),
+            field_config_version,
+            fragment_id,
+            physical_rows,
+            deletion,
+        };
+        let stats = FragmentBm25Stats {
+            physical_rows,
+            live_rows,
+            num_docs,
+            total_tokens,
+            term_count,
+        };
         let mut doc_lengths = Vec::with_capacity(num_docs_usize);
         for _ in 0..num_docs_usize {
             doc_lengths.push(RowFieldLength {
@@ -528,13 +626,14 @@ impl FragmentInvertedIndex {
                 reason: "inverted artifact truncated in term dictionary",
             });
         }
-        let mut terms = Vec::with_capacity(term_count_usize);
+        let mut validator = PostingValidator::new(&header, &stats, &doc_lengths)?;
+        if let Some(entries) = &mut terms {
+            entries.reserve_exact(term_count_usize);
+        }
         for _ in 0..term_count_usize {
             let term = cursor.read_str_u16()?;
             let doc_freq = cursor.read_u32()?;
-            let postings_count = usize::try_from(doc_freq).map_err(|_| LanceManifestError::CorruptManifest {
-                reason: "inverted artifact postings count exceeds address space",
-            })?;
+            let postings_count = validator.begin_term(term, doc_freq)?;
             let postings_bytes = postings_count.checked_mul(8).ok_or(LanceManifestError::CorruptManifest {
                 reason: "inverted artifact postings byte length overflow",
             })?;
@@ -543,42 +642,32 @@ impl FragmentInvertedIndex {
                     reason: "inverted artifact truncated in postings list",
                 });
             }
-            let mut postings = Vec::with_capacity(postings_count);
+            let mut postings = terms.as_ref().map(|_| Vec::with_capacity(postings_count));
             for _ in 0..postings_count {
-                postings.push(InvertedPosting {
+                let posting = InvertedPosting {
                     row_offset: cursor.read_u32()?,
                     tf: cursor.read_u32()?,
+                };
+                validator.observe(posting)?;
+                if let Some(entries) = &mut postings {
+                    entries.push(posting);
+                }
+            }
+            if let (Some(terms), Some(postings)) = (&mut terms, postings) {
+                terms.push(InvertedTermEntry {
+                    term: term.to_owned(),
+                    doc_freq,
+                    postings,
                 });
             }
-            terms.push(InvertedTermEntry {
-                term,
-                doc_freq,
-                postings,
-            });
         }
         if cursor.remaining() != 0 {
             return Err(LanceManifestError::CorruptManifest {
                 reason: "inverted artifact contains unexpected trailing bytes",
             });
         }
-        let decoded = Self {
-            header: FragmentInvertedHeader {
-                bucket_incarnation,
-                table_id,
-                field_name,
-                language,
-                field_config_version,
-                fragment_id,
-                physical_rows,
-                deletion,
-            },
-            live_rows,
-            total_tokens,
-            doc_lengths,
-            terms,
-        };
-        decoded.validate()?;
-        Ok(decoded)
+        validator.finish()?;
+        Ok((header, stats, doc_lengths, reservation))
     }
 }
 
@@ -639,14 +728,12 @@ impl<'a> ByteCursor<'a> {
         Ok(u64::from_le_bytes(self.read_array::<8>()?))
     }
 
-    fn read_str_u16(&mut self) -> Result<String, LanceManifestError> {
+    fn read_str_u16(&mut self) -> Result<&'a str, LanceManifestError> {
         let len = usize::from(self.read_u16()?);
         let raw = self.read_bytes(len)?;
-        std::str::from_utf8(raw)
-            .map(str::to_owned)
-            .map_err(|_| LanceManifestError::CorruptManifest {
-                reason: "inverted artifact string is not valid UTF-8",
-            })
+        std::str::from_utf8(raw).map_err(|_| LanceManifestError::CorruptManifest {
+            reason: "inverted artifact string is not valid UTF-8",
+        })
     }
 }
 
@@ -669,9 +756,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn encode_decode_roundtrip_and_tamper_detection() {
-        let artifact = FragmentInvertedIndex {
+    fn sample_artifact() -> FragmentInvertedIndex {
+        FragmentInvertedIndex {
             header: sample_header(Some(FragmentDeletionState {
                 file_kind: DeletionFileKind::ArrowArray,
                 read_version: 3,
@@ -708,8 +794,12 @@ mod tests {
                     ],
                 },
             ],
-        };
+        }
+    }
 
+    #[test]
+    fn encode_decode_roundtrip_and_tamper_detection() {
+        let artifact = sample_artifact();
         let (encoded, sha256) = artifact.encode().expect("encode valid artifact");
         let limit = encoded.len();
         assert_eq!(artifact.encoded_len(limit).expect("exact limit"), limit);
@@ -746,7 +836,62 @@ mod tests {
                 matches!(FragmentInvertedIndex::decode(&tampered, None), Err(LanceManifestError::DigestMismatch)),
                 "expected internal footer DigestMismatch at byte {pos}"
             );
+            let changed_digest = Sha256::digest(&tampered).into();
+            for expected in [&sha256, &changed_digest] {
+                assert!(matches!(
+                    FragmentInvertedIndex::verify_wire::<()>(&tampered, expected, |_| panic!(
+                        "must check digests before allocation"
+                    )),
+                    Err(LanceManifestError::DigestMismatch)
+                ));
+            }
         }
+    }
+
+    #[test]
+    fn candidate_verification_rejects_rehashed_malformed_dictionary_and_postings() {
+        let artifact = sample_artifact();
+        let (encoded, _) = artifact.encode().expect("encode validation fixture");
+        let body = &encoded[..encoded.len() - FOOTER_SHA256_BYTES];
+        let last_tf = body.len() - 4;
+        let last_offset = last_tf - 4;
+        let last_freq = body.len() - 2 * 8 - 4;
+        let last_term = last_freq - "fox".len();
+        let reject = |mut bytes: Vec<u8>| {
+            bytes.extend_from_slice(&Sha256::digest(&bytes));
+            let digest = Sha256::digest(&bytes).into();
+            assert!(matches!(
+                FragmentInvertedIndex::verify_wire(&bytes, &digest, |_| Ok(())),
+                Err(LanceManifestError::CorruptManifest { .. })
+            ));
+            assert!(matches!(
+                FragmentInvertedIndex::decode(&bytes, Some(&digest)),
+                Err(LanceManifestError::CorruptManifest { .. })
+            ));
+        };
+
+        for (offset, value) in [
+            (last_freq, 0_u32),
+            (last_freq, u32::MAX),
+            (last_offset, 1), // duplicate posting
+            (last_offset, 8), // missing document
+            (last_tf, 0),
+            (last_tf, 2), // inconsistent document length
+            (last_tf, u32::MAX),
+        ] {
+            let mut altered = body.to_vec();
+            altered[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            reject(altered);
+        }
+        for first_byte in [b'A', 0xff] {
+            let mut altered = body.to_vec();
+            altered[last_term] = first_byte;
+            reject(altered);
+        }
+        reject(body[..last_tf].to_vec());
+        let mut trailing = body.to_vec();
+        trailing.push(0);
+        reject(trailing);
     }
 
     #[test]
@@ -880,6 +1025,12 @@ mod tests {
                 terms,
             };
             let (bytes, sha256) = artifact.encode().expect("encode proptest artifact");
+            let (header, stats, scratch_bytes) =
+                FragmentInvertedIndex::verify_wire(&bytes, &sha256, Ok).expect("verify proptest artifact");
+            prop_assert_eq!(&header, &artifact.header);
+            prop_assert_eq!(stats, artifact.stats());
+            let names = header.table_id.len() + header.field_name.len() + header.language.as_deref().map_or(0, str::len);
+            prop_assert_eq!(scratch_bytes, names + artifact.doc_lengths.len() * 12);
             let decoded = FragmentInvertedIndex::decode(&bytes, Some(&sha256)).expect("decode proptest artifact");
             prop_assert_eq!(decoded, artifact);
         }

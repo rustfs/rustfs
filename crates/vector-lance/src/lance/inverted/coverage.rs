@@ -16,7 +16,7 @@ use crate::{
     table_catalog::{CatalogFormat, CatalogObjectKey, CatalogResourceIdentity},
 };
 
-use super::format::{FragmentDeletionState, FragmentInvertedIndex};
+use super::format::{FragmentBm25Stats, FragmentDeletionState, FragmentInvertedHeader, FragmentInvertedIndex};
 
 /// Table metadata key storing the bound per-field, per-fragment inverted index manifest.
 pub(crate) const VECTOR_INVERTED_INDEX_KEY: &str = "rustfs.vector.inverted.v1";
@@ -103,18 +103,27 @@ impl InvertedArtifactRef {
         resource: &CatalogResourceIdentity,
         expected_language: Option<&str>,
     ) -> Result<(), LanceManifestError> {
+        self.verify_summary(&decoded.header, &decoded.stats(), resource, expected_language)
+    }
+
+    pub(super) fn verify_summary(
+        &self,
+        header: &FragmentInvertedHeader,
+        stats: &FragmentBm25Stats,
+        resource: &CatalogResourceIdentity,
+        expected_language: Option<&str>,
+    ) -> Result<(), LanceManifestError> {
         let bucket = resource.vector_bucket().ok_or(LanceManifestError::ResourceMismatch {
             reason: "inverted index requires a Vector bucket identity",
         })?;
-        let stats = decoded.stats();
-        if decoded.header.bucket_incarnation != bucket.incarnation().as_uuid()
-            || decoded.header.table_id != resource.table_id().as_str()
-            || decoded.header.field_name != self.field_name
-            || decoded.header.language.as_deref() != expected_language
-            || decoded.header.field_config_version != self.field_config_version
-            || decoded.header.fragment_id != self.fragment_id
-            || decoded.header.physical_rows != self.physical_rows
-            || decoded.header.deletion != self.deletion
+        if header.bucket_incarnation != bucket.incarnation().as_uuid()
+            || header.table_id != resource.table_id().as_str()
+            || header.field_name != self.field_name
+            || header.language.as_deref() != expected_language
+            || header.field_config_version != self.field_config_version
+            || header.fragment_id != self.fragment_id
+            || header.physical_rows != self.physical_rows
+            || header.deletion != self.deletion
             || stats.live_rows != self.live_rows
             || stats.num_docs != self.num_docs
             || stats.total_tokens != self.total_tokens
@@ -501,6 +510,7 @@ pub(crate) fn plan_inverted_coverage_transition(
     let mut reused_artifacts = Vec::new();
     let mut pending_fragments = Vec::new();
     let max_building_fragment_id = target_search.build.as_ref().map(|build| build.max_fragment_id);
+    let source_build = base_search.and_then(|search| search.build.as_deref());
 
     for fragment in candidate_fragments {
         let physical_rows = fragment
@@ -518,7 +528,10 @@ pub(crate) fn plan_inverted_coverage_transition(
             if building && !max_building_fragment_id.is_some_and(|max_id| fragment.id > max_id) {
                 continue;
             }
-            let was_building = base_search.is_some_and(|prev| prev.is_building(field_name));
+            // Rewrites and foreground puts made before rollout can leave uncovered
+            // fragments above the checkpoint. Activation must leave those for scans.
+            let finishing_source_fragment = !building
+                && source_build.is_some_and(|build| fragment.id <= build.max_fragment_id && build.fields.contains(field_name));
             let prev_for_field_fragment = base
                 .and_then(|prev| prev.artifact_for(field_name, fragment.id))
                 .filter(|art| art.field_config_version == cfg.config_version);
@@ -533,7 +546,7 @@ pub(crate) fn plan_inverted_coverage_transition(
                         config_version: cfg.config_version,
                     });
                 }
-                None if !base_fragment_ids.contains(&fragment.id) || (was_building && !building) => {
+                None if !base_fragment_ids.contains(&fragment.id) || finishing_source_fragment => {
                     needed_fields.push(PendingFieldBuild {
                         field_name: field_name.clone(),
                         language: cfg.language.clone(),
@@ -697,8 +710,7 @@ mod tests {
         assert_eq!(p_legacy.pending_fragments.len(), 1);
         assert_eq!(p_legacy.pending_fragments[0].fragment.id, 1);
 
-        // Surviving pre-build fragment (`frag0.id <= max_fragment_id`) transitioning from `BUILDING -> ACTIVE`
-        // (`was_building && !building`) MUST be scheduled in `pending_fragments` so it receives `.rfts` coverage.
+        // Activation finalizes surviving fragments through the inclusive build checkpoint.
         let s_building = search_with(&[("body", Some("en"))], Some((&["body"], 0)));
         let s_active = search_with(&[("body", Some("en"))], None);
         let base_building = InvertedIndexManifest {

@@ -1225,6 +1225,59 @@ async fn unicode_lowercase_utf8_byte_expansion_indexes_backfills_and_scores_clea
 }
 
 #[tokio::test]
+async fn candidate_verification_charges_scratch_while_the_read_buffer_is_live() {
+    use crate::lance::inverted::verify_candidate_artifact;
+    use crate::table_catalog::{
+        VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES as UNIT, VectorMaintenanceBudgetError, VectorMaintenanceBudgets,
+        VectorMaintenanceControl, VectorMaintenanceRuntimeConfig,
+    };
+
+    let (fixture, _, _) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+    update_fields(&fixture, 173_001, &[("title", None)]).await;
+    let (writer, access, mut put) = text_request(&fixture, 173_002).await;
+    let resource = put.parts.resource_identity.clone();
+    put.parts.operation = "put-vectors".into();
+    let rows = (0..48)
+        .map(|row| {
+            let text = (0..40).map(|n| format!("word{row}x{n}")).collect::<Vec<_>>().join(" ");
+            meta_record(&format!("key{row}"), [1.0; 3], json!({"title": text}))
+        })
+        .collect::<Vec<_>>();
+    let snapshot = writer.put_vectors(&access, put, &rows).await.expect("write indexed fragment");
+    let inv = snapshot.inverted_manifest().expect("manifest").expect("active");
+    let artifact = &inv.artifacts[0];
+    assert_eq!(artifact.term_count, 48 * 40);
+    assert!(artifact.size_bytes <= UNIT);
+
+    let config = VectorMaintenanceRuntimeConfig::default();
+    let budgets = VectorMaintenanceBudgets::new(&config, None).expect("maintenance budgets");
+    let store = writer.managed_store_for_test();
+    store
+        .set_maintenance_control(VectorMaintenanceControl::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            budgets.clone(),
+        ))
+        .expect("attach budget");
+    let held = budgets
+        .try_reserve_memory(config.memory_bytes.get() - 2 * UNIT)
+        .expect("leave two units");
+    let competing = budgets.try_reserve_memory(UNIT).expect("leave only the read buffer");
+    assert!(matches!(
+        verify_candidate_artifact(store, &resource, artifact, None).await,
+        Err(LanceManifestError::Budget(VectorMaintenanceBudgetError::Unavailable))
+    ));
+    assert_eq!(budgets.reserved_memory_bytes(), config.memory_bytes.get() - UNIT);
+    drop(competing);
+    verify_candidate_artifact(store, &resource, artifact, None)
+        .await
+        .expect("retry with one scratch unit");
+    assert_eq!(budgets.reserved_memory_bytes(), config.memory_bytes.get() - 2 * UNIT);
+    drop(held);
+    assert_eq!(budgets.reserved_memory_bytes(), 0);
+}
+
+#[tokio::test]
 async fn inverted_index_rejects_retained_terms_without_publication_and_retries_after_release() {
     use crate::table_catalog::{
         VectorMaintenanceBudgetError, VectorMaintenanceBudgets, VectorMaintenanceControl, VectorMaintenanceRuntimeConfig,
@@ -1333,6 +1386,73 @@ async fn strict_legacy_read(fixture: &CatalogFixture) -> Result<(), LanceManifes
     ValidatedLanceManifest::read_and_validate(bytes, &identity, index.dimension, None, version, &metadata, 16 * 1024 * 1024)
         .await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn text_build_activation_preserves_uncovered_fragments_written_before_rollout() {
+    let (fixture, _, _) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+    let record = |key: &str| meta_record(key, [1.0; 3], json!({"title": "amber"}));
+    let (writer, access, mut seed) = text_request(&fixture, 172_001).await;
+    let resource = seed.parts.resource_identity.clone();
+    seed.parts.operation = "put-vectors".into();
+    writer
+        .put_vectors(&access, seed, &[record("seed")])
+        .await
+        .expect("seed fragment");
+    let (writer, _, mut update) = text_request(&fixture, 172_002).await;
+    update.parts.operation = "update-metadata-configuration".into();
+    let search = writer
+        .with_inverted_index_activation(false)
+        .expect("legacy writer")
+        .update_metadata_configuration(&access, update, BTreeMap::from([("title".into(), None)]))
+        .await
+        .expect("start text build");
+    let max_id = search.build.expect("building title").max_fragment_id;
+    let (worker, _, batch) = text_request(&fixture, 172_003).await;
+    let worker = worker.with_inverted_index_activation(false).expect("legacy worker");
+    let source = worker.maintenance_base(&access, &batch).await.expect("open source");
+    worker.build_text_batch(source, batch).await.expect("rewrite seed");
+
+    // The rewrite and foreground writes all have IDs above the original build range.
+    for (id, key, activate) in [
+        (172_004, "first", false),
+        (172_005, "second", false),
+        (172_006, "enabled", true),
+    ] {
+        let (writer, _, mut put) = text_request(&fixture, id).await;
+        put.parts.operation = "put-vectors".into();
+        writer
+            .with_inverted_index_activation(activate)
+            .expect("set rollout policy")
+            .put_vectors(&access, put, &[record(key)])
+            .await
+            .expect("publish concurrent write");
+    }
+    let (worker, _, logged) = text_request(&fixture, 172_007).await;
+    let before = worker.maintenance_base(&access, &logged).await.expect("open checkpoint");
+    let build = before.info().index.search.build.as_ref().expect("still building");
+    assert_eq!(build.completed_batches, 1);
+    assert_eq!(build.max_fragment_id, max_id);
+    let inv = before.inverted_manifest().expect("manifest").expect("activated");
+    let uncovered = inv.uncovered_fragment_ids("title", &before.dataset.manifest().fragments);
+    assert_eq!(inv.artifacts.len(), 1);
+    assert_eq!(uncovered.len(), 3);
+    assert!(uncovered.iter().all(|&id| id > max_id));
+
+    execute_text_batch(&fixture, 172_007).await;
+    let (reader, _, current) = text_request(&fixture, 172_008).await;
+    let active = reader.open_current(&access, &resource).await.expect("open active field");
+    assert!(active.info().index.search.build.is_none());
+    assert_eq!(active.inverted_manifest().expect("manifest"), Some(inv));
+    verify_text_recovery(&reader, logged, &current).await;
+    let matches = active
+        .text_matches(&[("title", "amber")], NonZeroUsize::new(5).expect("positive limit"), None)
+        .await
+        .expect("scan covered and uncovered fragments");
+    assert_eq!(
+        matches.iter().map(|hit| hit.key.as_str()).collect::<BTreeSet<_>>(),
+        BTreeSet::from(["seed", "first", "second", "enabled"])
+    );
 }
 
 #[tokio::test]
