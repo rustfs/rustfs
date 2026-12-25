@@ -6116,7 +6116,7 @@ mod tests {
             .expect("write");
 
         // The coordinator stops waiting for that drive soon after the acknowledgement.
-        let mut writer = Box::pin(store.acquire_bucket_lifecycle_write_lock(DELETED_BUCKET));
+        let mut writer = std::pin::pin!(store.acquire_bucket_lifecycle_write_lock(DELETED_BUCKET));
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer)
                 .await
@@ -6247,7 +6247,7 @@ mod tests {
         caller.abort();
         assert!(caller.await.expect_err("the caller is gone").is_cancelled());
 
-        let mut writer = Box::pin(store.acquire_bucket_lifecycle_write_lock(bucket));
+        let mut writer = std::pin::pin!(store.acquire_bucket_lifecycle_write_lock(bucket));
         assert!(futures::poll!(&mut writer).is_pending(), "deletion must wait for the repair");
         assert!(!lost.exists());
         release.notify_one();
@@ -6272,7 +6272,7 @@ mod tests {
 
         let opts = Default::default();
         let heal = store.run_bucket_heal_at_incarnation(bucket, identity, &opts, |store, bucket, _| async move {
-            let mut writer = Box::pin(store.acquire_bucket_lifecycle_write_lock(&bucket));
+            let mut writer = std::pin::pin!(store.acquire_bucket_lifecycle_write_lock(&bucket));
             assert!(futures::poll!(&mut writer).is_pending(), "the bucket heal holds the reader");
             let reader = store.acquire_bucket_lifecycle_read_lock(&bucket);
             assert!(

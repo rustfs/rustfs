@@ -186,7 +186,7 @@ async fn cancelled_cache_save_holds_off_bucket_deletion_until_its_commit_ends() 
     // The commit owner is already detached here, so dropping the save cannot stop its rename.
     let barrier = PutObjectCommitBarrier::install(RUSTFS_META_BUCKET, &object, PutObjectCommitPause::BeforeQuotaRename);
     {
-        let mut save = Box::pin(fixture.save(&cache, &revisions));
+        let mut save = std::pin::pin!(fixture.save(&cache, &revisions));
         tokio::select! {
             result = &mut save => panic!("the save must stop at the commit barrier: {result:?}"),
             () = barrier.wait_until_paused() => {}
