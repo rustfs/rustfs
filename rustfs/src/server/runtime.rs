@@ -36,6 +36,191 @@ fn mark_allocator_threadpool_thread() {
     rustfs_mimalloc::set_current_thread_in_threadpool();
 }
 
+fn default_thread_counts(cores: usize) -> (usize, usize) {
+    // Keep the small-object worker cap and limit stack pressure in small containers.
+    let workers = cores.min(rustfs_config::DEFAULT_WORKER_THREADS);
+    let blocking = rustfs_config::DEFAULT_MAX_BLOCKING_THREADS;
+    (workers, if cores <= 4 { blocking.min(256) } else { blocking })
+}
+
+fn io_event_limits() -> Result<(usize, Option<usize>), BuildError> {
+    use rustfs_config::{DEFAULT_MAX_IO_EVENTS_PER_TICK, ENV_MAX_IO_EVENTS_PER_BUSY_TICK, ENV_MAX_IO_EVENTS_PER_TICK};
+
+    let regular = rustfs_utils::get_env_usize(ENV_MAX_IO_EVENTS_PER_TICK, DEFAULT_MAX_IO_EVENTS_PER_TICK);
+    // Mio passes the event buffer capacity to epoll and kqueue as a signed count.
+    if regular == 0 || i32::try_from(regular).is_err() {
+        return Err(BuildError::invalid(format!("{ENV_MAX_IO_EVENTS_PER_TICK} must be in 1..={}", i32::MAX)));
+    }
+    let busy = rustfs_utils::get_env_usize(ENV_MAX_IO_EVENTS_PER_BUSY_TICK, regular);
+    if busy == 0 || busy > regular {
+        return Err(BuildError::invalid(format!(
+            "{ENV_MAX_IO_EVENTS_PER_BUSY_TICK} must be in 1..={regular} (bounded by {ENV_MAX_IO_EVENTS_PER_TICK})"
+        )));
+    }
+    // Tokio allocates a second event buffer when a busy limit is set.
+    Ok((regular, (busy < regular).then_some(busy)))
+}
+
+fn tokio_runtime_builder() -> Result<tokio::runtime::Builder, BuildError> {
+    let (default_worker_threads, default_max_blocking_threads) =
+        default_thread_counts(crate::cgroup_resources::container_resources().cpu_cores);
+    let worker_threads = rustfs_utils::get_env_usize(rustfs_config::ENV_WORKER_THREADS, default_worker_threads);
+    let max_blocking_threads = rustfs_utils::get_env_usize(rustfs_config::ENV_MAX_BLOCKING_THREADS, default_max_blocking_threads);
+    let default_stack = compute_default_thread_stack_size();
+    let thread_stack_size = rustfs_utils::get_env_usize(rustfs_config::ENV_THREAD_STACK_SIZE, default_stack);
+    let thread_keep_alive =
+        rustfs_utils::get_env_u64(rustfs_config::ENV_THREAD_KEEP_ALIVE, rustfs_config::DEFAULT_THREAD_KEEP_ALIVE);
+    let global_queue_interval =
+        rustfs_utils::get_env_u32(rustfs_config::ENV_GLOBAL_QUEUE_INTERVAL, rustfs_config::DEFAULT_GLOBAL_QUEUE_INTERVAL);
+    let event_interval = rustfs_utils::get_env_u32(rustfs_config::ENV_EVENT_INTERVAL, rustfs_config::DEFAULT_EVENT_INTERVAL);
+    let thread_name = rustfs_utils::get_env_str(rustfs_config::ENV_THREAD_NAME, rustfs_config::DEFAULT_THREAD_NAME);
+    let (max_io_events_per_tick, busy_limit) = io_event_limits()?;
+
+    // Tokio asserts on zero capacities and intervals. A zero stack can also
+    // leave workers with only the OS minimum. A zero keep-alive is supported.
+    for (key, zero) in [
+        (rustfs_config::ENV_WORKER_THREADS, worker_threads == 0),
+        (rustfs_config::ENV_MAX_BLOCKING_THREADS, max_blocking_threads == 0),
+        (rustfs_config::ENV_THREAD_STACK_SIZE, thread_stack_size == 0),
+        (rustfs_config::ENV_GLOBAL_QUEUE_INTERVAL, global_queue_interval == 0),
+        (rustfs_config::ENV_EVENT_INTERVAL, event_interval == 0),
+    ] {
+        if zero {
+            return Err(BuildError::invalid(format!("{key} must be greater than zero")));
+        }
+    }
+    // Tokio includes the async workers in its internal blocking pool capacity.
+    if worker_threads.checked_add(max_blocking_threads).is_none() {
+        return Err(BuildError::invalid(format!(
+            "{} + {} overflows the thread count",
+            rustfs_config::ENV_WORKER_THREADS,
+            rustfs_config::ENV_MAX_BLOCKING_THREADS
+        )));
+    }
+
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .worker_threads(worker_threads)
+        .max_blocking_threads(max_blocking_threads)
+        .thread_stack_size(thread_stack_size)
+        .thread_keep_alive(Duration::from_secs(thread_keep_alive))
+        .global_queue_interval(global_queue_interval)
+        .event_interval(event_interval)
+        .enable_all()
+        .max_io_events_per_tick(max_io_events_per_tick);
+    if let Some(limit) = busy_limit {
+        builder.max_io_events_per_busy_tick(limit);
+    }
+
+    let print_tokio_threads = print_tokio_thread_enable();
+    builder.on_thread_start(move || {
+        mark_allocator_threadpool_thread();
+        if print_tokio_threads {
+            tracing::trace!(thread_id = ?std::thread::current().id(), "worker thread started");
+        }
+    });
+
+    // Optional: Simple log of thread stop
+    if print_tokio_threads {
+        builder.on_thread_stop(|| {
+            tracing::trace!(thread_id = ?std::thread::current().id(), "worker thread stopped");
+        });
+    }
+    if !rustfs_obs::is_production_environment() {
+        println!(
+            "Starting Tokio runtime with configured parameters: worker_threads={}, max_blocking_threads={}, \
+             thread_stack_size={}, thread_keep_alive={}, global_queue_interval={}, event_interval={}, \
+             max_io_events_per_tick={}, max_io_events_per_busy_tick={}, thread_name={}",
+            worker_threads,
+            max_blocking_threads,
+            thread_stack_size,
+            thread_keep_alive,
+            global_queue_interval,
+            event_interval,
+            max_io_events_per_tick,
+            busy_limit.unwrap_or(max_io_events_per_tick),
+            thread_name
+        );
+    }
+    builder.thread_name(thread_name);
+    Ok(builder)
+}
+
+/// Whether to print tokio threads
+/// This can be useful for debugging purposes
+fn print_tokio_thread_enable() -> bool {
+    rustfs_utils::get_env_bool(rustfs_config::ENV_THREAD_PRINT_ENABLED, rustfs_config::DEFAULT_THREAD_PRINT_ENABLED)
+}
+
+/// Build the Tokio runtime, attaching dial9 telemetry when it is enabled.
+///
+/// The returned [`Dial9SessionGuard`] owns the telemetry session. It **must**
+/// be dropped before the process exits: dropping it flushes buffered events and
+/// seals the final trace segment. Parking it in a `static` would mean it is
+/// never dropped and the last events — usually the ones that explain a stall —
+/// are lost.
+///
+/// When telemetry is requested but cannot be built, this falls back to a
+/// standard runtime and returns `None` for the guard rather than failing
+/// startup. The `rustfs_dial9_active_sessions` metric reports that outcome.
+///
+/// # Returns
+///
+/// The runtime, plus `Some(guard)` when a telemetry session is recording.
+///
+/// # Errors
+///
+/// Returns [`BuildError::Runtime`] for invalid runtime limits or a failed build.
+pub fn build_tokio_runtime() -> Result<(tokio::runtime::Runtime, Option<Dial9SessionGuard>), BuildError> {
+    let mut builder = tokio_runtime_builder()?;
+    if !rustfs_obs::dial9::is_enabled() {
+        let runtime = builder.build().map_err(BuildError::Runtime)?;
+        return Ok((runtime, None));
+    }
+
+    tracing::info!("Dial9 telemetry enabled, building TracedRuntime");
+    match rustfs_obs::dial9::build_traced_runtime(builder) {
+        Ok((runtime, guard)) => {
+            tracing::info!("TracedRuntime created and recording");
+            Ok((runtime, Some(guard)))
+        }
+        Err(e) => {
+            tracing::warn!("Failed to build TracedRuntime: {e}; falling back to standard Tokio runtime");
+            let runtime = tokio_runtime_builder()?.build().map_err(BuildError::Runtime)?;
+            Ok((runtime, None))
+        }
+    }
+}
+
+/// Error type for runtime building failures.
+#[derive(Debug)]
+pub enum BuildError {
+    /// Tokio runtime creation failed
+    Runtime(std::io::Error),
+}
+
+impl BuildError {
+    fn invalid(message: String) -> Self {
+        Self::Runtime(std::io::Error::new(std::io::ErrorKind::InvalidInput, message))
+    }
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildError::Runtime(e) => write!(f, "Failed to build Tokio runtime: {}", e),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            BuildError::Runtime(e) => Some(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,190 +404,5 @@ mod tests {
             .expect("sealed trace segment")
             .len();
         assert!(bytes >= 2048, "expected recorded events, got {bytes} trace bytes");
-    }
-}
-
-fn default_thread_counts(cores: usize) -> (usize, usize) {
-    // Keep the small-object worker cap and limit stack pressure in small containers.
-    let workers = cores.min(rustfs_config::DEFAULT_WORKER_THREADS);
-    let blocking = rustfs_config::DEFAULT_MAX_BLOCKING_THREADS;
-    (workers, if cores <= 4 { blocking.min(256) } else { blocking })
-}
-
-fn io_event_limits() -> Result<(usize, Option<usize>), BuildError> {
-    use rustfs_config::{DEFAULT_MAX_IO_EVENTS_PER_TICK, ENV_MAX_IO_EVENTS_PER_BUSY_TICK, ENV_MAX_IO_EVENTS_PER_TICK};
-
-    let regular = rustfs_utils::get_env_usize(ENV_MAX_IO_EVENTS_PER_TICK, DEFAULT_MAX_IO_EVENTS_PER_TICK);
-    // Mio passes the event buffer capacity to epoll and kqueue as a signed count.
-    if regular == 0 || i32::try_from(regular).is_err() {
-        return Err(BuildError::invalid(format!("{ENV_MAX_IO_EVENTS_PER_TICK} must be in 1..={}", i32::MAX)));
-    }
-    let busy = rustfs_utils::get_env_usize(ENV_MAX_IO_EVENTS_PER_BUSY_TICK, regular);
-    if busy == 0 || busy > regular {
-        return Err(BuildError::invalid(format!(
-            "{ENV_MAX_IO_EVENTS_PER_BUSY_TICK} must be in 1..={regular} (bounded by {ENV_MAX_IO_EVENTS_PER_TICK})"
-        )));
-    }
-    // Tokio allocates a second event buffer when a busy limit is set.
-    Ok((regular, (busy < regular).then_some(busy)))
-}
-
-fn tokio_runtime_builder() -> Result<tokio::runtime::Builder, BuildError> {
-    let (default_worker_threads, default_max_blocking_threads) =
-        default_thread_counts(crate::cgroup_resources::container_resources().cpu_cores);
-    let worker_threads = rustfs_utils::get_env_usize(rustfs_config::ENV_WORKER_THREADS, default_worker_threads);
-    let max_blocking_threads = rustfs_utils::get_env_usize(rustfs_config::ENV_MAX_BLOCKING_THREADS, default_max_blocking_threads);
-    let default_stack = compute_default_thread_stack_size();
-    let thread_stack_size = rustfs_utils::get_env_usize(rustfs_config::ENV_THREAD_STACK_SIZE, default_stack);
-    let thread_keep_alive =
-        rustfs_utils::get_env_u64(rustfs_config::ENV_THREAD_KEEP_ALIVE, rustfs_config::DEFAULT_THREAD_KEEP_ALIVE);
-    let global_queue_interval =
-        rustfs_utils::get_env_u32(rustfs_config::ENV_GLOBAL_QUEUE_INTERVAL, rustfs_config::DEFAULT_GLOBAL_QUEUE_INTERVAL);
-    let event_interval = rustfs_utils::get_env_u32(rustfs_config::ENV_EVENT_INTERVAL, rustfs_config::DEFAULT_EVENT_INTERVAL);
-    let thread_name = rustfs_utils::get_env_str(rustfs_config::ENV_THREAD_NAME, rustfs_config::DEFAULT_THREAD_NAME);
-    let (max_io_events_per_tick, busy_limit) = io_event_limits()?;
-
-    // Tokio asserts on zero capacities and intervals. A zero stack can also
-    // leave workers with only the OS minimum. A zero keep-alive is supported.
-    for (key, zero) in [
-        (rustfs_config::ENV_WORKER_THREADS, worker_threads == 0),
-        (rustfs_config::ENV_MAX_BLOCKING_THREADS, max_blocking_threads == 0),
-        (rustfs_config::ENV_THREAD_STACK_SIZE, thread_stack_size == 0),
-        (rustfs_config::ENV_GLOBAL_QUEUE_INTERVAL, global_queue_interval == 0),
-        (rustfs_config::ENV_EVENT_INTERVAL, event_interval == 0),
-    ] {
-        if zero {
-            return Err(BuildError::invalid(format!("{key} must be greater than zero")));
-        }
-    }
-    // Tokio includes the async workers in its internal blocking pool capacity.
-    if worker_threads.checked_add(max_blocking_threads).is_none() {
-        return Err(BuildError::invalid(format!(
-            "{} + {} overflows the thread count",
-            rustfs_config::ENV_WORKER_THREADS,
-            rustfs_config::ENV_MAX_BLOCKING_THREADS
-        )));
-    }
-
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder
-        .worker_threads(worker_threads)
-        .max_blocking_threads(max_blocking_threads)
-        .thread_stack_size(thread_stack_size)
-        .thread_keep_alive(Duration::from_secs(thread_keep_alive))
-        .global_queue_interval(global_queue_interval)
-        .event_interval(event_interval)
-        .enable_all()
-        .max_io_events_per_tick(max_io_events_per_tick);
-    if let Some(limit) = busy_limit {
-        builder.max_io_events_per_busy_tick(limit);
-    }
-
-    let print_tokio_threads = print_tokio_thread_enable();
-    builder.on_thread_start(move || {
-        mark_allocator_threadpool_thread();
-        if print_tokio_threads {
-            tracing::trace!(thread_id = ?std::thread::current().id(), "worker thread started");
-        }
-    });
-
-    // Optional: Simple log of thread stop
-    if print_tokio_threads {
-        builder.on_thread_stop(|| {
-            tracing::trace!(thread_id = ?std::thread::current().id(), "worker thread stopped");
-        });
-    }
-    if !rustfs_obs::is_production_environment() {
-        println!(
-            "Starting Tokio runtime with configured parameters: worker_threads={}, max_blocking_threads={}, \
-             thread_stack_size={}, thread_keep_alive={}, global_queue_interval={}, event_interval={}, \
-             max_io_events_per_tick={}, max_io_events_per_busy_tick={}, thread_name={}",
-            worker_threads,
-            max_blocking_threads,
-            thread_stack_size,
-            thread_keep_alive,
-            global_queue_interval,
-            event_interval,
-            max_io_events_per_tick,
-            busy_limit.unwrap_or(max_io_events_per_tick),
-            thread_name
-        );
-    }
-    builder.thread_name(thread_name);
-    Ok(builder)
-}
-
-/// Whether to print tokio threads
-/// This can be useful for debugging purposes
-fn print_tokio_thread_enable() -> bool {
-    rustfs_utils::get_env_bool(rustfs_config::ENV_THREAD_PRINT_ENABLED, rustfs_config::DEFAULT_THREAD_PRINT_ENABLED)
-}
-
-/// Build the Tokio runtime, attaching dial9 telemetry when it is enabled.
-///
-/// The returned [`Dial9SessionGuard`] owns the telemetry session. It **must**
-/// be dropped before the process exits: dropping it flushes buffered events and
-/// seals the final trace segment. Parking it in a `static` would mean it is
-/// never dropped and the last events — usually the ones that explain a stall —
-/// are lost.
-///
-/// When telemetry is requested but cannot be built, this falls back to a
-/// standard runtime and returns `None` for the guard rather than failing
-/// startup. The `rustfs_dial9_active_sessions` metric reports that outcome.
-///
-/// # Returns
-///
-/// The runtime, plus `Some(guard)` when a telemetry session is recording.
-///
-/// # Errors
-///
-/// Returns [`BuildError::Runtime`] for invalid runtime limits or a failed build.
-pub fn build_tokio_runtime() -> Result<(tokio::runtime::Runtime, Option<Dial9SessionGuard>), BuildError> {
-    let mut builder = tokio_runtime_builder()?;
-    if !rustfs_obs::dial9::is_enabled() {
-        let runtime = builder.build().map_err(BuildError::Runtime)?;
-        return Ok((runtime, None));
-    }
-
-    tracing::info!("Dial9 telemetry enabled, building TracedRuntime");
-    match rustfs_obs::dial9::build_traced_runtime(builder) {
-        Ok((runtime, guard)) => {
-            tracing::info!("TracedRuntime created and recording");
-            Ok((runtime, Some(guard)))
-        }
-        Err(e) => {
-            tracing::warn!("Failed to build TracedRuntime: {e}; falling back to standard Tokio runtime");
-            let runtime = tokio_runtime_builder()?.build().map_err(BuildError::Runtime)?;
-            Ok((runtime, None))
-        }
-    }
-}
-
-/// Error type for runtime building failures.
-#[derive(Debug)]
-pub enum BuildError {
-    /// Tokio runtime creation failed
-    Runtime(std::io::Error),
-}
-
-impl BuildError {
-    fn invalid(message: String) -> Self {
-        Self::Runtime(std::io::Error::new(std::io::ErrorKind::InvalidInput, message))
-    }
-}
-
-impl std::fmt::Display for BuildError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            BuildError::Runtime(e) => write!(f, "Failed to build Tokio runtime: {}", e),
-        }
-    }
-}
-
-impl std::error::Error for BuildError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            BuildError::Runtime(e) => Some(e),
-        }
     }
 }
