@@ -1034,6 +1034,21 @@ where
     }
 }
 
+fn mkcol_write_error(error: &(dyn std::error::Error + 'static)) -> FsError {
+    let s3_exists = error
+        .downcast_ref::<rustfs_s3_types::S3Error>()
+        .is_some_and(|err| matches!(err.code(), S3ErrorCode::PreconditionFailed | S3ErrorCode::BucketAlreadyExists));
+    #[cfg(test)]
+    let exists = s3_exists
+        || matches!(
+            error.downcast_ref::<crate::common::dummy_storage::DummyError>(),
+            Some(crate::common::dummy_storage::DummyError::BucketAlreadyExists(_))
+        );
+    #[cfg(not(test))]
+    let exists = s3_exists;
+    if exists { FsError::Exists } else { FsError::GeneralFailure }
+}
+
 impl<S> WebDavDriver<S>
 where
     S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
@@ -1069,12 +1084,20 @@ where
         self.session_context.credentials()
     }
 
-    fn is_missing_head_object_error(error: &str) -> bool {
-        let lower = error.to_ascii_lowercase();
-        lower.contains("nosuchkey")
-            || lower.contains("notfound")
-            || lower.contains("not found")
-            || lower.contains("status code: 404")
+    fn is_missing_head_object_error<E: std::fmt::Display + 'static>(error: &E) -> bool {
+        let any = error as &dyn std::any::Any;
+        if let Some(err) = any.downcast_ref::<rustfs_s3_types::S3Error>() {
+            return matches!(err.code(), S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchBucket);
+        }
+        #[cfg(test)]
+        if let Some(err) = any.downcast_ref::<crate::common::dummy_storage::DummyError>() {
+            return matches!(
+                err,
+                crate::common::dummy_storage::DummyError::NoSuchKey(_)
+                    | crate::common::dummy_storage::DummyError::NoSuchBucket(_)
+            );
+        }
+        false
     }
 
     async fn prefix_has_entries(&self, bucket: &str, prefix: &str) -> FsResult<bool> {
@@ -1087,7 +1110,10 @@ where
         self.storage
             .authorize_list_objects(&self.session_context, &list_input)
             .await
-            .map_err(|_| FsError::Forbidden)?;
+            .map_err(|error| match error {
+                AuthorizationError::AccessDenied => FsError::Forbidden,
+                AuthorizationError::IamUnavailable => FsError::GeneralFailure,
+            })?;
 
         let output = self
             .storage
@@ -1225,20 +1251,21 @@ where
     async fn probe_head_object(&self, bucket: &str, key: &str) -> FsResult<HeadObjectProbe> {
         let credentials = self.credentials();
 
-        if self
+        match self
             .storage
             .authorize_operation(&self.session_context, &S3Action::HeadObject, bucket, Some(key))
             .await
-            .is_err()
         {
-            return Ok(HeadObjectProbe::Forbidden);
+            Ok(()) => {}
+            Err(AuthorizationError::AccessDenied) => return Ok(HeadObjectProbe::Forbidden),
+            Err(AuthorizationError::IamUnavailable) => return Err(FsError::GeneralFailure),
         }
 
         match self.storage.head_object(bucket, key, credentials).await {
             Ok(output) => Ok(HeadObjectProbe::Found(Box::new(output))),
             Err(e) => {
                 let err_msg = e.to_string();
-                if Self::is_missing_head_object_error(&err_msg) {
+                if Self::is_missing_head_object_error(&e) {
                     Ok(HeadObjectProbe::Missing)
                 } else {
                     error!(
@@ -1847,6 +1874,16 @@ where
                     .await
                     .map_err(|_| FsError::Forbidden)?;
 
+                // MKCOL on an existing file or collection must fail with 405
+                // instead of overwriting the directory marker. Unauthorized
+                // callers fail the write check above before any existence probe.
+                let lookup_key = key_str.trim_end_matches('/');
+                match self.resolve_path(&bucket, lookup_key).await {
+                    Ok(_) => return Err(FsError::Exists),
+                    Err(FsError::NotFound | FsError::Forbidden) => {}
+                    Err(error) => return Err(error),
+                }
+
                 // Create empty streaming blob for directory marker
                 let streaming_blob = ByteStream::from_bytes(Bytes::new());
 
@@ -1854,6 +1891,7 @@ where
                     .bucket(BucketName::new(bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
                     .key(ObjectKey::new(dir_key.clone()).map_err(|_| FsError::GeneralFailure)?)
                     .content_length(0)
+                    .if_none_match("*".to_owned())
                     .content_type("application/x-directory".to_string())
                     .body(streaming_blob)
                     .build();
@@ -1872,6 +1910,10 @@ where
                         return Ok(());
                     }
                     Err(e) => {
+                        let failure = mkcol_write_error(&e);
+                        if matches!(failure, FsError::Exists) {
+                            return Err(failure);
+                        }
                         error!(
                             event = EVENT_WEBDAV_DIRECTORY_STATE,
                             component = LOG_COMPONENT_PROTOCOLS,
@@ -1882,18 +1924,48 @@ where
                             error = %e,
                             "WebDAV directory marker create failed"
                         );
-                        return Err(FsError::GeneralFailure);
+                        return Err(failure);
                     }
                 }
             }
 
-            // Create bucket
+            // Authorize bucket creation before probing so read-only callers
+            // receive Forbidden instead of Exists or backend probe failures.
             self.storage
                 .authorize_operation(&self.session_context, &S3Action::CreateBucket, &bucket, None)
                 .await
                 .map_err(|_| FsError::Forbidden)?;
 
-            match self.storage.create_bucket(&bucket, self.credentials()).await {
+            // MKCOL on an existing bucket must report Exists rather than
+            // silently succeeding through the idempotent CreateBucket path.
+            match self
+                .storage
+                .authorize_operation(&self.session_context, &S3Action::HeadBucket, &bucket, None)
+                .await
+            {
+                Ok(()) => match self.storage.head_bucket(&bucket, self.credentials()).await {
+                    Ok(_) => return Err(FsError::Exists),
+                    Err(error) => {
+                        let error = &error as &dyn std::any::Any;
+                        let missing = error
+                            .downcast_ref::<rustfs_s3_types::S3Error>()
+                            .is_some_and(|err| matches!(err.code(), S3ErrorCode::NoSuchBucket));
+                        #[cfg(test)]
+                        let missing = missing
+                            || matches!(
+                                error.downcast_ref::<crate::common::dummy_storage::DummyError>(),
+                                Some(crate::common::dummy_storage::DummyError::NoSuchBucket(_))
+                            );
+                        if !missing {
+                            return Err(FsError::GeneralFailure);
+                        }
+                    }
+                },
+                Err(AuthorizationError::AccessDenied) => {}
+                Err(AuthorizationError::IamUnavailable) => return Err(FsError::GeneralFailure),
+            }
+
+            match self.storage.create_bucket_if_absent(&bucket, self.credentials()).await {
                 Ok(_) => {
                     debug!(
                         event = EVENT_WEBDAV_DIRECTORY_STATE,
@@ -1906,6 +1978,10 @@ where
                     Ok(())
                 }
                 Err(e) => {
+                    let failure = mkcol_write_error(&e);
+                    if matches!(failure, FsError::Exists) {
+                        return Err(failure);
+                    }
                     error!(
                         event = EVENT_WEBDAV_DIRECTORY_STATE,
                         component = LOG_COMPONENT_PROTOCOLS,
@@ -1915,7 +1991,7 @@ where
                         error = %e,
                         "WebDAV bucket create failed"
                     );
-                    Err(FsError::GeneralFailure)
+                    Err(failure)
                 }
             }
         }
@@ -2869,6 +2945,206 @@ mod tests {
             matches!(result, Err(FsError::Forbidden)),
             "backend policy deny must override identity allow"
         );
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_existing_file_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(0, None);
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/file.txt").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a file must fail with 405");
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_existing_directory_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_ok(0, None);
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/existing-dir/").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a directory must fail with 405");
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_existing_bucket_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_bucket_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a bucket must fail with 405");
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_creates_a_bucket_only_after_confirmed_absence() {
+        let backend = DummyBackend::new();
+        backend.queue_head_bucket_err(DummyError::Injected("NoSuchBucket lookup timed out".to_string()));
+        backend.queue_create_bucket_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/").expect("path");
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+        assert!(matches!(result, Err(FsError::GeneralFailure)));
+        assert!(backend.create_bucket_calls().is_empty());
+
+        with_test_auth_override(|_, _, _| true, driver.create_dir(&path))
+            .await
+            .expect("missing bucket may be created");
+        assert_eq!(backend.create_bucket_if_absent_calls(), ["bucket"]);
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_bucket_write_only_create_only_conflict_returns_exists() {
+        let backend = DummyBackend::new();
+        // A write-only caller must not probe HeadBucket: if it did, this queued
+        // Ok would turn the first create into Exists before create_bucket_if_absent.
+        backend.queue_head_bucket_ok();
+        backend.queue_create_bucket_err(DummyError::BucketAlreadyExists("bucket".to_string()));
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/").expect("path");
+
+        let result =
+            with_test_auth_override(|action, _, _| matches!(action, S3Action::CreateBucket), driver.create_dir(&path)).await;
+
+        assert!(
+            matches!(result, Err(FsError::Exists)),
+            "write-only MKCOL on an existing bucket must fail with 405"
+        );
+        assert_eq!(backend.create_bucket_if_absent_calls(), ["bucket"]);
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_creates_missing_directory_marker() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_not_found();
+        backend.queue_put_object_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/new-dir").expect("path");
+
+        with_test_auth_override(|_, _, _| true, driver.create_dir(&path))
+            .await
+            .expect("MKCOL on a missing path creates the marker");
+
+        let puts = backend.put_object_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].key, "new-dir/");
+        assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn mkcol_maps_create_conflicts_to_exists() {
+        let conflict = rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::PreconditionFailed);
+        assert!(matches!(super::mkcol_write_error(&conflict), FsError::Exists));
+        let bucket_conflict = rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::BucketAlreadyExists);
+        assert!(matches!(super::mkcol_write_error(&bucket_conflict), FsError::Exists));
+        let other = DummyError::Injected("PreconditionFailed".to_owned());
+        assert!(matches!(super::mkcol_write_error(&other), FsError::GeneralFailure));
+    }
+
+    #[tokio::test]
+    async fn mkcol_write_only_creates_conditionally_without_reading() {
+        let backend = DummyBackend::new();
+        backend.queue_put_object_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/private").expect("path");
+        with_test_auth_override(|action, _, _| matches!(action, S3Action::PutObject), driver.create_dir(&path))
+            .await
+            .expect("write-only caller can create a missing marker");
+        assert!(backend.head_object_calls().is_empty());
+        assert!(backend.list_objects_calls().is_empty());
+        let puts = backend.put_object_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].key, "private/");
+        assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_implicit_directory_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_not_found();
+        backend.queue_list_objects_v2_ok_with_keys(&["dir/file"]);
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/dir").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "implicit directory must report Exists");
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_head_object_text_not_found_is_not_treated_as_missing() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_err(DummyError::Injected("backend node not found".to_owned()));
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/dir").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::GeneralFailure)));
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_probe_iam_outage_is_general_failure() {
+        let backend = DummyBackend::new();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+
+        let probe = with_test_iam_unavailable(driver.probe_head_object("bucket", "dir")).await;
+        assert!(matches!(probe, Err(FsError::GeneralFailure)));
+        assert!(backend.head_object_calls().is_empty());
+
+        let list = with_test_iam_unavailable(driver.prefix_has_entries("bucket", "dir/")).await;
+        assert!(matches!(list, Err(FsError::GeneralFailure)));
+        assert!(backend.list_objects_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_read_only_caller_is_forbidden_before_probe() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(0, None);
+        backend.queue_head_bucket_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+
+        let file_path = DavPath::new("/bucket/file.txt").expect("path");
+        let file_result = with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::PutObject | S3Action::CreateBucket),
+            driver.create_dir(&file_path),
+        )
+        .await;
+        assert!(
+            matches!(file_result, Err(FsError::Forbidden)),
+            "MKCOL must authorize PutObject before existence probing"
+        );
+        assert!(backend.head_object_calls().is_empty());
+        assert!(backend.put_object_calls().is_empty());
+
+        let bucket_path = DavPath::new("/bucket/").expect("path");
+        let bucket_result = with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::PutObject | S3Action::CreateBucket),
+            driver.create_dir(&bucket_path),
+        )
+        .await;
+        assert!(
+            matches!(bucket_result, Err(FsError::Forbidden)),
+            "MKCOL must authorize CreateBucket before existence probing"
+        );
+        assert!(backend.create_bucket_calls().is_empty());
     }
 
     #[tokio::test]

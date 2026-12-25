@@ -405,6 +405,14 @@ impl DummyBackend {
     // Queue-configuration helpers. Each test stages the responses it
     // expects in order. The method pops in FIFO order.
 
+    pub fn queue_head_bucket_err(&self, error: DummyError) {
+        self.inner
+            .lock()
+            .expect("queue bucket error")
+            .head_bucket
+            .push_back(Err(error));
+    }
+
     pub fn queue_head_bucket_ok(&self) {
         self.inner
             .lock()
