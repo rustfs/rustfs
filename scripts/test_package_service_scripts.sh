@@ -459,6 +459,39 @@ printf 'RUSTFS_TARGET_STORE_DIR=/srv/%s\n' "$long_token" > "${test_tmp}/etc/defa
 run_script after-install configure 1.0.1
 [[ "$(cat "$dropin_file")" == "$driven_before" ]]
 
+# Accept exactly 1 MiB, then preserve that drop-in when the bounded read
+# truncates a CRLF or multibyte configuration.
+LC_ALL=C awk 'BEGIN {
+  printf "RUSTFS_VOLUMES=/srv/boundary\n"
+  printf "#%992s\r\n", ""
+  for (i = 1; i < 1024; i++) printf "#%1021s\r\n", ""
+}' > "${test_tmp}/etc/default/rustfs"
+test "$(wc -c < "${test_tmp}/etc/default/rustfs")" -eq 1048576
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/boundary' "$dropin_file"
+cp "$dropin_file" "${test_tmp}/boundary-dropin"
+for format in crlf utf8; do
+  LC_ALL=C awk -v format="$format" 'BEGIN {
+    for (i = 0; i < 1024; i++) {
+      if (format == "crlf") printf "#%1021s\r\n", ""
+      else printf "#\303\251%1020s\n", ""
+    }
+    print "RUSTFS_VOLUMES=/srv/other"
+  }' > "${test_tmp}/etc/default/rustfs"
+  run_script after-install configure 1.0.1
+  cmp "${test_tmp}/boundary-dropin" "$dropin_file"
+done
+
+# Embedded newlines and backslash continuations share a single logical-line budget.
+awk 'BEGIN {
+  print "RUSTFS_VOLUMES=/srv/partial"
+  printf "UNUSED=\""
+  for (i = 0; i < 33; i++) print ""
+  print "\""
+}' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+cmp "${test_tmp}/boundary-dropin" "$dropin_file"
+
 # Symlink components are rejected while unrelated safe paths remain writable.
 /bin/mkdir -p "${test_tmp}/sandbox/base/safe"
 ln -s /etc "${test_tmp}/sandbox/base/escape"
@@ -499,7 +532,7 @@ cat > "$mock_stat_dir/stat" <<'SCRIPT'
 #!/bin/sh
 for arg in "$@"; do path=$arg; done
 case "$path" in
-    */writable-parent) printf '1000 770\n' ;;
+    */leaf-volume|*/writable-parent) printf '1000 770\n' ;;
     *) printf '0 755\n' ;;
 esac
 SCRIPT

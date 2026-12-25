@@ -81,7 +81,11 @@ configured_paths=
 if input_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-input.XXXXXX" 2>/dev/null); then
     # POSIX sh only reports the last pipeline status. Check each input stage
     # before allowing awk to publish any part of the configuration.
+    # Count raw bytes before CRLF normalization, including a possible extra
+    # byte from head. Never parse a truncated configuration.
     if ! head -c 1048577 /etc/default/rustfs > "$input_snapshot/raw" ||
+        ! input_bytes=$(wc -c < "$input_snapshot/raw") ||
+        ! [ "$input_bytes" -le 1048576 ] ||
         ! LC_ALL=C tr '\000' '\037' < "$input_snapshot/raw" > "$input_snapshot/text"; then
         parse_failed=1
     fi
@@ -90,12 +94,11 @@ else
     parse_failed=1
 fi
 if [ "$parse_failed" -eq 0 ]; then
-configured_paths=$(awk '
+configured_paths=$(LC_ALL=C awk '
 BEGIN {
     MAX_PATHS = 10000
     MAX_RANGES = 8
     MAX_PATH_LEN = 4096
-    MAX_INPUT_BYTES = 1048576
     MAX_LINE_LEN = 65536
     MAX_PENDING_LEN = 65536
     MAX_CONTINUATIONS = 32
@@ -109,7 +112,6 @@ BEGIN {
     quote = ""
     continuing = 0
     continuations = 0
-    total_bytes = 0
     token_total = 0
     word_total = 0
     expansion_total = 0
@@ -476,17 +478,12 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
     }
 }
 {
-    if (index($0, "\037") > 0) {
+    if (index($0, "\037") > 0 || length($0) > MAX_LINE_LEN) {
         parse_fatal = 1
         exit 2
     }
     raw = $0
     sub(/\r$/, "", raw)
-    total_bytes += length(raw) + 1
-    if (total_bytes > MAX_INPUT_BYTES || length(raw) > MAX_LINE_LEN) {
-        parse_fatal = 1
-        exit 2
-    }
     if (continuing) {
         if (quote == "" || pending ~ /[ \t]$/) sub(/^[ \t]+/, "", raw)
     } else if (quote == "" && pending == "") {
@@ -532,13 +529,14 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
         parse_fatal = 1
         exit 2
     }
-    if (continuing) {
+    if (continuing || quote != "") {
         continuations++
         if (continuations > MAX_CONTINUATIONS) {
             parse_fatal = 1
             exit 2
         }
-        if (quote != "\"" && pending !~ /[ \t=]$/) pending = pending " "
+        if (!continuing) pending = pending "\n"
+        else if (quote != "\"" && pending !~ /[ \t=]$/) pending = pending " "
         if (length(pending) > MAX_PENDING_LEN) {
             parse_fatal = 1
             exit 2
@@ -546,14 +544,6 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
         next
     }
     continuations = 0
-    if (quote != "") {
-        pending = pending "\n"
-        if (length(pending) > MAX_PENDING_LEN) {
-            parse_fatal = 1
-            exit 2
-        }
-        next
-    }
     process_line(pending)
     if (parse_fatal) exit 2
     pending = ""
@@ -606,7 +596,7 @@ if [ -n "$configured_paths" ]; then
         {
             printf '%s\n' "$dropin_marker"
             printf '[Service]\n'
-            awk '
+            LC_ALL=C awk '
 function quote_write_path(path) {
     if (path ~ /^[A-Za-z0-9._+@:={}\/-]+$/) return "-" path
     gsub(/%/, "%%", path)
