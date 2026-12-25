@@ -726,6 +726,44 @@ impl ScannerIterationOutcome {
     }
 }
 
+/// Remove metadata that outlived its bucket, once per leadership term.
+///
+/// The task is detached on purpose: aborting it inside a removal could let that
+/// removal outlive the lock that keeps the bucket name from being reused.
+fn spawn_deleted_bucket_metadata_reclaim<S: ScannerStorage>(ctx: &CancellationToken, storeapi: &Arc<S>) {
+    let ctx = ctx.clone();
+    let storeapi = storeapi.clone();
+    tokio::spawn(async move {
+        // `ctx` stops the sweep between buckets; its disk work is not cancellable.
+        let reclaimed = crate::storage_api::ecstore_with_background_disk_io(
+            CancellationToken::new(),
+            storeapi.reclaim_deleted_bucket_metadata(&ctx),
+        )
+        .await;
+        match reclaimed {
+            Ok(0) => {}
+            Ok(reclaimed) => info!(
+                target: "rustfs::scanner",
+                event = EVENT_SCANNER_PERSIST_STATE,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                state = "deleted_bucket_metadata_reclaimed",
+                reclaimed,
+                "Scanner reclaimed metadata of deleted buckets"
+            ),
+            Err(error) => debug!(
+                target: "rustfs::scanner",
+                event = EVENT_SCANNER_PERSIST_STATE,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                state = "deleted_bucket_metadata_reclaim_deferred",
+                %error,
+                "Scanner deferred reclaiming metadata of deleted buckets"
+            ),
+        }
+    });
+}
+
 // A cancelled generation can acquire the lock before observing cancellation. Retire its
 // cycle and leadership together before the guard lets the next generation take over.
 async fn finish_scanner_leader_iteration(lock_lost: bool, state: &'static str, error: String) -> ScannerIterationOutcome {
@@ -4300,6 +4338,7 @@ where
         );
     }
     let _published_leader_epoch = ActiveScannerLeaderEpoch::publish(leader_epoch);
+    spawn_deleted_bucket_metadata_reclaim(&ctx, &storeapi);
     let service_cohort = previous
         .filter(|previous| previous.matches_claim(&previous_revision, leader_epoch))
         .map(|previous| previous.cohort)

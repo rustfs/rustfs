@@ -309,6 +309,7 @@ pub async fn create_container(account: &str, container: &str, credentials: &Cred
             &bucket_name,
             &MakeBucketOptions {
                 force_create: false,
+                create_only: false,
                 lock_enabled: false,
                 versioning_enabled: false,
                 created_at: None,

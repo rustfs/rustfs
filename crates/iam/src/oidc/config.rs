@@ -227,6 +227,45 @@ pub enum OidcConfigError {
         #[source]
         source: OutboundPolicyError,
     },
+    #[error("duplicate OIDC issuer `{issuer}` configured for providers `{first}` and `{second}`")]
+    DuplicateIssuer { issuer: String, first: String, second: String },
+}
+
+fn configured_issuer_key(config: &OidcProviderConfig) -> Option<String> {
+    let raw = match config.issuer.as_deref().filter(|issuer| !issuer.trim().is_empty()) {
+        Some(issuer) => issuer.trim().to_string(),
+        None => normalize_config_url(&config.config_url).ok()?,
+    };
+    let (scheme, host, port, path) = normalize_issuer(&raw)?;
+    Some(format!("{scheme}://{host}:{port}{path}"))
+}
+
+/// Rejects enabled providers that resolve to the same normalized issuer.
+///
+/// Provider selection by token issuer must be unambiguous: two enabled
+/// providers sharing an issuer would make claim/group policy mapping depend on
+/// map iteration order.
+pub fn validate_unique_provider_issuers(providers: &[SourcedOidcProviderConfig]) -> Result<(), OidcConfigError> {
+    let mut enabled: Vec<&SourcedOidcProviderConfig> = providers.iter().filter(|provider| provider.config.enabled).collect();
+    enabled.sort_by(|left, right| {
+        (left.config.id != "default")
+            .cmp(&(right.config.id != "default"))
+            .then_with(|| left.config.id.cmp(&right.config.id))
+    });
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for provider in enabled {
+        let Some(issuer) = configured_issuer_key(&provider.config) else {
+            continue;
+        };
+        if let Some(first) = seen.insert(issuer.clone(), provider.config.id.clone()) {
+            return Err(OidcConfigError::DuplicateIssuer {
+                issuer,
+                first,
+                second: provider.config.id.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl fmt::Debug for OidcProviderConfig {
@@ -439,6 +478,57 @@ fn validate_absolute_http_url(value: &str, field: &'static str, check_outbound: 
         return Err(OidcConfigError::InsecureHttpNotAllowed { field });
     }
     Ok(())
+}
+
+pub(super) fn normalize_issuer(raw: &str) -> Option<(String, String, u16, String)> {
+    let parsed = Url::parse(raw).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    let normalized_path = {
+        let path = parsed.path().trim_end_matches('/').to_string();
+        if path.is_empty() { "/".to_string() } else { path }
+    };
+
+    Some((parsed.scheme().to_string(), host, port, normalized_path))
+}
+
+pub(super) fn normalize_config_url(config_url: &str) -> Result<String, String> {
+    let config_url = config_url.trim();
+    let url = Url::parse(config_url).map_err(|e| format!("invalid config_url: {e}"))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(format!("invalid config_url scheme: {}", url.scheme()));
+    }
+    let host = url.host_str().ok_or_else(|| "config_url missing host".to_string())?;
+    let path = url.path();
+
+    // Strip `/.well-known/openid-configuration` (with optional trailing slash) if present.
+    // Everything else is preserved exactly so the issuer URL matches the provider's discovery
+    // document (e.g. Authentik includes a trailing slash, Keycloak does not).
+    let normalized_path = path
+        .strip_suffix('/')
+        .unwrap_or(path)
+        .strip_suffix("/.well-known/openid-configuration")
+        .unwrap_or(if path == "/" { "" } else { path });
+
+    if normalized_path.contains("/.well-known/") {
+        return Err("config_url uses an unsupported .well-known discovery URL".into());
+    }
+
+    let mut issuer = format!("{}://{host}", url.scheme());
+    if let Some(port) = url.port() {
+        issuer.push(':');
+        issuer.push_str(&port.to_string());
+    }
+
+    if !normalized_path.is_empty() {
+        issuer.push_str(normalized_path);
+    }
+
+    Ok(issuer)
 }
 
 fn normalize_provider_config(mut config: OidcProviderConfig) -> OidcProviderConfig {
