@@ -10,8 +10,8 @@ ACCESS_KEY="${ACCESS_KEY:-rustfsadmin}"
 SECRET_KEY="${SECRET_KEY:-rustfsadmin}"
 DOCKERFILE_PATH="${DOCKERFILE_PATH:-Dockerfile.decommission-local}"
 DOCKER_IMAGE_NAME="${DOCKER_IMAGE_NAME:-rustfs-local:decommission-latest}"
-POOL0_CMDLINE="${POOL0_CMDLINE:-/data/pool0/disk{1...4}}"
-POOL1_CMDLINE="${POOL1_CMDLINE:-/data/pool1/disk{1...4}}"
+POOL0_CMDLINE="${POOL0_CMDLINE:-"/data/pool0/disk{1...4}"}"
+POOL1_CMDLINE="${POOL1_CMDLINE:-"/data/pool1/disk{1...4}"}"
 HEALTH_TIMEOUT_SECONDS="${HEALTH_TIMEOUT_SECONDS:-1200}"
 
 usage() {

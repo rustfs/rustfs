@@ -32,7 +32,7 @@ after this manual flow is stable.
 
 - Docker with Compose support.
 - `mc` configured or available on `PATH`.
-- `awscurl` available on `PATH`.
+- `awscurl` and Python 3 available on `PATH`.
 - The local RustFS image used by `docker-compose.decommission.yml`.
 
 If the RustFS image is not present, build it first:
@@ -71,7 +71,7 @@ Clean up all generated containers, data, logs, and state:
 - `S3_ENDPOINT` and `DECOM_ADMIN_ENDPOINT` default to `http://127.0.0.1:9100` and `http://127.0.0.1:9101` respectively. Set both explicitly if the fixture uses different ports.
 - `OBJECT_COUNT=100` increases objects per prefix.
 - `TRANSITION_DAYS=0` keeps transition immediate.
-- `EXPIRY_DAYS=0` keeps expiry immediate for local validation.
+- `EXPIRY_DAYS=0` uses an elapsed UTC date so expiry is already due when the policy is applied.
 - `WAIT_TIMEOUT_SECONDS=1800` gives slow machines more time.
 - `GET_WORKERS=32` increases concurrent GET pressure.
 - `GET_LOAD_SECONDS=300` keeps GET traffic running longer.
