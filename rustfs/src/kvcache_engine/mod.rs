@@ -651,10 +651,12 @@ impl BucketEngine for KvCacheEngine {
         }
         let dirs = self.environment.engine_dirs(&bucket.binding.engine, bucket.incarnation);
         let options = config.store_options();
+        let watermarks = config.policy().watermarks;
         let (store, _) = tokio::task::spawn_blocking(move || KvStore::open(options, dirs, now_ms()))
             .await
             .map_err(join_error)?
             .map_err(store_error)?;
+        store.set_allocation_watermarks(watermarks);
         let store = Arc::new(store);
         let maintenance = self.spawn_maintenance(bucket, Arc::clone(&store), &config);
         self.buckets
@@ -1191,6 +1193,55 @@ mod tests {
             body,
             rdma: None,
         }
+    }
+
+    #[tokio::test]
+    async fn default_bucket_reserves_no_segments_on_attach() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let environment = environment(root.path(), &["a:9000"]);
+        let engine_name = EngineName::new(KV_CACHE_ENGINE).expect("valid engine name");
+        let dirs = environment.engine_dirs(&engine_name, 7);
+        let engine = KvCacheEngine::new(environment);
+        let bucket = BucketContext {
+            bucket: "kv".to_owned(),
+            incarnation: 7,
+            binding: BucketEngineBinding {
+                engine: engine_name,
+                config_version: CONFIG_VERSION,
+                config: serde_json::Value::Null,
+            },
+        };
+        engine.attach(&bucket).await.expect("attach");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for dir in dirs {
+            let segments = std::fs::read_dir(&dir).map(|entries| entries.count()).unwrap_or_default();
+            assert_eq!(segments, 0, "default attach must not preallocate segment files");
+        }
+        engine.detach(&bucket).await.expect("detach");
+    }
+
+    #[tokio::test]
+    async fn configured_spares_do_not_cross_the_high_watermark() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let environment = environment(root.path(), &["a:9000"]);
+        let engine_name = EngineName::new(KV_CACHE_ENGINE).expect("valid engine name");
+        let dirs = environment.engine_dirs(&engine_name, 7);
+        let engine = KvCacheEngine::new(environment);
+        let bucket = bucket(serde_json::json!({
+            "segment_mib": 16,
+            "direct_io": false,
+            "spare_segments": 2,
+            "low_watermark": 0.0000000005,
+            "high_watermark": 0.000000001,
+            "emergency_watermark": 0.000000002,
+        }));
+        engine.attach(&bucket).await.expect("attach");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for dir in dirs {
+            let segments = std::fs::read_dir(&dir).map(|entries| entries.count()).unwrap_or_default();
+            assert_eq!(segments, 0, "spares must not allocate space above the high watermark");
+        }
+        engine.detach(&bucket).await.expect("detach");
     }
 
     #[tokio::test]
