@@ -114,11 +114,7 @@ impl RenameCommitContext<'_> {
     fn rollback_non_inline_std(&self, rollback_data_dir: Option<Uuid>) -> std::io::Result<()> {
         self.rollback_metadata_std(rollback_data_dir)?;
         if let Some((_, new_data_path)) = self.data_paths {
-            #[cfg(target_os = "macos")]
-            if new_data_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
-                return super::macos_rollback::remove_dir_all_if_exists(new_data_path, self.publication_root);
-            }
-            remove_dir_all_if_exists(new_data_path)?;
+            remove_new_data_dir_std(new_data_path, self.publication_root)?;
         }
         Ok(())
     }
@@ -262,6 +258,17 @@ pub(super) fn create_local_inline_rollback_backup(
     Ok(backup_path)
 }
 
+fn remove_new_data_dir_std(new_data_path: &Path, publication_root: &os::PublicationRoot) -> std::io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = publication_root;
+    #[cfg(target_os = "macos")]
+    if new_data_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+        return super::macos_rollback::remove_dir_all_if_exists(new_data_path, publication_root)
+            .map_err(|err| std::io::Error::from(super::macos_rollback::map_io_error(err)));
+    }
+    remove_dir_all_if_exists(new_data_path)
+}
+
 fn rollback_metadata_std(destination_metadata: &Path, rollback_data_dir: Option<Uuid>, base: &Path) -> std::io::Result<()> {
     #[cfg(not(target_os = "macos"))]
     let _ = base;
@@ -273,7 +280,10 @@ fn rollback_metadata_std(destination_metadata: &Path, rollback_data_dir: Option<
         let backup_path = rollback_parent.join(STORAGE_FORMAT_FILE_BACKUP);
         #[cfg(target_os = "macos")]
         if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
-            return super::macos_rollback::restore(&rollback_parent, base);
+            return super::dir_listing_cache::with_namespace_change([backup_path.as_path(), destination_metadata], || {
+                super::macos_rollback::restore(&rollback_parent, base)
+            })
+            .map_err(|err| std::io::Error::from(super::macos_rollback::map_io_error(err)));
         }
         std::fs::rename(&backup_path, destination_metadata)?;
         let _ = remove_file_if_exists(&backup_path);
@@ -311,9 +321,11 @@ fn rollback_inline_metadata_std(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fsync_inline_commit_std(
     dst: &Path,
     dst_volume_dir: &Path,
+    publication_root: &os::PublicationRoot,
     destination_was_absent: bool,
     rollback_data_dir: Option<Uuid>,
     local_backup: Option<&StagedRollbackBackup>,
@@ -327,9 +339,9 @@ pub(super) fn fsync_inline_commit_std(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_DST_DIR_FSYNC,
                 fsync_started,
             );
-            rollback_inline_metadata_std(dst, rollback_data_dir, local_backup, dst_volume_dir)?;
+            rollback_inline_metadata_std(dst, rollback_data_dir, local_backup, publication_root.path())?;
             if let Some(new_data_path) = new_data_dir {
-                remove_dir_all_if_exists(new_data_path)?;
+                remove_new_data_dir_std(new_data_path, publication_root)?;
             }
             return Err(err);
         }
@@ -354,9 +366,9 @@ pub(super) fn fsync_inline_commit_std(
                     rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_ANCESTOR_DIR_FSYNC,
                     fsync_started,
                 );
-                rollback_inline_metadata_std(dst, rollback_data_dir, local_backup, dst_volume_dir)?;
+                rollback_inline_metadata_std(dst, rollback_data_dir, local_backup, publication_root.path())?;
                 if let Some(new_data_path) = new_data_dir {
-                    remove_dir_all_if_exists(new_data_path)?;
+                    remove_new_data_dir_std(new_data_path, publication_root)?;
                 }
                 return Err(err);
             }
@@ -1474,6 +1486,7 @@ impl LocalDisk {
                     } else if let Err(err) = fsync_inline_commit_std(
                         &dst_file_path_owned,
                         &dst_volume_dir_owned,
+                        &publication_root_owned,
                         destination_was_absent,
                         rollback_data_dir,
                         staged_rollback_path.as_ref(),
@@ -2756,6 +2769,7 @@ impl LocalDisk {
                         && let Err(err) = fsync_inline_commit_std(
                             &dst,
                             &dst_volume_dir_for_commit,
+                            &publication_root_for_commit,
                             destination_was_absent,
                             rollback_data_dir,
                             staged_rollback_path.as_ref(),
@@ -2923,6 +2937,8 @@ impl LocalDisk {
             #[cfg(not(unix))]
             let _ = owned_backup;
 
+            #[cfg(target_os = "macos")]
+            let mut published_long_rollback_dir: Option<PathBuf> = None;
             if let (Some(rollback_data_dir), Some(staged_backup)) =
                 (rollback_data_dir, local_rollback_path.as_ref().map(StagedRollbackBackup::path))
             {
@@ -2949,16 +2965,28 @@ impl LocalDisk {
                     let _ = remove_file_if_exists(staged_backup);
                     return Err(err);
                 }
+                #[cfg(target_os = "macos")]
+                if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    published_long_rollback_dir = backup_path.parent().map(Path::to_path_buf);
+                }
                 #[cfg(test)]
                 run_rename_data_after_first_publication(&self.root, dst_volume, dst_path);
                 if sync_commit_directories || sync_recovery_protocol {
                     let _admission = os::StageTimer::new(native_timing, "pool_meta_native_file_sync_readmission");
-                    file_sync_admission = Some(
-                        os::acquire_file_sync_admission(self.file_sync_permits.clone())
-                            .await
-                            .map_err(to_file_error)
-                            .map_err(DiskError::from)?,
-                    );
+                    file_sync_admission = match os::acquire_file_sync_admission(self.file_sync_permits.clone()).await {
+                        Ok(admission) => Some(admission),
+                        Err(err) => {
+                            #[cfg(target_os = "macos")]
+                            if let Some(backup_parent) = published_long_rollback_dir.as_deref() {
+                                let _ = super::macos_rollback::discard_backup(
+                                    backup_parent,
+                                    cleanup_data_dir.is_none(),
+                                    commit.publication_root,
+                                );
+                            }
+                            return Err(DiskError::from(to_file_error(err)));
+                        }
+                    };
                 }
                 if let Some(admission) = file_sync_admission.as_ref()
                     && let Some(backup_parent) = backup_path.parent()
@@ -2983,7 +3011,16 @@ impl LocalDisk {
                             fsync_started,
                         );
                         #[cfg(target_os = "macos")]
-                        return Err(super::macos_rollback::map_io_error(err));
+                        {
+                            if let Some(backup_parent) = published_long_rollback_dir.as_deref() {
+                                let _ = super::macos_rollback::discard_backup(
+                                    backup_parent,
+                                    cleanup_data_dir.is_none(),
+                                    commit.publication_root,
+                                );
+                            }
+                            return Err(super::macos_rollback::map_io_error(err));
+                        }
                         #[cfg(not(target_os = "macos"))]
                         return Err(DiskError::from(to_file_error(err)));
                     }
@@ -3018,6 +3055,11 @@ impl LocalDisk {
                 }
                 if let Some(backup_path) = local_rollback_path.as_ref().map(StagedRollbackBackup::path) {
                     let _ = remove_file_if_exists(backup_path);
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(backup_parent) = published_long_rollback_dir.as_deref() {
+                    let _ =
+                        super::macos_rollback::discard_backup(backup_parent, cleanup_data_dir.is_none(), commit.publication_root);
                 }
                 for part_path in &invalidate_part_paths {
                     self.io_backend.invalidate_cached_fd(dst_volume, part_path).await;

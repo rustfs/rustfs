@@ -254,6 +254,14 @@ pub(super) async fn write_backup(
                 #[cfg(not(test))]
                 let _ = limited_dir_sync;
                 os::fsync_directory_handle_std(&parent, Some(&rollback))?;
+                if created_dir {
+                    let object_dir = parent.parent().ok_or(ErrorKind::InvalidInput)?;
+                    #[cfg(test)]
+                    if limited_dir_sync {
+                        os::fsync_dir_recorder::record_limited(object_dir);
+                    }
+                    os::fsync_directory_handle_std(object_dir, Some(&object))?;
+                }
             }
             Ok(())
         })();
@@ -515,6 +523,7 @@ fn remove_dir_contents_at(dir_fd: &File) -> io::Result<()> {
 }
 
 pub(super) fn remove_dir_all_if_exists(path: &Path, publication_root: &os::PublicationRoot) -> io::Result<()> {
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([path]);
     let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
     let parent_fd = match open_dir_below(publication_root.path(), parent) {

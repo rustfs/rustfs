@@ -1520,6 +1520,28 @@ async fn inline_overwrite_with_long_rollback_path() {
             .expect_err("cannot publish when the backup directory fails to sync");
         assert!(os::fsync_dir_recorder::take_failure(&backup_dir).is_none());
         assert_eq!(fs::read(&metadata).await.expect("read after failed sync"), original);
+        if bytes > os::MACOS_PATH_LIMIT {
+            let entries = std::fs::read_dir(&object).expect("list object after failed backup dir sync");
+            assert_eq!(
+                entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(),
+                [STORAGE_FORMAT_FILE],
+                "failed backup dir sync must discard long rollback dir (len {bytes})"
+            );
+        }
+
+        set_rename_data_fail_commit_rename(&key);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "commit-rename-fail", info(b"commit-rename-fail"), bucket, &key)
+            .await
+            .expect_err("injected commit rename failure");
+        assert_eq!(fs::read(&metadata).await.expect("read after failed commit rename"), original);
+        if bytes > os::MACOS_PATH_LIMIT {
+            let entries = std::fs::read_dir(&object).expect("list object after failed commit rename");
+            assert_eq!(
+                entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(),
+                [STORAGE_FORMAT_FILE],
+                "failed inline commit rename must discard long rollback dir (len {bytes})"
+            );
+        }
 
         let committed = disk
             .rename_data(RUSTFS_META_TMP_BUCKET, "third", info(b"committed"), bucket, &key)
@@ -1811,6 +1833,22 @@ async fn long_rollback_non_inline_and_inline_to_non_inline_overwrite() {
         );
         assert!(!object.join(old_dd.to_string()).join(STORAGE_FORMAT_FILE_BACKUP).exists());
 
+        // Inline overwrite of this non-inline object failing at commit rename must discard
+        // <old_dd>/xl.meta.bkp while preserving <old_dd>/part.1.
+        set_rename_data_fail_commit_rename(&key);
+        let inline_fail_fi = test_file_info(&key, version, None, Some(Bytes::from_static(b"inline-fail")));
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "ni-to-in-fail-rename", inline_fail_fi, bucket, &key)
+            .await
+            .expect_err("injected inline commit rename failure over non-inline object");
+        assert_eq!(fs::read(&metadata).await.expect("metadata unchanged"), original);
+        assert!(!object.join(old_dd.to_string()).join(STORAGE_FORMAT_FILE_BACKUP).exists());
+        assert_eq!(
+            fs::read(object.join(old_dd.to_string()).join("part.1"))
+                .await
+                .expect("old part preserved after failed inline overwrite"),
+            b"old-part"
+        );
+
         // Successful non-inline overwrite, undo_write, retry, and backup reclaim.
         let new_dd = Uuid::new_v4();
         stage_non_inline("ni-2", new_dd, b"new-part");
@@ -1903,6 +1941,32 @@ async fn long_rollback_non_inline_and_inline_to_non_inline_overwrite() {
         let entries = std::fs::read_dir(&object).expect("list object after backup sync failure");
         assert_eq!(entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(), [STORAGE_FORMAT_FILE]);
 
+        // Under Strict durability, creating a new synthetic rollback dir in write_backup must
+        // also fsync the parent object directory; a failure there must clean up the synthetic dir
+        // and restore the staged data dir.
+        let obj_fsync_fail_dd = Uuid::new_v4();
+        stage_non_inline("in-obj-fsync-fail", obj_fsync_fail_dd, b"unsynced-obj");
+        os::fsync_dir_recorder::set_failure(&object, ErrorKind::Other);
+        let obj_fsync_fail = test_file_info(&key, version, Some(obj_fsync_fail_dd), None);
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, "in-obj-fsync-fail", obj_fsync_fail, bucket, &key)
+            .await
+            .expect_err("object dir fsync failure in write_backup must abort overwrite");
+        assert!(
+            os::fsync_dir_recorder::take_failure(&object).is_none(),
+            "write_backup must fsync object dir when creating a new synthetic rollback dir"
+        );
+        assert_eq!(fs::read(&metadata).await.expect("inline metadata unchanged"), original);
+        assert!(
+            tmp_base
+                .join("in-obj-fsync-fail")
+                .join(obj_fsync_fail_dd.to_string())
+                .join("part.1")
+                .is_file(),
+            "staged data dir must be restored when object dir fsync fails in write_backup"
+        );
+        let entries = std::fs::read_dir(&object).expect("list object after object dir fsync failure");
+        assert_eq!(entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(), [STORAGE_FORMAT_FILE]);
+
         // Commit-rename failure cleans up synthetic rollback dir and restores >PATH_MAX staged data dir.
         let rename_fail_dd = Uuid::new_v4();
         stage_non_inline("in-rename-fail", rename_fail_dd, b"rename-fail");
@@ -1949,6 +2013,8 @@ async fn long_rollback_non_inline_and_inline_to_non_inline_overwrite() {
             .await
             .expect("inline -> non-inline overwrite at >PATH_MAX");
         assert_eq!(resp.rollback_data_dir, Some(expected_rollback));
+        assert!(os::fsync_dir_recorder::was_limited(&object));
+        assert!(os::fsync_dir_recorder::was_fsynced(&object));
 
         disk.undo_write_with_namespace_owner(
             bucket,
@@ -2305,6 +2371,173 @@ async fn long_rollback_reclaim_prunes_empty_ancestors_rejects_symlink_and_cleans
             DiskError::FileNameTooLong
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn long_rollback_fsync_inline_commit_std_and_eloop_guardrails() {
+    use rustix::fs::{Mode, OFlags, mkdirat, open, openat, symlinkat};
+
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-fsync-std";
+    ensure_test_volume(&disk, bucket).await;
+    let bucket_dir = disk.io_root().join(bucket);
+    let key = long_rollback_key_for_backup_len(&bucket_dir, "fsync-std", libc::PATH_MAX as usize + 24);
+    let object = bucket_dir.join(&key);
+    let metadata = object.join(STORAGE_FORMAT_FILE);
+    fs::create_dir_all(&object).await.expect("create object dir");
+
+    let create_long_child_file = |dir_id: Uuid, file_name: &str, contents: &[u8]| {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        let name = dir_id.to_string();
+        mkdirat(&obj_fd, name.as_str(), Mode::RWXU).expect("mkdir long child dir");
+        let child_fd = openat(
+            &obj_fd,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open long child dir");
+        let mut f = std::fs::File::from(
+            openat(
+                &child_fd,
+                file_name,
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .expect("create long child file"),
+        );
+        f.write_all(contents).expect("write long child file");
+    };
+
+    let lease = os::acquire_namespace_mutation_lease_with_owner(&metadata, None).await;
+    let guard = commit::lock_rename_commit_directories(&object, &object, &bucket_dir, &disk.publication_root, lease)
+        .await
+        .expect("lock commit guard");
+
+    // 1. rollback_metadata_std invalidates dir_listing_cache and fsync_inline_commit_std removes
+    //    >PATH_MAX new_data_dir on commit directory fsync failure.
+    let rollback_cache = Uuid::new_v4();
+    fs::write(&metadata, b"new-meta-1").await.expect("write new metadata");
+    create_long_child_file(rollback_cache, STORAGE_FORMAT_FILE_BACKUP, b"orig-meta-1");
+    let object_slot = dir_listing_cache::directory_slot(&object).expect("registered object slot");
+    let gen_before = dir_listing_cache::observe(object_slot).0;
+    os::fsync_dir_recorder::set_failure(&object, ErrorKind::Other);
+    commit::fsync_inline_commit_std(
+        &metadata,
+        &bucket_dir,
+        &disk.publication_root,
+        false,
+        Some(rollback_cache),
+        None,
+        None,
+        &guard,
+    )
+    .expect_err("injected dst dir fsync failure");
+    assert_eq!(fs::read(&metadata).await.expect("restored metadata"), b"orig-meta-1");
+    assert!(
+        dir_listing_cache::observe(object_slot).0 > gen_before,
+        "long rollback restore in rollback_metadata_std must invalidate dir_listing_cache"
+    );
+    let entries = std::fs::read_dir(&object).expect("list object after cache-invalidating restore");
+    assert_eq!(entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(), [STORAGE_FORMAT_FILE]);
+
+    let rollback_with_dd = Uuid::new_v4();
+    let new_dd = Uuid::new_v4();
+    let new_data_dir = object.join(new_dd.to_string());
+    assert!(new_data_dir.as_os_str().len() > libc::PATH_MAX as usize);
+    fs::write(&metadata, b"new-meta-2").await.expect("write new metadata");
+    create_long_child_file(rollback_with_dd, STORAGE_FORMAT_FILE_BACKUP, b"orig-meta-2");
+    create_long_child_file(new_dd, "part.1", b"orphaned-part");
+    os::fsync_dir_recorder::set_failure(&object, ErrorKind::Other);
+    commit::fsync_inline_commit_std(
+        &metadata,
+        &bucket_dir,
+        &disk.publication_root,
+        false,
+        Some(rollback_with_dd),
+        None,
+        Some(&new_data_dir),
+        &guard,
+    )
+    .expect_err("injected dst dir fsync failure with long new_data_dir");
+    assert_eq!(fs::read(&metadata).await.expect("restored metadata"), b"orig-meta-2");
+    let entries = std::fs::read_dir(&object).expect("list object after long new_data_dir cleanup");
+    assert_eq!(
+        entries.map(|e| e.expect("entry").file_name()).collect::<Vec<_>>(),
+        [STORAGE_FORMAT_FILE],
+        "fsync_inline_commit_std must remove >PATH_MAX new_data_dir and synthetic rollback dir"
+    );
+
+    // 2. Symlink rollback dir maps ELOOP to DiskError::InvalidPath without touching external target.
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_backup = outside.path().join(STORAGE_FORMAT_FILE_BACKUP);
+    fs::write(&outside_backup, b"external-backup")
+        .await
+        .expect("write external backup");
+    let symlink_rollback = Uuid::new_v4();
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        symlinkat(outside.path(), &obj_fd, symlink_rollback.to_string()).expect("symlink rollback dir");
+    }
+    os::fsync_dir_recorder::set_failure(&object, ErrorKind::Other);
+    let err = commit::fsync_inline_commit_std(
+        &metadata,
+        &bucket_dir,
+        &disk.publication_root,
+        false,
+        Some(symlink_rollback),
+        None,
+        None,
+        &guard,
+    )
+    .expect_err("symlink rollback dir must fail rollback_metadata_std");
+    assert_eq!(DiskError::from(err), DiskError::InvalidPath);
+    assert_eq!(fs::read(&outside_backup).await.expect("external backup untouched"), b"external-backup");
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        rustix::fs::unlinkat(&obj_fd, symlink_rollback.to_string(), rustix::fs::AtFlags::empty())
+            .expect("unlink symlink rollback");
+    }
+
+    // 3. Replacing the bucket directory with a symlink is rejected via publication_root O_NOFOLLOW.
+    let bucket_symlink_rollback = Uuid::new_v4();
+    create_long_child_file(bucket_symlink_rollback, STORAGE_FORMAT_FILE_BACKUP, b"orig-meta-3");
+    let moved_bucket = disk.io_root().join("long-fsync-std-moved");
+    fs::rename(&bucket_dir, &moved_bucket).await.expect("move bucket dir");
+    std::os::unix::fs::symlink(&moved_bucket, &bucket_dir).expect("symlink bucket dir");
+    os::fsync_dir_recorder::set_failure(&object, ErrorKind::Other);
+    let bucket_err = commit::fsync_inline_commit_std(
+        &metadata,
+        &bucket_dir,
+        &disk.publication_root,
+        false,
+        Some(bucket_symlink_rollback),
+        None,
+        None,
+        &guard,
+    )
+    .expect_err("symlinked bucket must be rejected from publication_root");
+    fs::remove_file(&bucket_dir).await.expect("remove bucket symlink");
+    fs::rename(&moved_bucket, &bucket_dir).await.expect("restore bucket dir");
+    assert_eq!(DiskError::from(bucket_err), DiskError::InvalidPath);
 }
 
 #[test]
@@ -9724,8 +9957,17 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
         .expect("replace dst_meta_path before fsync failure");
     os::fsync_dir_recorder::set_failure(&dst_object_dir, std::io::ErrorKind::Other);
     assert!(
-        commit::fsync_inline_commit_std(&dst_meta_path, &dst_vol_dir, false, Some(synthetic_rollback), None, None, &guard,)
-            .is_err()
+        commit::fsync_inline_commit_std(
+            &dst_meta_path,
+            &dst_vol_dir,
+            &disk.publication_root,
+            false,
+            Some(synthetic_rollback),
+            None,
+            None,
+            &guard,
+        )
+        .is_err()
     );
     assert!(
         !synthetic_backup_parent.exists(),
@@ -9741,6 +9983,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
         commit::fsync_inline_commit_std(
             &dst_meta_path,
             &dst_vol_dir,
+            &disk.publication_root,
             false,
             Some(Uuid::new_v4()),
             None,
@@ -9756,6 +9999,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
         commit::fsync_inline_commit_std(
             &dst_meta_path,
             &dst_vol_dir,
+            &disk.publication_root,
             false,
             Some(data_dir_v1),
             None,
