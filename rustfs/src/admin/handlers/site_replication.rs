@@ -7009,6 +7009,7 @@ fn apply_iam_policy_item<'a>(
     incoming_updated_at: Option<OffsetDateTime>,
 ) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
     Box::pin(async move {
+        crate::admin::handlers::policies::validate_policy_name(name)?;
         // Judge the item against the local document's own timestamp — the source
         // time of the edit that wrote it — so a delayed older body (or delete)
         // cannot overwrite a newer edit; once the document is deleted, its

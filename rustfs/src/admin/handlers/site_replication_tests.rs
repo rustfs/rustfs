@@ -9375,3 +9375,59 @@ fn pending_notifications_skip_the_local_site_by_deployment_id() {
         .collect();
     assert_eq!(to_notify, vec!["site-a"]);
 }
+
+#[tokio::test]
+#[serial]
+async fn ghsa_v9wq_site_replication_rejects_traversal_policy_names() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let readwrite_before = iam.get_policy_doc("readwrite").await.expect("built-in readwrite");
+    let updated_at = OffsetDateTime::now_utc();
+
+    for bad_name in [
+        "",
+        ".",
+        "..",
+        "../policies/readwrite",
+        "./readwrite",
+        "readwrite/",
+        r"..\policies\readwrite",
+        "policy,name",
+        "policy name",
+    ] {
+        let upsert = sr_policy_item(bad_name, allow_actions_policy(&["s3:GetObject"]), updated_at);
+        let upsert_err = apply_iam_item(upsert)
+            .await
+            .expect_err("replicated policy upsert must reject traversal or invalid name");
+        assert_eq!(upsert_err.code(), &S3ErrorCode::InvalidArgument, "upsert {bad_name:?}");
+
+        let mut delete = sr_item("policy", updated_at);
+        delete.name = bad_name.to_string();
+        let delete_err = apply_iam_item(delete)
+            .await
+            .expect_err("replicated policy delete must reject traversal or invalid name");
+        assert_eq!(delete_err.code(), &S3ErrorCode::InvalidArgument, "delete {bad_name:?}");
+    }
+
+    let state = load_site_replication_state().await.expect("load state");
+    assert!(
+        state.iam_deletion_marks.is_empty(),
+        "rejected traversal policy items must not record deletion marks"
+    );
+    apply_iam_item(sr_policy_item(
+        "v9wq-replicated-valid",
+        allow_actions_policy(&["s3:GetObject"]),
+        updated_at,
+    ))
+    .await
+    .expect("valid replicated policy with the same body must succeed");
+
+    let reloaded = iam.list_policy_docs("").await.expect("reload policy docs");
+    assert!(reloaded.contains_key("v9wq-replicated-valid"));
+    assert_eq!(
+        serde_json::to_value(&reloaded.get("readwrite").expect("readwrite").policy).expect("reloaded"),
+        serde_json::to_value(&readwrite_before.policy).expect("before")
+    );
+    clear_seeded_state().await;
+}
