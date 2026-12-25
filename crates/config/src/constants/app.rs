@@ -42,6 +42,11 @@ pub const ENV_S3VECTORS_ENABLE: &str = "RUSTFS_S3VECTORS_ENABLE";
 /// Default enablement for the external S3 Vectors HTTP service.
 pub const DEFAULT_S3VECTORS_ENABLE: bool = true;
 
+/// Request persisted full-text indexes on the next eligible manifest publication.
+pub const ENV_S3VECTORS_INVERTED_INDEX_WRITE: &str = "RUSTFS_S3VECTORS_INVERTED_INDEX_WRITE";
+/// Operator confirmation that all serving, maintenance and rollback binaries understand inverted manifests.
+pub const ENV_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED: &str = "RUSTFS_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED";
+
 /// Opt in to scanner checkpoint continuity across verified read-only restarts.
 /// Defaults to false. Enable only after all possible writers support receipt
 /// consumption; disable and restart before rolling back to an older writer.

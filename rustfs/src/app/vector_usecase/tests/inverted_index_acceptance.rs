@@ -47,6 +47,20 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 
+fn run_inverted_index_test<F, Fut>(name: &'static str, test: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    temp_env::with_vars(
+        [
+            (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_WRITE, Some("true")),
+            (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED, Some("true")),
+        ],
+        || run_large_stack_test(name, test),
+    );
+}
+
 type LogicalFieldCorpus = (FieldCorpusBm25Stats, BTreeMap<String, (u32, BTreeMap<String, u32>)>);
 
 async fn call_ok(fixture: &Fixture, operation: &str, body: Value) -> Value {
@@ -229,6 +243,8 @@ fn pr06_concurrent_mutations_interrupted_restart_and_ground_truth_exact_match() 
 
     temp_env::with_vars(
         [
+            (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_WRITE, Some("true")),
+            (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED, Some("true")),
             (rustfs_config::ENV_S3VECTORS_ENABLE, Some("true")),
             (ENV_S3VECTORS_MAINTENANCE_ENABLE, Some("off")),
             (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
@@ -520,7 +536,7 @@ fn pr06_concurrent_mutations_interrupted_restart_and_ground_truth_exact_match() 
 #[test]
 #[serial_test::serial]
 fn pr06_field_remove_readd_preserves_raw_metadata_and_same_name_recreate_isolates_incarnations() {
-    run_large_stack_test("pr06-field-remove-readd-and-recreate", || async {
+    run_inverted_index_test("pr06-field-remove-readd-and-recreate", || async {
         tokio::time::timeout(Duration::from_secs(90), async {
             let fixture = Fixture::new().await;
             let bucket = format!("pr06-edge-{}", Uuid::new_v4().simple());
@@ -708,7 +724,7 @@ fn pr06_field_remove_readd_preserves_raw_metadata_and_same_name_recreate_isolate
 #[test]
 #[serial_test::serial]
 fn pr06_sse_encrypted_inverted_index_ciphertext_at_rest_and_quota_exhaustion_rejection() {
-    run_large_stack_test("pr06-sse-encryption-and-quota", || async {
+    run_inverted_index_test("pr06-sse-encryption-and-quota", || async {
         tokio::time::timeout(Duration::from_secs(180), async {
             // ── Part A: SSE-KMS encrypted index verifies `.rfts` files are encrypted on disk & checksum-verified ──
             let enc_fixture = EncryptionFixture::new(false).await;
@@ -1023,7 +1039,7 @@ fn pr06_sse_encrypted_inverted_index_ciphertext_at_rest_and_quota_exhaustion_rej
 #[test]
 #[serial_test::serial]
 fn pr06_compaction_updates_coverage_and_pagination_snapshot_protects_inverted_files_until_gc_reclaims() {
-    run_large_stack_test("pr06-compaction-snapshot-gc", || async {
+    run_inverted_index_test("pr06-compaction-snapshot-gc", || async {
         tokio::time::timeout(Duration::from_secs(240), async {
             let fixture = Fixture::new().await;
             let bucket = format!("pr06-gc-{}", Uuid::new_v4().simple());

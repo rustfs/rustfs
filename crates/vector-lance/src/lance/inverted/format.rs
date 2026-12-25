@@ -18,7 +18,7 @@ pub const INVERTED_ARTIFACT_MAGIC: [u8; 8] = *b"RFSVINV1";
 /// Format version of the persisted binary inverted index artifact.
 pub const INVERTED_ARTIFACT_FORMAT_VERSION: u16 = 1;
 
-/// Maximum encoded size accepted when decoding a single fragment inverted index artifact.
+/// Maximum encoded size of a single fragment inverted index artifact.
 pub const MAX_INVERTED_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum UTF-8 byte length of a single normalized term in an inverted index dictionary.
@@ -311,8 +311,42 @@ impl FragmentInvertedIndex {
     /// Returns [`LanceManifestError`] if validation fails or the encoded artifact exceeds
     /// [`MAX_INVERTED_ARTIFACT_BYTES`].
     pub fn encode(&self) -> Result<(Bytes, [u8; 32]), LanceManifestError> {
+        let (bytes, digest, ()) = self.encode_with_reservation(|_| Ok(()))?;
+        Ok((bytes, digest))
+    }
+
+    /// Count the wire bytes before allocating either the output or the validation scratch space.
+    fn encoded_len(&self, limit: usize) -> Result<usize, LanceManifestError> {
+        const PREFIX: usize = 8 + 2 + 2 + 16; // magic, version, flags, bucket incarnation
+        const FRAGMENT: usize = 8 + 8 + 4; // configuration version, fragment ID, physical rows
+        const STATS: usize = 4 + 4 + 8 + 4; // live rows, documents, total tokens, terms
+        let names = 2 + self.header.table_id.len() + 2 + self.header.field_name.len();
+        let language = 1 + self.header.language.as_ref().map_or(0, |lang| 2 + lang.len());
+        let deletion = 1 + self.header.deletion.as_ref().map_or(0, |_| 1 + 8 + 8 + 4);
+        let header = PREFIX + names + language + FRAGMENT + deletion + STATS;
+        let mut size = (header + FOOTER_SHA256_BYTES).saturating_add(self.doc_lengths.len().saturating_mul(8));
+        for term in &self.terms {
+            size = size
+                .saturating_add(2 + term.term.len() + 4)
+                .saturating_add(term.postings.len().saturating_mul(8));
+        }
+        if size > limit {
+            return Err(LanceManifestError::ReadLimitExceeded {
+                length: size as u64,
+                limit: limit as u64,
+            });
+        }
+        Ok(size)
+    }
+
+    pub(super) fn encode_with_reservation<R>(
+        &self,
+        reserve: impl FnOnce(usize) -> Result<R, LanceManifestError>,
+    ) -> Result<(Bytes, [u8; 32], R), LanceManifestError> {
+        let size = self.encoded_len(MAX_INVERTED_ARTIFACT_BYTES)?;
+        let reservation = reserve(size)?;
         self.validate()?;
-        let mut buf = BytesMut::with_capacity(256 + self.doc_lengths.len() * 8 + self.terms.len() * 24);
+        let mut buf = BytesMut::with_capacity(size);
         buf.extend_from_slice(&INVERTED_ARTIFACT_MAGIC);
         buf.extend_from_slice(&INVERTED_ARTIFACT_FORMAT_VERSION.to_le_bytes());
         buf.extend_from_slice(&0_u16.to_le_bytes());
@@ -363,15 +397,15 @@ impl FragmentInvertedIndex {
         }
         let body_sha256: [u8; 32] = Sha256::digest(&buf).into();
         buf.extend_from_slice(&body_sha256);
-        if buf.len() > MAX_INVERTED_ARTIFACT_BYTES {
-            return Err(LanceManifestError::ReadLimitExceeded {
-                length: buf.len() as u64,
-                limit: MAX_INVERTED_ARTIFACT_BYTES as u64,
+        if buf.len() != size {
+            return Err(LanceManifestError::LengthMismatch {
+                expected: size as u64,
+                actual: buf.len() as u64,
             });
         }
         let bytes = buf.freeze();
         let file_sha256: [u8; 32] = Sha256::digest(&bytes).into();
-        Ok((bytes, file_sha256))
+        Ok((bytes, file_sha256, reservation))
     }
 
     /// Decode and cryptographically + structurally verify a persisted inverted index artifact.
@@ -677,6 +711,19 @@ mod tests {
         };
 
         let (encoded, sha256) = artifact.encode().expect("encode valid artifact");
+        let limit = encoded.len();
+        assert_eq!(artifact.encoded_len(limit).expect("exact limit"), limit);
+        assert!(matches!(
+            artifact.encoded_len(limit - 1),
+            Err(LanceManifestError::ReadLimitExceeded { length, .. }) if length == limit as u64
+        ));
+        let rejected = artifact.encode_with_reservation(|size| {
+            assert_eq!(size, limit);
+            Err::<(), _>(LanceManifestError::Budget(
+                crate::table_catalog::VectorMaintenanceBudgetError::Unavailable,
+            ))
+        });
+        assert!(matches!(rejected, Err(LanceManifestError::Budget(_))));
         let decoded = FragmentInvertedIndex::decode(&encoded, Some(&sha256)).expect("decode valid artifact");
         assert_eq!(decoded, artifact);
         assert_eq!(decoded.field_length(1), Some(3));

@@ -1225,6 +1225,240 @@ async fn unicode_lowercase_utf8_byte_expansion_indexes_backfills_and_scores_clea
 }
 
 #[tokio::test]
+async fn inverted_index_rejects_retained_terms_without_publication_and_retries_after_release() {
+    use crate::table_catalog::{
+        VectorMaintenanceBudgetError, VectorMaintenanceBudgets, VectorMaintenanceControl, VectorMaintenanceRuntimeConfig,
+    };
+    use std::num::NonZeroU64;
+
+    let (fixture, _, _) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+    let (writer, access, mut seed) = text_request(&fixture, 171_001).await;
+    seed.parts.operation = "put-vectors".into();
+    writer
+        .put_vectors(&access, seed, &[meta_record("old", [1.0; 3], json!({"body":"old"}))])
+        .await
+        .expect("seed a fragment for backfill");
+    let search = update_fields(&fixture, 171_002, &[("body", None)]).await;
+    assert!(search.is_building("body"));
+
+    // The metadata fits in three small scan batches. Distinct terms stay live across all three.
+    let rows = (0..384)
+        .map(|row| {
+            let text = (0..40).map(|n| format!("word{row}x{n}")).collect::<Vec<_>>().join(" ");
+            meta_record(&format!("key{row}"), [1.0; 3], json!({"body": text}))
+        })
+        .collect::<Vec<_>>();
+    const MIB: u64 = 1024 * 1024;
+    let budgets = VectorMaintenanceBudgets::new(
+        &VectorMaintenanceRuntimeConfig {
+            memory_bytes: NonZeroU64::new(12 * MIB).expect("positive budget"),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("maintenance budgets");
+    let control = VectorMaintenanceControl::new(
+        tokio_util::sync::CancellationToken::new(),
+        tokio::time::Instant::now() + Duration::from_secs(60),
+        budgets.clone(),
+    );
+    let held = budgets.try_reserve_memory(9 * MIB).expect("competing task");
+    let (adapter, _, mut request) = text_request(&fixture, 171_003).await;
+    let head = request.parts.expected_head.clone();
+    let admission = Arc::new(TestPublicationAdmission {
+        resource: request.parts.resource_identity.clone(),
+        pause_at: usize::MAX,
+        allowed: std::sync::atomic::AtomicBool::new(true),
+        candidates: tokio::sync::Mutex::new(Vec::new()),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    request.parts.operation = "put-vectors".into();
+    let adapter = adapter
+        .with_maintenance_publication_authorizer(admission.clone())
+        .expect("authorizer")
+        .with_maintenance_control(control.clone())
+        .expect("budget");
+    let Err(error) = adapter.put_vectors(&access, request, &rows).await else {
+        panic!("the pending term dictionary exceeds the available memory");
+    };
+    let root: &(dyn std::error::Error + 'static) = &error;
+    assert!(
+        std::iter::successors(Some(root), |&cause| cause.source()).any(|cause| {
+            matches!(
+                cause.downcast_ref::<LanceManifestError>(),
+                Some(LanceManifestError::Budget(VectorMaintenanceBudgetError::Unavailable))
+            )
+        }),
+        "{error:?}"
+    );
+    drop(adapter);
+    assert!(admission.candidates.lock().await.is_empty());
+    assert_eq!(budgets.reserved_memory_bytes(), 9 * MIB);
+    assert_eq!(budgets.peak_memory_bytes(), 12 * MIB);
+    let (retry, _, mut request) = text_request(&fixture, 171_004).await;
+    assert_eq!(
+        request.parts.expected_head, head,
+        "failed build must preserve the head and its checkpoint"
+    );
+    assert_eq!(request.index.search, search);
+    drop(held);
+    request.parts.operation = "put-vectors".into();
+    let retry = retry
+        .with_maintenance_publication_authorizer(admission.clone())
+        .expect("authorizer")
+        .with_maintenance_control(control)
+        .expect("retry budget");
+    let snapshot = retry.put_vectors(&access, request, &rows).await.expect("retry after release");
+    let inverted = snapshot.inverted_manifest().expect("manifest").expect("enabled index");
+    assert_eq!(inverted.artifacts.len(), 1);
+    assert_eq!(inverted.artifacts[0].num_docs, 384);
+    assert_eq!(admission.candidates.lock().await.len(), 1);
+    drop(snapshot);
+    drop(retry);
+    assert_eq!(budgets.reserved_memory_bytes(), 0);
+}
+
+/// Exercise the strict single-binding reader with the bytes selected by the Catalog.
+/// Omitting the bound search configuration requires exact table metadata equality.
+async fn strict_legacy_read(fixture: &CatalogFixture) -> Result<(), LanceManifestError> {
+    let (adapter, access, request) = text_request(fixture, 169_000).await;
+    let reference = request.parts.expected_head.metadata().expect("committed manifest");
+    let bytes = adapter.managed_store_for_test().read_exact(reference).await?.into_bytes();
+    let resource = &request.parts.resource_identity;
+    let index = &request.index;
+    let version = adapter.open_current(&access, resource).await?.info().manifest_version;
+    let identity = ManifestContentIdentity::from_bytes(&bytes);
+    let metadata = manifest_metadata(resource, index)?;
+    ValidatedLanceManifest::read_and_validate(bytes, &identity, index.dimension, None, version, &metadata, 16 * 1024 * 1024)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_fleet_text_build_and_first_inverted_write_preserve_scan_queries() {
+    let (fixture, _, _) = maintenance_adapter(super::super::VectorDistanceMetric::Euclidean, 3).await;
+    let (writer, access, mut put) = text_request(&fixture, 169_001).await;
+    let resource = put.parts.resource_identity.clone();
+    put.parts.operation = "put-vectors".into();
+    let record = |key: &str| meta_record(key, [1.0, 2.0, 3.0], json!({"title": "amber"}));
+    writer
+        .with_inverted_index_activation(false)
+        .expect("legacy writer")
+        .put_vectors(&access, put, &[record("legacy")])
+        .await
+        .expect("seed mixed fleet");
+    let (writer, _, mut update) = text_request(&fixture, 169_002).await;
+    update.parts.operation = "update-metadata-configuration".into();
+    let config = writer
+        .with_inverted_index_activation(false)
+        .expect("mixed fleet")
+        .update_metadata_configuration(&access, update, BTreeMap::from([("title".into(), None)]))
+        .await
+        .expect("schedule legacy backfill");
+    assert!(config.is_building("title"));
+    for step in 0..2 {
+        let (_, _, logged) = text_request(&fixture, 169_003 + step).await;
+        let (worker, _, request) = text_request(&fixture, 169_003 + step).await;
+        let worker = worker.with_inverted_index_activation(false).expect("mixed fleet");
+        let base = worker.maintenance_base(&access, &request).await.expect("checkpoint");
+        worker.build_text_batch(base, request).await.expect("legacy text batch");
+        strict_legacy_read(&fixture).await.expect("old peer reads each checkpoint");
+        let (upgraded, _, current) = text_request(&fixture, 169_010 + step).await;
+        verify_text_recovery(&upgraded, logged, &current).await;
+    }
+    let (_, _, mut logged) = text_request(&fixture, 169_005).await;
+    logged.parts.operation = "put-vectors".into();
+    let (writer, _, mut put) = text_request(&fixture, 169_005).await;
+    let before = writer
+        .open_current(&access, &resource)
+        .await
+        .expect("new peer reads legacy data");
+    let limit = NonZeroUsize::new(3).expect("positive limit");
+    assert!(before.inverted_manifest().expect("legacy metadata").is_none());
+    assert_eq!(
+        before
+            .text_matches(&[("title", "amber")], limit, None)
+            .await
+            .expect("legacy scan")
+            .len(),
+        1
+    );
+    // An unfinished first activation cannot be published by a recovery worker in mixed mode.
+    let (recovery, _, mut staged) = text_request(&fixture, 169_007).await;
+    staged.parts.operation = "delete-vectors".into();
+    let deletion = lance::dataset::write::DeleteBuilder::new(before.dataset.clone(), "key = 'legacy'")
+        .conflict_retries(0)
+        .execute_uncommitted()
+        .await
+        .expect("stage deletion");
+    let (mut manifest, _) = deletion
+        .transaction
+        .build_manifest(
+            Some(before.dataset.manifest()),
+            Vec::new(),
+            "",
+            &lance_table::format::ManifestBuildConfig::default(),
+        )
+        .expect("build candidate");
+    manifest.version = before.info().manifest_version + 1;
+    let tx = lance_table::format::pb::Transaction::try_from(&deletion.transaction).expect("transaction");
+    let pending = writer
+        .prepare_candidate_manifest_for_test(&staged, &mut manifest, None, Some(tx.into()))
+        .await
+        .expect("prepare uncommitted activation");
+    let recovery = recovery.with_inverted_index_activation(false).expect("mixed fleet");
+    assert!(matches!(
+        recovery
+            .prepare_exact_catalog_candidate(staged, pending.candidate_metadata(), pending.format_descriptor())
+            .await,
+        Err(LanceManifestError::VersionNotCommitted { .. })
+    ));
+
+    put.parts.operation = "put-vectors".into();
+    writer
+        .put_vectors(&access, put, &[record("new")])
+        .await
+        .expect("first activated mutation");
+    assert!(matches!(
+        strict_legacy_read(&fixture).await,
+        Err(LanceManifestError::ResourceMismatch { .. })
+    ));
+    let (reader, _, current) = text_request(&fixture, 169_006).await;
+    let reader = reader.with_inverted_index_activation(false).expect("activation disabled");
+    let head = current.parts.expected_head;
+    reader
+        .prepare_exact_catalog_candidate(
+            logged,
+            head.metadata().expect("candidate"),
+            head.format_descriptor().expect("descriptor"),
+        )
+        .await
+        .expect("recover the already committed activation after losing its acknowledgement");
+    let after = reader
+        .open_current(&access, &resource)
+        .await
+        .expect("supported reader after activation");
+    assert_eq!(
+        after
+            .inverted_manifest()
+            .expect("metadata")
+            .expect("activated")
+            .artifacts
+            .len(),
+        1
+    );
+    assert_eq!(
+        after
+            .text_matches(&[("title", "amber")], limit, None)
+            .await
+            .expect("mixed coverage scan")
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn legacy_pre_pr06_fulltext_index_upgrade_partial_coverage_ann_compaction_and_gc() {
     tokio::time::timeout(Duration::from_secs(120), async {
         // Use dimension=4 and 1,024 rows so ANN IVF `Operation::CreateIndex` is eligible on the legacy populated base!
@@ -1240,6 +1474,8 @@ async fn legacy_pre_pr06_fulltext_index_upgrade_partial_coverage_ann_compaction_
             let mut req = maintenance_request(&fixture, &access, &index, 170_001).await;
             req.parts.operation = "update-metadata-configuration".into();
             adapter
+                .with_inverted_index_activation(false)
+                .expect("mixed fleet")
                 .update_metadata_configuration(&access, req, BTreeMap::from([("title".to_owned(), Some("en".to_owned()))]))
                 .await
                 .unwrap();
@@ -1261,76 +1497,32 @@ async fn legacy_pre_pr06_fulltext_index_upgrade_partial_coverage_ann_compaction_
             let index = current_index_spec(&fixture, &access).await;
             let mut req = maintenance_request(&fixture, &access, &index, 170_002 + chunk_idx as u128).await;
             req.parts.operation = "put-vectors".into();
-            adapter.put_vectors(&access, req, chunk).await.unwrap();
+            adapter
+                .with_inverted_index_activation(false)
+                .expect("mixed fleet")
+                .put_vectors(&access, req, chunk)
+                .await
+                .unwrap();
         }
 
-        // 2. Synthesize & commit an authentic pre-PR06 populated 2-fragment full-text manifest (`v5`):
-        //    - `.manifest` has NO `rustfs.vector.inverted.v1` key in `table_metadata` (only `VECTOR_BINDING_KEY`).
-        //    - `CatalogFormatDescriptor` JSON has NO `inverted_index` field (`inverted_index: None`).
-        {
-            let v4_head = fixture
-                .store
-                .read_catalog_head(access.bucket(), &ns, &cat_name)
-                .await
-                .unwrap();
-            let v4_index = current_index_spec(&fixture, &access).await;
-            let req = maintenance_request(&fixture, &access, &v4_index, 170_010).await;
-            let (prep_adapter, _) = reopen_maintenance_adapter(&fixture).await;
-            let v4_obj = prep_adapter
-                .managed_store_for_test()
-                .read_exact(v4_head.metadata())
-                .await
-                .unwrap();
-            let v4_validated = super::super::manifest::ValidatedLanceManifest::read_bound(
-                v4_obj.into_bytes(),
-                v4_head.metadata(),
-                &resource,
-                &v4_index,
-                4,
-                16 * 1024 * 1024,
-            )
-            .await
-            .unwrap();
-            let mut legacy_manifest = v4_validated.manifest().clone();
-            assert_eq!(legacy_manifest.fragments.len(), 2);
-            assert!(
-                legacy_manifest
-                    .table_metadata
-                    .remove(crate::lance::inverted::coverage::VECTOR_INVERTED_INDEX_KEY)
-                    .is_some(),
-                "strip PR06 inverted metadata key to simulate pre-PR06 manifest"
-            );
-            legacy_manifest.version = 5;
-            let inline_tx = if legacy_manifest.transaction_file.is_none() {
-                v4_validated
-                    .transaction()
-                    .cloned()
-                    .map(lance_table::format::Transaction::from)
-            } else {
-                None
-            };
-            let legacy_descriptor = prep_adapter
-                .commit_raw_manifest_for_test(&req, &mut legacy_manifest, inline_tx)
-                .await
-                .unwrap();
-            let desc_json: serde_json::Value = serde_json::from_slice(legacy_descriptor.payload()).unwrap();
-            assert!(
-                desc_json.get("inverted_index").is_none(),
-                "legacy descriptor must omit inverted_index: {desc_json}"
-            );
-        }
-        let v5_head = fixture
+        // 2. Verify the persisted result of real mixed-fleet writes using the strict legacy metadata check.
+        let head = fixture
             .store
             .read_catalog_head(access.bucket(), &ns, &cat_name)
             .await
-            .unwrap();
-        assert_eq!(v5_head.generation().get(), 5);
+            .expect("legacy head");
+        let payload: serde_json::Value = serde_json::from_slice(head.format_descriptor().payload()).expect("descriptor");
+        assert!(payload.get("inverted_index").is_none());
+        assert_eq!(head.generation().get(), 4);
+        strict_legacy_read(&fixture)
+            .await
+            .expect("rollback before activation must remain possible");
 
         // 3. Cold reopen on pre-PR06 populated full-text index: reads, full-text scan, and GC reference walk succeed!
         {
             let (reopened, _) = reopen_maintenance_adapter(&fixture).await;
             let snap = reopened.open_current(&access, &resource).await.unwrap();
-            assert_eq!(snap.info().manifest_version, 5);
+            assert_eq!(snap.info().manifest_version, 4);
             assert!(snap.inverted_manifest().unwrap().is_none());
             assert!(snap.read_inverted_index().await.unwrap().is_none());
             let got = snap
@@ -1391,6 +1583,12 @@ async fn legacy_pre_pr06_fulltext_index_upgrade_partial_coverage_ann_compaction_
             assert_eq!(vec_matches[0].key, "leg-0007");
         }
 
+        // The first eligible mutation upgrades the format even before any artifact is built.
+        assert!(matches!(
+            strict_legacy_read(&fixture).await,
+            Err(LanceManifestError::ResourceMismatch { .. })
+        ));
+
         // 5. Foreground `PutVectors` (appending `frag2` and `frag3`) + `DeleteVectors` (deleting 1 row from legacy `frag0` and 1 from `frag2`):
         //    must produce valid partial coverage (`[0, 1]` uncovered, `[2, 3]` covered and updated on delete)!
         {
@@ -1416,7 +1614,12 @@ async fn legacy_pre_pr06_fulltext_index_upgrade_partial_coverage_ann_compaction_
                 let index = current_index_spec(&fixture, &access).await;
                 let mut put_req = maintenance_request(&fixture, &access, &index, 170_012 + idx as u128).await;
                 put_req.parts.operation = "put-vectors".into();
-                adapter.put_vectors(&access, put_req, &rows).await.unwrap();
+                adapter
+                    .with_inverted_index_activation(false)
+                    .expect("disable further activations")
+                    .put_vectors(&access, put_req, &rows)
+                    .await
+                    .unwrap();
             }
 
             let (adapter, _) = reopen_maintenance_adapter(&fixture).await;
@@ -1512,7 +1715,7 @@ async fn legacy_pre_pr06_fulltext_index_upgrade_partial_coverage_ann_compaction_
         );
 
         // 7. `HistoryGc` / `OrphanGc` reference collection succeeds across all historical versions
-        //    (including the pre-PR06 legacy v5 manifest, ANN v6, partial-coverage v7..v9, and compacted head)!
+        //    (including the legacy manifest, ANN, partial coverage, and compacted head)!
         let history = {
             let (guard, _) = fixture
                 .store

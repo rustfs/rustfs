@@ -5,7 +5,7 @@
 //! sharing the exact `lance::text` analyzer and `lance::dataset` metadata pipeline.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -27,7 +27,10 @@ use crate::{
         schema::{FILTER_METADATA_COLUMN, PAYLOAD_METADATA_COLUMN},
         text::{Frequencies, analyzer, extract_field_terms, field_length},
     },
-    table_catalog::CatalogResourceIdentity,
+    table_catalog::{
+        CatalogResourceIdentity, VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES, VectorMaintenanceControl,
+        VectorMaintenanceMemoryReservation,
+    },
 };
 
 use super::{
@@ -45,7 +48,39 @@ const INVERTED_SCAN_BATCH_ROWS: usize = 128;
 const INVERTED_SCAN_BATCH_BYTES: u64 = 2 * 1024 * 1024;
 const INVERTED_IO_BUFFER_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Book retained allocations in the same units as the maintenance semaphore. Owners travel
+/// with the field through blocking tasks so cancellation cannot release live allocations.
+#[derive(Default)]
+struct FieldMemory {
+    control: Option<VectorMaintenanceControl>,
+    spare_bytes: u64,
+    reservations: Vec<Arc<VectorMaintenanceMemoryReservation>>,
+}
+
+impl FieldMemory {
+    fn charge(&mut self, bytes: usize) -> Result<(), LanceManifestError> {
+        let Some(control) = &self.control else {
+            return Ok(());
+        };
+        let bytes = bytes as u64;
+        if bytes > self.spare_bytes {
+            let units = (bytes - self.spare_bytes).div_ceil(VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES);
+            let grant = units.saturating_mul(VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES);
+            self.reservations.push(control.reserve_memory(grant)?);
+            self.spare_bytes += grant;
+        }
+        self.spare_bytes -= bytes;
+        Ok(())
+    }
+}
+
+struct BuiltField {
+    index: FragmentInvertedIndex,
+    memory: FieldMemory,
+}
+
 struct FieldAccumulator {
+    memory: FieldMemory,
     field_name: String,
     language: Option<String>,
     config_version: u64,
@@ -56,8 +91,15 @@ struct FieldAccumulator {
 }
 
 impl FieldAccumulator {
-    fn try_new(target: &PendingFieldBuild) -> Result<Self, DatasetError> {
+    fn try_new(target: &PendingFieldBuild, control: Option<&VectorMaintenanceControl>) -> Result<Self, DatasetError> {
+        let mut memory = FieldMemory {
+            control: control.cloned(),
+            ..Default::default()
+        };
+        // Cover the first B-tree node and the per-field header before insertion.
+        memory.charge(1024 + target.field_name.len())?;
         Ok(Self {
+            memory,
             field_name: target.field_name.clone(),
             language: target.language.clone(),
             config_version: target.config_version,
@@ -76,7 +118,7 @@ impl FieldAccumulator {
         physical_rows: u32,
         deletion: Option<FragmentDeletionState>,
         live_rows: u32,
-    ) -> Result<FragmentInvertedIndex, LanceManifestError> {
+    ) -> Result<BuiltField, LanceManifestError> {
         let mut terms = Vec::with_capacity(self.postings_by_term.len());
         for (term, postings) in self.postings_by_term {
             let doc_freq = u32::try_from(postings.len()).map_err(|_| LanceManifestError::CorruptManifest {
@@ -105,7 +147,10 @@ impl FieldAccumulator {
             terms,
         };
         index.validate()?;
-        Ok(index)
+        Ok(BuiltField {
+            index,
+            memory: self.memory,
+        })
     }
 }
 
@@ -163,6 +208,9 @@ fn process_fragment_batch(
                 continue;
             }
             let len = field_length(&counts)?;
+            // Four slots per item cover the first Vec allocation and overlapping growth.
+            // Validation also builds a u32 token count per document.
+            acc.memory.charge(4 * size_of::<RowFieldLength>() + size_of::<u32>())?;
             acc.doc_lengths.push(RowFieldLength {
                 row_offset,
                 field_len: len,
@@ -174,10 +222,19 @@ fn process_fragment_batch(
                     reason: "fragment inverted index token count overflowed",
                 })?;
             for (term, tf) in counts {
-                acc.postings_by_term
-                    .entry(term)
-                    .or_default()
-                    .push(InvertedPosting { row_offset, tf });
+                acc.memory.charge(4 * size_of::<InvertedPosting>())?;
+                let postings = match acc.postings_by_term.entry(term) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        // Allow for partially filled tree nodes, child pointers, the owned
+                        // string and the sorted term vector allocated during finalization.
+                        let node_space = 4 * size_of::<(String, Vec<InvertedPosting>, usize)>();
+                        acc.memory
+                            .charge(entry.key().capacity() + node_space + size_of::<InvertedTermEntry>())?;
+                        entry.insert(Vec::new())
+                    }
+                };
+                postings.push(InvertedPosting { row_offset, tf });
             }
         }
     }
@@ -186,13 +243,13 @@ fn process_fragment_batch(
 
 /// Build in-memory [`FragmentInvertedIndex`] instances for one Lance fragment by streaming
 /// its live rows through the shared analyzer pipeline.
-pub(in crate::lance) async fn build_in_memory_fragment_indices(
+async fn build_in_memory_fragment_indices(
     dataset: &Dataset,
     resource: &CatalogResourceIdentity,
     non_filterable_keys: &BTreeSet<String>,
     pending: &PendingFragmentInvertedBuild,
     objects: Option<&ManagedObjectStore>,
-) -> Result<Vec<FragmentInvertedIndex>, DatasetError> {
+) -> Result<Vec<BuiltField>, DatasetError> {
     let bucket = resource.vector_bucket().ok_or(LanceManifestError::ResourceMismatch {
         reason: "inverted index requires a Vector bucket identity",
     })?;
@@ -202,7 +259,7 @@ pub(in crate::lance) async fn build_in_memory_fragment_indices(
     let mut accumulators = pending
         .fields
         .iter()
-        .map(FieldAccumulator::try_new)
+        .map(|field| FieldAccumulator::try_new(field, objects.and_then(ManagedObjectStore::maintenance_control)))
         .collect::<Result<Vec<_>, DatasetError>>()?;
 
     let mut live_rows = 0_u32;
@@ -249,11 +306,12 @@ pub(in crate::lance) async fn build_in_memory_fragment_indices(
             if let Some(objects) = objects {
                 objects.check_admission()?;
             }
-            let _batch_memory = objects
+            let batch_memory = objects
                 .map(|store| store.budget_memory(batch.get_array_memory_size() as u64))
                 .transpose()?;
             let moved_accumulators = accumulators;
             let (next_accumulators, next_offset, batch_rows) = tokio::task::spawn_blocking(move || {
+                let _batch_memory = batch_memory;
                 process_fragment_batch(
                     &batch,
                     fragment_id,
@@ -308,23 +366,26 @@ pub(in crate::lance) async fn build_and_persist_fragment_artifacts(
         let built = build_in_memory_fragment_indices(dataset, resource, non_filterable_keys, pending, Some(objects))
             .await
             .map_err(dataset_to_manifest_error)?;
-        let encoded_items = tokio::task::spawn_blocking(move || {
-            built
-                .into_iter()
-                .map(|artifact| {
-                    let stats = artifact.stats();
-                    let (bytes, sha256) = artifact.encode()?;
-                    Ok::<_, LanceManifestError>((artifact.header, stats, bytes, sha256))
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .await
-        .map_err(|source| LanceManifestError::Storage {
-            operation: "encode fragment inverted index artifacts",
-            source: Box::new(source),
-        })??;
-
-        for (header, stats, bytes, expected_sha256) in encoded_items {
+        for field in built {
+            objects.check_admission()?;
+            let (header, stats, bytes, expected_sha256, encoding_memory) = tokio::task::spawn_blocking(move || {
+                let BuiltField { index, memory } = field;
+                let (bytes, sha256, reservation) = index.encode_with_reservation(|size| {
+                    memory
+                        .control
+                        .as_ref()
+                        .map(|control| control.reserve_memory(size as u64))
+                        .transpose()
+                        .map_err(LanceManifestError::from)
+                })?;
+                let stats = index.stats();
+                Ok::<_, LanceManifestError>((index.header, stats, bytes, sha256, reservation))
+            })
+            .await
+            .map_err(|source| LanceManifestError::Storage {
+                operation: "encode fragment inverted index artifact",
+                source: Box::new(source),
+            })??;
             objects.check_admission()?;
             let artifact_id = Uuid::new_v4();
             let size_bytes = bytes.len() as u64;
@@ -346,8 +407,9 @@ pub(in crate::lance) async fn build_and_persist_fragment_artifacts(
             let key = artifact_ref.object_key(resource)?;
             let path = Path::from(key.as_str());
             objects
-                .put_opts(&path, PutPayload::from_bytes(bytes.clone()), PutOptions::default())
+                .put_opts(&path, PutPayload::from_bytes(bytes), PutOptions::default())
                 .await?;
+            drop(encoding_memory);
 
             // Immediate read-back SHA-256 checksum & length verification before manifest publication.
             let read_back = objects.read_data_bytes(&key, MAX_INVERTED_ARTIFACT_BYTES as u64).await?;
@@ -379,7 +441,7 @@ pub async fn build_ground_truth_from_dataset(
     if search.fields.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let transition = plan_inverted_coverage_transition(None, None, &[], search, &dataset.manifest().fragments)?.ok_or(
+    let transition = plan_inverted_coverage_transition(None, None, &[], search, &dataset.manifest().fragments, true)?.ok_or(
         LanceManifestError::CorruptManifest {
             reason: "non-empty search configuration produced no coverage plan",
         },
@@ -396,7 +458,7 @@ pub async fn build_ground_truth_from_dataset(
         }
         let built =
             build_in_memory_fragment_indices(dataset, resource, &index.non_filterable_metadata_keys, &pending, None).await?;
-        for artifact in built {
+        for BuiltField { index: artifact, .. } in built {
             ground_truth.insert((artifact.header.field_name.clone(), artifact.header.fragment_id), artifact);
         }
     }

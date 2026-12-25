@@ -96,6 +96,7 @@ struct AdapterState<B: TableCatalogObjectBackend> {
     guard: Option<Arc<VectorCatalogOperationGuard>>,
     definition: Option<VectorIndexDefinitionV1>,
     numeric_proofs: Arc<LanceNumericProofCache>,
+    inverted_index_activation: bool,
     maintenance_publication: Option<Arc<dyn MaintenancePublicationAuthorizer>>,
     #[cfg(test)]
     ann_completions: std::sync::atomic::AtomicUsize,
@@ -385,6 +386,19 @@ impl LanceNumericProofCache {
 }
 
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
+    /// Permit the first inverted manifest only after the entire fleet supports it.
+    /// Existing inverted manifests always keep their coverage and version history.
+    ///
+    /// # Errors
+    /// Returns an error if the adapter is already shared.
+    pub fn with_inverted_index_activation(mut self, enabled: bool) -> Result<Self, LanceManifestError> {
+        let state = Arc::get_mut(&mut self.inner).ok_or(LanceManifestError::ResourceMismatch {
+            reason: "inverted index activation must be bound before sharing the adapter",
+        })?;
+        state.inverted_index_activation = enabled;
+        Ok(self)
+    }
+
     pub fn with_maintenance_control(
         self,
         control: crate::table_catalog::VectorMaintenanceControl,
@@ -502,6 +516,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 guard: None,
                 definition: None,
                 numeric_proofs,
+                inverted_index_activation: false,
                 maintenance_publication: None,
                 #[cfg(test)]
                 ann_completions: std::sync::atomic::AtomicUsize::new(0),
@@ -1160,51 +1175,6 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 write_manifest_file_to_path,
             )
             .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn commit_raw_manifest_for_test(
-        &self,
-        request: &ManifestPrepareRequest,
-        manifest: &mut Manifest,
-        transaction: Option<Transaction>,
-    ) -> Result<CatalogFormatDescriptor, LanceManifestError> {
-        let bytes = encode_manifest(manifest, None, transaction, write_manifest_file_to_path).await?;
-        let key = CatalogObjectKey::try_new(format!(
-            "{}_versions/{}/{}.manifest",
-            self.inner.resource.dataset_prefix(),
-            request.parts.commit_id.as_str(),
-            manifest.version
-        ))?;
-        let reference = self.inner.objects.prepare_candidate(&key, bytes).await?;
-        let read = self.inner.objects.read_exact(&reference).await?;
-        let mut validated = ValidatedLanceManifest::read_bound(
-            read.into_bytes(),
-            &reference,
-            &self.inner.resource,
-            &request.index,
-            manifest.version,
-            self.inner.limits.max_manifest_bytes.get(),
-        )
-        .await?;
-        let proof = self
-            .inner
-            .validate_candidate_dataset_files(&mut validated, &reference, None, &request.index.search, Some(true), None)
-            .await?;
-        let mut prepared = validated.into_prepared(clone_parts(&request.parts), &request.index, reference)?;
-        if let Some(proof) = proof {
-            prepared = prepared.with_retirement_validation(proof)?;
-        }
-        let descriptor = prepared.format_descriptor().clone();
-        if let (Some(guard), Some(definition)) = (&self.inner.guard, &self.inner.definition) {
-            self.inner
-                .catalog
-                .commit_vector_prepared_with_guard(guard, prepared, definition)
-                .await?;
-        } else {
-            self.inner.catalog.commit_prepared(prepared).await?;
-        }
-        Ok(descriptor)
     }
 
     pub(super) fn compaction_handler(
@@ -2457,6 +2427,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 base_fragments,
                 &index.search,
                 &manifest.fragments,
+                self.inverted_index_activation,
             )?
             else {
                 if update_binding {
@@ -2583,7 +2554,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     update_binding = true;
                 }
             }
-            let base_validated = if !index.search.fields.is_empty()
+            let base_validated = if (self.inverted_index_activation && !index.search.fields.is_empty())
                 || base_descriptor.as_ref().is_some_and(|desc| desc.inverted_index.is_some())
             {
                 match (request.parts.expected_head.metadata(), request.parts.expected_head.format_descriptor()) {
@@ -2608,8 +2579,14 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 .await?;
             let staged_transaction = self.resolve_staged_transaction(manifest, transaction.as_ref()).await?;
             if let Some(staged) = staged_transaction.as_ref() {
-                self.validate_maintenance_base(request, manifest, indices.as_deref().unwrap_or_default(), staged)
-                    .await?;
+                self.validate_maintenance_base(
+                    request,
+                    manifest,
+                    indices.as_deref().unwrap_or_default(),
+                    staged,
+                    self.inverted_index_activation,
+                )
+                .await?;
             }
             let bytes = self
                 .objects
@@ -3401,6 +3378,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         candidate: &'a Manifest,
         indices: &'a [IndexMetadata],
         transaction: &'a Transaction,
+        allow_activation: bool,
     ) -> BoxFuture<'a, Result<(), LanceManifestError>> {
         Box::pin(async move {
             use lance_table::transaction::Operation;
@@ -3502,6 +3480,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     &base.manifest().fragments,
                     &index.search,
                     &candidate.fragments,
+                    allow_activation,
                 )?;
                 if !expected_inverted_plan_matches_candidate(&expected_plan, &candidate_inv) {
                     return Err(invalid());
@@ -3533,6 +3512,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 &base.manifest().fragments,
                 base_search,
                 &candidate.fragments,
+                allow_activation,
             )?;
             if !expected_inverted_plan_matches_candidate(&expected_plan, &candidate_inv) {
                 return Err(LanceManifestError::ReferenceMismatch {
@@ -3780,6 +3760,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                         &original.manifest().fragments,
                         original_search,
                         &candidate.fragments,
+                        allow_activation || base.inverted().is_some(),
                     )?;
                     if !expected_inverted_plan_matches_candidate(&expected_plan, &candidate_inv) {
                         return Err(LanceManifestError::ReferenceMismatch {
@@ -4345,6 +4326,22 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .await?;
             if !unchanged {
                 let version = self.inner.successor_version(&request)?;
+                let already_active = base_descriptor.as_ref().is_some_and(|base| base.inverted_index.is_some());
+                if already_active && validated.inverted().is_none() {
+                    return Err(LanceManifestError::ReferenceMismatch {
+                        reason: "recovery cannot remove the inverted manifest",
+                    });
+                }
+                if !self.inner.inverted_index_activation && !already_active && validated.inverted().is_some() {
+                    // A worker may be recovering a lost acknowledgement of the first activation.
+                    // Only a matching committed version can cross the boundary with activation off.
+                    let (published, binding) = self.inner.committed_version(version).await?;
+                    if published != *reference || binding != *descriptor {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "first inverted publication requires fleet confirmation",
+                        });
+                    }
+                }
                 if validated.manifest().version != version {
                     return Err(LanceManifestError::VersionMismatch {
                         expected: version,
@@ -4374,6 +4371,8 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                         validated.manifest(),
                         validated.indices(),
                         &Transaction::from(transaction),
+                        // A logged legacy candidate remains valid after the fleet enables new publications.
+                        validated.inverted().is_some(),
                     )
                     .await?;
             }

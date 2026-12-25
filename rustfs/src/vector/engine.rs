@@ -120,6 +120,24 @@ pub(crate) fn index_from_catalog<B: TableCatalogObjectBackend>(
     super::lance::LanceManifestAdapter::<B>::index_from_catalog(entry)
 }
 
+/// All writers, including background work and candidate recovery, use the same activation policy.
+pub(crate) fn guarded_lance_adapter<B: TableCatalogObjectBackend>(
+    context: VectorOperationContext<B>,
+    name: CatalogName,
+    index: VectorIndexSpec,
+    limits: VectorIoLimits,
+    cache: Arc<VectorEngineCache>,
+) -> Result<super::lance::LanceManifestAdapter<B>, VectorManifestError> {
+    super::lance::LanceManifestAdapter::new_guarded(context, name, index, limits)?
+        .with_inverted_index_activation(inverted_index_activation_enabled())?
+        .with_numeric_proof_cache(cache)
+}
+
+fn inverted_index_activation_enabled() -> bool {
+    rustfs_utils::get_env_bool(rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_WRITE, false)
+        && rustfs_utils::get_env_bool(rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED, false)
+}
+
 pub(crate) struct VectorEngine<B: TableCatalogObjectBackend> {
     inner: super::lance::LanceManifestAdapter<B>,
 }
@@ -132,8 +150,7 @@ impl<B: TableCatalogObjectBackend> VectorEngine<B> {
         limits: VectorIoLimits,
         cache: Arc<VectorEngineCache>,
     ) -> Result<Self, VectorManifestError> {
-        let inner =
-            super::lance::LanceManifestAdapter::new_guarded(context, name, index, limits)?.with_numeric_proof_cache(cache)?;
+        let inner = guarded_lance_adapter(context, name, index, limits, cache)?;
         Ok(Self { inner })
     }
 
@@ -401,6 +418,26 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn inverted_index_activation_requires_write_and_fleet_confirmation() {
+        for (write, confirmed, expected) in [
+            (None, None, false),
+            (Some("true"), None, false),
+            (None, Some("true"), false),
+            (Some("true"), Some("invalid"), false),
+            (Some("true"), Some("true"), true),
+        ] {
+            temp_env::with_vars(
+                [
+                    (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_WRITE, write),
+                    (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED, confirmed),
+                ],
+                || assert_eq!(inverted_index_activation_enabled(), expected),
+            );
+        }
+    }
 
     #[test]
     fn engine_row_locator_preserves_transparent_wire_encoding() {

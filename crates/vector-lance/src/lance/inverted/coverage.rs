@@ -464,9 +464,11 @@ pub(crate) fn plan_inverted_coverage_transition(
     base_fragments: &[Fragment],
     target_search: &SearchConfiguration,
     candidate_fragments: &[Fragment],
+    allow_activation: bool,
 ) -> Result<Option<PlannedInvertedCoverageTransition>, LanceManifestError> {
     target_search.validate()?;
-    if target_search.fields.is_empty() && base.is_none() {
+    // Once published, the manifest itself records the minimum compatible reader version.
+    if base.is_none() && (!allow_activation || target_search.fields.is_empty()) {
         return Ok(None);
     }
 
@@ -589,7 +591,7 @@ mod tests {
         let mut frag0 = Fragment::new(0);
         frag0.physical_rows = Some(10);
         let s1 = search_with(&[("body", Some("en")), ("title", None)], None);
-        let p1 = plan_inverted_coverage_transition(None, None, &[], &s1, std::slice::from_ref(&frag0))
+        let p1 = plan_inverted_coverage_transition(None, None, &[], &s1, std::slice::from_ref(&frag0), true)
             .expect("plan 1")
             .expect("some plan 1");
         assert_eq!(p1.fields["body"].config_version, 1);
@@ -644,6 +646,7 @@ mod tests {
             std::slice::from_ref(&frag0),
             &s2,
             std::slice::from_ref(&frag0),
+            false,
         )
         .expect("plan 2")
         .expect("some plan 2");
@@ -671,6 +674,7 @@ mod tests {
             std::slice::from_ref(&frag0),
             &s3,
             &[frag0.clone(), frag1.clone()],
+            false,
         )
         .expect("plan 3")
         .expect("some plan 3");
@@ -685,7 +689,7 @@ mod tests {
         // Legacy populated base (`base == None`, `base_fragments == &[frag0]`) appending `frag1`:
         // `frag0` stays uncovered while newly written `frag1` is scheduled for `.rfts` construction.
         let p_legacy =
-            plan_inverted_coverage_transition(None, Some(&s2), std::slice::from_ref(&frag0), &s2, &[frag0.clone(), frag1])
+            plan_inverted_coverage_transition(None, Some(&s2), std::slice::from_ref(&frag0), &s2, &[frag0.clone(), frag1], true)
                 .expect("legacy plan")
                 .expect("some legacy plan");
         assert_eq!(p_legacy.fields["title"].config_version, 1);
@@ -717,6 +721,7 @@ mod tests {
             std::slice::from_ref(&frag0),
             &s_active,
             std::slice::from_ref(&frag0),
+            false,
         )
         .expect("activation plan")
         .expect("some activation plan");

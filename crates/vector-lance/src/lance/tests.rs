@@ -3072,7 +3072,9 @@ async fn reopen_maintenance_adapter(
             .unwrap(),
         io_limits(),
     )
-    .unwrap();
+    .unwrap()
+    .with_inverted_index_activation(true)
+    .expect("enable inverted manifests for maintenance tests");
     (adapter, access)
 }
 

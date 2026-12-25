@@ -3802,6 +3802,8 @@ fn pr05_admin_off_toggle_stops_optimization_while_necessary_maintenance_complete
         [
             (rustfs_config::ENV_S3VECTORS_ENABLE, Some("true")),
             (ENV_S3VECTORS_MAINTENANCE_ENABLE, Some("off")),
+            (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_WRITE, Some("true")),
+            (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED, Some("true")),
             (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
         ],
         || {
@@ -4058,8 +4060,21 @@ fn pr05_admin_off_toggle_stops_optimization_while_necessary_maintenance_complete
                     .await
                     .expect("list index objects");
                 assert!(
-                    index_objs.objects.is_empty(),
-                    "zero ANN or BTree index files may be created when optimization is off"
+                    !index_objs.is_truncated && !index_objs.objects.is_empty(),
+                    "TextBuild must persist inverted files even when optimization is off"
+                );
+                assert!(
+                    index_objs.objects.iter().all(|object| {
+                        object
+                            .name
+                            .strip_prefix(&active_prefix)
+                            .and_then(|path| path.strip_suffix("/inverted.rfts"))
+                            .is_some_and(|id| {
+                                uuid::Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == id)
+                            })
+                    }),
+                    "only TextBuild files are permitted, found {:?}",
+                    index_objs.objects.iter().map(|obj| &obj.name).collect::<Vec<_>>()
                 );
             })
         },

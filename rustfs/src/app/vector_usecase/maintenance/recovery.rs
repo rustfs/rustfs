@@ -415,7 +415,7 @@ impl MaintenanceExecutor {
             .map_err(maintenance_execution_error)?;
             reader.bind(&objects);
             let name = operation.name().clone();
-            let adapter = LanceManifestAdapter::new_guarded(
+            let adapter = crate::vector::engine::guarded_lance_adapter(
                 LanceOperationContext {
                     catalog: catalog.clone(),
                     objects,
@@ -426,9 +426,8 @@ impl MaintenanceExecutor {
                 name,
                 index,
                 self.limits,
+                self.app.vector_numeric_proof_cache(),
             )
-            .map_err(maintenance_execution_error)?
-            .with_numeric_proof_cache(self.app.vector_numeric_proof_cache())
             .map_err(maintenance_execution_error)?
             .with_maintenance_control(control)
             .map_err(maintenance_execution_error)?;
