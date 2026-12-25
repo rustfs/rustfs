@@ -1854,7 +1854,7 @@ fn test_pending_endpoint_refresh_ack_merge_is_monotonic() {
 fn a_pending_endpoint_refresh_still_drains_the_retry_queue() {
     let source = include_str!("site_replication.rs");
     let body = source
-        .split("fn reconcile_site_replication_wiring()")
+        .split("fn reconcile_site_replication_wiring(")
         .nth(1)
         .and_then(|rest| rest.split("fn send_site_replication_bootstrap_plan").next())
         .expect("reconcile function body");
@@ -1878,7 +1878,7 @@ fn a_pending_endpoint_refresh_still_drains_the_retry_queue() {
 fn reconcile_redrives_a_pending_endpoint_refresh() {
     let source = include_str!("site_replication.rs");
     let body = source
-        .split("fn reconcile_site_replication_wiring()")
+        .split("fn reconcile_site_replication_wiring(")
         .nth(1)
         .and_then(|rest| rest.split("fn send_site_replication_bootstrap_plan").next())
         .expect("reconcile function body");
@@ -3518,10 +3518,10 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
 #[serial]
 async fn test_heavy_reconcile_waits_for_lifecycle_lock() {
     let holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
-    let mut heavy = reconcile_site_replication_wiring();
+    let mut heavy = reconcile_site_replication_wiring(CancellationToken::new());
     assert!(futures::poll!(heavy.as_mut()).is_pending());
 
-    let mut light = reconcile_site_replication_retry_drain();
+    let mut light = reconcile_site_replication_retry_drain(CancellationToken::new());
     assert!(futures::poll!(light.as_mut()).is_ready());
 
     drop(holder);
@@ -3537,11 +3537,29 @@ async fn test_heavy_reconcile_times_out_waiting_for_lifecycle_lock() {
     let started = tokio::time::Instant::now();
     tokio::time::timeout(
         SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT + Duration::from_secs(1),
-        reconcile_site_replication_wiring(),
+        reconcile_site_replication_wiring(CancellationToken::new()),
     )
     .await
     .expect("heavy reconcile must stop waiting at the lifecycle deadline");
     assert!(started.elapsed() >= SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_heavy_reconcile_cancels_while_waiting_for_lifecycle_lock() {
+    let holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
+    let shutdown = CancellationToken::new();
+    let mut heavy = reconcile_site_replication_wiring(shutdown.clone());
+    assert!(futures::poll!(heavy.as_mut()).is_pending());
+
+    shutdown.cancel();
+    assert!(
+        futures::poll!(heavy.as_mut()).is_ready(),
+        "shutdown must end the wait while the lifecycle lock is still held"
+    );
+
+    drop(holder);
+    assert!(SiteReplicationLifecycleGuard::try_acquire().is_some());
 }
 
 #[derive(Clone)]

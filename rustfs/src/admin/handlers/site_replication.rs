@@ -93,6 +93,7 @@ use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::Url;
 use url::form_urlencoded;
@@ -2189,7 +2190,7 @@ fn site_replication_reconcile_prerequisites_ready() -> BoxFuture<'static, bool> 
     })
 }
 
-fn reconcile_site_replication_retry_drain() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+fn reconcile_site_replication_retry_drain(_shutdown: CancellationToken) -> BoxFuture<'static, ()> {
     Box::pin(async {
         let Some(lifecycle) = SiteReplicationLifecycleGuard::try_acquire() else {
             return;
@@ -2215,11 +2216,17 @@ fn reconcile_site_replication_retry_drain() -> std::pin::Pin<Box<dyn std::future
     })
 }
 
-fn reconcile_site_replication_wiring() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-    Box::pin(async {
+fn reconcile_site_replication_wiring(shutdown: CancellationToken) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
         // The lightweight drain can take the same lock on this tick. Wait for
         // brief contention so it cannot delay snapshot replay by another interval.
-        let Ok(lifecycle) = SiteReplicationLifecycleGuard::acquire().await else {
+        // Observe shutdown during lock admission, before any repair writes.
+        let acquired = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            acquired = SiteReplicationLifecycleGuard::acquire() => acquired,
+        };
+        let Ok(lifecycle) = acquired else {
             return;
         };
 

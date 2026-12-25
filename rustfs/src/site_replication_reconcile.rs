@@ -37,7 +37,7 @@ pub(crate) const RETRY_DRAIN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A reconciler reports its own failures; the outcome carries no value because neither
 /// caller can act on one — a site that cannot repair its replication wiring still serves S3.
-type ReconcileHook = fn() -> Pin<Box<dyn Future<Output = ()> + Send>>;
+type ReconcileHook = fn(CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
 static RECONCILER: OnceLock<ReconcileHook> = OnceLock::new();
 static RETRY_DRAINER: OnceLock<ReconcileHook> = OnceLock::new();
@@ -174,7 +174,7 @@ fn spawn_reconcile_loop(
                 // first lifecycle lock and defer bucket/IAM repair for a full interval.
                 _ = ticker.tick() => {
                     if let Some(reconcile) = hook.get() {
-                        reconcile().await;
+                        reconcile(ctx.clone()).await;
                     }
                 }
             }
@@ -193,7 +193,7 @@ mod tests {
 
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         static HOOK: OnceLock<ReconcileHook> = OnceLock::new();
-        fn record_recovery() -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        fn record_recovery(_: CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send>> {
             Box::pin(async {
                 CALLS.fetch_add(1, Ordering::SeqCst);
             })
