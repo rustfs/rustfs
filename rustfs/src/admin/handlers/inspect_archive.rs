@@ -27,7 +27,7 @@
 //! digest does not match. Raw `xl.meta`, object contents, drive paths,
 //! endpoints, user metadata, and encryption keys are never archive entries.
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::storage_api::access::spawn_traced;
@@ -67,6 +67,7 @@ pub const INSPECT_ARCHIVE_MAX_DURATION: Duration = Duration::from_secs(30);
 const FORMAT_MAGIC: &[u8; 8] = b"RFSINSP1";
 const ARCHIVE_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_PUBLIC_KEY_PEM_BYTES: usize = 16 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 const MIN_RSA_BITS: usize = 2048;
 const MAX_RSA_BITS: usize = 8192;
 const MAX_METADATA_BYTES_PER_DRIVE: usize = 4 * 1024 * 1024;
@@ -567,16 +568,21 @@ impl Operation for InspectArchiveHandler {
         if req.credentials().is_none() {
             return Err(s3_error!(AccessDenied, "Signature is required"));
         }
-        authorize_admin_envelope(req.envelope(), inspect_archive_gate_actions()).await?;
 
         let body = req
             .take_body()
-            .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
+            .store_all_limited(MAX_REQUEST_BODY_BYTES)
             .await
             .map_err(|_| s3_error!(InvalidRequest, "failed to read inspect archive request"))?;
         let request: InspectArchiveRequest =
             serde_json::from_slice(&body).map_err(|_| s3_error!(InvalidRequest, "inspect archive request must be valid JSON"))?;
         request.validate()?;
+        authorize_admin_envelope_with_scope(
+            req.envelope(),
+            inspect_archive_gate_actions(),
+            AdminResourceScope::bucket_object(&request.bucket, &request.object),
+        )
+        .await?;
         let public_key = parse_public_key(&request.public_key_pem)?;
         let deadline = tokio::time::Instant::now() + INSPECT_ARCHIVE_MAX_DURATION;
         let artifacts = collect_drive_artifacts(&request.bucket, &request.object, deadline).await?;
@@ -990,10 +996,10 @@ mod tests {
         assert_eq!(error.message(), Some("Signature is required"));
     }
 
-    /// The handler authorizes through the shared admin gate and still derives its
-    /// action vector from `inspect_archive_gate_actions()` (rustfs/backlog#1829).
+    /// The handler authorizes through the shared admin gate with the parsed target
+    /// scope and still derives its action vector from `inspect_archive_gate_actions()`.
     #[test]
-    fn inspect_archive_handler_uses_the_shared_admin_gate_with_its_gate_actions() {
+    fn ghsa_6277_inspect_archive_handler_scopes_gate_to_target() {
         let production = include_str!("inspect_archive.rs")
             .split("\n#[cfg(test)]\n")
             .next()
@@ -1004,13 +1010,29 @@ mod tests {
             .1;
 
         assert_eq!(
-            block.matches("authorize_admin_envelope(").count(),
+            block.matches("authorize_admin_envelope_with_scope(").count(),
             1,
-            "InspectArchiveHandler must use exactly one shared gate"
+            "InspectArchiveHandler must use exactly one scoped shared gate"
         );
         assert!(
-            block.contains("authorize_admin_envelope(req.envelope(), inspect_archive_gate_actions())"),
+            block.contains("inspect_archive_gate_actions()"),
             "InspectArchiveHandler must keep deriving its actions from inspect_archive_gate_actions()"
+        );
+        assert!(
+            block.contains("store_all_limited(MAX_REQUEST_BODY_BYTES)"),
+            "InspectArchiveHandler must enforce a tight bounded body cap before authorization"
+        );
+        assert!(
+            !block.contains("MAX_ADMIN_REQUEST_BODY_SIZE"),
+            "InspectArchiveHandler must not buffer large admin bodies before authorization"
+        );
+        assert!(
+            block.contains("AdminResourceScope::bucket_object(&request.bucket, &request.object)"),
+            "InspectArchiveHandler must authorize the parsed bucket and object"
+        );
+        assert!(
+            block.find("authorize_admin_envelope_with_scope(") < block.find("collect_drive_artifacts("),
+            "InspectArchiveHandler must authorize before reading drive artifacts"
         );
         assert_eq!(
             block.matches("Action::AdminAction(").count(),
@@ -1018,9 +1040,117 @@ mod tests {
             "InspectArchiveHandler must not inline an action vector"
         );
         assert!(
-            !block.contains("let cred = authorize_admin_envelope("),
-            "InspectArchiveHandler does not need the authenticated credentials"
+            !block.contains("authorize_admin_envelope("),
+            "InspectArchiveHandler must not fall back to the unscoped gate"
         );
         assert!(!production.contains("check_key_valid(get_session_token"));
+    }
+}
+
+#[cfg(all(test, not(feature = "license")))]
+mod ghsa_6277_tests {
+    use super::*;
+    use crate::admin::runtime_sources::AppContext;
+    use crate::runtime_sources::with_test_global_app_context;
+    use rustfs_iam::store::{Store as _, UserType, object::IAM_CONFIG_PREFIX};
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::Policy;
+    use rustfs_s3_types::S3ErrorCode;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ghsa_6277_inspect_archive_denies_restricted_bucket_and_object() {
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("INSPECTARCHIVEROOT".to_string()),
+            Some("inspectArchiveRootSecret123".to_string()),
+        );
+        let temp = tempfile::tempdir().expect("inspect archive test root");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(temp.path())
+            .disk_count(1)
+            .build()
+            .await;
+        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&env.ecstore))
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore))
+            .await
+            .expect("build test IAM");
+        let user = "inspect-archive-deny";
+        let secret = "inspectArchiveDenySecret123";
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:InspectData"],"Resource":["arn:aws:s3:::restricted/*","arn:aws:s3:::shared/secret/*"]}]}"#,
+        )
+        .expect("inspect archive deny policy parses");
+        iam.set_policy(user, policy).await.expect("store deny policy");
+        iam.create_user(
+            user,
+            &AddOrUpdateUserReq {
+                secret_key: secret.to_string(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create deny user");
+        iam.policy_db_set(user, UserType::Reg, false, user)
+            .await
+            .expect("attach deny policy");
+        let context = Arc::new(AppContext::with_default_interfaces(
+            Arc::clone(&env.ecstore),
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+
+        with_test_global_app_context(context, async {
+            let send = |body: Vec<u8>| {
+                let request = crate::admin::operation::test_support::TestRequest::new(
+                    Method::POST,
+                    format!("{ADMIN_PREFIX}{INSPECT_ARCHIVE_ROUTE_SUFFIX}")
+                        .parse::<http::Uri>()
+                        .expect("valid route"),
+                )
+                .headers(HeaderMap::new())
+                .extensions(http::Extensions::new())
+                .body(Body::from(body))
+                .credentials(user, secret, None)
+                .build();
+                async move { InspectArchiveHandler {}.call(request, Params::new()).await }
+            };
+
+            for (bucket, object) in [("restricted", "secret.bin"), ("shared", "secret/report.bin")] {
+                let body = serde_json::json!({
+                    "bucket": bucket,
+                    "object": object,
+                    "public_key_pem": "placeholder"
+                })
+                .to_string()
+                .into_bytes();
+                let error = send(body)
+                    .await
+                    .expect_err("restricted target must be denied before archive generation");
+                assert_eq!(error.code(), &S3ErrorCode::AccessDenied, "{bucket}/{object}");
+            }
+
+            let allowed_body = serde_json::json!({
+                "bucket": "shared",
+                "object": "public/report.bin",
+                "public_key_pem": "placeholder"
+            })
+            .to_string()
+            .into_bytes();
+            let error = send(allowed_body)
+                .await
+                .expect_err("placeholder key must fail after authorization passes");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
+
+            let oversized_error = send(vec![b' '; MAX_REQUEST_BODY_BYTES + 1])
+                .await
+                .expect_err("oversized pre-auth body must be rejected");
+            assert_eq!(oversized_error.code(), &S3ErrorCode::InvalidRequest);
+        })
+        .await;
     }
 }

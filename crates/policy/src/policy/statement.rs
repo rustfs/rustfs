@@ -560,26 +560,44 @@ impl Statement {
             args.object,
             self.conditions.references_key_name(&KeyName::S3(S3KeyName::S3Prefix)),
         );
+        // A bucket-scoped admin request (no object) may be named by either the
+        // bucket ARN (`arn:aws:s3:::bucket`) or a bucket wildcard form
+        // (`arn:aws:s3:::bucket/*`) in Resource and NotResource blocks.
+        let match_bucket_wildcard = matches!(
+            args.action,
+            Action::AdminAction(action) if action.is_resource_scoped() && args.object.is_empty() && !args.bucket.is_empty()
+        );
         let dyn_resolver = resolver.map(|r| r as &dyn super::variables::PolicyVariableResolver);
+        let skip_resource_match = self.skips_resource_match_for_args(args);
 
-        if !self.resources.is_empty()
-            && !self
+        if !self.resources.is_empty() && !skip_resource_match {
+            let matched = self
                 .resources
                 .is_match_with_unresolved(&resource, args.conditions, dyn_resolver, deny)
                 .await
-            && !self.skips_resource_match_for_args(args)
-        {
-            return false;
+                || (match_bucket_wildcard
+                    && self
+                        .resources
+                        .is_match_s3_bucket_wildcard_with_unresolved(args.bucket, args.conditions, dyn_resolver, deny)
+                        .await);
+            if !matched {
+                return false;
+            }
         }
 
-        if !self.not_resources.is_empty()
-            && self
+        if !self.not_resources.is_empty() && !skip_resource_match {
+            let matched = self
                 .not_resources
                 .is_match_with_unresolved(&resource, args.conditions, dyn_resolver, !deny)
                 .await
-            && !self.skips_resource_match_for_args(args)
-        {
-            return false;
+                || (match_bucket_wildcard
+                    && self
+                        .not_resources
+                        .is_match_s3_bucket_wildcard_with_unresolved(args.bucket, args.conditions, dyn_resolver, !deny)
+                        .await);
+            if matched {
+                return false;
+            }
         }
 
         true

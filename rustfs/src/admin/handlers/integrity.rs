@@ -4,7 +4,10 @@
 //! Administrator-directed integrity inspection and bounded, recoverable jobs.
 //! These routes do not change the MinIO batch-job compatibility endpoints.
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{
+    AdminResourceScope, authenticate_envelope_credentials, authorize_admin_envelope, authorize_admin_envelope_with_scope,
+    validate_admin_request_with_bucket_object,
+};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::object_store_from_envelope;
@@ -91,23 +94,39 @@ fn map_error(error: service::IntegrityError) -> S3Error {
 #[async_trait::async_trait]
 impl Operation for Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let credentials = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(permission(self.0))]).await?;
         if matches!(self.0, Route::Readiness) {
+            authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(permission(self.0))]).await?;
             return owned_json_response(StatusCode::OK, &service::readiness());
         }
-        let store = object_store_from_envelope(req.envelope())
-            .ok_or_else(|| admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"))?;
         let bucket = params
             .get("bucket")
             .ok_or_else(|| admin_s3_error(S3ErrorCode::InvalidArgument, "bucket is required"))?;
+        let query = if matches!(self.0, Route::Inventory) {
+            extract_query_params(req.uri())
+        } else {
+            Default::default()
+        };
+        let prefix = query.get("prefix").map_or("", String::as_str);
+        let invalid_prefix = crate::storage::ecstore_bucket::utils::has_bad_path_component(prefix);
+        let scope = if matches!(self.0, Route::Inventory) && !invalid_prefix {
+            AdminResourceScope::bucket_object(bucket, prefix)
+        } else {
+            AdminResourceScope::bucket(bucket)
+        };
+        let credentials =
+            authorize_admin_envelope_with_scope(req.envelope(), vec![Action::AdminAction(permission(self.0))], scope).await?;
+        let store = object_store_from_envelope(req.envelope())
+            .ok_or_else(|| admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"))?;
         match self.0 {
             Route::Inventory => {
-                let query = extract_query_params(req.uri());
                 if query
                     .keys()
                     .any(|key| !["prefix", "key-marker", "version-marker", "limit"].contains(&key.as_str()))
                 {
                     return Err(admin_s3_error(S3ErrorCode::InvalidArgument, "unknown inventory parameter"));
+                }
+                if invalid_prefix {
+                    return Err(admin_s3_error(S3ErrorCode::InvalidArgument, "invalid inventory page"));
                 }
                 let limit = query
                     .get("limit")
@@ -116,13 +135,31 @@ impl Operation for Handler {
                 let page = service::inventory(
                     store,
                     bucket,
-                    query.get("prefix").map_or("", String::as_str),
+                    prefix,
                     query.get("key-marker").cloned(),
                     query.get("version-marker").cloned(),
                     limit,
                 )
                 .await
                 .map_err(map_error)?;
+                if !page.items.is_empty() {
+                    let input_cred = req
+                        .credentials()
+                        .ok_or_else(|| admin_s3_error(S3ErrorCode::InvalidRequest, "get cred failed"))?;
+                    let (cred, owner) = authenticate_envelope_credentials(input_cred).await?;
+                    for item in &page.items {
+                        validate_admin_request_with_bucket_object(
+                            req.headers(),
+                            &cred,
+                            owner,
+                            true,
+                            vec![Action::AdminAction(AdminAction::InspectDataAction)],
+                            req.envelope(),
+                            AdminResourceScope::bucket_object(bucket, &item.key),
+                        )
+                        .await?;
+                    }
+                }
                 owned_json_response(StatusCode::OK, &page)
             }
             Route::Create => {
@@ -175,6 +212,17 @@ mod tests {
         assert!(serde_json::from_str::<ControlRequest>(r#"{"operation":"resume","force":true}"#).is_err());
         assert!(serde_json::from_str::<ControlRequest>(r#"{"operation":"overwrite"}"#).is_err());
     }
+
+    #[test]
+    fn ghsa_6277_integrity_handlers_scope_actions_to_the_request_bucket() {
+        let production = include_str!("integrity.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("authorize_admin_envelope_with_scope("));
+        assert!(production.contains("AdminResourceScope::bucket_object(bucket, prefix)"));
+        assert!(production.contains("AdminResourceScope::bucket(bucket)"));
+    }
 }
 
 #[cfg(test)]
@@ -201,5 +249,120 @@ async fn integrity_routes_reject_unauthenticated_requests_before_storage_access(
             .expect_err("credentials required");
         assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
         assert_eq!(error.message(), Some("get cred failed"));
+    }
+}
+
+#[cfg(all(test, not(feature = "license")))]
+mod ghsa_6277_tests {
+    use super::*;
+    use crate::admin::runtime_sources::AppContext;
+    use crate::runtime_sources::with_test_global_app_context;
+    use rustfs_iam::store::{Store as _, UserType, object::IAM_CONFIG_PREFIX};
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::Policy;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ghsa_6277_integrity_inventory_denies_restricted_bucket() {
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("INTEGRITYROOT".to_string()),
+            Some("integrityRootSecret123".to_string()),
+        );
+        let temp = tempfile::tempdir().expect("integrity inventory test root");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(temp.path())
+            .disk_count(1)
+            .build()
+            .await;
+        env.make_bucket("restricted", false).await;
+        env.make_bucket("shared", false).await;
+        env.put_object_bytes("shared", "public/ok.bin", b"public".to_vec()).await;
+        env.put_object_bytes("shared", "secret/blocked.bin", b"secret".to_vec()).await;
+        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&env.ecstore))
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore))
+            .await
+            .expect("build test IAM");
+        let user = "integrity-inventory-deny";
+        let secret = "integrityInventoryDeny123";
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:InspectData"],"Resource":["arn:aws:s3:::restricted/*","arn:aws:s3:::shared/secret/*"]}]}"#,
+        )
+        .expect("integrity deny policy parses");
+        iam.set_policy(user, policy).await.expect("store deny policy");
+        iam.create_user(
+            user,
+            &AddOrUpdateUserReq {
+                secret_key: secret.to_string(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create deny user");
+        iam.policy_db_set(user, UserType::Reg, false, user)
+            .await
+            .expect("attach deny policy");
+        let context = Arc::new(AppContext::with_default_interfaces(
+            Arc::clone(&env.ecstore),
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+
+        async fn call_inventory(
+            router: &matchit::Router<()>,
+            user: &str,
+            secret: &str,
+            uri: &str,
+            bucket_path: &str,
+        ) -> S3Result<AdminResponse> {
+            let request = crate::admin::operation::test_support::TestRequest::new(
+                Method::GET,
+                uri.parse::<http::Uri>().expect("valid integrity inventory uri"),
+            )
+            .headers(http::HeaderMap::new())
+            .extensions(http::Extensions::new())
+            .body(rustfs_s3_types::Body::from(String::new()))
+            .credentials(user, secret, None)
+            .build();
+            let matched = router.at(bucket_path).expect("params");
+            Handler(Route::Inventory).call(request, matched.params).await
+        }
+
+        with_test_global_app_context(context, async {
+            let mut router = matchit::Router::new();
+            router.insert("/{bucket}", ()).expect("test route");
+
+            for (uri, bucket_path) in [
+                ("/rustfs/admin/v3/integrity/restricted/inventory", "/restricted"),
+                (
+                    "/rustfs/admin/v3/integrity/restricted/inventory?prefix=..%2Fshared%2Fpublic%2F",
+                    "/restricted",
+                ),
+                ("/rustfs/admin/v3/integrity/shared/inventory?prefix=secret%2F", "/shared"),
+                ("/rustfs/admin/v3/integrity/shared/inventory?prefix=sec", "/shared"),
+                ("/rustfs/admin/v3/integrity/shared/inventory", "/shared"),
+            ] {
+                let error = call_inventory(&router, user, secret, uri, bucket_path)
+                    .await
+                    .expect_err("restricted bucket or prefix inventory must be denied");
+                assert_eq!(error.code(), &S3ErrorCode::AccessDenied, "{uri}");
+            }
+
+            let response = call_inventory(
+                &router,
+                user,
+                secret,
+                "/rustfs/admin/v3/integrity/shared/inventory?prefix=public%2F",
+                "/shared",
+            )
+            .await
+            .expect("allowed prefix inventory must succeed");
+            assert_eq!(response.into_parts().0, StatusCode::OK);
+        })
+        .await;
     }
 }

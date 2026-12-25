@@ -2937,6 +2937,97 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn ghsa_6277_bucket_scoped_inspect_data_honors_bucket_wildcard_resources() -> Result<()> {
+        use crate::policy::action::{Action, AdminAction};
+
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let groups = None;
+        let bucket_scope = Args {
+            account: "testuser",
+            groups: &groups,
+            action: Action::AdminAction(AdminAction::InspectDataAction),
+            bucket: "allowed-bucket",
+            conditions: &conditions,
+            is_owner: false,
+            object: "",
+            claims: &claims,
+            deny_only: false,
+        };
+
+        let wildcard_allow_doc = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["arn:aws:s3:::allowed-bucket/*"]}]}"#;
+        let wildcard_allow = Policy::parse_config(wildcard_allow_doc.as_bytes())?;
+        assert!(
+            wildcard_allow.is_allowed(&bucket_scope).await,
+            "InspectData bucket scope must match a bucket wildcard Allow"
+        );
+        let other = Args {
+            bucket: "other-bucket",
+            ..bucket_scope
+        };
+        assert!(
+            !wildcard_allow.is_allowed(&other).await,
+            "InspectData bucket wildcard Allow must not match another bucket"
+        );
+
+        let deny_doc = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:InspectData"],"Resource":["arn:aws:s3:::restricted/*"]}]}"#;
+        let deny = Policy::parse_config(deny_doc.as_bytes())?;
+        let restricted_bucket = Args {
+            bucket: "restricted",
+            ..bucket_scope
+        };
+        assert!(
+            !deny.is_allowed(&restricted_bucket).await,
+            "InspectData bucket scope must honor a bucket wildcard Deny"
+        );
+        let restricted_object = Args {
+            object: "secret.bin",
+            ..restricted_bucket
+        };
+        assert!(
+            !deny.is_allowed(&restricted_object).await,
+            "InspectData object scope must honor a bucket wildcard Deny"
+        );
+        assert!(
+            deny.is_allowed(&bucket_scope).await,
+            "InspectData broad Allow must keep the non-denied bucket"
+        );
+
+        for narrow_pattern in ["arn:aws:s3:::allowed-bucket/?", "arn:aws:s3:::allowed-bucket/prefix/*"] {
+            let narrow_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["{narrow_pattern}"]}}]}}"#
+            );
+            let narrow = Policy::parse_config(narrow_doc.as_bytes())?;
+            assert!(
+                !narrow.is_allowed(&bucket_scope).await,
+                "narrow object pattern `{narrow_pattern}` must not widen to bucket-wide InspectData"
+            );
+        }
+
+        let not_resource_allow = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"NotResource":["arn:aws:s3:::restricted/*"]}]}"#,
+        )?;
+        assert!(
+            !not_resource_allow.is_allowed(&restricted_bucket).await,
+            "NotResource bucket wildcard on Allow must exclude the restricted bucket"
+        );
+        assert!(
+            not_resource_allow.is_allowed(&bucket_scope).await,
+            "NotResource bucket wildcard on Allow must allow other buckets"
+        );
+
+        let not_resource_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:InspectData"],"NotResource":["arn:aws:s3:::restricted/?"]}]}"#,
+        )?;
+        assert!(
+            !not_resource_deny.is_allowed(&restricted_bucket).await,
+            "narrow NotResource exception on Deny must not suppress bucket-wide denial"
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn test_sts_statement_without_resource_is_valid() {
         let data = r#"
