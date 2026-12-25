@@ -22,6 +22,7 @@ services:
     environment:
       - RUSTFS_VOLUMES=${RUSTFS_VOLUMES:-http://node{1...4}:9000/data/rustfs{0...3}}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin-local}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfssecret-local}
@@ -63,6 +64,7 @@ services:
       - node1_data_3:/data/rustfs3
     ports:
       - "${RUSTFS_NODE1_PORT:-9000}:9000"
+      - "127.0.0.1:${RUSTFS_NODE1_MANAGEMENT_PORT:-19001}:9001"
     networks:
       - rustfs-cluster-net
 
@@ -75,6 +77,7 @@ services:
     environment:
       - RUSTFS_VOLUMES=${RUSTFS_VOLUMES:-http://node{1...4}:9000/data/rustfs{0...3}}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin-local}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfssecret-local}
@@ -116,6 +119,7 @@ services:
       - node2_data_3:/data/rustfs3
     ports:
       - "${RUSTFS_NODE2_PORT:-9001}:9000"
+      - "127.0.0.1:${RUSTFS_NODE2_MANAGEMENT_PORT:-19002}:9001"
     networks:
       - rustfs-cluster-net
 
@@ -128,6 +132,7 @@ services:
     environment:
       - RUSTFS_VOLUMES=${RUSTFS_VOLUMES:-http://node{1...4}:9000/data/rustfs{0...3}}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin-local}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfssecret-local}
@@ -169,6 +174,7 @@ services:
       - node3_data_3:/data/rustfs3
     ports:
       - "${RUSTFS_NODE3_PORT:-9002}:9000"
+      - "127.0.0.1:${RUSTFS_NODE3_MANAGEMENT_PORT:-19003}:9001"
     networks:
       - rustfs-cluster-net
 
@@ -181,6 +187,7 @@ services:
     environment:
       - RUSTFS_VOLUMES=${RUSTFS_VOLUMES:-http://node{1...4}:9000/data/rustfs{0...3}}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin-local}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfssecret-local}
@@ -222,6 +229,7 @@ services:
       - node4_data_3:/data/rustfs3
     ports:
       - "${RUSTFS_NODE4_PORT:-9003}:9000"
+      - "127.0.0.1:${RUSTFS_NODE4_MANAGEMENT_PORT:-19004}:9001"
     networks:
       - rustfs-cluster-net
 
