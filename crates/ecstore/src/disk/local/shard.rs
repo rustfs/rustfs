@@ -24,7 +24,7 @@ use std::path::Path;
 pub(super) fn open(mount: &File, volume: &str, key: &str) -> io::Result<File> {
     // Keep the admitted volume pinned even if its directory entry is replaced.
     let directory = open_beneath(mount, volume, OFlags::PATH | OFlags::DIRECTORY)?;
-    open_beneath(&directory, key, OFlags::RDONLY)
+    open_beneath(&directory, key, OFlags::RDONLY | OFlags::NONBLOCK)
 }
 
 pub(super) fn validate(volume: &str, key: &str) -> io::Result<()> {
@@ -48,7 +48,7 @@ fn open_beneath(parent: &File, path: &str, flags: OFlags) -> io::Result<File> {
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
     ) {
-        Ok(fd) => Ok(fd.into()),
+        Ok(fd) => ensure_regular_file(fd.into(), flags),
         Err(Errno::NOSYS) => open_beneath_legacy(parent, path, flags),
         Err(Errno::LOOP | Errno::XDEV) => Err(escape_error()),
         Err(err) => Err(err.into()),
@@ -56,7 +56,7 @@ fn open_beneath(parent: &File, path: &str, flags: OFlags) -> io::Result<File> {
 }
 
 fn open_beneath_legacy(parent: &File, path: &str, flags: OFlags) -> io::Result<File> {
-    crate::disk::os::open_linux_relative_legacy(
+    let file = crate::disk::os::open_linux_relative_legacy(
         parent,
         Path::new(path),
         flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -65,7 +65,15 @@ fn open_beneath_legacy(parent: &File, path: &str, flags: OFlags) -> io::Result<F
     .map_err(|error| match error.get_ref().and_then(|inner| inner.downcast_ref::<DiskError>()) {
         Some(DiskError::InvalidPath) => escape_error(),
         _ => error,
-    })
+    })?;
+    ensure_regular_file(file, flags)
+}
+
+fn ensure_regular_file(file: File, flags: OFlags) -> io::Result<File> {
+    if !flags.contains(OFlags::DIRECTORY) && !file.metadata()?.is_file() {
+        return Err(DiskError::FileCorrupt.into());
+    }
+    Ok(file)
 }
 
 fn escape_error() -> io::Error {
@@ -118,6 +126,38 @@ mod tests {
                 .expect_err("legacy leaf symlink")
                 .kind(),
             io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn shard_open_rejects_fifo_and_directory_targets_on_openat2_and_legacy() {
+        let root = tempfile::tempdir().expect("disk");
+        let disk = File::open(root.path()).expect("mount");
+        let volume = root.path().join("bucket");
+        fs::create_dir(&volume).expect("volume");
+        fs::create_dir(volume.join("directory-target")).expect("directory target");
+        let fifo = volume.join("fifo-target");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).expect("fifo target");
+
+        for target in ["fifo-target", "directory-target"] {
+            let error = open(&disk, "bucket", target).expect_err("openat2 path rejects non-regular target");
+            assert_file_corrupt(&error);
+        }
+        let directory = open_beneath_legacy(&disk, "bucket", OFlags::PATH | OFlags::DIRECTORY).expect("legacy volume");
+        for target in ["fifo-target", "directory-target"] {
+            let error = open_beneath_legacy(&directory, target, OFlags::RDONLY | OFlags::NONBLOCK)
+                .expect_err("legacy path rejects non-regular target");
+            assert_file_corrupt(&error);
+        }
+    }
+
+    fn assert_file_corrupt(error: &io::Error) {
+        assert!(
+            matches!(
+                error.get_ref().and_then(|inner| inner.downcast_ref::<DiskError>()),
+                Some(DiskError::FileCorrupt)
+            ),
+            "unexpected error: {error:?}"
         );
     }
 
