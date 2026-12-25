@@ -30,17 +30,25 @@ use super::{GatewayAssembly, GatewayAssemblyError, GatewayStack};
 use crate::admin::operation::AdminResponse;
 use crate::admin::router::{AdminOperation, S3Router, dispatch, dispatch_streamed_v5, object_lambda_target, serve_object_lambda};
 use crate::app::RequestEnvelope;
+use crate::module_switches::is_audit_module_enabled;
 use crate::runtime_sources::ServerContextSlot;
 use crate::server::gateway_handlers::handler_error;
+use crate::storage::denial_audit::DenialAuditor;
+use crate::storage::helper::spawn_delivery;
 use crate::storage_api::server::http::access::{ReqInfo, VerifiedSignature};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Uri};
 use http_body::Body as _;
 use pin_project_lite::pin_project;
+use rustfs_audit::{
+    AuditLogger,
+    entity::{ApiDetailsBuilder, AuditEntryBuilder},
+};
 use rustfs_gateway::sig::SigService;
 use rustfs_gateway::{
     Authorizer, AuthzRequest, BoxFuture, Decision, Handler, HandlerError, HandlerResult, InputAuthzRequest, InputDecisions,
-    OWNED_RESPONSE_HEADERS, Operation, OperationFloor, Req, RequestContext as AuthzContext, Resp, SigV4Authenticator,
+    OWNED_RESPONSE_HEADERS, Operation, OperationFloor, Req, RequestContext as AuthzContext, RequestEvent, Resp,
+    SigV4Authenticator,
 };
 use rustfs_gateway_adapter::{IamKeyLookup, RootSource};
 use rustfs_gateway_core::codec::{CodecError, EncodedResponse, MetaView, OperationCodec, RequestBody, RequestBodyMode};
@@ -69,8 +77,9 @@ use rustfs_gateway_dialect_rustfs_admin::{
     AdminOperation as DialectAdminOperation, AdminResponse as WireResponse, CLAIMS, OVERLAY, TABLE_CATALOG_PREFIXES, admin,
 };
 use rustfs_gateway_stream::{ByteStream, PayloadCaps, PayloadRead, PayloadStream, StreamError, TrailingHeaders};
-use rustfs_s3_types::{Body, s3_error};
+use rustfs_s3_types::{Body, EventName, s3_error};
 use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
+use rustfs_utils::logging::MaskedAccessKey;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
@@ -387,6 +396,51 @@ fn assemble_object_lambda_fallback(
         .register::<ListenBucketNotification, _>(host)
         .build()
         .map_err(GatewayAssemblyError::Service)
+}
+
+pub(super) fn audit_bucket_mutation(event: &RequestEvent<'_>) {
+    use rustfs_gateway_dialect_rustfs_admin::native::ops;
+    let (operation, template) = match event.operation {
+        Some(ops::patch_v5_buckets_by_bucket_quota::NAME) => {
+            ("UpdateBucketQuota", ops::patch_v5_buckets_by_bucket_quota::ROWS[0].template)
+        }
+        Some(ops::post_v5_buckets_by_bucket_quota_clear::NAME) => {
+            ("ClearBucketQuota", ops::post_v5_buckets_by_bucket_quota_clear::ROWS[0].template)
+        }
+        Some(ops::patch_v5_buckets_by_bucket_settings::NAME) => {
+            ("UpdateBucketSettings", ops::patch_v5_buckets_by_bucket_settings::ROWS[0].template)
+        }
+        Some(ops::post_v5_buckets_by_bucket_settings_clear::NAME) => {
+            ("ClearBucketSetting", ops::post_v5_buckets_by_bucket_settings_clear::ROWS[0].template)
+        }
+        _ => return,
+    };
+    if !is_audit_module_enabled() {
+        return;
+    }
+    let Some(identity) = event.identity else {
+        return;
+    };
+    let access_key = identity.access_key_id();
+    let success = (200..300).contains(&event.status);
+    let entry = || {
+        let api = ApiDetailsBuilder::new()
+            .name(operation)
+            .status(if success { "success" } else { "failure" })
+            .status_code(i32::from(event.status))
+            .build();
+        AuditEntryBuilder::new("1.0", EventName::AuditS3Operation, operation, api)
+            .request_id(event.request_id.as_str())
+            .req_path(template)
+            .access_key(MaskedAccessKey(access_key).to_string())
+            .build()
+    };
+    if (400..500).contains(&event.status) {
+        DenialAuditor::global().audit_if_admitted(false, Some(access_key), || (None, entry()));
+    } else {
+        let entry = entry();
+        spawn_delivery(async move { AuditLogger::log(entry).await });
+    }
 }
 
 /// Assembles the host over `router`, the admin router the legacy stack mounts.

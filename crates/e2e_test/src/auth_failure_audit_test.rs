@@ -28,7 +28,9 @@
 //!    structured `AuditEntry` records with `failureReason = "access_denied"`.
 //! 4. An invalid SigV4 signature returns HTTP 403 with `SignatureDoesNotMatch`.
 
-use crate::common::{RustFSTestEnvironment, admin_create_user, admin_request, init_logging, local_http_client};
+use crate::common::{
+    RustFSTestEnvironment, admin_create_user, admin_request, init_logging, local_http_client, signed_s3_request,
+};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
@@ -348,5 +350,142 @@ async fn auth_failure_audit_emits_records_for_s3_and_admin_access_denied() -> Te
     );
 
     env.stop_server();
+    Ok(())
+}
+
+#[tokio::test]
+async fn v5_quota_mutations_audit_correlated_responses_with_redacted_fields() -> TestResult {
+    init_logging();
+    let collector = AuditCollector::start().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let queue_dir = format!("{}/quota-audit-queue", env.temp_dir);
+    tokio::fs::create_dir_all(&queue_dir).await?;
+    env.start_rustfs_server_without_cleanup_with_env(&[
+        ("RUSTFS_AUDIT_ENABLE", "true"),
+        ("RUSTFS_AUDIT_WEBHOOK_ENABLE_QUOTA", "on"),
+        ("RUSTFS_AUDIT_WEBHOOK_ENDPOINT_QUOTA", collector.endpoint.as_str()),
+        ("RUSTFS_AUDIT_WEBHOOK_QUEUE_DIR_QUOTA", queue_dir.as_str()),
+        ("RUSTFS_OUTBOUND_ALLOW_ORIGINS", collector.origin.as_str()),
+        ("RUSTFS_ADMIN_LEGACY_ON_S3", "false"),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+    ])
+    .await?;
+    env.wait_for_server_ready().await?;
+
+    let bucket = "audit-quota-test-bucket";
+    env.create_s3_client().create_bucket().bucket(bucket).send().await?;
+    let management = env.management_url()?;
+    let limited_key = "quota-audit-limited";
+    let limited_secret = "quota-audit-limited-secret";
+    let (status, _) = admin_request(
+        &management,
+        Method::PUT,
+        &format!("/rustfs/admin/v3/add-user?accessKey={limited_key}"),
+        Some(serde_json::json!({"secretKey": limited_secret, "status": "enabled"}).to_string()),
+        &env.access_key,
+        &env.secret_key,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let resource = format!("{management}/rustfs/admin/v5/buckets/{bucket}/quota");
+    let config: Value = signed_s3_request(
+        Method::GET,
+        &format!("{resource}?view=CONFIG"),
+        None,
+        None,
+        &env.access_key,
+        &env.secret_key,
+    )
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    let limit = "9007199254740993";
+    let patch_body = serde_json::json!({
+        "name": format!("buckets/{bucket}/quota"),
+        "etag": config["etag"],
+        "limitBytes": limit,
+    })
+    .to_string();
+
+    let mut etag = config["etag"].clone();
+    for (method, suffix, operation, template, status) in [
+        (
+            Method::PATCH,
+            "?updateMask=limitBytes",
+            "UpdateBucketQuota",
+            "/rustfs/admin/v5/buckets/{+bucket}/quota",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Method::PATCH,
+            "?updateMask=limitBytes",
+            "UpdateBucketQuota",
+            "/rustfs/admin/v5/buckets/{+bucket}/quota",
+            StatusCode::OK,
+        ),
+        (
+            Method::PATCH,
+            "?updateMask=limitBytes",
+            "UpdateBucketQuota",
+            "/rustfs/admin/v5/buckets/{+bucket}/quota",
+            StatusCode::CONFLICT,
+        ),
+        (
+            Method::POST,
+            ":clear",
+            "ClearBucketQuota",
+            "/rustfs/admin/v5/buckets/{+bucket}/quota:clear",
+            StatusCode::OK,
+        ),
+    ] {
+        let body = if method == Method::PATCH {
+            patch_body.clone()
+        } else {
+            serde_json::json!({ "etag": etag }).to_string()
+        };
+        let (access_key, secret_key) = if status == StatusCode::FORBIDDEN {
+            (limited_key, limited_secret)
+        } else {
+            (env.access_key.as_str(), env.secret_key.as_str())
+        };
+        let response = signed_s3_request(
+            method,
+            &format!("{resource}{suffix}"),
+            Some(body),
+            Some("application/json"),
+            access_key,
+            secret_key,
+        )
+        .await?;
+        assert_eq!(response.status(), status, "{operation}");
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .ok_or("missing x-request-id")?
+            .to_str()?
+            .to_owned();
+        if operation == "UpdateBucketQuota" && status == StatusCode::OK {
+            let updated: Value = response.json().await?;
+            assert_eq!(updated["limitBytes"], limit);
+            assert_ne!(updated["etag"], etag);
+            etag = updated["etag"].clone();
+        }
+
+        let entry = collector
+            .wait_for_entry(operation, |entry| entry["requestID"] == request_id)
+            .await?;
+        assert_eq!(entry["api"]["name"], operation);
+        assert_eq!(entry["api"]["status_code"], status.as_u16());
+        assert_eq!(entry["api"]["status"], if status.is_success() { "success" } else { "failure" });
+        assert_eq!(entry["requestPath"], template);
+        let actor = entry["accessKey"].as_str().ok_or("missing masked access key")?;
+        assert!(actor.contains("***"));
+        let serialized = entry.to_string();
+        for private in [access_key, secret_key, bucket, limit, "updateMask"] {
+            assert!(!serialized.contains(private));
+        }
+    }
     Ok(())
 }

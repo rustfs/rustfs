@@ -69,9 +69,9 @@ use http::{Extensions, Request, Response};
 use rustfs_config::{MAX_SINGLE_PUT_OBJECT_SIZE, RUSTFS_REGION};
 use rustfs_gateway::{
     AssemblyError, Authorizer, BoxFuture, BucketName, BucketOwnerError, BucketOwnerSource, ClientAddr, ConnectionIntent,
-    DEFAULT_MAX_BUFFERED_BODY_BYTES, HandlerDeadlineClass, HandlerDeadlineConfig, Limits, MintedTraces, PlaintextCustomerKeyAck,
-    RegionSet, RequestBodyDeadlineConfig, ServiceBuilder, ServiceConfig, SigV4Authenticator, SseConfig, TransportSecurity,
-    connection_intent_of, max_framed_upload_bytes,
+    DEFAULT_MAX_BUFFERED_BODY_BYTES, HandlerDeadlineClass, HandlerDeadlineConfig, Limits, MintedTraces, Observer,
+    PlaintextCustomerKeyAck, RegionSet, RequestBodyDeadlineConfig, RequestEvent, ServiceBuilder, ServiceConfig,
+    SigV4Authenticator, SseConfig, TransportSecurity, connection_intent_of, max_framed_upload_bytes,
 };
 #[cfg(test)]
 use rustfs_gateway::{Decision, decide_with};
@@ -200,6 +200,15 @@ pub(crate) struct GatewayStack {
     control_plane: bool,
     /// Companion control-plane service without GET native admin routes, used for Object Lambda requests.
     object_lambda_fallback: Option<rustfs_gateway::S3Service>,
+}
+
+struct GatewayResponseAudit;
+
+impl Observer for GatewayResponseAudit {
+    fn on_response(&self, event: &RequestEvent<'_>) {
+        indeterminate_audit::IndeterminateAudit.on_response(event);
+        control_plane::audit_bucket_mutation(event);
+    }
 }
 
 impl GatewayStack {
@@ -357,7 +366,7 @@ impl GatewayStack {
             ))
             .authorizer(authorizer)
             .authz_audit(indeterminate_audit::IndeterminateAudit)
-            .observer(indeterminate_audit::IndeterminateAudit)
+            .observer(GatewayResponseAudit)
             .bucket_owner_source(ReportedOwner(owner().id.map(Arc::from)))
             // Both gates follow the deployment setting; transport facts remain per request.
             .sse_config(if require_tls() {
