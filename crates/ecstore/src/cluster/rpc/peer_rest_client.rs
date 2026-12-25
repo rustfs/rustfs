@@ -737,6 +737,15 @@ fn decode_mrf_lifecycle_reader_capability(expected_member: &str, result: &[u8]) 
     Ok((maximum_format_version, epoch))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerLiveEventsFilter {
+    pub bucket: String,
+    pub prefix: String,
+    pub suffix: String,
+    pub event_mask_lo: u64,
+    pub event_mask_hi: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct PeerLiveEventsBatch {
     pub events: Vec<u8>,
@@ -1759,6 +1768,7 @@ impl PeerRestClient {
         supports_reset_replay: bool,
         incarnation_id: String,
         head_only: bool,
+        filter: PeerLiveEventsFilter,
     ) -> BoxFuture<'_, Result<PeerLiveEventsBatch>> {
         Box::pin(async move {
             self.finalize_result(
@@ -1770,6 +1780,11 @@ impl PeerRestClient {
                         supports_reset_replay,
                         incarnation_id,
                         head_only,
+                        filter_bucket: filter.bucket,
+                        filter_prefix: filter.prefix,
+                        filter_suffix: filter.suffix,
+                        event_mask_lo: filter.event_mask_lo,
+                        event_mask_hi: filter.event_mask_hi,
                     });
 
                     let response = client.get_live_events(request).await?.into_inner();

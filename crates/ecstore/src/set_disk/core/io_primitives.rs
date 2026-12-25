@@ -4706,6 +4706,9 @@ pub(in crate::set_disk) struct RenameDataFenceOptions<'a> {
     scanner_publication_lease_tokens: Option<&'a HashMap<String, Uuid>>,
     scanner_publication_commit_scope: Option<crate::object_api::ScannerPublicationCommitScope>,
     namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
+    /// A fence the caller lends to every drive's rename. Each drive keeps it until
+    /// its own rename ends, even if the coordinator stops waiting for that drive.
+    lent_fence: Option<Arc<dyn Send + Sync>>,
     rollback_receipt: Option<RenameRollbackReceipt>,
     multipart_proof_authority: Option<crate::disk::multipart_source::ProofVerificationContext>,
     multipart_commit_owner: Option<Arc<MultipartLogicalGuards>>,
@@ -4724,6 +4727,7 @@ impl<'a> RenameDataFenceOptions<'a> {
             scanner_publication_lease_tokens,
             scanner_publication_commit_scope: None,
             namespace_commit_guard: None,
+            lent_fence: None,
             rollback_receipt: None,
             multipart_proof_authority: None,
             multipart_commit_owner: None,
@@ -4780,6 +4784,22 @@ impl<'a> RenameDataFenceOptions<'a> {
     ) -> Self {
         self.namespace_commit_guard = namespace_commit_guard;
         self
+    }
+
+    pub(in crate::set_disk) fn with_lent_fence(mut self, lent_fence: Option<Arc<dyn Send + Sync>>) -> Self {
+        self.lent_fence = lent_fence;
+        self
+    }
+}
+
+/// Everything one drive's rename must keep alive until it has ended.
+fn rename_slot_owner(
+    owner: Option<Arc<dyn Send + Sync>>,
+    lent_fence: Option<Arc<dyn Send + Sync>>,
+) -> Option<Arc<dyn Send + Sync>> {
+    match (owner, lent_fence) {
+        (Some(owner), Some(lent_fence)) => Some(Arc::new((owner, lent_fence))),
+        (owner, lent_fence) => owner.or(lent_fence),
     }
 }
 
@@ -5799,6 +5819,7 @@ impl SetDisks {
             scanner_publication_lease_tokens,
             scanner_publication_commit_scope,
             namespace_commit_guard,
+            lent_fence,
             rollback_receipt,
             multipart_proof_authority: _,
             multipart_commit_owner: _,
@@ -5846,7 +5867,10 @@ impl SetDisks {
                     file_infos: file_infos.clone(),
                     fence_tokens: fanout_fence_tokens,
                     paths: paths.clone(),
-                    namespace_owner: namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>),
+                    namespace_owner: rename_slot_owner(
+                        namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>),
+                        lent_fence,
+                    ),
                     publication_scope: scanner_publication_commit_scope,
                     write_quorum,
                     allow_batch,
@@ -6256,6 +6280,7 @@ impl SetDisks {
             scanner_publication_lease_tokens,
             scanner_publication_commit_scope,
             namespace_commit_guard,
+            lent_fence,
             rollback_receipt,
             multipart_proof_authority,
             multipart_commit_owner,
@@ -6312,9 +6337,12 @@ impl SetDisks {
         let multipart_commit_owner = logical_guards
             .as_ref()
             .map(|owner| Arc::new((namespace_commit_guard.clone(), owner.clone())) as Arc<dyn Send + Sync>);
-        let fanout_namespace_owner = multipart_commit_owner
-            .clone()
-            .or_else(|| namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>));
+        let fanout_namespace_owner = rename_slot_owner(
+            multipart_commit_owner
+                .clone()
+                .or_else(|| namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>)),
+            lent_fence,
+        );
         let fanout_namespace_commit_guard = namespace_commit_guard.clone();
         let is_meta_bucket = crate::bucket::utils::is_meta_bucketname(dst_bucket);
         let is_periodic_usage_snapshot = is_meta_bucket && Self::is_periodic_usage_snapshot_rename_target(dst_object);

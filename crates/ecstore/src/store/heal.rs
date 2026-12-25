@@ -199,6 +199,21 @@ pub(super) fn bucket_metadata_owner(object: &str) -> Option<&str> {
     .then_some(bucket)
 }
 
+/// The bucket whose deletion removes `object` along with its metadata prefix.
+///
+/// Wider than [`bucket_metadata_owner`]: every object below the prefix goes with
+/// the bucket, but only the canonical records carry its authority.
+fn bucket_metadata_prefix_owner<'a>(bucket: &str, object: &'a str) -> Option<&'a str> {
+    if bucket != RUSTFS_META_BUCKET {
+        return None;
+    }
+    let (owner, rest) = object
+        .strip_prefix(disk::BUCKET_META_PREFIX)?
+        .strip_prefix('/')?
+        .split_once('/')?;
+    (!rest.is_empty() && !super::utils::is_reserved_or_invalid_bucket(owner, false)).then_some(owner)
+}
+
 pub(crate) fn bucket_heal_scope_for_object(bucket: &str, object: &str) -> Option<Arc<BucketHealScope>> {
     let owner = if bucket == RUSTFS_META_BUCKET {
         bucket_metadata_owner(object)?
@@ -2149,21 +2164,59 @@ impl ECStore {
         );
         Box::pin(
             async move {
-                self.handle_heal_object_with_absence(
+                let mut absence = None;
+                let heal = self.handle_heal_object_with_absence(
                     bucket,
                     object,
                     version_id,
                     opts,
-                    &mut None,
+                    &mut absence,
                     crate::set_disk::AbsenceProofRequest {
                         retirement: None,
                         allow_unversioned: false,
                     },
-                )
-                .await
+                );
+                match bucket_metadata_prefix_owner(bucket, object) {
+                    Some(owner) if !opts.dry_run && !opts.no_lock => self.heal_bucket_metadata_object(owner, object, heal).await,
+                    _ => heal.await,
+                }
             }
             .instrument(span),
         )
+    }
+
+    /// Run `heal` for an object below `owner`'s metadata prefix while the bucket
+    /// cannot be deleted.
+    ///
+    /// Bucket deletion removes the prefix once, on every drive in parallel and
+    /// without object locks. A repair that reads the drives which still have the
+    /// object would restore it on the others, where nothing removes it again.
+    ///
+    /// Lock order: bucket lifecycle, then data movement, then object namespace.
+    async fn heal_bucket_metadata_object(
+        &self,
+        owner: &str,
+        object: &str,
+        heal: impl Future<Output = Result<(HealResultItem, Option<Error>)>> + Send,
+    ) -> Result<(HealResultItem, Option<Error>)> {
+        // Reacquiring the reader behind a queued writer would deadlock with the
+        // lifecycle lock this scope already holds.
+        if let Some(scope) = bucket_heal_scope(owner).filter(|scope| std::ptr::eq(scope.store.as_ref(), self)) {
+            scope.ensure_held()?;
+            return heal.await;
+        }
+        let guard = self.acquire_bucket_lifecycle_read_lock(owner).await?;
+        // Copies left by a deleted bucket must not spread. Any other outcome,
+        // such as too few drives answering, does not prove the bucket is gone.
+        if let Err(error) = self.get_bucket_info_from_sets(owner, &BucketOptions::default()).await
+            && crate::error::is_err_strict_volume_not_found(&error)
+        {
+            return Ok((
+                HealResultItem::default(),
+                Some(StorageError::ObjectNotFound(RUSTFS_META_BUCKET.to_owned(), object.to_owned())),
+            ));
+        }
+        super::bucket::await_bucket_namespace_operation(Some(&guard), owner, "bucket metadata heal", heal).await
     }
 
     pub fn heal_object_with_proof<'a>(
@@ -2185,6 +2238,23 @@ impl ECStore {
                 return self
                     .heal_object_at_incarnation(bucket, object, version_id, expected, opts)
                     .await;
+            }
+            if !opts.dry_run
+                && !opts.no_lock
+                && bucket_metadata_prefix_owner(bucket, object).is_some_and(|owner| bucket_heal_scope(owner).is_none())
+            {
+                // As in a bucket heal scope: dropping the caller must not release
+                // the lifecycle reader while the repair is still committing.
+                let store = self.clone();
+                let (bucket, object, version_id) = (bucket.to_owned(), object.to_owned(), version_id.to_owned());
+                let opts = *opts;
+                return tokio::spawn(with_optional_resource_unit(current_resource_unit(), async move {
+                    store
+                        .heal_object_with_absence_proof(&bucket, &object, &version_id, &opts, false)
+                        .await
+                }))
+                .await
+                .map_err(|error| Error::other_with_context("bucket metadata heal owner task failed", error))?;
             }
             self.heal_object_with_absence_proof(bucket, object, version_id, opts, false)
                 .await
@@ -4708,6 +4778,36 @@ mod tests {
         ] {
             assert_eq!(bucket_metadata_owner(path), None, "unexpected bucket authority for {path}");
         }
+    }
+
+    #[test]
+    fn every_object_below_a_bucket_metadata_prefix_goes_with_its_bucket() {
+        for file in [
+            ".metadata.bin",
+            ".bucket-incarnation",
+            ".usage-cache.bin",
+            ".usage-cache.bin.pages/id/page",
+        ] {
+            assert_eq!(
+                bucket_metadata_prefix_owner(RUSTFS_META_BUCKET, &format!("buckets/example/{file}")),
+                Some("example")
+            );
+        }
+        for path in [
+            "buckets/.usage-cache.bin",
+            "buckets/.usage-cache.bin.pages/id/page",
+            "buckets/.deleted-buckets/example/marker",
+            "buckets/.rustfs.sys/.usage-cache.bin",
+            "buckets/../.metadata.bin",
+            "buckets/example",
+            "buckets/example/",
+            "bucketsexample/file",
+            "bucket-retirements/example/id.json",
+            "config/iam/example/policy.json",
+        ] {
+            assert_eq!(bucket_metadata_prefix_owner(RUSTFS_META_BUCKET, path), None, "{path}");
+        }
+        assert_eq!(bucket_metadata_prefix_owner("example", "buckets/example/.metadata.bin"), None);
     }
 
     #[tokio::test]

@@ -5543,6 +5543,11 @@ mod tests {
             supports_reset_replay: true,
             incarnation_id: "incarnation-a".to_string(),
             head_only: true,
+            filter_bucket: "bucket".to_string(),
+            filter_prefix: "logs/".to_string(),
+            filter_suffix: ".json".to_string(),
+            event_mask_lo: 3,
+            event_mask_hi: 4,
         };
         let encoded = current.encode_to_vec();
         let legacy = GetLiveEventsRequestV1::decode(encoded.as_slice()).expect("v1 server should ignore new request fields");
@@ -5563,18 +5568,50 @@ mod tests {
         );
         assert!(decoded.incarnation_id.is_empty());
         assert!(!decoded.head_only);
+        assert!(decoded.filter_bucket.is_empty());
+        assert!(decoded.filter_prefix.is_empty());
+        assert!(decoded.filter_suffix.is_empty());
+        assert_eq!((decoded.event_mask_lo, decoded.event_mask_hi), (0, 0));
 
         // Lock the additive field numbers: supports_reset_replay = 3,
-        // incarnation_id = 4, head_only = 5.
+        // incarnation_id = 4, head_only = 5, filter fields = 6..=10.
         let new_only = proto_gen::node_service::GetLiveEventsRequest {
             after_sequence: 0,
             limit: 0,
             supports_reset_replay: true,
             incarnation_id: "id".to_string(),
             head_only: true,
+            filter_bucket: String::new(),
+            filter_prefix: String::new(),
+            filter_suffix: String::new(),
+            event_mask_lo: 0,
+            event_mask_hi: 0,
         }
         .encode_to_vec();
         assert_eq!(new_only, vec![0x18, 0x01, 0x22, 0x02, b'i', b'd', 0x28, 0x01]);
+    }
+
+    #[test]
+    fn get_live_events_filter_fields_remain_rolling_upgrade_compatible() {
+        let request = proto_gen::node_service::GetLiveEventsRequest {
+            after_sequence: 0,
+            limit: 0,
+            supports_reset_replay: false,
+            incarnation_id: String::new(),
+            head_only: false,
+            filter_bucket: "b".to_string(),
+            filter_prefix: "p".to_string(),
+            filter_suffix: "s".to_string(),
+            event_mask_lo: 1,
+            event_mask_hi: 2,
+        };
+        let encoded = request.encode_to_vec();
+        assert_eq!(
+            encoded,
+            vec![0x32, 0x01, b'b', 0x3a, 0x01, b'p', 0x42, 0x01, b's', 0x48, 0x01, 0x50, 0x02]
+        );
+        let legacy = GetLiveEventsRequestV1::decode(encoded.as_slice()).expect("v1 server should ignore filter fields");
+        assert_eq!((legacy.after_sequence, legacy.limit), (0, 0));
     }
 
     #[test]

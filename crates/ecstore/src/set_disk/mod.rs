@@ -6495,6 +6495,24 @@ impl SetDisks {
         crate::bucket::retirement::is_retired(store, bucket, incarnation).await
     }
 
+    /// Exclude deletion of `bucket` while this set writes below its metadata
+    /// prefix; see [`ECStore::acquire_bucket_metadata_write_fence`].
+    ///
+    /// # Errors
+    /// Returns an error when the instance owner is unavailable, and
+    /// `BucketNotFound` once the expected generation is gone.
+    pub async fn acquire_bucket_metadata_write_fence(
+        &self,
+        bucket: &str,
+        expected: Option<Uuid>,
+    ) -> Result<crate::store::BucketIncarnationFenceGuard> {
+        let store = metadata_sys::object_store_in(&self.ctx).await?;
+        if !Arc::ptr_eq(&store.ctx, &self.ctx) {
+            return Err(Error::other("bucket metadata fence belongs to another instance"));
+        }
+        store.acquire_bucket_metadata_write_fence(bucket, expected).await
+    }
+
     /// Shared durable movement generation used for display-only scan samples.
     pub async fn scanner_durable_data_movement_generation(&self) -> Option<u64> {
         let owner = runtime_sources::object_store_handle().filter(|owner| Arc::ptr_eq(&owner.ctx, &self.ctx))?;

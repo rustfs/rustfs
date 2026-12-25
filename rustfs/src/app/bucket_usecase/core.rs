@@ -94,15 +94,34 @@ impl DefaultBucketUsecase {
     /// `BucketAlreadyOwnedByYou` for an existing bucket outside the default region;
     /// `InternalError` when the access phase installed no `ReqInfo` or the store is not
     /// initialized; otherwise the admission refusal or the storage error of the creation.
+    pub async fn execute_create_bucket(
+        &self,
+        envelope: RequestEnvelope,
+        input: gateway_dto::CreateBucketInput,
+    ) -> rustfs_s3_types::S3Result<gateway_dto::CreateBucketOutput> {
+        self.execute_create_bucket_with_mode(envelope, input, false).await
+    }
+
+    /// Creates `input.bucket` only when it does not already exist, rejecting an existing or
+    /// competing bucket with `BucketAlreadyExists`.
+    pub async fn execute_create_bucket_if_absent(
+        &self,
+        envelope: RequestEnvelope,
+        input: gateway_dto::CreateBucketInput,
+    ) -> rustfs_s3_types::S3Result<gateway_dto::CreateBucketOutput> {
+        self.execute_create_bucket_with_mode(envelope, input, true).await
+    }
+
     #[instrument(
         level = "debug",
         skip(self, envelope, input),
         fields(start_time=?time::OffsetDateTime::now_utc())
     )]
-    pub async fn execute_create_bucket(
+    async fn execute_create_bucket_with_mode(
         &self,
         envelope: RequestEnvelope,
         input: gateway_dto::CreateBucketInput,
+        create_only: bool,
     ) -> rustfs_s3_types::S3Result<gateway_dto::CreateBucketOutput> {
         async move {
             rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::CreateBucket);
@@ -139,8 +158,10 @@ impl DefaultBucketUsecase {
             }
 
             // An existing bucket needs no mutation. Answer before the mutation queue and the
-            // bucket's exclusive locks, which wait for every in-flight object write.
-            if envelope.req_info().is_some()
+            // bucket's exclusive locks, which wait for every in-flight object write. Create-only
+            // callers skip this shortcut so the storage mutation decides existence atomically.
+            if !create_only
+                && envelope.req_info().is_some()
                 && let Some(store) = self.object_store()
                 && store
                     .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
@@ -155,7 +176,9 @@ impl DefaultBucketUsecase {
             }
             let usecase = self.clone();
             await_bucket_usecase_on_fresh_task("bucket creation", move |mutation_permit| async move {
-                Ok(usecase.execute_create_bucket_inner(envelope, input, mutation_permit).await)
+                Ok(usecase
+                    .execute_create_bucket_inner(envelope, input, mutation_permit, create_only)
+                    .await)
             })
             .await?
         }
@@ -168,6 +191,7 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         input: gateway_dto::CreateBucketInput,
         mutation_permit: OwnedSemaphorePermit,
+        create_only: bool,
     ) -> rustfs_s3_types::S3Result<gateway_dto::CreateBucketOutput> {
         async move {
             let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::BucketCreated, S3Operation::CreateBucket);
@@ -197,6 +221,7 @@ impl DefaultBucketUsecase {
                         &operation_bucket,
                         &MakeBucketOptions {
                             force_create: false,
+                            create_only,
                             lock_enabled,
                             ..Default::default()
                         },
@@ -241,6 +266,9 @@ impl DefaultBucketUsecase {
                         self.context.clone(),
                     )
                     .await;
+                }
+                Err(StorageError::BucketExists(_)) if create_only => {
+                    return Err(rustfs_s3_types::s3_error!(BucketAlreadyExists, "bucket already exists"));
                 }
                 Err(StorageError::BucketExists(_)) => {
                     let result = self.create_bucket_exists_result();
