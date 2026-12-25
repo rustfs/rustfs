@@ -162,7 +162,7 @@ DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 ./scripts/s3-tests/run.s
 - `S3TESTS_CONF_TEMPLATE`: Path to s3tests config template (default: `.github/s3tests/s3tests.conf`)
   - Relative to project root
   - Uses `envsubst` to substitute variables (e.g., `${S3_HOST}`)
-  - The runner sets `RUSTFS_SSE_C_REQUIRE_TLS=false` for spawned plaintext fixtures only when this template explicitly disables `is_secure` and, in binary/build modes, `RUSTFS_TLS_PATH` is unset; an explicit `RUSTFS_SSE_C_REQUIRE_TLS` always wins
+  - The runner sets `RUSTFS_SSE_C_REQUIRE_TLS=false` for spawned plaintext fixtures only when this template explicitly disables `is_secure` and, in binary/build modes, `RUSTFS_TLS_PATH` is unset or whitespace-only; an explicit `RUSTFS_SSE_C_REQUIRE_TLS` always wins
 - `S3TESTS_CONF`: Path to generated s3tests config (default: `s3tests.conf`)
   - Relative to project root
   - This file is generated from the template before running tests

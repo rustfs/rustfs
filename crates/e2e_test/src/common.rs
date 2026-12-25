@@ -918,7 +918,9 @@ impl RustFSTestEnvironment {
         info!("Starting RustFS server with args: {:?}", args);
 
         let mut command = Command::new(binary_path);
-        if let Some(require_tls) = fixture_ssec_require_tls(&self.url) {
+        if let Some(require_tls) = fixture_ssec_require_tls(&self.url)
+            && std::env::var_os("RUSTFS_SSE_C_REQUIRE_TLS").is_none()
+        {
             command.env("RUSTFS_SSE_C_REQUIRE_TLS", require_tls);
         }
         command.env("RUST_LOG", "rustfs=info,rustfs_notify=debug");
@@ -1939,7 +1941,9 @@ impl RustFSTestClusterEnvironment {
         info!("Starting cluster node {} on {} with {}", node_idx, node.address, binary_path.display());
 
         let mut command = Command::new(binary_path);
-        if let Some(require_tls) = fixture_ssec_require_tls(&node.url) {
+        if let Some(require_tls) = fixture_ssec_require_tls(&node.url)
+            && std::env::var_os("RUSTFS_SSE_C_REQUIRE_TLS").is_none()
+        {
             command.env("RUSTFS_SSE_C_REQUIRE_TLS", require_tls);
         }
         command
