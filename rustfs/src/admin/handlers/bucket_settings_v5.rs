@@ -36,7 +36,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, sync::Arc, time::Duration};
 use url::form_urlencoded;
 
 pub(crate) struct GetBucketSettingsV5Handler;
@@ -302,6 +302,7 @@ pub(super) fn without_nulls(mut value: Value) -> Value {
 
 const UNAVAILABLE: &str = "UNAVAILABLE";
 const UNSUPPORTED: &str = "UNSUPPORTED";
+const QUOTA_PROJECTION_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 fn encryption(bytes: &[u8]) -> Result<Value, &'static str> {
     let config = parse_bucket_encryption(bytes).map_err(|_| UNAVAILABLE)?;
@@ -478,7 +479,10 @@ impl Operation for GetBucketSettingsV5Handler {
             granted = true;
             let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
             let projection = if name == "quota" {
-                quota_section(&snapshot, bucket).await
+                // Quota samples can wait on storage after the settings snapshot is available.
+                tokio::time::timeout(QUOTA_PROJECTION_TIMEOUT, quota_section(&snapshot, bucket))
+                    .await
+                    .unwrap_or(Err(UNAVAILABLE))
             } else {
                 config_section(&snapshot, row, name)
             };
@@ -828,6 +832,92 @@ async fn mutate_bucket_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_projection_timeout_preserves_other_settings() {
+        crate::app::gating_test_env::run_large_stack_test("bucket-settings-quota-timeout", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
+            use crate::admin::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use crate::storage::storage_api::contract::namespace::NamespaceLocking as _;
+            use crate::storage::storage_api::ecstore_disk::{BUCKET_META_PREFIX, RUSTFS_META_BUCKET};
+            use http::Method;
+            use rustfs_iam::store::Store as _;
+
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            let bucket = "quota-projection-timeout";
+            store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+            BucketSettingsSnapshot::read(Arc::clone(&store), bucket)
+                .await
+                .unwrap()
+                .replace_versioning_status("Enabled")
+                .await
+                .unwrap();
+
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .unwrap();
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.unwrap();
+            let context = Arc::new(AppContext::with_default_interfaces(
+                Arc::clone(&store),
+                iam,
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
+            ));
+            let access_key = "settings-test-root";
+            let secret_key = "settings-test-secret";
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: access_key.to_owned(),
+                secret_key: secret_key.to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(context));
+
+            let mut routes = matchit::Router::new();
+            routes.insert("/rustfs/admin/v5/buckets/{bucket}/settings", ()).unwrap();
+            let path = format!("/rustfs/admin/v5/buckets/{bucket}/settings");
+            let read_settings = || async {
+                let request = TestRequest::new(Method::GET, format!("{path}?sections=quota&sections=versioning&sections=tags"))
+                    .extension(Arc::clone(&slot))
+                    .credentials(access_key, secret_key, None)
+                    .console_enabled(true)
+                    .build();
+                let (status, _, mut body) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    GetBucketSettingsV5Handler.call(request, routes.at(&path).unwrap().params),
+                )
+                .await
+                .expect("settings request should complete")
+                .unwrap()
+                .into_parts();
+                assert_eq!(status, StatusCode::OK);
+                serde_json::from_slice::<Value>(&body.store_all_limited(4096).await.unwrap()).unwrap()
+            };
+
+            // Block the real quota usage reader while leaving bucket metadata readable.
+            let usage_object = format!("{BUCKET_META_PREFIX}/{}", rustfs_data_usage::DATA_USAGE_OBJECT_NAME);
+            let usage_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &usage_object).await.unwrap();
+            let mut writer = usage_lock.get_write_lock(Duration::from_secs(1)).await.unwrap();
+            let partial = read_settings().await;
+            assert_eq!(partial["sections"]["quota"], json!({"state": "UNAVAILABLE"}));
+            assert!(partial.get("quota").is_none());
+            assert_eq!(partial["versioning"], "ENABLED");
+            assert!(partial["sections"]["versioning"]["etag"].is_string());
+            assert_eq!(partial["sections"]["tags"]["state"], "NOT_CONFIGURED");
+            assert!(partial.get("tags").is_none());
+            assert!(writer.release());
+
+            let recovered = read_settings().await;
+            assert_eq!(recovered["sections"]["quota"]["state"], "AVAILABLE");
+            assert_eq!(recovered["quota"]["mode"], "UNLIMITED");
+            assert_eq!(recovered["sections"]["versioning"], partial["sections"]["versioning"]);
+        });
+    }
 
     proptest::proptest! {
         #[test]
