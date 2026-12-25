@@ -33,16 +33,16 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 use storage_api::owner::{
     ECSTORE_BUCKET_META_PREFIX, ECSTORE_RUSTFS_META_BUCKET, ECSTORE_STORAGE_FORMAT_FILE, ECSTORE_STORAGECLASS_RRS,
-    ECSTORE_STORAGECLASS_STANDARD, ECSTORE_TRANSITION_COMPLETE, EcstoreBucketTargetSys, EcstoreBucketVersioningSys, EcstoreDisk,
-    EcstoreDiskAPI, EcstoreDiskBytes, EcstoreDiskError, EcstoreDiskInfo, EcstoreDiskInfoOptions, EcstoreDiskLocation,
-    EcstoreDiskResult, EcstoreErrorType, EcstoreEvaluator, EcstoreEvent, EcstoreLcEventSrc, EcstoreLifecycle,
-    EcstoreListPathRawOptions, EcstoreNsScannerOpenRequest, EcstoreObjectOpts, EcstoreReplicationConfigurationExt,
-    EcstoreReplicationScannerBridge, EcstoreResultType, EcstoreScanGuard, EcstoreSetDisks, EcstoreStorageError, EcstoreStore,
-    EcstoreVersioningApi, HTTPPreconditions, HTTPRangeSpec, ObjectIO, ObjectOperations, ObjectToDelete,
-    ScannerPublicationCommitScope, ScannerReplicationHealObject, ScannerReplicationHealResult, ScannerReplicationQueueAdmission,
-    ecstore_apply_expiry_rule, ecstore_apply_transition_rule_with_incarnation, ecstore_expiry_state_handle,
-    ecstore_get_global_tier_config_mgr, ecstore_get_lifecycle_config, ecstore_get_object_lock_config,
-    ecstore_get_replication_config, ecstore_invalidate_admin_data_usage_snapshot_cache,
+    ECSTORE_STORAGECLASS_STANDARD, ECSTORE_TRANSITION_COMPLETE, EcstoreBucketIncarnationFenceGuard, EcstoreBucketTargetSys,
+    EcstoreBucketVersioningSys, EcstoreDisk, EcstoreDiskAPI, EcstoreDiskBytes, EcstoreDiskError, EcstoreDiskInfo,
+    EcstoreDiskInfoOptions, EcstoreDiskLocation, EcstoreDiskResult, EcstoreErrorType, EcstoreEvaluator, EcstoreEvent,
+    EcstoreLcEventSrc, EcstoreLifecycle, EcstoreListPathRawOptions, EcstoreNsScannerOpenRequest, EcstoreObjectOpts,
+    EcstoreReplicationConfigurationExt, EcstoreReplicationScannerBridge, EcstoreResultType, EcstoreScanGuard, EcstoreSetDisks,
+    EcstoreStorageError, EcstoreStore, EcstoreVersioningApi, HTTPPreconditions, HTTPRangeSpec, ObjectIO, ObjectOperations,
+    ObjectToDelete, ScannerPublicationCommitScope, ScannerReplicationHealObject, ScannerReplicationHealResult,
+    ScannerReplicationQueueAdmission, ecstore_apply_expiry_rule, ecstore_apply_transition_rule_with_incarnation,
+    ecstore_expiry_state_handle, ecstore_get_global_tier_config_mgr, ecstore_get_lifecycle_config,
+    ecstore_get_object_lock_config, ecstore_get_replication_config, ecstore_invalidate_admin_data_usage_snapshot_cache,
     ecstore_invalidate_data_usage_snapshot_cache, ecstore_is_erasure, ecstore_is_reserved_or_invalid_bucket,
     ecstore_lifecycle_version_delete_target, ecstore_list_path_raw, ecstore_object_opts_from_object_info,
     ecstore_path2_bucket_object, ecstore_path2_bucket_object_with_base_path, ecstore_read_config,
@@ -317,6 +317,7 @@ pub(crate) type ECStore = EcstoreStore;
 pub(crate) type EcstoreError = EcstoreErrorType;
 pub(crate) type EcstoreResult<T> = EcstoreResultType<T>;
 pub(crate) type ListPathRawOptions = EcstoreListPathRawOptions;
+pub(crate) type BucketIncarnationFenceGuard = EcstoreBucketIncarnationFenceGuard;
 pub(crate) type BucketTargetSys = EcstoreBucketTargetSys;
 pub(crate) type BucketVersioningSys = EcstoreBucketVersioningSys;
 pub(crate) type DiskInfo = EcstoreDiskInfo;
@@ -992,7 +993,6 @@ pub(crate) async fn save_config_shared_with_preconditions_and_lease_fence_and_sc
 where
     S: ScannerObjectIO,
 {
-    let mut reader = ScannerPutObjReader::from_prehashed_bytes(data, sha256hex)?;
     let mut user_defined = HashMap::new();
     if let Some(fence) = scanner_publication_lease_fence {
         user_defined.insert(
@@ -1007,7 +1007,46 @@ where
         user_defined,
         ..Default::default()
     };
-    let write = api.put_object(RUSTFS_META_BUCKET, file, &mut reader, &opts);
+    put_shared_config(api, file, data, sha256hex, &opts).await
+}
+
+/// Write one object below a bucket's metadata prefix. `bucket_fence` keeps the
+/// bucket from being deleted until the commit has finished, even when this
+/// future is dropped first.
+pub(crate) async fn save_bucket_metadata_with_preconditions<S>(
+    api: Arc<S>,
+    file: &str,
+    data: Bytes,
+    sha256hex: Option<String>,
+    preconditions: HTTPPreconditions,
+    bucket_fence: Option<Arc<BucketIncarnationFenceGuard>>,
+) -> EcstoreResult<ScannerObjectInfo>
+where
+    S: ScannerObjectIO,
+{
+    let mut opts = ScannerObjectOptions {
+        max_parity: true,
+        http_preconditions: Some(preconditions),
+        ..Default::default()
+    };
+    if let Some(bucket_fence) = bucket_fence {
+        bucket_fence.attach_owner_to_object_options(&mut opts);
+    }
+    put_shared_config(api, file, data, sha256hex, &opts).await
+}
+
+async fn put_shared_config<S>(
+    api: Arc<S>,
+    file: &str,
+    data: Bytes,
+    sha256hex: Option<String>,
+    opts: &ScannerObjectOptions,
+) -> EcstoreResult<ScannerObjectInfo>
+where
+    S: ScannerObjectIO,
+{
+    let mut reader = ScannerPutObjReader::from_prehashed_bytes(data, sha256hex)?;
+    let write = api.put_object(RUSTFS_META_BUCKET, file, &mut reader, opts);
     #[cfg(feature = "diagnostic-read-version-caller")]
     let write = crate::storage_api::ecstore_diagnostic::with_read_version_entry(
         crate::storage_api::ecstore_diagnostic::ReadVersionEntrySource::ScannerConfigWrite,
@@ -1085,6 +1124,20 @@ pub trait ScannerConfigObjectDelete: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Exclude deletion of `bucket` for one short write below its metadata
+    /// prefix, failing with `BucketNotFound` once `incarnation` is gone.
+    /// Implementations without buckets have no deletion to exclude.
+    ///
+    /// Lock order: acquire this before the publication admission. Bucket
+    /// deletion holds the lifecycle lock when it takes the movement gate.
+    async fn bucket_metadata_write_fence(
+        &self,
+        _bucket: &str,
+        _incarnation: Option<Uuid>,
+    ) -> EcstoreResult<Option<Arc<BucketIncarnationFenceGuard>>> {
+        Ok(None)
+    }
+
     /// Acquire a storage-owned scope for a fenced scanner metadata mutation.
     /// Implementations without a storage movement owner fail closed.
     async fn scanner_data_usage_publication_commit_scope(
@@ -1157,6 +1210,15 @@ impl ScannerConfigObjectDelete for ECStore {
         Some(ScannerDataUsagePublicationAdmission::fenced(read_guard, epoch))
     }
 
+    async fn bucket_metadata_write_fence(
+        &self,
+        bucket: &str,
+        incarnation: Option<Uuid>,
+    ) -> EcstoreResult<Option<Arc<BucketIncarnationFenceGuard>>> {
+        let fence = ECStore::acquire_bucket_metadata_write_fence(self, bucket, incarnation).await?;
+        Ok(Some(Arc::new(fence)))
+    }
+
     async fn scanner_data_usage_publication_commit_scope(
         &self,
         expected_movement_epoch: u64,
@@ -1202,6 +1264,15 @@ impl ScannerConfigObjectDelete for SetDisks {
     async fn scanner_data_usage_publication_admission(&self) -> Option<ScannerDataUsagePublicationAdmission> {
         let (read_guard, epoch) = SetDisks::scanner_data_usage_publication_admission_guard(self).await?;
         Some(ScannerDataUsagePublicationAdmission::fenced(read_guard, epoch))
+    }
+
+    async fn bucket_metadata_write_fence(
+        &self,
+        bucket: &str,
+        incarnation: Option<Uuid>,
+    ) -> EcstoreResult<Option<Arc<BucketIncarnationFenceGuard>>> {
+        let fence = SetDisks::acquire_bucket_metadata_write_fence(self, bucket, incarnation).await?;
+        Ok(Some(Arc::new(fence)))
     }
 
     async fn scanner_data_usage_publication_commit_scope(
