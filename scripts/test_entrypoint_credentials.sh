@@ -30,6 +30,14 @@ assert_lacks() {
   fi
 }
 
+assert_contains_fixed() {
+  if ! grep -Fq -- "$2" "$1"; then
+    echo "Expected ${1##*/} to contain: $2" >&2
+    cat "$1" >&2
+    exit 1
+  fi
+}
+
 # Every image that ships the entrypoint must not bake root credentials into
 # its ENV — with hard-fail enforcement gone, this guard is the remaining
 # teeth of the "no built-in default credentials" policy.
@@ -51,7 +59,25 @@ compose_file="$ROOT_DIR/docker-compose.decommission.yml"
 assert_contains "$compose_file" "rustfs-decommission-init:"
 assert_contains "$compose_file" 'user: "0:0"'
 assert_contains "$compose_file" "condition: service_completed_successfully"
-assert_contains "$compose_file" "chown \"\${RUSTFS_HOST_UID:-10001}:\${RUSTFS_HOST_GID:-10001}\" /data /logs"
+assert_contains_fixed "$compose_file" "RUSTFS_HOST_UID: \"\${RUSTFS_HOST_UID:-10001}\""
+assert_contains_fixed "$compose_file" "RUSTFS_HOST_GID: \"\${RUSTFS_HOST_GID:-10001}\""
+assert_contains_fixed "$compose_file" "uid=\"\$\${RUSTFS_HOST_UID:-10001}\""
+assert_contains_fixed "$compose_file" "gid=\"\$\${RUSTFS_HOST_GID:-10001}\""
+assert_contains_fixed "$compose_file" "RUSTFS_HOST_UID must be a non-negative integer"
+assert_contains_fixed "$compose_file" "RUSTFS_HOST_GID must be a non-negative integer"
+assert_contains_fixed "$compose_file" "chown -Rh -- \"\$\$uid:\$\$gid\" /data /logs"
+
+source_dockerfile="$ROOT_DIR/Dockerfile.source"
+for dir in 0 1 2 3; do
+  assert_contains_fixed "$source_dockerfile" "/data/rustfs$dir"
+done
+observability_compose="$ROOT_DIR/.docker/compose/docker-compose.observability.yaml"
+assert_lacks "$observability_compose" '/root/data'
+assert_contains_fixed "$observability_compose" '/data/target/volume/test{1...4}'
+
+recovery_script="$ROOT_DIR/scripts/test/decommission_tier_lifecycle_recovery.sh"
+assert_contains_fixed "$recovery_script" "RUSTFS_HOST_UID=\"\${RUSTFS_HOST_UID:-\$(id -u)}\""
+assert_contains_fixed "$recovery_script" "RUSTFS_HOST_GID=\"\${RUSTFS_HOST_GID:-\$(id -g)}\""
 
 if [ "$(jq -c . "$ROOT_DIR/bootstrap/buckets.json")" != "[]" ]; then
   echo "The bundled default buckets.json must be an empty array" >&2

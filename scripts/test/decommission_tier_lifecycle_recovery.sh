@@ -93,6 +93,8 @@ validate_numeric_env() {
 }
 
 compose() {
+    RUSTFS_HOST_UID="${RUSTFS_HOST_UID:-$(id -u)}" \
+    RUSTFS_HOST_GID="${RUSTFS_HOST_GID:-$(id -g)}" \
     docker compose -f "$COMPOSE_FILE" "$@"
 }
 

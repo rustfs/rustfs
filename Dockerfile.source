@@ -277,7 +277,7 @@ WORKDIR /app
 
 # Prepare data/log directories with sane defaults
 RUN set -eux; \
-    mkdir -p /data/.rustfs/events /data/.rustfs/audit /logs /opt/rustfs; \
+    mkdir -p /data/.rustfs/events /data/.rustfs/audit /data/rustfs0 /data/rustfs1 /data/rustfs2 /data/rustfs3 /logs /opt/rustfs; \
     ln -s /data/.rustfs/events /opt/rustfs/events; \
     ln -s /data/.rustfs/audit /opt/rustfs/audit; \
     chown -R rustfs:rustfs /data /logs /app; \
