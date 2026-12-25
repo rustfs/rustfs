@@ -5,8 +5,8 @@ use super::*;
 use crate::set_disk::SetDisks;
 use futures::{StreamExt, stream::BoxStream};
 use rustfs_data_usage::{
-    BUCKET_SCAN_PROGRESS_MAX_BYTES, BucketScanProgress, BucketScanProgressSource, aggregate_bucket_scan_progress,
-    bucket_scan_progress_path,
+    BUCKET_SCAN_PROGRESS_MAX_BYTES, BucketScanProgress, BucketScanProgressSource, BucketScanWindow,
+    aggregate_bucket_scan_progress, bucket_scan_progress_path,
 };
 use sha2::{Digest, Sha256};
 
@@ -40,7 +40,9 @@ pub async fn load_bucket_scan_progress_for_admin(
     buckets: &[String],
     baseline: &DataUsageInfo,
 ) -> HashMap<String, BucketScanProgress> {
-    load_admin_progress(store, buckets, baseline, false).await.unwrap_or_default()
+    load_admin_progress(store, buckets, baseline, false, None)
+        .await
+        .unwrap_or_default()
 }
 
 /// Same bounded admin read, but distinguishes a complete snapshot from a
@@ -49,8 +51,9 @@ pub async fn load_bucket_scan_progress_for_admin_checked(
     store: Arc<ECStore>,
     buckets: &[String],
     baseline: &DataUsageInfo,
+    window: Option<BucketScanWindow>,
 ) -> Option<HashMap<String, BucketScanProgress>> {
-    load_admin_progress(store, buckets, baseline, true).await
+    load_admin_progress(store, buckets, baseline, true, window).await
 }
 
 async fn load_admin_progress(
@@ -58,12 +61,13 @@ async fn load_admin_progress(
     buckets: &[String],
     baseline: &DataUsageInfo,
     require_complete: bool,
+    window: Option<BucketScanWindow>,
 ) -> Option<HashMap<String, BucketScanProgress>> {
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     let read_deadline = deadline - ADMIN_USAGE_INCARNATION_TIMEOUT / 4;
     tokio::time::timeout_at(
         deadline,
-        load_progress(store, buckets, baseline, read_deadline, false, None, require_complete),
+        load_progress(store, buckets, baseline, read_deadline, None, require_complete, window),
     )
     .await
     .ok()
@@ -80,7 +84,7 @@ pub(super) async fn load_initial_bucket_scan_progress(
     let read_deadline = deadline - ADMIN_USAGE_INCARNATION_TIMEOUT / 4;
     tokio::time::timeout_at(
         deadline,
-        load_progress(store, buckets, baseline, read_deadline, true, Some(known_incarnations), false),
+        load_progress(store, buckets, baseline, read_deadline, Some(known_incarnations), false, None),
     )
     .await
     .ok()
@@ -198,9 +202,9 @@ async fn load_progress(
     buckets: &[String],
     baseline: &DataUsageInfo,
     read_deadline: tokio::time::Instant,
-    initial_only: bool,
     known_incarnations: Option<&HashMap<String, String>>,
     require_complete: bool,
+    window: Option<BucketScanWindow>,
 ) -> Option<HashMap<String, BucketScanProgress>> {
     let epoch = store.scanner_data_usage_publication_epoch().await?;
     let movement_generation = store.scanner_durable_data_movement_generation().await?;
@@ -218,7 +222,7 @@ async fn load_progress(
     }
     // Emit each validated source immediately. A bucket waiting for another
     // source must not hide its healthy sample behind a whole-bucket future.
-    let initial_baseline = initial_only.then_some(baseline);
+    let initial_baseline = known_incarnations.map(|_| baseline);
     let work = futures::stream::iter(buckets.iter().cloned())
         .map(|bucket| {
             let known_incarnation = known_incarnations
@@ -235,7 +239,12 @@ async fn load_progress(
         })
         .buffer_unordered(4)
         .flatten_unordered(4);
-    let (samples, complete) = collect_progress_until(read_deadline, work).await;
+    let (mut samples, complete) = collect_progress_until(read_deadline, work).await;
+    // Filter each set before aggregating. An unvisited set from a previous
+    // sweep must neither hide the active set nor contribute old object counts.
+    if let Some(window) = window {
+        samples.retain(|(_, sample)| window.contains(sample.scanner_epoch, sample.scanner_cycle, sample.updated_at));
+    }
     let progress = project_progress_if_complete(samples, complete, require_complete, &expected, baseline)?;
     if store.scanner_data_usage_publication_epoch().await != Some(epoch)
         || store.scanner_durable_data_movement_generation().await != Some(movement_generation)

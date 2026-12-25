@@ -246,6 +246,7 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             iam_bootstrap = ?iam_bootstrap,
             "RustFS server ready"
         );
+        rustfs_scanner::runtime_config::record_scanner_env_managed_config();
         let ready_result = publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await;
         #[cfg(feature = "swift")]
         if ready_result.is_err()
@@ -422,6 +423,7 @@ pub(crate) async fn publish_embedded_startup_ready(
     iam_bootstrap: IamBootstrapDisposition,
     readiness: &GlobalReadiness,
 ) -> Result<()> {
+    rustfs_scanner::runtime_config::record_scanner_env_managed_config();
     publish_ready_for_iam_bootstrap(iam_bootstrap, readiness, None).await?;
     startup_runtime_sources::publish_init_time_now().await;
     Ok(())

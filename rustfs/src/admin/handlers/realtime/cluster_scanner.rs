@@ -66,6 +66,8 @@ pub(crate) struct Summary {
     pub(crate) checkpoint: Option<ScannerCheckpointSample>,
     #[serde(skip)]
     pub(crate) env_managed_config: Vec<String>,
+    #[serde(skip)]
+    pub(crate) config_coverage_complete: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -156,7 +158,7 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
         .flatten();
     let mut env_managed_config: Vec<String> = samples
         .iter()
-        .flat_map(|(_, node)| node.env_managed_config.iter().cloned())
+        .flat_map(|(_, node)| node.env_managed_config.iter().flatten().cloned())
         .collect();
     env_managed_config.sort_unstable();
     env_managed_config.dedup();
@@ -171,6 +173,7 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
         last_success_at: durable.and_then(|record| record.last_success_at),
         checkpoint,
         env_managed_config,
+        config_coverage_complete: covered && samples.iter().all(|(_, node)| node.env_managed_config.is_some()),
     }
 }
 
@@ -435,15 +438,24 @@ mod tests {
     #[test]
     fn cluster_scanner_unions_environment_managed_config_from_responded_nodes() {
         let leader_sample = ScannerNodeSample {
-            env_managed_config: vec!["speed".into(), "delay".into()],
+            env_managed_config: Some(vec!["speed".into(), "delay".into()]),
             ..leader(40)
         };
         let follower = ScannerNodeSample {
-            env_managed_config: vec!["walkers_per_disk".into(), "speed".into()],
+            env_managed_config: Some(vec!["walkers_per_disk".into(), "speed".into()]),
             ..Default::default()
         };
         let status = with_fence(2, &[node("leader", leader_sample), node("follower", follower)]);
         assert_eq!(status.env_managed_config, ["delay", "speed", "walkers_per_disk"]);
+        assert!(status.config_coverage_complete);
+        assert!(!summarize(0, &[], None).config_coverage_complete);
+        assert!(!summarize(1, &[("old".into(), ScannerNodeSample::default())], None).config_coverage_complete);
+        let ready = ScannerNodeSample {
+            env_managed_config: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(!summarize(2, &[("a".into(), ready.clone())], None).config_coverage_complete);
+        assert!(summarize(1, &[("a".into(), ready)], None).config_coverage_complete);
         let json = serde_json::to_value(&status).expect("summary json");
         assert!(json.get("env_managed_config").is_none());
     }

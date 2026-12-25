@@ -1027,10 +1027,13 @@ pub(crate) mod data_usage {
         store: Arc<crate::storage::storage_api::ECStore>,
         buckets: &'a [String],
         baseline: &'a rustfs_data_usage::DataUsageInfo,
+        window: Option<rustfs_data_usage::BucketScanWindow>,
     ) -> super::BoxFuture<'a, Option<std::collections::HashMap<String, rustfs_data_usage::BucketScanProgress>>> {
         Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::load_bucket_scan_progress_for_admin_checked(store, buckets, baseline)
-                .await
+            crate::storage::storage_api::ecstore_data_usage::load_bucket_scan_progress_for_admin_checked(
+                store, buckets, baseline, window,
+            )
+            .await
         })
     }
 

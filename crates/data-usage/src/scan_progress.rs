@@ -25,6 +25,22 @@ pub enum BucketScanStage {
     Completed,
 }
 
+/// Display-only boundary for a sweep that can span several partial attempts.
+#[derive(Clone, Copy, Debug)]
+pub struct BucketScanWindow {
+    pub epoch: u64,
+    pub cycle: u64,
+    /// The last successful completion, or zero for a known first sweep.
+    pub resumed_after_ms: Option<u64>,
+}
+
+impl BucketScanWindow {
+    pub fn contains(self, epoch: u64, cycle: u64, updated_at: u64) -> bool {
+        epoch == self.epoch
+            && (cycle == self.cycle || (cycle < self.cycle && self.resumed_after_ms.is_some_and(|after| updated_at > after)))
+    }
+}
+
 /// One replaceable sample from a logical erasure set, never a per-disk delta.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct BucketScanProgressSource {
@@ -245,6 +261,38 @@ mod tests {
         assert_eq!((done.objects, done.size, done.updated_at), (Some(14), Some(154), 1000));
         assert_eq!(done.stage, BucketScanStage::Completed);
         assert_eq!((done.scanner_epoch, done.scanner_cycle), (3, 4));
+    }
+
+    #[test]
+    fn scan_window_filters_prior_sets_before_counting_objects() {
+        let mut old = sample(0);
+        old.scanner_cycle = 3;
+        old.stage = BucketScanStage::Completed;
+        old.updated_at = 900;
+        let current = sample(1);
+        let window = BucketScanWindow {
+            epoch: 3,
+            cycle: 4,
+            resumed_after_ms: Some(950),
+        };
+        let aggregate = |window: BucketScanWindow| {
+            aggregate_bucket_scan_progress(
+                [old.clone(), current.clone()]
+                    .into_iter()
+                    .filter(|s| window.contains(s.scanner_epoch, s.scanner_cycle, s.updated_at)),
+                &[(0, 0), (0, 1)],
+            )
+            .expect("current set")
+        };
+        let active = aggregate(window);
+        assert_eq!((active.stage, active.objects), (BucketScanStage::AwaitingSources, Some(7)));
+        let resumed = aggregate(BucketScanWindow {
+            resumed_after_ms: Some(800),
+            ..window
+        });
+        assert_eq!((resumed.stage, resumed.objects), (BucketScanStage::Scanning, Some(14)));
+        assert!(!window.contains(2, 4, 1100));
+        assert!(!window.contains(3, 5, 1100));
     }
 
     #[test]

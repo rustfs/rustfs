@@ -1243,7 +1243,7 @@ mod test {
             checkpoint_stale: 1,
             checkpoint_cleared: 5,
             checkpoint_save_failures: 6,
-            env_managed_config: vec!["speed".to_owned()],
+            env_managed_config: Some(vec!["speed".to_owned()]),
         }
     }
 

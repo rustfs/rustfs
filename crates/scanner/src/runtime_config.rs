@@ -982,12 +982,19 @@ pub(crate) fn lookup_scanner_runtime_config(
     })
 }
 
+/// Publish override ownership before admin readiness, even on scanner-disabled nodes.
+pub fn record_scanner_env_managed_config() {
+    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_env_managed_config(env_managed_config_keys());
+}
+
 fn env_managed_config_keys() -> Vec<String> {
-    const KEYS: [(&str, &str); 9] = [
+    const KEYS: [(&str, &str); 11] = [
         (SCANNER_SPEED, ENV_SCANNER_SPEED),
         (SCANNER_DELAY, ENV_SCANNER_DELAY),
         (SCANNER_MAX_WAIT, ENV_SCANNER_MAX_WAIT_SECS),
         (SCANNER_CYCLE, ENV_SCANNER_CYCLE),
+        (SCANNER_START_DELAY, ENV_SCANNER_START_DELAY_SECS),
+        (SCANNER_START_DELAY, ENV_SCANNER_START_DELAY_SECS_DEPRECATED),
         (SCANNER_MAX_CONCURRENT_SET_SCANS, ENV_SCANNER_MAX_CONCURRENT_SET_SCANS),
         (SCANNER_MAX_CONCURRENT_DISK_SCANS, ENV_SCANNER_MAX_CONCURRENT_DISK_SCANS),
         (SCANNER_WALKERS_PER_DISK, ENV_SCANNER_WALKERS_PER_DISK),
@@ -1001,7 +1008,7 @@ fn env_managed_config_keys() -> Vec<String> {
 }
 
 fn apply_resolved_runtime_config(config: Option<ScannerRuntimeConfig>) -> bool {
-    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_env_managed_config(env_managed_config_keys());
+    record_scanner_env_managed_config();
     let Ok(mut state) = SCANNER_RUNTIME_CONFIG.write() else {
         return false;
     };
@@ -1325,6 +1332,23 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
     use temp_env::{with_var, with_var_unset};
+
+    #[test]
+    #[serial]
+    fn scanner_environment_ownership_covers_both_start_delay_names() {
+        for env_key in [
+            super::ENV_SCANNER_START_DELAY_SECS,
+            super::ENV_SCANNER_START_DELAY_SECS_DEPRECATED,
+        ] {
+            with_var(env_key, Some("invalid"), || {
+                assert!(
+                    super::env_managed_config_keys()
+                        .iter()
+                        .any(|key| key == super::SCANNER_START_DELAY)
+                );
+            });
+        }
+    }
 
     fn server_config_with_scanner(entries: &[(&str, &str)]) -> ServerConfig {
         init_ecstore_config_for_scanner_tests();
