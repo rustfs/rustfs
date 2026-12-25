@@ -203,7 +203,7 @@ fn build_tampered_sigv4_headers(env: &RustFSTestEnvironment, path: &str) -> (Str
 async fn auth_failure_audit_emits_records_for_s3_and_admin_access_denied() -> TestResult {
     init_logging();
     let collector = AuditCollector::start().await?;
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     let queue_dir = format!("{}/audit-queue-sec15", env.temp_dir);
     tokio::fs::create_dir_all(&queue_dir).await?;
     env.start_rustfs_server_without_cleanup_with_env(&[
@@ -287,7 +287,7 @@ async fn auth_failure_audit_emits_records_for_s3_and_admin_access_denied() -> Te
 
     // 3. Admin Account/MFA AccessDenied -> emits AccountAuditRecord AuditEntry.
     let (pw_status, pw_body) = admin_request(
-        &env.url,
+        &env.management_url()?,
         Method::PUT,
         &format!("/rustfs/admin/v3/set-user-secret-key?accessKey={target_user}"),
         Some(serde_json::json!({"secretKey": "attempted-override-secret-123"}).to_string()),
@@ -310,7 +310,7 @@ async fn auth_failure_audit_emits_records_for_s3_and_admin_access_denied() -> Te
     assert_eq!(admin_pw_entry["requestPath"].as_str(), Some("/rustfs/admin/v3/set-user-secret-key"));
 
     let (mfa_status, mfa_body) = admin_request(
-        &env.url,
+        &env.management_url()?,
         Method::DELETE,
         &format!("/rustfs/admin/v3/user/mfa?accessKey={target_user}"),
         None,

@@ -583,7 +583,7 @@ pub(crate) async fn admin_ok(
     path_and_query: &str,
     body: Option<String>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let base_url = env.management_url().unwrap_or_else(|_| env.url.clone());
+    let base_url = env.admin_url();
     let url = format!("{base_url}{path_and_query}");
     let content_type = body.as_ref().map(|_| "application/json");
     let response = env
@@ -803,6 +803,10 @@ impl RustFSTestEnvironment {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "fixture has no separate management listener"))?;
         let scheme = if self.tls.is_some() { "https" } else { "http" };
         Ok(format!("{scheme}://{address}"))
+    }
+
+    fn admin_url(&self) -> String {
+        self.management_url().unwrap_or_else(|_| self.url.clone())
     }
 
     /// Use an isolated certificate for loopback tests that send customer keys.
@@ -2657,7 +2661,15 @@ pub(crate) async fn admin_create_user(
     username: &str,
     secret_key: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    admin_create_user_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, username, secret_key).await
+    admin_create_user_via(
+        AdminTransport::Signed,
+        &env.admin_url(),
+        &env.access_key,
+        &env.secret_key,
+        username,
+        secret_key,
+    )
+    .await
 }
 
 /// Transport used by the shared admin-API helpers: in-process SigV4 signing

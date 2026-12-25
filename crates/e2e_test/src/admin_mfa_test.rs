@@ -164,15 +164,16 @@ mod tests {
     #[tokio::test]
     async fn enrollment_is_refused_without_at_rest_protection() -> Result<(), Box<dyn Error + Send + Sync>> {
         init_logging();
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
         // Deliberately no RUSTFS_IAM_MASTER_KEY.
         env.start_rustfs_server(vec![]).await?;
+        let management_url = env.management_url()?;
 
         let (access_key, secret_key) = (env.access_key.clone(), env.secret_key.clone());
 
         // The account surface itself works.
         let (status, body) =
-            signed_request(&env.url, http::Method::GET, ACCOUNT_INFO_PATH, None, &access_key, &secret_key).await?;
+            signed_request(&management_url, http::Method::GET, ACCOUNT_INFO_PATH, None, &access_key, &secret_key).await?;
         assert_eq!(status, reqwest::StatusCode::OK, "account info must be reachable, body: {body}");
         let info = json(&body);
         assert_eq!(info["access_key"], access_key.as_str());
@@ -184,7 +185,7 @@ mod tests {
 
         // Status reports the refusal rather than pretending enrollment is possible.
         let (status, body) =
-            signed_request(&env.url, http::Method::GET, ACCOUNT_MFA_PATH, None, &access_key, &secret_key).await?;
+            signed_request(&management_url, http::Method::GET, ACCOUNT_MFA_PATH, None, &access_key, &secret_key).await?;
         assert_eq!(status, reqwest::StatusCode::OK, "mfa status must be reachable, body: {body}");
         let mfa = json(&body);
         assert_eq!(mfa["enabled"], false);
@@ -198,7 +199,7 @@ mod tests {
 
         // And enrolling actually fails, rather than writing a plaintext secret.
         let (status, body) = signed_request(
-            &env.url,
+            &management_url,
             http::Method::POST,
             ACCOUNT_MFA_ENROLL_PATH,
             Some("{}"),
@@ -224,14 +225,15 @@ mod tests {
         // The regression that protects every existing deployment: an identity
         // with no enrollment must take no new code path.
         init_logging();
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
         env.start_rustfs_server_with_env(vec![], &[("RUSTFS_IAM_MASTER_KEY", TEST_MASTER_KEY)])
             .await?;
+        let management_url = env.management_url()?;
 
         let (access_key, secret_key) = (env.access_key.clone(), env.secret_key.clone());
 
         let (status, body) =
-            signed_request(&env.url, http::Method::GET, MFA_CHALLENGE_PATH, None, &access_key, &secret_key).await?;
+            signed_request(&management_url, http::Method::GET, MFA_CHALLENGE_PATH, None, &access_key, &secret_key).await?;
         assert_eq!(status, reqwest::StatusCode::OK, "challenge must be reachable, body: {body}");
         let challenge = json(&body);
         assert_eq!(challenge["required"], false, "no enrollment means no challenge");
@@ -248,15 +250,16 @@ mod tests {
     #[tokio::test]
     async fn the_full_second_factor_lifecycle_gates_only_session_minting() -> Result<(), Box<dyn Error + Send + Sync>> {
         init_logging();
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
         env.start_rustfs_server_with_env(vec![], &[("RUSTFS_IAM_MASTER_KEY", TEST_MASTER_KEY)])
             .await?;
+        let management_url = env.management_url()?;
 
         let (access_key, secret_key) = (env.access_key.clone(), env.secret_key.clone());
 
         // --- Enroll ---
         let (status, body) = signed_request(
-            &env.url,
+            &management_url,
             http::Method::POST,
             ACCOUNT_MFA_ENROLL_PATH,
             Some("{}"),
@@ -279,14 +282,14 @@ mod tests {
         // A pending enrollment must not gate anything yet: a mis-scanned QR
         // cannot be allowed to lock the operator out.
         let (status, body) =
-            signed_request(&env.url, http::Method::GET, MFA_CHALLENGE_PATH, None, &access_key, &secret_key).await?;
+            signed_request(&management_url, http::Method::GET, MFA_CHALLENGE_PATH, None, &access_key, &secret_key).await?;
         assert_eq!(status, reqwest::StatusCode::OK);
         assert_eq!(json(&body)["required"], false, "a pending enrollment must not gate login");
 
         // --- Activate ---
         let code = totp_now(&secret_base32);
         let (status, body) = signed_request(
-            &env.url,
+            &management_url,
             http::Method::POST,
             ACCOUNT_MFA_ACTIVATE_PATH,
             Some(&format!(r#"{{"code":"{code}"}}"#)),
@@ -301,7 +304,7 @@ mod tests {
 
         // --- The gate is now on for session minting ---
         let (status, body) =
-            signed_request(&env.url, http::Method::GET, MFA_CHALLENGE_PATH, None, &access_key, &secret_key).await?;
+            signed_request(&management_url, http::Method::GET, MFA_CHALLENGE_PATH, None, &access_key, &secret_key).await?;
         assert_eq!(status, reqwest::StatusCode::OK);
         let challenge_body = json(&body);
         assert_eq!(challenge_body["required"], true, "body: {body}");
@@ -315,7 +318,8 @@ mod tests {
         );
 
         // --- ... but direct SigV4 access is untouched ---
-        let (status, body) = signed_request(&env.url, http::Method::GET, ADMIN_INFO_PATH, None, &access_key, &secret_key).await?;
+        let (status, body) =
+            signed_request(&management_url, http::Method::GET, ADMIN_INFO_PATH, None, &access_key, &secret_key).await?;
         assert_eq!(
             status,
             reqwest::StatusCode::OK,
@@ -345,9 +349,10 @@ mod tests {
     #[tokio::test]
     async fn an_iam_user_can_rotate_its_own_password_and_lose_its_sessions() -> Result<(), Box<dyn Error + Send + Sync>> {
         init_logging();
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
         env.start_rustfs_server_with_env(vec![], &[("RUSTFS_IAM_MASTER_KEY", TEST_MASTER_KEY)])
             .await?;
+        let management_url = env.management_url()?;
 
         let (root_ak, root_sk) = (env.access_key.clone(), env.secret_key.clone());
         let user_ak = "mfarotationuser";
@@ -356,7 +361,7 @@ mod tests {
 
         // Root creates the user.
         let (status, body) = signed_request(
-            &env.url,
+            &management_url,
             http::Method::PUT,
             &format!("/rustfs/admin/v3/add-user?accessKey={user_ak}"),
             Some(&format!(r#"{{"secretKey":"{old_sk}","status":"enabled"}}"#)),
@@ -367,7 +372,7 @@ mod tests {
         assert_eq!(status, reqwest::StatusCode::OK, "user creation must succeed, body: {body}");
 
         // The user sees itself as mutable, unlike root.
-        let (status, body) = signed_request(&env.url, http::Method::GET, ACCOUNT_INFO_PATH, None, user_ak, old_sk).await?;
+        let (status, body) = signed_request(&management_url, http::Method::GET, ACCOUNT_INFO_PATH, None, user_ak, old_sk).await?;
         assert_eq!(status, reqwest::StatusCode::OK, "body: {body}");
         let info = json(&body);
         assert_eq!(info["identity_type"], "iam");
@@ -377,7 +382,7 @@ mod tests {
         // The wrong current secret is refused, so a live session alone cannot
         // rewrite the credential.
         let (status, body) = signed_request(
-            &env.url,
+            &management_url,
             http::Method::POST,
             ACCOUNT_PASSWORD_PATH,
             Some(&format!(r#"{{"current_secret_key":"wrong-secret","new_secret_key":"{new_sk}"}}"#)),
@@ -389,7 +394,7 @@ mod tests {
 
         // The correct one rotates it.
         let (status, body) = signed_request(
-            &env.url,
+            &management_url,
             http::Method::POST,
             ACCOUNT_PASSWORD_PATH,
             Some(&format!(r#"{{"current_secret_key":"{old_sk}","new_secret_key":"{new_sk}"}}"#)),
@@ -400,10 +405,10 @@ mod tests {
         assert_eq!(status, reqwest::StatusCode::OK, "rotation must succeed, body: {body}");
 
         // The new secret works and the old one does not.
-        let (status, body) = signed_request(&env.url, http::Method::GET, ACCOUNT_INFO_PATH, None, user_ak, new_sk).await?;
+        let (status, body) = signed_request(&management_url, http::Method::GET, ACCOUNT_INFO_PATH, None, user_ak, new_sk).await?;
         assert_eq!(status, reqwest::StatusCode::OK, "the new secret must work, body: {body}");
 
-        let (status, _) = signed_request(&env.url, http::Method::GET, ACCOUNT_INFO_PATH, None, user_ak, old_sk).await?;
+        let (status, _) = signed_request(&management_url, http::Method::GET, ACCOUNT_INFO_PATH, None, user_ak, old_sk).await?;
         assert!(status.is_client_error(), "the old secret must stop working, status: {status}");
 
         env.stop_server();
@@ -413,21 +418,29 @@ mod tests {
 
     async fn console_session_rotates_the_iam_password_and_revokes_the_old_session() -> Result<(), Box<dyn Error + Send + Sync>> {
         init_logging();
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
         env.start_rustfs_server(vec![]).await?;
+        let management_url = env.management_url()?;
 
         let user = "console-password-user";
         let old_password = uuid::Uuid::new_v4().to_string();
         let new_password = uuid::Uuid::new_v4().to_string();
         admin_create_user(&env, user, &old_password).await?;
-        admin_attach_user_policy_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, "readonly", user)
-            .await?;
+        admin_attach_user_policy_via(
+            AdminTransport::Signed,
+            &management_url,
+            &env.access_key,
+            &env.secret_key,
+            "readonly",
+            user,
+        )
+        .await?;
 
         let (status, response) = assume_role(&env.url, user, &old_password, None).await?;
         assert_eq!(status, reqwest::StatusCode::OK, "the current password must sign in");
         let (session_key, session_secret, token) = parse_assume_role_credentials(&response)?;
         let session_request = |method, path, body| {
-            admin_request_with_session_token(&env.url, method, path, body, &session_key, &session_secret, Some(&token))
+            admin_request_with_session_token(&management_url, method, path, body, &session_key, &session_secret, Some(&token))
         };
         let password_request = |current: &str| {
             Some(serde_json::json!({ "current_secret_key": current, "new_secret_key": new_password }).to_string())

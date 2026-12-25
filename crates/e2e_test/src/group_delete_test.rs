@@ -26,7 +26,7 @@ fn create_user_s3_client(env: &RustFSTestEnvironment, access_key: &str, secret_k
 async fn update_group_members_rejects_invalid_new_group_names() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let invalid_groups = [
@@ -44,7 +44,7 @@ async fn update_group_members_rejects_invalid_new_group_names() -> Result<(), Bo
         })
         .to_string();
         let (status, response_body) = admin_request(
-            &env.url,
+            &env.management_url()?,
             http::Method::PUT,
             "/rustfs/admin/v3/update-group-members",
             Some(body),
@@ -77,7 +77,7 @@ async fn update_group_members_rejects_invalid_new_group_names() -> Result<(), Bo
 async fn test_delete_group_requires_empty_membership() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     // 1. Create a user
@@ -112,7 +112,7 @@ async fn test_delete_group_requires_empty_membership() -> Result<(), Box<dyn std
 
     // 3. Attempt to delete the group while it still has members — should fail
     let (delete_status, delete_body) = admin_request(
-        &env.url,
+        &env.management_url()?,
         http::Method::DELETE,
         "/rustfs/admin/v3/group/testgroup",
         None,
@@ -157,7 +157,7 @@ async fn test_delete_group_requires_empty_membership() -> Result<(), Box<dyn std
 
     // 6. Verify the group no longer exists
     let (get_status, get_body) = admin_request(
-        &env.url,
+        &env.management_url()?,
         http::Method::GET,
         "/rustfs/admin/v3/group?group=testgroup",
         None,
@@ -189,7 +189,7 @@ async fn test_delete_group_requires_empty_membership() -> Result<(), Box<dyn std
 async fn test_user_with_only_group_gets_group_policies() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let user_name = "grouponlyuser";
@@ -272,7 +272,7 @@ async fn test_user_with_only_group_gets_group_policies() -> Result<(), Box<dyn s
 async fn test_delete_group_after_deleting_user() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let user_name = "solemember";
