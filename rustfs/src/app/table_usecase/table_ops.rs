@@ -854,8 +854,10 @@ where
             return Err(s3_error!(InvalidRequest, "metadata location must be inside the table metadata directory"));
         }
         if existing_commit.as_ref().is_some_and(|commit| {
-            matches!(commit.status, crate::table_catalog::CommitLogStatus::Committed)
-                && !crate::table_catalog::table_matches_staged_base(&current, commit)
+            matches!(
+                commit.status,
+                crate::table_catalog::CommitLogStatus::Committed | crate::table_catalog::CommitLogStatus::Staged
+            ) && !crate::table_catalog::table_matches_staged_base(&current, commit)
                 && commit.request_fingerprint.as_deref() == Some(explicit_fp.as_str())
                 && crate::table_catalog::commit_log_matches_request(commit, &request, &current.table_id)
         }) {
@@ -906,7 +908,7 @@ where
             return commit_table_replay_response(metadata_backend, bucket, result, &committed_metadata_location, target_metadata)
                 .await;
         }
-        request.request_fingerprint = metadata_backend.emit_commit_request_fingerprint().then_some(explicit_fp);
+        request.request_fingerprint = Some(explicit_fp);
         if request.operation == "rollback" {
             observe_rollback_target_history(metadata_backend, &current, &request.new_metadata_location, &target_metadata).await?;
         }
@@ -959,8 +961,14 @@ where
         let expected_metadata = current_metadata.clone();
         let previous_metadata_location = table_metadata_location_for_client(bucket, &current.metadata_location);
         let commit_timestamp_ms = current_time_millis();
-        let mut next_metadata =
-            apply_table_commit_updates_at(current_metadata, &request.updates, &previous_metadata_location, commit_timestamp_ms)?;
+        let retention_enabled = metadata_backend.metadata_log_retention_fleet_confirmed();
+        let mut next_metadata = apply_table_commit_updates_at_with_trim(
+            current_metadata,
+            &request.updates,
+            &previous_metadata_location,
+            commit_timestamp_ms,
+            retention_enabled,
+        )?;
         validate_metadata_table_location_in_bucket(bucket, &next_metadata)?;
         validate_metadata_identity_matches_current_metadata(&expected_metadata, &next_metadata)?;
         let mut graph = validate_table_metadata_snapshot_graph_proof(
@@ -978,10 +986,7 @@ where
         validate_table_snapshot_commit_conflicts(metadata_backend, bucket, &current, &expected_metadata, &request.updates)
             .await?;
         validate_metadata_matches_current_metadata(&expected_metadata, &next_metadata)?;
-        let request_fingerprint = metadata_backend
-            .emit_commit_request_fingerprint()
-            .then(|| standard_commit_request_fingerprint(&request))
-            .transpose()?;
+        let request_fingerprint = Some(standard_commit_request_fingerprint(&request)?);
         let (commit_id, metadata_file_token) = standard_commit_ids(request.commit_id.or_else(|| request.idempotency_key.clone()));
         let next_generation = current.generation.saturating_add(1);
         let mut next_metadata_location = crate::table_catalog::table_metadata_file_path_for_entry(
@@ -1084,16 +1089,19 @@ where
         };
         let result =
             publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
-        cleanup_dropped_metadata_after_commit(
-            store,
-            metadata_backend,
-            &result.table,
-            &expected_metadata,
-            &previous_metadata_location,
-            &next_metadata,
-            &next_metadata_location,
-        )
-        .await;
+        // A concurrent gate-off winner may have published the metadata without a fingerprint.
+        if retention_enabled && result.commit_log.request_fingerprint.is_some() {
+            cleanup_dropped_metadata_after_commit(
+                store,
+                metadata_backend,
+                &result.table,
+                &expected_metadata,
+                &previous_metadata_location,
+                &next_metadata,
+                &next_metadata_location,
+            )
+            .await;
+        }
         Ok(commit_table_response_from_result(result, next_metadata))
     })
 }
@@ -1402,8 +1410,10 @@ where
                     "commit retry does not match the original request",
                 ));
             }
-            if matches!(commit.status, crate::table_catalog::CommitLogStatus::Committed)
-                && !crate::table_catalog::table_matches_staged_base(current, &commit)
+            if matches!(
+                commit.status,
+                crate::table_catalog::CommitLogStatus::Committed | crate::table_catalog::CommitLogStatus::Staged
+            ) && !crate::table_catalog::table_matches_staged_base(current, &commit)
             {
                 let result = publish_table_commit(
                     store,
@@ -1598,13 +1608,13 @@ where
                 let publication_backend = TableCommitObjectBackend::preauthorized(metadata_backend.clone());
                 Some(
                     store
-                        .commit_table_compaction_with_publication(
-                            &publication_backend,
-                            &publication_backend,
+                        .commit_table_compaction_with_publication_and_retention_gate(
+                            (&publication_backend, &publication_backend),
                             bucket,
                             &namespace.public_name(),
                             table,
                             config,
+                            publication_backend.metadata_log_retention_fleet_confirmed(),
                         )
                         .await
                         .map_err(catalog_store_error)?,
@@ -1737,7 +1747,14 @@ where
             "snapshot-ids": expired_snapshot_ids.clone()
         })];
         let previous_metadata_location = table_metadata_location_for_client(bucket, &current.metadata_location);
-        let next_metadata = apply_table_commit_updates(current_metadata.clone(), &updates, &previous_metadata_location)?;
+        let retention_enabled = metadata_backend.metadata_log_retention_fleet_confirmed();
+        let next_metadata = apply_table_commit_updates_at_with_trim(
+            current_metadata.clone(),
+            &updates,
+            &previous_metadata_location,
+            current_time_millis(),
+            retention_enabled,
+        )?;
         validate_metadata_matches_current_metadata(&current_metadata, &next_metadata)?;
         validate_metadata_table_location_in_bucket(bucket, &next_metadata)?;
         let graph = validate_table_metadata_snapshot_graph_proof(
@@ -1785,16 +1802,18 @@ where
         };
         let result =
             publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
-        cleanup_dropped_metadata_after_commit(
-            store,
-            metadata_backend,
-            &result.table,
-            &current_metadata,
-            &previous_metadata_location,
-            &next_metadata,
-            &next_metadata_location,
-        )
-        .await;
+        if retention_enabled {
+            cleanup_dropped_metadata_after_commit(
+                store,
+                metadata_backend,
+                &result.table,
+                &current_metadata,
+                &previous_metadata_location,
+                &next_metadata,
+                &next_metadata_location,
+            )
+            .await;
+        }
         report.expired_snapshot_ids = expired_snapshot_ids;
         report.committed_metadata_location = Some(result.table.metadata_location);
         Ok(report)

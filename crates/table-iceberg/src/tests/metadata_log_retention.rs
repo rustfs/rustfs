@@ -112,7 +112,9 @@ fn dropped_files_are_sorted_deduplicated_and_confined_to_table_metadata() {
 #[serial_test::serial(table_compaction)]
 async fn compaction_trims_metadata_log_and_only_deletes_owned_files_when_enabled() {
     let bucket = "analytics";
-    for (delete_enabled, history_count) in [(true, 3), (false, 3), (true, 40)] {
+    for (retention_enabled, delete_enabled, history_count) in
+        [(false, true, 40), (true, true, 3), (true, false, 3), (true, true, 40)]
+    {
         let backend = TestCatalogObjectBackend::default();
         let store = ObjectTableCatalogStore::new(backend.clone());
         let SmallFileCompaction { current, config, .. } = seed_small_file_compaction(&store, bucket).await;
@@ -149,8 +151,16 @@ async fn compaction_trims_metadata_log_and_only_deletes_owned_files_when_enabled
             backend.put_json(bucket, key, json!({"table-uuid": table_uuid})).await;
         }
 
+        let publication = crate::store::TableCommitLockPublication::new(&backend, &store.paths);
         let report = store
-            .commit_table_compaction(bucket, "sales", "orders", config)
+            .commit_table_compaction_with_publication_and_retention_gate(
+                (&backend, &publication),
+                bucket,
+                "sales",
+                "orders",
+                config,
+                retention_enabled,
+            )
             .await
             .expect("compaction should commit with bounded metadata history");
         assert_eq!(report.status, TableCompactionPlanningStatus::Committed);
@@ -168,9 +178,14 @@ async fn compaction_trims_metadata_log_and_only_deletes_owned_files_when_enabled
             .expect("head should be readable")
             .expect("head should exist");
         let log = committed["metadata-log"].as_array().expect("committed log must be an array");
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0]["metadata-file"].as_str(), Some(history[history_count - 1].as_str()));
-        assert_eq!(log[1]["metadata-file"].as_str(), Some(current.as_str()));
+        if retention_enabled {
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[0]["metadata-file"].as_str(), Some(history[history_count - 1].as_str()));
+        } else {
+            assert_eq!(log.len(), history_count + 1);
+            assert_eq!(&log[..history_count], metadata["metadata-log"].as_array().expect("seeded history"));
+        }
+        assert_eq!(log.last().expect("previous metadata")["metadata-file"].as_str(), Some(current.as_str()));
 
         for (index, key) in history.iter().chain([&current, &head]).enumerate() {
             assert_eq!(
@@ -178,7 +193,7 @@ async fn compaction_trims_metadata_log_and_only_deletes_owned_files_when_enabled
                     .object_exists(bucket, key)
                     .await
                     .expect("metadata lookup should succeed"),
-                !delete_enabled || index == 1 || index >= (history_count - 1).min(16),
+                !retention_enabled || !delete_enabled || index == 1 || index >= (history_count - 1).min(16),
                 "unexpected retention of {key}"
             );
         }
@@ -186,7 +201,7 @@ async fn compaction_trims_metadata_log_and_only_deletes_owned_files_when_enabled
             .get_table_metadata_cleanup_backlog(bucket, "sales", "orders")
             .await
             .expect("read compaction backlog");
-        if history_count > 16 {
+        if retention_enabled && history_count > 16 {
             let backlog = backlog.expect("compaction hands off candidates outside the inline budget");
             assert_eq!(backlog.pending_candidates, history[16..history_count - 1]);
             let drained = store
@@ -197,6 +212,17 @@ async fn compaction_trims_metadata_log_and_only_deletes_owned_files_when_enabled
             assert!(!drained.remaining);
         } else {
             assert!(backlog.is_none());
+        }
+        if !retention_enabled {
+            assert!(
+                backend
+                    .state
+                    .lock()
+                    .await
+                    .put_attempts
+                    .keys()
+                    .all(|(_, key)| !key.ends_with("/metadata-cleanup-backlog.json") && !key.contains("/backlog-pages/"))
+            );
         }
     }
 }

@@ -1408,7 +1408,7 @@ pub fn next_compaction_sequence_number(current_metadata: &serde_json::Value) -> 
         .saturating_add(1)
 }
 
-/// Builds compaction metadata with the table's configured previous-version retention.
+/// Builds compaction metadata, applying previous-version retention when the fleet supports it.
 ///
 /// # Errors
 /// Returns an error if the source metadata cannot describe the compaction or serialization fails.
@@ -1424,11 +1424,11 @@ pub fn compaction_metadata_json(
     let metadata = compaction_metadata_value(
         current_metadata,
         entry,
-        snapshot_id,
-        sequence_number,
+        (snapshot_id, sequence_number),
         manifest_list,
         previous_metadata_location,
         now,
+        table_catalog_metadata_log_retention_fleet_confirmed(),
     )?;
     encode_compaction_metadata(&metadata)
 }
@@ -1441,11 +1441,11 @@ pub(crate) fn encode_compaction_metadata(metadata: &serde_json::Value) -> TableC
 pub(crate) fn compaction_metadata_value(
     current_metadata: &serde_json::Value,
     entry: &TableEntry,
-    snapshot_id: i64,
-    sequence_number: i64,
+    (snapshot_id, sequence_number): (i64, i64),
     manifest_list: &str,
     previous_metadata_location: &str,
     now: OffsetDateTime,
+    trim_metadata_log: bool,
 ) -> TableCatalogStoreResult<serde_json::Value> {
     let mut metadata = current_metadata.clone();
     let previous_updated_ms = current_metadata.get("last-updated-ms").and_then(serde_json::Value::as_i64);
@@ -1531,7 +1531,9 @@ pub(crate) fn compaction_metadata_value(
         .entry("location".to_string())
         .or_insert_with(|| serde_json::json!(entry.warehouse_location));
 
-    trim_metadata_log(&mut metadata)?;
+    if trim_metadata_log {
+        crate::trim_metadata_log(&mut metadata)?;
+    }
     Ok(metadata)
 }
 

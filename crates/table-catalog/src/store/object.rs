@@ -7559,7 +7559,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .transpose()?;
                 let has_existing_commit = existing_commit.is_some();
                 let mut staged_commit_log = existing_commit.unwrap_or_else(|| CommitLogEntry {
-                    request_fingerprint: request.request_fingerprint.clone(),
+                    request_fingerprint: publication
+                        .persist_commit_request_fingerprint()
+                        .then(|| request.request_fingerprint.clone())
+                        .flatten(),
                     vector_resource_mutation: prepared.vector_resource_mutation().cloned(),
                     vector_commit_binding,
                     version: if self.paths.scope == CatalogScope::Vector {

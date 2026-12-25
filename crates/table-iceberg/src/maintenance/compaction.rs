@@ -718,6 +718,29 @@ pub trait IcebergTableCompactionExt {
         config: TableCompactionPlanningConfig,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>
     where
+        P: TableCatalogObjectBackend,
+    {
+        self.commit_table_compaction_with_publication_and_retention_gate(
+            (object_backend, publication),
+            table_bucket,
+            namespace,
+            table,
+            config,
+            table_catalog_metadata_log_retention_fleet_confirmed(),
+        )
+    }
+
+    /// Commits compaction with an explicit fleet capability for retention writes and cleanup.
+    fn commit_table_compaction_with_publication_and_retention_gate<'a, P>(
+        &'a self,
+        backend_and_publication: (&'a P, &'a (dyn TableCommitPublication + Sync)),
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        config: TableCompactionPlanningConfig,
+        metadata_log_retention_fleet_confirmed: bool,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>
+    where
         P: TableCatalogObjectBackend;
 }
 
@@ -736,14 +759,14 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                 .await
         })
     }
-    fn commit_table_compaction_with_publication<'a, P>(
+    fn commit_table_compaction_with_publication_and_retention_gate<'a, P>(
         &'a self,
-        object_backend: &'a P,
-        publication: &'a (dyn TableCommitPublication + Sync),
+        (object_backend, publication): (&'a P, &'a (dyn TableCommitPublication + Sync)),
         table_bucket: &'a str,
         namespace: &'a str,
         table: &'a str,
         config: TableCompactionPlanningConfig,
+        metadata_log_retention_fleet_confirmed: bool,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>
     where
         P: TableCatalogObjectBackend,
@@ -991,11 +1014,11 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
             let committed_metadata = compaction_metadata_value(
                 &current_metadata,
                 &entry,
-                snapshot_id,
-                sequence_number,
+                (snapshot_id, sequence_number),
                 &manifest_list_location,
                 &previous_metadata_location,
                 now,
+                metadata_log_retention_fleet_confirmed,
             )?;
             let new_metadata_data = encode_compaction_metadata(&committed_metadata)?;
             object_backend
@@ -1022,7 +1045,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                 )
                 .await?;
 
-            if commit_result.table.metadata_location == new_metadata {
+            if metadata_log_retention_fleet_confirmed && commit_result.table.metadata_location == new_metadata {
                 let dropped = metadata_files_dropped_after_commit(
                     &commit_result.table,
                     &current_metadata,

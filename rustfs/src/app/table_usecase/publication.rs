@@ -21,7 +21,7 @@ pub(crate) trait TableCommitRequestAuthorizer: Send {
 pub(crate) trait TableCommitGraphPublication:
     IcebergGraphPublication + crate::table_catalog::PostCommitMetadataCleanupAuthorizer
 {
-    fn emit_commit_request_fingerprint(&self) -> bool {
+    fn metadata_log_retention_fleet_confirmed(&self) -> bool {
         false
     }
 }
@@ -78,7 +78,7 @@ pub(crate) struct TableCommitObjectBackend<B> {
     authorization_error: Arc<tokio::sync::Mutex<Option<S3Error>>>,
     pub(crate) publication: Arc<parking_lot::Mutex<TableCommitPublicationState>>,
     pub(crate) publication_fence_fleet_confirmed: bool,
-    pub(crate) commit_request_fingerprint_fleet_confirmed: bool,
+    pub(crate) metadata_log_retention_fleet_confirmed: bool,
     graph_observer: IcebergGraphObserverId,
     pub(crate) preparation: Arc<crate::table_catalog::TablePublicationPreparation>,
 }
@@ -91,7 +91,7 @@ where
         backend: B,
         authorization: TableCommitObjectAuthorization,
         publication_fence_fleet_confirmed: bool,
-        commit_request_fingerprint_fleet_confirmed: bool,
+        metadata_log_retention_fleet_confirmed: bool,
     ) -> Self {
         Self {
             backend,
@@ -99,7 +99,7 @@ where
             authorization_error: Arc::new(tokio::sync::Mutex::new(None)),
             publication: Arc::new(parking_lot::Mutex::new(TableCommitPublicationState::default())),
             publication_fence_fleet_confirmed,
-            commit_request_fingerprint_fleet_confirmed,
+            metadata_log_retention_fleet_confirmed,
             graph_observer: IcebergGraphObserverId::new(),
             preparation: Arc::new(crate::table_catalog::TablePublicationPreparation::default()),
         }
@@ -110,7 +110,7 @@ where
             backend,
             TableCommitObjectAuthorization::Request(Arc::new(tokio::sync::Mutex::new(Box::new(authorizer)))),
             rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, false),
-            rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_COMMIT_REQUEST_FINGERPRINT_FLEET_CONFIRMED, false),
+            crate::table_catalog::table_catalog_metadata_log_retention_fleet_confirmed(),
         )
     }
 
@@ -119,7 +119,7 @@ where
             backend,
             TableCommitObjectAuthorization::Preauthorized,
             rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, false),
-            rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_COMMIT_REQUEST_FINGERPRINT_FLEET_CONFIRMED, false),
+            crate::table_catalog::table_catalog_metadata_log_retention_fleet_confirmed(),
         )
     }
 
@@ -762,9 +762,8 @@ impl<B: crate::table_catalog::TableCatalogObjectBackend> IcebergGraphPublication
 }
 
 impl<B: crate::table_catalog::TableCatalogObjectBackend> TableCommitGraphPublication for TableCommitObjectBackend<B> {
-    fn emit_commit_request_fingerprint(&self) -> bool {
-        // RUSTFS_COMPAT_TODO(table-commit-request-fingerprint-v1): Older nodes reject unknown CommitLogEntry fields during rolling upgrades. Remove after every supported direct-upgrade and rollback release deserializes CommitLogEntry.request_fingerprint and the default has been flipped on.
-        self.commit_request_fingerprint_fleet_confirmed
+    fn metadata_log_retention_fleet_confirmed(&self) -> bool {
+        self.metadata_log_retention_fleet_confirmed
     }
 }
 
@@ -1038,6 +1037,10 @@ where
 
     fn table_publication_preparation_budget(&self) -> Arc<crate::table_catalog::TablePublicationPreparation> {
         self.preparation.clone()
+    }
+
+    fn persist_table_commit_request_fingerprint(&self) -> bool {
+        self.metadata_log_retention_fleet_confirmed
     }
 
     async fn begin_table_bucket_commit_publication(

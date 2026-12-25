@@ -240,88 +240,114 @@ async fn delete_authorization_does_not_poison_the_committed_response() {
 
 #[tokio::test]
 async fn snapshot_expiration_commit_trims_and_deletes_dropped_metadata() {
-    let backend = TestTableCatalogObjectBackend::content_addressed();
-    let store = ObjectTableCatalogStore::new(backend.clone());
-    let namespace = Namespace::parse("analytics").expect("namespace should parse");
-    let table = IdentifierSegment::parse("events").expect("table name should parse");
-    let old = default_table_metadata_file_path(&namespace, &table, "00001.metadata.json");
-    let current = default_table_metadata_file_path(&namespace, &table, "00002.metadata.json");
-    seed_object_table_for_metadata_maintenance(&store, &backend, BUCKET, &namespace, &table, current.clone()).await;
+    for retention_enabled in [false, true] {
+        let backend = TestTableCatalogObjectBackend::content_addressed();
+        let store = ObjectTableCatalogStore::new(backend.clone());
+        let namespace = Namespace::parse("analytics").expect("namespace should parse");
+        let table = IdentifierSegment::parse("events").expect("table name should parse");
+        let old = default_table_metadata_file_path(&namespace, &table, "00001.metadata.json");
+        let current = default_table_metadata_file_path(&namespace, &table, "00002.metadata.json");
+        seed_object_table_for_metadata_maintenance(&store, &backend, BUCKET, &namespace, &table, current.clone()).await;
 
-    let mut metadata = test_table_metadata_json("table-uuid", "s3://warehouse/tables/table-id");
-    metadata["properties"] = retention_properties("1");
-    metadata["last-updated-ms"] = json!(2000);
-    metadata["last-sequence-number"] = json!(2);
-    metadata["metadata-log"] = json!([{"timestamp-ms": 500, "metadata-file": old}]);
-    metadata["current-snapshot-id"] = json!(20);
-    metadata["refs"] = json!({"main": {"snapshot-id": 20, "type": "branch"}});
-    metadata["snapshot-log"] = json!([
-        {"timestamp-ms": 1000, "snapshot-id": 10},
-        {"timestamp-ms": 2000, "snapshot-id": 20}
-    ]);
-    let mut snapshots = Vec::new();
-    for (snapshot_id, sequence_number, timestamp) in [(10, 1, 1000), (20, 2, 2000)] {
-        let manifest_list = format!("s3://warehouse/tables/table-id/metadata/snap-{snapshot_id}.avro");
-        let data_file = format!("s3://warehouse/tables/table-id/data/part-{snapshot_id}.parquet");
-        seed_test_snapshot_manifest(
-            &backend,
-            BUCKET,
-            &manifest_list,
-            snapshot_id,
-            sequence_number,
-            &[(&data_file, 0, 1, snapshot_id, sequence_number)],
-        )
-        .await;
-        snapshots.push(json!({"snapshot-id": snapshot_id, "sequence-number": sequence_number,
-            "timestamp-ms": timestamp, "manifest-list": manifest_list, "summary": {"operation": "append"}, "schema-id": 0}));
+        let mut metadata = test_table_metadata_json("table-uuid", "s3://warehouse/tables/table-id");
+        metadata["properties"] = retention_properties("1");
+        metadata["last-updated-ms"] = json!(2000);
+        metadata["last-sequence-number"] = json!(2);
+        metadata["metadata-log"] = json!([{"timestamp-ms": 500, "metadata-file": old}]);
+        metadata["current-snapshot-id"] = json!(20);
+        metadata["refs"] = json!({"main": {"snapshot-id": 20, "type": "branch"}});
+        metadata["snapshot-log"] = json!([
+            {"timestamp-ms": 1000, "snapshot-id": 10},
+            {"timestamp-ms": 2000, "snapshot-id": 20}
+        ]);
+        let mut snapshots = Vec::new();
+        for (snapshot_id, sequence_number, timestamp) in [(10, 1, 1000), (20, 2, 2000)] {
+            let manifest_list = format!("s3://warehouse/tables/table-id/metadata/snap-{snapshot_id}.avro");
+            let data_file = format!("s3://warehouse/tables/table-id/data/part-{snapshot_id}.parquet");
+            seed_test_snapshot_manifest(
+                &backend,
+                BUCKET,
+                &manifest_list,
+                snapshot_id,
+                sequence_number,
+                &[(&data_file, 0, 1, snapshot_id, sequence_number)],
+            )
+            .await;
+            snapshots.push(json!({"snapshot-id": snapshot_id, "sequence-number": sequence_number,
+                "timestamp-ms": timestamp, "manifest-list": manifest_list, "summary": {"operation": "append"}, "schema-id": 0}));
+        }
+        metadata["snapshots"] = json!(snapshots);
+        backend.put_json(BUCKET, &current, metadata).await;
+        backend.put_json(BUCKET, &old, json!({"table-uuid": "table-uuid"})).await;
+
+        let plan = store
+            .plan_table_snapshot_expiration(
+                BUCKET,
+                "analytics",
+                "events",
+                TableSnapshotExpirationConfig {
+                    min_snapshots_to_keep: 1,
+                    max_snapshot_age_ms: 1,
+                },
+            )
+            .await
+            .expect("snapshot expiration plan should build");
+        let publication = if retention_enabled {
+            TableCommitObjectBackend::trusted(backend.clone())
+        } else {
+            TableCommitObjectBackend::rolling_upgrade(backend.clone())
+        };
+        let result = commit_table_snapshot_expiration_response(&store, &publication, BUCKET, &namespace, "events", plan)
+            .await
+            .expect("snapshot expiration should publish");
+        assert_eq!(result.expired_snapshot_ids, vec![10]);
+        let head = result
+            .committed_metadata_location
+            .expect("snapshot expiration should report the committed head");
+        let metadata = read_table_metadata_value(&backend, BUCKET, &head)
+            .await
+            .expect("head should be readable")
+            .expect("head should exist");
+        let expected_log = if retention_enabled {
+            vec![current.clone()]
+        } else {
+            vec![old.clone(), current.clone()]
+        };
+        assert_eq!(metadata_log_keys(&metadata), expected_log);
+        assert_eq!(
+            backend
+                .object_exists(BUCKET, &old)
+                .await
+                .expect("dropped metadata lookup should succeed"),
+            !retention_enabled
+        );
+        if !retention_enabled {
+            assert_no_cleanup_sidecar_writes(&backend).await;
+            let entry = store
+                .load_table(BUCKET, "analytics", "events")
+                .await
+                .expect("read table")
+                .expect("table exists");
+            let prefix = store.paths.commit_log_entries_prefix(BUCKET, &entry.table_id);
+            let state = backend.state.lock().await;
+            let logs = state
+                .objects
+                .iter()
+                .filter(|((bucket, key), _)| bucket == store.catalog_bucket() && key.starts_with(&prefix))
+                .collect::<Vec<_>>();
+            assert_eq!(logs.len(), 1);
+            let baseline: BaselineCommitLog =
+                serde_json::from_slice(&logs[0].1.data).expect("strict baseline reader accepts expiration log");
+            assert_eq!(baseline.status, crate::table_catalog::CommitLogStatus::Committed);
+            assert_eq!(baseline.new_metadata_location, head);
+        }
+        assert!(
+            backend
+                .object_exists(BUCKET, &current)
+                .await
+                .expect("retained metadata lookup should succeed")
+        );
     }
-    metadata["snapshots"] = json!(snapshots);
-    backend.put_json(BUCKET, &current, metadata).await;
-    backend.put_json(BUCKET, &old, json!({"table-uuid": "table-uuid"})).await;
-
-    let plan = store
-        .plan_table_snapshot_expiration(
-            BUCKET,
-            "analytics",
-            "events",
-            TableSnapshotExpirationConfig {
-                min_snapshots_to_keep: 1,
-                max_snapshot_age_ms: 1,
-            },
-        )
-        .await
-        .expect("snapshot expiration plan should build");
-    let result = commit_table_snapshot_expiration_response(
-        &store,
-        &trusted_table_commit_backend(&backend),
-        BUCKET,
-        &namespace,
-        "events",
-        plan,
-    )
-    .await
-    .expect("snapshot expiration should publish");
-    assert_eq!(result.expired_snapshot_ids, vec![10]);
-    let head = result
-        .committed_metadata_location
-        .expect("snapshot expiration should report the committed head");
-    let metadata = read_table_metadata_value(&backend, BUCKET, &head)
-        .await
-        .expect("head should be readable")
-        .expect("head should exist");
-    assert_eq!(metadata_log_keys(&metadata), vec![current.clone()]);
-    assert!(
-        !backend
-            .object_exists(BUCKET, &old)
-            .await
-            .expect("dropped metadata lookup should succeed")
-    );
-    assert!(
-        backend
-            .object_exists(BUCKET, &current)
-            .await
-            .expect("retained metadata lookup should succeed")
-    );
 }
 
 #[tokio::test]
@@ -612,7 +638,7 @@ async fn cleanup_rechecks_the_head_after_delete_authorization_pauses() {
         let a = table.commit(update_properties("race-a", retention_properties("1"))).await;
         let started = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
-        let backend = TableCommitObjectBackend::for_authorizer(
+        let mut backend = TableCommitObjectBackend::for_authorizer(
             table.backend.clone(),
             PauseMetadataDeleteAuthorization {
                 candidate: object_key(&table.initial.metadata_location),
@@ -620,6 +646,7 @@ async fn cleanup_rechecks_the_head_after_delete_authorization_pauses() {
                 resume: Arc::clone(&resume),
             },
         );
+        backend.metadata_log_retention_fleet_confirmed = true;
         let b = table.commit_with(&backend, update_properties("race-b", json!({"owner": "b"})));
         let newer_publication = async {
             started.notified().await;
@@ -1096,20 +1123,19 @@ async fn rolling_upgrade_commit_logs_omit_request_fingerprints_by_default() {
         for use_env_default in [false, true] {
             let table = TestTable::new().await;
             let backend = if use_env_default {
-                temp_env::with_var_unset(
-                    crate::table_catalog::ENV_TABLE_CATALOG_COMMIT_REQUEST_FINGERPRINT_FLEET_CONFIRMED,
-                    || TableCommitObjectBackend::preauthorized(table.backend.clone()),
-                )
+                temp_env::with_var_unset(crate::table_catalog::ENV_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED, || {
+                    TableCommitObjectBackend::preauthorized(table.backend.clone())
+                })
             } else {
                 TableCommitObjectBackend::rolling_upgrade(table.backend.clone())
             };
-            assert!(!backend.commit_request_fingerprint_fleet_confirmed);
+            assert!(!backend.metadata_log_retention_fleet_confirmed);
             let request = if explicit {
                 seed_explicit_commit_target(&table).await.1
             } else {
-                update_properties("standard-commit", json!({"owner": "rolling"}))
+                update_properties("standard-commit", retention_properties("1"))
             };
-            let committed = table.commit_with(&backend, request).await;
+            let committed = table.commit_with(&backend, request.clone()).await;
             let entry = table
                 .store
                 .load_table(BUCKET, "analytics", "events")
@@ -1133,6 +1159,30 @@ async fn rolling_upgrade_commit_logs_omit_request_fingerprints_by_default() {
             assert_eq!(baseline.commit_id, committed.commit_id);
             assert_eq!(baseline.status, crate::table_catalog::CommitLogStatus::Committed);
             assert_eq!(serde_json::to_value(baseline).expect("serialize baseline log"), json);
+            let advance_request = update_properties("advance", json!({"owner": "current"}));
+            let head = table
+                .commit_with(&TableCommitObjectBackend::rolling_upgrade(table.backend.clone()), advance_request.clone())
+                .await;
+            assert_eq!(
+                metadata_log_keys(&head.metadata),
+                vec![
+                    object_key(&table.initial.metadata_location),
+                    object_key(&committed.metadata_location),
+                ]
+            );
+            assert!(table.exists(&table.initial.metadata_location).await);
+            assert_no_cleanup_sidecar_writes(&table.backend).await;
+            let replay = table
+                .commit_with(&TableCommitObjectBackend::rolling_upgrade(table.backend.clone()), request)
+                .await;
+            assert_eq!(replay.commit_id, committed.commit_id);
+            assert_eq!(replay.metadata_location, head.metadata_location);
+            assert_eq!(replay.metadata, head.metadata);
+            let replay = table
+                .commit_with(&TableCommitObjectBackend::rolling_upgrade(table.backend.clone()), advance_request)
+                .await;
+            assert_eq!(replay.metadata, head.metadata);
+            assert_eq!(replay.commit_id, head.commit_id);
         }
     }
 }
@@ -1182,5 +1232,252 @@ async fn rolling_upgrade_replays_fingerprinted_commits_after_base_cleanup() {
             .await
             .expect_err("fingerprinted retry must reject a changed request during rollback");
         assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    }
+}
+
+async fn assert_no_cleanup_sidecar_writes(backend: &TestTableCatalogObjectBackend) {
+    assert!(
+        backend
+            .state
+            .lock()
+            .await
+            .put_attempts
+            .keys()
+            .all(|(_, key)| !key.ends_with("/metadata-cleanup-backlog.json") && !key.contains("/backlog-pages/"))
+    );
+}
+
+#[tokio::test]
+async fn mixed_fleet_concurrent_identical_commits_replay_the_winner() {
+    for explicit in [false, true] {
+        for winner_retention_enabled in [false, true] {
+            let table = TestTable::new().await;
+            let (entry, request) = if explicit {
+                seed_explicit_commit_target(&table).await
+            } else {
+                table
+                    .commit_with(
+                        &TableCommitObjectBackend::rolling_upgrade(table.backend.clone()),
+                        update_properties("base", retention_properties("1")),
+                    )
+                    .await;
+                let entry = table
+                    .store
+                    .load_table(BUCKET, "analytics", "events")
+                    .await
+                    .expect("read table")
+                    .expect("table exists");
+                let request = update_properties("race", json!({"owner": "original"}));
+                // A gate-on writer may have uploaded trimmed metadata before either node
+                // publishes. The gate-off winner must still omit its fingerprint.
+                let parsed: RestCommitTableRequest = serde_json::from_value(request.clone()).expect("parse request");
+                let base = read_table_metadata_json(&table.backend, BUCKET, &entry.metadata_location)
+                    .await
+                    .expect("read base");
+                let previous_location = table_metadata_location_for_client(BUCKET, &entry.metadata_location);
+                let metadata = apply_table_commit_updates_at(base, &parsed.updates, &previous_location, current_time_millis())
+                    .expect("build trimmed metadata");
+                let (_, token) = standard_commit_ids(parsed.commit_id);
+                let location = crate::table_catalog::table_metadata_file_path_for_entry(
+                    &entry,
+                    &next_metadata_file_name(entry.generation + 1, &token),
+                )
+                .expect("generated metadata path");
+                table.backend.put_json(BUCKET, &location, metadata).await;
+                (entry, request)
+            };
+            let commit_id = request["commit-id"].as_str().expect("commit id");
+            let path = table.store.paths.commit_log_entry_path(BUCKET, &entry.table_id, commit_id);
+            let pause = table.backend.pause_next_read(table.store.catalog_bucket(), &path).await;
+            let backend_for = |enabled| {
+                if enabled {
+                    TableCommitObjectBackend::trusted(table.backend.clone())
+                } else {
+                    TableCommitObjectBackend::rolling_upgrade(table.backend.clone())
+                }
+            };
+            let loser_backend = backend_for(!winner_retention_enabled);
+            let winner_backend = backend_for(winner_retention_enabled);
+            let (retried, winner) = tokio::time::timeout(StdDuration::from_secs(10), async {
+                tokio::join!(retry_result_with(&table, &loser_backend, request.clone()), async {
+                    pause.wait_started().await;
+                    let winner = table.commit_with(&winner_backend, request.clone()).await;
+                    pause.release();
+                    winner
+                },)
+            })
+            .await
+            .expect("both concurrent commits should complete");
+            let retried = retried.expect("identical concurrent request should replay");
+            assert_eq!(retried.commit_id, winner.commit_id);
+            assert_eq!(retried.metadata_location, winner.metadata_location);
+            assert_eq!(retried.metadata, winner.metadata);
+            assert_eq!(retried.generation, winner.generation);
+            let log = table
+                .store
+                .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+                .await
+                .expect("read winner log")
+                .expect("winner log exists");
+            assert_eq!(log.request_fingerprint.is_some(), winner_retention_enabled);
+            assert_eq!(log.status, crate::table_catalog::CommitLogStatus::Committed);
+            if !explicit {
+                assert_eq!(table.exists(&table.initial.metadata_location).await, !winner_retention_enabled);
+                if !winner_retention_enabled {
+                    assert_no_cleanup_sidecar_writes(&table.backend).await;
+                }
+            }
+            let mut changed = request;
+            if explicit {
+                changed["writer"] = json!("mutated");
+            } else {
+                changed["updates"][0]["updates"]["owner"] = json!("mutated");
+            }
+            let error = retry_result_with(&table, &backend_for(!winner_retention_enabled), changed)
+                .await
+                .expect_err("mutated retry must conflict");
+            assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_fleet_concurrent_mutated_standard_commit_conflicts() {
+    let table = TestTable::new().await;
+    let entry = table
+        .store
+        .load_table(BUCKET, "analytics", "events")
+        .await
+        .expect("read table")
+        .expect("table exists");
+    let request = update_properties("race", json!({"owner": "original"}));
+    let mut mutated = request.clone();
+    mutated["expected-version-token"] = json!("different-version-token");
+    let path = table.store.paths.commit_log_entry_path(BUCKET, &entry.table_id, "race");
+    let pause = table.backend.pause_next_read(table.store.catalog_bucket(), &path).await;
+    let loser_backend = TableCommitObjectBackend::rolling_upgrade(table.backend.clone());
+    let winner_backend = TableCommitObjectBackend::trusted(table.backend.clone());
+    let (retried, winner) = tokio::time::timeout(StdDuration::from_secs(10), async {
+        tokio::join!(retry_result_with(&table, &loser_backend, mutated), async {
+            pause.wait_started().await;
+            let winner = table.commit_with(&winner_backend, request).await;
+            pause.release();
+            winner
+        })
+    })
+    .await
+    .expect("both concurrent commits should complete");
+    let log = table
+        .store
+        .get_commit_by_id(BUCKET, &entry.table_id, &winner.commit_id)
+        .await
+        .expect("read winner log")
+        .expect("winner log exists");
+    assert!(log.request_fingerprint.is_some());
+    let error = retried.expect_err("mutated concurrent request must conflict");
+    assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+}
+
+#[tokio::test]
+async fn staged_winners_and_losers_replay_after_base_deletion() {
+    use crate::table_catalog::{CommitLogStatus, TableCommitHistoryIndex};
+
+    for explicit in [false, true] {
+        for winning in [false, true] {
+            let table = TestTable::new().await;
+            let (entry, mut request) = if explicit {
+                seed_explicit_commit_target(&table).await
+            } else {
+                let entry = table
+                    .store
+                    .load_table(BUCKET, "analytics", "events")
+                    .await
+                    .expect("read table")
+                    .expect("table exists");
+                (entry, update_properties("staged", retention_properties("1")))
+            };
+            request["idempotency-key"] = json!("staged-retry-key");
+            request["requirements"] = json!([{"type": "assert-table-uuid", "uuid": entry.table_uuid}]);
+            let commit_id = request["commit-id"].as_str().expect("commit id");
+            let path = table.store.paths.commit_log_entry_path(BUCKET, &entry.table_id, commit_id);
+            if winning {
+                // The first PUT stages the log; the second runs after the pointer CAS.
+                // A failed finalization leaves both the log and idempotency index staged.
+                table.backend.fail_put_attempt(table.store.catalog_bucket(), &path, 2).await;
+                table.commit(request.clone()).await;
+            } else {
+                let entry_path = table.store.paths.table_entry_path(
+                    BUCKET,
+                    &table.namespace,
+                    &IdentifierSegment::parse("events").expect("table name"),
+                );
+                table.backend.fail_next_put(table.store.catalog_bucket(), &entry_path).await;
+                retry_result(&table, request.clone())
+                    .await
+                    .expect_err("pointer write must fail after staging");
+                table.commit(update_properties("winner", retention_properties("1"))).await;
+            }
+            let head = table.commit(update_properties("advance", json!({"owner": "current"}))).await;
+            let log = table
+                .store
+                .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+                .await
+                .expect("read log")
+                .expect("staged log");
+            assert_eq!(log.status, CommitLogStatus::Staged);
+            assert!(log.request_fingerprint.is_some());
+            assert!(!table.exists(&log.previous_metadata_location).await);
+            let live = table
+                .store
+                .load_table(BUCKET, "analytics", "events")
+                .await
+                .expect("read head")
+                .expect("table exists");
+            let advance = table
+                .store
+                .get_commit_by_id(BUCKET, &entry.table_id, "advance")
+                .await
+                .expect("read advance log")
+                .expect("advance log");
+            assert_eq!(TableCommitHistoryIndex::new(&live, [&log, &advance]).proves_committed(&log), winning);
+            let replay = retry_result(&table, request.clone()).await;
+            if winning {
+                let replay = replay.expect("historically committed staged record must replay");
+                assert_eq!(replay.commit_id, commit_id);
+                assert_eq!(replay.generation, head.generation);
+                assert_eq!(replay.metadata_location, head.metadata_location);
+                assert_eq!(replay.metadata, head.metadata);
+                for finalized in [
+                    table
+                        .store
+                        .get_commit_by_id(BUCKET, &entry.table_id, commit_id)
+                        .await
+                        .expect("read finalized log")
+                        .expect("finalized log"),
+                    table
+                        .store
+                        .get_commit_by_idempotency_key(BUCKET, &entry.table_id, "staged-retry-key")
+                        .await
+                        .expect("read index")
+                        .expect("finalized index"),
+                ] {
+                    assert_eq!(finalized.status, CommitLogStatus::Committed);
+                }
+            } else {
+                assert_eq!(
+                    replay.expect_err("abandoned staged record must conflict").status_code(),
+                    Some(StatusCode::CONFLICT)
+                );
+            }
+            let mut changed = request;
+            changed["writer"] = json!("mutated");
+            assert_eq!(
+                retry_result(&table, changed)
+                    .await
+                    .expect_err("mutated staged retry")
+                    .status_code(),
+                Some(StatusCode::CONFLICT)
+            );
+        }
     }
 }

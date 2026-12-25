@@ -633,6 +633,14 @@ pub(crate) fn catalog_prepared_request_digest(prepared: &PreparedCatalogCommit) 
     Ok(CatalogRequestDigest::from_bytes(encoding.0.finalize().into()))
 }
 
+/// Missing fingerprints are compatible during rolling upgrades; two present fingerprints must agree.
+pub fn optional_request_fingerprints_compatible(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    }
+}
+
 pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCatalogCommit, table_id: &str) -> bool {
     let request = CatalogCommitFields::from_prepared(prepared);
     let fields_match = log.commit_id == request.commit_id
@@ -643,7 +651,7 @@ pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCata
         && log.previous_metadata_location == request.expected_metadata_location
         && log.new_metadata_location == request.new_metadata_location
         && log.writer == request.writer
-        && log.request_fingerprint.as_deref() == prepared.request_fingerprint();
+        && optional_request_fingerprints_compatible(log.request_fingerprint.as_deref(), prepared.request_fingerprint());
     if !fields_match {
         return false;
     }
@@ -880,7 +888,10 @@ impl<'a> CatalogCommitInput<'a> {
                     && log.previous_metadata_location == fields.expected_metadata_location
                     && log.new_metadata_location == fields.new_metadata_location
                     && log.writer == fields.writer
-                    && log.request_fingerprint == fields.request_fingerprint
+                    && optional_request_fingerprints_compatible(
+                        log.request_fingerprint.as_deref(),
+                        fields.request_fingerprint.as_deref(),
+                    )
                     && compatibility.matches_values(&log.requirements)
             }
         }

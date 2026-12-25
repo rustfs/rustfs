@@ -128,8 +128,14 @@ pub const ENV_TABLE_CATALOG_PUBLICATION_PREPARATION_TIMEOUT_SECS: &str =
 pub const DEFAULT_TABLE_CATALOG_PUBLICATION_PREPARATION_TIMEOUT_SECS: u64 = 30;
 pub const MAX_TABLE_CATALOG_PUBLICATION_PREPARATION_TIMEOUT_SECS: u64 = 86_400;
 pub const ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED: &str = "RUSTFS_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED";
-pub const ENV_TABLE_CATALOG_COMMIT_REQUEST_FINGERPRINT_FLEET_CONFIRMED: &str =
-    "RUSTFS_TABLE_CATALOG_COMMIT_REQUEST_FINGERPRINT_FLEET_CONFIRMED";
+pub const ENV_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED: &str =
+    "RUSTFS_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED";
+/// Whether all nodes support metadata log retention writes and cleanup.
+pub fn table_catalog_metadata_log_retention_fleet_confirmed() -> bool {
+    // RUSTFS_COMPAT_TODO(table-metadata-log-retention-v1): Remove after every supported direct-upgrade and rollback release supports persisted fingerprints, trimmed metadata-log replay, and metadata cleanup backlog sidecars, and the default has been flipped on.
+    rustfs_utils::get_env_bool(ENV_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED, false)
+}
+
 pub const TABLE_CATALOG_BACKING_OBJECT: &str = "object";
 pub const TABLE_RESERVED_PREFIX: &str = BUCKET_TABLE_RESERVED_PREFIX;
 const WAREHOUSE_ROOT: &str = "warehouses";

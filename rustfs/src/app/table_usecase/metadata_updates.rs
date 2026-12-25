@@ -689,6 +689,7 @@ pub(crate) fn validate_create_table_commit_requirements(requirements: &[serde_js
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn apply_table_commit_updates(
     metadata: serde_json::Value,
     updates: &[serde_json::Value],
@@ -706,7 +707,7 @@ pub(crate) fn apply_table_commit_updates_at(
     apply_table_commit_updates_at_with_trim(metadata, updates, previous_metadata_location, commit_timestamp_ms, true)
 }
 
-fn apply_table_commit_updates_at_with_trim(
+pub(crate) fn apply_table_commit_updates_at_with_trim(
     metadata: serde_json::Value,
     updates: &[serde_json::Value],
     previous_metadata_location: &str,

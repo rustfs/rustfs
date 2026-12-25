@@ -566,6 +566,11 @@ pub trait TableCommitPublication: Send + Sync {
         Arc::new(TablePublicationPreparation::default())
     }
 
+    /// Whether newly written commit logs may persist `request_fingerprint`.
+    fn persist_commit_request_fingerprint(&self) -> bool {
+        crate::table_catalog_metadata_log_retention_fleet_confirmed()
+    }
+
     async fn begin_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<()>;
 
     async fn prepare(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<()>;
@@ -1324,6 +1329,10 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         Arc::new(TablePublicationPreparation::default())
     }
 
+    fn persist_table_commit_request_fingerprint(&self) -> bool {
+        crate::table_catalog_metadata_log_retention_fleet_confirmed()
+    }
+
     async fn begin_table_bucket_commit_publication(&self, _table_bucket: &str) -> TableCatalogStoreResult<()> {
         Ok(())
     }
@@ -1367,6 +1376,10 @@ where
 
     fn preparation_budget(&self) -> Arc<TablePublicationPreparation> {
         self.table_publication_preparation_budget()
+    }
+
+    fn persist_commit_request_fingerprint(&self) -> bool {
+        self.persist_table_commit_request_fingerprint()
     }
 
     async fn begin_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<()> {

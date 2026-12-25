@@ -46,7 +46,10 @@ pub fn commit_log_matches_request(commit_log: &CommitLogEntry, request: &TableCo
         && commit_log.expected_version_token == request.expected_version_token
         && commit_log.previous_metadata_location == request.expected_metadata_location
         && commit_log.new_metadata_location == request.new_metadata_location
-        && commit_log.request_fingerprint == request.request_fingerprint
+        && optional_request_fingerprints_compatible(
+            commit_log.request_fingerprint.as_deref(),
+            request.request_fingerprint.as_deref(),
+        )
         && commit_log.requirements == request.requirements
         && commit_log.writer == request.writer
 }
