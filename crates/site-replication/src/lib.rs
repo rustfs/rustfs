@@ -20,6 +20,7 @@
 //! `rustfs-scanner`, or `s3s`. Everything it needs from the running server
 //! arrives through [`SiteReplicationHost`].
 
+pub mod admin_endpoint;
 pub mod hooks;
 pub mod host;
 pub mod identity;
