@@ -5521,7 +5521,11 @@ impl BucketMetadataSys {
         self.find_object_lock_config_state(bucket).await?.ok_or(Error::ConfigNotFound)
     }
 
-    async fn find_object_lock_config_state(&self, bucket: &str) -> Result<Option<ObjectLockConfigState>> {
+    /// Read authoritative Object Lock state from this metadata system.
+    /// A confirmed missing bucket returns `None`.
+    /// # Errors
+    /// Returns storage, migration, or validation errors when the state cannot be read.
+    pub async fn find_object_lock_config_state(&self, bucket: &str) -> Result<Option<ObjectLockConfigState>> {
         let authority = match self.get_metadata_authority(bucket).await? {
             BucketMetadataAuthority::Fabricated => self.migrate_legacy_metadata(bucket).await?,
             authority => authority,

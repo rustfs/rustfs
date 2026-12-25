@@ -41,6 +41,7 @@ use uuid::Uuid;
 use crate::auth::AuthType;
 use crate::auth::get_request_auth_type_with_query;
 use crate::auth::is_request_presigned_signature_v4_with_query;
+use crate::storage::storage_api::ecstore_bucket::metadata_sys::BucketMetadataSys;
 use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi as _;
 use crate::storage::storage_api::options_consumer::StorageObjectOptions as ObjectOptions;
 use rustfs_gateway_types::persistence::PersistedVersioningConfiguration as VersioningConfiguration;
@@ -139,12 +140,18 @@ fn get_skip_verify_bitrot() -> bool {
 /// Like [`bucket_versioning_config`], for laying out an object write or
 /// delete: an unreadable stored configuration is refused in strict mode
 /// instead of being read as unversioned (rustfs/backlog#1734).
-async fn bucket_versioning_config_for_write(bucket: &str) -> Result<VersioningConfiguration> {
+async fn bucket_versioning_config_for_write(
+    bucket: &str,
+    metadata: Option<&BucketMetadataSys>,
+) -> Result<VersioningConfiguration> {
     #[cfg(test)]
     VERSIONING_CONFIG_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
     wait_for_versioning_config_test_hook(bucket).await;
-    BucketVersioningSys::get_for_write(bucket).await
+    match metadata {
+        Some(metadata) => BucketVersioningSys::get_for_write_with_metadata(bucket, metadata).await,
+        None => BucketVersioningSys::get_for_write(bucket).await,
+    }
 }
 
 /// Creates options for deleting an object in a bucket.
@@ -155,7 +162,7 @@ pub async fn del_opts(
     headers: &HeaderMap<HeaderValue>,
     metadata: HashMap<String, String>,
 ) -> Result<ObjectOptions> {
-    let versioning_cfg = bucket_versioning_config_for_write(bucket).await?;
+    let versioning_cfg = bucket_versioning_config_for_write(bucket, None).await?;
     del_opts_with_versioning(bucket, object, vid, headers, metadata, &versioning_cfg, false)
 }
 
@@ -397,6 +404,18 @@ pub async fn put_opts_with_replication_authorization(
     metadata: HashMap<String, String>,
     replication_request_authorized: bool,
 ) -> Result<ObjectOptions> {
+    put_opts_with_bucket_metadata(bucket, object, vid, headers, metadata, replication_request_authorized, None).await
+}
+
+pub(crate) async fn put_opts_with_bucket_metadata(
+    bucket: &str,
+    object: &str,
+    vid: Option<String>,
+    headers: &HeaderMap<HeaderValue>,
+    metadata: HashMap<String, String>,
+    replication_request_authorized: bool,
+    bucket_metadata: Option<&BucketMetadataSys>,
+) -> Result<ObjectOptions> {
     if vid.is_some() && !replication_request_authorized {
         return Err(StorageError::InvalidArgument(
             bucket.to_owned(),
@@ -404,7 +423,7 @@ pub async fn put_opts_with_replication_authorization(
             "A destination versionId requires replication authorization".to_owned(),
         ));
     }
-    let versioning_cfg = bucket_versioning_config_for_write(bucket).await?;
+    let versioning_cfg = bucket_versioning_config_for_write(bucket, bucket_metadata).await?;
     let versioned = versioning_cfg.prefix_enabled(object);
     let version_suspended = versioning_cfg.prefix_suspended(object);
 

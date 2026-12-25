@@ -1685,7 +1685,8 @@ pub(crate) mod options {
         extract_metadata, extract_metadata_from_mime, extract_metadata_from_mime_with_object_name,
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
-        preserve_unclassified_user_metadata, put_opts_with_replication_authorization, validate_archive_content_encoding,
+        preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
+        validate_archive_content_encoding,
     };
 }
 
@@ -1698,8 +1699,8 @@ pub(crate) mod sse {
         DecryptionRequest, EncryptionRequest, PrepareEncryptionRequest, SseKmsPrincipal, apply_bucket_default_lock_retention,
         authorize_sse_kms_multipart_write, authorize_sse_kms_object_read, classify_sse_read_response,
         extract_server_side_encryption_from_headers, get_buffer_size_opt_in, load_bucket_object_lock_config_state,
-        project_sse_read_response_headers, sse_decryption, sse_encryption, sse_prepare_encryption,
-        validate_bucket_object_lock_enabled_state,
+        project_sse_read_response_headers, resolve_bucket_object_lock_config_state, sse_decryption, sse_encryption,
+        sse_prepare_encryption, validate_bucket_object_lock_enabled_state,
     };
     pub(crate) use crate::storage::storage_api::sse_consumer::{
         EncryptionKeyKind, EncryptionMaterialExt, SseKmsPrincipalExt, bucket_default_write_sse, build_ssec_read_headers,

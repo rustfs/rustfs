@@ -301,7 +301,8 @@ pub(crate) mod options_consumer {
         extract_metadata, extract_metadata_from_mime, extract_metadata_from_mime_with_object_name,
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
-        preserve_unclassified_user_metadata, put_opts_with_replication_authorization, validate_archive_content_encoding,
+        preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
+        validate_archive_content_encoding,
     };
     pub(crate) use rustfs_ecstore::api::rio::validate_compression_scheme;
 
@@ -490,6 +491,7 @@ pub(crate) mod s3_api_consumer {
 }
 
 pub(crate) mod sse_consumer {
+    pub(crate) use super::super::s3_support::resolve_bucket_object_lock_config_state;
     pub(crate) use super::super::sse::{
         EncryptionKeyKind, EncryptionMaterialExt, SseKmsPrincipalExt, bucket_default_write_sse, build_ssec_read_headers,
         encryption_material_to_metadata, extract_ssec_params_from_headers, extract_ssekms_context_from_headers, init_sse_startup,

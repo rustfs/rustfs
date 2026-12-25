@@ -593,7 +593,7 @@ pub(super) async fn load_bucket_default_sse_config(
     classify_bucket_default_sse_lookup(bucket, metadata_sys::get_sse_config(bucket).await)
 }
 
-fn classify_bucket_default_sse_lookup(
+pub(super) fn classify_bucket_default_sse_lookup(
     bucket: &str,
     lookup: Result<(ServerSideEncryptionConfiguration, OffsetDateTime), StorageError>,
 ) -> S3Result<Option<(ServerSideEncryptionConfiguration, OffsetDateTime)>> {

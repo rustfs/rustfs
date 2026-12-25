@@ -19,6 +19,7 @@ use super::request_body::UploadChunks;
 use super::*;
 use crate::app::RequestEnvelope;
 use crate::app::storage_api::object_usecase::contract::http::HTTPPreconditions;
+use crate::app::storage_api::object_usecase::sse::resolve_bucket_object_lock_config_state;
 use futures::FutureExt;
 use rustfs_gateway_stream::Body as NativeBody;
 use rustfs_rio::SharedTrailerSource;
@@ -1913,10 +1914,16 @@ impl DefaultObjectUsecase {
         };
 
         let sse_config_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let bucket_sse_config = match &origin {
+        let bucket_metadata = match &origin {
             PutObjectOrigin::Managed { .. } => None,
             PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => {
-                let config = load_bucket_default_sse_config(&bucket).await;
+                Some(store.instance_bucket_metadata_sys().await.map_err(ApiError::from)?)
+            }
+        };
+        let bucket_sse_config = match &bucket_metadata {
+            None => None,
+            Some(metadata) => {
+                let config = super::shared::classify_bucket_default_sse_lookup(&bucket, metadata.get_sse_config(&bucket).await);
                 #[cfg(test)]
                 let config = injected_put_storage_failure(PutStorageTestStage::DefaultSse)
                     .map_or(config, |err| Err(ApiError::from(err).into()));
@@ -2008,11 +2015,11 @@ impl DefaultObjectUsecase {
             || object_lock.retain_until_date.is_some()
             || has_replication_retention_update(headers, inbound_replication_put);
         let object_lock_config_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let object_lock_config_state = match &origin {
+        let object_lock_config_state = match &bucket_metadata {
             // Managed admission verified persisted configuration under its retained lifecycle guard.
-            PutObjectOrigin::Managed { .. } => metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => {
-                load_bucket_object_lock_config_state(&bucket).await?
+            None => metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
+            Some(metadata) => {
+                resolve_bucket_object_lock_config_state(&bucket, metadata.find_object_lock_config_state(&bucket).await)?
             }
         };
         rustfs_io_metrics::record_put_object_stage_duration_from("app_object_lock_config_lookup", object_lock_config_stage_start);
@@ -2035,13 +2042,14 @@ impl DefaultObjectUsecase {
                 }),
                 ..Default::default()
             },
-            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => put_opts_with_replication_authorization(
+            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => put_opts_with_bucket_metadata(
                 &bucket,
                 &key,
                 version_id.clone(),
                 headers,
                 metadata.clone(),
                 origin.replication_request_authorized(),
+                bucket_metadata.as_ref(),
             )
             .await
             .map_err(ApiError::from)?,

@@ -301,9 +301,31 @@ async fn two_embedded_servers_isolate_auth_and_data_planes_body() {
     client_b
         .create_bucket()
         .bucket("only-on-b")
+        .object_lock_enabled_for_bucket(true)
         .send()
         .await
         .expect("server B creates its bucket");
+    let b_put = client_b
+        .put_object()
+        .bucket("only-on-b")
+        .key("marker.txt")
+        .body(ByteStream::from_static(b"belongs to B"))
+        .send()
+        .await
+        .expect("server B writes its object");
+    let b_version = b_put.version_id().expect("server B uses its own versioning configuration");
+    assert_ne!(b_version, "null");
+    let b_get = client_b
+        .get_object()
+        .bucket("only-on-b")
+        .key("marker.txt")
+        .version_id(b_version)
+        .send()
+        .await
+        .expect("server B serves its own object");
+    let b_data = b_get.body.collect().await.expect("read B body").into_bytes();
+    assert_eq!(b_data.as_ref(), b"belongs to B");
+
     let a_buckets: Vec<_> = client_a
         .list_buckets()
         .send()
