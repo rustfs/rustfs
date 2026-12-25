@@ -511,7 +511,6 @@ async fn owned_and_legacy_create_bucket_authorization_use_location_constraint() 
             bucket: rustfs_gateway_types::BucketName::new("location-policy-bucket").expect("valid bucket name"),
             create_bucket_configuration: Some(rustfs_gateway_types::dto::CreateBucketConfiguration {
                 location_constraint: Some(rustfs_gateway_types::dto::LocationConstraint::custom(region.to_owned())),
-                ..Default::default()
             }),
             ..Default::default()
         };
@@ -555,7 +554,6 @@ async fn owned_and_legacy_create_bucket_authorization_use_location_constraint() 
             bucket: rustfs_gateway_types::BucketName::new(bucket).expect("valid bucket name"),
             create_bucket_configuration: region.map(|region| rustfs_gateway_types::dto::CreateBucketConfiguration {
                 location_constraint: Some(rustfs_gateway_types::dto::LocationConstraint::custom(region.to_owned())),
-                ..Default::default()
             }),
             object_lock_enabled_for_bucket: Some(object_lock),
             ..Default::default()
@@ -721,7 +719,6 @@ fn installed_body_inputs_describe_the_request_the_same_on_both_forms() {
 fn create_bucket_location_constraint_conditions_use_only_xml() {
     let configuration = |region: &str| rustfs_gateway_types::dto::CreateBucketConfiguration {
         location_constraint: Some(rustfs_gateway_types::dto::LocationConstraint::custom(region.to_owned())),
-        ..Default::default()
     };
     for (configuration, expected) in [
         (None, None),
