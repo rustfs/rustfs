@@ -2165,6 +2165,75 @@ async fn verify_express_kms_iam_copy_mpu_and_scoped_session(server: RustFSServer
     .await;
     assert_eq!(ap_pol_status, 200, "put AP policy: {ap_pol_body}");
 
+    // Duplicate <Policy> leaf element must fail closed with 400 MalformedXML without overwriting policy.
+    let dup_ap_pol_xml: &'static [u8] = Box::leak(
+        format!(
+            "<PutAccessPointPolicyRequest><Policy>{ap_policy_xml_escaped}</Policy><Policy>{ap_policy_xml_escaped}</Policy></PutAccessPointPolicyRequest>"
+        )
+        .into_bytes()
+        .into_boxed_slice(),
+    );
+    let (dup_pol_status, dup_pol_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::PUT,
+        &format!("/v20180820/accesspoint/{ap_name}/policy"),
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        dup_ap_pol_xml,
+    )
+    .await;
+    assert_eq!(dup_pol_status, 400, "duplicate <Policy> must return 400: {dup_pol_body}");
+    assert!(
+        dup_pol_body.contains("<Code>MalformedXML</Code>"),
+        "expected MalformedXML: {dup_pol_body}"
+    );
+
+    // Literal tag key/value round-trip (significant surrounding whitespace + XML entities) and duplicate <Key> rejection.
+    let encoded_ap_arn = ap_arn.replace(':', "%3A").replace('/', "%2F");
+    let tag_path = format!("/v20180820/tags/{encoded_ap_arn}");
+    let tag_xml = br#"<TagResourceRequest xmlns="http://awss3control.amazonaws.com/doc/2018-08-20/"><Tags><Tag><Key>  env &amp; tier  </Key><Value>  &quot;prod&quot;  </Value></Tag><Tag><Key> ws-only </Key><Value>   </Value></Tag></Tags></TagResourceRequest>"#;
+    let (tag_status, tag_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::POST,
+        &tag_path,
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        tag_xml,
+    )
+    .await;
+    assert_eq!(tag_status, 204, "TagResource with surrounding whitespace & entities: {tag_body}");
+
+    let (list_tags_status, list_tags_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::GET,
+        &tag_path,
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        b"",
+    )
+    .await;
+    assert_eq!(list_tags_status, 200, "ListTagsForResource: {list_tags_body}");
+    let roundtripped_tags =
+        rustfs_s3express::control::parse_tag_resource_xml(list_tags_body.as_bytes()).expect("parse ListTagsForResource XML");
+    assert_eq!(roundtripped_tags.get("  env & tier  ").map(String::as_str), Some("  \"prod\"  "));
+    assert_eq!(roundtripped_tags.get(" ws-only ").map(String::as_str), Some("   "));
+
+    let dup_tag_xml = br#"<TagResourceRequest xmlns="http://awss3control.amazonaws.com/doc/2018-08-20/"><Tags><Tag><Key>a</Key><Key>b</Key><Value>v</Value></Tag></Tags></TagResourceRequest>"#;
+    let (dup_tag_status, dup_tag_body) = send_s3_control_signed(
+        &endpoint,
+        http::Method::POST,
+        &tag_path,
+        &root_creds.access_key,
+        &root_creds.secret_key,
+        dup_tag_xml,
+    )
+    .await;
+    assert_eq!(dup_tag_status, 400, "duplicate <Key> must return 400: {dup_tag_body}");
+    assert!(
+        dup_tag_body.contains("<Code>MalformedXML</Code>"),
+        "expected MalformedXML: {dup_tag_body}"
+    );
+
     let sa_ap_deny = outcome(
         inherited_sa_client
             .create_session()

@@ -119,7 +119,7 @@ proptest! {
 
     #[test]
     fn resource_tags_preserve_distinct_pairs(
-        tags in prop::collection::btree_map("[a-z]{1,8}", "[a-zA-Z0-9./-]{1,16}", 1..8),
+        tags in prop::collection::btree_map("[ ]{0,2}[a-z][a-z0-9&<>\"' -]{0,8}[ ]{0,2}", "[ ]{0,2}[a-zA-Z0-9./&<>\"' -]{0,14}[ ]{0,2}", 1..8),
     ) {
         let xml = render_list_tags_xml(&tags);
         let restored: BTreeMap<_, _> = parse_tag_resource_xml(xml.as_bytes()).expect("tags");
@@ -140,6 +140,10 @@ proptest! {
         let escaped_xml = format!("<PutAccessPointPolicyRequest><Policy>{escaped}</Policy></PutAccessPointPolicyRequest>");
         let parsed_escaped = parse_access_point_policy_xml(escaped_xml.as_bytes()).expect("escaped policy");
         prop_assert_eq!(&parsed_escaped, &policy);
+        let dup_xml = format!(
+            "<PutAccessPointPolicyRequest><Policy>{escaped}</Policy><Policy>{escaped}</Policy></PutAccessPointPolicyRequest>"
+        );
+        prop_assert!(parse_access_point_policy_xml(dup_xml.as_bytes()).is_err());
     }
 
     #[test]

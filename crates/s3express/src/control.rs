@@ -273,9 +273,11 @@ pub struct CreateAccessPointXmlInput {
 
 /// Parse `CreateAccessPoint` XML body (extracts `<Bucket>`, optional `<Scope>`, optional `<Tags>`).
 /// Uses a real streaming XML parser (`quick-xml`) so namespaces/attributes (`<Scope xmlns="...">`)
-/// and XML entity references (`&amp;`, `&quot;`, numeric char refs, CDATA) are handled accurately
-/// and malformed/unclosed XML is rejected with `400 MalformedXML`.
+/// and XML entity references (`&amp;`, `&quot;`, numeric char refs, CDATA) are handled accurately,
+/// literal `<Key>`/`<Value>`/`<Prefix>` whitespace is preserved, and malformed/duplicate/nested
+/// leaf elements are rejected with `400 MalformedXML`.
 pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXmlInput, ExpressError> {
+    const LEAF_ELEMENTS: &[&str] = &["Bucket", "Permission", "Prefix", "Key", "Value"];
     let text =
         std::str::from_utf8(body).map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in CreateAccessPointRequest".into()))?;
     let mut reader = Reader::from_str(text);
@@ -295,7 +297,11 @@ pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXml
             Ok(Event::Start(e)) => {
                 cur_text.clear();
                 let local = local_xml_name(e.name().as_ref())?;
+                reject_nested_in_leaf(&stack, &local, LEAF_ELEMENTS)?;
                 if local == "Scope" {
+                    if has_scope {
+                        return Err(ExpressError::MalformedXml("Duplicate <Scope> in CreateAccessPointRequest".into()));
+                    }
                     has_scope = true;
                 } else if local == "Tag" {
                     cur_tag_key = None;
@@ -305,8 +311,43 @@ pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXml
             }
             Ok(Event::Empty(e)) => {
                 let local = local_xml_name(e.name().as_ref())?;
-                if local == "Scope" {
-                    has_scope = true;
+                reject_nested_in_leaf(&stack, &local, LEAF_ELEMENTS)?;
+                let parent = stack.last().map(String::as_str);
+                match (parent, local.as_str()) {
+                    (_, "Scope") => {
+                        if has_scope {
+                            return Err(ExpressError::MalformedXml("Duplicate <Scope> in CreateAccessPointRequest".into()));
+                        }
+                        has_scope = true;
+                    }
+                    (Some(_), "Bucket") if stack.len() == 1 => {
+                        if bucket.is_some() {
+                            return Err(ExpressError::MalformedXml("Duplicate <Bucket> in CreateAccessPointRequest".into()));
+                        }
+                        return Err(ExpressError::MalformedXml("Missing <Bucket> in CreateAccessPointRequest".into()));
+                    }
+                    (Some("Permissions"), "Permission") | (Some("Scope"), "Permission") => {
+                        return Err(ExpressError::MalformedXml("Scope <Permission> cannot be empty".into()));
+                    }
+                    (Some("Prefixes"), "Prefix") | (Some("Scope"), "Prefix") => {
+                        return Err(ExpressError::MalformedXml("Scope <Prefix> cannot be empty".into()));
+                    }
+                    (Some("Tag"), "Key") => {
+                        if cur_tag_key.is_some() {
+                            return Err(ExpressError::MalformedXml("Duplicate <Key> in <Tag>".into()));
+                        }
+                        return Err(ExpressError::MalformedXml("Tag <Key> cannot be empty".into()));
+                    }
+                    (Some("Tag"), "Value") => {
+                        if cur_tag_val.is_some() {
+                            return Err(ExpressError::MalformedXml("Duplicate <Value> in <Tag>".into()));
+                        }
+                        cur_tag_val = Some(String::new());
+                    }
+                    (_, "Tag") => {
+                        return Err(ExpressError::MalformedXml("Tag <Key> cannot be empty".into()));
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Text(e)) => cur_text.push_str(&decode_xml_text(&e)),
@@ -326,32 +367,50 @@ pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXml
                         if bucket.is_some() {
                             return Err(ExpressError::MalformedXml("Duplicate <Bucket> in CreateAccessPointRequest".into()));
                         }
-                        bucket = Some(val.trim().to_owned());
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(ExpressError::MalformedXml("Missing <Bucket> in CreateAccessPointRequest".into()));
+                        }
+                        bucket = Some(trimmed.to_owned());
                     }
                     (Some("Permissions"), "Permission") | (Some("Scope"), "Permission") => {
                         let trimmed = val.trim();
-                        if !trimmed.is_empty() {
-                            permissions.push(trimmed.to_owned());
+                        if trimmed.is_empty() {
+                            return Err(ExpressError::MalformedXml("Scope <Permission> cannot be empty".into()));
                         }
+                        permissions.push(trimmed.to_owned());
                     }
                     (Some("Prefixes"), "Prefix") | (Some("Scope"), "Prefix") => {
-                        let trimmed = val.trim();
-                        if !trimmed.is_empty() {
-                            prefixes.push(trimmed.to_owned());
+                        if val.is_empty() {
+                            return Err(ExpressError::MalformedXml("Scope <Prefix> cannot be empty".into()));
                         }
+                        prefixes.push(val);
                     }
                     (Some("Tag"), "Key") => {
-                        let trimmed = val.trim();
-                        if !trimmed.is_empty() {
-                            cur_tag_key = Some(trimmed.to_owned());
+                        if cur_tag_key.is_some() {
+                            return Err(ExpressError::MalformedXml("Duplicate <Key> in <Tag>".into()));
                         }
+                        if val.is_empty() {
+                            return Err(ExpressError::MalformedXml("Tag <Key> cannot be empty".into()));
+                        }
+                        cur_tag_key = Some(val);
                     }
-                    (Some("Tag"), "Value") => cur_tag_val = Some(val.trim().to_owned()),
+                    (Some("Tag"), "Value") => {
+                        if cur_tag_val.is_some() {
+                            return Err(ExpressError::MalformedXml("Duplicate <Value> in <Tag>".into()));
+                        }
+                        cur_tag_val = Some(val);
+                    }
                     (_, "Tag") => {
                         let key = cur_tag_key
                             .take()
                             .filter(|k| !k.is_empty())
                             .ok_or_else(|| ExpressError::MalformedXml("Tag <Key> cannot be empty".into()))?;
+                        if tags.contains_key(&key) {
+                            return Err(ExpressError::MalformedXml(format!(
+                                "Duplicate tag key '{key}' in CreateAccessPointRequest"
+                            )));
+                        }
                         tags.insert(key, cur_tag_val.take().unwrap_or_default());
                     }
                     _ => {}
@@ -380,34 +439,65 @@ pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXml
 
 /// Parse `PutAccessPointPolicy` XML body (`<Policy>...</Policy>`).
 pub fn parse_access_point_policy_xml(body: &[u8]) -> Result<String, ExpressError> {
+    const LEAF_ELEMENTS: &[&str] = &["Policy"];
     let text = std::str::from_utf8(body)
         .map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in PutAccessPointPolicyRequest".into()))?;
     let mut reader = Reader::from_str(text);
     let mut stack: Vec<String> = Vec::new();
+    let mut cur_text = String::new();
+    let mut saw_policy = false;
     let mut policy: Option<String> = None;
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) => stack.push(local_xml_name(e.name().as_ref())?),
+            Ok(Event::Start(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                reject_nested_in_leaf(&stack, &local, LEAF_ELEMENTS)?;
+                if local == "Policy" {
+                    if saw_policy {
+                        return Err(ExpressError::MalformedXml("Duplicate <Policy> in PutAccessPointPolicyRequest".into()));
+                    }
+                    saw_policy = true;
+                    cur_text.clear();
+                }
+                stack.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                reject_nested_in_leaf(&stack, &local, LEAF_ELEMENTS)?;
+                if local == "Policy" {
+                    if saw_policy {
+                        return Err(ExpressError::MalformedXml("Duplicate <Policy> in PutAccessPointPolicyRequest".into()));
+                    }
+                    return Err(ExpressError::MalformedXml("Missing <Policy> in PutAccessPointPolicyRequest".into()));
+                }
+            }
             Ok(Event::Text(e)) => {
                 if stack.last().map(String::as_str) == Some("Policy") {
-                    policy.get_or_insert_with(String::new).push_str(&decode_xml_text(&e));
+                    cur_text.push_str(&decode_xml_text(&e));
                 }
             }
             Ok(Event::GeneralRef(e)) => {
                 if stack.last().map(String::as_str) == Some("Policy") {
-                    policy.get_or_insert_with(String::new).push_str(&decode_xml_general_ref(&e)?);
+                    cur_text.push_str(&decode_xml_general_ref(&e)?);
                 }
             }
             Ok(Event::CData(e)) => {
                 if stack.last().map(String::as_str) == Some("Policy") {
-                    policy.get_or_insert_with(String::new).push_str(&e);
+                    cur_text.push_str(&e);
                 }
             }
             Ok(Event::End(e)) => {
                 let local = local_xml_name(e.name().as_ref())?;
                 if stack.pop().as_deref() != Some(local.as_str()) {
                     return Err(ExpressError::MalformedXml(format!("Mismatched closing tag </{local}>")));
+                }
+                if local == "Policy" {
+                    let trimmed = std::mem::take(&mut cur_text).trim().to_owned();
+                    if trimmed.is_empty() {
+                        return Err(ExpressError::MalformedXml("Missing <Policy> in PutAccessPointPolicyRequest".into()));
+                    }
+                    policy = Some(trimmed);
                 }
             }
             Ok(Event::Eof) => break,
@@ -418,14 +508,12 @@ pub fn parse_access_point_policy_xml(body: &[u8]) -> Result<String, ExpressError
     if !stack.is_empty() {
         return Err(ExpressError::MalformedXml("Unclosed XML elements in PutAccessPointPolicyRequest".into()));
     }
-    policy
-        .map(|p| p.trim().to_owned())
-        .filter(|p| !p.is_empty())
-        .ok_or_else(|| ExpressError::MalformedXml("Missing <Policy> in PutAccessPointPolicyRequest".into()))
+    policy.ok_or_else(|| ExpressError::MalformedXml("Missing <Policy> in PutAccessPointPolicyRequest".into()))
 }
 
 /// Parse `PutAccessPointScope` XML body (`<Permissions><Permission>...</Permission></Permissions>`, `<Prefixes><Prefix>...</Prefix></Prefixes>`).
 pub fn parse_access_point_scope_xml(body: &[u8]) -> Result<AccessPointScope, ExpressError> {
+    const LEAF_ELEMENTS: &[&str] = &["Permission", "Prefix"];
     let text = std::str::from_utf8(body)
         .map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in PutAccessPointScopeRequest".into()))?;
     let mut reader = Reader::from_str(text);
@@ -440,14 +528,32 @@ pub fn parse_access_point_scope_xml(body: &[u8]) -> Result<AccessPointScope, Exp
             Ok(Event::Start(e)) => {
                 cur_text.clear();
                 let local = local_xml_name(e.name().as_ref())?;
+                reject_nested_in_leaf(&stack, &local, LEAF_ELEMENTS)?;
                 if local == "Scope" {
+                    if saw_scope {
+                        return Err(ExpressError::MalformedXml("Duplicate <Scope> in PutAccessPointScopeRequest".into()));
+                    }
                     saw_scope = true;
                 }
                 stack.push(local);
             }
             Ok(Event::Empty(e)) => {
-                if local_xml_name(e.name().as_ref())? == "Scope" {
-                    saw_scope = true;
+                let local = local_xml_name(e.name().as_ref())?;
+                reject_nested_in_leaf(&stack, &local, LEAF_ELEMENTS)?;
+                match local.as_str() {
+                    "Scope" => {
+                        if saw_scope {
+                            return Err(ExpressError::MalformedXml("Duplicate <Scope> in PutAccessPointScopeRequest".into()));
+                        }
+                        saw_scope = true;
+                    }
+                    "Permission" => {
+                        return Err(ExpressError::MalformedXml("Scope <Permission> cannot be empty".into()));
+                    }
+                    "Prefix" => {
+                        return Err(ExpressError::MalformedXml("Scope <Prefix> cannot be empty".into()));
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Text(e)) => cur_text.push_str(&decode_xml_text(&e)),
@@ -459,13 +565,21 @@ pub fn parse_access_point_scope_xml(body: &[u8]) -> Result<AccessPointScope, Exp
                     return Err(ExpressError::MalformedXml(format!("Mismatched closing tag </{local}>")));
                 }
                 let val = std::mem::take(&mut cur_text);
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    match local.as_str() {
-                        "Permission" => permissions.push(trimmed.to_owned()),
-                        "Prefix" => prefixes.push(trimmed.to_owned()),
-                        _ => {}
+                match local.as_str() {
+                    "Permission" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(ExpressError::MalformedXml("Scope <Permission> cannot be empty".into()));
+                        }
+                        permissions.push(trimmed.to_owned());
                     }
+                    "Prefix" => {
+                        if val.is_empty() {
+                            return Err(ExpressError::MalformedXml("Scope <Prefix> cannot be empty".into()));
+                        }
+                        prefixes.push(val);
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Eof) => break,
@@ -486,6 +600,7 @@ pub fn parse_access_point_scope_xml(body: &[u8]) -> Result<AccessPointScope, Exp
 
 /// Parse `TagResource` XML body (`<Tags><Tag><Key>..</Key><Value>..</Value></Tag></Tags>`).
 pub fn parse_tag_resource_xml(body: &[u8]) -> Result<BTreeMap<String, String>, ExpressError> {
+    const LEAF_ELEMENTS: &[&str] = &["Key", "Value"];
     let text = std::str::from_utf8(body).map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in TagResourceRequest".into()))?;
     let mut reader = Reader::from_str(text);
     let mut stack: Vec<String> = Vec::new();
@@ -499,11 +614,35 @@ pub fn parse_tag_resource_xml(body: &[u8]) -> Result<BTreeMap<String, String>, E
             Ok(Event::Start(e)) => {
                 cur_text.clear();
                 let local = local_xml_name(e.name().as_ref())?;
+                reject_nested_in_leaf(&stack, &local, LEAF_ELEMENTS)?;
                 if local == "Tag" {
                     cur_key = None;
                     cur_val = None;
                 }
                 stack.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                reject_nested_in_leaf(&stack, &local, LEAF_ELEMENTS)?;
+                let parent = stack.last().map(String::as_str);
+                match (parent, local.as_str()) {
+                    (Some("Tag"), "Key") => {
+                        if cur_key.is_some() {
+                            return Err(ExpressError::MalformedXml("Duplicate <Key> in <Tag>".into()));
+                        }
+                        return Err(ExpressError::MalformedXml("Tag <Key> cannot be empty".into()));
+                    }
+                    (Some("Tag"), "Value") => {
+                        if cur_val.is_some() {
+                            return Err(ExpressError::MalformedXml("Duplicate <Value> in <Tag>".into()));
+                        }
+                        cur_val = Some(String::new());
+                    }
+                    (_, "Tag") => {
+                        return Err(ExpressError::MalformedXml("Tag <Key> cannot be empty".into()));
+                    }
+                    _ => {}
+                }
             }
             Ok(Event::Text(e)) => cur_text.push_str(&decode_xml_text(&e)),
             Ok(Event::GeneralRef(e)) => cur_text.push_str(&decode_xml_general_ref(&e)?),
@@ -517,16 +656,29 @@ pub fn parse_tag_resource_xml(body: &[u8]) -> Result<BTreeMap<String, String>, E
                 let val = std::mem::take(&mut cur_text);
                 match (parent.as_deref(), local.as_str()) {
                     (Some("Tag"), "Key") => {
-                        let trimmed = val.trim();
-                        if !trimmed.is_empty() {
-                            cur_key = Some(trimmed.to_owned());
+                        if cur_key.is_some() {
+                            return Err(ExpressError::MalformedXml("Duplicate <Key> in <Tag>".into()));
                         }
+                        if val.is_empty() {
+                            return Err(ExpressError::MalformedXml("Tag <Key> cannot be empty".into()));
+                        }
+                        cur_key = Some(val);
                     }
-                    (Some("Tag"), "Value") => cur_val = Some(val.trim().to_owned()),
-                    (_, "Tag") => {
-                        if let Some(k) = cur_key.take() {
-                            tags.insert(k, cur_val.take().unwrap_or_default());
+                    (Some("Tag"), "Value") => {
+                        if cur_val.is_some() {
+                            return Err(ExpressError::MalformedXml("Duplicate <Value> in <Tag>".into()));
                         }
+                        cur_val = Some(val);
+                    }
+                    (_, "Tag") => {
+                        let key = cur_key
+                            .take()
+                            .filter(|k| !k.is_empty())
+                            .ok_or_else(|| ExpressError::MalformedXml("Tag <Key> cannot be empty".into()))?;
+                        if tags.contains_key(&key) {
+                            return Err(ExpressError::MalformedXml(format!("Duplicate tag key '{key}' in TagResourceRequest")));
+                        }
+                        tags.insert(key, cur_val.take().unwrap_or_default());
                     }
                     _ => {}
                 }
@@ -543,6 +695,17 @@ pub fn parse_tag_resource_xml(body: &[u8]) -> Result<BTreeMap<String, String>, E
         return Err(ExpressError::MalformedXml("TagResourceRequest requires at least one <Tag>".into()));
     }
     Ok(tags)
+}
+
+fn reject_nested_in_leaf(stack: &[String], child: &str, leaves: &[&str]) -> Result<(), ExpressError> {
+    if let Some(parent) = stack.last().map(String::as_str)
+        && leaves.contains(&parent)
+    {
+        return Err(ExpressError::MalformedXml(format!(
+            "Unexpected nested element <{child}> inside <{parent}>"
+        )));
+    }
+    Ok(())
 }
 
 fn decode_xml_text(e: &quick_xml::events::BytesText<'_>) -> String {
@@ -840,12 +1003,98 @@ mod tests {
         assert_eq!(cap.scope.unwrap().prefixes, vec!["team & ops/dir/"]);
         assert_eq!(cap.tags.get("owner & team").map(String::as_str), Some("\"core <1>'"));
 
-        let scope_xml = r#"<PutAccessPointScopeRequest><Scope><Permissions><Permission>PutObject</Permission></Permissions><Prefixes><Prefix>a &amp; b/</Prefix></Prefixes></Scope></PutAccessPointScopeRequest>"#;
+        let scope_xml = r#"<PutAccessPointScopeRequest><Scope><Permissions><Permission>PutObject</Permission></Permissions><Prefixes><Prefix>  a &amp; b/</Prefix></Prefixes></Scope></PutAccessPointScopeRequest>"#;
         let scope = parse_access_point_scope_xml(scope_xml.as_bytes()).unwrap();
-        assert_eq!(scope.prefixes, vec!["a & b/"]);
+        assert_eq!(scope.prefixes, vec!["  a & b/"]);
+        let roundtripped_scope = parse_access_point_scope_xml(render_get_access_point_scope_xml(&scope).as_bytes()).unwrap();
+        assert_eq!(roundtripped_scope, scope);
+        // Trailing space on <Prefix> is preserved literally and therefore rejected by AccessPointScope::validate().
+        let trailing_ws_prefix = r#"<PutAccessPointScopeRequest><Scope><Permissions><Permission>PutObject</Permission></Permissions><Prefixes><Prefix>a &amp; b/ </Prefix></Prefixes></Scope></PutAccessPointScopeRequest>"#;
+        assert!(parse_access_point_scope_xml(trailing_ws_prefix.as_bytes()).is_err());
 
-        let tag_xml = r#"<TagResourceRequest><Tags><Tag><Key>k &amp; 1</Key><Value>v &quot;2&quot;</Value></Tag></Tags></TagResourceRequest>"#;
+        let tag_xml = r#"<TagResourceRequest><Tags><Tag><Key>  k &amp; 1  </Key><Value>  v &quot;2&quot;  </Value></Tag><Tag><Key> ws-only </Key><Value>   </Value></Tag><Tag><Key>empty-val</Key><Value/></Tag></Tags></TagResourceRequest>"#;
         let tags = parse_tag_resource_xml(tag_xml.as_bytes()).unwrap();
-        assert_eq!(tags.get("k & 1").map(String::as_str), Some("v \"2\""));
+        assert_eq!(tags.get("  k & 1  ").map(String::as_str), Some("  v \"2\"  "));
+        assert_eq!(tags.get(" ws-only ").map(String::as_str), Some("   "));
+        assert_eq!(tags.get("empty-val").map(String::as_str), Some(""));
+        let roundtripped_tags = parse_tag_resource_xml(render_list_tags_xml(&tags).as_bytes()).unwrap();
+        assert_eq!(roundtripped_tags, tags);
+
+        let cap_ws_xml = r#"<CreateAccessPointRequest><Bucket>b--use1-az1--x-s3</Bucket><Scope><Permissions><Permission>GetObject</Permission></Permissions><Prefixes><Prefix>  leading &amp; dir/</Prefix></Prefixes></Scope><Tags><Tag><Key> env </Key><Value>  prod  </Value></Tag></Tags></CreateAccessPointRequest>"#;
+        let cap_ws = parse_create_access_point_xml(cap_ws_xml.as_bytes()).unwrap();
+        assert_eq!(cap_ws.scope.unwrap().prefixes, vec!["  leading & dir/"]);
+        assert_eq!(cap_ws.tags.get(" env ").map(String::as_str), Some("  prod  "));
+    }
+
+    #[test]
+    fn xml_parsers_reject_malformed_and_duplicate_leaf_elements() {
+        // PutAccessPointPolicy: duplicate/empty/nested/bad-charref/unclosed
+        for bad in [
+            "<PutAccessPointPolicyRequest><Policy>{}</Policy><Policy>{}</Policy></PutAccessPointPolicyRequest>",
+            "<PutAccessPointPolicyRequest><Policy>{}</Policy><Policy/></PutAccessPointPolicyRequest>",
+            "<PutAccessPointPolicyRequest><Policy/></PutAccessPointPolicyRequest>",
+            "<PutAccessPointPolicyRequest><Policy>   </Policy></PutAccessPointPolicyRequest>",
+            "<PutAccessPointPolicyRequest><Policy><nested/>{}</Policy></PutAccessPointPolicyRequest>",
+            "<PutAccessPointPolicyRequest><Policy>&#0;</Policy></PutAccessPointPolicyRequest>",
+            "<PutAccessPointPolicyRequest><Policy>&#xZZ;</Policy></PutAccessPointPolicyRequest>",
+            "<PutAccessPointPolicyRequest><Policy>{}</PutAccessPointPolicyRequest>",
+        ] {
+            assert!(
+                parse_access_point_policy_xml(bad.as_bytes()).is_err(),
+                "expected Err for policy XML: {bad}"
+            );
+        }
+
+        // CreateAccessPoint: duplicate/empty/nested Bucket, Scope, Permission, Prefix, Tag Key/Value
+        for bad in [
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Bucket/></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket/></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a<nested/>b--use1-az1--x-s3</Bucket></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Scope><Permissions><Permission>GetObject</Permission></Permissions></Scope><Scope><Permissions><Permission>PutObject</Permission></Permissions></Scope></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Scope><Permissions><Permission/></Permissions></Scope></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Scope><Permissions><Permission>GetObject</Permission></Permissions><Prefixes><Prefix/></Prefixes></Scope></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Scope><Permissions><Permission>GetObject</Permission></Permissions><Prefixes><Prefix>a<x/>b/</Prefix></Prefixes></Scope></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Tags><Tag><Key>a</Key><Key>b</Key><Value>v</Value></Tag></Tags></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Tags><Tag><Key>a</Key><Value>1</Value><Value>2</Value></Tag></Tags></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Tags><Tag><Key>a</Key><Value>1</Value></Tag><Tag><Key>a</Key><Value>2</Value></Tag></Tags></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Tags><Tag><Key>a<x/></Key><Value>1</Value></Tag></Tags></CreateAccessPointRequest>",
+            "<CreateAccessPointRequest><Bucket>a--use1-az1--x-s3</Bucket><Tags><Tag/></Tags></CreateAccessPointRequest>",
+        ] {
+            assert!(
+                parse_create_access_point_xml(bad.as_bytes()).is_err(),
+                "expected Err for create AP XML: {bad}"
+            );
+        }
+
+        // PutAccessPointScope: duplicate Scope, empty/nested Permission or Prefix
+        for bad in [
+            "<PutAccessPointScopeRequest><Scope><Permissions><Permission>GetObject</Permission></Permissions></Scope><Scope/></PutAccessPointScopeRequest>",
+            "<PutAccessPointScopeRequest><Scope><Permissions><Permission></Permission></Permissions></Scope></PutAccessPointScopeRequest>",
+            "<PutAccessPointScopeRequest><Scope><Permissions><Permission/></Permissions></Scope></PutAccessPointScopeRequest>",
+            "<PutAccessPointScopeRequest><Scope><Permissions><Permission>GetObject</Permission></Permissions><Prefixes><Prefix></Prefix></Prefixes></Scope></PutAccessPointScopeRequest>",
+            "<PutAccessPointScopeRequest><Scope><Permissions><Permission>GetObject</Permission></Permissions><Prefixes><Prefix/></Prefixes></Scope></PutAccessPointScopeRequest>",
+            "<PutAccessPointScopeRequest><Scope><Permissions><Permission>Get<x/>Object</Permission></Permissions></Scope></PutAccessPointScopeRequest>",
+            "<PutAccessPointScopeRequest><Scope><Permissions><Permission>GetObject</Permission></Permissions><Prefixes><Prefix>a<x/>/</Prefix></Prefixes></Scope></PutAccessPointScopeRequest>",
+        ] {
+            assert!(parse_access_point_scope_xml(bad.as_bytes()).is_err(), "expected Err for scope XML: {bad}");
+        }
+
+        // TagResource: duplicate Key/Value, missing/empty Key even after valid Tag, duplicate tag key, nested leaf, unknown entity
+        for bad in [
+            "<TagResourceRequest><Tags><Tag><Key>a</Key><Key>b</Key><Value>1</Value></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key>a</Key><Key/></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key>a</Key><Value>1</Value><Value>2</Value></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key>a</Key><Value>1</Value><Value/></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key>good</Key><Value>1</Value></Tag><Tag><Value>orphan</Value></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key></Key><Value>1</Value></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key/><Value>1</Value></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag/></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key>dup</Key><Value>1</Value></Tag><Tag><Key>dup</Key><Value>2</Value></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key>a<x/></Key><Value>1</Value></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key>a</Key><Value>1<x/></Value></Tag></Tags></TagResourceRequest>",
+            "<TagResourceRequest><Tags><Tag><Key>a</Key><Value>&unknown;</Value></Tag></Tags></TagResourceRequest>",
+        ] {
+            assert!(parse_tag_resource_xml(bad.as_bytes()).is_err(), "expected Err for tag XML: {bad}");
+        }
     }
 }
