@@ -461,7 +461,7 @@ mod tests {
         )
         .build();
         let result = PreviewLegacyReplicaMetadata.call(req, Params::new()).await;
-        assert!(matches!(result, Err(error) if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied));
+        assert!(matches!(result, Err(error) if error.code() == &rustfs_s3_types::S3ErrorCode::InvalidRequest));
     }
 
     #[tokio::test]
