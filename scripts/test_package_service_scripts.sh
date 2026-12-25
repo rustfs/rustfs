@@ -159,15 +159,23 @@ DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 grep -Fxq '[Service]' "$dropin_file"
 
-# systemd-analyze verify must accept the generated section; a missing [Service]
-# header would leave ReadWritePaths in [Install] and make verify fail.
+# systemd-analyze verify must accept the generated drop-in; without [Service],
+# ReadWritePaths would be assigned outside a section and verification would fail.
 if command -v systemd-analyze >/dev/null 2>&1; then
-  verify_unit="${test_tmp}/verify-rustfs.service"
-  {
-    printf '[Unit]\nDescription=rustfs package drop-in verification\n\n[Service]\nExecStart=/bin/true\n\n[Install]\nWantedBy=multi-user.target\n'
-    cat "$dropin_file"
-  } > "$verify_unit"
-  if ! systemd-analyze verify "$verify_unit" > "${test_tmp}/verify.log" 2>&1; then
+  verify_root="${test_tmp}/verify-units"
+  mkdir -p "${verify_root}/rustfs-verify.service.d"
+  cp "$dropin_file" "${verify_root}/rustfs-verify.service.d/10-rustfs-package-paths.conf"
+  cat > "${verify_root}/rustfs-verify.service" <<'UNIT'
+[Unit]
+Description=rustfs package drop-in verification
+
+[Service]
+ExecStart=/bin/true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  if ! SYSTEMD_UNIT_PATH="${verify_root}:" systemd-analyze verify rustfs-verify.service > "${test_tmp}/verify.log" 2>&1; then
     cat "${test_tmp}/verify.log" >&2
     echo "FAIL: systemd-analyze verify rejected generated drop-in" >&2
     exit 1
