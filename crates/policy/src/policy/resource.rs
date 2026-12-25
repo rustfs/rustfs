@@ -702,6 +702,14 @@ impl TryFrom<&str> for Resource {
     }
 }
 
+impl std::str::FromStr for Resource {
+    type Err = Error;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl Validator for Resource {
     type Error = Error;
     fn is_valid(&self) -> std::result::Result<(), Error> {

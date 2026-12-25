@@ -287,7 +287,7 @@ async fn buffered_output_pauses_but_does_not_reset_elapsed_inactivity() {
     ready.store(true, Ordering::Release);
     assert_eq!(read.await.expect("transform releases buffered output"), 1);
     tokio::time::advance(Duration::from_secs(600)).await;
-    let mut read = Box::pin(reader.read(&mut buffer));
+    let mut read = std::pin::pin!(reader.read(&mut buffer));
     assert!(poll!(read.as_mut()).is_pending());
     tokio::time::advance(Duration::from_secs(99)).await;
     assert!(poll!(read.as_mut()).is_pending());

@@ -54,6 +54,14 @@ impl TryFrom<&str> for KeyName {
     }
 }
 
+impl std::str::FromStr for KeyName {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 /// Canonical condition-map key for the resolved service-account parent.
 pub const SVC_TARGET_USER: &str = "TargetUser";
 

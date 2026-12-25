@@ -294,6 +294,14 @@ impl TryFrom<&str> for Action {
     }
 }
 
+impl std::str::FromStr for Action {
+    type Err = Error;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 /// AWS S3 Express One Zone (`s3express:*`) authorization actions.
 #[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, IntoStaticStr, Debug, Copy, EnumString)]
 #[serde(try_from = "&str", into = "&str")]
