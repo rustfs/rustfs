@@ -1819,13 +1819,24 @@ fn select_admin_data_usage_snapshot(
             // Sets marked `observation_only` carry cycle/epoch provenance solely
             // for per-bucket companion observations and did not contribute to
             // `observed.buckets_usage`.
-            if authoritative_format
-                && observed
-                    .usage_snapshot_set_states
-                    .iter()
-                    .any(|state| !state.tombstone && (state.scanner_cycle.is_none() || state.observation_only))
-            {
-                return (authoritative, authoritative_format);
+            if authoritative_format && observed_has_incomplete_live_set_bucket_usage(&observed) {
+                let observed_identity = observed.snapshot_identity();
+                let has_candidate_observation = observed.usage_snapshot_bucket_observations.values().any(|obs| {
+                    obs.version == rustfs_data_usage::DATA_USAGE_BUCKET_OBSERVATION_VERSION
+                        && obs.snapshot_identity == observed_identity
+                        && !obs.sources.is_empty()
+                });
+                if !has_candidate_observation {
+                    return (authoritative, authoritative_format);
+                }
+                // Incomplete or observation-only sets must never merge partial
+                // `buckets_usage` over the authoritative baseline, while
+                // verified full-source per-bucket observations stay displayable.
+                let mut observed_only = observed;
+                observed_only.buckets_usage.clear();
+                observed_only.bucket_sizes.clear();
+                observed_only.buckets_count = 0;
+                return (merge_partial_observation_for_admin(authoritative, observed_only), true);
             }
             (merge_partial_observation_for_admin(authoritative, observed), true)
         }
@@ -1854,7 +1865,7 @@ fn select_admin_data_usage_snapshot(
     }
 }
 
-fn has_observations_from_same_bootstrap(observed: &DataUsageInfo, current: &DataUsageInfo) -> bool {
+pub(super) fn has_observations_from_same_bootstrap(observed: &DataUsageInfo, current: &DataUsageInfo) -> bool {
     let Some(previous) = observed.usage_snapshot_authoritative_baseline else {
         return false;
     };

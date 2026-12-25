@@ -1580,3 +1580,272 @@ async fn default_admin_usage_on_bootstrap_retains_prior_and_new_certified_bucket
     invalidate_data_usage_snapshot_cache().await;
     invalidate_admin_data_usage_snapshot_cache().await;
 }
+
+#[tokio::test]
+#[serial]
+async fn post_baseline_observation_only_companion_retains_certified_buckets_and_full_source_observations() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_temp_dir, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+
+    let cold = "cold-base";
+    let hot = "hot-obs";
+    let partial = "partial-subset";
+    let mut incarnations = HashMap::new();
+    for name in [cold, hot, partial] {
+        store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+        let id = store.bucket_incarnation_id_from_disk(name).await.unwrap();
+        incarnations.insert(name.to_string(), id.to_string());
+    }
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let plan = [7u8; 32];
+
+    let mut cold_usage = BucketUsageInfo {
+        bucket_incarnation: Some(incarnations[cold].clone()),
+        objects_count: 4,
+        versions_count: 4,
+        size: 400,
+        ..Default::default()
+    };
+    cold_usage.certify(BucketUsageCertification {
+        epoch: 1,
+        cycle: 1,
+        certified_at: t0,
+    });
+    let set_states_base: Vec<DataUsageSnapshotSetState> = store
+        .all_set_disks()
+        .into_iter()
+        .map(|s| DataUsageSnapshotSetState {
+            pool_index: u64::try_from(s.pool_index).unwrap(),
+            set_index: u64::try_from(s.set_index).unwrap(),
+            scanner_epoch: Some(1),
+            scanner_cycle: Some(1),
+            scan_plan_digest: Some(plan),
+            complete: true,
+            tombstone: false,
+            observation_only: false,
+            segment_invalidation_proof: None,
+        })
+        .collect();
+    let baseline = DataUsageInfo {
+        last_update: Some(t0),
+        scanner_epoch: Some(1),
+        scanner_cycle: Some(1),
+        buckets_count: 1,
+        bucket_sizes: HashMap::from([(cold.into(), 400)]),
+        buckets_usage: HashMap::from([(cold.into(), cold_usage)]),
+        objects_total_count: 4,
+        versions_total_count: 4,
+        objects_total_size: 400,
+        usage_snapshot_complete: true,
+        usage_snapshot_converged: Some(true),
+        usage_snapshot_set_states: set_states_base.clone(),
+        ..Default::default()
+    };
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), serde_json::to_vec(&baseline).unwrap())
+        .await
+        .unwrap();
+
+    // Cycle 2 produces a partial observation companion where live sets are
+    // marked `observation_only = true` (as emitted on mixed cycles or
+    // observation-only multi-set sweeps). Partial `buckets_usage` must be
+    // discarded, while full-source `usage_snapshot_bucket_observations` must
+    // be preserved alongside carried certified baseline buckets.
+    let completed_at = t0 + Duration::from_secs(30);
+    let set_states_obs: Vec<DataUsageSnapshotSetState> = set_states_base
+        .iter()
+        .map(|s| DataUsageSnapshotSetState {
+            scanner_cycle: Some(2),
+            complete: false,
+            observation_only: true,
+            ..s.clone()
+        })
+        .collect();
+    let mut observed = DataUsageInfo {
+        last_update: Some(completed_at),
+        scanner_epoch: Some(1),
+        scanner_cycle: Some(2),
+        buckets_count: 1,
+        bucket_sizes: HashMap::from([(partial.into(), 999)]),
+        buckets_usage: HashMap::from([(
+            partial.into(),
+            BucketUsageInfo {
+                bucket_incarnation: Some(incarnations[partial].clone()),
+                objects_count: 9,
+                size: 999,
+                ..Default::default()
+            },
+        )]),
+        objects_total_count: 9,
+        objects_total_size: 999,
+        usage_snapshot_partial: true,
+        usage_snapshot_observational: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: Some(baseline.snapshot_identity()),
+        usage_snapshot_set_states: set_states_obs,
+        ..Default::default()
+    };
+    let mut hot_usage = BucketUsageInfo {
+        bucket_incarnation: Some(incarnations[hot].clone()),
+        objects_count: 50,
+        versions_count: 50,
+        size: 5000,
+        ..Default::default()
+    };
+    hot_usage.mark_observed();
+    observed.usage_snapshot_bucket_observations.insert(
+        hot.to_string(),
+        DataUsageBucketObservation {
+            local_walk_started_at: None,
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: hot_usage,
+            snapshot_identity: observed.snapshot_identity(),
+            completed_at,
+            sources: set_states_base
+                .iter()
+                .map(|s| DataUsageBucketObservationSource {
+                    pool_index: s.pool_index,
+                    set_index: s.set_index,
+                    bucket_incarnation: incarnations[hot].clone(),
+                    scanner_epoch: 1,
+                    scanner_cycle: 2,
+                    scan_plan_digest: plan,
+                    started_plan: [2; 32],
+                    requested_plan: [3; 32],
+                    completed_at,
+                })
+                .collect(),
+        },
+    );
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+
+    let admin = load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("post-baseline observation_only companion should project full-source observation");
+    assert!(admin.usage_snapshot_admin_projection);
+    assert!(!admin.is_complete_bucket_usage_snapshot());
+    assert_eq!(admin.buckets_usage[cold].size, 400);
+    assert_eq!(admin.buckets_usage[cold].usage_value_state, Some(BucketUsageValueState::Carried));
+    assert_eq!(admin.buckets_usage[hot].size, 5000);
+    assert_eq!(admin.buckets_usage[hot].usage_value_state, Some(BucketUsageValueState::Observed));
+    assert!(
+        !admin.buckets_usage.contains_key(partial),
+        "partial-set buckets_usage must never leak over an authoritative baseline"
+    );
+    assert_eq!(admin.objects_total_size, 400 + 5000);
+
+    // Quota baseline must remain completely isolated from observation_only companions:
+    // only the authoritative complete baseline bucket (`cold`) may appear, never `partial` or `hot`.
+    let quota_loaded = load_data_usage_from_backend_with_baseline(store.clone())
+        .await
+        .expect("quota load");
+    assert_eq!(
+        quota_loaded.degraded_baseline,
+        HashMap::from([(cold.to_string(), 400)]),
+        "observation_only companion must never backfill partial or observed buckets into quota baseline"
+    );
+
+    // Forged / mismatched snapshot_identity observations must NOT demote the
+    // complete authoritative baseline.
+    let mut forged = observed.clone();
+    forged
+        .usage_snapshot_bucket_observations
+        .get_mut(hot)
+        .unwrap()
+        .snapshot_identity
+        .scanner_cycle = Some(999);
+    let (selected_forged, _) = select_admin_data_usage_snapshot(baseline.clone(), true, Some(forged));
+    assert!(
+        selected_forged.is_complete_bucket_usage_snapshot(),
+        "forged observation must leave complete authoritative baseline untouched"
+    );
+    assert!(selected_forged.usage_snapshot_bucket_observations.is_empty());
+
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn strict_snapshot_retains_bootstrap_observation_across_leader_epoch_fence() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_temp_dir, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+
+    let hot = "hot-fenced";
+    store.make_bucket(hot, &MakeBucketOptions::default()).await.unwrap();
+    let incarnation = store.bucket_incarnation_id_from_disk(hot).await.unwrap().to_string();
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_100);
+    let old_bootstrap = DataUsageInfo::bootstrap_marker(start, Some(2));
+    let new_bootstrap = DataUsageInfo::bootstrap_marker(start, Some(3));
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&new_bootstrap).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let mut observed = companion_snapshot(hot, uuid::Uuid::parse_str(&incarnation).unwrap());
+    observed.usage_snapshot_complete = false;
+    observed.usage_snapshot_partial = true;
+    observed.usage_snapshot_observational = true;
+    observed.usage_snapshot_authoritative_baseline = Some(old_bootstrap.snapshot_identity());
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let view = load_admin_usage_snapshot(store.clone(), &[hot.to_string()])
+        .await
+        .expect("strict snapshot view across bootstrap epoch fence");
+    assert_eq!(
+        view.observed_buckets.get(hot).map(|o| (o.objects, o.size)),
+        Some((25, 250)),
+        "?view=snapshot must preserve same-bootstrap observation across leader epoch fence"
+    );
+    assert!(view.usage.buckets_usage.is_empty());
+
+    // A different rebuild generation must fence the pre-restart observation.
+    let mut rebuilt = new_bootstrap.clone();
+    rebuilt.usage_snapshot_rebuild_generation = Some(uuid::Uuid::from_u128(0xAA).to_string());
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), serde_json::to_vec(&rebuilt).unwrap())
+        .await
+        .unwrap();
+    let fenced_view = load_admin_usage_snapshot(store.clone(), &[hot.to_string()])
+        .await
+        .expect("strict snapshot view after rebuild generation change");
+    assert!(
+        fenced_view.observed_buckets.is_empty(),
+        "rebuild generation change must fence bootstrap observation on ?view=snapshot"
+    );
+
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+}
