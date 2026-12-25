@@ -3211,7 +3211,12 @@ where
 
         if !auth.direct_owner {
             match plugin {
-                PolicyPluginState::Ready(client) => return Ok(client.is_allowed(&effective_args).await),
+                PolicyPluginState::Ready(client) => {
+                    if matches!(effective_args.action, Action::S3Action(_)) {
+                        return self.eval_opa_prepared(&effective_args).await;
+                    }
+                    return Ok(client.is_allowed(&effective_args).await);
+                }
                 PolicyPluginState::Initializing | PolicyPluginState::Failed => return Err(IamError::IamSysNotInitialized),
                 PolicyPluginState::Disabled => {}
             }
@@ -3303,6 +3308,8 @@ where
             || args.claims.contains_key(SESSION_POLICY_NAME)
             || args.claims.contains_key(SESSION_POLICY_NAME_EXTRACTED)
             || args.claims.contains_key(VERIFIED_FEDERATED_POLICY_CLAIM)
+            || args.claims.contains_key("roleArn")
+            || args.claims.get("iss").and_then(Value::as_str) == Some("rustfs-oidc")
             || is_rustfs_oidc_claims(args.claims);
         let direct_owner = args.is_owner
             && !marked
@@ -3326,19 +3333,25 @@ where
         }
         let identity = match current_identity {
             Some(identity) => identity,
-            None if !resolve_identity && !args.claims.contains_key("parent") => {
-                return Ok(ResourcePolicyAuth {
-                    identity_policy: Policy::default(),
-                    owner: false,
-                    direct_owner: false,
-                    parent_account: None,
-                    resource_deny_parent: None,
-                    resource_allow_parent: None,
-                    boundaries: Vec::new(),
-                    groups: self.resource_policy_groups(args.groups, args.account),
-                });
+            None => {
+                self.store.load_user(args.account).await?;
+                match self.store.get_user(args.account).await {
+                    Some(identity) => identity,
+                    None if !resolve_identity && !derived_claims => {
+                        return Ok(ResourcePolicyAuth {
+                            identity_policy: Policy::default(),
+                            owner: false,
+                            direct_owner: false,
+                            parent_account: None,
+                            resource_deny_parent: None,
+                            resource_allow_parent: None,
+                            boundaries: Vec::new(),
+                            groups: self.resource_policy_groups(args.groups, args.account),
+                        });
+                    }
+                    None => return Err(IamError::IAMActionNotAllowed),
+                }
             }
-            None => self.resource_policy_identity(args.account).await?,
         };
         if !identity.credentials.is_valid() {
             return Err(IamError::IAMActionNotAllowed);
@@ -5054,6 +5067,109 @@ mod tests {
                     iam.is_allowed_with_resource_policy(&deny_only, None).await,
                     Err(Error::InvalidArgument)
                 ));
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn resource_policy_opa_path_loads_bucket_tags_and_fails_closed() {
+            fixture(|iam| async move {
+                let conditions = HashMap::from([
+                    ("userid".to_owned(), vec!["tag-user".to_owned()]),
+                    ("ExistingBucketTag/Department".to_owned(), vec!["forged".to_owned()]),
+                    ("existingbuckettag/role".to_owned(), vec!["forged".to_owned()]),
+                ]);
+                let claims = HashMap::from([("keystone_scope".to_owned(), json!("project"))]);
+                let mut request = args("keystone:tag-user", &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "finance";
+                request.object = "";
+                *iam.store.api.bucket_tags.lock().expect("tag state") =
+                    Ok(HashMap::from([("Department".to_owned(), "Finance".to_owned())]));
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                assert!(
+                    matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)),
+                    "OPA resource-policy path must authorize with loaded bucket tags"
+                );
+                let input = receiver.await.expect("resource-policy OPA input");
+                assert_eq!(
+                    input["input"]["context"]["conditions"],
+                    json!({"userid": ["tag-user"], "ExistingBucketTag/Department": ["Finance"]}),
+                    "OPA resource-policy path must replace untrusted bucket tag conditions"
+                );
+
+                *iam.store.api.bucket_tags.lock().expect("tag state") = Err(Error::other("bucket metadata unavailable"));
+                let result = iam.is_allowed_with_resource_policy(&request, None).await;
+                assert!(
+                    result.is_err(),
+                    "OPA resource-policy path must propagate unreadable bucket tags: {result:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn resource_policy_opa_path_rejects_disabled_and_derived_identities() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+
+                let disabled = UserIdentity::from(Credentials {
+                    access_key: "disabled-resource-user".to_owned(),
+                    secret_key: "disabled-resource-secret".to_owned(),
+                    status: rustfs_policy::auth::ACCOUNT_OFF.to_owned(),
+                    ..Default::default()
+                });
+                iam.store
+                    .api
+                    .save_user_identity("disabled-resource-user", UserType::Reg, disabled, None)
+                    .await
+                    .expect("persist disabled resource-policy user");
+                let claims = HashMap::new();
+                let mut request = args("disabled-resource-user", &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                let result = iam.is_allowed_with_resource_policy(&request, None).await;
+                assert!(
+                    matches!(result, Err(Error::IAMActionNotAllowed)),
+                    "disabled local user must not pass through OPA: {result:?}"
+                );
+
+                for (account, claim, value) in [
+                    ("missing-session-policy", "sessionPolicy", json!("opaque")),
+                    ("missing-extracted-session", "sessionPolicy-extracted", json!("opaque")),
+                    ("missing-federated", "x-rustfs-internal-federated-policy", json!(true)),
+                    ("missing-role", "roleArn", json!("arn:aws:sts::123456789012:role/test")),
+                    ("missing-oidc", "iss", json!("rustfs-oidc")),
+                ] {
+                    let claims = HashMap::from([(claim.to_owned(), value)]);
+                    let mut request = args(account, &claims, &conditions);
+                    request.action = Action::S3Action(S3Action::ListBucketAction);
+                    request.bucket = "bucket";
+                    request.object = "";
+                    let result = iam.is_allowed_with_resource_policy(&request, None).await;
+                    assert!(
+                        matches!(result, Err(Error::IAMActionNotAllowed)),
+                        "{claim} on a missing identity must not pass through OPA: {result:?}"
+                    );
+                }
+
+                let external_claims = HashMap::from([("keystone_scope".to_owned(), json!("project"))]);
+                let mut request = args("keystone:allowed-user", &external_claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                *iam.store.api.bucket_tags.lock().expect("tag state") = Ok(HashMap::new());
+                assert!(
+                    matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)),
+                    "genuine external identity must still reach OPA"
+                );
+                receiver.await.expect("external identity reaches OPA");
             })
             .await;
         }

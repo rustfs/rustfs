@@ -9,7 +9,7 @@ use super::function::is_server_derived_condition_key;
 use super::resource::{Resource, ResourceToken, resolve_resource_tokens};
 use super::statement::{BPStatement, s3vectors_request_is_valid, variable_resolver_for_policy_args};
 use super::utils::wildcard;
-use super::variables::{PolicyVariableResolver, VariableContext, VariableResolver};
+use super::variables::{PolicyVariableResolver, VariableResolver};
 use super::{Args, BucketPolicy, BucketPolicyArgs, Effect, Functions, Policy, ResourceSet};
 use std::collections::HashMap;
 
@@ -273,248 +273,386 @@ fn probe_target(action: &Action) -> ProbeTarget {
     }
 }
 
-fn bucket_variable_resolver(args: &BucketPolicyArgs<'_>) -> VariableResolver {
-    let mut context = VariableContext::new();
-    context.conditions = args.conditions.clone();
-    context.account_id = Some(args.account.to_string());
-    context.username = Some(
-        args.conditions
-            .get("username")
-            .and_then(|values| values.first())
-            .cloned()
-            .unwrap_or_else(|| args.account.to_string()),
-    );
-    VariableResolver::new(context)
+#[derive(Clone, Copy, Debug)]
+enum ProbeToken<'a> {
+    Literal(u8),
+    Any,
+    Star,
+    Values(&'a [String]),
 }
 
-#[derive(Default)]
-struct ProbeNfaNode {
-    epsilon: Vec<usize>,
-    literal: Vec<(u8, usize)>,
-    any: Vec<usize>,
-    wildcard: Vec<usize>,
-    boundary: Option<usize>,
+fn canonical_probe_tokens(tokens: &[ResourceToken]) -> Vec<ProbeToken<'_>> {
+    let mut canonical = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let probe = match token {
+            ResourceToken::Literal(byte) => ProbeToken::Literal(*byte),
+            ResourceToken::Any => ProbeToken::Any,
+            ResourceToken::Star => ProbeToken::Star,
+            ResourceToken::Values(values) => ProbeToken::Values(values.as_slice()),
+        };
+        if matches!(probe, ProbeToken::Star) && canonical.last().is_some_and(|token| matches!(token, ProbeToken::Star)) {
+            continue;
+        }
+        canonical.push(probe);
+    }
+    canonical
 }
 
-struct ProbeNfa {
-    nodes: Vec<ProbeNfaNode>,
-    accept: usize,
-}
-
-impl ProbeNfa {
-    fn compile(tokens: &[ResourceToken]) -> Self {
-        let mut nodes = vec![ProbeNfaNode {
-            boundary: Some(0),
-            ..Default::default()
-        }];
-        let mut current = 0;
-        for (index, token) in tokens.iter().enumerate() {
-            match token {
-                ResourceToken::Literal(byte) => {
-                    let next = nodes.len();
-                    nodes.push(ProbeNfaNode {
-                        boundary: Some(index + 1),
-                        ..Default::default()
-                    });
-                    nodes[current].literal.push((*byte, next));
-                    current = next;
-                }
-                ResourceToken::Any => {
-                    let next = nodes.len();
-                    nodes.push(ProbeNfaNode {
-                        boundary: Some(index + 1),
-                        ..Default::default()
-                    });
-                    nodes[current].any.push(next);
-                    current = next;
-                }
-                ResourceToken::Star => {
-                    let next = nodes.len();
-                    nodes.push(ProbeNfaNode {
-                        boundary: Some(index + 1),
-                        ..Default::default()
-                    });
-                    nodes[current].epsilon.push(next);
-                    nodes[current].wildcard.push(current);
-                    current = next;
-                }
-                ResourceToken::Values(values) => {
-                    let end = nodes.len();
-                    nodes.push(ProbeNfaNode {
-                        boundary: Some(index + 1),
-                        ..Default::default()
-                    });
-                    for value in values {
-                        let mut cursor = current;
-                        for &byte in value.as_bytes() {
-                            let next = nodes.len();
-                            nodes.push(ProbeNfaNode::default());
-                            nodes[cursor].literal.push((byte, next));
-                            cursor = next;
-                        }
-                        nodes[cursor].epsilon.push(end);
-                    }
-                    current = end;
-                }
-            }
-        }
-        Self { nodes, accept: current }
-    }
-
-    fn closure(&self, mut states: Vec<bool>) -> Vec<bool> {
-        let mut stack: Vec<usize> = (0..states.len()).filter(|&index| states[index]).collect();
-        while let Some(index) = stack.pop() {
-            for &next in &self.nodes[index].epsilon {
-                if !states[next] {
-                    states[next] = true;
-                    stack.push(next);
-                }
-            }
-        }
-        states
-    }
-
-    fn start_states(&self) -> Vec<bool> {
-        let mut states = vec![false; self.nodes.len()];
-        states[0] = true;
-        self.closure(states)
-    }
-
-    fn step(&self, states: &[bool], byte: u8) -> Vec<bool> {
-        let mut next = vec![false; self.nodes.len()];
-        for (index, &active) in states.iter().enumerate() {
-            if !active {
-                continue;
-            }
-            let node = &self.nodes[index];
-            for &(literal, target) in &node.literal {
-                if literal == byte {
-                    next[target] = true;
-                }
-            }
-            for &target in &node.any {
-                next[target] = true;
-            }
-            for &target in &node.wildcard {
-                next[target] = true;
-            }
-        }
-        self.closure(next)
-    }
-
-    fn consume_prefix(&self, bytes: &[u8]) -> Vec<bool> {
-        let mut states = self.start_states();
-        for &byte in bytes {
-            states = self.step(&states, byte);
-            if !states.iter().any(|&active| active) {
-                break;
-            }
-        }
-        states
-    }
-
-    fn move_any(&self, states: &[bool]) -> Vec<bool> {
-        let mut next = vec![false; self.nodes.len()];
-        for (index, &active) in states.iter().enumerate() {
-            if !active {
-                continue;
-            }
-            let node = &self.nodes[index];
-            for &(_, target) in &node.literal {
-                next[target] = true;
-            }
-            for &target in &node.any {
-                next[target] = true;
-            }
-            for &target in &node.wildcard {
-                next[target] = true;
-            }
-        }
-        self.closure(next)
-    }
-
-    fn visit(&self, start: usize, visited: &mut [bool], stack: &mut Vec<usize>) {
-        let mut pending = vec![start];
-        while let Some(index) = pending.pop() {
-            if visited[index] {
-                continue;
-            }
-            visited[index] = true;
-            stack.push(index);
-            pending.extend_from_slice(&self.nodes[index].epsilon);
-        }
-    }
-
-    fn overlaps_objects(&self, tokens: &[ResourceToken], bucket: &str) -> bool {
-        if bucket.is_empty() {
-            return false;
-        }
-        let prefix = format!("{bucket}/");
-        let states = self.consume_prefix(prefix.as_bytes());
-        if !states.iter().any(|&active| active) {
-            return false;
-        }
-        let next = self.move_any(&states);
-        if !next.iter().any(|&active| active) {
-            return false;
-        }
-        let mut visited = vec![false; self.nodes.len()];
-        let mut stack = Vec::new();
-        for (index, &active) in next.iter().enumerate() {
-            if active {
-                self.visit(index, &mut visited, &mut stack);
-            }
-        }
-        while let Some(index) = stack.pop() {
-            if index == self.accept {
-                return true;
-            }
-            let node = &self.nodes[index];
-            for &(_, target) in &node.literal {
-                self.visit(target, &mut visited, &mut stack);
-            }
-            for &target in &node.any {
-                self.visit(target, &mut visited, &mut stack);
-            }
-            for &target in &node.wildcard {
-                self.visit(target, &mut visited, &mut stack);
-            }
-        }
-        let _ = tokens;
-        false
-    }
-
-    fn covers_all_objects(&self, tokens: &[ResourceToken], bucket: &str) -> bool {
-        if bucket.is_empty() {
-            return false;
-        }
-        let prefix = format!("{bucket}/");
-        let states = self.consume_prefix(prefix.as_bytes());
-        for (index, &active) in states.iter().enumerate() {
-            if !active {
-                continue;
-            }
-            let Some(boundary) = self.nodes[index].boundary else {
-                continue;
-            };
-            if tokens_allows_all_nonempty(&tokens[boundary..]) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-fn tokens_allows_all_nonempty(tokens: &[ResourceToken]) -> bool {
+fn covering_suffixes(tokens: &[ProbeToken<'_>]) -> Vec<bool> {
+    let mut covers = vec![false; tokens.len()];
     let mut has_star = false;
     let mut any_count = 0usize;
-    for token in tokens {
-        match token {
-            ResourceToken::Star => has_star = true,
-            ResourceToken::Any => any_count += 1,
-            ResourceToken::Literal(_) | ResourceToken::Values(_) => return false,
+    for (index, token) in tokens.iter().enumerate().rev() {
+        match *token {
+            ProbeToken::Star => has_star = true,
+            ProbeToken::Any => {
+                any_count += 1;
+                if any_count > 1 {
+                    break;
+                }
+            }
+            ProbeToken::Literal(_) | ProbeToken::Values(_) => break,
+        }
+        covers[index] = has_star;
+    }
+    covers
+}
+
+fn token_can_match_something(token: ProbeToken<'_>) -> bool {
+    match token {
+        ProbeToken::Literal(_) | ProbeToken::Any | ProbeToken::Star => true,
+        ProbeToken::Values(values) => !values.is_empty(),
+    }
+}
+
+fn token_can_match_nonempty(token: ProbeToken<'_>) -> bool {
+    match token {
+        ProbeToken::Literal(_) | ProbeToken::Any | ProbeToken::Star => true,
+        ProbeToken::Values(values) => values.iter().any(|value| !value.is_empty()),
+    }
+}
+
+fn token_can_match_empty(token: ProbeToken<'_>) -> bool {
+    match token {
+        ProbeToken::Star => true,
+        ProbeToken::Values(values) => values.iter().any(String::is_empty),
+        ProbeToken::Literal(_) | ProbeToken::Any => false,
+    }
+}
+
+fn suffix_capabilities(tokens: &[ProbeToken<'_>]) -> (Vec<bool>, Vec<bool>) {
+    let mut can_match = vec![true; tokens.len() + 1];
+    let mut can_match_nonempty = vec![false; tokens.len() + 1];
+    for index in (0..tokens.len()).rev() {
+        let token = tokens[index];
+        can_match[index] = token_can_match_something(token) && can_match[index + 1];
+        can_match_nonempty[index] = can_match[index + 1] && token_can_match_nonempty(token)
+            || can_match_nonempty[index + 1] && token_can_match_empty(token);
+    }
+    (can_match, can_match_nonempty)
+}
+
+fn advance_prefix_positions(token: ProbeToken<'_>, current: &[bool], prefix: &[u8], next: &mut [bool], partial_value: &mut bool) {
+    next.fill(false);
+    let length = prefix.len();
+    match token {
+        ProbeToken::Literal(byte) => {
+            for position in 0..length {
+                if current[position] && prefix[position] == byte {
+                    next[position + 1] = true;
+                }
+            }
+        }
+        ProbeToken::Any => {
+            for position in 0..length {
+                if current[position] {
+                    next[position + 1] = true;
+                }
+            }
+        }
+        ProbeToken::Star => {
+            if let Some(first) = current.iter().position(|&reachable| reachable) {
+                next[first..=length].fill(true);
+            }
+        }
+        ProbeToken::Values(values) => {
+            for position in 0..length {
+                if !current[position] {
+                    continue;
+                }
+                let remaining = &prefix[position..];
+                for value in values {
+                    let bytes = value.as_bytes();
+                    if remaining.starts_with(bytes) {
+                        next[position + bytes.len()] = true;
+                    } else if bytes.len() > remaining.len() && bytes.starts_with(remaining) {
+                        *partial_value = true;
+                    }
+                }
+            }
         }
     }
+}
+
+fn simple_pattern_counts(tokens: &[ProbeToken<'_>]) -> Option<(usize, bool)> {
+    let mut any_count = 0usize;
+    let mut has_star = false;
+    for token in tokens {
+        match token {
+            ProbeToken::Star => has_star = true,
+            ProbeToken::Any => any_count += 1,
+            ProbeToken::Literal(_) | ProbeToken::Values(_) => return None,
+        }
+    }
+    Some((any_count, has_star))
+}
+
+fn tokens_overlap_bucket_objects(tokens: &[ResourceToken], bucket: &str) -> bool {
+    if bucket.is_empty() {
+        return tokens_overlap_any_bucket_objects(tokens);
+    }
+    let canonical = canonical_probe_tokens(tokens);
+    let (suffix_can_match, suffix_can_match_nonempty) = suffix_capabilities(&canonical);
+    let prefix = format!("{bucket}/");
+    let bytes = prefix.as_bytes();
+    let length = bytes.len();
+    let mut current = vec![false; length + 1];
+    current[0] = true;
+    let mut next = vec![false; length + 1];
+    for (index, token) in canonical.iter().enumerate() {
+        if !current.iter().any(|&reachable| reachable) {
+            return false;
+        }
+        if matches!(token, ProbeToken::Star) && suffix_can_match[index + 1] {
+            return true;
+        }
+        if current[length] && suffix_can_match_nonempty[index] {
+            return true;
+        }
+        let mut partial = false;
+        advance_prefix_positions(*token, &current, bytes, &mut next, &mut partial);
+        if partial && suffix_can_match[index + 1] {
+            return true;
+        }
+        std::mem::swap(&mut current, &mut next);
+    }
+    false
+}
+
+fn tokens_cover_bucket_objects(tokens: &[ResourceToken], bucket: &str) -> bool {
+    if bucket.is_empty() {
+        return tokens_cover_any_bucket_objects(tokens);
+    }
+    let canonical = canonical_probe_tokens(tokens);
+    if let Some((any_count, has_star)) = simple_pattern_counts(&canonical) {
+        return has_star && any_count <= bucket.len() + 2;
+    }
+    let covers = covering_suffixes(&canonical);
+    let prefix = format!("{bucket}/");
+    let bytes = prefix.as_bytes();
+    let length = bytes.len();
+    let mut current = vec![false; length + 1];
+    current[0] = true;
+    let mut next = vec![false; length + 1];
+    for (index, token) in canonical.iter().enumerate() {
+        if !current.iter().any(|&reachable| reachable) {
+            return false;
+        }
+        if covers[index] {
+            return true;
+        }
+        let mut ignored_partial = false;
+        advance_prefix_positions(*token, &current, bytes, &mut next, &mut ignored_partial);
+        std::mem::swap(&mut current, &mut next);
+    }
+    false
+}
+
+fn advance_object_states(states: u8, token: ProbeToken<'_>) -> u8 {
+    const BUCKET_EMPTY: u8 = 1 << 0;
+    const BUCKET_READY: u8 = 1 << 1;
+    const KEY_EMPTY: u8 = 1 << 2;
+    const KEY_READY: u8 = 1 << 3;
+    let mut next = 0u8;
+    match token {
+        ProbeToken::Literal(byte) => {
+            if states & BUCKET_EMPTY != 0 && byte != b'/' {
+                next |= BUCKET_READY;
+            }
+            if states & BUCKET_READY != 0 {
+                next |= if byte == b'/' { KEY_EMPTY } else { BUCKET_READY };
+            }
+            if states & (KEY_EMPTY | KEY_READY) != 0 {
+                next |= KEY_READY;
+            }
+        }
+        ProbeToken::Any => {
+            if states & BUCKET_EMPTY != 0 {
+                next |= BUCKET_READY;
+            }
+            if states & BUCKET_READY != 0 {
+                next |= BUCKET_READY | KEY_EMPTY;
+            }
+            if states & (KEY_EMPTY | KEY_READY) != 0 {
+                next |= KEY_READY;
+            }
+        }
+        ProbeToken::Star => {
+            if states & BUCKET_EMPTY != 0 {
+                next |= BUCKET_EMPTY | BUCKET_READY | KEY_EMPTY | KEY_READY;
+            }
+            if states & BUCKET_READY != 0 {
+                next |= BUCKET_READY | KEY_EMPTY | KEY_READY;
+            }
+            if states & KEY_EMPTY != 0 {
+                next |= KEY_EMPTY | KEY_READY;
+            }
+            if states & KEY_READY != 0 {
+                next |= KEY_READY;
+            }
+        }
+        ProbeToken::Values(values) => {
+            for value in values {
+                let bytes = value.as_bytes();
+                if bytes.is_empty() {
+                    next |= states;
+                    continue;
+                }
+                let first = bytes[0];
+                let slash = bytes.iter().position(|&byte| byte == b'/');
+                let bucket_ready = if let Some(slash) = slash {
+                    if slash + 1 == bytes.len() { KEY_EMPTY } else { KEY_READY }
+                } else {
+                    BUCKET_READY
+                };
+                if states & BUCKET_EMPTY != 0 && first != b'/' {
+                    next |= bucket_ready;
+                }
+                if states & BUCKET_READY != 0 {
+                    next |= bucket_ready;
+                }
+                if states & (KEY_EMPTY | KEY_READY) != 0 {
+                    next |= KEY_READY;
+                }
+            }
+        }
+    }
+    next
+}
+
+fn tokens_overlap_any_bucket_objects(tokens: &[ResourceToken]) -> bool {
+    let mut states = 1u8;
+    for token in canonical_probe_tokens(tokens) {
+        states = advance_object_states(states, token);
+        if states == 0 {
+            return false;
+        }
+    }
+    states & (1 << 3) != 0
+}
+
+fn pattern_matches_every_nonempty_string(tokens: &[ProbeToken<'_>]) -> bool {
+    let Some((any_count, has_star)) = simple_pattern_counts(tokens) else {
+        return false;
+    };
+    has_star && any_count <= 1
+}
+
+fn prefix_tokens_cover_objects(tokens: &[ProbeToken<'_>], full_allowed: bool) -> bool {
+    if tokens.iter().any(|token| matches!(token, ProbeToken::Values(_))) {
+        return false;
+    }
+    let mut slash_index = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if let ProbeToken::Literal(byte) = token {
+            if *byte != b'/' || slash_index.is_some() {
+                return false;
+            }
+            slash_index = Some(index);
+        }
+    }
+    let Some(slash_index) = slash_index else {
+        let any_count = tokens.iter().filter(|token| matches!(token, ProbeToken::Any)).count();
+        return any_count <= 2 || (any_count == 3 && full_allowed);
+    };
+    let before = &tokens[..slash_index];
+    let after = &tokens[slash_index + 1..];
+    if !pattern_matches_every_nonempty_string(before) {
+        return false;
+    }
+    if after.is_empty() {
+        return true;
+    }
+    let any_count = after.iter().filter(|token| matches!(token, ProbeToken::Any)).count();
+    if full_allowed { any_count <= 1 } else { any_count == 0 }
+}
+
+fn tokens_cover_any_bucket_objects(tokens: &[ResourceToken]) -> bool {
+    let canonical = canonical_probe_tokens(tokens);
+    if let Some((any_count, has_star)) = simple_pattern_counts(&canonical) {
+        return has_star && any_count <= 3;
+    }
+    let covers = covering_suffixes(&canonical);
+    let Some(first_cover) = covers.iter().position(|&covered| covered) else {
+        return false;
+    };
+    let suffix_accepts_empty = canonical[first_cover..].iter().all(|token| matches!(token, ProbeToken::Star));
+    prefix_tokens_cover_objects(&canonical[..first_cover], suffix_accepts_empty)
+}
+
+fn advance_bucket_states(states: u8, token: ProbeToken<'_>) -> u8 {
+    const EMPTY: u8 = 1 << 0;
+    const READY: u8 = 1 << 1;
+    let mut next = 0u8;
+    match token {
+        ProbeToken::Literal(byte) => {
+            if byte != b'/' && states != 0 {
+                next |= READY;
+            }
+        }
+        ProbeToken::Any => {
+            if states != 0 {
+                next |= READY;
+            }
+        }
+        ProbeToken::Star => {
+            if states & EMPTY != 0 {
+                next |= EMPTY | READY;
+            }
+            if states & READY != 0 {
+                next |= READY;
+            }
+        }
+        ProbeToken::Values(values) => {
+            for value in values {
+                let bytes = value.as_bytes();
+                if bytes.is_empty() {
+                    next |= states;
+                } else if !bytes.contains(&b'/') && states != 0 {
+                    next |= READY;
+                }
+            }
+        }
+    }
+    next
+}
+
+fn tokens_match_some_bucket(tokens: &[ResourceToken]) -> bool {
+    let mut states = 1u8;
+    for token in canonical_probe_tokens(tokens) {
+        states = advance_bucket_states(states, token);
+        if states == 0 {
+            return false;
+        }
+    }
+    states & (1 << 1) != 0
+}
+
+fn tokens_cover_all_buckets(tokens: &[ResourceToken]) -> bool {
+    let canonical = canonical_probe_tokens(tokens);
+    let Some((any_count, has_star)) = simple_pattern_counts(&canonical) else {
+        return false;
+    };
     has_star && any_count <= 1
 }
 
@@ -535,7 +673,7 @@ fn object_policy_covers(
     match resource {
         Resource::All => true,
         Resource::S3(_) => match tokens {
-            Some(tokens) => ProbeNfa::compile(tokens).covers_all_objects(tokens, bucket),
+            Some(tokens) => tokens_cover_bucket_objects(tokens, bucket),
             None => unresolved_matches,
         },
         Resource::Kms(_) | Resource::S3Vectors(_) => false,
@@ -551,8 +689,26 @@ fn object_policy_overlaps(
     match resource {
         Resource::All => true,
         Resource::S3(_) => match tokens {
-            Some(tokens) => ProbeNfa::compile(tokens).overlaps_objects(tokens, bucket),
+            Some(tokens) => tokens_overlap_bucket_objects(tokens, bucket),
             None => unresolved_matches,
+        },
+        Resource::Kms(_) | Resource::S3Vectors(_) => false,
+    }
+}
+
+async fn unknown_bucket_resource_matches(
+    resource: &Resource,
+    conditions: &HashMap<String, Vec<String>>,
+    resolver: Option<&dyn PolicyVariableResolver>,
+    covers: bool,
+    unresolved_matches: bool,
+) -> bool {
+    match resource {
+        Resource::All => true,
+        Resource::S3(pattern) => match resolved_tokens(pattern, conditions, resolver).await {
+            Some(tokens) if covers => tokens_cover_all_buckets(&tokens),
+            Some(tokens) => tokens_match_some_bucket(&tokens),
+            None => pattern.contains("${") && unresolved_matches,
         },
         Resource::Kms(_) | Resource::S3Vectors(_) => false,
     }
@@ -575,6 +731,9 @@ async fn s3_resource_covers_target(
             object_policy_covers(resource, tokens.as_ref(), bucket, unresolved_matches)
         }
         ProbeTarget::Bucket => {
+            if bucket.is_empty() {
+                return unknown_bucket_resource_matches(resource, conditions, resolver, true, unresolved_matches).await;
+            }
             let resource_string = format!("{bucket}/");
             if let Resource::S3(pattern) = resource
                 && pattern.contains("${")
@@ -604,6 +763,9 @@ async fn s3_resource_matches_some_target(
             object_policy_overlaps(resource, tokens.as_ref(), bucket, false)
         }
         ProbeTarget::Bucket => {
+            if bucket.is_empty() {
+                return unknown_bucket_resource_matches(resource, conditions, resolver, false, false).await;
+            }
             let resource_string = format!("{bucket}/");
             if let Resource::S3(pattern) = resource
                 && pattern.contains("${")
@@ -633,6 +795,9 @@ async fn s3_not_resource_overlaps_target(
             object_policy_overlaps(resource, tokens.as_ref(), bucket, false)
         }
         ProbeTarget::Bucket => {
+            if bucket.is_empty() {
+                return unknown_bucket_resource_matches(resource, conditions, resolver, false, false).await;
+            }
             let resource_string = format!("{bucket}/");
             if let Resource::S3(pattern) = resource
                 && pattern.contains("${")
@@ -662,6 +827,9 @@ async fn s3_not_resource_covers_target(
             object_policy_covers(resource, tokens.as_ref(), bucket, true)
         }
         ProbeTarget::Bucket => {
+            if bucket.is_empty() {
+                return unknown_bucket_resource_matches(resource, conditions, resolver, true, true).await;
+            }
             let resource_string = format!("{bucket}/");
             if let Resource::S3(pattern) = resource
                 && pattern.contains("${")
@@ -752,7 +920,6 @@ fn bucket_statement_is_evaluated(statement: &BPStatement) -> bool {
 /// A deny whose known conditions and resources cover the whole bucket blocks discoverability.
 pub async fn bucket_policy_blocks_action_potential(policy: &BucketPolicy, args: &BucketPolicyArgs<'_>) -> bool {
     let target = probe_target(&args.action);
-    let resolver = bucket_variable_resolver(args);
     for statement in &policy.statements {
         if !matches!(statement.effect, Effect::Deny)
             || !bucket_statement_is_evaluated(statement)
@@ -765,15 +932,8 @@ pub async fn bucket_policy_blocks_action_potential(policy: &BucketPolicy, args: 
         let covers = if target == ProbeTarget::Legacy {
             deny_covers_bucket(&statement.resources, &statement.not_resources, args.bucket)
         } else {
-            s3_deny_covers_target(
-                &statement.resources,
-                &statement.not_resources,
-                target,
-                args.bucket,
-                args.conditions,
-                Some(&resolver),
-            )
-            .await
+            s3_deny_covers_target(&statement.resources, &statement.not_resources, target, args.bucket, args.conditions, None)
+                .await
         };
         if covers && statement.conditions.evaluate(args.conditions).await {
             return true;
@@ -914,11 +1074,7 @@ pub async fn policy_action_potential(policy: &Policy, args: &Args<'_>) -> bool {
     potential
 }
 
-async fn bucket_policy_action_potential_legacy(
-    policy: &BucketPolicy,
-    args: &BucketPolicyArgs<'_>,
-    resolver: &VariableResolver,
-) -> bool {
+async fn bucket_policy_action_potential_legacy(policy: &BucketPolicy, args: &BucketPolicyArgs<'_>) -> bool {
     let mut potential = false;
     for statement in &policy.statements {
         if !bucket_statement_is_evaluated(statement) {
@@ -935,7 +1091,6 @@ async fn bucket_policy_action_potential_legacy(
         if known && !statement.conditions.evaluate(args.conditions).await {
             continue;
         }
-        let _ = resolver;
         if deny {
             if known && deny_covers_bucket(&statement.resources, &statement.not_resources, args.bucket) {
                 return false;
@@ -953,9 +1108,8 @@ pub async fn bucket_policy_action_potential(policy: &BucketPolicy, args: &Bucket
         return false;
     }
     let target = probe_target(&args.action);
-    let resolver = bucket_variable_resolver(args);
     if target == ProbeTarget::Legacy {
-        return bucket_policy_action_potential_legacy(policy, args, &resolver).await;
+        return bucket_policy_action_potential_legacy(policy, args).await;
     }
     let mut potential = false;
     for statement in &policy.statements {
@@ -971,28 +1125,14 @@ pub async fn bucket_policy_action_potential(policy: &BucketPolicy, args: &Bucket
             if !known || !statement.conditions.evaluate(args.conditions).await {
                 continue;
             }
-            if s3_deny_covers_target(
-                &statement.resources,
-                &statement.not_resources,
-                target,
-                args.bucket,
-                args.conditions,
-                Some(&resolver),
-            )
-            .await
+            if s3_deny_covers_target(&statement.resources, &statement.not_resources, target, args.bucket, args.conditions, None)
+                .await
             {
                 return false;
             }
         } else {
-            if !s3_possible_resources(
-                &statement.resources,
-                &statement.not_resources,
-                target,
-                args.bucket,
-                args.conditions,
-                Some(&resolver),
-            )
-            .await
+            if !s3_possible_resources(&statement.resources, &statement.not_resources, target, args.bucket, args.conditions, None)
+                .await
             {
                 continue;
             }
@@ -1072,12 +1212,13 @@ mod tests {
         let conditions = HashMap::new();
         let claims = HashMap::new();
         let args = args(&conditions, &claims);
-        for (document, expected) in [
+        for (document, identity_expected, bucket_expected) in [
             (
                 serde_json::json!({"Version":"2012-10-17","Statement":[
                     {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/logs/*"},
                     {"Effect":"Deny","Action":"s3:PutObject","NotResource":"arn:aws:s3:::alice-data/logs/*"}
                 ]}),
+                true,
                 true,
             ),
             (
@@ -1086,12 +1227,14 @@ mod tests {
                     {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data"}
                 ]}),
                 true,
+                true,
             ),
             (
                 serde_json::json!({"Version":"2012-10-17","Statement":[
                     {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/*"},
                     {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data*"}
                 ]}),
+                false,
                 false,
             ),
             (
@@ -1100,6 +1243,7 @@ mod tests {
                     {"Effect":"Deny","Action":"s3:PutObject","NotResource":"arn:aws:s3:::alice-data"}
                 ]}),
                 false,
+                false,
             ),
             (
                 serde_json::json!({"Version":"2012-10-17","Statement":[
@@ -1107,17 +1251,20 @@ mod tests {
                     {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/**"}
                 ]}),
                 false,
+                false,
             ),
             (
                 serde_json::json!({"Version":"2012-10-17","Statement":[
                     {"Effect":"Allow","Action":"s3:PutObject","NotResource":"arn:aws:s3:::alice-*"}
                 ]}),
                 false,
+                false,
             ),
             (
                 serde_json::json!({"Version":"2012-10-17","Statement":[
                     {"Effect":"Allow","Action":"s3:PutObject","NotResource":"arn:aws:s3:::alice-data/**"}
                 ]}),
+                false,
                 false,
             ),
             (
@@ -1127,6 +1274,7 @@ mod tests {
                      "Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}
                 ]}),
                 true,
+                true,
             ),
             (
                 serde_json::json!({"Version":"2012-10-17","Statement":[
@@ -1134,12 +1282,13 @@ mod tests {
                     {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::${aws:username}/*"}
                 ]}),
                 true,
+                false,
             ),
         ] {
             let policy: Policy = decode(document.clone()).expect("identity probe policy parses");
             assert_eq!(
                 !policy_blocks_action_potential(&policy, &args).await && policy_action_potential(&policy, &args).await,
-                expected,
+                identity_expected,
                 "identity policy {document}"
             );
             let bucket_policy: BucketPolicy = decode(serde_json::json!({
@@ -1163,7 +1312,7 @@ mod tests {
             assert_eq!(
                 !bucket_policy_blocks_action_potential(&bucket_policy, &bucket_args).await
                     && bucket_policy_action_potential(&bucket_policy, &bucket_args).await,
-                expected,
+                bucket_expected,
                 "bucket policy {document}"
             );
         }
@@ -1305,7 +1454,13 @@ mod tests {
         .expect("bucket probe policy parses")
     }
 
-    async fn assert_probe_both(document: serde_json::Value, action: &str, bucket: &str, expected: bool) {
+    async fn assert_probe_expectations(
+        document: serde_json::Value,
+        action: &str,
+        bucket: &str,
+        identity_expected: bool,
+        bucket_expected: bool,
+    ) {
         let conditions = HashMap::new();
         let claims = HashMap::new();
         let mut identity_args = args(&conditions, &claims);
@@ -1315,7 +1470,7 @@ mod tests {
         assert_eq!(
             !policy_blocks_action_potential(&policy, &identity_args).await
                 && policy_action_potential(&policy, &identity_args).await,
-            expected,
+            identity_expected,
             "identity policy {document} for {action} in {bucket}"
         );
 
@@ -1332,14 +1487,18 @@ mod tests {
         assert_eq!(
             !bucket_policy_blocks_action_potential(&bucket_policy, &bucket_args).await
                 && bucket_policy_action_potential(&bucket_policy, &bucket_args).await,
-            expected,
+            bucket_expected,
             "bucket policy {document} for {action} in {bucket}"
         );
     }
 
+    async fn assert_probe_both(document: serde_json::Value, action: &str, bucket: &str, expected: bool) {
+        assert_probe_expectations(document, action, bucket, expected, expected).await;
+    }
+
     #[tokio::test]
     async fn s3_probe_resolves_variables_and_distinguishes_object_and_bucket_targets() {
-        assert_probe_both(
+        assert_probe_expectations(
             serde_json::json!({"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/*"},
                 {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::other/${aws:username}/*"}
@@ -1347,15 +1506,17 @@ mod tests {
             "s3:PutObject",
             "alice-data",
             true,
+            false,
         )
         .await;
-        assert_probe_both(
+        assert_probe_expectations(
             serde_json::json!({"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":"s3:PutObject","NotResource":"arn:aws:s3:::${aws:username}/*"}
             ]}),
             "s3:PutObject",
             "alice-data",
             true,
+            false,
         )
         .await;
         assert_probe_both(
@@ -1458,5 +1619,267 @@ mod tests {
             !bucket_policy_action_potential(&bucket_policy, &args).await,
             "Allow with a KMS resource must not grant S3 potential"
         );
+    }
+
+    #[tokio::test]
+    async fn bucket_policy_probe_resolves_variables_from_conditions_only() {
+        for (resource, condition_entries, bucket, expected) in [
+            ("arn:aws:s3:::${aws:username}/*", vec![("username", vec!["other"])], "alice", false),
+            ("arn:aws:s3:::${aws:username}/*", vec![("username", vec!["alice"])], "alice", true),
+            (
+                "arn:aws:s3:::${aws:principaltype}/*",
+                vec![("principaltype", vec!["AssumedRole"])],
+                "AssumedRole",
+                true,
+            ),
+            (
+                "arn:aws:s3:::${aws:SecureTransport}/*",
+                vec![("SecureTransport", vec!["true"])],
+                "true",
+                true,
+            ),
+            ("arn:aws:s3:::${aws:AccountId}/*", Vec::new(), "alice", false),
+        ] {
+            let conditions: HashMap<String, Vec<String>> = condition_entries
+                .into_iter()
+                .map(|(key, values)| (key.to_string(), values.into_iter().map(str::to_string).collect()))
+                .collect();
+            let args = BucketPolicyArgs {
+                account: "alice",
+                groups: &None,
+                action: Action::S3Action(S3Action::PutObjectAction),
+                bucket,
+                object: "",
+                conditions: &conditions,
+                is_owner: false,
+            };
+            let policy: BucketPolicy = decode(serde_json::json!({
+                "Version":"2012-10-17",
+                "Statement":[{
+                    "Effect":"Allow", "Principal":{"AWS":"alice"},
+                    "Action":"s3:PutObject", "Resource":resource
+                }]
+            }))
+            .expect("bucket probe policy parses");
+            assert_eq!(
+                bucket_policy_action_potential(&policy, &args).await,
+                expected,
+                "bucket policy {resource} with conditions {conditions:?} in bucket {bucket}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bucketless_object_probe_handles_blanket_and_scoped_resources() {
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let mut args = args(&conditions, &claims);
+        args.bucket = "";
+        for (document, expected) in [
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/logs/*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"*"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::*"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::*/*"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::*/?*"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::*/??*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::*/private/*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::*???"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::*????"}
+                ]}),
+                true,
+            ),
+        ] {
+            let policy: Policy = decode(document.clone()).expect("bucketless probe policy parses");
+            assert_eq!(
+                !policy_blocks_action_potential(&policy, &args).await && policy_action_potential(&policy, &args).await,
+                expected,
+                "bucketless identity policy {document}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bucket_target_probe_handles_unknown_bucket_names() {
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let mut args = args(&conditions, &claims);
+        args.action = Action::S3Action(S3Action::CreateBucketAction);
+        args.bucket = "";
+        for (document, expected) in [
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::team-*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::bucket"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::bucket/*"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:CreateBucket","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:CreateBucket","Resource":"*"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:CreateBucket","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::team-*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:CreateBucket","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::??*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:CreateBucket","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::bucket/*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:CreateBucket","Resource":"*"},
+                    {"Effect":"Deny","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::*?"}
+                ]}),
+                false,
+            ),
+        ] {
+            let policy: Policy = decode(document.clone()).expect("bucket target probe policy parses");
+            assert_eq!(
+                !policy_blocks_action_potential(&policy, &args).await && policy_action_potential(&policy, &args).await,
+                expected,
+                "bucket target identity policy {document}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_token_matching_avoids_byte_graphs_and_counts_bounded_wildcards() {
+        let tokens = vec![
+            ResourceToken::Values(vec!["bucket/".to_string(), "other/".to_string()]),
+            ResourceToken::Star,
+            ResourceToken::Star,
+            ResourceToken::Star,
+        ];
+        assert!(tokens_overlap_bucket_objects(&tokens, "bucket"));
+        assert!(tokens_cover_bucket_objects(&tokens, "bucket"));
+        assert!(!tokens_cover_bucket_objects(&tokens, "third"));
+        assert!(tokens_overlap_any_bucket_objects(&tokens));
+        assert!(!tokens_cover_any_bucket_objects(&tokens));
+
+        let bucket_only = vec![ResourceToken::Values(vec!["bucket".to_string()])];
+        assert!(!tokens_overlap_bucket_objects(&bucket_only, "bucket"));
+        assert!(!tokens_overlap_any_bucket_objects(&bucket_only));
+
+        let value_with_key = vec![ResourceToken::Values(vec!["bucket/key".to_string()])];
+        assert!(tokens_overlap_bucket_objects(&value_with_key, "bucket"));
+        assert!(tokens_overlap_any_bucket_objects(&value_with_key));
+
+        let constrained_bucket = vec![ResourceToken::Values(vec!["team-".to_string()]), ResourceToken::Star];
+        assert!(tokens_match_some_bucket(&constrained_bucket));
+        assert!(!tokens_cover_all_buckets(&constrained_bucket));
+
+        let three_wildcards = vec![
+            ResourceToken::Star,
+            ResourceToken::Any,
+            ResourceToken::Any,
+            ResourceToken::Any,
+        ];
+        assert!(tokens_cover_any_bucket_objects(&three_wildcards));
+        assert!(tokens_cover_bucket_objects(&three_wildcards, "a"));
+        let four_wildcards = vec![
+            ResourceToken::Star,
+            ResourceToken::Any,
+            ResourceToken::Any,
+            ResourceToken::Any,
+            ResourceToken::Any,
+        ];
+        assert!(!tokens_cover_any_bucket_objects(&four_wildcards));
+        assert!(tokens_cover_bucket_objects(&four_wildcards, "bucket"));
     }
 }
