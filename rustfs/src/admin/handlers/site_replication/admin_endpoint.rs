@@ -37,6 +37,7 @@ struct RegisterAdminEndpoint {
     admin_ca_cert_pem: String,
     access_key: String,
     secret_key: String,
+    expected_deployment_id: Uuid,
     expected_revision: u64,
 }
 
@@ -63,10 +64,14 @@ impl Operation for SiteAdminEndpointHandler {
         .await?;
         let info: SRInfo = serde_json::from_slice(&body)
             .map_err(|_| s3_error!(InvalidRequest, "invalid site replication registration metainfo"))?;
-        let deployment_id = Uuid::parse_str(&info.deployment_id)
-            .ok()
-            .filter(|id| !id.is_nil())
-            .ok_or_else(|| s3_error!(PreconditionFailed, "site replication management endpoint returned no deployment ID"))?;
+        let deployment_id = input.expected_deployment_id;
+        if deployment_id.is_nil() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "site replication registration requires a non-null deployment ID"
+            ));
+        }
+        require_same_deployment(deployment_id, &info.deployment_id)?;
         let data_deployment = confirm_data_origin(&data, deployment_id, &input.access_key, &input.secret_key).await?;
         let peer = PeerInfo {
             deployment_id: deployment_id.to_string(),
@@ -184,9 +189,12 @@ pub(super) fn validate_registered_peer(bindings: &BTreeMap<Uuid, SiteAdminEndpoi
     Ok(())
 }
 
-pub(super) async fn validate_registered_join_peers(peers: &BTreeMap<String, PeerInfo>) -> S3Result<()> {
+pub(super) async fn validate_registered_join_peers(peers: &BTreeMap<String, PeerInfo>, require_registered: bool) -> S3Result<()> {
     let bindings = registered_peers().await?;
     for peer in peers.values() {
+        if require_registered && !Uuid::parse_str(&peer.deployment_id).is_ok_and(|id| bindings.contains_key(&id)) {
+            return Err(s3_error!(PreconditionFailed, "register all site replication peers before joining"));
+        }
         validate_registered_peer(&bindings, peer)?;
     }
     Ok(())
@@ -219,6 +227,7 @@ mod tests {
                 "adminEndpoint": "https://admin.example.test",
                 "accessKey": "fixture",
                 "secretKey": "fixture",
+                "expectedDeploymentId": Uuid::new_v4(),
                 "expectedRevision": 0
             });
             prop_assert!(serde_json::from_value::<RegisterAdminEndpoint>(input.clone()).is_ok());

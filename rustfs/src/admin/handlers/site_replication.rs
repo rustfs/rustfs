@@ -7554,7 +7554,12 @@ impl Operation for SiteReplicationAddHandler {
         let replicate_ilm_expiry = sr_add_replicate_ilm_expiry(req.uri());
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
         let lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
-        let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
+        let local_registration = match current_deployment_id() {
+            Some(id) => admin_endpoint::registered_peer(&id).await?,
+            None => None,
+        };
+        let require_registered = local_registration.is_some();
+        let local_endpoint = local_registration.map_or(local_endpoint, |binding| binding.data_origin().to_owned());
         let mut sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
         let admin_access_key = cred.access_key.clone();
         let admission_store = current_object_store_handle()
@@ -7583,6 +7588,14 @@ impl Operation for SiteReplicationAddHandler {
                 validate_add_preflight_topology(&preflight_infos, &local_peer)?;
                 let expected_updated_at = current_state.updated_at;
                 require_add_peer_tls_capability(&sites, &local_peer).await?;
+                if require_registered {
+                    let registrations = admin_endpoint::registered_peers().await?;
+                    if preflight_infos.iter().any(|site| {
+                        !Uuid::parse_str(&site.deployment_id).is_ok_and(|id| registrations.contains_key(&id))
+                    }) {
+                        return Err(s3_error!(PreconditionFailed, "register all site replication peers before adding"));
+                    }
+                }
                 // Early exit on a state that moved under the preflight probes, BEFORE
                 // the IAM write and the join fan-out change anything remote. Advisory
                 // only — the binding check is the CAS inside the commit — but it fences
@@ -7623,10 +7636,13 @@ impl Operation for SiteReplicationAddHandler {
                     defer_sync_state_enable: true,
                     defer_initial_sync: true,
                 };
-                let peer_join_path = with_site_replication_bootstrap_token(
+                let mut peer_join_path = with_site_replication_bootstrap_token(
                     SITE_REPLICATION_PEER_JOIN_PATH,
                     &add_in_progress_guard.token.to_string(),
                 );
+                if require_registered {
+                    peer_join_path.push_str("&require-registered-admin=true");
+                }
 
                 // Install every site's service account before any receiver probes or
                 // backfills to a peer that may not have joined yet. Reuse the join
@@ -8221,9 +8237,9 @@ impl Operation for SRPeerJoinHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
         let bootstrap_token = site_replication_bootstrap_token(req.uri());
-        let initial_sync_only = query_pairs(req.uri())
-            .get("initial-sync")
-            .is_some_and(|value| value == "true");
+        let query = query_pairs(req.uri());
+        let initial_sync_only = query.get("initial-sync").is_some_and(|value| value == "true");
+        let require_registered = query.get("require-registered-admin").is_some_and(|value| value == "true");
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
         // The body is fully read before the admission takes the lifecycle
         // guard: a sender that stalls mid-body must not block this node's
@@ -8234,7 +8250,7 @@ impl Operation for SRPeerJoinHandler {
         let join_req = join_envelope.request;
         validate_join_peer_snapshot(&join_req.peers)?;
         let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
-        admin_endpoint::validate_registered_join_peers(&join_req.peers).await?;
+        admin_endpoint::validate_registered_join_peers(&join_req.peers, require_registered).await?;
 
         let _initial_sync_guard = if initial_sync_only {
             Some(SiteReplicationLifecycleGuard::acquire().await?)

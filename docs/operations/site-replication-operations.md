@@ -25,7 +25,7 @@ A marker hides the current object while preserving earlier versions. Denying `s3
 
 On each participating site, send a SigV4-signed `PUT /rustfs/admin/v3/site-replication/admin-endpoint` to that site's management listener with `admin:SiteReplicationAdd`. Register every participant, including the receiving site itself, before sending a legacy add with the original S3 origins.
 
-The JSON request takes `dataEndpoint`, `adminEndpoint`, `accessKey`, `secretKey`, and `expectedRevision`. Both endpoints are HTTP(S) origins. Optional `dataCaCertPem` and `adminCaCertPem` supply independent trust bundles for the two probes. The peer credentials must be able to read site metainfo and list buckets. Use a trusted management connection to transmit the request. RustFS uses the peer credentials for verification and does not persist them in the registry.
+The JSON request takes `dataEndpoint`, `adminEndpoint`, `accessKey`, `secretKey`, `expectedDeploymentId`, and `expectedRevision`. Both endpoints are HTTP(S) origins. Optional `dataCaCertPem` and `adminCaCertPem` supply independent trust bundles for the two probes. The peer credentials must be able to read site metainfo and list buckets. Use a trusted management connection to transmit the request. RustFS uses the peer credentials for verification and does not persist them in the registry.
 
 Registration succeeds when signed requests to both origins confirm the same deployment UUID. Use revision `0` for the first registration and the last returned revision for replacement. The response returns `deploymentId` and `revision`. Confirm the ID against your deployment inventory before moving on to the next site.
 
