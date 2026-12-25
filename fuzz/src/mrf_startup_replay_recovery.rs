@@ -17,7 +17,9 @@
 //! corruption preservation (`rustfs/rustfs#10949`).
 
 use arbitrary::{Arbitrary, Unstructured};
+use rustfs_heal::heal::mrf_queue::probe_startup_replay;
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 const BASE_BACKOFF_MS: u64 = 500;
 const MIN_BACKOFF_MS: u64 = 50;
@@ -62,7 +64,10 @@ enum DiskHealth {
 fn compute_backoff_ms(attempts: u32, base_ms: u64) -> u64 {
     let floor = base_ms.max(MIN_BACKOFF_MS);
     let factor = 1u64.checked_shl(attempts.min(16)).unwrap_or(u64::MAX);
-    floor.saturating_mul(factor).min(MAX_BACKOFF_MS)
+    let expected = floor.saturating_mul(factor).min(MAX_BACKOFF_MS);
+    let (actual, _) = probe_startup_replay(attempts, Duration::from_millis(base_ms), &[]);
+    assert_eq!(actual, Duration::from_millis(expected));
+    expected
 }
 
 #[derive(Debug)]
@@ -71,7 +76,6 @@ struct ReferenceConsumerModel {
     now_ms: u64,
     replay_readable: bool,
     retry_attempts: u32,
-    last_probe_ms: u64,
     next_retry_ms: u64,
     disk_health: DiskHealth,
     has_legacy_only: bool,
@@ -124,7 +128,6 @@ impl ReferenceConsumerModel {
             now_ms: 0,
             replay_readable: false,
             retry_attempts: 0,
-            last_probe_ms: 0,
             next_retry_ms: compute_backoff_ms(0, base_flush_ms),
             disk_health: effective_health,
             has_legacy_only,
@@ -175,7 +178,6 @@ impl ReferenceConsumerModel {
         if self.replay_readable {
             return;
         }
-        self.last_probe_ms = self.now_ms;
         match self.read_replay_source() {
             Ok((durable, mut ordinary)) => {
                 let buffered_live = std::mem::take(&mut self.active_ordinary);
@@ -240,6 +242,18 @@ impl ReferenceConsumerModel {
 }
 
 pub fn fuzz_mrf_startup_replay_recovery(data: &[u8]) {
+    // Compare production selection and retry delays against an independent schedule.
+    for case in data.chunks(32).take(64) {
+        let [attempts, lo, hi, replicas @ ..] = case else {
+            continue;
+        };
+        let base_ms = u64::from(u16::from_le_bytes([*lo, *hi]));
+        let (delay, readable) = probe_startup_replay(u32::from(*attempts), Duration::from_millis(base_ms), replicas);
+        let expected_ms = (0..*attempts).fold(base_ms.clamp(50, 30_000), |ms, _| (ms * 2).min(30_000));
+        assert_eq!(delay, Duration::from_millis(expected_ms));
+        assert_eq!(readable, !replicas.iter().any(|code| matches!(code % 7, 2..=5)));
+    }
+
     // Property 1: exponential backoff bounds & monotonicity for arbitrary inputs.
     for pair in data.chunks_exact(3).take(64) {
         let base = u64::from(u16::from_le_bytes([pair[0], pair[1]]));
@@ -302,9 +316,6 @@ pub fn fuzz_mrf_startup_replay_recovery(data: &[u8]) {
                 model.active_ordinary.insert(30 + (key_id % 16));
             }
             StepOp::DurableAdmission { key_id } => {
-                if !model.replay_readable && model.now_ms.saturating_sub(model.last_probe_ms) >= model.base_flush_ms {
-                    model.run_retry_probe();
-                }
                 let id = 60 + (key_id % 16);
                 if model.replay_readable && model.disk_health == DiskHealth::Healthy {
                     model.active_durable.insert(id);

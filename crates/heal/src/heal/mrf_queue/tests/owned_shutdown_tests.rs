@@ -104,7 +104,9 @@ struct BlockedMetadata(Vec<(PathBuf, PathBuf)>);
 impl Drop for BlockedMetadata {
     fn drop(&mut self) {
         for (original, held) in self.0.drain(..) {
-            let _ = fs::remove_file(&original);
+            if fs::remove_file(&original).is_err() {
+                let _ = fs::remove_dir(&original);
+            }
             let _ = fs::rename(held, original);
         }
     }
@@ -378,7 +380,8 @@ async fn owned_mrf_startup_checkpoint_failure_recovers_on_backoff_without_restar
     let consumer_recorder = recorder.clone();
 
     let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
-    let (incoming, receiver) = mpsc::channel(16);
+    manager.stop().await.expect("retain ordinary hints in the pending checkpoint");
+    let (incoming, receiver) = mpsc::channel(1);
     let (durable, durable_receiver) = mpsc::channel(16);
     let (lifecycle, lifecycle_receiver) = mpsc::channel(16);
     let stop = tokio_util::sync::CancellationToken::new();
@@ -434,6 +437,13 @@ async fn owned_mrf_startup_checkpoint_failure_recovers_on_backoff_without_restar
         .send(intent(BUCKET, "best-effort-during-outage", 0))
         .await
         .expect("enqueue best-effort hint while unreadable");
+    // Wait until the consumer drains the single-slot channel before restoring storage.
+    drop(
+        tokio::time::timeout(StdDuration::from_secs(10), incoming.reserve())
+            .await
+            .expect("consumer must drain live hints during the outage")
+            .expect("consumer remains running"),
+    );
 
     // 2. Restore `.rustfs.sys` without restarting the consumer. Automatic backoff retry
     //    must recover the pre-existing responsibility and re-enable durable partial-write repair.
@@ -462,6 +472,17 @@ async fn owned_mrf_startup_checkpoint_failure_recovers_on_backoff_without_restar
             .any(|entry| entry.object == "committed-before-restart" && entry.source_bucket_incarnation_id == Some(incarnation)),
         "pre-existing committed responsibility must be replayed and adopted after recovery: {:?}",
         recovered_snapshot.responsibilities
+    );
+
+    let saved = snapshot::inspect_local_committed_snapshot(MrfConsumerConfig::default().journal_max_bytes)
+        .await
+        .expect("inspect recovered checkpoint")
+        .expect("successor must be persisted");
+    assert!(
+        decode_journal(saved.payload())
+            .0
+            .iter()
+            .any(|item| item.object.as_ref() == "best-effort-during-outage")
     );
 
     // 3. New durable partial-write admissions must now succeed on the same running consumer.
@@ -524,13 +545,22 @@ async fn owned_mrf_legacy_journal_transient_read_error_fails_closed_and_recovers
 
     let mut blocked = BlockedMetadata(Vec::new());
     for root in &env.disk_paths {
-        let original = root.join(RUSTFS_META_BUCKET);
-        let held = root.join("mrf-legacy-held-metadata");
-        assert!(!held.exists());
-        fs::rename(&original, &held).expect("hold metadata directory across startup");
-        blocked.0.push((original.clone(), held));
-        fs::write(&original, b"transient legacy journal read error").expect("block startup legacy read");
+        let original = root.join(RUSTFS_META_BUCKET).join(MRF_SCOPED_JOURNAL_PATH);
+        if original.is_file() {
+            let held = root.join("mrf-legacy-held-journal");
+            fs::rename(&original, &held).expect("hold legacy journal");
+            blocked.0.push((original.clone(), held));
+            fs::create_dir(&original).expect("block only the legacy journal read");
+        }
     }
+    assert!(!blocked.0.is_empty());
+    assert!(
+        snapshot::inspect_local_committed_snapshot(MrfConsumerConfig::default().journal_max_bytes)
+            .await
+            .expect("committed checkpoint scan must still succeed")
+            .is_none()
+    );
+    assert!(read_journal_for_replay(MRF_SCOPED_JOURNAL_PATH).await.is_err());
 
     let recorder = StartupRetryMetricsRecorder::default();
     let consumer_recorder = recorder.clone();
@@ -719,5 +749,23 @@ async fn owned_mrf_permanent_checkpoint_corruption_stays_closed_and_untouched_ac
             "corrupt MRF checkpoint artifact {} must remain byte-for-byte untouched across retries and shutdown",
             path.display()
         );
+    }
+}
+
+#[test]
+fn incomplete_legacy_scan_overrides_stale_journal_in_both_orders() {
+    for reverse in [false, true] {
+        for err in [
+            crate::heal::DiskError::Timeout,
+            crate::heal::DiskError::DiskOngoingReq,
+            crate::heal::DiskError::SourceStalled,
+            crate::heal::DiskError::Io(io::ErrorKind::TimedOut.into()),
+        ] {
+            let mut results = [Ok(bytes::Bytes::from_static(b"stale")), Err(err)];
+            if reverse {
+                results.reverse();
+            }
+            assert!(select_legacy_journal(results).is_err());
+        }
     }
 }
