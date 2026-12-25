@@ -834,6 +834,7 @@ async fn inverted_index_unpublished_candidates_invisible_and_tampered_artifact_f
             assert_eq!(observation.text_rows_scanned, 0);
 
             let source = crate::lance::inverted::query::TextSource {
+                budget: &crate::lance::inverted::query::new_budget(),
                 dataset: &snap.dataset,
                 objects: reader.managed_store_for_test(),
                 resource: &resource,

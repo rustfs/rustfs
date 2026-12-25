@@ -63,6 +63,81 @@ async fn compare(
 }
 
 #[tokio::test]
+async fn inverted_query_reads_uncached_fragment_twice_across_score_windows() {
+    use crate::lance::inverted::query::{TextSource, new_budget};
+    use crate::table_catalog::{CatalogFormat, CatalogResourceIdentity};
+
+    let (fixture, _, _) = maintenance_adapter(VectorDistanceMetric::Euclidean, 3).await;
+    update_fields(&fixture, 194_001, &[("title", None)]).await;
+    let rows: Vec<_> = (0..=65_536)
+        .map(|i| VectorRecord {
+            key: format!("k{i:05}"),
+            data: vec![1.0; 3],
+            metadata: matches!(i, 0 | 65_536).then(|| serde_json::json!({"title": "amber"}).as_object().unwrap().clone()),
+        })
+        .collect();
+    drop(put(&fixture, 194_002, &rows, true).await);
+    let (reader, access) = reopen_maintenance_adapter(&fixture).await;
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let snap = reader.open_current(&access, &resource).await.unwrap();
+    let inv = snap.inverted_manifest().unwrap().unwrap();
+    assert_eq!(inv.artifacts.len(), 1);
+    assert_eq!(inv.artifacts[0].physical_rows, 65_537);
+    let key = (
+        resource.storage_bucket_id().to_string(),
+        inv.artifacts[0].object_key(&resource).unwrap().as_str().to_owned(),
+    );
+    let budget = new_budget();
+    let source = TextSource {
+        budget: &budget,
+        dataset: &snap.dataset,
+        objects: reader.managed_store_for_test(),
+        resource: &resource,
+        config: &snap.info().index.search,
+    };
+    let before = fixture
+        .backend
+        .state
+        .lock()
+        .await
+        .read_attempts
+        .get(&key)
+        .copied()
+        .unwrap_or_default();
+    let capacity = budget.available_permits();
+    let over_budget = source
+        .search(&inv, &[("title", "amber")], NonZeroUsize::MIN, None, usize::MAX)
+        .await;
+    assert!(over_budget.is_err(), "overflowing demand must fail before I/O");
+    let held = budget
+        .clone()
+        .acquire_many_owned(u32::try_from(capacity).unwrap())
+        .await
+        .unwrap();
+    let query = source.search(&inv, &[("title", "amber")], NonZeroUsize::new(2).unwrap(), None, 0);
+    tokio::pin!(query);
+    assert!(futures::poll!(&mut query).is_pending());
+    assert_eq!(
+        fixture
+            .backend
+            .state
+            .lock()
+            .await
+            .read_attempts
+            .get(&key)
+            .copied()
+            .unwrap_or_default(),
+        before
+    );
+    drop(held);
+    let (results, _) = query.await.unwrap();
+    assert_eq!(results.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(), ["k00000", "k65536"]);
+    assert_eq!(fixture.backend.state.lock().await.read_attempts[&key] - before, 2);
+    assert_eq!(budget.available_permits(), capacity);
+}
+
+#[tokio::test]
 async fn inverted_query_combines_fields_before_top_k_and_preserves_corpus_statistics() {
     let (fixture, _, _) = maintenance_adapter(VectorDistanceMetric::Euclidean, 3).await;
     update_fields(&fixture, 190_001, &[("title", None), ("private", Some("en")), ("zh", Some("zh"))]).await;

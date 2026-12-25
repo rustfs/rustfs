@@ -15,6 +15,7 @@ use lance::{
     deps::arrow_array::{Array, StringArray},
 };
 use lance_index::scalar::inverted::{MemBM25Scorer, Scorer};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
     FragmentInvertedIndex, InvertedArtifactRef, InvertedIndexManifest, InvertedTermEntry, RowFieldLength, read_artifact,
@@ -36,6 +37,15 @@ use crate::{
 // again from the same immutable references when scoring the matching fragments.
 pub(in crate::lance) const PROJECTION_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SCORE_WINDOW_ROWS: u32 = 65_536;
+const MIB: usize = 1024 * 1024;
+// A ten-field fragment can reference ten 64 MiB artifacts. Leave room for one active
+// decoder beside those projections and cap smaller simultaneous searches at eight.
+const QUERY_BUDGET_MIB: usize = 1024;
+const MAX_ACTIVE_SEARCHES: usize = 8;
+
+pub(in crate::lance) fn new_budget() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(QUERY_BUDGET_MIB))
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TextQueryObservation {
@@ -48,6 +58,7 @@ pub struct TextQueryObservation {
 }
 
 pub(in crate::lance) struct TextSource<'a> {
+    pub budget: &'a Arc<Semaphore>,
     pub dataset: &'a Dataset,
     pub objects: &'a ManagedObjectStore,
     pub resource: &'a CatalogResourceIdentity,
@@ -112,7 +123,12 @@ struct FieldHits<'a> {
 impl TextSource<'_> {
     // RFSVINV1 authenticates the entire artifact. Validate it on a blocking worker
     // while retaining postings only for the requested terms.
-    async fn project(&self, reference: &InvertedArtifactRef, terms: Arc<HashSet<String>>) -> Result<Projection, DatasetError> {
+    async fn project(
+        &self,
+        reference: &InvertedArtifactRef,
+        terms: Arc<HashSet<String>>,
+        permit: &Arc<OwnedSemaphorePermit>,
+    ) -> Result<Projection, DatasetError> {
         let language = self
             .config
             .fields
@@ -120,18 +136,27 @@ impl TextSource<'_> {
             .ok_or(DatasetError::InvalidColumn {
                 column: TEXT_TERMS_COLUMN,
             })?;
+        // A cancelled caller must not return its capacity while a blocking decoder is still running.
+        let permit = permit.clone();
         let (header, stats, projected) = read_artifact(self.objects, self.resource, reference, move |bytes, digest| {
+            let _permit = permit;
             let mut selected = Vec::new();
             let (header, stats, lengths, ()) =
-                FragmentInvertedIndex::read_wire(bytes, Some(digest), Some(&mut selected), Some(&terms), |_| Ok(()))?;
-            Ok((
-                header,
-                stats,
-                Projection {
-                    lengths,
-                    terms: selected,
-                },
-            ))
+                FragmentInvertedIndex::read_wire(bytes, Some(digest), Some(&mut selected), Some(&terms), |scratch| {
+                    if scratch > 2 * bytes.len() {
+                        return Err(LanceManifestError::ReadLimitExceeded {
+                            length: scratch as u64,
+                            limit: (2 * bytes.len()) as u64,
+                        });
+                    }
+                    Ok(())
+                })?;
+            selected.shrink_to_fit();
+            let projection = Projection {
+                lengths,
+                terms: selected,
+            };
+            Ok((header, stats, projection))
         })
         .await?;
         reference.verify_summary(&header, &stats, self.resource, language.as_deref())?;
@@ -151,6 +176,41 @@ impl TextSource<'_> {
         if stats.is_empty() {
             return Ok((Vec::new(), obs));
         }
+        // Reserve the cache, the largest fragment's projections, and one decoder (wire buffer,
+        // validation scratch). Acquire everything at once so competing queries never hold partial grants.
+        let mut largest = 0;
+        let mut working_set = 0;
+        for fragment in self.dataset.manifest().fragments.iter() {
+            let mut size = 0usize;
+            for reference in stats.keys().filter_map(|field| manifest.artifact_for(field, fragment.id)) {
+                let bytes = usize::try_from(reference.size_bytes).map_err(|_| DatasetError::InvalidOffset)?;
+                largest = largest.max(bytes);
+                size = size.saturating_add(bytes);
+            }
+            working_set = working_set.max(size);
+        }
+        let term_bytes = stats.values().fold(0usize, |total, field| {
+            total.saturating_add(field.token_docs.len().saturating_mul(size_of::<InvertedTermEntry>()))
+        });
+        let bytes = available
+            .saturating_add(working_set)
+            .saturating_add(largest.saturating_mul(3))
+            .saturating_add(term_bytes);
+        let units = bytes.div_ceil(MIB).max(QUERY_BUDGET_MIB / MAX_ACTIVE_SEARCHES);
+        if units > QUERY_BUDGET_MIB {
+            return Err(LanceManifestError::ReadLimitExceeded {
+                length: bytes as u64,
+                limit: (QUERY_BUDGET_MIB * MIB) as u64,
+            }
+            .into());
+        }
+        let permit = Arc::new(
+            self.budget
+                .clone()
+                .acquire_many_owned(u32::try_from(units).map_err(|_| DatasetError::InvalidOffset)?)
+                .await
+                .map_err(|_| DatasetError::InvalidOffset)?,
+        );
         let terms: Vec<Arc<HashSet<String>>> = stats
             .values()
             .map(|scorer| Arc::new(scorer.token_docs.keys().cloned().collect()))
@@ -170,7 +230,7 @@ impl TextSource<'_> {
             };
             obs.indexed_fragments += 1;
             for (field, (scorer, reference)) in stats.values_mut().zip(references).enumerate() {
-                let projected = self.project(reference, terms[field].clone()).await?;
+                let projected = self.project(reference, terms[field].clone(), &permit).await?;
                 scorer.total_tokens = scorer
                     .total_tokens
                     .checked_add(reference.total_tokens)
@@ -218,23 +278,29 @@ impl TextSource<'_> {
             rows_read: 0,
         };
         for (fragment_id, matches) in hits {
-            let Some(first) = matches.first() else {
-                continue;
-            };
-            let physical_rows = first.reference.physical_rows;
-            for start in (0..physical_rows).step_by(SCORE_WINDOW_ROWS as usize) {
-                let end = start.saturating_add(SCORE_WINDOW_ROWS).min(physical_rows);
+            let mut projections = Vec::with_capacity(matches.len());
+            for hit in matches {
+                let projection = match hit.cached {
+                    Some(projection) => projection,
+                    None => self.project(hit.reference, terms[hit.field].clone(), &permit).await?,
+                };
+                projections.push((hit.field, &stats[hit.reference.field_name.as_str()], projection));
+            }
+            let mut end = 0;
+            while let Some(start) = projections
+                .iter()
+                .filter_map(|(_, _, projection)| {
+                    let lengths = &projection.lengths;
+                    lengths
+                        .get(lengths.partition_point(|row| row.row_offset < end))
+                        .map(|row| row.row_offset)
+                })
+                .min()
+            {
+                end = start.saturating_add(SCORE_WINDOW_ROWS);
                 let mut rows = BTreeMap::new();
-                for hit in &matches {
-                    let loaded;
-                    let projected = if let Some(cached) = &hit.cached {
-                        cached
-                    } else {
-                        loaded = self.project(hit.reference, terms[hit.field].clone()).await?;
-                        &loaded
-                    };
-                    let scorer = &stats[hit.reference.field_name.as_str()];
-                    projected.score(scorer, hit.field, start..end, &mut rows).await?;
+                for (field, scorer, projected) in &projections {
+                    projected.score(scorer, *field, start..end, &mut rows).await?;
                 }
                 for (offset, scores) in rows {
                     let row_id = (fragment_id << 32) | u64::from(offset);

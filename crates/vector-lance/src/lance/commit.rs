@@ -236,6 +236,7 @@ pub struct LanceNumericProofCache {
     session_caches: std::sync::OnceLock<SharedSessionCaches>,
     spill_store: std::sync::OnceLock<Arc<EncryptedSpillStore>>,
     list_vectors_budget: std::sync::OnceLock<Arc<super::ListVectorsMemoryBudget>>,
+    text_query_budget: OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Drop for LanceNumericProofCache {
@@ -1330,6 +1331,11 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         Box::pin(async move {
             let result = if let Some(manifest) = self.inverted_manifest()? {
                 let source = super::inverted::query::TextSource {
+                    budget: self
+                        .owner
+                        .numeric_proofs
+                        .text_query_budget
+                        .get_or_init(super::inverted::query::new_budget),
                     dataset: &self.dataset,
                     objects: &self.owner.objects,
                     resource: &self.owner.resource,
