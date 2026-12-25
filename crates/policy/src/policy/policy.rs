@@ -5894,6 +5894,54 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn ghsa_mrjp_engine_operation_object_denies_override_bucket_allow() -> Result<()> {
+        let policy = Policy::parse_config(
+            br#"{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": ["s3:GetObject", "s3:PutObject"],
+                        "Resource": ["arn:aws:s3:::kv/*"]
+                    },
+                    {
+                        "Effect": "Deny",
+                        "Action": ["s3:GetObject", "s3:PutObject"],
+                        "Resource": ["arn:aws:s3:::kv/secret/*"]
+                    }
+                ]
+            }"#,
+        )?;
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let groups = None;
+        for (action, key, expected) in [
+            (S3Action::GetObjectAction, "page", true),
+            (S3Action::PutObjectAction, "page", true),
+            (S3Action::GetObjectAction, "secret/page", false),
+            (S3Action::PutObjectAction, "secret/page", false),
+        ] {
+            let args = Args {
+                account: "user",
+                groups: &groups,
+                action: Action::S3Action(action),
+                bucket: "kv",
+                conditions: &conditions,
+                is_owner: false,
+                object: key,
+                claims: &claims,
+                deny_only: false,
+            };
+            assert_eq!(
+                policy.is_allowed(&args).await,
+                expected,
+                "{action:?} on kv/{key} must honor the object deny over the bucket allow"
+            );
+        }
+        Ok(())
+    }
+
     async fn allows(policy: &Policy, action: &str) -> bool {
         let conditions = HashMap::new();
         let claims = HashMap::new();
