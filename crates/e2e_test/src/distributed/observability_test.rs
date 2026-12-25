@@ -19,7 +19,7 @@ use crate::common::{admin_request, init_logging, local_http_client, signed_reque
 use aws_sdk_s3::operation::RequestId;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
-use http::Method;
+use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -141,21 +141,36 @@ async fn four_node_health_inventory_metrics_and_audit_delivery_are_consistent() 
         dist.cluster
             .set_node_env(node_idx, "RUSTFS_AUDIT_WEBHOOK_QUEUE_DIR_DISTRIBUTED", queue_dir)?;
     }
+    dist.cluster.enable_management_listeners().await?;
     dist.cluster.start().await?;
     wait_for_ready(&dist.cluster).await?;
 
     let http = local_http_client();
     for node in &dist.cluster.nodes {
-        for probe in ["ready", "live"] {
-            let response = http.get(format!("{}/health/{probe}", node.url)).send().await?;
-            assert!(
-                response.status().is_success(),
-                "node {} {probe} probe failed: {}",
-                node.address,
-                response.status()
-            );
+        let data = node.url.as_str();
+        let management = node.admin_url();
+        for (url, expected) in [
+            (format!("{data}/health/ready"), StatusCode::OK),
+            (format!("{data}/health/live"), StatusCode::OK),
+            (format!("{management}/health/ready"), StatusCode::OK),
+            (format!("{management}/health"), StatusCode::OK),
+            (format!("{management}/health/live"), StatusCode::NOT_FOUND),
+        ] {
+            let response = http.get(url.as_str()).send().await?;
+            assert_eq!(response.status(), expected, "{url}");
         }
     }
+
+    let (status, body) = admin_request(
+        &dist.cluster.nodes[0].url,
+        Method::GET,
+        "/rustfs/admin/v3/info",
+        None,
+        &dist.cluster.access_key,
+        &dist.cluster.secret_key,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "admin info on the S3 listener: {body}");
 
     let info_body = cluster_admin_ok(&dist.cluster, Method::GET, "/rustfs/admin/v3/info", None).await?;
     let info: Value = serde_json::from_str(&info_body)?;
@@ -183,7 +198,7 @@ async fn four_node_health_inventory_metrics_and_audit_delivery_are_consistent() 
 
     for (node_idx, node) in dist.cluster.nodes.iter().enumerate() {
         let (status, metrics_body) = admin_request(
-            &node.url,
+            &node.admin_url(),
             Method::GET,
             "/rustfs/admin/v3/realtime?n=1&by-host=true&by-disk=true",
             None,
@@ -294,7 +309,7 @@ async fn node_admin_body(dist: &DistCluster, node: usize, path: &str) -> TestRes
     let (status, body) = timeout(
         Duration::from_secs(30),
         admin_request(
-            &dist.cluster.nodes[node].url,
+            &dist.cluster.nodes[node].admin_url(),
             Method::GET,
             path,
             None,
