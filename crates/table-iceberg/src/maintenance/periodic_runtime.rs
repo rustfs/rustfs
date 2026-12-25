@@ -272,7 +272,7 @@ mod tests {
         started.await.expect("actual task is held");
         runtime.request_stop();
         {
-            let mut join = Box::pin(runtime.join());
+            let mut join = std::pin::pin!(runtime.join());
             tokio::select! {
                 biased;
                 result = join.as_mut() => panic!("held task joined before release: {result:?}"),

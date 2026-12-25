@@ -527,7 +527,7 @@ impl State {
             .map(|upload| upload.needed_rate)
             .fold(0.0, f64::max);
         let is_short = needed > was_needed && rate < needed * SLOW;
-        (is_short && !is_pending(self.controller.lower_after, now)).then(|| rate / needed)
+        (is_short && !is_pending(self.controller.lower_after, now)).then_some(rate / needed)
     }
 
     /// What the uploads that are sending leave for a trial if each goes at `rate`.
