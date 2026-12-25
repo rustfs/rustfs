@@ -268,7 +268,7 @@ impl<'a> PostingValidator<'a> {
         Ok(count)
     }
 
-    fn observe(&mut self, posting: InvertedPosting) -> Result<(), LanceManifestError> {
+    fn observe(&mut self, posting: InvertedPosting) -> Result<usize, LanceManifestError> {
         let corrupt = |reason| LanceManifestError::CorruptManifest { reason };
         if posting.tf == 0
             || posting.row_offset >= self.physical_rows
@@ -284,7 +284,7 @@ impl<'a> PostingValidator<'a> {
         self.observed_doc_tokens[doc_idx] = self.observed_doc_tokens[doc_idx]
             .checked_add(posting.tf)
             .ok_or_else(|| corrupt("inverted artifact per-row token sum overflowed"))?;
-        Ok(())
+        Ok(doc_idx)
     }
 
     fn finish(self) -> Result<(), LanceManifestError> {
@@ -587,10 +587,9 @@ impl FragmentInvertedIndex {
                 reason: "inverted artifact truncated in doc length table",
             });
         }
-        // The bounded wire table has eight bytes per row. Charge both row arrays
-        // and the header strings before making any heap allocations.
+        // Charge both row arrays, optional query match flags and the header strings before allocation.
         let name_bytes = table_id.len() + field_name.len() + language.map_or(0, str::len);
-        let row_bytes = size_of::<RowFieldLength>() + size_of::<u32>();
+        let row_bytes = size_of::<RowFieldLength>() + size_of::<u32>() + usize::from(requested.is_some());
         let reservation = reserve(name_bytes + num_docs_usize * row_bytes)?;
         let header = FragmentInvertedHeader {
             bucket_incarnation,
@@ -630,6 +629,7 @@ impl FragmentInvertedIndex {
             });
         }
         let mut validator = PostingValidator::new(&header, &stats, &doc_lengths)?;
+        let mut matched = requested.map(|_| vec![false; num_docs_usize]);
         if let Some(entries) = &mut terms {
             entries.reserve_exact(requested.map_or(term_count_usize, |set| set.len().min(term_count_usize)));
         }
@@ -652,8 +652,11 @@ impl FragmentInvertedIndex {
                     row_offset: cursor.read_u32()?,
                     tf: cursor.read_u32()?,
                 };
-                validator.observe(posting)?;
+                let doc_idx = validator.observe(posting)?;
                 if let Some(entries) = &mut postings {
+                    if let Some(flags) = &mut matched {
+                        flags[doc_idx] = true;
+                    }
                     entries.push(posting);
                 }
             }
@@ -671,6 +674,12 @@ impl FragmentInvertedIndex {
             });
         }
         validator.finish()?;
+        // Validate every row before compacting the query projection, even for unmatched terms.
+        if let Some(flags) = matched {
+            let mut flags = flags.into_iter();
+            doc_lengths.retain(|_| flags.next() == Some(true));
+            doc_lengths.shrink_to_fit();
+        }
         Ok((header, stats, doc_lengths, reservation))
     }
 }
@@ -1046,7 +1055,10 @@ mod tests {
                 &bytes, Some(&sha256), Some(&mut selected), Some(&requested), |_| Ok(()),
             ).expect("project selected terms");
             prop_assert_eq!(projected_stats, artifact.stats());
-            prop_assert_eq!(lengths, &artifact.doc_lengths[..]);
+            let expected_lengths: Vec<_> = artifact.doc_lengths.iter().copied().filter(|doc| {
+                selected.iter().any(|entry| entry.postings.iter().any(|posting| posting.row_offset == doc.row_offset))
+            }).collect();
+            prop_assert_eq!(lengths, expected_lengths);
             prop_assert_eq!(selected, artifact.terms.iter().step_by(2).cloned().collect::<Vec<_>>());
             let decoded = FragmentInvertedIndex::decode(&bytes, Some(&sha256)).expect("decode proptest artifact");
             prop_assert_eq!(decoded, artifact);
