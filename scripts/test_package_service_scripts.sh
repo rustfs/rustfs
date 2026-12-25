@@ -4,7 +4,7 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 generator="${repo_root}/scripts/release/package_service_scripts.sh"
-test_tmp=$(mktemp -d)
+test_tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$test_tmp"' EXIT
 
 mkdir -p "${test_tmp}/bin"
@@ -256,6 +256,7 @@ ReadWritePaths=-/mounts/disk01
 ReadWritePaths=-/mounts/disk02
 ReadWritePaths=-/mounts/disk03
 ReadWritePaths=-/mounts/disk04
+ReadWritePaths=-/srv/kms{1...10001}
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 
@@ -278,7 +279,6 @@ run_script after-install configure 1.0.1
 cat > "${test_tmp}/expected-dropin" <<'DROPIN'
 # Managed by rustfs package postinst for existing configuration paths.
 [Service]
-ReadWritePaths="-/srv/My State"
 ReadWritePaths=-/mnt/disk0a
 ReadWritePaths=-/mnt/disk0b
 ReadWritePaths=-/mnt/disk0c
@@ -301,6 +301,7 @@ ReadWritePaths=-/mnt/zpad01
 ReadWritePaths=-/mnt/zpad02
 ReadWritePaths=-/mnt/zpad03
 ReadWritePaths=-/mnt/zpad04
+ReadWritePaths="-/srv/My State"
 ReadWritePaths=-/srv/continued
 ReadWritePaths=-/srv/dial9
 ReadWritePaths=-/srv/kms-backup
@@ -314,21 +315,90 @@ ReadWritePaths=-/srv/word-b
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 
+# Hex range padding follows RustFS: leading-zero starts keep the end width,
+# unprefixed starts do not gain a leading zero, and letter case follows the range.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/srv/h{0a...0f} /srv/H{0A...0F} /srv/l{f...1a} /srv/u{F...1A} /srv/p{0a...10}"
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/srv/H0A
+ReadWritePaths=-/srv/H0B
+ReadWritePaths=-/srv/H0C
+ReadWritePaths=-/srv/H0D
+ReadWritePaths=-/srv/H0E
+ReadWritePaths=-/srv/H0F
+ReadWritePaths=-/srv/h0a
+ReadWritePaths=-/srv/h0b
+ReadWritePaths=-/srv/h0c
+ReadWritePaths=-/srv/h0d
+ReadWritePaths=-/srv/h0e
+ReadWritePaths=-/srv/h0f
+ReadWritePaths=-/srv/l10
+ReadWritePaths=-/srv/l11
+ReadWritePaths=-/srv/l12
+ReadWritePaths=-/srv/l13
+ReadWritePaths=-/srv/l14
+ReadWritePaths=-/srv/l15
+ReadWritePaths=-/srv/l16
+ReadWritePaths=-/srv/l17
+ReadWritePaths=-/srv/l18
+ReadWritePaths=-/srv/l19
+ReadWritePaths=-/srv/l1a
+ReadWritePaths=-/srv/lf
+ReadWritePaths=-/srv/p0a
+ReadWritePaths=-/srv/p0b
+ReadWritePaths=-/srv/p0c
+ReadWritePaths=-/srv/p0d
+ReadWritePaths=-/srv/p0e
+ReadWritePaths=-/srv/p0f
+ReadWritePaths=-/srv/p10
+ReadWritePaths=-/srv/u10
+ReadWritePaths=-/srv/u11
+ReadWritePaths=-/srv/u12
+ReadWritePaths=-/srv/u13
+ReadWritePaths=-/srv/u14
+ReadWritePaths=-/srv/u15
+ReadWritePaths=-/srv/u16
+ReadWritePaths=-/srv/u17
+ReadWritePaths=-/srv/u18
+ReadWritePaths=-/srv/u19
+ReadWritePaths=-/srv/u1A
+ReadWritePaths=-/srv/uF
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
 # A 300-drive range exceeds the old 256-path cap but is valid for the server.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
-RUSTFS_KMS_KEY_DIR=/srv/kms{1...300}
+RUSTFS_VOLUMES="/srv/kms{1...300}"
 ENVEOF
 run_script after-install configure 1.0.1
 grep -Fxq -- 'ReadWritePaths=-/srv/kms1' "$dropin_file"
 grep -Fxq -- 'ReadWritePaths=-/srv/kms300' "$dropin_file"
 [[ $(grep -Ec '^ReadWritePaths=.*/srv/kms[0-9]+$' "$dropin_file") -eq 300 ]]
 
+# Single-path variables are literal directory names in RustFS; braces must not
+# be treated as ranges or rejected.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_KMS_KEY_DIR=/srv/kms{1...300}
+RUSTFS_TARGET_STORE_DIR=/srv/data{backup}
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/srv/data{backup}
+ReadWritePaths=-/srv/kms{1...300}
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
 # Protected system paths and overlong brace-group tokens are rejected; duplicates
 # are deduplicated before consuming path budget.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
-RUSTFS_VOLUMES="/etc /etc/systemd/system //etc /var /var/tmp /var/tmp/rustfs /usr /home /root /proc /sys /dev /boot /run /var/log/rustfs"
-RUSTFS_VOLUMES="http://node1:9000/mnt/shared http://node2:9000/mnt/shared http://node3:9000/mnt/shared"
-RUSTFS_TARGET_STORE_DIR=/mnt/{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}
+RUSTFS_VOLUMES="/etc /etc/systemd/system //etc /var /var/tmp /var/tmp/rustfs /usr /home /root /proc /sys /dev /boot /run /var/log/rustfs /bin /sbin /lib /lib32 /lib64 /libx32 /var/run /var/lock /tmp /var/lib /var/lib/rustfs /var/log /var/spool /var/cache /var/backups"
+RUSTFS_VOLUMES="http://node1:9000/mnt/shared http://node2:9000/mnt/shared http://node3:9000/mnt/shared /mnt/{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}"
 RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs
 ENVEOF
 run_script after-install configure 1.0.1
@@ -336,9 +406,62 @@ cat > "${test_tmp}/expected-dropin" <<'DROPIN'
 # Managed by rustfs package postinst for existing configuration paths.
 [Service]
 ReadWritePaths=-/mnt/shared
-ReadWritePaths=-/var/log/rustfs
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# Overlapping ranges are deduplicated before consuming budget, so the final
+# unique paths still fit even when the token expands past the remaining budget.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/srv/a{1...9995}"
+RUSTFS_VOLUMES="/srv/a{9991...10000}"
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fxq -- 'ReadWritePaths=-/srv/a9996' "$dropin_file"
+grep -Fxq -- 'ReadWritePaths=-/srv/a10000' "$dropin_file"
+[[ $(grep -Ec '^ReadWritePaths=.*/srv/a[0-9]+$' "$dropin_file") -eq 10000 ]]
+
+# Repeating the same large range is expanded once and bounded by input/token caps.
+{
+  i=0
+  while [ "$i" -lt 500 ]; do
+    printf 'RUSTFS_VOLUMES="/srv/dup{1...9000}"\n'
+    i=$((i + 1))
+  done
+} > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+grep -Fxq -- 'ReadWritePaths=-/srv/dup1' "$dropin_file"
+grep -Fxq -- 'ReadWritePaths=-/srv/dup9000' "$dropin_file"
+[[ $(grep -Ec '^ReadWritePaths=.*/srv/dup[0-9]+$' "$dropin_file") -eq 9000 ]]
+
+# Oversized lines and tokens are rejected without replacing the live drop-in.
+driven_before=$(cat "$dropin_file")
+long_line=$(dd if=/dev/zero bs=70000 count=1 2>/dev/null | tr '\0' x)
+printf 'RUSTFS_VOLUMES=/%s\n' "$long_line" > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
+long_token=$(dd if=/dev/zero bs=5000 count=1 2>/dev/null | tr '\0' x)
+printf 'RUSTFS_TARGET_STORE_DIR=/srv/%s\n' "$long_token" > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
+
+# Symlink components are rejected while safe sibling paths remain writable.
+/bin/mkdir -p "${test_tmp}/sandbox/base/safe"
+ln -s /etc "${test_tmp}/sandbox/base/escape"
+cat > "${test_tmp}/etc/default/rustfs" <<ENVEOF
+RUSTFS_VOLUMES="${test_tmp}/sandbox/base/escape ${test_tmp}/sandbox/base/escape/sub ${test_tmp}/sandbox/base/safe"
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fxq -- "ReadWritePaths=-${test_tmp}/sandbox/base/safe" "$dropin_file"
+if grep -Fq "sandbox/base/escape" "$dropin_file"; then
+  echo "FAIL: symlinked configured path escaped into the drop-in" >&2
+  exit 1
+fi
+
+# Restore a normal configuration before the parser failure test.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_OBS_LOG_DIRECTORY=/srv/rustfs-logs
+ENVEOF
+run_script after-install configure 1.0.1
 
 # A parser failure must preserve the existing drop-in instead of removing it.
 driven_before=$(cat "$dropin_file")

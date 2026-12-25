@@ -19,6 +19,26 @@ fi
 dropin_dir=/etc/systemd/system/rustfs.service.d
 dropin_file=$dropin_dir/10-rustfs-package-paths.conf
 dropin_marker='# Managed by rustfs package postinst for existing configuration paths.'
+path_has_symlink_component() {
+    path=$1
+    prefix=
+    rest=${path#/}
+    while [ -n "$rest" ]; do
+        case $rest in
+            */*) component=${rest%%/*}; rest=${rest#*/} ;;
+            *) component=$rest; rest= ;;
+        esac
+        [ -n "$component" ] || continue
+        prefix="$prefix/$component"
+        if [ -L "$prefix" ]; then
+            return 0
+        fi
+        if [ ! -e "$prefix" ]; then
+            return 1
+        fi
+    done
+    return 1
+}
 if [ -f /etc/default/rustfs ] && [ ! -L /etc/default/rustfs ]; then
 parse_failed=0
 configured_paths=$(awk '
@@ -26,10 +46,23 @@ BEGIN {
     MAX_PATHS = 10000
     MAX_RANGES = 8
     MAX_PATH_LEN = 4096
+    MAX_INPUT_BYTES = 1048576
+    MAX_LINE_LEN = 65536
+    MAX_PENDING_LEN = 65536
+    MAX_CONTINUATIONS = 32
+    MAX_TOKEN_LEN = 4096
+    MAX_TOKEN_CHUNKS = 128
+    MAX_TOKENS = 10000
+    MAX_EXPANSIONS = MAX_PATHS * 10
     budget = MAX_PATHS
     pending = ""
     quote = ""
     continuing = 0
+    continuations = 0
+    total_bytes = 0
+    token_total = 0
+    expansion_total = 0
+    parse_fatal = 0
 }
 function normalize_path(path) {
     gsub(/\/+/, "/", path)
@@ -39,9 +72,10 @@ function normalize_path(path) {
     return path
 }
 function is_protected_path(path) {
-    if (path == "/var") return 1
-    if (path ~ /^\/(usr|home|root|proc|sys|dev|boot|run)(\/|$)/) return 1
-    if (path == "/var/tmp" || path ~ /^\/var\/tmp\//) return 1
+    if (path ~ /^\/(usr|home|root|proc|sys|dev|boot|run|bin|sbin)(\/|$)/) return 1
+    if (path ~ /^\/lib[^\/]*(\/|$)/) return 1
+    if (path ~ /^\/(var|tmp)(\/|$)/) return 1
+    if (path ~ /^\/var\/(tmp|run|lock|lib|log|spool|cache|backups)(\/|$)/) return 1
     if (path ~ /^\/etc(\/|$)/) return 1
     return 0
 }
@@ -65,18 +99,6 @@ function template_safe(path) {
 function safe_path(path) {
     path = normalize_path(path)
     return valid_path(path)
-}
-function quote_write_path(path,    i, n, ch, out) {
-    if (path ~ /^[A-Za-z0-9._+@:={}\/-]+$/) return "-" path
-    out = ""
-    n = length(path)
-    for (i = 1; i <= n; i++) {
-        ch = substr(path, i, 1)
-        if (ch == "\\" || ch == "\"") out = out "\\" ch
-        else if (ch == "%") out = out "%%"
-        else out = out ch
-    }
-    return "\"-" out "\""
 }
 function dec_value(s,    i, n, c, value) {
     n = length(s)
@@ -176,7 +198,7 @@ function range_plan(path,    i, n, ch, start, body, parts, ranges, total) {
 }
 function build_paths(tok,    rstart, rlen, pre, mid, rest, parts, r_start, r_end, r_width, r_hex, r_upper, i) {
     if (build_overflow) return
-    if (tmp_n >= budget) {
+    if (tmp_n >= MAX_PATHS) {
         build_overflow = 1
         return
     }
@@ -215,6 +237,8 @@ function emit_token(token, is_url,    path, slash, count, k, ok, p, new_count, t
     if (!template_safe(path)) return 0
     count = range_plan(path)
     if (count <= 0 || count > MAX_PATHS) return 0
+    if (path in expanded_patterns) return 1
+    if (expansion_total + count > MAX_EXPANSIONS) return 0
     tmp_n = 0
     build_overflow = 0
     build_paths(path)
@@ -238,10 +262,24 @@ function emit_token(token, is_url,    path, slash, count, k, ok, p, new_count, t
         p = tmp_paths[k]
         if (p in printed) continue
         printed[p] = 1
-        print quote_write_path(p)
+        print p
     }
     for (p in token_seen) seen[p] = 1
     budget -= new_count
+    expansion_total += tmp_n
+    expanded_patterns[path] = 1
+    return 1
+}
+function emit_literal_path(token,    path) {
+    if (length(token) > MAX_PATH_LEN) return 0
+    path = normalize_path(token)
+    if (!valid_path(path)) return 0
+    if (path in seen) return 1
+    if (budget <= 0) return 0
+    seen[path] = 1
+    printed[path] = 1
+    print path
+    budget--
     return 1
 }
 function decode_escape(ch) {
@@ -250,14 +288,30 @@ function decode_escape(ch) {
     if (ch == "r") return "\r"
     return ch
 }
-function parse_tokens(raw,    i, n, ch, next_ch) {
+function token_piece(piece,    plen) {
+    if (parse_fatal || piece == "") return 1
+    plen = length(piece)
+    if (tok_len + plen > MAX_TOKEN_LEN || tok_chunks >= MAX_TOKEN_CHUNKS) {
+        parse_fatal = 1
+        return 0
+    }
+    tok_buf = tok_buf piece
+    tok_len += plen
+    tok_chunks++
+    tok_active = 1
+    return 1
+}
+function parse_tokens(raw,    i, n, ch, next_ch, j, c) {
     tcount = 0
     tok_buf = ""
+    tok_len = 0
+    tok_chunks = 0
     tok_active = 0
     tok_quote = ""
     i = 1
     n = length(raw)
     while (i <= n) {
+        if (parse_fatal) return 0
         ch = substr(raw, i, 1)
         if (tok_quote == "\047") {
             if (ch == "\047") {
@@ -265,9 +319,10 @@ function parse_tokens(raw,    i, n, ch, next_ch) {
                 i++
                 continue
             }
-            tok_buf = tok_buf ch
-            tok_active = 1
-            i++
+            j = i
+            while (j <= n && substr(raw, j, 1) != "\047") j++
+            if (!token_piece(substr(raw, i, j - i))) return 0
+            i = j
             continue
         }
         if (ch == "\\") {
@@ -276,8 +331,7 @@ function parse_tokens(raw,    i, n, ch, next_ch) {
                 continue
             }
             next_ch = substr(raw, i + 1, 1)
-            tok_buf = tok_buf decode_escape(next_ch)
-            tok_active = 1
+            if (!token_piece(decode_escape(next_ch))) return 0
             i += 2
             continue
         }
@@ -287,9 +341,14 @@ function parse_tokens(raw,    i, n, ch, next_ch) {
                 i++
                 continue
             }
-            tok_buf = tok_buf ch
-            tok_active = 1
-            i++
+            j = i
+            while (j <= n) {
+                c = substr(raw, j, 1)
+                if (c == "\"" || c == "\\") break
+                j++
+            }
+            if (!token_piece(substr(raw, i, j - i))) return 0
+            i = j
             continue
         }
         if (ch == "\"" || ch == "\047") {
@@ -300,19 +359,38 @@ function parse_tokens(raw,    i, n, ch, next_ch) {
         }
         if (ch ~ /[[:space:]]/) {
             if (tok_active) {
+                if (tcount >= MAX_TOKENS || token_total >= MAX_TOKENS) {
+                    parse_fatal = 1
+                    return 0
+                }
                 tokens[++tcount] = tok_buf
+                token_total++
                 tok_buf = ""
+                tok_len = 0
+                tok_chunks = 0
                 tok_active = 0
             }
             i++
             continue
         }
-        tok_buf = tok_buf ch
-        tok_active = 1
-        i++
+        j = i + 1
+        while (j <= n) {
+            c = substr(raw, j, 1)
+            if (c == "\\" || c == "\"" || c == "\047" || c ~ /[[:space:]]/) break
+            j++
+        }
+        if (!token_piece(substr(raw, i, j - i))) return 0
+        i = j
     }
     if (tok_quote != "") return 0
-    if (tok_active) tokens[++tcount] = tok_buf
+    if (tok_active) {
+        if (tcount >= MAX_TOKENS || token_total >= MAX_TOKENS) {
+            parse_fatal = 1
+            return 0
+        }
+        tokens[++tcount] = tok_buf
+        token_total++
+    }
     return 1
 }
 function process_line(logical,    eq, key, kind, k, count, words, j) {
@@ -336,12 +414,17 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
         }
     } else {
         if (tcount != 1) return
-        emit_token(tokens[1], 0)
+        emit_literal_path(tokens[1])
     }
 }
 {
     raw = $0
     sub(/\r$/, "", raw)
+    total_bytes += length(raw) + 1
+    if (total_bytes > MAX_INPUT_BYTES || length(raw) > MAX_LINE_LEN) {
+        parse_fatal = 1
+        exit 2
+    }
     if (continuing) {
         if (quote == "" || pending ~ /[ \t]$/) sub(/^[ \t]+/, "", raw)
     } else if (quote == "" && pending == "") {
@@ -352,50 +435,73 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
     continuing = 0
     i = 1
     n = length(raw)
+    keep_len = n
     while (i <= n) {
         ch = substr(raw, i, 1)
         if (quote == "\047") {
-            pending = pending ch
             if (ch == "\047") quote = ""
             i++
             continue
         }
         if (ch == "\\") {
             if (i == n) {
-                if (quote != "\"" && pending !~ /[ \t=]$/) pending = pending " "
+                keep_len = n - 1
                 continuing = 1
                 i++
-                continue
+                break
             }
-            pending = pending substr(raw, i, 2)
             i += 2
             continue
         }
         if (quote == "\"") {
-            pending = pending ch
             if (ch == "\"") quote = ""
             i++
             continue
         }
         if (ch == "\"" || ch == "\047") {
             quote = ch
-            pending = pending ch
             i++
             continue
         }
-        pending = pending ch
         i++
     }
-    if (continuing) next
+    if (keep_len > 0) pending = pending substr(raw, 1, keep_len)
+    if (length(pending) > MAX_PENDING_LEN) {
+        parse_fatal = 1
+        exit 2
+    }
+    if (continuing) {
+        continuations++
+        if (continuations > MAX_CONTINUATIONS) {
+            parse_fatal = 1
+            exit 2
+        }
+        if (quote != "\"" && pending !~ /[ \t=]$/) pending = pending " "
+        if (length(pending) > MAX_PENDING_LEN) {
+            parse_fatal = 1
+            exit 2
+        }
+        next
+    }
+    continuations = 0
     if (quote != "") {
         pending = pending "\n"
+        if (length(pending) > MAX_PENDING_LEN) {
+            parse_fatal = 1
+            exit 2
+        }
         next
     }
     process_line(pending)
+    if (parse_fatal) exit 2
     pending = ""
 }
 END {
-    if (pending != "" && quote == "") process_line(pending)
+    if (parse_fatal) exit 2
+    if (pending != "" && quote == "") {
+        process_line(pending)
+        if (parse_fatal) exit 2
+    }
 }
 ' /etc/default/rustfs) || parse_failed=1
 if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
@@ -409,14 +515,26 @@ if [ "$parse_failed" -ne 0 ]; then
     echo "warning: failed to parse /etc/default/rustfs; keeping existing systemd path drop-in" >&2
     configured_paths=
 fi
-if [ -n "$configured_paths" ]; then
-    write_paths=
+if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
+    filtered_paths=
     while IFS= read -r path; do
         [ -n "$path" ] || continue
-        write_paths="$write_paths $path"
+        if path_has_symlink_component "$path"; then
+            echo "warning: ignoring configured path with symlink component: $path" >&2
+            continue
+        fi
+        if [ -z "$filtered_paths" ]; then
+            filtered_paths=$path
+        else
+            filtered_paths="$filtered_paths
+$path"
+        fi
     done <<EOF
 $configured_paths
 EOF
+    configured_paths=$filtered_paths
+fi
+if [ -n "$configured_paths" ]; then
     if [ ! -L "$dropin_dir" ] && { [ ! -e "$dropin_dir" ] || [ -d "$dropin_dir" ]; } && [ ! -L "$dropin_file" ]; then
         mkdir -p "$dropin_dir"
         dropin_tmp=$(mktemp "${dropin_dir}/.10-rustfs-package-paths.conf.XXXXXX")
@@ -424,10 +542,21 @@ EOF
         {
             printf '%s\n' "$dropin_marker"
             printf '[Service]\n'
-            while IFS= read -r path; do
-                [ -n "$path" ] || continue
-                printf 'ReadWritePaths=%s\n' "$path"
-            done <<EOF
+            awk '
+function quote_write_path(path,    i, n, ch, out) {
+    if (path ~ /^[A-Za-z0-9._+@:={}\/-]+$/) return "-" path
+    out = ""
+    n = length(path)
+    for (i = 1; i <= n; i++) {
+        ch = substr(path, i, 1)
+        if (ch == "\\" || ch == "\"") out = out "\\" ch
+        else if (ch == "%") out = out "%%"
+        else out = out ch
+    }
+    return "\"-" out "\""
+}
+{ if ($0 != "") print "ReadWritePaths=" quote_write_path($0) }
+' <<EOF
 $configured_paths
 EOF
         } > "$dropin_tmp"
