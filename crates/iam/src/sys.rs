@@ -2370,12 +2370,8 @@ where
         if names.is_empty() || names.iter().any(|name| !is_safe_claim_policy_name(name)) {
             return Err(IamError::InvalidArgument);
         }
-        let (resolved, policy) = self.store.merge_policies(&names.join(",")).await;
-        let resolved_names = MappedPolicy::new(&resolved).to_slice();
-        if names.iter().any(|name| !resolved_names.contains(name)) {
-            return Err(IamError::InvalidArgument);
-        }
-        Ok((resolved, policy))
+        let policy = self.store.merge_policies_checked(names).await?;
+        Ok((names.join(","), policy))
     }
 
     async fn verified_federated_policy(
@@ -3411,9 +3407,16 @@ where
         if !identity.credentials.is_valid() {
             return Err(IamError::IAMActionNotAllowed);
         }
+        let service_account = identity.credentials.is_service_account();
+        let temporary = identity.credentials.is_temp() && !service_account;
+        // A server-scoped root may differ from the process root and has no regular user record.
+        if temporary
+            && (!args.is_owner || identity.sts_generation.is_some())
+            && !self.sts_generation_is_current(&identity).await?
+        {
+            return Err(IamError::IAMActionNotAllowed);
+        }
         let credential = identity.credentials;
-        let service_account = credential.is_service_account();
-        let temporary = credential.is_temp() && !service_account;
         if marked && (!temporary || args.claims.get(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM) != Some(&Value::Bool(true))) {
             return Err(IamError::IAMActionNotAllowed);
         }
@@ -3518,19 +3521,13 @@ where
         let role_arn_present = role_arn.is_some();
         let identity_policy = if !resolve_identity || owner || bypass_parent_policy {
             Policy::default()
+        } else if federated {
+            self.verified_federated_policy(args.claims, parent_user, &credential.groups)
+                .await?
+                .ok_or(IamError::InvalidArgument)?
+                .1
         } else {
-            let names = if federated {
-                let names = if service_account || is_verified_federated_session(args.claims, parent_user) {
-                    claim_names
-                } else {
-                    let mapped = self.store.policy_db_get_checked(parent_user, &groups).await?;
-                    if mapped.is_empty() { claim_names } else { mapped }
-                };
-                if names.is_empty() {
-                    return Err(IamError::InvalidArgument);
-                }
-                names
-            } else if let Some(arn) = role_arn {
+            let names = if let Some(arn) = role_arn {
                 let mapped = self.roles_map.get(&arn).ok_or(IamError::IAMActionNotAllowed)?;
                 let names = MappedPolicy::new(mapped).to_slice();
                 if temporary && names.is_empty() { claim_names } else { names }
@@ -7870,10 +7867,24 @@ mod tests {
             .await
             .expect("store pre-upgrade session");
         assert!(issuer.check_key(&legacy.access_key).await.expect("legacy parent and child").1);
+        let claims = HashMap::from([("parent".to_owned(), Value::String(name.to_owned()))]);
+        let request = Args {
+            account: &legacy.access_key,
+            groups: &None,
+            action: Action::S3Action(S3Action::ListBucketAction),
+            bucket: "bucket",
+            object: "",
+            conditions: &HashMap::new(),
+            claims: &claims,
+            is_owner: false,
+            deny_only: false,
+        };
+        assert!(issuer.prepare_resource_policy_auth_for_args(&request).await.is_ok());
         writer
             .rotate_user_secret_key(name, "new-fixture-secret")
             .await
             .expect("upgrade parent generation atomically");
+        assert!(issuer.prepare_resource_policy_auth_for_args(&request).await.is_err());
         assert!(matches!(issuer.check_key(&legacy.access_key).await, Ok((None, false))));
     }
 
@@ -9920,10 +9931,24 @@ mod tests {
             (POLICYNAME.to_string(), Value::String("readwrite,readonly".to_string())),
             (OIDC_EXPLICIT_POLICIES_CLAIM.to_string(), serde_json::json!(["readonly"])),
             ("groups".to_string(), serde_json::json!(["testgroup"])),
+            (
+                "exp".to_string(),
+                serde_json::json!((OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp()),
+            ),
         ]);
+        let root = crate::root_credentials::credentials().expect("test root");
+        let mut session = get_new_credentials_with_metadata(&claims, &root.secret_key).expect("issue OIDC STS session");
+        session.parent_user = parent_user.to_owned();
+        session.groups = groups.clone();
+        session.claims = Some(claims.clone());
+        iam_sys.store.cache.add_or_update_sts_account(
+            &session.access_key,
+            &UserIdentity::new(session.clone()),
+            OffsetDateTime::now_utc(),
+        );
         let conditions = HashMap::new();
         let sts_args = Args {
-            account: "OIDCGROUPCALLER01",
+            account: &session.access_key,
             groups: &groups,
             action: Action::S3Action(S3Action::PutObjectAction),
             bucket: "bucket",
@@ -9939,13 +9964,6 @@ mod tests {
             "OIDC STS must include policies mapped from verified groups"
         );
 
-        let caller = Credentials {
-            access_key: "OIDCGROUPCALLER01".to_string(),
-            parent_user: parent_user.to_string(),
-            groups: groups.clone(),
-            claims: Some(claims.clone()),
-            ..Default::default()
-        };
         let (service_account, _, replication_claims) = iam_sys
             .new_service_account_from_caller(
                 parent_user,
@@ -9955,7 +9973,7 @@ mod tests {
                     secret_key: "oidcGroupServiceSecret123".to_string(),
                     ..Default::default()
                 },
-                &caller,
+                &session,
             )
             .await
             .expect("group-authorized OIDC caller should create a service account");
@@ -9982,6 +10000,11 @@ mod tests {
 
         let now = OffsetDateTime::now_utc();
         let deny_read = Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"}]}"#).expect("parse Deny");
+        let allow_read = serde_json::from_value(serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect":"Allow", "Principal":"*", "Action":"s3:GetObject", "Resource":"arn:aws:s3:::bucket/*"}]
+        }))
+        .expect("bucket read grant");
         iam_sys
             .store
             .cache
@@ -10025,6 +10048,31 @@ mod tests {
                     expected,
                     "service account: {mapping}, enabled={enabled}"
                 );
+                for request in [&sts, &service] {
+                    let prepared = iam_sys.prepare_resource_policy_auth_for_args(request).await;
+                    if mapping == "readwrite,missing-deny" {
+                        assert!(prepared.is_err(), "unresolved group policies must fail closed");
+                        continue;
+                    }
+                    let prepared = prepared.expect("prepare account info authorization");
+                    let grant = (action == S3Action::GetObjectAction).then_some(&allow_read);
+                    assert_eq!(
+                        iam_sys
+                            .is_allowed_with_prepared_resource_policy(&prepared, request, grant)
+                            .await
+                            .unwrap(),
+                        expected,
+                        "resource policy: {mapping}, enabled={enabled}"
+                    );
+                    assert_eq!(
+                        iam_sys
+                            .is_allowed_potential_with_prepared_resource_policy(&prepared, request, grant)
+                            .await
+                            .unwrap(),
+                        expected,
+                        "potential: {mapping}, enabled={enabled}"
+                    );
+                }
                 if mapping == "readwrite,deny-read" && action == S3Action::GetObjectAction {
                     let child = iam_sys.prepare_service_account_auth(&service, parent_user).await;
                     for (prepared, args) in [(&prepared, &sts), (&child, &service)] {
@@ -10055,6 +10103,7 @@ mod tests {
                 !iam_sys.eval_prepared(&prepared, &args).await,
                 "ambiguous legacy grouped credentials must be reissued"
             );
+            assert!(iam_sys.prepare_resource_policy_auth_for_args(&args).await.is_err());
         }
     }
 

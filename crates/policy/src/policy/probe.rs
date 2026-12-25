@@ -640,7 +640,8 @@ fn object_policy_covers(
             Some(tokens) => tokens_cover_bucket_objects(tokens, bucket),
             None => unresolved_matches,
         },
-        Resource::Kms(_) | Resource::S3Vectors(_) => false,
+        Resource::Kms(pattern) => pattern == "*",
+        Resource::S3Vectors(_) => false,
     }
 }
 
@@ -656,7 +657,8 @@ fn object_policy_overlaps(
             Some(tokens) => tokens_overlap_bucket_objects(tokens, bucket),
             None => unresolved_matches,
         },
-        Resource::Kms(_) | Resource::S3Vectors(_) => false,
+        Resource::Kms(pattern) => pattern == "*",
+        Resource::S3Vectors(_) => false,
     }
 }
 
@@ -1643,6 +1645,14 @@ mod tests {
             !bucket_policy_action_potential(&bucket_policy, &args).await,
             "Allow with a KMS resource must not grant S3 potential"
         );
+        for (field, expected) in [("Resource", true), ("NotResource", false)] {
+            let deny: BucketPolicy = decode(serde_json::json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:PutObject",(field):"arn:aws:kms:::*"}]
+            }))
+            .expect("legacy KMS wildcard policy parses");
+            assert_eq!(bucket_policy_blocks_action_potential(&deny, &args).await, expected, "{field}");
+        }
     }
 
     #[tokio::test]
