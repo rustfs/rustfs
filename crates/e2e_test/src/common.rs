@@ -761,6 +761,7 @@ pub struct RustFSTestEnvironment {
     pub temp_dir: String,
     pub address: String,
     pub url: String,
+    management_address: Option<String>,
     pub access_key: String,
     pub secret_key: String,
     pub process: Option<Child>,
@@ -778,6 +779,26 @@ impl RustFSTestEnvironment {
     pub async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let port = Self::find_available_port().await?;
         Self::with_address(&format!("127.0.0.1:{port}")).await
+    }
+
+    /// Start with separate data and management addresses when the test starts the server.
+    pub(crate) async fn new_with_management() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let mut env = Self::new().await?;
+        let data_port = env.address.parse::<SocketAddr>()?.port();
+        let reserved = [data_port.saturating_sub(1), data_port, data_port.saturating_add(1)];
+        let management_port = Self::find_available_port_excluding(&reserved).await?;
+        env.management_address = Some(format!("127.0.0.1:{management_port}"));
+        Ok(env)
+    }
+
+    /// Return the configured management endpoint for a split-listener test.
+    pub(crate) fn management_url(&self) -> io::Result<String> {
+        let address = self
+            .management_address
+            .as_deref()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "fixture has no separate management listener"))?;
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        Ok(format!("{scheme}://{address}"))
     }
 
     /// Use an isolated certificate for loopback tests that send customer keys.
@@ -815,6 +836,7 @@ impl RustFSTestEnvironment {
             temp_dir,
             address: address.to_string(),
             url,
+            management_address: None,
             access_key: fixture_access_key(DEFAULT_ACCESS_KEY),
             secret_key: DEFAULT_SECRET_KEY.to_string(),
             process: None,
@@ -827,6 +849,10 @@ impl RustFSTestEnvironment {
 
     /// Find an available port for the test
     pub async fn find_available_port() -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
+        Self::find_available_port_excluding(&[]).await
+    }
+
+    async fn find_available_port_excluding(excluded: &[u16]) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
         use std::net::TcpListener;
         // A cluster can reserve a port before the first single-node fixture exists.
         #[cfg(windows)]
@@ -840,6 +866,9 @@ impl RustFSTestEnvironment {
             let port = next_port;
             next_port = advance_test_port(next_port, config);
             write_next_test_port(next_port)?;
+            if excluded.contains(&port) {
+                continue;
+            }
 
             match TcpListener::bind(("127.0.0.1", port)) {
                 Ok(listener) => {
@@ -914,15 +943,17 @@ impl RustFSTestEnvironment {
 
         let mut command = Command::new(binary_path);
         command.env("RUST_LOG", "rustfs=info,rustfs_notify=debug");
-        // The embedded console would bind the fixed default port :9001, which
-        // collides with unrelated local services (e.g. Docker Desktop). Tests
-        // that need the console can still override this via extra_env.
+        // Keep static pages disabled while the split fixture exercises signed management requests.
         command.env("RUSTFS_CONSOLE_ENABLE", "false");
         if let Some(tls) = &self.tls {
             command.env("RUSTFS_TLS_PATH", tls.directory.path());
         }
         for (key, value) in extra_env {
             command.env(key, value);
+        }
+        if let Some(address) = &self.management_address {
+            command.env("RUSTFS_CONSOLE_ADDRESS", address);
+            command.env("RUSTFS_ADMIN_LEGACY_ON_S3", "false");
         }
         capture_command_logs(&mut command, self.capture_log_path.as_deref())?;
         #[cfg(windows)]
@@ -935,10 +966,11 @@ impl RustFSTestEnvironment {
 
         self.process = Some(process);
 
-        // Wait for server to be ready
-        self.wait_for_server_ready_with_probe(read_quorum_only).await?;
-
-        Ok(())
+        let result = self.wait_for_server_ready_with_probe(read_quorum_only).await;
+        if result.is_err() && self.management_address.is_some() {
+            self.stop_server();
+        }
+        result
     }
 
     /// Start a specific RustFS binary against this environment's isolated
@@ -1030,6 +1062,11 @@ impl RustFSTestEnvironment {
         info!("Waiting for RustFS server to be ready on {}", self.address);
         let client = self.create_s3_client();
         let health_client = self.http_client_builder().timeout(Duration::from_secs(2)).build()?;
+        let management_health = self
+            .management_address
+            .as_ref()
+            .map(|_| self.management_url().map(|url| format!("{url}/health/ready")))
+            .transpose()?;
 
         for i in 0..60 {
             if let Some(process) = self.process.as_mut()
@@ -1048,8 +1085,18 @@ impl RustFSTestEnvironment {
                 TcpStream::connect(&self.address).await.is_ok() && client.list_buckets().send().await.is_ok()
             };
             if ready {
-                info!("✅ RustFS server is ready after {} attempts", i + 1);
-                return Ok(());
+                let management_ready = match &management_health {
+                    Some(url) => health_client
+                        .get(url)
+                        .send()
+                        .await
+                        .is_ok_and(|response| response.status() == StatusCode::OK),
+                    None => true,
+                };
+                if management_ready {
+                    info!("✅ RustFS server is ready after {} attempts", i + 1);
+                    return Ok(());
+                }
             }
 
             if i == 59 {

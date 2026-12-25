@@ -35,6 +35,7 @@ fn reported_quota_usage(response: &serde_json::Value) -> std::io::Result<Option<
 /// Test environment setup for quota tests
 pub struct QuotaTestEnv {
     pub env: RustFSTestEnvironment,
+    management_url: String,
     pub client: Client,
     pub bucket_name: String,
 }
@@ -42,13 +43,15 @@ pub struct QuotaTestEnv {
 impl QuotaTestEnv {
     pub async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let bucket_name = format!("quota-test-{}", uuid::Uuid::new_v4());
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
+        let management_url = env.management_url()?;
         env.start_rustfs_server_with_env(vec![], &[("RUSTFS_SCANNER_CYCLE", "1"), ("RUSTFS_SCANNER_START_DELAY_SECS", "0")])
             .await?;
         let client = env.create_s3_client();
 
         Ok(Self {
             env,
+            management_url,
             client,
             bucket_name,
         })
@@ -78,7 +81,7 @@ impl QuotaTestEnv {
     }
 
     pub async fn get_bucket_quota(&self) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
-        let url = format!("{}/rustfs/admin/v3/quota/{}", self.env.url, self.bucket_name);
+        let url = format!("{}/rustfs/admin/v3/quota/{}", self.management_url, self.bucket_name);
         let response = awscurl_get(&url, &self.env.access_key, &self.env.secret_key).await?;
 
         if response.contains("error") {
@@ -90,7 +93,7 @@ impl QuotaTestEnv {
     }
 
     pub async fn clear_bucket_quota(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let url = format!("{}/rustfs/admin/v3/quota/{}", self.env.url, self.bucket_name);
+        let url = format!("{}/rustfs/admin/v3/quota/{}", self.management_url, self.bucket_name);
         let response = awscurl_delete(&url, &self.env.access_key, &self.env.secret_key).await?;
 
         if response.contains("error") {
@@ -110,7 +113,7 @@ impl QuotaTestEnv {
         let convergence = async {
             loop {
                 let (status, response) = admin_request(
-                    &self.env.url,
+                    &self.management_url,
                     method.clone(),
                     path,
                     body.clone(),
@@ -211,7 +214,7 @@ impl QuotaTestEnv {
         let readiness = async {
             loop {
                 let (status, response) = admin_request(
-                    &self.env.url,
+                    &self.management_url,
                     Method::PUT,
                     &quota_path,
                     Some(quota_config.clone()),
@@ -321,12 +324,12 @@ mod usage_response_tests {
                 stream.shutdown().await.expect("close reporting response");
             }
         });
-        let mut env = RustFSTestEnvironment::new().await?;
-        env.url = format!("http://{address}");
+        let env = RustFSTestEnvironment::new().await?;
         let client = env.create_s3_client();
         Ok((
             QuotaTestEnv {
                 env,
+                management_url: format!("http://{address}"),
                 client,
                 bucket_name: "quota-reporting-fixture".to_owned(),
             },
@@ -883,8 +886,50 @@ mod integration_tests {
 
         env.create_bucket().await?;
 
-        // Test invalid quota type
         let quota_path = format!("/rustfs/admin/v3/quota/{}", env.bucket_name);
+
+        let valid_config = serde_json::json!({"quota": 1024, "quota_type": "HARD"}).to_string();
+        let (status, body) = admin_request(
+            &env.env.url,
+            Method::PUT,
+            &quota_path,
+            Some(valid_config.clone()),
+            &env.env.access_key,
+            &env.env.secret_key,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "quota write on the data listener: {body}");
+        assert!(!body.contains("<html"), "data listener returned Console HTML");
+
+        let (status, body) = admin_request(
+            &env.management_url,
+            Method::GET,
+            &quota_path,
+            None,
+            &env.env.access_key,
+            &env.env.secret_key,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let response: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(
+            response.get("quota"),
+            Some(&serde_json::Value::Null),
+            "wrong-port write changed quota state"
+        );
+
+        let (status, body) = admin_request(
+            &env.management_url,
+            Method::PUT,
+            &quota_path,
+            Some(valid_config),
+            &env.env.access_key,
+            &env.env.secret_key,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "quota write on the management listener: {body}");
+
+        // Test invalid quota type
 
         let invalid_config = serde_json::json!({
             "quota": 1024,
@@ -892,7 +937,7 @@ mod integration_tests {
         });
 
         let (status, body) = admin_request(
-            &env.env.url,
+            &env.management_url,
             Method::PUT,
             &quota_path,
             Some(invalid_config.to_string()),
@@ -904,7 +949,7 @@ mod integration_tests {
 
         // Test operations on non-existent bucket
         let (status, body) = admin_request(
-            &env.env.url,
+            &env.management_url,
             Method::GET,
             "/rustfs/admin/v3/quota/non-existent-bucket",
             None,
@@ -927,7 +972,7 @@ mod integration_tests {
         env.create_bucket().await?;
 
         // Test 1: GET quota for bucket without quota config
-        let url = format!("{}/rustfs/admin/v3/quota/{}", env.env.url, env.bucket_name);
+        let url = format!("{}/rustfs/admin/v3/quota/{}", env.management_url, env.bucket_name);
         let response = awscurl_get(&url, &env.env.access_key, &env.env.secret_key).await?;
         assert!(response.contains("quota") && response.contains("null"));
 
@@ -939,12 +984,12 @@ mod integration_tests {
         assert!(response.contains("1048576"));
 
         // Test 4: GET quota stats
-        let stats_url = format!("{}/rustfs/admin/v3/quota-stats/{}", env.env.url, env.bucket_name);
+        let stats_url = format!("{}/rustfs/admin/v3/quota-stats/{}", env.management_url, env.bucket_name);
         let response = awscurl_get(&stats_url, &env.env.access_key, &env.env.secret_key).await?;
         assert!(response.contains("quota_limit") && response.contains("current_usage"));
 
         // Test 5: POST quota check
-        let check_url = format!("{}/rustfs/admin/v3/quota-check/{}", env.env.url, env.bucket_name);
+        let check_url = format!("{}/rustfs/admin/v3/quota-check/{}", env.management_url, env.bucket_name);
         let check_request = serde_json::json!({
             "operation_type": "PUT",
             "operation_size": 1024
@@ -966,7 +1011,7 @@ mod integration_tests {
             "quota_type": "SOFT"
         });
         let (status, body) = admin_request(
-            &env.env.url,
+            &env.management_url,
             Method::PUT,
             &format!("/rustfs/admin/v3/quota/{}", env.bucket_name),
             Some(invalid_config.to_string()),
@@ -994,32 +1039,32 @@ mod integration_tests {
         // Create a normal user via admin API
         let normal_ak = "normaluser";
         let normal_sk = "normaluser123";
-        let add_user_url = format!("{}/rustfs/admin/v3/add-user?accessKey={}", env.env.url, normal_ak);
+        let add_user_url = format!("{}/rustfs/admin/v3/add-user?accessKey={}", env.management_url, normal_ak);
         let user_body = serde_json::json!({ "secretKey": normal_sk, "status": "enabled" }).to_string();
         awscurl_put(&add_user_url, &user_body, &env.env.access_key, &env.env.secret_key).await?;
 
         // Attach `readwrite` policy to the normal user
         let policy_url = format!(
             "{}/rustfs/admin/v3/set-user-or-group-policy?policyName=readwrite&userOrGroup={}&isGroup=false",
-            env.env.url, normal_ak
+            env.management_url, normal_ak
         );
         awscurl_put(&policy_url, "", &env.env.access_key, &env.env.secret_key).await?;
 
         // Normal user reads quota — should succeed
-        let get_url = format!("{}/rustfs/admin/v3/quota/{}", env.env.url, env.bucket_name);
+        let get_url = format!("{}/rustfs/admin/v3/quota/{}", env.management_url, env.bucket_name);
         let resp = awscurl_get(&get_url, normal_ak, normal_sk).await?;
         let quota_info: serde_json::Value = serde_json::from_str(&resp)?;
         assert_eq!(quota_info.get("quota").and_then(|v| v.as_u64()), Some(1024 * 1024));
 
         // Normal user reads quota stats — should succeed
-        let stats_url = format!("{}/rustfs/admin/v3/quota-stats/{}", env.env.url, env.bucket_name);
+        let stats_url = format!("{}/rustfs/admin/v3/quota-stats/{}", env.management_url, env.bucket_name);
         let resp = awscurl_get(&stats_url, normal_ak, normal_sk).await?;
         assert!(resp.contains("quota_limit"));
 
         // Normal user sets quota — should be denied
         let quota_path = format!("/rustfs/admin/v3/quota/{}", env.bucket_name);
         let (status, body) = admin_request(
-            &env.env.url,
+            &env.management_url,
             Method::PUT,
             &quota_path,
             Some(serde_json::json!({"quota": 2048, "quota_type": "HARD"}).to_string()),
@@ -1030,7 +1075,7 @@ mod integration_tests {
         assert_error_response(status, &body, StatusCode::FORBIDDEN, "AccessDenied");
 
         // Normal user clears quota — should be denied
-        let (status, body) = admin_request(&env.env.url, Method::DELETE, &quota_path, None, normal_ak, normal_sk).await?;
+        let (status, body) = admin_request(&env.management_url, Method::DELETE, &quota_path, None, normal_ak, normal_sk).await?;
         assert_error_response(status, &body, StatusCode::FORBIDDEN, "AccessDenied");
 
         env.cleanup_bucket().await?;
