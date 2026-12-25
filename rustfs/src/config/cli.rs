@@ -117,6 +117,10 @@ pub struct HealthProbeOpts {
     )]
     pub address: String,
 
+    /// Verify HTTPS against this DNS name while connecting to the local loopback address
+    #[arg(long, conflicts_with = "insecure")]
+    pub server_name: Option<String>,
+
     /// TLS certificate directory (loads ca.crt, rustfs_cert.pem, and client_cert.pem/client_key.pem)
     #[arg(long = "tls-path", env = "RUSTFS_TLS_PATH")]
     pub tls_path: Option<String>,
@@ -2232,5 +2236,22 @@ mod tests {
         assert!(opts.ready);
         assert!(opts.insecure);
         assert_eq!(opts.timeout, 2);
+    }
+
+    #[test]
+    fn health_subcommand_parses_server_name_and_rejects_insecure() {
+        let args = ["rustfs", "health", "--server-name", "tenant-hl.default.svc.cluster.local"];
+        let cli = Cli::try_parse_from(args).expect("health probe must accept a TLS server name");
+        let Some(Commands::Health(opts)) = cli.command else {
+            panic!("expected Commands::Health");
+        };
+        assert_eq!(opts.server_name.as_deref(), Some(args[3]));
+
+        let mut insecure_args = args.to_vec();
+        insecure_args.push("--insecure");
+        let err = Cli::try_parse_from(insecure_args)
+            .err()
+            .expect("conflicting TLS options must fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }
