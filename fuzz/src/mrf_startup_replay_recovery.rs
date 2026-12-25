@@ -302,9 +302,7 @@ pub fn fuzz_mrf_startup_replay_recovery(data: &[u8]) {
                 model.active_ordinary.insert(30 + (key_id % 16));
             }
             StepOp::DurableAdmission { key_id } => {
-                if !model.replay_readable
-                    && model.now_ms.saturating_sub(model.last_probe_ms) >= model.base_flush_ms
-                {
+                if !model.replay_readable && model.now_ms.saturating_sub(model.last_probe_ms) >= model.base_flush_ms {
                     model.run_retry_probe();
                 }
                 let id = 60 + (key_id % 16);

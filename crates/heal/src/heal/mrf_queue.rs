@@ -3798,7 +3798,8 @@ async fn complete_mrf_replay_retry(
         }
         Ok(Err(err)) => {
             *attempts = attempts.saturating_add(1);
-            *next_retry = runtime.clock().now_instant() + compute_mrf_replay_retry_backoff(*attempts, runtime.config.flush_interval);
+            *next_retry =
+                runtime.clock().now_instant() + compute_mrf_replay_retry_backoff(*attempts, runtime.config.flush_interval);
             counter!("rustfs_heal_mrf_replay_retry_total", "result" => "failed").increment(1);
             let err_text = err.to_string();
             if last_error.as_deref() != Some(err_text.as_str()) {
@@ -3814,7 +3815,8 @@ async fn complete_mrf_replay_retry(
         }
         Err(join_err) => {
             *attempts = attempts.saturating_add(1);
-            *next_retry = runtime.clock().now_instant() + compute_mrf_replay_retry_backoff(*attempts, runtime.config.flush_interval);
+            *next_retry =
+                runtime.clock().now_instant() + compute_mrf_replay_retry_backoff(*attempts, runtime.config.flush_interval);
             counter!("rustfs_heal_mrf_replay_retry_total", "result" => "failed").increment(1);
             let err_text = join_err.to_string();
             if last_error.as_deref() != Some(err_text.as_str()) {
@@ -4350,8 +4352,7 @@ async fn finalize_mrf_consumer(
     let needs_flush = runtime.dirty || runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0;
     let persisted = !needs_flush || runtime.flush().await;
     if !persisted {
-        counter!("rustfs_heal_mrf_durable_admission_failed_total")
-            .increment(u64::try_from(responses.len()).unwrap_or(u64::MAX));
+        counter!("rustfs_heal_mrf_durable_admission_failed_total").increment(u64::try_from(responses.len()).unwrap_or(u64::MAX));
     }
     for response in responses {
         let _ = response.send(if persisted {

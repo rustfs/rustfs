@@ -305,9 +305,7 @@ impl metrics::Recorder for StartupRetryMetricsRecorder {
                     _ => metrics::Counter::noop(),
                 }
             }
-            "rustfs_heal_mrf_durable_admission_failed_total" => {
-                metrics::Counter::from_arc(self.durable_admission_failed.clone())
-            }
+            "rustfs_heal_mrf_durable_admission_failed_total" => metrics::Counter::from_arc(self.durable_admission_failed.clone()),
             _ => metrics::Counter::noop(),
         }
     }
@@ -538,7 +536,10 @@ async fn owned_mrf_legacy_journal_transient_read_error_fails_closed_and_recovers
     let consumer_recorder = recorder.clone();
     // Pause manager admissions by stopping the manager so replayed ordinary intents stay observable or cleanly replay.
     let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
-    manager.stop().await.expect("stop manager so replayed legacy ordinary intent remains retained in queue");
+    manager
+        .stop()
+        .await
+        .expect("stop manager so replayed legacy ordinary intent remains retained in queue");
 
     let (_incoming, receiver) = mpsc::channel(16);
     let (_durable, durable_receiver) = mpsc::channel(16);
@@ -720,4 +721,3 @@ async fn owned_mrf_permanent_checkpoint_corruption_stays_closed_and_untouched_ac
         );
     }
 }
-

@@ -227,18 +227,12 @@ async fn dst_mrf_startup_checkpoint_retry_recovers_on_simulated_clock_advance() 
         rx.await.expect("receive ListActive")
     };
 
-    assert!(matches!(
-        list_active().await,
-        Err(MrfLifecycleControlError::CheckpointUnreadable)
-    ));
+    assert!(matches!(list_active().await, Err(MrfLifecycleControlError::CheckpointUnreadable)));
 
     // Advance virtual clock by 500ms while still blocked -> retry #1 fails and arms 1000ms backoff.
     clock.advance(Duration::from_millis(500));
     tokio::time::sleep(StdDuration::from_millis(50)).await;
-    assert!(matches!(
-        list_active().await,
-        Err(MrfLifecycleControlError::CheckpointUnreadable)
-    ));
+    assert!(matches!(list_active().await, Err(MrfLifecycleControlError::CheckpointUnreadable)));
 
     // Heal the disk fault and advance virtual clock across the 1000ms exponential backoff window.
     drop(guard);
