@@ -26,11 +26,12 @@ use crate::admin::runtime_sources::{
 };
 use crate::admin::service::config::StorageClassMutationCheck;
 use crate::admin::service::config_transaction::{ConfigConvergence, ConfigTransactionError, ServerConfigTransactionClient};
+use crate::admin::storage_api::ScannerDataMovementPauseStatus;
 use crate::admin::storage_api::contract::bucket::BucketOptions;
 use crate::admin::storage_api::data_usage::{
     load_admin_data_usage_from_backend_cached, load_bucket_scan_progress_for_admin_checked,
 };
-use crate::admin::storage_api::{ECStore, ScannerDataMovementPauseStatus};
+use crate::admin::storage_api::runtime::ECStore;
 use crate::module_switches::{ENV_SCANNER_ENABLED, scanner_enabled_from_env};
 use crate::runtime_sources::{AppContext, ServerContextSlot};
 use crate::server::ADMIN_PREFIX;
