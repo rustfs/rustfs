@@ -89,6 +89,14 @@ impl TryFrom<&str> for Key {
     }
 }
 
+impl std::str::FromStr for Key {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Key;

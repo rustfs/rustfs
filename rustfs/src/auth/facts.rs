@@ -589,7 +589,8 @@ pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts
             .to_string(),
         ],
     );
-    // An unknown client address is the empty string, not an absent key.
+    // An unknown client address is the empty string, not an absent key; Null
+    // conditions treat that empty value as absent.
     args.insert("SourceIp".to_owned(), vec![facts.source_ip.map(|ip| ip.to_string()).unwrap_or_default()]);
 
     if let Some(user_agent) = headers.get("user-agent") {

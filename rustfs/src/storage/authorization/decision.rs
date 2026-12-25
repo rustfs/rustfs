@@ -437,6 +437,7 @@ fn can_take_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(
             | S3Action::GetObjectTaggingAction
             | S3Action::GetObjectVersionTaggingAction
             | S3Action::GetObjectAclAction
+            | S3Action::GetObjectVersionAclAction
             | S3Action::GetObjectAttributesAction
             | S3Action::GetObjectVersionAttributesAction
             | S3Action::GetObjectRetentionAction
@@ -1125,6 +1126,7 @@ mod owner_fast_path_tests {
             S3Action::GetObjectTaggingAction,
             S3Action::GetObjectVersionTaggingAction,
             S3Action::GetObjectAclAction,
+            S3Action::GetObjectVersionAclAction,
             S3Action::GetObjectAttributesAction,
             S3Action::GetObjectVersionAttributesAction,
             S3Action::GetObjectRetentionAction,
@@ -1205,6 +1207,7 @@ mod owner_fast_path_tests {
                 S3Action::GetObjectTaggingAction,
                 S3Action::GetObjectVersionTaggingAction,
                 S3Action::GetObjectAclAction,
+                S3Action::GetObjectVersionAclAction,
                 S3Action::GetObjectAttributesAction,
                 S3Action::GetObjectVersionAttributesAction,
                 S3Action::GetObjectRetentionAction,

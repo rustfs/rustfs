@@ -105,6 +105,98 @@ async fn retired_remote_watch_cancels_only_its_exact_deleted_generation() {
     assert!(!path.exists());
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_walk_finished_before_its_bucket_was_deleted_still_completes() {
+    use crate::scanner_io::tests::{bucket_deletion_fence, setup_local_scanner_store, wait_for_namespace_commit_tails};
+    use crate::storage_api::scan::{BucketOperations as _, MakeBucketOptions};
+    let (_directory, store) = setup_local_scanner_store(1, 4).await;
+    let bucket = "remote-deleted-after-walk";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create real remote fixture");
+    wait_for_namespace_commit_tails(&store).await;
+    let set = store.pools[0].disk_set[0].clone();
+    let disk = scanner_set_disk_inventory(&set).await[0].clone();
+    let mut request = test_request(Uuid::new_v4());
+    request.bucket = bucket.to_owned();
+    request.scan_mode = HealScanMode::Normal;
+    crate::save_config(
+        store.clone(),
+        crate::DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+        crate::scanner::encode_scanner_cycle_fence_for_test(request.next_cycle, request.leader_epoch),
+    )
+    .await
+    .expect("persist the real cycle fence");
+    bucket_deletion_fence::delete_before_fence(&store, bucket);
+    let ctx = CancellationToken::new();
+
+    let result = scan_and_persist_local_bucket_with_store(
+        disk,
+        LocalScanCancellation {
+            scan: ctx.clone(),
+            abort: ctx.clone(),
+        },
+        ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default()),
+        Arc::new(AtomicU8::new(RemoteScannerPhase::Scanning as u8)),
+        Arc::new(Notify::new()),
+        request,
+        store.clone(),
+    )
+    .await
+    .expect("a deletion must not become a remote worker failure");
+
+    assert!(bucket_deletion_fence::deletion_happened(), "the save must reach its fence");
+    assert!(matches!(result, RemoteScannerFrameResult::Complete(_)), "{result:?}");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn remote_scan_of_a_bucket_that_does_not_exist_is_not_a_worker_failure() {
+    use crate::scanner_io::tests::setup_local_scanner_store;
+    let (_directory, store) = setup_local_scanner_store(1, 4).await;
+    let bucket = "remote-absent-bucket";
+    let set = store.pools[0].disk_set[0].clone();
+    let disk = scanner_set_disk_inventory(&set).await[0].clone();
+    let mut request = test_request(Uuid::new_v4());
+    request.bucket = bucket.to_owned();
+    request.scan_mode = HealScanMode::Normal;
+    crate::save_config(
+        store.clone(),
+        crate::DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+        crate::scanner::encode_scanner_cycle_fence_for_test(request.next_cycle, request.leader_epoch),
+    )
+    .await
+    .expect("persist the real cycle fence");
+    let ctx = CancellationToken::new();
+
+    let result = scan_and_persist_local_bucket_with_store(
+        disk,
+        LocalScanCancellation {
+            scan: ctx.clone(),
+            abort: ctx.clone(),
+        },
+        ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default()),
+        Arc::new(AtomicU8::new(RemoteScannerPhase::Scanning as u8)),
+        Arc::new(Notify::new()),
+        request,
+        store.clone(),
+    )
+    .await
+    .expect("an absent bucket must not become a remote worker failure");
+
+    assert!(matches!(result, RemoteScannerFrameResult::NamespaceNotFound), "{result:?}");
+    for disk in scanner_set_disk_inventory(&set).await {
+        let prefix = disk
+            .path()
+            .join(RUSTFS_META_BUCKET)
+            .join(crate::BUCKET_META_PREFIX)
+            .join(bucket);
+        assert!(!prefix.exists(), "a rejected save leaves nothing behind");
+    }
+}
+
 #[test]
 fn retry_bucket_terminal_frame_preserves_its_wire_disposition() {
     let frame = RemoteScannerServerError::retry_bucket("checkpoint identity changed").into_frame();

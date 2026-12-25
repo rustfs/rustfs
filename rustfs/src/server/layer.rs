@@ -2474,16 +2474,16 @@ pub(in crate::server) mod tests {
                 "/health/ready",
                 "/rustfs/admin/v3/info",
             ] {
-                let mut response = Box::pin(service.call(Request::builder().uri(path).body(()).expect("request")));
+                let mut response = std::pin::pin!(service.call(Request::builder().uri(path).body(()).expect("request")));
                 assert!(matches!(response.as_mut().poll(&mut cx), Poll::Ready(Ok(_))), "{path}");
             }
-            let mut failed = Box::pin(
+            let mut failed = std::pin::pin!(
                 service.call(
                     Request::builder()
                         .uri("/bucket/service-error")
                         .body(())
                         .expect("service-error request"),
-                ),
+                )
             );
             assert!(matches!(failed.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
             let mut cancelled = Box::pin(

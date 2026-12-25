@@ -921,9 +921,9 @@ mod vector_tests {
     }
 
     #[test]
-    fn vector_runtime_requires_opt_in_and_honors_environment_overrides() {
+    fn vector_runtime_enables_optimization_by_default_and_honors_environment_overrides() {
         let config = VectorMaintenanceRuntimeConfig::from_server_config(&Config(HashMap::new())).unwrap();
-        assert!(!config.enabled);
+        assert!(config.enabled);
         assert!(config.execution_account.is_empty());
         assert_eq!(config.discovery_interval, std::time::Duration::from_secs(300));
         assert_eq!(config.memory_bytes.get(), 256 * 1024 * 1024);
@@ -938,21 +938,27 @@ mod vector_tests {
         let ordinary = VectorMaintenanceExecutionIdentityV1::try_new("maintenance-user".into(), [1; 16]).unwrap();
         assert!(!ordinary.matches_configured_account(&config.execution_account));
 
-        let enabled = config.clone().apply_env_overrides(Some("on"), None).unwrap();
-        assert!(enabled.enabled);
-        assert!(enabled.execution_account.is_empty());
-        let disabled = enabled.apply_env_overrides(Some("off"), None).unwrap();
+        let disabled = config.clone().apply_env_overrides(Some("off"), None).unwrap();
         assert!(!disabled.enabled);
         assert!(disabled.execution_account.is_empty());
+        let enabled = disabled.apply_env_overrides(Some("on"), None).unwrap();
+        assert!(enabled.enabled);
+        assert!(enabled.execution_account.is_empty());
 
         let only_account = config.clone().apply_env_overrides(None, Some("maintenance-user")).unwrap();
-        assert!(!only_account.enabled);
+        assert!(only_account.enabled);
         assert!(
             config
                 .clone()
                 .apply_env_overrides(None, Some(rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT))
                 .is_err()
         );
+        let custom_disabled = config
+            .clone()
+            .apply_env_overrides(Some("false"), Some("maintenance-user"))
+            .unwrap();
+        assert!(!custom_disabled.enabled);
+        assert_eq!(custom_disabled.execution_account, "maintenance-user");
         let custom = config.apply_env_overrides(Some("true"), Some("maintenance-user")).unwrap();
         assert!(custom.enabled);
         assert_eq!(custom.execution_account, "maintenance-user");
@@ -980,7 +986,7 @@ mod vector_tests {
         let only_account =
             VectorMaintenanceRuntimeConfig::from_server_config(&server_config("_", &[("execution_account", "maintenance-user")]))
                 .unwrap();
-        assert!(!only_account.enabled);
+        assert!(only_account.enabled);
         let explicit_off = VectorMaintenanceRuntimeConfig::from_server_config(&server_config("_", &[("enable", "off")])).unwrap();
         assert!(!explicit_off.enabled);
         let config = VectorMaintenanceRuntimeConfig::from_server_config(&server_config(
