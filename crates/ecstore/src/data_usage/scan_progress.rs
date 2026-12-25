@@ -38,11 +38,24 @@ pub async fn load_bucket_scan_progress_for_admin(
     buckets: &[String],
     baseline: &DataUsageInfo,
 ) -> HashMap<String, BucketScanProgress> {
+    load_bucket_scan_progress_for_admin_checked(store, buckets, baseline)
+        .await
+        .unwrap_or_default()
+}
+
+/// Same bounded admin read, but distinguishes a complete snapshot from a
+/// timeout, missing publication scope, or generation change.
+pub async fn load_bucket_scan_progress_for_admin_checked(
+    store: Arc<ECStore>,
+    buckets: &[String],
+    baseline: &DataUsageInfo,
+) -> Option<HashMap<String, BucketScanProgress>> {
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     let read_deadline = deadline - ADMIN_USAGE_INCARNATION_TIMEOUT / 4;
     tokio::time::timeout_at(deadline, load_progress(store, buckets, baseline, read_deadline, false, None))
         .await
-        .unwrap_or_default()
+        .ok()
+        .flatten()
 }
 
 pub(super) async fn load_initial_bucket_scan_progress(
@@ -58,6 +71,8 @@ pub(super) async fn load_initial_bucket_scan_progress(
         load_progress(store, buckets, baseline, read_deadline, true, Some(known_incarnations)),
     )
     .await
+    .ok()
+    .flatten()
     .unwrap_or_default()
 }
 
@@ -160,24 +175,20 @@ async fn load_progress(
     read_deadline: tokio::time::Instant,
     initial_only: bool,
     known_incarnations: Option<&HashMap<String, String>>,
-) -> HashMap<String, BucketScanProgress> {
-    let Some(epoch) = store.scanner_data_usage_publication_epoch().await else {
-        return HashMap::new();
-    };
-    let Some(movement_generation) = store.scanner_durable_data_movement_generation().await else {
-        return HashMap::new();
-    };
+) -> Option<HashMap<String, BucketScanProgress>> {
+    let epoch = store.scanner_data_usage_publication_epoch().await?;
+    let movement_generation = store.scanner_durable_data_movement_generation().await?;
     let sets = Arc::new(store.all_set_disks());
     let mut expected = Vec::with_capacity(sets.len());
     for set in sets.iter() {
         let (Ok(pool), Ok(index)) = (u64::try_from(set.pool_index), u64::try_from(set.set_index)) else {
-            return HashMap::new();
+            return None;
         };
         expected.push((pool, index));
     }
     expected.sort_unstable();
     if expected.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return HashMap::new();
+        return None;
     }
     // Emit each validated source immediately. A bucket waiting for another
     // source must not hide its healthy sample behind a whole-bucket future.
@@ -203,9 +214,9 @@ async fn load_progress(
     if store.scanner_data_usage_publication_epoch().await != Some(epoch)
         || store.scanner_durable_data_movement_generation().await != Some(movement_generation)
     {
-        return HashMap::new();
+        return None;
     }
-    progress
+    Some(progress)
 }
 
 #[cfg(test)]

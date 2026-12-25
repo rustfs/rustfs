@@ -20,7 +20,7 @@ use rustfs_io_metrics::internode_metrics::global_internode_metrics;
 use rustfs_io_metrics::s3_http_metrics::s3_http_metrics_snapshot;
 use rustfs_madmin::metrics::{
     DiskIOStats, DiskMetric, HttpMetrics, HttpRequestMetric, LastMinute as MadminLastMinute, NetDevLine, NetMetrics, RPCMetrics,
-    RealtimeMetrics, ScannerCheckpointReport as MadminScannerCheckpointReport,
+    RealtimeMetrics, ScannerCheckpointReport as MadminScannerCheckpointReport, ScannerCheckpointSample,
     ScannerLifecycleExpirySnapshot as MadminScannerLifecycleExpirySnapshot,
     ScannerLifecycleTransitionSnapshot as MadminScannerLifecycleTransitionSnapshot,
     ScannerMaintenanceControlSnapshot as MadminScannerMaintenanceControlSnapshot,
@@ -30,7 +30,7 @@ use rustfs_madmin::metrics::{
     ScannerSourceCycleSnapshot as MadminScannerSourceCycleSnapshot, ScannerSourceWorkSnapshot as MadminScannerSourceWorkSnapshot,
     ScannerUsageFreshnessSnapshot as MadminScannerUsageFreshnessSnapshot, TimedAction as MadminTimedAction,
 };
-use rustfs_scanner_metrics::metrics::global_metrics;
+use rustfs_scanner_metrics::metrics::{ScannerNodeObservation, global_metrics};
 use rustfs_utils::os::get_drive_stats;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -410,6 +410,21 @@ impl MetricType {
 /// # Returns
 /// * A `RealtimeMetrics` struct containing the collected metrics.
 ///
+fn scanner_checkpoint_sample(sample: &ScannerNodeObservation) -> ScannerCheckpointSample {
+    let checkpoint = sample.checkpoint.as_ref();
+    ScannerCheckpointSample {
+        resume_after: checkpoint.map_or_else(String::new, |checkpoint| checkpoint.resume_after.clone()),
+        reason: checkpoint.map_or_else(String::new, |checkpoint| checkpoint.reason.clone()),
+        last_event: checkpoint.map_or_else(String::new, |checkpoint| checkpoint.last_event.clone()),
+        persisted_sets: sample.checkpoints_persisted,
+        used: sample.checkpoint_used,
+        ignored: sample.checkpoint_ignored,
+        stale: sample.checkpoint_stale,
+        cleared: sample.checkpoint_cleared,
+        save_failures: sample.checkpoint_save_failures,
+    }
+}
+
 pub async fn collect_local_metrics(types: MetricType, opts: &CollectMetricsOpts) -> RealtimeMetrics {
     debug!("collect_local_metrics");
     let mut real_time_metrics = RealtimeMetrics::default();
@@ -431,6 +446,7 @@ pub async fn collect_local_metrics(types: MetricType, opts: &CollectMetricsOpts)
                     partial_reason: attempt.partial_reason.map(str::to_string),
                     duration_seconds: attempt.duration.as_secs_f64(),
                 }),
+            checkpoint: Some(scanner_checkpoint_sample(&sample)),
         });
         return real_time_metrics;
     }
@@ -1206,5 +1222,62 @@ mod test {
         assert_eq!(scanner.last_cycle_replication_repair[0].execution_owner, "site_replication_runtime");
         assert_eq!(scanner.last_cycle_replication_repair[0].skipped, 78);
         assert_eq!(scanner.partial_cycles, 80);
+    }
+
+    fn scanner_observation(
+        checkpoint: Option<rustfs_scanner_metrics::metrics::ScannerCheckpointReport>,
+    ) -> ScannerNodeObservation {
+        ScannerNodeObservation {
+            active: false,
+            leader: true,
+            epoch: Some(9),
+            cycle: 12,
+            started_at: None,
+            objects_scanned: 0,
+            last_attempt: None,
+            checkpoint,
+            checkpoints_persisted: 4,
+            checkpoint_used: 3,
+            checkpoint_ignored: 2,
+            checkpoint_stale: 1,
+            checkpoint_cleared: 5,
+            checkpoint_save_failures: 6,
+        }
+    }
+
+    #[test]
+    fn scanner_summary_reports_checkpoint_counters_without_an_active_cursor() {
+        let sample = scanner_checkpoint_sample(&scanner_observation(None));
+        assert_eq!(
+            (sample.resume_after.as_str(), sample.reason.as_str(), sample.last_event.as_str()),
+            ("", "", "")
+        );
+        assert_eq!(
+            (
+                sample.persisted_sets,
+                sample.used,
+                sample.ignored,
+                sample.stale,
+                sample.cleared,
+                sample.save_failures
+            ),
+            (4, 3, 2, 1, 5, 6)
+        );
+    }
+
+    #[test]
+    fn scanner_summary_reports_the_active_checkpoint_cursor() {
+        let sample =
+            scanner_checkpoint_sample(&scanner_observation(Some(rustfs_scanner_metrics::metrics::ScannerCheckpointReport {
+                version: 1,
+                resume_after: "bucket/prefix".to_owned(),
+                reason: "objects".to_owned(),
+                last_event: "used".to_owned(),
+            })));
+        assert_eq!(
+            (sample.resume_after.as_str(), sample.reason.as_str(), sample.last_event.as_str()),
+            ("bucket/prefix", "objects", "used")
+        );
+        assert_eq!((sample.persisted_sets, sample.used), (4, 3));
     }
 }

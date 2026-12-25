@@ -630,6 +630,14 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v3/scanner/status", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/scanner/progress",
+        SERVER_INFO,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Get, "/rustfs/admin/v3/scanner/config", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Put, "/rustfs/admin/v3/scanner/config", CONFIG_UPDATE, RouteRiskLevel::High),
+    admin(
         HttpMethod::Post,
         "/rustfs/admin/v3/scanner/cycle-state/reset",
         CONFIG_UPDATE,
@@ -2717,6 +2725,16 @@ mod tests {
     fn route_policy_requires_config_update_for_scanner_cycle_reset() {
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/scanner/cycle-state/reset", CONFIG_UPDATE);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v3/scanner/cycle-state/reset", SERVER_INFO);
+    }
+
+    #[test]
+    fn route_policy_requires_server_info_for_scanner_progress_and_config_reads() {
+        assert_action(HttpMethod::Get, "/rustfs/admin/v3/scanner/progress", SERVER_INFO);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v3/scanner/progress", CONFIG_UPDATE);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v3/scanner/config", SERVER_INFO);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v3/scanner/config", CONFIG_UPDATE);
+        assert_action(HttpMethod::Put, "/rustfs/admin/v3/scanner/config", CONFIG_UPDATE);
+        assert_not_action(HttpMethod::Put, "/rustfs/admin/v3/scanner/config", SERVER_INFO);
     }
 
     #[test]

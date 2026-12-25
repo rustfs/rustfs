@@ -1267,6 +1267,13 @@ pub struct ScannerNodeObservation {
     pub started_at: Option<Timestamp>,
     pub objects_scanned: u64,
     pub last_attempt: Option<ScannerAttemptRecord>,
+    pub checkpoint: Option<ScannerCheckpointReport>,
+    pub checkpoints_persisted: u64,
+    pub checkpoint_used: u64,
+    pub checkpoint_ignored: u64,
+    pub checkpoint_stale: u64,
+    pub checkpoint_cleared: u64,
+    pub checkpoint_save_failures: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -3287,31 +3294,61 @@ impl Metrics {
     /// Sample only the fields required by the admin cluster status API. The cycle read
     /// lock also protects installation of the publication and per-cycle work baseline.
     pub async fn scanner_node_observation(&self) -> ScannerNodeObservation {
-        let cycle = self.cycle_info.read().await;
-        let active = self.current_scan_cycle_work_active.load(Ordering::Acquire);
-        let generation = self
-            .usage_publication
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .snapshot();
-        let cycle_id = cycle.as_ref().map_or(0, |c| c.current);
-        let epoch = generation
-            .scanner_epoch
-            .filter(|_| !active || generation.cycle == Some(cycle_id));
-        let last_attempt = *self.last_cluster_attempt.lock().unwrap_or_else(|err| err.into_inner());
-        ScannerNodeObservation {
-            active,
-            leader: self.scanner_leader_lock_held.load(Ordering::Acquire),
-            cycle: cycle_id,
-            epoch,
-            started_at: cycle.as_ref().filter(|_| active).map(|c| c.started),
-            objects_scanned: if active {
+        let (active, leader, cycle, epoch, started_at, objects_scanned, last_attempt) = {
+            let cycle = self.cycle_info.read().await;
+            let active = self.current_scan_cycle_work_active.load(Ordering::Acquire);
+            let generation = self
+                .usage_publication
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .snapshot();
+            let cycle_id = cycle.as_ref().map_or(0, |c| c.current);
+            let epoch = generation
+                .scanner_epoch
+                .filter(|_| !active || generation.cycle == Some(cycle_id));
+            let last_attempt = *self.last_cluster_attempt.lock().unwrap_or_else(|err| err.into_inner());
+            let started_at = cycle.as_ref().filter(|_| active).map(|c| c.started);
+            let objects_scanned = if active {
                 self.scan_cycle_work_since(self.current_scan_cycle_work_start())
                     .objects_scanned
             } else {
                 0
-            },
+            };
+            (
+                active,
+                self.scanner_leader_lock_held.load(Ordering::Acquire),
+                cycle_id,
+                epoch,
+                started_at,
+                objects_scanned,
+                last_attempt,
+            )
+        };
+        let checkpoint = self
+            .scanner_checkpoint
+            .lock()
+            .map(|checkpoint| checkpoint.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        let checkpoints_persisted = self
+            .scanner_checkpoints_persisted
+            .lock()
+            .map(|checkpoints| u64::try_from(checkpoints.len()).unwrap_or(u64::MAX))
+            .unwrap_or_else(|poisoned| u64::try_from(poisoned.into_inner().len()).unwrap_or(u64::MAX));
+        ScannerNodeObservation {
+            active,
+            leader,
+            cycle,
+            epoch,
+            started_at,
+            objects_scanned,
             last_attempt,
+            checkpoint,
+            checkpoints_persisted,
+            checkpoint_used: self.scanner_checkpoint_used.load(Ordering::Relaxed),
+            checkpoint_ignored: self.scanner_checkpoint_ignored.load(Ordering::Relaxed),
+            checkpoint_stale: self.scanner_checkpoint_stale.load(Ordering::Relaxed),
+            checkpoint_cleared: self.scanner_checkpoint_cleared.load(Ordering::Relaxed),
+            checkpoint_save_failures: self.scanner_checkpoint_save_failures.load(Ordering::Relaxed),
         }
     }
 
@@ -6136,6 +6173,39 @@ mod tests {
         assert!(active.active && active.leader);
         assert_eq!((active.epoch, active.cycle, active.objects_scanned), (Some(8), 41, 814));
         assert_eq!(active.last_attempt.expect("prior cycle").cycle, 40);
+    }
+
+    #[tokio::test]
+    async fn scanner_node_observation_reports_checkpoint_progress_and_reuse() {
+        let metrics = Metrics::new();
+        let saved = ScannerCheckpointReport {
+            version: 1,
+            resume_after: "bucket/first".to_string(),
+            reason: "objects".to_string(),
+            last_event: "saved".to_string(),
+        };
+        metrics.record_scanner_checkpoint_saved(0, 1, "bucket", Some(saved));
+        metrics.record_scanner_checkpoint_set(1, "bucket/second", "directories");
+        metrics.record_scanner_checkpoint_used();
+        metrics.record_scanner_checkpoint_ignored();
+        metrics.record_scanner_checkpoint_stale();
+        metrics.record_scanner_checkpoint_save_failed();
+
+        let active = metrics.scanner_node_observation().await;
+        let checkpoint = active.checkpoint.expect("current checkpoint observation");
+        assert_eq!((checkpoint.version, checkpoint.resume_after.as_str()), (1, "bucket/second"));
+        assert_eq!((checkpoint.reason.as_str(), checkpoint.last_event.as_str()), ("directories", "stale"));
+        assert_eq!(active.checkpoints_persisted, 1);
+        assert_eq!(active.checkpoint_used, 1);
+        assert_eq!(active.checkpoint_ignored, 1);
+        assert_eq!(active.checkpoint_stale, 1);
+        assert_eq!(active.checkpoint_cleared, 0);
+        assert_eq!(active.checkpoint_save_failures, 1);
+
+        metrics.record_scanner_checkpoint_cleared();
+        let cleared = metrics.scanner_node_observation().await;
+        assert!(cleared.checkpoint.is_none());
+        assert_eq!(cleared.checkpoint_cleared, 1);
     }
 
     #[tokio::test]
