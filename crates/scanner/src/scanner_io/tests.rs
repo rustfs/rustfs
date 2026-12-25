@@ -4368,7 +4368,7 @@ async fn current_root_reuse_counts_only_successful_collector_delivery() {
     let (sender, _receiver) = mpsc::channel(1);
     sender.send(root()).await.expect("fill bounded collector channel");
     {
-        let mut send = Box::pin(super::io_cache::send_current_cache_root_entry(
+        let mut send = std::pin::pin!(super::io_cache::send_current_cache_root_entry(
             &sender,
             root(),
             &cache,

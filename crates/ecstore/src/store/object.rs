@@ -6088,6 +6088,24 @@ impl ECStore {
         purged
     }
 
+    /// Capture the actual copy reader's source before committing a rename destination.
+    ///
+    /// # Errors
+    /// Returns a precondition failure without namespace locking or a reliable generation.
+    pub fn capture_rename_source(&self, source: &ObjectInfo) -> Result<Arc<crate::object_api::HourlyExpiryTarget>> {
+        if self.ctx.lock_manager().is_disabled()
+            || source.delete_marker
+            || source.mod_time.is_none()
+            || source.etag.as_deref().is_none_or(str::is_empty)
+            || (source.data_dir.is_none_or(|id| id.is_nil())
+                && source.version_id.is_none_or(|id| id.is_nil())
+                && (source.transitioned_object.tier.is_empty() || source.transitioned_object.name.is_empty()))
+        {
+            return Err(StorageError::PreconditionFailed);
+        }
+        Ok(Arc::new(source.into()))
+    }
+
     /// Delete one object (or a prefix) on behalf of a caller that may be
     /// dropped mid-way, such as an S3 request whose client disconnects.
     ///
@@ -6421,6 +6439,16 @@ impl ECStore {
     ) -> Result<ObjectInfo> {
         check_del_obj_args(bucket, object)?;
 
+        if opts.rename_source.is_some()
+            && (self.ctx.lock_manager().is_disabled()
+                || opts.no_lock
+                || opts.expected_current_version_id.is_some()
+                || opts.delete_prefix
+                || opts.version_id.is_some()
+                || opts.hourly_expiry_target.is_some())
+        {
+            return Err(StorageError::PreconditionFailed);
+        }
         if (opts.lifecycle_delete_all.is_some() || opts.hourly_expiry_target.is_some() || opts.swift_expiration_target.is_some())
             && self.ctx.lock_manager().is_disabled()
         {
@@ -6526,7 +6554,7 @@ impl ECStore {
         if _object_lock_guard.is_some() {
             notify_delete_namespace_acquired(bucket);
         }
-        if let Some(expected) = &opts.hourly_expiry_target {
+        if let Some(expected) = opts.hourly_expiry_target.as_ref().or(opts.rename_source.as_ref()) {
             // Recheck under the object write lock. An overwrite, a same-key
             // recreation after deletion, or a tag edit invalidates the event.
             let (current, _) = self
@@ -6541,7 +6569,8 @@ impl ECStore {
                 )
                 .await?;
             if !expected.matches(&current)
-                || crate::bucket::lifecycle::bucket_lifecycle_ops::lifecycle_replication_blocks_action(&current)
+                || (opts.hourly_expiry_target.is_some()
+                    && crate::bucket::lifecycle::bucket_lifecycle_ops::lifecycle_replication_blocks_action(&current))
             {
                 return Err(StorageError::PreconditionFailed);
             }

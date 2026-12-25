@@ -2456,7 +2456,7 @@ mod tests {
             };
 
             let before_fill = tokio::time::Instant::now();
-            let mut last = Box::pin(enqueue_coalesced_read_version(disk, item(), &opts, MetadataBatching::Get));
+            let mut last = std::pin::pin!(enqueue_coalesced_read_version(disk, item(), &opts, MetadataBatching::Get));
             let _ = futures::poll!(last.as_mut());
             for _ in 0..4 {
                 if delayed_flush.is_finished() {

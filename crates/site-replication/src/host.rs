@@ -189,6 +189,9 @@ pub trait SiteReplicationHost: Send + Sync {
     fn current_runtime_port(&self) -> u16;
     fn runtime_console_address(&self) -> String;
     fn local_endpoint_host_port(&self) -> Option<String>;
+    fn local_endpoint_hosts(&self) -> Vec<String> {
+        self.local_endpoint_host_port().into_iter().collect()
+    }
     fn local_endpoint_is_https(&self) -> bool;
     fn current_outbound_tls_generation(&self) -> TlsGeneration;
     async fn current_outbound_tls_state(&self) -> GlobalPublishedOutboundTlsState;

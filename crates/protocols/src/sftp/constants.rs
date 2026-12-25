@@ -147,6 +147,25 @@ pub mod limits {
     /// is 16 GiB at this cap.
     pub const HANDLES_PER_SESSION_MAX: usize = 1024;
 
+    /// Default maximum number of SFTP connections served concurrently.
+    /// Used when RUSTFS_SFTP_MAX_CONNECTIONS is unset or zero. The
+    /// accept loop holds a permit per session and waits for one when
+    /// all are in use, so excess connections stay in the kernel backlog
+    /// instead of spawning unbounded session tasks.
+    pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+    /// Default maximum number of open SSH channels per connection. Used
+    /// when RUSTFS_SFTP_MAX_CHANNELS_PER_CONNECTION is unset or zero.
+    /// A channel can run its own SFTP driver with its own handle table
+    /// and write buffers, so this bounds that per-connection fan-out.
+    pub const DEFAULT_MAX_CHANNELS_PER_CONNECTION: usize = 4;
+
+    /// Default process-wide ceiling on bytes buffered by open SFTP write
+    /// handles. Used when RUSTFS_SFTP_WRITE_BUFFER_BYTES is unset or
+    /// below part_size; at least one part_size is always allowed so a
+    /// single upload can accumulate a full part and flush it.
+    pub const DEFAULT_WRITE_BUFFER_BYTES: u64 = 1024 * 1024 * 1024;
+
     /// Seconds between SSH keepalive probes. Passed into
     /// russh::server::Config at server-build time. russh sends an
     /// SSH-level keepalive request after this many seconds of silence.

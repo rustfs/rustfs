@@ -35,7 +35,9 @@ use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
 use rustfs_config::server_config::{Config as ServerConfig, KVS};
 use rustfs_config::{DEFAULT_DELIMITER, ENABLE_KEY, EnableState};
 use rustfs_config::{HEAL_SUB_SYS, SCANNER_SUB_SYS};
-use rustfs_iam::oidc::load_oidc_provider_configs_from_server_config;
+use rustfs_iam::oidc::{
+    load_oidc_config_snapshot, load_oidc_provider_configs_from_server_config, validate_unique_provider_issuers,
+};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use rustfs_targets::config::{
     try_collect_target_configs, validate_amqp_config, validate_kafka_config, validate_mqtt_config, validate_mysql_config,
@@ -439,6 +441,10 @@ fn validate_identity_openid_config(config: &ServerConfig) -> S3Result<()> {
             )));
         }
     }
+
+    let snapshot = load_oidc_config_snapshot(Some(config));
+    validate_unique_provider_issuers(snapshot.providers())
+        .map_err(|err| invalid_request(format!("invalid identity_openid config: {err}")))?;
 
     Ok(())
 }
@@ -2727,6 +2733,31 @@ mod tests {
 
         let err = validate_identity_openid_config(&config).expect_err("openid scope should be required");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn validate_identity_openid_config_rejects_duplicate_enabled_issuers() {
+        crate::admin::storage_api::config::init_admin_config_defaults();
+        let mut config = ServerConfig::new();
+        let targets = config.0.get_mut(IDENTITY_OPENID_SUB_SYS).expect("openid defaults");
+        let default_kvs = targets.get_mut(DEFAULT_DELIMITER).expect("default target");
+        default_kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
+        default_kvs.insert(
+            OIDC_CONFIG_URL.to_string(),
+            "https://issuer.example/.well-known/openid-configuration".to_string(),
+        );
+        default_kvs.insert(OIDC_CLIENT_ID.to_string(), "console".to_string());
+        let mut named_kvs = default_kvs.clone();
+        named_kvs.insert(OIDC_CLIENT_ID.to_string(), "second".to_string());
+        targets.insert("second".to_string(), named_kvs);
+
+        let err = validate_identity_openid_config(&config).expect_err("duplicate enabled issuers should be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert!(
+            err.message().is_some_and(|message| message.contains("duplicate OIDC issuer")),
+            "unexpected error: {:?}",
+            err.message()
+        );
     }
 
     #[test]
