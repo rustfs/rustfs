@@ -35,11 +35,13 @@ use crate::storage_api::server::http::access::access_owned::listing_multipart::{
     authorize_get_part, authorize_list_multipart_uploads, authorize_list_objects_v2, authorize_list_parts,
 };
 use futures::future::BoxFuture;
+use http::HeaderMap;
 use rustfs_gateway::{Req, Resp, dto};
 use rustfs_policy::policy::action::S3Action;
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{S3Result, s3_error};
 use std::sync::Arc;
+use uuid::Uuid;
 
 #[cfg(test)]
 mod list_parts_tests;
@@ -123,12 +125,49 @@ impl Served for dto::ListObjectVersions {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let headers = version_listing_deployment_headers(envelope.headers(), || {
+                context.as_ref().and_then(|context| context.deployment_id().get())
+            })?;
             let (output, positions) = DefaultBucketUsecase::with_context(context)
                 .execute_ordered_list_object_versions(envelope, request.into_input())
                 .await?;
-            Ok(Resp::new(output).with_delete_marker_positions(positions))
+            Ok(Resp::new(output)
+                .with_extra_headers(headers)
+                .with_delete_marker_positions(positions))
         })
     }
+}
+
+const EXPECTED_DEPLOYMENT_ID: &str = "x-rustfs-expected-deployment-id";
+const SOURCE_DEPLOYMENT_ID: &str = "x-rustfs-source-deployment-id";
+
+fn version_listing_deployment_headers(
+    headers: &HeaderMap,
+    deployment_id: impl FnOnce() -> Option<String>,
+) -> S3Result<HeaderMap> {
+    let mut expected = headers.get_all(EXPECTED_DEPLOYMENT_ID).iter();
+    let mut response = HeaderMap::new();
+    let Some(value) = expected.next() else {
+        return Ok(response);
+    };
+    let id = value
+        .to_str()
+        .ok()
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| s3_error!(InvalidArgument, "expected deployment ID must be a non-null UUID"))?;
+    if expected.next().is_some() {
+        return Err(s3_error!(InvalidArgument, "expected deployment ID must occur once"));
+    }
+    let actual = deployment_id()
+        .and_then(|value| Uuid::parse_str(&value).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| s3_error!(ServiceUnavailable, "source deployment ID is unavailable"))?;
+    if actual != id {
+        return Err(s3_error!(PreconditionFailed, "source deployment ID does not match"));
+    }
+    response.insert(SOURCE_DEPLOYMENT_ID, value.clone());
+    Ok(response)
 }
 
 impl Served for dto::ListMultipartUploads {
@@ -400,4 +439,32 @@ fn server_context(envelope: &RequestEnvelope) -> S3Result<Arc<ServerContextSlot>
         .server_context()
         .cloned()
         .ok_or_else(|| s3_error!(InternalError, "the gateway envelope carries no server context"))
+}
+
+#[cfg(test)]
+mod version_listing_deployment_tests {
+    use super::*;
+    use http::HeaderValue;
+    use rustfs_s3_types::S3ErrorCode;
+
+    #[test]
+    fn deployment_confirmation_is_opt_in_and_only_echoes_equal_ids() {
+        let id = "00000000-0000-0000-0000-000000000011";
+        let mut headers = HeaderMap::new();
+        let unbound = version_listing_deployment_headers(&headers, || panic!("legacy requests do not resolve identity"))
+            .expect("unbound request");
+        assert!(unbound.is_empty());
+        headers.insert(EXPECTED_DEPLOYMENT_ID, HeaderValue::from_static(id));
+        let confirmed = version_listing_deployment_headers(&headers, || Some(id.to_owned())).expect("matching ID");
+        assert_eq!(confirmed[SOURCE_DEPLOYMENT_ID], id);
+        let mismatch = version_listing_deployment_headers(&headers, || Some(Uuid::from_u128(34).to_string()))
+            .expect_err("different deployment");
+        assert_eq!(mismatch.code(), &S3ErrorCode::PreconditionFailed);
+        let unavailable = version_listing_deployment_headers(&headers, || None).expect_err("missing deployment");
+        assert_eq!(unavailable.code(), &S3ErrorCode::ServiceUnavailable);
+        headers.append(EXPECTED_DEPLOYMENT_ID, HeaderValue::from_static(id));
+        let duplicate = version_listing_deployment_headers(&headers, || panic!("invalid requests do not resolve identity"))
+            .expect_err("duplicate deployment");
+        assert_eq!(duplicate.code(), &S3ErrorCode::InvalidArgument);
+    }
 }

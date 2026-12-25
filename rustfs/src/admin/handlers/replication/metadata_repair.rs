@@ -17,13 +17,13 @@ use crate::admin::auth::{
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
-use crate::admin::runtime_sources::{current_region, object_store_from_envelope};
+use crate::admin::runtime_sources::{app_context_from_envelope, current_region, object_store_from_envelope};
 use crate::admin::storage_api::access::ReqInfo;
 use crate::admin::storage_api::replication::{
     AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, REPLICA_REPAIR_EVIDENCE_SHA256, ReplicaTagRepairRequest,
     inspect_legacy_replica_metadata,
 };
-use crate::admin::utils::{owned_json_response, query_value_exact};
+use crate::admin::utils::{owned_empty_response, owned_json_response, query_value_exact, query_values_exact};
 use crate::app::object::shared::{reject_veeam_sosapi_mutation, validate_table_catalog_object_mutation};
 use crate::app::storage_api::object_meta_usecase::{encode_stored_tags, validate_tag_set_entries};
 use crate::error::ApiError;
@@ -64,6 +64,60 @@ fn required_query(uri: &Uri, name: &str) -> S3Result<String> {
         .ok_or_else(|| s3_error!(InvalidRequest, "{name} is required"))
 }
 
+fn expected_source_deployment(uri: &Uri) -> S3Result<Option<Uuid>> {
+    match query_values_exact(uri, "sourceDeploymentId").as_slice() {
+        [] => Ok(None),
+        [value] => Uuid::parse_str(value)
+            .ok()
+            .filter(|id| !id.is_nil())
+            .map(Some)
+            .ok_or_else(|| s3_error!(InvalidRequest, "sourceDeploymentId must be a non-null UUID")),
+        _ => Err(s3_error!(InvalidRequest, "sourceDeploymentId must occur once")),
+    }
+}
+
+fn legacy_replica_version(uri: &Uri, require_deployment: bool) -> S3Result<Uuid> {
+    // Older receivers require versionId. The guarded form must fail there before reaching repair.
+    let version = if require_deployment {
+        match (query_value_exact(uri, "versionId"), query_values_exact(uri, "sourceVersionId").as_slice()) {
+            (None, [value]) => value.clone(),
+            _ => return Err(s3_error!(InvalidRequest, "a guarded repair requires exactly one sourceVersionId")),
+        }
+    } else {
+        required_query(uri, "versionId")?
+    };
+    Uuid::parse_str(&version)
+        .ok()
+        .filter(|version| !version.is_nil())
+        .ok_or_else(|| s3_error!(InvalidRequest, "a non-null source version is required"))
+}
+
+async fn authorize_legacy_replica_scope(req: &AdminRequest, action: AdminAction, bucket: &str, key: &str) -> S3Result<()> {
+    authorize_admin_envelope_with_context_and_scope(
+        req.envelope(),
+        vec![Action::AdminAction(action)],
+        AdminResourceScope::bucket_object(bucket, key),
+    )
+    .await?;
+    crate::storage::storage_api::access_consumer::check_object_args(bucket, key).map_err(ApiError::from)?;
+    Ok(())
+}
+
+fn verify_source_deployment(expected: Uuid, actual: Option<String>) -> S3Result<()> {
+    let id = actual
+        .and_then(|value| Uuid::parse_str(&value).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| s3_error!(ServiceUnavailable, "source deployment ID is unavailable"))?;
+    if expected != id {
+        return Err(s3_error!(PreconditionFailed, "source deployment ID does not match"));
+    }
+    Ok(())
+}
+
+fn request_deployment_id(req: &AdminRequest) -> Option<String> {
+    app_context_from_envelope(req.envelope()).and_then(|context| context.deployment_id().get())
+}
+
 struct LegacyReplicaQuery {
     bucket: String,
     key: String,
@@ -76,17 +130,12 @@ impl LegacyReplicaQuery {
         let bucket = required_query(req.uri(), "bucket")?;
         let key = required_query(req.uri(), "key")?;
         let arn = required_query(req.uri(), "arn")?;
-        let version = Uuid::parse_str(&required_query(req.uri(), "versionId")?)
-            .ok()
-            .filter(|version| !version.is_nil())
-            .ok_or_else(|| s3_error!(InvalidRequest, "a non-null versionId is required"))?;
-        authorize_admin_envelope_with_context_and_scope(
-            req.envelope(),
-            vec![Action::AdminAction(action)],
-            AdminResourceScope::bucket_object(&bucket, &key),
-        )
-        .await?;
-        crate::storage::storage_api::access_consumer::check_object_args(&bucket, &key).map_err(ApiError::from)?;
+        let expected = expected_source_deployment(req.uri())?;
+        let version = legacy_replica_version(req.uri(), expected.is_some())?;
+        authorize_legacy_replica_scope(req, action, &bucket, &key).await?;
+        if let Some(expected) = expected {
+            verify_source_deployment(expected, request_deployment_id(req))?;
+        }
         Ok(Self {
             bucket,
             key,
@@ -115,6 +164,15 @@ struct PreviewLegacyReplicaMetadata;
 #[async_trait::async_trait]
 impl Operation for PreviewLegacyReplicaMetadata {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if query_value_exact(req.uri(), "verifySource").as_deref() == Some("true") {
+            let bucket = required_query(req.uri(), "bucket")?;
+            let key = required_query(req.uri(), "key")?;
+            let expected = expected_source_deployment(req.uri())?
+                .ok_or_else(|| s3_error!(InvalidRequest, "sourceDeploymentId is required"))?;
+            authorize_legacy_replica_scope(&req, AdminAction::ReplicationDiff, &bucket, &key).await?;
+            verify_source_deployment(expected, request_deployment_id(&req))?;
+            return Ok(owned_empty_response(StatusCode::NO_CONTENT));
+        }
         let query = LegacyReplicaQuery::authorize(&req, AdminAction::ReplicationDiff).await?;
         query.respond(&req, false, None).await
     }
@@ -361,6 +419,50 @@ mod tests {
     use super::*;
     use crate::admin::operation::test_support::TestRequest;
     use proptest::prelude::*;
+
+    #[test]
+    fn guarded_legacy_repairs_require_an_unambiguous_deployment_and_version() {
+        let deployment = Uuid::from_u128(17);
+        let version = Uuid::from_u128(21);
+        let legacy: Uri = format!("/?versionId={version}").parse().expect("legacy query");
+        assert_eq!(expected_source_deployment(&legacy).expect("unbound"), None);
+        assert_eq!(legacy_replica_version(&legacy, false).expect("legacy version"), version);
+
+        let guarded: Uri = format!("/?sourceDeploymentId={deployment}&sourceVersionId={version}")
+            .parse()
+            .expect("guarded query");
+        assert_eq!(expected_source_deployment(&guarded).expect("bound"), Some(deployment));
+        assert_eq!(legacy_replica_version(&guarded, true).expect("guarded version"), version);
+        assert!(required_query(&guarded, "versionId").is_err());
+        for query in [
+            format!("/?sourceDeploymentId={deployment}&versionId={version}"),
+            format!("/?sourceDeploymentId={deployment}&sourceVersionId={version}&sourceVersionId={version}"),
+            format!("/?sourceDeploymentId={deployment}&sourceVersionId={version}&versionId={version}"),
+        ] {
+            assert!(legacy_replica_version(&query.parse().expect("invalid combination query"), true).is_err());
+        }
+        let duplicate: Uri = format!("/?sourceDeploymentId={deployment}&sourceDeploymentId={deployment}")
+            .parse()
+            .expect("duplicate deployment query");
+        assert!(expected_source_deployment(&duplicate).is_err());
+        assert!(verify_source_deployment(deployment, Some(deployment.to_string())).is_ok());
+        assert!(matches!(
+            verify_source_deployment(deployment, Some(version.to_string())),
+            Err(error) if error.code() == &rustfs_s3_types::S3ErrorCode::PreconditionFailed
+        ));
+        assert!(verify_source_deployment(deployment, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn replica_source_binding_rejects_unsigned_requests() {
+        let req = TestRequest::new(
+            Method::GET,
+            "/?bucket=source&key=object&verifySource=true&sourceDeploymentId=00000000-0000-0000-0000-000000000011",
+        )
+        .build();
+        let result = PreviewLegacyReplicaMetadata.call(req, Params::new()).await;
+        assert!(matches!(result, Err(error) if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied));
+    }
 
     #[tokio::test]
     async fn replica_tag_repair_receiver_rejects_unsigned_requests() {

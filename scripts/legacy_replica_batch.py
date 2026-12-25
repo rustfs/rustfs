@@ -4,7 +4,7 @@
 """Preview and resume evidence-backed repairs of historical replica metadata."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 from http.client import HTTPException
@@ -24,6 +24,8 @@ from uuid import UUID
 
 ADMIN_PATH = "/rustfs/admin/v3/replication/legacy-metadata"
 EVIDENCE_DIGEST = "x-rustfs-replication-evidence-sha256"
+EXPECTED_DEPLOYMENT = "x-rustfs-expected-deployment-id"
+SOURCE_DEPLOYMENT = "x-rustfs-source-deployment-id"
 MAX_RECEIPT = 64 * 1024
 VERIFIED_IDENTITIES = {"source_version", "recorded_target_version"}
 MISSING_TAG_STATES = {"repair_candidate", "source_tagging_timestamp_unknown", "target_version_assigned"}
@@ -70,9 +72,23 @@ def object_version(value):
     return str(version) if version.int else None
 
 
-def endpoint_origin(value):
+def authority(value):
     parsed = urlsplit(value)
-    if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+    port = parsed.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parsed.scheme)
+    return parsed.scheme, parsed.hostname, port
+
+
+def endpoint_origin(value):
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise BatchError("endpoint must be a valid HTTP(S) origin") from exc
+    if (any(char.isspace() or ord(char) < 32 for char in value)
+            or not parsed.hostname or parsed.username is not None or parsed.password is not None
+            or port == 0 or "?" in value or "#" in value or parsed.path not in ("", "/")):
         raise BatchError("endpoint must be an HTTP(S) origin without credentials or a URL path")
     local = parsed.hostname == "localhost"
     try:
@@ -111,14 +127,25 @@ def receipt_row(body, scope):
 
 
 @contextmanager
-def open_state(path, create=False):
-    flags = os.O_RDONLY if not create else os.O_RDWR | os.O_CREAT
+def private_state_file(path, flags):
     with os.fdopen(os.open(path, flags | os.O_NOFOLLOW, 0o600), "rb") as fd:
         info = os.fstat(fd.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
-            raise BatchError("state must be a private, regular file owned by the current user")
+            raise BatchError("state and its lock must be private, regular files owned by the current user")
+        yield fd
+
+
+@contextmanager
+def open_state(path, create=False):
+    path = Path(path)
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    with ExitStack() as stack:
+        lock = stack.enter_context(private_state_file(path, flags))
+        if sys.platform == "darwin":
+            # macOS does not let SQLite take its locks while this process flocks the database.
+            lock = stack.enter_context(private_state_file(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT))
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise BatchError("this state already has an active process") from exc
         db = sqlite3.connect(path)
@@ -130,7 +157,7 @@ def open_state(path, create=False):
             db.close()
 
 
-def initialize(db, scope, receipts):
+def initialize(db, scope, receipts, source_admin=None):
     encoded_scope = json.dumps(scope, sort_keys=True)
     job = db.execute("SELECT * FROM job").fetchone()
     if job and job["scope"] != encoded_scope:
@@ -166,14 +193,52 @@ def initialize(db, scope, receipts):
         if not job:
             db.execute("INSERT INTO job (id,scope,evidence_sha256) VALUES (1,?,?)", (encoded_scope, digest))
 
+            if source_admin is not None:
+                save_admin(db, source_admin)
+
+
+def requested_admin(args):
+    if args.admin_endpoint is None and args.source_deployment_id is None:
+        return None, None
+    deployment_id = object_version(args.source_deployment_id)
+    if args.admin_endpoint is None or not deployment_id:
+        raise BatchError("--admin-endpoint and a non-null --source-deployment-id must be supplied together")
+    return endpoint_origin(args.admin_endpoint), deployment_id
+
+
+def stored_admin(db):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_admin'").fetchone():
+        return None
+    row = db.execute("SELECT endpoint,deployment_id FROM source_admin").fetchone()
+    return tuple(row) if row is not None else None
+
+
+def save_admin(db, binding):
+    db.execute("""CREATE TABLE IF NOT EXISTS source_admin (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        endpoint TEXT, deployment_id TEXT,
+        CHECK ((endpoint IS NULL) = (deployment_id IS NULL))
+    )""")
+    db.execute("INSERT OR REPLACE INTO source_admin VALUES (1,?,?)", binding)
+
+
+def bind_admin(db, client):
+    existing = stored_admin(db)
+    if existing and existing[1] and existing[1] != client.source_deployment_id:
+        raise BatchError("source deployment differs from the stored binding")
+    client.verify_admin()
+    with db:
+        save_admin(db, (client.admin_endpoint, client.source_deployment_id))
+
 
 class Client:
-    def __init__(self, scope, profile, rate, timeout):
+    def __init__(self, scope, profile, rate, timeout, source_admin=(None, None)):
         import botocore.session
         from botocore.config import Config
 
         self.session = botocore.session.Session(profile=profile)
         self.scope = scope
+        self.admin_endpoint, self.source_deployment_id = source_admin
         self.interval = 1 / rate
         self.next_request = 0
         self.timeout = timeout
@@ -183,6 +248,13 @@ class Client:
             config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
                           connect_timeout=timeout, read_timeout=timeout, retries={"total_max_attempts": 1}),
         )
+        if self.source_deployment_id:
+            self.s3.meta.events.register("before-sign.s3.ListObjectVersions", self.sign_source_deployment)
+
+    def sign_source_deployment(self, request, **kwargs):
+        if authority(request.url) != authority(self.scope["endpoint"]):
+            raise BatchError("source version listing changed origin")
+        request.headers[EXPECTED_DEPLOYMENT] = self.source_deployment_id
 
     def pace(self):
         time.sleep(max(0, self.next_request - time.monotonic()))
@@ -198,20 +270,49 @@ class Client:
         if marker[1] is not None:
             args["VersionIdMarker"] = marker[1]
         try:
-            return self.s3.list_object_versions(**args)
+            page = self.s3.list_object_versions(**args)
         except ClientError as exc:
             raise BatchError("could not list source versions, HTTP " + str(exc.response["ResponseMetadata"]["HTTPStatusCode"])) from exc
         except BotoCoreError as exc:
             raise BatchError("could not list source versions") from exc
+        if self.source_deployment_id:
+            headers = page.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+            if headers.get(SOURCE_DEPLOYMENT) != self.source_deployment_id:
+                raise BatchError("source S3 listener did not confirm the expected deployment")
+        return page
+
+    def verify_admin(self):
+        page = self.list_page((None, None), 1)
+        entries = page.get("Versions") or page.get("DeleteMarkers") or []
+        key = entries[0]["Key"] if entries else (self.scope["prefix"] or ".rustfs-replica-audit")
+        request = self.admin_request("GET", dict(bucket=self.scope["bucket"], key=key,
+                                               sourceDeploymentId=self.source_deployment_id, verifySource="true"))
+        try:
+            with self.opener.open(request, timeout=self.timeout) as response:
+                if response.status != 204:
+                    raise BatchError("source management listener did not confirm the expected deployment")
+        except HTTPError as exc:
+            with exc:
+                raise BatchError(f"source management deployment check failed (HTTP {exc.code})") from exc
+        except (HTTPException, URLError, OSError) as exc:
+            raise BatchError("could not verify the source management deployment") from exc
 
     def inspect(self, key, version, evidence=None):
+        query = dict(bucket=self.scope["bucket"], key=key, arn=self.scope["arn"])
+        if self.source_deployment_id:
+            query.update(sourceDeploymentId=self.source_deployment_id, sourceVersionId=version)
+        else:
+            query["versionId"] = version
+        request = self.admin_request("GET" if evidence is None else "POST", query, evidence)
+        return self._read_report(request, version)
+
+    def admin_request(self, method, query, evidence=None):
         from botocore.auth import S3SigV4Auth
         from botocore.awsrequest import AWSRequest
 
         self.pace()
-        query = urlencode(dict(bucket=self.scope["bucket"], key=key, versionId=version, arn=self.scope["arn"]), quote_via=quote)
-        url = f'{self.scope["endpoint"]}{ADMIN_PATH}?{query}'
-        method = "GET" if evidence is None else "POST"
+        origin = self.admin_endpoint or self.scope["endpoint"]
+        url = f'{origin}{ADMIN_PATH}?{urlencode(query, quote_via=quote)}'
         headers = {} if evidence is None else {
             "Content-Type": "application/json",
             EVIDENCE_DIGEST: hashlib.sha256(evidence).hexdigest(),
@@ -221,7 +322,7 @@ class Client:
             raise BatchError("no AWS credentials for the source endpoint")
         request = AWSRequest(method=method, url=url, data=evidence, headers=headers)
         S3SigV4Auth(credentials.get_frozen_credentials(), "s3", self.scope["region"]).add_auth(request)
-        return self._read_report(Request(url, data=evidence, headers=dict(request.headers.items()), method=method), version)
+        return Request(url, data=evidence, headers=dict(request.headers.items()), method=method)
 
     def _read_report(self, request, version):
         try:
@@ -237,6 +338,8 @@ class Client:
             with exc:
                 if exc.code in (401, 403):
                     raise BatchError(f"source authorization failed (HTTP {exc.code})") from exc
+                if self.source_deployment_id and (300 <= exc.code < 400 or exc.code in (400, 404, 405, 412, 501)):
+                    raise BatchError(f"guarded source management request rejected (HTTP {exc.code})") from exc
                 raise RequestError(f"http_{exc.code}", exc.code in {408, 429} or exc.code >= 500) from exc
         except (HTTPException, URLError, OSError, ValueError) as exc:
             raise RequestError("invalid_response_or_transport_error", True) from exc
@@ -403,12 +506,16 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     preview = modes.add_parser("preview")
     apply = modes.add_parser("apply")
+    bind = modes.add_parser("bind-admin", help="verify and bind a management origin to an existing source deployment")
     modes.add_parser("report")
-    for command in (preview, apply):
+    for command in (preview, apply, bind):
         command.add_argument("--profile", help="AWS SDK source credentials profile")
         command.add_argument("--rate", type=positive, default=5, help="maximum API requests per second")
         command.add_argument("--timeout", type=positive, default=300, help="request timeout in seconds")
-    preview.add_argument("--endpoint", required=True)
+    for command in (preview, bind):
+        command.add_argument("--admin-endpoint", required=command is bind, help="source management origin")
+        command.add_argument("--source-deployment-id", required=command is bind, help="verified source deployment UUID")
+    preview.add_argument("--endpoint", required=True, help="source S3 origin")
     preview.add_argument("--region", default="us-east-1")
     preview.add_argument("--bucket", required=True)
     preview.add_argument("--prefix", default="")
@@ -421,24 +528,41 @@ def main():
 
     try:
         with open_state(args.state, create=args.mode == "preview") as db:
+            if args.mode == "report":
+                emit_report(db)
+                return 0
+            job = db.execute("SELECT scope FROM job").fetchone()
+            saved_admin = stored_admin(db)
             if args.mode == "preview":
                 scope = dict(endpoint=endpoint_origin(args.endpoint), region=args.region, bucket=args.bucket,
                              prefix=args.prefix, arn=args.arn)
-                initialize(db, scope, args.receipts)
-                client = Client(scope, args.profile, args.rate, args.timeout)
+                requested = requested_admin(args)
+                if job and saved_admin is None:
+                    raise BatchError("bind the existing checkpoint with bind-admin before resuming")
+                if job and requested[0] and requested != saved_admin:
+                    raise BatchError("management address or deployment differs from the stored binding; use bind-admin")
+                source_admin = saved_admin if job else requested
+                client = Client(scope, args.profile, args.rate, args.timeout, source_admin)
+                if not job and source_admin[0]:
+                    client.verify_admin()
+                initialize(db, scope, args.receipts, source_admin)
                 remaining = args.max_pages
                 while (remaining is None or remaining > 0) and scan_page(db, client, args.page_size):
                     if remaining is not None:
                         remaining -= 1
-            elif args.mode == "apply":
-                job = db.execute("SELECT scope FROM job").fetchone()
+            else:
                 if not job:
                     raise BatchError("no batch job exists")
-                client = Client(json.loads(job["scope"]), args.profile, args.rate, args.timeout)
-                if apply_batch(db, client, args.limit):
-                    return 2
-            else:
-                emit_report(db)
+                scope = json.loads(job["scope"])
+                if args.mode == "bind-admin":
+                    client = Client(scope, args.profile, args.rate, args.timeout, requested_admin(args))
+                    bind_admin(db, client)
+                else:
+                    if saved_admin is None:
+                        raise BatchError("bind the existing checkpoint with bind-admin before resuming")
+                    client = Client(scope, args.profile, args.rate, args.timeout, saved_admin)
+                    if apply_batch(db, client, args.limit):
+                        return 2
     except (BatchError, OSError, sqlite3.Error) as exc:
         print(f"legacy replica batch: {exc}", file=sys.stderr)
         return 1

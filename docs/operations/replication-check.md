@@ -97,13 +97,23 @@ Use the Linux or macOS operator tool [legacy_replica_batch.py](../../scripts/leg
 ```bash
 python3 -m pip install botocore
 python3 scripts/legacy_replica_batch.py --state ./replica-audit.sqlite preview \
-    --endpoint https://source.example --bucket records --prefix archive/ \
+    --endpoint https://source.example --admin-endpoint https://source-admin.example \
+    --source-deployment-id "$SOURCE_DEPLOYMENT_ID" --bucket records --prefix archive/ \
     --arn "$REPLICATION_ARN" --receipts ./trusted-receipts.jsonl --max-pages 10
 python3 scripts/legacy_replica_batch.py --state ./replica-audit.sqlite report > replica-audit.jsonl
 python3 scripts/legacy_replica_batch.py --state ./replica-audit.sqlite apply --limit 50
 ```
 
 Preview lists source versions and delete markers page by page using both version markers. It uses the existing single-version preview for precise source and destination identities and property evidence. A completed page and its cursor commit together. Repeat the preview command to continue after the page limit or an interruption. Preview works without receipts for inventory only. Each line of the optional receipt file is one complete evidence object from the previous section, with one receipt per key, source version, and repair category. Keep the original receipt snapshots private. The checkpoint pins the endpoint, region, source bucket, prefix, target ARN, and imported receipt bytes. Start a new state file when changing that scope or adding receipts.
+
+On isolated listeners, provide the source deployment UUID from trusted inventory and explicitly configure both origins. The batch verifies the UUID at the S3 listing and the management listener before recording the binding. Subsequent listings and management requests carry the expected deployment UUID. A management node that predates guarded requests rejects them before applying any repair. For a new job on an older shared listener, omit both management options to retain the legacy request format.
+
+For a checkpoint written by an older script, confirm the original source deployment UUID against operational records and explicitly bind its management origin before resuming. Upgrade the source listeners to a version that supports deployment checks first. The verification uses the stored S3 address, bucket and prefix. It authorizes the management check against an object under that prefix, or the prefix itself when the listing is empty. The binding preserves the original job scope, cursor, inventory, receipt bytes and repair statuses. To change a verified management address, use the same command with the original deployment UUID.
+
+```bash
+python3 scripts/legacy_replica_batch.py --state ./replica-audit.sqlite bind-admin \
+    --admin-endpoint https://source-admin.example --source-deployment-id "$SOURCE_DEPLOYMENT_ID"
+```
 
 Review the JSON Lines report before applying. It includes version IDs, proposed actions, checksum and tag differences, object lock observations, and versions that require evidence or manual review. Rows with a recorded target UUID may be eligible when the configured source ledger and the audited receipt identify the same target version. Older RustFS targets may reject mapped repairs. Opaque version IDs and targets without the RustFS in-place operation remain reportable without creating a replacement version.
 
