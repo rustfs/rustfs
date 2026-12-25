@@ -17,6 +17,7 @@ use crate::transport::PeerConnection;
 use rustfs_madmin::PeerInfo;
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use uuid::Uuid;
 
@@ -34,6 +35,16 @@ pub struct SiteAdminEndpoint {
 }
 
 impl SiteAdminEndpoint {
+    /// The deployment identity proven on the two registered endpoints.
+    pub fn deployment_id(&self) -> Uuid {
+        self.deployment_id
+    }
+
+    /// The canonical S3 origin proven at registration.
+    pub fn data_origin(&self) -> &str {
+        &self.data_origin
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision.get()
     }
@@ -58,28 +69,43 @@ impl SiteAdminEndpoint {
                 "site replication data endpoint changed since management verification"
             ));
         }
+        self.management_connection()
+    }
+
+    /// Resolves the registered management origin without a topology snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if the origin no longer satisfies transport policy.
+    pub fn management_connection(&self) -> S3Result<PeerConnection> {
         PeerConnection::new(&self.admin_origin, false, &self.admin_ca_cert_pem)
     }
 }
 
-fn endpoint_path(deployment_id: Uuid) -> String {
-    format!("config/site-replication/admin-endpoints/{deployment_id}.json")
-}
+/// Signed header used to request confirmation of a data endpoint's deployment.
+pub const EXPECTED_DEPLOYMENT_ID: &str = "x-rustfs-expected-deployment-id";
 
-fn decode_endpoint(bytes: Option<&[u8]>, deployment_id: Uuid) -> S3Result<Option<SiteAdminEndpoint>> {
-    bytes
-        .map(|bytes| {
-            let endpoint: SiteAdminEndpoint = serde_json::from_slice(bytes)
-                .map_err(|_| s3_error!(InternalError, "invalid persisted site replication management endpoint"))?;
-            if endpoint.deployment_id != deployment_id || deployment_id.is_nil() {
-                return Err(s3_error!(
-                    InternalError,
-                    "site replication management endpoint has the wrong deployment ID"
-                ));
-            }
-            Ok(endpoint)
-        })
-        .transpose()
+/// Response header confirming the requested deployment on the data endpoint.
+pub const SOURCE_DEPLOYMENT_ID: &str = "x-rustfs-source-deployment-id";
+
+/// Configuration object containing the deployment-keyed management registry.
+pub const ENDPOINTS_PATH: &str = "config/site-replication/admin-endpoints.json";
+
+fn decode_endpoints(bytes: Option<&[u8]>) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
+    let Some(bytes) = bytes else {
+        return Ok(BTreeMap::new());
+    };
+    let bindings: BTreeMap<Uuid, SiteAdminEndpoint> = serde_json::from_slice(bytes)
+        .map_err(|_| s3_error!(InternalError, "invalid persisted site replication management endpoints"))?;
+    if bindings
+        .iter()
+        .any(|(id, binding)| id.is_nil() || *id != binding.deployment_id)
+    {
+        return Err(s3_error!(
+            InternalError,
+            "site replication management registration has the wrong deployment ID"
+        ));
+    }
+    Ok(bindings)
 }
 
 fn config_error(error: ConfigLockError) -> S3Error {
@@ -99,8 +125,36 @@ pub async fn load_site_admin_endpoint(
     host: &dyn SiteReplicationHost,
     deployment_id: Uuid,
 ) -> S3Result<Option<SiteAdminEndpoint>> {
-    let bytes = host.read_config(&endpoint_path(deployment_id)).await.map_err(config_error)?;
-    decode_endpoint(bytes.as_deref(), deployment_id)
+    let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
+    site_admin_endpoint_from_config(bytes.as_deref(), deployment_id)
+}
+
+/// Decodes a registry read by a caller using an explicit storage context.
+///
+/// # Errors
+/// Returns an error for malformed bytes or a mismatched stored deployment ID.
+pub fn site_admin_endpoint_from_config(bytes: Option<&[u8]>, deployment_id: Uuid) -> S3Result<Option<SiteAdminEndpoint>> {
+    Ok(decode_endpoints(bytes)?.remove(&deployment_id))
+}
+
+async fn load_site_admin_endpoints(host: &dyn SiteReplicationHost) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
+    let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
+    decode_endpoints(bytes.as_deref())
+}
+
+/// Finds the optional registration for the requested S3 connection before add
+/// has discovered the deployment ID.
+///
+/// # Errors
+/// Returns an error if the registry cannot be read or decoded.
+pub async fn find_site_admin_endpoint(
+    host: &dyn SiteReplicationHost,
+    data: &PeerConnection,
+) -> S3Result<Option<SiteAdminEndpoint>> {
+    Ok(load_site_admin_endpoints(host)
+        .await?
+        .into_values()
+        .find(|binding| binding.data_origin == data.endpoint()))
 }
 
 /// Saves an operator-supplied management endpoint after the caller has
@@ -140,12 +194,11 @@ pub async fn save_verified_site_admin_endpoint(
         admin_origin: admin.endpoint().to_owned(),
         admin_ca_cert_pem: admin.ca_cert_pem,
     };
-    let path = endpoint_path(deployment_id);
     host.with_config_write_lock(
-        path.clone(),
+        ENDPOINTS_PATH.to_owned(),
         Box::new(move |tx| {
             Box::pin(async move {
-                save_endpoint_under_lock(tx.as_ref(), &path, expected_revision, endpoint).await?;
+                save_endpoint_under_lock(tx.as_ref(), expected_revision, endpoint).await?;
                 Ok(Box::new(()) as crate::host::BoxedAny)
             })
         }),
@@ -157,21 +210,31 @@ pub async fn save_verified_site_admin_endpoint(
 
 async fn save_endpoint_under_lock(
     tx: &dyn ConfigObjectWriteTx,
-    path: &str,
     expected_revision: u64,
     endpoint: SiteAdminEndpoint,
 ) -> S3Result<()> {
     let bytes = tx
-        .read_no_lock(path)
+        .read_no_lock(ENDPOINTS_PATH)
         .await
         .map_err(|_| s3_error!(InternalError, "failed to read site replication management endpoint"))?;
-    let current = decode_endpoint(bytes.as_deref(), endpoint.deployment_id)?.map_or(0, |binding| binding.revision());
+    let mut bindings = decode_endpoints(bytes.as_deref())?;
+    let current = bindings.get(&endpoint.deployment_id).map_or(0, SiteAdminEndpoint::revision);
     if current != expected_revision {
         return Err(s3_error!(PreconditionFailed, "site replication management endpoint revision changed"));
     }
-    let bytes = serde_json::to_vec(&endpoint)
+    if bindings
+        .values()
+        .any(|binding| binding.deployment_id != endpoint.deployment_id && binding.data_origin == endpoint.data_origin)
+    {
+        return Err(s3_error!(
+            PreconditionFailed,
+            "site replication data origin is registered to another deployment"
+        ));
+    }
+    bindings.insert(endpoint.deployment_id, endpoint);
+    let bytes = serde_json::to_vec(&bindings)
         .map_err(|_| s3_error!(InternalError, "failed to serialize site replication management endpoint"))?;
-    tx.save_no_lock(path, bytes)
+    tx.save_no_lock(ENDPOINTS_PATH, bytes)
         .await
         .map_err(|_| s3_error!(InternalError, "failed to save site replication management endpoint"))
 }
@@ -233,7 +296,6 @@ mod tests {
     async fn persists_both_origins_and_fences_stale_updates() {
         let tx = ConfigTx::default();
         let deployment_id = Uuid::new_v4();
-        let path = endpoint_path(deployment_id);
         let peer = PeerInfo {
             deployment_id: deployment_id.to_string(),
             endpoint: "https://data.example.com:9000".into(),
@@ -246,22 +308,19 @@ mod tests {
             admin_origin: admin_origin.into(),
             admin_ca_cert_pem: String::new(),
         };
-        assert!(
-            decode_endpoint(None, deployment_id)
-                .expect("legacy registration is absent")
-                .is_none()
-        );
-        save_endpoint_under_lock(&tx, &path, 0, endpoint(1, "https://admin.example.com:9001"))
+        assert!(decode_endpoints(None).expect("legacy registration is absent").is_empty());
+        save_endpoint_under_lock(&tx, 0, endpoint(1, "https://admin.example.com:9001"))
             .await
             .expect("save initial registration");
-        let stale = save_endpoint_under_lock(&tx, &path, 0, endpoint(1, "https://other.example.com:9001"))
+        let stale = save_endpoint_under_lock(&tx, 0, endpoint(1, "https://other.example.com:9001"))
             .await
             .expect_err("stale registration must fail");
         assert_eq!(stale.code(), &S3ErrorCode::PreconditionFailed);
 
-        let bytes = tx.read_no_lock(&path).await.expect("read persisted bytes");
-        let stored = decode_endpoint(bytes.as_deref(), deployment_id)
+        let bytes = tx.read_no_lock(ENDPOINTS_PATH).await.expect("read persisted bytes");
+        let stored = decode_endpoints(bytes.as_deref())
             .expect("decode persisted bytes")
+            .remove(&deployment_id)
             .expect("registration was persisted");
         assert_eq!(stored.revision(), 1);
         assert_eq!(
@@ -273,7 +332,14 @@ mod tests {
             "https://data.example.com:9000"
         );
 
-        assert!(decode_endpoint(bytes.as_deref(), Uuid::new_v4()).is_err());
+        let conflicting = SiteAdminEndpoint {
+            deployment_id: Uuid::new_v4(),
+            ..endpoint(1, "https://elsewhere.example.com:9001")
+        };
+        assert_eq!(
+            save_endpoint_under_lock(&tx, 0, conflicting).await.unwrap_err().code(),
+            &S3ErrorCode::PreconditionFailed
+        );
         let wrong_peer = PeerInfo {
             deployment_id: Uuid::new_v4().to_string(),
             ..peer.clone()

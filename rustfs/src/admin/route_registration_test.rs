@@ -575,6 +575,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v3/describe-job"),
         admin_route(Method::DELETE, "/v3/cancel-job"),
         admin_route(Method::PUT, "/v3/site-replication/add"),
+        admin_route(Method::PUT, "/v3/site-replication/admin-endpoint"),
         admin_route(Method::PUT, "/v3/site-replication/remove"),
         admin_route(Method::PUT, "/v3/site-replication/remove-v2"),
         admin_route(Method::GET, "/v3/site-replication/remove-v2/capabilities"),

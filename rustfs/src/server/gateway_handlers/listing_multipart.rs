@@ -138,8 +138,8 @@ impl Served for dto::ListObjectVersions {
     }
 }
 
-pub(super) const EXPECTED_DEPLOYMENT_ID: &str = "x-rustfs-expected-deployment-id";
-const SOURCE_DEPLOYMENT_ID: &str = "x-rustfs-source-deployment-id";
+pub(super) use rustfs_site_replication::admin_endpoint::EXPECTED_DEPLOYMENT_ID;
+use rustfs_site_replication::admin_endpoint::SOURCE_DEPLOYMENT_ID;
 
 pub(super) fn listing_deployment_headers(
     headers: &HeaderMap,

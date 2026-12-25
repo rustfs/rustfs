@@ -104,6 +104,7 @@ use uuid::Uuid;
 // paths keep resolving while this file keeps only the HTTP handlers.
 pub(crate) use crate::site_replication::*;
 
+mod admin_endpoint;
 mod removal;
 #[cfg(test)]
 mod removal_tests;
@@ -526,6 +527,11 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
 
     for (method, path, operation) in [
         (Method::PUT, "/v3/site-replication/add", AdminOperation(&SiteReplicationAddHandler {})),
+        (
+            Method::PUT,
+            "/v3/site-replication/admin-endpoint",
+            AdminOperation(&admin_endpoint::SiteAdminEndpointHandler),
+        ),
         (
             Method::PUT,
             "/v3/site-replication/remove",
@@ -1262,7 +1268,7 @@ fn local_add_preflight_info<'a>(
 
 fn remote_add_preflight_info(site: &PeerSite) -> BoxFuture<'_, S3Result<SiteReplicationAddPreflightInfo>> {
     Box::pin(async move {
-        let connection = PeerConnection::try_from(site)?;
+        let (connection, registered_deployment) = admin_endpoint::site_add_management_connection(site).await?;
         let client = site_replication_client_for(&connection).await?;
         let info_body = PeerAdminRequest::get(&connection, "/rustfs/admin/v3/site-replication/metainfo", &site.access_key)
             .with_client(&client)
@@ -1274,6 +1280,9 @@ fn remote_add_preflight_info(site: &PeerSite) -> BoxFuture<'_, S3Result<SiteRepl
                 format!("invalid site replication metainfo from `{}`: {e}", site.endpoint),
             )
         })?;
+        if let Some(deployment_id) = registered_deployment {
+            admin_endpoint::require_same_deployment(deployment_id, &info.deployment_id)?;
+        }
         if info.deployment_id.is_empty() {
             // The peer will be tracked under a locally derived fallback ID
             // (deployment_id_for_endpoint) instead of its real deployment ID.
@@ -3589,7 +3598,7 @@ fn require_add_peer_tls_capability<'a>(sites: &'a [PeerSite], local_peer: &'a Pe
             .filter(|site| !same_identity_endpoint(&site.endpoint, &local_peer.endpoint))
             .collect::<Vec<_>>();
         let probes = futures::future::join_all(remote_sites.iter().map(|site| async move {
-            let connection = PeerConnection::try_from(*site)?;
+            let (connection, _) = admin_endpoint::site_add_management_connection(site).await?;
             let client = site_replication_client_for(&connection).await?;
             PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, &site.access_key)
                 .with_client(&client)
@@ -3671,7 +3680,7 @@ fn probe_proposed_peer_tls_transport<'a>(
     secret_key: &'a str,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
-        let connection = PeerConnection::try_from(peer)?;
+        let connection = runtime_peer_admin_connection(peer).await?;
         let client = site_replication_client_for(&connection).await?;
         let (status, body) = PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, access_key)
             .with_client(&client)
@@ -3722,7 +3731,17 @@ fn endpoint_refresh_route_transports<'a>(
     async move {
         let mut transports = Vec::new();
         let mut first_error = None;
-        for connection in endpoint_refresh_route_endpoints(target, pending)? {
+        let connections = if let Some(binding) = admin_endpoint::registered_peer(&target.deployment_id).await? {
+            let routing_peer = if target.deployment_id == pending.peer.deployment_id {
+                &pending.peer
+            } else {
+                target
+            };
+            vec![binding.admin_connection(routing_peer)?]
+        } else {
+            endpoint_refresh_route_endpoints(target, pending)?
+        };
+        for connection in connections {
             match site_replication_client_for(&connection).await {
                 Ok(client) => transports.push(PeerTransport { connection, client }),
                 Err(err) if first_error.is_none() => {
@@ -7531,6 +7550,7 @@ impl Operation for SiteReplicationAddHandler {
         let replicate_ilm_expiry = sr_add_replicate_ilm_expiry(req.uri());
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
         let lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
+        let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
         let mut sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
         let admin_access_key = cred.access_key.clone();
         let admission_store = current_object_store_handle()
@@ -7625,7 +7645,10 @@ impl Operation for SiteReplicationAddHandler {
                         let mut peer_join_req = join_req.clone();
                         peer_join_req.defer_initial_sync = defer_initial_sync;
                         peer_join_req.request.svc_acct_parent = site.access_key.clone();
-                        let connection = PeerConnection::try_from(site)?;
+                        let (connection, registered_deployment) = admin_endpoint::site_add_management_connection(site).await?;
+                        if let Some(deployment_id) = registered_deployment {
+                            admin_endpoint::require_same_deployment(deployment_id, &preflight.deployment_id)?;
+                        }
                         let body = PeerAdminRequest::put(&connection, path, &site.access_key)
                             .send(&site.secret_key, &peer_join_req)
                             .await?;
@@ -7639,6 +7662,9 @@ impl Operation for SiteReplicationAddHandler {
                                 format!("parse peer join response from {} failed: {e}", site.endpoint),
                             )
                         })?;
+                        if let Some(deployment_id) = registered_deployment {
+                            admin_endpoint::require_same_deployment(deployment_id, &join_response.peer.deployment_id)?;
+                        }
                         if join_response.initial_sync_deferred {
                             if defer_initial_sync {
                                 deferred_endpoints.insert(site_identity_key(&site.endpoint));
@@ -8203,6 +8229,8 @@ impl Operation for SRPeerJoinHandler {
         let defer_initial_sync = join_envelope.defer_initial_sync;
         let join_req = join_envelope.request;
         validate_join_peer_snapshot(&join_req.peers)?;
+        let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
+        admin_endpoint::validate_registered_join_peers(&join_req.peers).await?;
 
         let _initial_sync_guard = if initial_sync_only {
             Some(SiteReplicationLifecycleGuard::acquire().await?)
@@ -8468,6 +8496,9 @@ impl Operation for SiteReplicationEditHandler {
         }
         let persisted_pending = pending_endpoint_refresh(&current_state);
         let endpoint_refresh_requested = peer_endpoint_refresh_requested(&current_state, &incoming);
+        if endpoint_refresh_requested && let Some(binding) = admin_endpoint::registered_peer(&incoming.deployment_id).await? {
+            binding.admin_connection(&incoming)?;
+        }
         if persisted_pending.is_some() && !endpoint_refresh_requested {
             return Err(s3_error!(InvalidRequest, "an endpoint target refresh is already pending"));
         }
@@ -8783,12 +8814,17 @@ impl Operation for SRPeerEditHandler {
         let endpoint_refresh_requested = queries.get("refresh-targets").is_some_and(|value| value == "true");
         let commit_fence = peer_edit_fence(&queries);
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
-        let (refresh_id, incoming) = if endpoint_refresh_requested {
+        let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
+        let (refresh_id, incoming): (Option<String>, PeerInfo) = if endpoint_refresh_requested {
             let refresh: EndpointRefreshRequest = read_site_replication_json(req, "", false).await?;
             (Some(refresh.id), refresh.peer)
         } else {
             (None, read_site_replication_json(req, "", false).await?)
         };
+
+        if endpoint_refresh_requested && let Some(binding) = admin_endpoint::registered_peer(&incoming.deployment_id).await? {
+            binding.admin_connection(&incoming)?;
+        }
 
         // Everything the delivery is checked against — the fence, the pending
         // operations, the peer it names — is read inside the transaction that
