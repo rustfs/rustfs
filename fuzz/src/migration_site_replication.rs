@@ -151,15 +151,11 @@ fn exercise_site_replication_parsers(raw: &[u8], text: &str) {
 
     if let Ok(mut state) = parse_site_replication_state(raw) {
         const SA_SECRET_CANARY: &str = "CANARY_SITE_REPL_SA_SECRET_8821";
+        state.service_account_secret_key.clear();
+        let baseline = canonical_json_vec(&state).expect("canonical_json_vec SiteReplicationState");
         state.service_account_secret_key = SA_SECRET_CANARY.to_string();
         let serialized = canonical_json_vec(&state).expect("canonical_json_vec SiteReplicationState");
-        let serialized_str = String::from_utf8_lossy(&serialized);
-        if !String::from_utf8_lossy(raw).contains(SA_SECRET_CANARY) {
-            assert!(
-                !serialized_str.contains(SA_SECRET_CANARY),
-                "SiteReplicationState leaked service account secret key on serialization"
-            );
-        }
+        assert!(serialized == baseline, "service account secret changed the serialized site state");
 
         let now = OffsetDateTime::from_unix_timestamp(1_750_000_000).expect("ts");
         let entity = vec!["user:alice".to_string()];
