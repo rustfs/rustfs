@@ -3770,6 +3770,80 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn head_routes_dispatch_signed_and_reject_unsigned_over_http() {
+        let _ = rustfs_credentials::set_global_rpc_secret("head-signature-http-test-secret".to_string());
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("test server should accept a connection");
+            let fallback = tower::service_fn(|_| async { Ok::<_, Infallible>(Response::new(super::Body::empty())) });
+            server_http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), TowerToHyperService::new(InternodeRpcService::new(fallback)))
+                .await
+                .expect("test connection should complete");
+        });
+        let stream = TcpStream::connect(addr).await.expect("test client should connect");
+        let (mut sender, connection) = client_http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("HTTP/1 handshake should succeed");
+        let client = tokio::spawn(async move { connection.await.expect("client connection should complete") });
+
+        for path in [READ_FILE_STREAM_PATH, WALK_DIR_PATH] {
+            let uri = format!("{path}?disk={}", uuid::Uuid::new_v4());
+            let unsigned_request = Request::builder()
+                .method(Method::HEAD)
+                .uri(&uri)
+                .header(http::header::HOST, addr.to_string())
+                .body(Empty::<Bytes>::new())
+                .expect("unsigned HEAD request should build");
+            let response = sender
+                .send_request(unsigned_request)
+                .await
+                .expect("unsigned HEAD request should complete");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "unsigned HEAD {path}");
+            response
+                .into_body()
+                .collect()
+                .await
+                .expect("unsigned HEAD response should drain");
+
+            let mut signed_request = Request::builder()
+                .method(Method::HEAD)
+                .uri(&uri)
+                .header(http::header::HOST, addr.to_string())
+                .body(Empty::<Bytes>::new())
+                .expect("signed HEAD request should build");
+            signed_request
+                .headers_mut()
+                .extend(gen_signature_headers(&uri, &Method::HEAD).expect("HEAD signature should build"));
+            let response = sender
+                .send_request(signed_request)
+                .await
+                .expect("signed HEAD request should complete");
+            assert_eq!(response.status(), StatusCode::OK, "signed HEAD {path}");
+            assert!(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("signed HEAD response should drain")
+                    .to_bytes()
+                    .is_empty(),
+                "signed HEAD {path} must return an empty body"
+            );
+        }
+
+        drop(sender);
+        client.await.expect("client task should join");
+        server.await.expect("server task should join");
+    }
+
     #[test]
     fn namespace_scanner_capability_get_requires_signature() {
         let challenge = uuid::Uuid::new_v4();
