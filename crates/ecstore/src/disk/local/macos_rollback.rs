@@ -18,11 +18,13 @@ use super::os;
 #[cfg(test)]
 use super::run_owned_file_before_open;
 use super::{
-    DELETE_DATA_DIR_MARKER_PREFIX, DELETE_MARKER_ROLLBACK_FILE, DiskError, READ_DIR_BATCH_SIZE, Result, SLASH_SEPARATOR,
-    STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP, delete_recovery_part_file, dir_listing_cache, is_benign_object_rmdir_error,
+    DELETE_DATA_DIR_MARKER_PREFIX, DELETE_MARKER_ROLLBACK_FILE, DELETE_QUORUM_COMMITTED_FILE, DiskError, READ_DIR_BATCH_SIZE,
+    RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX, Result, SLASH_SEPARATOR, STORAGE_FORMAT_FILE,
+    STORAGE_FORMAT_FILE_BACKUP, delete_recovery_part_file, dir_listing_cache, is_benign_object_rmdir_error,
     is_delete_transaction_marker, to_file_error,
 };
 use crate::disk::OVERWRITE_ABORT_RECEIPT;
+use crate::disk::cleanup_runtime::OLD_DATA_CLEANUP_RECEIPT_FILE;
 use bytes::Bytes;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, mkdirat, openat, renameat, statat, unlinkat};
 use rustix::io::Errno;
@@ -61,6 +63,12 @@ pub(super) fn split_rollback_dir(path: &str) -> Option<(&str, &str)> {
     split_canonical_rollback_dir(parent)
 }
 
+pub(super) fn split_staged_data_dir(path: &str, transaction: Uuid) -> Option<(&str, &str, &str)> {
+    let (parent, data_dir) = split_rollback_dir(path)?;
+    let (object, tx) = split_rollback_dir(parent)?;
+    (Uuid::parse_str(tx).ok() == Some(transaction)).then_some((object, tx, data_dir))
+}
+
 pub(super) fn split_rollback_file(path: &str) -> Option<(&str, &str, &'static str)> {
     for name in [STORAGE_FORMAT_FILE_BACKUP, OVERWRITE_ABORT_RECEIPT] {
         if let Some(parent) = path.strip_suffix(name).and_then(|p| p.strip_suffix('/'))
@@ -79,7 +87,7 @@ pub(super) fn map_io_error(err: io::Error) -> DiskError {
     DiskError::from(to_file_error(err))
 }
 
-fn open_dir_component(parent: &impl AsFd, name: &OsStr) -> io::Result<OwnedFd> {
+pub(super) fn open_dir_component(parent: &impl AsFd, name: &OsStr) -> io::Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(parent, name, flags, Mode::empty()) {
         Ok(fd) => Ok(fd),
@@ -96,7 +104,7 @@ fn open_dir_component(parent: &impl AsFd, name: &OsStr) -> io::Result<OwnedFd> {
     }
 }
 
-fn open_dir_below(base: &Path, dir: &Path) -> io::Result<File> {
+pub(super) fn open_dir_below(base: &Path, dir: &Path) -> io::Result<File> {
     let relative = os::existing_base_directory_suffix(dir, base)?;
     let root_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let mut current = rustix::fs::open(base, root_flags, Mode::empty()).map_err(io::Error::from)?;
@@ -142,6 +150,190 @@ pub(super) fn open_readonly_child(parent: &Path, child: &str, publication_root: 
         return Err(ErrorKind::InvalidData.into());
     }
     Ok(file)
+}
+
+pub(super) fn open_regular_file_at(dir: &File, name: &str) -> io::Result<Option<File>> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err(io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(err) => return Err(err.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(Some(file))
+}
+
+pub(super) fn stat_child(
+    parent: &Path,
+    child: &str,
+    publication_root: &os::PublicationRoot,
+) -> io::Result<Option<(FileType, u64)>> {
+    let dir_fd = match open_dir_below(publication_root.path(), parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match statat(&dir_fd, child, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some((FileType::from_raw_mode(stat.st_mode), u64::try_from(stat.st_size).unwrap_or(0)))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) fn remove_files_and_fsync(
+    parent: &Path,
+    names: &[&str],
+    sync: bool,
+    publication_root: &os::PublicationRoot,
+) -> io::Result<()> {
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([parent]);
+    let dir_fd = match open_dir_below(publication_root.path(), parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for &name in names {
+        #[cfg(any(test, feature = "test-util"))]
+        os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &parent.join(name));
+        match unlinkat(&dir_fd, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if sync {
+        os::fsync_directory_handle_std(parent, Some(&dir_fd))?;
+    }
+    Ok(())
+}
+
+pub(super) fn rename_in_dir_and_fsync(
+    parent: &Path,
+    src_name: &str,
+    dst_name: &str,
+    sync: bool,
+    publication_root: &os::PublicationRoot,
+) -> io::Result<bool> {
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([parent]);
+    let dir_fd = match open_dir_below(publication_root.path(), parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    match renameat(&dir_fd, src_name, &dir_fd, dst_name) {
+        Ok(()) => {
+            if sync {
+                os::fsync_directory_handle_std(parent, Some(&dir_fd))?;
+            }
+            Ok(true)
+        }
+        Err(Errno::NOENT) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) fn create_empty_marker_and_fsync(
+    dir: &Path,
+    marker_name: &str,
+    sync: bool,
+    publication_root: &os::PublicationRoot,
+) -> io::Result<bool> {
+    let marker_path = dir.join(marker_name);
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([marker_path.as_path(), dir]);
+    let dir_fd = match open_dir_below(publication_root.path(), dir) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    #[cfg(test)]
+    run_owned_file_before_open(&marker_path);
+    let marker = File::from(
+        openat(
+            &dir_fd,
+            marker_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map_err(io::Error::from)?,
+    );
+    if !marker.metadata()?.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "delete marker is not a regular file"));
+    }
+    if sync {
+        marker.sync_all()?;
+        os::fsync_directory_handle_std(dir, Some(&dir_fd))?;
+    }
+    Ok(true)
+}
+
+/// Remove `path` only if it is an empty directory, using fd-relative syscalls.
+/// Returns `Ok(())` when removed or already absent, `Err(DiskError::OutdatedXLMeta)`
+/// when `path` is non-empty or not a directory (file/symlink), and never unlinks
+/// regular files.
+pub(super) fn remove_empty_dir_only(path: &Path, publication_root: &os::PublicationRoot) -> Result<()> {
+    let parent = path.parent().ok_or(DiskError::InvalidPath)?;
+    let name = path.file_name().ok_or(DiskError::InvalidPath)?;
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([path, parent]);
+    let parent_fd = match open_dir_below(publication_root.path(), parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(map_io_error(err)),
+    };
+    let kind = match statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+        Err(Errno::NOENT) => return Ok(()),
+        Err(err) => return Err(map_io_error(err.into())),
+    };
+    if kind != FileType::Directory {
+        return Err(DiskError::OutdatedXLMeta);
+    }
+    match unlinkat(&parent_fd, name, AtFlags::REMOVEDIR).map_err(io::Error::from) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) if os::is_dir_not_empty_error(&err) || err.raw_os_error() == Some(libc::ENOTDIR) => {
+            Err(DiskError::OutdatedXLMeta)
+        }
+        Err(err) => Err(map_io_error(err)),
+    }
+}
+
+/// Remove a single file or empty directory at `path` via fd-relative syscalls.
+/// Returns `Ok(true)` if the entry was removed or already absent (caller may
+/// continue pruning ancestors), or `Ok(false)` if `path` is a non-empty dir.
+pub(super) fn remove_empty_dir_or_file(path: &Path, publication_root: &os::PublicationRoot) -> io::Result<bool> {
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([path, parent]);
+    let parent_fd = match open_dir_below(publication_root.path(), parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(err),
+    };
+    let kind = match statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+        Err(Errno::NOENT) => return Ok(true),
+        Err(err) => return Err(err.into()),
+    };
+    if kind == FileType::Symlink {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    if kind == FileType::Directory {
+        match unlinkat(&parent_fd, name, AtFlags::REMOVEDIR).map_err(io::Error::from) {
+            Ok(()) => Ok(true),
+            Err(err) if os::is_dir_not_empty_error(&err) => Ok(false),
+            Err(err) if is_benign_object_rmdir_error(&err) => Ok(true),
+            Err(err) => Err(err),
+        }
+    } else {
+        match unlinkat(&parent_fd, name, AtFlags::empty()).map_err(io::Error::from) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 pub(super) fn list_dir(parent: &Path, publication_root: &os::PublicationRoot, count: i32) -> Result<Vec<String>> {
@@ -404,26 +596,28 @@ pub(super) fn remove_user_data_dir_std(
     object_dir: &Path,
     data_dir_path: &Path,
     publication_root: &os::PublicationRoot,
+    allow_receipt: bool,
     sync: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let protected = || io::Error::new(ErrorKind::InvalidData, "orphan data directory contains protected entries");
     let dir_name = data_dir_path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([data_dir_path, object_dir]);
     let object_fd = match open_dir_below(publication_root.path(), object_dir) {
         Ok(fd) => fd,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err),
     };
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dir_fd = match openat(&object_fd, dir_name, flags, Mode::empty()) {
+    let dir_fd = match open_dir_component(&object_fd, dir_name) {
         Ok(fd) => File::from(fd),
-        Err(Errno::NOENT) => return Ok(()),
-        Err(Errno::NOTDIR | Errno::LOOP) => return Err(protected()),
-        Err(err) => return Err(err.into()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => return Err(protected()),
+        Err(err) => return Err(err),
     };
 
     let mut parts = Vec::new();
     let mut rollback = Vec::new();
     let mut committed = Vec::new();
+    let mut receipt = None;
     let mut shared = false;
     let mut entries = Dir::new(dir_fd.try_clone()?).map_err(io::Error::from)?;
     for entry in &mut entries {
@@ -446,6 +640,13 @@ pub(super) fn remove_user_data_dir_std(
             continue;
         }
         let owned_name = CString::from(raw_name);
+        if kind == FileType::RegularFile && name_str == Some(OLD_DATA_CLEANUP_RECEIPT_FILE) {
+            if !allow_receipt {
+                return Err(protected());
+            }
+            receipt = Some(owned_name);
+            continue;
+        }
         if kind == FileType::RegularFile && matches!(name_str, Some(STORAGE_FORMAT_FILE_BACKUP | DELETE_MARKER_ROLLBACK_FILE)) {
             rollback.push(owned_name);
             continue;
@@ -480,14 +681,212 @@ pub(super) fn remove_user_data_dir_std(
     if sync {
         os::fsync_directory_handle_std(data_dir_path, Some(&dir_fd))?;
     }
+    // Keep restart evidence until the payload unlinks have been synced.
+    if let Some(receipt) = receipt {
+        match unlinkat(&dir_fd, receipt.as_c_str(), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(err) => return Err(err.into()),
+        }
+        if sync {
+            os::fsync_directory_handle_std(data_dir_path, Some(&dir_fd))?;
+        }
+    }
     drop(dir_fd);
     match unlinkat(&object_fd, dir_name, AtFlags::REMOVEDIR).map_err(io::Error::from) {
         Ok(()) => {
             if sync {
                 os::fsync_directory_handle_std(object_dir, Some(&object_fd))?;
             }
-            Ok(())
+            Ok(true)
         }
+        Err(err) if is_benign_object_rmdir_error(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn classify_plain_orphan_dir(dir_fd: &File) -> io::Result<Vec<CString>> {
+    let protected = || io::Error::new(ErrorKind::InvalidData, "orphan data directory contains protected entries");
+    let mut parts = Vec::new();
+    let mut entries = Dir::new(dir_fd.try_clone()?).map_err(io::Error::from)?;
+    for entry in &mut entries {
+        let entry = entry.map_err(io::Error::from)?;
+        let raw_name = entry.file_name();
+        if matches!(raw_name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            FileType::Unknown => match statat(dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(Errno::NOENT) => continue,
+                Err(err) => return Err(err.into()),
+            },
+            kind => kind,
+        };
+        let name_str = raw_name.to_str().ok();
+        if kind != FileType::RegularFile || !name_str.is_some_and(delete_recovery_part_file) {
+            return Err(protected());
+        }
+        parts.push(CString::from(raw_name));
+    }
+    Ok(parts)
+}
+
+pub(super) fn is_plain_orphan_data_dir_std(data_dir_path: &Path, publication_root: &os::PublicationRoot) -> io::Result<bool> {
+    let (_object_fd, dir_fd) = match open_parent(data_dir_path, publication_root.path()) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    match classify_plain_orphan_dir(&dir_fd) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::InvalidData => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn remove_plain_orphan_data_dir_std(
+    data_dir_path: &Path,
+    publication_root: &os::PublicationRoot,
+    sync: bool,
+) -> io::Result<()> {
+    let protected = || io::Error::new(ErrorKind::InvalidData, "orphan data directory contains protected entries");
+    let parent = data_dir_path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let dir_name = data_dir_path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([data_dir_path, parent]);
+    let (object_fd, dir_fd) = match open_parent(data_dir_path, publication_root.path()) {
+        Ok(pair) => pair,
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => return Err(protected()),
+        Err(err) => return Err(err),
+    };
+    let parts = classify_plain_orphan_dir(&dir_fd)?;
+    for part in parts {
+        #[cfg(any(test, feature = "test-util"))]
+        os::prepared_publication_test_hooks::run(
+            os::prepared_publication_test_hooks::Stage::Remove,
+            &data_dir_path.join(OsStr::from_bytes(part.as_bytes())),
+        );
+        match unlinkat(&dir_fd, part.as_c_str(), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if sync {
+        os::fsync_directory_handle_std(data_dir_path, Some(&dir_fd))?;
+    }
+    drop(dir_fd);
+    unlinkat(&object_fd, dir_name, AtFlags::REMOVEDIR).map_err(io::Error::from)?;
+    if sync {
+        os::fsync_directory_handle_std(parent, Some(&object_fd))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn remove_old_data_dir_std(
+    data_path: &Path,
+    publication_root: &os::PublicationRoot,
+    transaction: Uuid,
+    is_user_data_dir: bool,
+    keep_rollback_witnesses: bool,
+    sync: bool,
+    budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+) -> io::Result<()> {
+    let parent = data_path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let dir_name = data_path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([data_path, parent]);
+    let (object_fd, dir_fd) = match open_parent(data_path, publication_root.path()) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let committed = format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+    let recovery_committed = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+    let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+    let corrupt = || io::Error::new(ErrorKind::InvalidData, "delete data directory contains unrecognized entries");
+    let mut parts = Vec::new();
+    let mut markers = Vec::new();
+    let mut has_committed_marker = false;
+    let mut has_legacy_reservation = false;
+    let mut has_user_entries = false;
+    let mut entries = Dir::new(dir_fd.try_clone()?).map_err(io::Error::from)?;
+    loop {
+        if let Some(budget) = budget {
+            budget.reserve(1).map_err(io::Error::from)?;
+        }
+        let next = loop {
+            match entries.next() {
+                Some(Ok(entry)) if matches!(entry.file_name().to_bytes(), b"." | b"..") => continue,
+                other => break other,
+            }
+        };
+        let Some(entry) = next else { break };
+        let entry = entry.map_err(io::Error::from)?;
+        let raw_name = entry.file_name();
+        let name = raw_name.to_str().map_err(|_| corrupt())?;
+        let kind = match entry.file_type() {
+            FileType::Unknown => match statat(&dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(Errno::NOENT) => continue,
+                Err(err) => return Err(err.into()),
+            },
+            kind => kind,
+        };
+        let legacy_reservation = name != reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
+        if is_user_data_dir
+            && !legacy_reservation
+            && ((kind == FileType::Directory && name != committed && name != recovery_committed && name != reserved)
+                || (kind == FileType::RegularFile && name == STORAGE_FORMAT_FILE))
+        {
+            has_user_entries = true;
+            continue;
+        }
+        if kind != FileType::RegularFile {
+            return Err(corrupt());
+        }
+        let owned_name = CString::from(raw_name);
+        if delete_recovery_part_file(name) || legacy_reservation {
+            has_legacy_reservation |= legacy_reservation;
+            parts.push(owned_name);
+        } else if name == committed || name == recovery_committed || name == reserved {
+            has_committed_marker |= name == committed || name == recovery_committed;
+            markers.push(owned_name);
+        } else if keep_rollback_witnesses
+            && [
+                STORAGE_FORMAT_FILE_BACKUP,
+                DELETE_MARKER_ROLLBACK_FILE,
+                DELETE_QUORUM_COMMITTED_FILE,
+            ]
+            .contains(&name)
+        {
+            // Explicit legacy deletion keeps rollback witnesses until
+            // every snapshot-protected payload has disappeared.
+        } else {
+            return Err(corrupt());
+        }
+    }
+    drop(entries);
+    if (has_legacy_reservation && has_user_entries) || (!parts.is_empty() && !has_committed_marker) {
+        return Err(corrupt());
+    }
+    for files in [parts, markers] {
+        for entry in files {
+            #[cfg(any(test, feature = "test-util"))]
+            os::prepared_publication_test_hooks::run(
+                os::prepared_publication_test_hooks::Stage::Remove,
+                &data_path.join(OsStr::from_bytes(entry.as_bytes())),
+            );
+            match unlinkat(&dir_fd, entry.as_c_str(), AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if sync {
+            os::fsync_directory_handle_std(data_path, Some(&dir_fd))?;
+        }
+    }
+    drop(dir_fd);
+    match unlinkat(&object_fd, dir_name, AtFlags::REMOVEDIR).map_err(io::Error::from) {
+        Ok(()) => Ok(()),
         Err(err) if is_benign_object_rmdir_error(&err) => Ok(()),
         Err(err) => Err(err),
     }

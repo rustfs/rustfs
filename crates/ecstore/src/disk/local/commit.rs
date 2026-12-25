@@ -3934,4 +3934,381 @@ mod native_multipart_rollback_tests {
             assert!(entries.is_empty(), "object dir must be empty after V2 reclaim: {entries:?}");
         }
     }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn long_rollback_native_multipart_post_overwrite_retirement_and_orphan_reclaim() {
+        use crate::disk::DeleteOptions;
+        use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, statat, symlinkat, unlinkat};
+        use std::io::Write as _;
+
+        let bucket = "bucket";
+        let make_long_key = |temp_root: &Path, prefix: &str, target_backup_bytes: usize| -> String {
+            let base = temp_root.canonicalize().expect("canonical tempdir").join("0").join(bucket);
+            let template = base.join(Uuid::nil().to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+            let segment = format!("{}/", "é".repeat(48));
+            let key_size = target_backup_bytes - template.as_os_str().len() - 1;
+            let mut key = format!("{prefix}/");
+            let remaining = key_size - key.len();
+            key.push_str(&segment.repeat((remaining - 1) / segment.len()));
+            key.push_str(&"k".repeat(key_size - key.len()));
+            key
+        };
+
+        // Case 1: Valid readable MACOS_PATH_LIMIT native multipart V2 (part.1 == 1016 B,
+        // .mpu-source-retirement == 1032 B > PATH_MAX, integrity sidecar == 1063 B > PATH_MAX,
+        // OLD_DATA_CLEANUP_RECEIPT_FILE == 1047 B > PATH_MAX) overwritten by V3, then retired
+        // via delete_data_dir_with_namespace_owner -> reclaim_data_dir_unleased -> remove_user_data_dir.
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let key = make_long_key(root.path(), "mp-retire", os::MACOS_PATH_LIMIT + 5);
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, &key).await;
+            disk.rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, &key)
+                .await
+                .expect("commit native multipart V2 at MACOS_PATH_LIMIT");
+
+            let object_dir = disk.root.join(bucket).join(&key);
+            let v2_name = v2_data_dir.to_string();
+            let v2_dir = object_dir.join(&v2_name);
+            let integrity_name = format!("part.1.integrity.{}", Uuid::new_v4());
+            let receipt_name = crate::disk::cleanup_runtime::OLD_DATA_CLEANUP_RECEIPT_FILE;
+            assert_eq!(v2_dir.join("part.1").as_os_str().len(), os::MACOS_PATH_LIMIT);
+            assert!(
+                v2_dir
+                    .join(super::super::multipart_source_state::RETIREMENT_ANCHOR)
+                    .as_os_str()
+                    .len()
+                    > libc::PATH_MAX as usize
+            );
+            assert!(v2_dir.join(&integrity_name).as_os_str().len() > libc::PATH_MAX as usize);
+            assert!(v2_dir.join(receipt_name).as_os_str().len() > libc::PATH_MAX as usize);
+
+            // Add >PATH_MAX integrity sidecar and old-data cleanup receipt into V2 data dir.
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                let v2_fd = openat(
+                    &obj_fd,
+                    v2_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open V2 data dir");
+                for (name, bytes) in [(integrity_name.as_str(), &b"idx"[..]), (receipt_name, &b"{}"[..])] {
+                    let mut f = std::fs::File::from(
+                        openat(
+                            &v2_fd,
+                            name,
+                            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::from_raw_mode(0o600),
+                        )
+                        .expect("create >PATH_MAX child in V2 dir"),
+                    );
+                    f.write_all(bytes).expect("write child");
+                }
+            }
+
+            // Overwrite V2 with V3 (inline) so V2 is now retired.
+            let v3_stage = format!("v3-inline-{}", Uuid::new_v4());
+            let mut v3 = super::super::test::test_file_info(&key, Uuid::nil(), None, Some(Bytes::from_static(b"v3-inline")));
+            v3.volume = bucket.to_owned();
+            v3.erasure.data_blocks = 2;
+            v3.erasure.parity_blocks = 2;
+            v3.erasure.distribution = vec![1, 2, 3, 4];
+            v3.erasure.index = 1;
+            let v3_commit = disk
+                .rename_data(RUSTFS_META_TMP_BUCKET, &v3_stage, v3, bucket, &key)
+                .await
+                .expect("overwrite V2 with V3");
+            assert_eq!(v3_commit.old_data_dir, Some(v2_data_dir));
+            let v3_meta = std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("read V3 xl.meta");
+
+            let rel_v2 = format!("{key}/{v2_data_dir}");
+            // Cleanup receipt is not part of a plain orphan dir.
+            assert!(
+                !disk
+                    .is_plain_orphan_data_dir(bucket, &rel_v2)
+                    .await
+                    .expect("is_plain_orphan_data_dir with >PATH_MAX receipt")
+            );
+            // Post-overwrite retirement via delete_data_dir_with_namespace_owner must succeed
+            // without ENAMETOOLONG and leave zero leaked payloads or dirs.
+            let status = disk
+                .delete_data_dir_with_namespace_owner(
+                    bucket,
+                    &rel_v2,
+                    DeleteOptions {
+                        recursive: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("retire >PATH_MAX native multipart V2 data dir");
+            assert_eq!(status, super::super::DataDirDeleteStatus::Deleted);
+            assert!(!v2_dir.exists(), "retired V2 data dir must be completely removed");
+            assert_eq!(std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("V3 xl.meta intact"), v3_meta);
+        }
+
+        // Case 2: >PATH_MAX data dir (<object>/<v2_dd> > PATH_MAX):
+        // - is_plain_orphan_data_dir + orphan_data_dir reclaim succeeds
+        // - symlink entry inside V2 fails closed without deleting payloads or external target
+        // - symlink AT >PATH_MAX data dir itself fails closed with InvalidPath
+        // - opt.old_data_dir reclaim with >PATH_MAX delete-data marker succeeds
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let key = make_long_key(root.path(), "mp-over-max", libc::PATH_MAX as usize + 24);
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, &key).await;
+            disk.rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, &key)
+                .await
+                .expect("commit >PATH_MAX native multipart V2");
+
+            let v3_stage = format!("v3-inline-{}", Uuid::new_v4());
+            let mut v3 = super::super::test::test_file_info(&key, Uuid::nil(), None, Some(Bytes::from_static(b"v3-inline")));
+            v3.volume = bucket.to_owned();
+            v3.erasure.data_blocks = 2;
+            v3.erasure.parity_blocks = 2;
+            v3.erasure.distribution = vec![1, 2, 3, 4];
+            v3.erasure.index = 1;
+            let v3_commit = disk
+                .rename_data(RUSTFS_META_TMP_BUCKET, &v3_stage, v3, bucket, &key)
+                .await
+                .expect("overwrite with V3");
+            let rollback_dir = v3_commit.rollback_data_dir.expect("rollback dir");
+            // Remove V3's overwrite backup so no delete evidence blocks orphan_data_dir reclaim.
+            disk.delete(
+                bucket,
+                &format!("{key}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}"),
+                DeleteOptions::default(),
+            )
+            .await
+            .expect("reclaim overwrite backup");
+
+            let object_dir = disk.root.join(bucket).join(&key);
+            let v2_name = v2_data_dir.to_string();
+            let v2_dir = object_dir.join(&v2_name);
+            assert!(v2_dir.as_os_str().len() > libc::PATH_MAX as usize);
+            let rel_v2 = format!("{key}/{v2_data_dir}");
+            let outside = tempfile::tempdir().expect("outside dir");
+            let outside_file = outside.path().join("external");
+            std::fs::write(&outside_file, b"keep-me").expect("write external");
+
+            // 2a: Symlink entry inside >PATH_MAX V2 data dir must fail closed.
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                let v2_fd = openat(
+                    &obj_fd,
+                    v2_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open >PATH_MAX V2 dir");
+                symlinkat(&outside_file, &v2_fd, "part.2").expect("symlink part.2 inside V2");
+            }
+            assert!(
+                !disk
+                    .is_plain_orphan_data_dir(bucket, &rel_v2)
+                    .await
+                    .expect("is_plain_orphan_data_dir rejects symlink entry")
+            );
+            assert_eq!(
+                disk.delete_data_dir_with_namespace_owner(
+                    bucket,
+                    &rel_v2,
+                    DeleteOptions {
+                        recursive: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect_err("retired reclaim must reject symlink entry in >PATH_MAX V2 dir"),
+                DiskError::ConditionalDeleteConflict
+            );
+            assert_eq!(
+                disk.delete(
+                    bucket,
+                    &rel_v2,
+                    DeleteOptions {
+                        orphan_data_dir: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("orphan reclaim must reject symlink entry in >PATH_MAX V2 dir"),
+                DiskError::FileCorrupt
+            );
+            assert_eq!(std::fs::read(&outside_file).expect("external untouched"), b"keep-me");
+
+            // Remove symlink entry and add an integrity sidecar; now plain orphan reclaim succeeds!
+            let integrity_name = format!("part.1.integrity.{}", Uuid::new_v4());
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                let v2_fd = openat(
+                    &obj_fd,
+                    v2_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open >PATH_MAX V2 dir");
+                assert!(
+                    statat(&v2_fd, "part.1", AtFlags::SYMLINK_NOFOLLOW).is_ok(),
+                    "part.1 must survive rejected reclaim"
+                );
+                unlinkat(&v2_fd, "part.2", AtFlags::empty()).expect("unlink symlink part.2");
+                let mut f = std::fs::File::from(
+                    openat(
+                        &v2_fd,
+                        integrity_name.as_str(),
+                        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::from_raw_mode(0o600),
+                    )
+                    .expect("create integrity sidecar"),
+                );
+                f.write_all(b"idx").expect("write integrity sidecar");
+            }
+            assert!(
+                disk.is_plain_orphan_data_dir(bucket, &rel_v2)
+                    .await
+                    .expect("is_plain_orphan_data_dir on >PATH_MAX V2 dir")
+            );
+            disk.delete(
+                bucket,
+                &rel_v2,
+                DeleteOptions {
+                    orphan_data_dir: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("orphan_data_dir reclaim on >PATH_MAX V2 dir");
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                assert!(statat(&obj_fd, v2_name.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_err());
+            }
+
+            // 2b: Symlink at >PATH_MAX data dir itself fails closed with InvalidPath.
+            let sym_dd = Uuid::new_v4();
+            let sym_rel = format!("{key}/{sym_dd}");
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                symlinkat(outside.path(), &obj_fd, sym_dd.to_string()).expect("symlink data dir");
+            }
+            assert_eq!(
+                disk.is_plain_orphan_data_dir(bucket, &sym_rel)
+                    .await
+                    .expect_err("symlink >PATH_MAX data dir must fail closed"),
+                DiskError::InvalidPath
+            );
+            assert_eq!(
+                disk.delete_data_dir_with_namespace_owner(
+                    bucket,
+                    &sym_rel,
+                    DeleteOptions {
+                        recursive: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect_err("reclaim of symlink >PATH_MAX data dir must fail closed"),
+                DiskError::InvalidPath
+            );
+            assert_eq!(std::fs::read(&outside_file).expect("external untouched"), b"keep-me");
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                unlinkat(&obj_fd, sym_dd.to_string(), AtFlags::empty()).expect("unlink symlink data dir");
+            }
+
+            // 2c: opt.old_data_dir reclaim on >PATH_MAX data dir with delete-data marker succeeds.
+            let old_dd = Uuid::new_v4();
+            let old_tx = Uuid::new_v4();
+            let old_dd_name = old_dd.to_string();
+            let committed_marker = format!("{}{old_tx}", super::super::DELETE_DATA_DIR_MARKER_PREFIX);
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                mkdirat(&obj_fd, old_dd_name.as_str(), Mode::RWXU).expect("mkdir >PATH_MAX old_dd");
+                let dd_fd = openat(
+                    &obj_fd,
+                    old_dd_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open >PATH_MAX old_dd");
+                for (name, bytes) in [
+                    ("part.1", &b"shard"[..]),
+                    (super::super::multipart_source_state::RETIREMENT_ANCHOR, &b"anchor"[..]),
+                    (committed_marker.as_str(), &b""[..]),
+                ] {
+                    let mut f = std::fs::File::from(
+                        openat(
+                            &dd_fd,
+                            name,
+                            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::from_raw_mode(0o600),
+                        )
+                        .expect("create entry in old_dd"),
+                    );
+                    f.write_all(bytes).expect("write entry");
+                }
+            }
+            let status = disk
+                .delete_data_dir_with_namespace_owner(
+                    bucket,
+                    &format!("{key}/{old_dd}"),
+                    DeleteOptions {
+                        recursive: true,
+                        old_data_dir: Some(old_tx),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("old_data_dir reclaim on >PATH_MAX dir");
+            assert_eq!(status, super::super::DataDirDeleteStatus::Deleted);
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                assert!(statat(&obj_fd, old_dd_name.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_err());
+            }
+        }
+    }
 }

@@ -2869,6 +2869,312 @@ async fn long_rollback_delete_discovery_handles_over_path_max_and_rejects_symlin
     assert_eq!(fs::read(&outside_backup).await.expect("external file untouched"), b"external");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn long_rollback_delete_recovery_inspect_settle_and_rollback() {
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, statat, symlinkat, unlinkat};
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("parse endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("open disk");
+    let bucket = "long-recovery";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let base = disk.io_root().join(bucket);
+    let key = long_rollback_key_for_backup_len(&base, "rec", libc::PATH_MAX as usize + 24);
+    let object = base.join(&key);
+    let metadata = object.join(STORAGE_FORMAT_FILE);
+    let version = Uuid::nil();
+
+    // 1. Unreceipted unversioned overwrite leaves a >PATH_MAX backup:
+    //    discover -> inspect -> inspect_bounded -> settle(DiscardLegacy) must succeed
+    //    without ENAMETOOLONG and clear delete transaction evidence.
+    let mut v1 = test_file_info(&key, version, None, Some(Bytes::from_static(b"v1-inline")));
+    v1.set_inline_data();
+    disk.rename_data(RUSTFS_META_TMP_BUCKET, "rec-1", v1.clone(), bucket, &key)
+        .await
+        .expect("initial inline write");
+    let v1_bytes = fs::read(&metadata).await.expect("read v1 metadata");
+
+    let mut v2 = test_file_info(&key, version, None, Some(Bytes::from_static(b"v2-inline")));
+    v2.set_inline_data();
+    v2.mod_time = v1.mod_time.map(|t| t + time::Duration::seconds(2));
+    let committed = disk
+        .rename_data(RUSTFS_META_TMP_BUCKET, "rec-2", v2, bucket, &key)
+        .await
+        .expect("unversioned inline overwrite with >PATH_MAX rollback dir");
+    let rollback = committed.rollback_data_dir.expect("rollback ID");
+    let v2_bytes = fs::read(&metadata).await.expect("read v2 metadata");
+    assert!(object.join(rollback.to_string()).as_os_str().len() > libc::PATH_MAX as usize);
+
+    let discovered = disk
+        .discover_delete_transactions(bucket, Some(&key), None, 16)
+        .await
+        .expect("discover >PATH_MAX overwrite backup");
+    assert_eq!(
+        discovered.transactions,
+        vec![crate::disk::DeleteTransactionId {
+            object: key.clone(),
+            transaction: rollback,
+        }]
+    );
+    let inspected = disk
+        .inspect_delete_transaction(bucket, &key, rollback)
+        .await
+        .expect("inspect >PATH_MAX overwrite backup");
+    let bounded = disk
+        .inspect_delete_transaction_bounded(bucket, &key, rollback, 4096)
+        .await
+        .expect("bounded inspect >PATH_MAX overwrite backup");
+    assert_eq!(inspected.state, crate::disk::DeleteRecoveryState::LegacyAmbiguous);
+    assert!(inspected.commit_data_safe);
+    assert_eq!(inspected.backup_digest, Some(delete_recovery::digest(&v1_bytes)));
+    assert_eq!(bounded.inspection, inspected);
+
+    let settled = disk
+        .settle_delete_transaction(
+            bucket,
+            &key,
+            rollback,
+            inspected.fingerprint,
+            crate::disk::DeleteRecoveryAction::DiscardLegacy,
+        )
+        .await
+        .expect("settle(DiscardLegacy) on >PATH_MAX overwrite backup");
+    assert_eq!(settled.state, crate::disk::DeleteRecoveryState::Absent);
+    assert_eq!(fs::read(&metadata).await.expect("v2 stays live"), v2_bytes);
+    assert!(
+        !disk
+            .has_delete_transaction_evidence(bucket, &key)
+            .await
+            .expect("evidence cleared after DiscardLegacy")
+    );
+
+    // Helper to create a >PATH_MAX NewPrepared delete transaction dir via fd-relative syscalls.
+    let write_prepared_tx = |tx: Uuid, original: &[u8], target: Option<&[u8]>| {
+        let tx_name = tx.to_string();
+        let journal = crate::disk::DeleteRecoveryJournal {
+            protocol_version: crate::disk::DELETE_RECOVERY_PROTOCOL_VERSION,
+            volume: bucket.to_owned(),
+            object: key.clone(),
+            transaction: tx,
+            bucket_incarnation: None,
+            original_digest: Some(delete_recovery::digest(original)),
+            target_digest: target.map(delete_recovery::digest),
+            data_dirs: Vec::new(),
+            deleted_versions: Vec::new(),
+            requests: Vec::new(),
+            original_versions: Vec::new(),
+            predecessors: Vec::new(),
+        };
+        let journal_bytes = serde_json::to_vec(&journal).expect("serialize journal");
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        mkdirat(&obj_fd, tx_name.as_str(), Mode::RWXU).expect("mkdir >PATH_MAX tx dir");
+        let tx_fd = openat(
+            &obj_fd,
+            tx_name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open >PATH_MAX tx dir");
+        for (file_name, bytes) in [
+            (delete_recovery::PREPARED, Some(journal_bytes.as_slice())),
+            (STORAGE_FORMAT_FILE_BACKUP, Some(original)),
+            (delete_recovery::TARGET, target),
+        ] {
+            let Some(bytes) = bytes else { continue };
+            let mut f = std::fs::File::from(
+                openat(
+                    &tx_fd,
+                    file_name,
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create tx file"),
+            );
+            f.write_all(bytes).expect("write tx file");
+        }
+    };
+
+    // 2. Prepared delete transaction in >PATH_MAX rollback dir:
+    //    discover -> inspect -> rollback_prepared_delete restores xl.meta & cleans dir.
+    let rb_tx = Uuid::new_v4();
+    write_prepared_tx(rb_tx, &v2_bytes, None);
+    fs::remove_file(&metadata)
+        .await
+        .expect("simulate deleted xl.meta before rollback");
+
+    let discovered = disk
+        .discover_delete_transactions(bucket, Some(&key), None, 16)
+        .await
+        .expect("discover >PATH_MAX prepared tx");
+    assert_eq!(discovered.transactions.len(), 1);
+    assert_eq!(discovered.transactions[0].transaction, rb_tx);
+
+    let inspected = disk
+        .inspect_delete_transaction(bucket, &key, rb_tx)
+        .await
+        .expect("inspect >PATH_MAX prepared tx");
+    assert_eq!(inspected.state, crate::disk::DeleteRecoveryState::NewPrepared);
+    assert!(inspected.rollback_data_complete);
+
+    assert!(
+        disk.rollback_prepared_delete(bucket, &key, rb_tx, None)
+            .await
+            .expect("rollback_prepared_delete on >PATH_MAX tx"),
+        "prepared delete must be rolled back"
+    );
+    assert_eq!(fs::read(&metadata).await.expect("restored v2 metadata"), v2_bytes);
+    assert!(
+        !disk
+            .has_delete_transaction_evidence(bucket, &key)
+            .await
+            .expect("no evidence after rollback_prepared_delete")
+    );
+
+    // 3. Full settlement lifecycle on >PATH_MAX prepared delete:
+    //    PublishCommit (exercises write_delete_rollback_files + inline inspection) ->
+    //    FinishCommit -> FinalizeCommit -> Absent.
+    let commit_tx = Uuid::new_v4();
+    write_prepared_tx(commit_tx, &v2_bytes, None);
+    let inspected = disk
+        .inspect_delete_transaction(bucket, &key, commit_tx)
+        .await
+        .expect("inspect >PATH_MAX commit tx");
+    assert_eq!(inspected.state, crate::disk::DeleteRecoveryState::NewPrepared);
+    assert!(inspected.commit_data_safe);
+
+    let published = disk
+        .settle_delete_transaction(
+            bucket,
+            &key,
+            commit_tx,
+            inspected.fingerprint,
+            crate::disk::DeleteRecoveryAction::PublishCommit,
+        )
+        .await
+        .expect("PublishCommit on >PATH_MAX tx");
+    assert_eq!(published.state, crate::disk::DeleteRecoveryState::QuorumCommitted);
+
+    let finished = disk
+        .settle_delete_transaction(
+            bucket,
+            &key,
+            commit_tx,
+            published.fingerprint,
+            crate::disk::DeleteRecoveryAction::FinishCommit,
+        )
+        .await
+        .expect("FinishCommit on >PATH_MAX tx");
+    assert_eq!(finished.state, crate::disk::DeleteRecoveryState::CommitFinished);
+    assert!(!metadata.exists(), "FinishCommit must delete xl.meta");
+
+    let finalized = disk
+        .settle_delete_transaction(
+            bucket,
+            &key,
+            commit_tx,
+            finished.fingerprint,
+            crate::disk::DeleteRecoveryAction::FinalizeCommit,
+        )
+        .await
+        .expect("FinalizeCommit on >PATH_MAX tx");
+    assert_eq!(finalized.state, crate::disk::DeleteRecoveryState::Absent);
+    assert!(
+        !disk
+            .has_delete_transaction_evidence(bucket, &key)
+            .await
+            .expect("no evidence after FinalizeCommit")
+    );
+
+    // 4. Symlinks at >PATH_MAX rollback dir or proof files fail closed during inspect & rollback.
+    let outside = tempfile::tempdir().expect("outside dir");
+    let outside_file = outside.path().join("outside");
+    fs::write(&outside_file, b"external").await.expect("write outside");
+    fs::create_dir_all(&object).await.expect("recreate object dir");
+
+    let symlink_dir_tx = Uuid::new_v4();
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        symlinkat(outside.path(), &obj_fd, symlink_dir_tx.to_string()).expect("symlink rollback dir");
+    }
+    assert_eq!(
+        disk.inspect_delete_transaction(bucket, &key, symlink_dir_tx)
+            .await
+            .expect_err("symlink >PATH_MAX rollback dir must fail inspection"),
+        DiskError::InvalidPath
+    );
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        unlinkat(&obj_fd, symlink_dir_tx.to_string(), AtFlags::empty()).expect("unlink symlink dir");
+    }
+
+    let symlink_prepared_tx = Uuid::new_v4();
+    let symlink_prepared_name = symlink_prepared_tx.to_string();
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        mkdirat(&obj_fd, symlink_prepared_name.as_str(), Mode::RWXU).expect("mkdir tx dir");
+        let tx_fd = openat(
+            &obj_fd,
+            symlink_prepared_name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open tx dir");
+        symlinkat(&outside_file, &tx_fd, delete_recovery::PREPARED).expect("symlink delete-prepared");
+    }
+    assert_eq!(
+        disk.inspect_delete_transaction(bucket, &key, symlink_prepared_tx)
+            .await
+            .expect_err("symlink delete-prepared must fail closed"),
+        DiskError::FileCorrupt
+    );
+    assert_eq!(
+        disk.rollback_prepared_delete(bucket, &key, symlink_prepared_tx, None)
+            .await
+            .expect_err("rollback_prepared_delete must reject symlink delete-prepared"),
+        DiskError::InvalidPath
+    );
+    {
+        let obj_fd = open(
+            &object,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open object dir");
+        let tx_fd = openat(
+            &obj_fd,
+            symlink_prepared_name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open tx dir");
+        assert!(statat(&tx_fd, delete_recovery::PREPARED, AtFlags::SYMLINK_NOFOLLOW).is_ok());
+    }
+    assert_eq!(fs::read(&outside_file).await.expect("outside file untouched"), b"external");
+}
+
 #[test]
 fn local_inline_rollback_backup_falls_back_when_hardlink_fails() {
     let dir = tempfile::tempdir().expect("temp dir should be created");
