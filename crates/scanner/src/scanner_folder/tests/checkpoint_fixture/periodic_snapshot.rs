@@ -223,8 +223,21 @@ async fn periodic_mixed_tail_requires_terminal_persistence_before_fresh_certific
     let epoch = crate::ScannerConfigObjectDelete::scanner_data_usage_movement_generation(store.as_ref())
         .await
         .expect("physical cache owner epoch");
-    let (periodic, identity, scanner, guard) = nested_periodic_snapshot(false, (0, 0)).await;
+    let (mut periodic, identity, scanner, guard) = nested_periodic_snapshot(false, (0, 0)).await;
     assert!(periodic.has_scan_position(), "real periodic snapshot retains traversal position");
+    // The physical cache owner admits only saves for the live generation of the bucket.
+    backend
+        .make_bucket("bucket", &MakeBucketOptions::default())
+        .await
+        .expect("bucket that owns the cache");
+    let identity = crate::DataUsageScanIdentity {
+        bucket_incarnation: store
+            .bucket_incarnation_id_from_disk("bucket")
+            .await
+            .expect("live bucket generation"),
+        ..identity
+    };
+    periodic.info.scan_identity = Some(identity);
     let initial = DataUsageCache::default()
         .load_with_revisions(store.clone(), CACHE_NAME)
         .await

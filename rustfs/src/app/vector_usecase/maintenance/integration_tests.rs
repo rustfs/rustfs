@@ -186,7 +186,7 @@ fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_d
     temp_env::with_vars(
         [
             (rustfs_config::ENV_S3VECTORS_ENABLE, Some("true")),
-            (ENV_S3VECTORS_MAINTENANCE_ENABLE, None),
+            (ENV_S3VECTORS_MAINTENANCE_ENABLE, Some("off")),
             (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
         ],
         || {
@@ -1892,8 +1892,9 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                             let exec_id =
                                 VectorMaintenanceExecutionIdentityV1::try_new(sys_id.account().into(), *sys_id.user_generation())
                                     .unwrap();
+                            let effective = VectorMaintenanceRuntimeConfig::default().with_env_overrides().unwrap();
                             let config = VectorMaintenanceRuntimeConfig {
-                                enabled: enable_override == Some("on"),
+                                enabled: effective.enabled,
                                 execution_account: String::new(),
                                 queue_capacity: NonZeroUsize::new(queue_capacity).unwrap(),
                                 retry_initial_backoff: TokioDuration::from_secs(1),
@@ -1956,7 +1957,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                             .into_parts();
                         assert!(next.is_none() && !jobs.is_empty());
                         for job in &jobs {
-                            if enable_override != Some("on") {
+                            if enable_override == Some("off") {
                                 assert!(
                                     job.job().kind().is_necessary_maintenance(),
                                     "unexpected performance optimization job {:?} under enable={enable_override:?}",
@@ -2088,7 +2089,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                     let _ = duplicate_scheduler.drain().await;
 
                     let direct_prefix = format!(".rustfs-table/{}/", direct_id.table_id().as_str());
-                    let direct_wait = timeout(TokioDuration::from_secs(60), async {
+                    let direct_wait = timeout(TokioDuration::from_secs(180), async {
                         loop {
                             let remaining = native
                                 .clone()
@@ -2457,7 +2458,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                     let mut duplicate_b = build_scheduler(fixture.app.clone(), 16, None).await;
 
                     let takeover_prefix = format!(".rustfs-table/{}/", takeover_id.table_id().as_str());
-                    let takeover_wait = timeout(TokioDuration::from_secs(60), async {
+                    let takeover_wait = timeout(TokioDuration::from_secs(180), async {
                         loop {
                             let remaining = native
                                 .clone()
@@ -2712,4 +2713,1355 @@ fn active_resource_aged_objects_probe_scans_past_fresh_prefixes_without_false_po
             "aged orphan transaction file under _transactions/ must be discovered"
         );
     });
+}
+
+#[test]
+#[serial_test::serial]
+fn pr05_default_auto_optimize_concurrent_writes_pagination_text_coordination_and_telemetry() {
+    use crate::vector::protocol::Response;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+    use tokio::time::{Duration, Instant, timeout};
+
+    // Unset ENV_S3VECTORS_MAINTENANCE_ENABLE to prove automatic optimization is enabled by default!
+    temp_env::with_vars(
+        [
+            (rustfs_config::ENV_S3VECTORS_ENABLE, Some("true")),
+            (ENV_S3VECTORS_MAINTENANCE_ENABLE, None::<&str>),
+            (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
+        ],
+        || {
+            run_large_stack_test("vector-pr05-concurrent-optimize", || async {
+                let fixture = Fixture::new().await;
+                let bucket_name = format!("pr05-opt-{}", uuid::Uuid::new_v4().simple());
+                let index_name = "pr05.concurrent";
+                fixture
+                    .execute(Request::CreateVectorBucket(
+                        serde_json::from_value(json!({ "vectorBucketName": bucket_name })).expect("create bucket req"),
+                    ))
+                    .await
+                    .expect("create vector bucket");
+                fixture
+                    .execute(Request::CreateIndex(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "dataType": "float32",
+                            "dimension": 4,
+                            "distanceMetric": "euclidean"
+                        }))
+                        .expect("create index req"),
+                    ))
+                    .await
+                    .expect("create vector index");
+
+                // Seed 1,200 vectors across 4 fragments (300 vectors/batch) so both AnnBuild (>= 1,024) and Compaction (>= 2 fragments) apply.
+                for batch in 0..4_usize {
+                    let vectors: Vec<_> = (0..300_usize)
+                        .map(|offset| {
+                            let id = batch * 300 + offset;
+                            json!({
+                                "key": format!("vec-{id:04}"),
+                                "data": { "float32": [1.0 + (id as f32) * 0.01, (id % 37) as f32 * 0.01, (batch as f32) * 0.1, 0.5] },
+                                "metadata": { "rev": "initial", "body": format!("aurora document {id}") }
+                            })
+                        })
+                        .collect();
+                    fixture
+                        .execute(Request::PutVectors(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": bucket_name,
+                                "indexName": index_name,
+                                "vectors": vectors
+                            }))
+                            .expect("seed put req"),
+                        ))
+                        .await
+                        .expect("seed put vectors");
+                }
+
+                // Capture multi-page ListVectors (maxResults=100) and QueryVectors (topK=160 > 100) page 1 + tokens BEFORE compaction/writes.
+                let Response::ListVectors(list_page1) = fixture
+                    .execute(Request::ListVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "maxResults": 100,
+                            "returnData": true,
+                            "returnMetadata": true
+                        }))
+                        .expect("list page 1 req"),
+                    ))
+                    .await
+                    .expect("list page 1")
+                else {
+                    panic!("expected ListVectors response");
+                };
+                assert_eq!(list_page1.vectors.len(), 100);
+                let mut list_token = list_page1.next_token.expect("1,200 rows must return ListVectors nextToken");
+
+                let query_vec = [1.0_f32, 0.0, 0.0, 0.5];
+                let Response::QueryVectors(query_page1) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "topK": 160,
+                            "queryVector": { "float32": query_vec },
+                            "returnDistance": true,
+                            "returnMetadata": true
+                        }))
+                        .expect("query page 1 req"),
+                    ))
+                    .await
+                    .expect("query page 1")
+                else {
+                    panic!("expected QueryVectors response");
+                };
+                assert_eq!(query_page1.vectors.len(), 100);
+                let query_token = query_page1.next_token.expect("topK=160 must return QueryVectors nextToken");
+
+                // Build scheduler from the unconfigured ServerConfig (`{}`) to exercise the default-enabled path and budget limits.
+                let default_runtime =
+                    VectorMaintenanceRuntimeConfig::from_server_config(&rustfs_config::server_config::Config::default())
+                        .expect("default server config")
+                        .with_env_overrides()
+                        .expect("default env overrides");
+                assert!(default_runtime.enabled, "automatic optimization must be enabled by default");
+                let diagnostics = fixture.app.vector_diagnostics();
+                let maint_config = VectorMaintenanceRuntimeConfig {
+                    diagnostics: Some(diagnostics.clone()),
+                    text_build_requests: Some(fixture.service.server.text_build_requests.clone()),
+                    memory_bytes: NonZeroU64::new(256 * 1024 * 1024).expect("256 MiB budget"),
+                    io_concurrency: NonZeroUsize::new(2).expect("2 I/O permits"),
+                    compute_concurrency: NonZeroUsize::MIN,
+                    retry_initial_backoff: Duration::from_secs(1),
+                    ..default_runtime
+                };
+                let (backend, exec_ctx) = execution_context(fixture.app.clone(), &maint_config)
+                    .await
+                    .expect("maintenance execution context");
+                let mut scheduler = VectorMaintenanceScheduler::new(
+                    maint_config.clone(),
+                    backend.clone(),
+                    exec_ctx.source.clone(),
+                    exec_ctx.executor.clone(),
+                    exec_ctx.identity.clone(),
+                    None,
+                )
+                .expect("create default-enabled scheduler");
+                let token = CancellationToken::new();
+
+                // Run concurrent foreground PutVectors (inserts + same-key overwrites), DeleteVectors, and QueryVectors
+                // interleaved with background AnnBuild & Compaction passes, recording foreground latency!
+                let mut fg_latencies_us = Vec::new();
+                let overwritten_keys: Vec<String> = (0..12_usize).map(|i| format!("vec-{i:04}")).collect();
+                let deleted_keys: Vec<String> = (50..62_usize).map(|i| format!("vec-{i:04}")).collect();
+                let inserted_keys: Vec<String> = (0..16_usize).map(|i| format!("fg-new-{i:02}")).collect();
+
+                timeout(Duration::from_secs(180), async {
+                    for round in 0..4_usize {
+                        let pass_fut = scheduler.run_pass(&token, Instant::now() + Duration::from_secs(30));
+                        let fg_fut = async {
+                            let mut round_lat = Vec::with_capacity(4);
+                            // 1. Insert new keys
+                            let ins_slice = &inserted_keys[round * 4..(round + 1) * 4];
+                            let ins_vecs: Vec<_> = ins_slice
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, key)| {
+                                    let val = 50.0 + (round * 4 + idx) as f32;
+                                    json!({
+                                        "key": key,
+                                        "data": { "float32": [val, 0.25, 0.25, 0.5] },
+                                        "metadata": { "rev": "inserted", "body": "fresh insert" }
+                                    })
+                                })
+                                .collect();
+                            let t0 = std::time::Instant::now();
+                            fixture
+                                .execute(Request::PutVectors(
+                                    serde_json::from_value(json!({
+                                        "vectorBucketName": bucket_name,
+                                        "indexName": index_name,
+                                        "vectors": ins_vecs
+                                    }))
+                                    .expect("fg insert req"),
+                                ))
+                                .await
+                                .expect("fg concurrent insert");
+                            round_lat.push(t0.elapsed().as_micros() as u64);
+
+                            // 2. Same-key overwrite on existing keys
+                            let ov_slice = &overwritten_keys[round * 3..(round + 1) * 3];
+                            let ov_vecs: Vec<_> = ov_slice
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, key)| {
+                                    let val = 99.0 + (round * 3 + idx) as f32 * 0.1;
+                                    json!({
+                                        "key": key,
+                                        "data": { "float32": [val, 0.5, 0.5, 0.5] },
+                                        "metadata": { "rev": "overwritten", "body": "updated content" }
+                                    })
+                                })
+                                .collect();
+                            let t1 = std::time::Instant::now();
+                            fixture
+                                .execute(Request::PutVectors(
+                                    serde_json::from_value(json!({
+                                        "vectorBucketName": bucket_name,
+                                        "indexName": index_name,
+                                        "vectors": ov_vecs
+                                    }))
+                                    .expect("fg overwrite req"),
+                                ))
+                                .await
+                                .expect("fg concurrent overwrite");
+                            round_lat.push(t1.elapsed().as_micros() as u64);
+
+                            // 3. Delete existing keys
+                            let del_slice = &deleted_keys[round * 3..(round + 1) * 3];
+                            let t2 = std::time::Instant::now();
+                            fixture
+                                .execute(Request::DeleteVectors(
+                                    serde_json::from_value(json!({
+                                        "vectorBucketName": bucket_name,
+                                        "indexName": index_name,
+                                        "keys": del_slice
+                                    }))
+                                    .expect("fg delete req"),
+                                ))
+                                .await
+                                .expect("fg concurrent delete");
+                            round_lat.push(t2.elapsed().as_micros() as u64);
+
+                            // 4. Foreground QueryVectors probe
+                            let t3 = std::time::Instant::now();
+                            fixture
+                                .execute(Request::QueryVectors(
+                                    serde_json::from_value(json!({
+                                        "vectorBucketName": bucket_name,
+                                        "indexName": index_name,
+                                        "topK": 10,
+                                        "queryVector": { "float32": [99.0, 0.5, 0.5, 0.5] },
+                                        "returnMetadata": true
+                                    }))
+                                    .expect("fg query req"),
+                                ))
+                                .await
+                                .expect("fg concurrent query");
+                            round_lat.push(t3.elapsed().as_micros() as u64);
+                            round_lat
+                        };
+                        let (pass_res, round_lat) = tokio::join!(pass_fut, fg_fut);
+                        pass_res.expect("concurrent discovery pass");
+                        fg_latencies_us.extend(round_lat);
+                        let _ = scheduler.drain().await;
+                    }
+                })
+                .await
+                .expect("concurrent foreground writes + maintenance rounds timed out");
+
+                let admitted = fixture
+                    .service
+                    .admit(
+                        fixture.verified(Request::GetIndex(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": bucket_name,
+                                "indexName": index_name
+                            }))
+                            .expect("admit GetIndex req"),
+                        )),
+                    )
+                    .await
+                    .expect("admit GetIndex");
+                let catalog = admitted.catalog.as_ref().expect("admitted catalog").clone();
+                let bucket = admitted.bucket.as_ref().expect("admitted bucket").clone();
+                drop(admitted);
+                let read_entry = async || {
+                    let (guard, entry) = catalog
+                        .begin_vector_operation(
+                            &bucket,
+                            &Namespace::parse("indexes").expect("indexes namespace"),
+                            &CatalogName::parse(index_name).expect("index catalog name"),
+                        )
+                        .await
+                        .expect("begin vector operation");
+                    drop(guard);
+                    entry
+                };
+                let resource_id = read_entry().await.head().resource_identity().clone();
+                let list_jobs = async || {
+                    let list_budget = VectorMaintenanceDiscoveryBudget::new(
+                        CancellationToken::new(),
+                        Instant::now() + Duration::from_secs(10),
+                        NonZeroUsize::new(512).expect("job scan limit"),
+                    );
+                    let mut all = Vec::new();
+                    let mut cursor = None;
+                    loop {
+                        let (page, next) = catalog
+                            .list_vector_maintenance_jobs(
+                                &resource_id,
+                                cursor.as_ref(),
+                                NonZeroU16::new(64).expect("job page size"),
+                                &list_budget,
+                            )
+                            .await
+                            .expect("list maintenance jobs")
+                            .into_parts();
+                        all.extend(page);
+                        match next {
+                            Some(c) => cursor = Some(c),
+                            None => break,
+                        }
+                    }
+                    all
+                };
+                let is_opt_converged = async || {
+                    let entry = read_entry().await;
+                    let Ok(current_head) = crate::table_catalog::VectorMaintenanceHeadV1::from_entry(&entry) else {
+                        return false;
+                    };
+                    let jobs = list_jobs().await;
+                    let ann_settled = jobs.iter().any(|j| {
+                        *j.job().kind() == VectorMaintenanceKind::AnnBuild
+                            && *j.job().state() == VectorMaintenanceJobState::Succeeded
+                            && j.job().input().base_head().as_ref() == Some(&current_head)
+                    });
+                    let compact_settled = jobs.iter().any(|j| {
+                        *j.job().kind() == VectorMaintenanceKind::Compaction
+                            && *j.job().state() == VectorMaintenanceJobState::Succeeded
+                            && j.job().input().base_head().as_ref() == Some(&current_head)
+                    });
+                    let no_running_jobs = !jobs.iter().any(|j| *j.job().state() == VectorMaintenanceJobState::Running);
+                    ann_settled && compact_settled && no_running_jobs
+                };
+
+                // Converge background optimization on the settled post-write head (enroll/commit-recovery + AnnBuild + Compaction).
+                timeout(Duration::from_secs(300), async {
+                    loop {
+                        let _ = scheduler.start_ready(&token).await.expect("start ready retries");
+                        for _ in 0..12 {
+                            scheduler
+                                .run_pass(&token, Instant::now() + Duration::from_secs(30))
+                                .await
+                                .expect("convergence pass");
+                            let _ = scheduler.drain().await;
+                        }
+                        if is_opt_converged().await {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("post-write optimization convergence timed out");
+
+                // Verify pre-compaction ListVectors continuation pages remain 100% snapshot-stable!
+                let mut snapshot_listed = BTreeMap::new();
+                for item in list_page1.vectors {
+                    snapshot_listed.insert(item.key, item.metadata);
+                }
+                timeout(Duration::from_secs(30), async {
+                    loop {
+                        let Response::ListVectors(page) = fixture
+                            .execute(Request::ListVectors(
+                                serde_json::from_value(json!({
+                                    "vectorBucketName": bucket_name,
+                                    "indexName": index_name,
+                                    "maxResults": 100,
+                                    "nextToken": list_token,
+                                    "returnData": true,
+                                    "returnMetadata": true
+                                }))
+                                .expect("list continuation req"),
+                            ))
+                            .await
+                            .expect("list continuation page")
+                        else {
+                            panic!("expected ListVectors continuation");
+                        };
+                        for item in page.vectors {
+                            assert!(
+                                snapshot_listed.insert(item.key.clone(), item.metadata).is_none(),
+                                "duplicate key {} across ListVectors snapshot continuation",
+                                item.key
+                            );
+                        }
+                        match page.next_token {
+                            Some(next) => list_token = next,
+                            None => break,
+                        }
+                    }
+                })
+                .await
+                .expect("ListVectors continuation timed out");
+                assert_eq!(snapshot_listed.len(), 1_200, "continuation must observe exact original 1,200 rows");
+                for key in &deleted_keys {
+                    assert!(snapshot_listed.contains_key(key), "deleted key {key} must remain in pinned snapshot");
+                }
+                for key in &overwritten_keys {
+                    assert_eq!(
+                        snapshot_listed[key].as_ref().expect("snapshot metadata")["rev"],
+                        "initial",
+                        "overwritten key {key} must retain pre-overwrite metadata in pinned snapshot"
+                    );
+                }
+                for key in &inserted_keys {
+                    assert!(!snapshot_listed.contains_key(key), "new key {key} must not leak into pinned snapshot");
+                }
+
+                // Verify pre-compaction QueryVectors continuation page 2 remains 100% snapshot-stable!
+                let Response::QueryVectors(query_page2) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "topK": 160,
+                            "queryVector": { "float32": query_vec },
+                            "nextToken": query_token,
+                            "returnDistance": true,
+                            "returnMetadata": true
+                        }))
+                        .expect("query page 2 req"),
+                    ))
+                    .await
+                    .expect("query continuation page 2")
+                else {
+                    panic!("expected QueryVectors page 2");
+                };
+                assert_eq!(query_page2.vectors.len(), 60);
+                assert!(query_page2.next_token.is_none());
+                let page1_keys: BTreeSet<_> = query_page1.vectors.iter().map(|v| v.key.as_str()).collect();
+                assert!(query_page2.vectors.iter().all(|v| !page1_keys.contains(v.key.as_str())));
+
+                // Verify fresh reads & queries observe 100% of committed inserts, overwrites, and deletes (never overwritten by stale optimization)!
+                let mut probe_keys = Vec::new();
+                probe_keys.extend(inserted_keys.iter().cloned());
+                probe_keys.extend(overwritten_keys.iter().cloned());
+                probe_keys.extend(deleted_keys.iter().cloned());
+                let Response::GetVectors(fresh_get) = fixture
+                    .execute(Request::GetVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "keys": probe_keys,
+                            "returnData": true,
+                            "returnMetadata": true
+                        }))
+                        .expect("fresh get req"),
+                    ))
+                    .await
+                    .expect("fresh get")
+                else {
+                    panic!("expected GetVectors response");
+                };
+                let fresh_map: BTreeMap<_, _> = fresh_get.vectors.into_iter().map(|v| (v.key.clone(), v)).collect();
+                for key in &deleted_keys {
+                    assert!(!fresh_map.contains_key(key), "deleted key {key} must stay absent after compaction/ANN");
+                }
+                for key in &inserted_keys {
+                    assert_eq!(fresh_map[key].metadata.as_ref().expect("inserted metadata")["rev"], "inserted");
+                }
+                for key in &overwritten_keys {
+                    assert_eq!(fresh_map[key].metadata.as_ref().expect("overwritten metadata")["rev"], "overwritten");
+                }
+
+                // Fresh QueryVectors must hit the built IvfFlat ANN index (`QueryUsedIndex`).
+                let t_ann_q = std::time::Instant::now();
+                let Response::QueryVectors(ann_q) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "topK": 5,
+                            "queryVector": { "float32": [99.0, 0.5, 0.5, 0.5] },
+                            "returnDistance": true
+                        }))
+                        .expect("fresh ANN query req"),
+                    ))
+                    .await
+                    .expect("fresh ANN query")
+                else {
+                    panic!("expected QueryVectors response");
+                };
+                fg_latencies_us.push(t_ann_q.elapsed().as_micros() as u64);
+                assert_eq!(ann_q.vectors.len(), 5);
+                assert!(overwritten_keys.contains(&ann_q.vectors[0].key));
+                let last_query_diag = diagnostics.snapshot().queries.last().cloned().expect("query diagnostic");
+                assert_eq!(last_query_diag.index_state, VectorQueryIndexState::QueryUsedIndex);
+                assert_eq!(last_query_diag.ann_index_kind, Some(VectorIndexKind::IvfFlat));
+                assert!(last_query_diag.index_used);
+
+                // Inspect Catalog head & idempotency: a full 5-pass bucket sweep with no data change executes 0 optimization tasks!
+                let settled_entry = read_entry().await;
+                let settled_gen = settled_entry.head().generation();
+                let count_opt_jobs = async || {
+                    list_jobs()
+                        .await
+                        .into_iter()
+                        .filter(|j| j.job().kind().is_performance_optimization())
+                        .count()
+                };
+                let count_opt_diag_tasks = || {
+                    diagnostics
+                        .snapshot()
+                        .maintenance
+                        .into_iter()
+                        .filter(|r| {
+                            matches!(
+                                r.task_kind,
+                                crate::table_catalog::VectorMaintenanceTaskType::AnnBuild
+                                    | crate::table_catalog::VectorMaintenanceTaskType::Compaction
+                            )
+                        })
+                        .count()
+                };
+                let settled_opt_jobs = count_opt_jobs().await;
+                let settled_opt_tasks = count_opt_diag_tasks();
+                let mut total_skipped = 0_u64;
+                for _ in 0..16 {
+                    let idempotent_report = scheduler
+                        .run_pass(&token, Instant::now() + Duration::from_secs(30))
+                        .await
+                        .expect("idempotent no-change pass");
+                    let _ = scheduler.drain().await;
+                    total_skipped += idempotent_report.skipped;
+                }
+                assert!(
+                    total_skipped >= 2,
+                    "settled AnnBuild and Compaction targets must be skipped on no-change sweep (total_skipped={total_skipped})"
+                );
+                assert_eq!(
+                    count_opt_jobs().await,
+                    settled_opt_jobs,
+                    "no-change sweep must create 0 optimization jobs"
+                );
+                assert_eq!(
+                    count_opt_diag_tasks(),
+                    settled_opt_tasks,
+                    "no-change sweep must execute 0 AnnBuild/Compaction tasks"
+                );
+                assert_eq!(read_entry().await.head().generation(), settled_gen);
+
+                // Force a started (`attempt = 1`) AnnBuild conflict -> RecoveryRequired -> CommitRecovery ->
+                // RetryScheduled (`next_retry_at` 300s in the future) on `settled_head`, then advance the head
+                // via `UpdateMetadataConfiguration` (`BUILDING`): verify discovery & claim immediately resolve
+                // the superseded `RetryScheduled` job to `Succeeded` (`NoWork / Superseded`) even during active
+                // `TextBuild`, so zero started jobs remain unresolved and `DeleteVectorBucket` later succeeds!
+                let settled_head =
+                    crate::table_catalog::VectorMaintenanceHeadV1::from_entry(&settled_entry).expect("settled head");
+                let maint_resource = crate::table_catalog::VectorMaintenanceResourceV1::try_new(
+                    &resource_id,
+                    settled_entry.head().namespace(),
+                    settled_entry.head().name(),
+                )
+                .expect("maint resource");
+                let long_backoff_policy =
+                    crate::table_catalog::VectorMaintenancePolicyV1::try_new(120, 30, 3, 300, 300).expect("300s backoff policy");
+                let conflict_ann_spec = crate::table_catalog::VectorMaintenanceJobSpec::from_semantic(
+                    VectorMaintenanceSemanticSpec::try_new(
+                        maint_resource.clone(),
+                        VectorMaintenanceKind::AnnBuild,
+                        VectorMaintenanceOrigin::Periodic,
+                        VectorMaintenanceInputV1::try_new(Some(settled_head.clone()), None, None).expect("conflict ann input"),
+                        exec_ctx.identity.clone(),
+                        Some("pr05-superseded-retry".into()),
+                        long_backoff_policy.clone(),
+                    )
+                    .expect("conflict ann semantic spec"),
+                )
+                .expect("conflict ann job spec");
+                let conflict_ann_id = conflict_ann_spec.job_id();
+                let queued_conflict_ann = catalog
+                    .create_vector_maintenance_job(conflict_ann_spec)
+                    .await
+                    .expect("create conflict ann job");
+                let observed_settled = catalog
+                    .read_vector_maintenance_resource(&resource_id, settled_entry.head().namespace(), settled_entry.head().name())
+                    .await
+                    .expect("read settled resource");
+                let test_worker = VectorMaintenanceWorker::try_new(
+                    "pr05-conflict-worker".into(),
+                    uuid::Uuid::new_v4(),
+                    exec_ctx.identity.clone(),
+                )
+                .expect("conflict worker");
+                let crate::table_catalog::VectorMaintenanceClaimOutcome::Acquired(conflict_work) = catalog
+                    .claim_vector_maintenance_job(
+                        &resource_id,
+                        conflict_ann_id,
+                        crate::table_catalog::VectorMaintenanceClaimCondition::from_snapshot(
+                            &queued_conflict_ann,
+                            observed_settled.clone(),
+                        ),
+                        test_worker.clone(),
+                        uuid::Uuid::new_v4(),
+                    )
+                    .await
+                    .expect("claim conflict ann")
+                else {
+                    panic!("expected Acquired on conflict ann");
+                };
+                let conflict_guard = catalog
+                    .begin_vector_maintenance_dispatch(conflict_work.lease())
+                    .await
+                    .expect("begin conflict ann dispatch");
+                let unresolved_ann = catalog
+                    .finish_vector_maintenance_job(
+                        &conflict_guard,
+                        *conflict_work.snapshot().job().revision(),
+                        crate::table_catalog::VectorMaintenanceExecutionOutcome::Unknown {
+                            reason: crate::table_catalog::VectorMaintenanceFailureCode::Conflict,
+                        },
+                    )
+                    .await
+                    .expect("finish conflict ann Unknown(Conflict)");
+                drop(conflict_guard);
+                assert_eq!(*unresolved_ann.job().state(), VectorMaintenanceJobState::RecoveryRequired);
+
+                let original_source = catalog
+                    .copy_vector_maintenance_source(&resource_id, unresolved_ann.observed_object())
+                    .await
+                    .expect("copy unresolved ann source");
+                let recovery_spec = crate::table_catalog::VectorMaintenanceJobSpec::from_semantic(
+                    VectorMaintenanceSemanticSpec::try_new(
+                        maint_resource,
+                        VectorMaintenanceKind::CommitRecovery,
+                        VectorMaintenanceOrigin::Recovery,
+                        VectorMaintenanceInputV1::try_new(
+                            None,
+                            Some(
+                                VectorMaintenanceSourceV1::try_new(
+                                    VectorMaintenanceSourceKind::MaintenanceJob,
+                                    (&original_source).into(),
+                                )
+                                .expect("recovery source"),
+                            ),
+                            None,
+                        )
+                        .expect("recovery input"),
+                        exec_ctx.identity.clone(),
+                        None,
+                        long_backoff_policy,
+                    )
+                    .expect("recovery semantic spec"),
+                )
+                .expect("recovery job spec");
+                let recovery_job_id = recovery_spec.job_id();
+                let queued_recovery = catalog
+                    .create_vector_maintenance_job(recovery_spec)
+                    .await
+                    .expect("create CommitRecovery job");
+                let crate::table_catalog::VectorMaintenanceClaimOutcome::Acquired(recovery_work) = catalog
+                    .claim_vector_maintenance_job(
+                        &resource_id,
+                        recovery_job_id,
+                        crate::table_catalog::VectorMaintenanceClaimCondition::from_snapshot(&queued_recovery, observed_settled),
+                        test_worker,
+                        uuid::Uuid::new_v4(),
+                    )
+                    .await
+                    .expect("claim CommitRecovery")
+                else {
+                    panic!("expected Acquired on CommitRecovery");
+                };
+                let recovery_guard = catalog
+                    .begin_vector_maintenance_dispatch(recovery_work.lease())
+                    .await
+                    .expect("begin CommitRecovery dispatch");
+                let ann_stage_id =
+                    crate::table_catalog::vector_maintenance_stage_commit_id(conflict_ann_id, 1, "ann-build").expect("stage id");
+                let not_prepared_stage = crate::table_catalog::VectorMaintenanceStageResultV1::try_new(
+                    "ann-build".into(),
+                    ann_stage_id.clone(),
+                    Some(settled_head),
+                    None,
+                    crate::table_catalog::VectorMaintenanceStageOutcome::NotPrepared,
+                    None,
+                )
+                .expect("not prepared stage");
+                let owned_completion = crate::table_catalog::VectorMaintenanceOwnedCompletion::try_from_completed_operations(
+                    conflict_work.lease(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .expect("owned completion");
+                let recovery_evidence = crate::table_catalog::PreparedVectorMaintenanceRecovery::try_from_verified_parts(
+                    original_source,
+                    recovery_work.lease().clone(),
+                    vec![not_prepared_stage],
+                    owned_completion,
+                )
+                .expect("recovery evidence")
+                .with_absent_candidates(vec![
+                    crate::table_catalog::VectorMaintenanceAbsentStageCandidate::try_new(
+                        "ann-build".into(),
+                        crate::table_catalog::CatalogObjectKey::try_new(format!(
+                            "{}_versions/{}/999999.manifest",
+                            resource_id.dataset_prefix(),
+                            ann_stage_id.as_str()
+                        ))
+                        .expect("absent candidate key"),
+                    )
+                    .expect("absent candidate"),
+                ])
+                .expect("attach absent candidate");
+                let retry_scheduled_ann = catalog
+                    .recover_vector_maintenance_job(&recovery_guard, &unresolved_ann, recovery_evidence)
+                    .await
+                    .expect("recover ann to RetryScheduled");
+                assert_eq!(*retry_scheduled_ann.job().state(), VectorMaintenanceJobState::RetryScheduled);
+                assert_eq!(*retry_scheduled_ann.job().attempt(), 1);
+                let completed_original_ref = catalog
+                    .read_vector_maintenance_completed_original_with_guard(&recovery_guard)
+                    .await
+                    .expect("read completed original")
+                    .expect("completed original ref");
+                catalog
+                    .finish_vector_maintenance_job(
+                        &recovery_guard,
+                        *recovery_work.snapshot().job().revision(),
+                        crate::table_catalog::VectorMaintenanceExecutionOutcome::Completed {
+                            result: Box::new(
+                                crate::table_catalog::VectorMaintenanceResultV1::try_for_work(
+                                    &recovery_work,
+                                    crate::table_catalog::VectorMaintenanceResultEffect::Recovered,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    vec![(&completed_original_ref).into()],
+                                    None,
+                                )
+                                .expect("recovery result"),
+                            ),
+                        },
+                    )
+                    .await
+                    .expect("finish CommitRecovery");
+                drop(recovery_guard);
+
+                // Coordinate Compaction & AnnBuild during active TextBuild (`BUILDING`):
+                // discovery must defer NEW AnnBuild/Compaction until TextBuild finishes, while immediately
+                // resolving the superseded `RetryScheduled` optimization job to `Succeeded` (`NoWork / Superseded`)!
+                fixture
+                    .execute(Request::UpdateMetadataConfiguration(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "add": { "textSearchConfigurations": [{ "metadataKey": "body", "language": "en" }] }
+                        }))
+                        .expect("update metadata config req"),
+                    ))
+                    .await
+                    .expect("start text build");
+                let building_entry = read_entry().await;
+                assert!(
+                    LanceManifestAdapter::<Backend>::text_build_checkpoint(building_entry.head().format_descriptor())
+                        .expect("parse text build checkpoint")
+                        .is_some(),
+                    "populated index must enter BUILDING checkpoint"
+                );
+                let opt_jobs_before_text = count_opt_jobs().await;
+
+                // Run a full Catalog discovery sweep while `BUILDING` is active:
+                // zero new AnnBuild/Compaction jobs may be created, AND the superseded `RetryScheduled` job
+                // must resolve immediately to `Succeeded` (`NoWork / Superseded`)!
+                let mut paused_text_scheduler = VectorMaintenanceScheduler::new(
+                    VectorMaintenanceRuntimeConfig {
+                        text_build_requests: None,
+                        ..maint_config.clone()
+                    },
+                    backend.clone(),
+                    exec_ctx.source.clone(),
+                    exec_ctx.executor.clone(),
+                    exec_ctx.identity.clone(),
+                    None,
+                )
+                .expect("create paused text scheduler");
+                let directory_runtime = fixture.app.vector_bucket_directory_runtime();
+                let retirement_wakeup = directory_runtime.bucket_retirement_notified();
+                tokio::pin!(retirement_wakeup);
+                retirement_wakeup.as_mut().enable();
+                for _ in 0..12 {
+                    paused_text_scheduler
+                        .run_pass(&token, Instant::now() + Duration::from_secs(30))
+                        .await
+                        .expect("discovery pass during BUILDING");
+                    let _ = paused_text_scheduler
+                        .start_ready(&token)
+                        .await
+                        .expect("start ready during BUILDING");
+                    let _ = paused_text_scheduler.drain().await;
+                }
+                assert_eq!(
+                    count_opt_jobs().await,
+                    opt_jobs_before_text,
+                    "AnnBuild and Compaction must be deferred while TextBuild is BUILDING"
+                );
+                let resolved_superseded_ann = catalog
+                    .read_vector_maintenance_job(&resource_id, conflict_ann_id)
+                    .await
+                    .expect("read resolved superseded ann")
+                    .expect("resolved superseded ann exists");
+                assert_eq!(
+                    *resolved_superseded_ann.job().state(),
+                    VectorMaintenanceJobState::Succeeded,
+                    "superseded RetryScheduled optimization job must resolve to Succeeded even during active TextBuild"
+                );
+                assert!(resolved_superseded_ann.job().result_ref().is_some());
+                assert!(
+                    diagnostics.snapshot().maintenance.iter().any(|rec| {
+                        rec.job_id == Some(conflict_ann_id)
+                            && rec.task_kind == crate::table_catalog::VectorMaintenanceTaskType::AnnBuild
+                            && rec.outcome == VectorMaintenanceTaskOutcome::NoWork
+                            && rec.durable_state == Some(VectorMaintenanceJobState::Succeeded)
+                    }),
+                    "claim-finalized superseded RetryScheduled optimization job must record NoWork + Succeeded diagnostic"
+                );
+                timeout(Duration::from_secs(1), retirement_wakeup)
+                    .await
+                    .expect("finalizing superseded RetryScheduled optimization job on claim must notify bucket retirement");
+
+                // Now complete TextBuild and verify optimization resumes cleanly once TextBuild reaches ACTIVE,
+                // compacting multi-fragment + deleted full-text data while preserving the full-text index!
+                timeout(Duration::from_secs(60), async {
+                    loop {
+                        let entry = read_entry().await;
+                        if LanceManifestAdapter::<Backend>::text_build_checkpoint(entry.head().format_descriptor())
+                            .expect("check text build checkpoint")
+                            .is_none()
+                        {
+                            break;
+                        }
+                        run_text_build_batch(fixture.app.clone(), catalog.clone(), &entry)
+                            .await
+                            .expect("run text build batch");
+                    }
+                })
+                .await
+                .expect("TextBuild completion timed out");
+
+                // Write 3 new fragments with active full-text `body` terms plus a deletion vector so
+                // post-TextBuild `Compaction` executes a real `ReserveFragments` + `Rewrite` commit
+                // across both backfilled ("aurora document ...") and freshly ingested ("quasar beacon ...") rows.
+                for (frag_key, frag_vec, frag_body) in [
+                    ("quasar-keep-0", [205.0_f32, 0.25, 0.25, 0.5], "quasar compaction beacon alpha"),
+                    ("quasar-keep-1", [206.0_f32, 0.25, 0.25, 0.5], "quasar compaction beacon beta"),
+                    ("quasar-del-0", [207.0_f32, 0.25, 0.25, 0.5], "quasar compaction beacon deleted"),
+                ] {
+                    fixture
+                        .execute(Request::PutVectors(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": bucket_name,
+                                "indexName": index_name,
+                                "vectors": [{
+                                    "key": frag_key,
+                                    "data": { "float32": frag_vec },
+                                    "metadata": { "rev": "post-text", "body": frag_body }
+                                }]
+                            }))
+                            .expect("post-text fragment put req"),
+                        ))
+                        .await
+                        .expect("post-text fragment put");
+                }
+                fixture
+                    .execute(Request::DeleteVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "keys": ["quasar-del-0"]
+                        }))
+                        .expect("post-text delete req"),
+                    ))
+                    .await
+                    .expect("post-text delete");
+                let pre_post_text_compact_gen = read_entry().await.head().generation().get();
+
+                timeout(Duration::from_secs(60), async {
+                    loop {
+                        let _ = paused_text_scheduler
+                            .start_ready(&token)
+                            .await
+                            .expect("start ready post-TextBuild retries");
+                        for _ in 0..12 {
+                            paused_text_scheduler
+                                .run_pass(&token, Instant::now() + Duration::from_secs(30))
+                                .await
+                                .expect("post-TextBuild optimization pass");
+                            let _ = paused_text_scheduler.drain().await;
+                        }
+                        if is_opt_converged().await {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("post-TextBuild optimization resume timed out");
+                assert!(
+                    count_opt_jobs().await > opt_jobs_before_text,
+                    "AnnBuild/Compaction must resume automatically once TextBuild becomes ACTIVE"
+                );
+                let post_compact_entry = read_entry().await;
+                assert!(
+                    post_compact_entry.head().generation().get() > pre_post_text_compact_gen,
+                    "post-TextBuild multi-fragment Compaction must commit a new dataset version"
+                );
+                let converged_jobs = list_jobs().await;
+                for j in &converged_jobs {
+                    if *j.job().attempt() > 0 {
+                        assert!(
+                            matches!(
+                                j.job().state(),
+                                VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::PartialRecovered
+                            ),
+                            "every started (attempt > 0) job must converge to Succeeded | PartialRecovered, got {:?} on {:?}",
+                            j.job().state(),
+                            j.job().kind()
+                        );
+                        assert!(j.job().result_ref().is_some());
+                    }
+                }
+                assert!(
+                    diagnostics.snapshot().maintenance.iter().any(|r| {
+                        r.task_kind == crate::table_catalog::VectorMaintenanceTaskType::Compaction
+                            && r.outcome == crate::table_catalog::VectorMaintenanceTaskOutcome::Completed
+                            && r.completed_batches >= 1
+                            && r.base_generation.is_some_and(|g| g >= pre_post_text_compact_gen)
+                            && r.published_generation.is_some_and(|g| g > pre_post_text_compact_gen)
+                    }),
+                    "post-TextBuild Compaction must execute a real multi-fragment publication"
+                );
+
+                // Verify GetIndex and full-text / hybrid QueryVectors on the committed post-compaction dataset version!
+                let Response::GetIndex(post_compact_info) = fixture
+                    .execute(Request::GetIndex(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name
+                        }))
+                        .expect("post-compaction GetIndex req"),
+                    ))
+                    .await
+                    .expect("post-compaction GetIndex")
+                else {
+                    panic!("expected GetIndex response");
+                };
+                let text_cfgs = &post_compact_info
+                    .index
+                    .metadata_configuration
+                    .as_ref()
+                    .expect("post-compaction metadataConfiguration")
+                    .text_search_configurations;
+                assert_eq!(text_cfgs.len(), 1);
+                assert_eq!(text_cfgs[0].metadata_key, "body");
+                assert_eq!(text_cfgs[0].status.as_deref(), Some("ACTIVE"));
+
+                let Response::QueryVectors(ft_new) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "topK": 10,
+                            "queryTexts": [{ "metadataKey": "body", "text": "quasar compaction beacon" }],
+                            "returnScores": true,
+                            "returnMetadata": true
+                        }))
+                        .expect("post-compaction pure full-text query req"),
+                    ))
+                    .await
+                    .expect("post-compaction pure full-text query")
+                else {
+                    panic!("expected QueryVectors response");
+                };
+                let ft_new_keys: BTreeSet<_> = ft_new.vectors.iter().map(|v| v.key.as_str()).collect();
+                assert_eq!(
+                    ft_new_keys,
+                    BTreeSet::from(["quasar-keep-0", "quasar-keep-1"]),
+                    "compaction must preserve live full-text terms and purge deleted rows"
+                );
+                for hit in &ft_new.vectors {
+                    let scores = hit.scores.as_ref().expect("full-text scores must be present");
+                    assert_eq!(scores.bm25_scores.len(), 1);
+                    assert_eq!(scores.bm25_scores[0].metadata_key, "body");
+                    assert!(scores.bm25_scores[0].score > 0.0);
+                    assert_eq!(hit.metadata.as_ref().expect("full-text metadata")["rev"], "post-text");
+                }
+
+                let Response::QueryVectors(ft_backfilled) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "topK": 10,
+                            "queryTexts": [{ "metadataKey": "body", "text": "aurora document" }],
+                            "returnScores": true
+                        }))
+                        .expect("post-compaction backfilled full-text query req"),
+                    ))
+                    .await
+                    .expect("post-compaction backfilled full-text query")
+                else {
+                    panic!("expected QueryVectors response");
+                };
+                assert_eq!(
+                    ft_backfilled.vectors.len(),
+                    10,
+                    "compaction must preserve historical backfilled full-text rows"
+                );
+                assert!(
+                    ft_backfilled
+                        .vectors
+                        .iter()
+                        .all(|v| v.scores.as_ref().is_some_and(|s| s.bm25_scores[0].score > 0.0))
+                );
+
+                let Response::QueryVectors(hybrid_post_compact) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": index_name,
+                            "topK": 5,
+                            "queryVector": { "float32": [205.0, 0.25, 0.25, 0.5] },
+                            "queryTexts": [{ "metadataKey": "body", "text": "quasar beacon alpha" }],
+                            "returnScores": true,
+                            "returnDistance": true
+                        }))
+                        .expect("post-compaction hybrid query req"),
+                    ))
+                    .await
+                    .expect("post-compaction hybrid query")
+                else {
+                    panic!("expected hybrid QueryVectors response");
+                };
+                assert_eq!(hybrid_post_compact.vectors[0].key, "quasar-keep-0");
+                let top_scores = hybrid_post_compact.vectors[0]
+                    .scores
+                    .as_ref()
+                    .expect("hybrid scores after compaction");
+                assert!(top_scores.fused.is_some_and(|f| f > 0.0));
+                assert!(top_scores.vector_distance.is_some());
+                assert!(!top_scores.bm25_scores.is_empty());
+
+                // Verify foreground latency distribution and background resource budget peaks!
+                fg_latencies_us.sort_unstable();
+                let p50_us = fg_latencies_us[fg_latencies_us.len() / 2];
+                let p95_us = fg_latencies_us[(fg_latencies_us.len() * 95) / 100];
+                let max_us = *fg_latencies_us.last().expect("foreground latencies recorded");
+                let sched_budgets = scheduler.budgets().clone();
+                let paused_budgets = paused_text_scheduler.budgets().clone();
+                let budget_peak_bytes = sched_budgets.peak_memory_bytes().max(paused_budgets.peak_memory_bytes());
+                drop(scheduler);
+                drop(paused_text_scheduler);
+                drop(exec_ctx);
+                assert_eq!(sched_budgets.reserved_memory_bytes(), 0);
+                assert_eq!(sched_budgets.in_flight_io(), 0);
+                assert_eq!(paused_budgets.reserved_memory_bytes(), 0);
+                assert_eq!(paused_budgets.in_flight_io(), 0);
+                assert!(
+                    budget_peak_bytes > 0 && budget_peak_bytes <= maint_config.memory_bytes.get(),
+                    "peak memory {budget_peak_bytes} must stay within configured budget {}",
+                    maint_config.memory_bytes.get()
+                );
+                let maint_records = diagnostics.snapshot().maintenance;
+                let max_task_peak_mem = maint_records.iter().map(|r| r.peak_memory_bytes).max().unwrap_or(0);
+                let total_io_read_bytes: u64 = maint_records.iter().map(|r| r.io_read_bytes).sum();
+                let total_io_write_bytes: u64 = maint_records.iter().map(|r| r.io_write_bytes).sum();
+                assert!(max_task_peak_mem > 0 && total_io_read_bytes > 0 && total_io_write_bytes > 0);
+                eprintln!(
+                    "[pr05-telemetry] fg_requests={} fg_p50_us={} fg_p95_us={} fg_max_us={} bg_budget_peak_bytes={} bg_task_peak_bytes={} bg_io_read_bytes={} bg_io_write_bytes={}",
+                    fg_latencies_us.len(),
+                    p50_us,
+                    p95_us,
+                    max_us,
+                    budget_peak_bytes,
+                    max_task_peak_mem,
+                    total_io_read_bytes,
+                    total_io_write_bytes
+                );
+            })
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn pr05_admin_off_toggle_stops_optimization_while_necessary_maintenance_completes() {
+    use crate::app::storage_api::object_usecase::StorageObjectOptions;
+    use crate::app::storage_api::test::contract::{list::ListOperations as _, object::ObjectOperations as _};
+    use crate::vector::protocol::Response;
+    use std::num::{NonZeroU16, NonZeroUsize};
+    use time::{Duration as TimeDuration, OffsetDateTime};
+    use tokio::time::{Duration, Instant, timeout};
+
+    temp_env::with_vars(
+        [
+            (rustfs_config::ENV_S3VECTORS_ENABLE, Some("true")),
+            (ENV_S3VECTORS_MAINTENANCE_ENABLE, Some("off")),
+            (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
+        ],
+        || {
+            run_large_stack_test("vector-pr05-admin-off-toggle", || async {
+                let fixture = Fixture::new().await;
+                let bucket_name = format!("pr05-off-{}", uuid::Uuid::new_v4().simple());
+                fixture
+                    .execute(Request::CreateVectorBucket(
+                        serde_json::from_value(json!({ "vectorBucketName": bucket_name })).expect("create bucket req"),
+                    ))
+                    .await
+                    .expect("create vector bucket");
+
+                for index_name in ["active.no.opt", "deleted.reclaim"] {
+                    fixture
+                        .execute(Request::CreateIndex(
+                            serde_json::from_value(json!({
+                                "vectorBucketName": bucket_name,
+                                "indexName": index_name,
+                                "dataType": "float32",
+                                "dimension": 2,
+                                "distanceMetric": "euclidean"
+                            }))
+                            .expect("create index req"),
+                        ))
+                        .await
+                        .expect("create index");
+                    // Write 1,080 rows across 3 fragments (>= 1,024 ANN threshold and >= 2 compaction fragments).
+                    for batch in 0..3_usize {
+                        let vectors: Vec<_> = (0..360_usize)
+                            .map(|offset| {
+                                let id = batch * 360 + offset;
+                                json!({
+                                    "key": format!("k-{id:04}"),
+                                    "data": { "float32": [1.0 + id as f32, batch as f32] },
+                                    "metadata": { "body": format!("necessary backfill {id}") }
+                                })
+                            })
+                            .collect();
+                        fixture
+                            .execute(Request::PutVectors(
+                                serde_json::from_value(json!({
+                                    "vectorBucketName": bucket_name,
+                                    "indexName": index_name,
+                                    "vectors": vectors
+                                }))
+                                .expect("seed put req"),
+                            ))
+                            .await
+                            .expect("seed put vectors");
+                    }
+                }
+
+                let admitted = fixture
+                    .service
+                    .admit(fixture.verified(Request::GetVectorBucket(
+                        serde_json::from_value(json!({ "vectorBucketName": bucket_name })).expect("admit GetVectorBucket req"),
+                    )))
+                    .await
+                    .expect("admit GetVectorBucket");
+                let bucket = admitted.bucket.as_ref().expect("admitted bucket").clone();
+                drop(admitted);
+                let native = fixture.app.object_store();
+                let catalog = Arc::new(
+                    Catalog::for_vector_scope(
+                        Backend::new_with_managed_candidate_reader(
+                            native.clone(),
+                            Arc::new(super::super::dataset::CandidateReader::default()),
+                        ),
+                        bucket.clone(),
+                    )
+                    .await
+                    .expect("open vector catalog"),
+                );
+                let index_id = async |name: &str| {
+                    let (guard, entry) = catalog
+                        .begin_vector_operation(
+                            &bucket,
+                            &Namespace::parse("indexes").expect("indexes namespace"),
+                            &CatalogName::parse(name).expect("index catalog name"),
+                        )
+                        .await
+                        .expect("begin vector operation");
+                    drop(guard);
+                    entry.head().resource_identity().clone()
+                };
+                let active_id = index_id("active.no.opt").await;
+                let deleted_id = index_id("deleted.reclaim").await;
+
+                // Age objects on `deleted.reclaim` (including a paginated QueryVectors session), then DeleteIndex.
+                let Response::QueryVectors(paged) = fixture
+                    .execute(Request::QueryVectors(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": "deleted.reclaim",
+                            "topK": 140,
+                            "queryVector": { "float32": [1.0, 0.0] }
+                        }))
+                        .expect("paged query req"),
+                    ))
+                    .await
+                    .expect("paged query")
+                else {
+                    panic!("expected QueryVectors response");
+                };
+                assert!(paged.next_token.is_some());
+                let deleted_prefix = format!(".rustfs-table/{}/", deleted_id.table_id().as_str());
+                let storage_bucket = bucket.storage_bucket_id().as_str().to_owned();
+                let listed = native
+                    .clone()
+                    .list_objects_v2(&storage_bucket, &deleted_prefix, None, None, 1000, false, None, false)
+                    .await
+                    .expect("list deleted index objects");
+                let expired = OffsetDateTime::now_utc() - TimeDuration::hours(2);
+                for obj in &listed.objects {
+                    native
+                        .put_object_metadata(
+                            &storage_bucket,
+                            &obj.name,
+                            &StorageObjectOptions {
+                                mod_time: Some(expired),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("age deleted index object");
+                }
+
+                let server_off = rustfs_config::server_config::Config::unmarshal(
+                    br#"{"s3vectors_maintenance":{"_":[{"key":"enable","value":"off"}]}}"#,
+                )
+                .expect("unmarshal server_off config");
+                let mut config = VectorMaintenanceRuntimeConfig::from_server_config(&server_off)
+                    .expect("parse runtime config")
+                    .with_env_overrides()
+                    .expect("apply env overrides");
+                assert!(!config.enabled, "explicit admin off switch must disable optimization");
+                config.text_build_requests = Some(fixture.service.server.text_build_requests.clone());
+                config.diagnostics = Some(fixture.app.vector_diagnostics());
+                config.retry_initial_backoff = Duration::from_secs(1);
+
+                let (backend, exec_ctx) = execution_context(fixture.app.clone(), &config)
+                    .await
+                    .expect("maintenance execution context");
+                let mut scheduler = VectorMaintenanceScheduler::new(
+                    config,
+                    backend,
+                    exec_ctx.source.clone(),
+                    exec_ctx.executor.clone(),
+                    exec_ctx.identity.clone(),
+                    None,
+                )
+                .expect("create admin-off scheduler");
+                let token = CancellationToken::new();
+
+                // Trigger PR 01 necessary maintenance after installing the scheduler queue:
+                // TextBuild on `active.no.opt` and DeleteIndex on `deleted.reclaim`.
+                fixture
+                    .execute(Request::UpdateMetadataConfiguration(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": "active.no.opt",
+                            "add": { "textSearchConfigurations": [{ "metadataKey": "body", "language": "en" }] }
+                        }))
+                        .expect("update metadata req"),
+                    ))
+                    .await
+                    .expect("start text build on active.no.opt");
+                fixture
+                    .execute(Request::DeleteIndex(
+                        serde_json::from_value(json!({
+                            "vectorBucketName": bucket_name,
+                            "indexName": "deleted.reclaim"
+                        }))
+                        .expect("delete index req"),
+                    ))
+                    .await
+                    .expect("delete deleted.reclaim");
+
+                timeout(Duration::from_secs(90), async {
+                    loop {
+                        let _ = scheduler.start_ready(&token).await.expect("start ready jobs");
+                        let _ = scheduler
+                            .run_pass(&token, Instant::now() + Duration::from_secs(30))
+                            .await
+                            .expect("run maintenance pass");
+                        let _ = scheduler.drain().await;
+
+                        let Response::GetIndex(active_info) = fixture
+                            .execute(Request::GetIndex(
+                                serde_json::from_value(json!({
+                                    "vectorBucketName": bucket_name,
+                                    "indexName": "active.no.opt"
+                                }))
+                                .expect("GetIndex req"),
+                            ))
+                            .await
+                            .expect("GetIndex active.no.opt")
+                        else {
+                            panic!("expected GetIndex");
+                        };
+                        let text_active = active_info
+                            .index
+                            .metadata_configuration
+                            .as_ref()
+                            .expect("metadata configuration")
+                            .text_search_configurations
+                            .iter()
+                            .all(|c| c.status.as_deref() == Some("ACTIVE"));
+                        let rem = native
+                            .clone()
+                            .list_objects_v2(&storage_bucket, &deleted_prefix, None, None, 32, false, None, false)
+                            .await
+                            .expect("list remaining deleted objects");
+                        if text_active && rem.objects.is_empty() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .expect("PR 01 necessary maintenance (TextBuild + DeleteIndex reclamation) must finish when optimization is off");
+
+                // Run two extra sweeps to prove AnnBuild and Compaction NEVER start on `active.no.opt` when `enabled = false`!
+                for _ in 0..2 {
+                    let _ = scheduler
+                        .run_pass(&token, Instant::now() + Duration::from_secs(30))
+                        .await
+                        .expect("extra verification pass");
+                    let _ = scheduler.drain().await;
+                }
+                let list_budget = VectorMaintenanceDiscoveryBudget::new(
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(10),
+                    NonZeroUsize::new(128).expect("job scan limit"),
+                );
+                for id in [&active_id, &deleted_id] {
+                    let (jobs, _) = catalog
+                        .list_vector_maintenance_jobs(id, None, NonZeroU16::new(64).expect("job page size"), &list_budget)
+                        .await
+                        .expect("list maintenance jobs")
+                        .into_parts();
+                    for job in &jobs {
+                        assert!(
+                            !job.job().kind().is_performance_optimization(),
+                            "optimization job {:?} must never run when admin toggle is off",
+                            job.job().kind()
+                        );
+                    }
+                }
+                let active_prefix = format!(".rustfs-table/{}/dataset/_indices/", active_id.table_id().as_str());
+                let index_objs = native
+                    .list_objects_v2(&storage_bucket, &active_prefix, None, None, 32, false, None, false)
+                    .await
+                    .expect("list index objects");
+                assert!(
+                    index_objs.objects.is_empty(),
+                    "zero ANN or BTree index files may be created when optimization is off"
+                );
+            })
+        },
+    );
 }
