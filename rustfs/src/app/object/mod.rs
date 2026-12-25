@@ -122,11 +122,11 @@ use super::storage_api::object_usecase::sse::{
 };
 use super::storage_api::object_usecase::storage_class as storageclass;
 use super::storage_api::object_usecase::timeout_wrapper::{GetObjectTimeoutPolicy, RequestTimeoutWrapper};
+use super::storage_api::object_usecase::{CurrentObjectSnapshot, ECStore, OldCurrentSize};
 pub(crate) use super::storage_api::object_usecase::{
     DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER,
     EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
 };
-use super::storage_api::object_usecase::{ECStore, OldCurrentSize};
 use super::storage_api::object_usecase::{
     RFC1123, check_preconditions, check_preconditions_with_etag, parse_object_lock_legal_hold_native,
     parse_object_lock_retention_native, parse_part_number_i32_to_usize, remove_object_lock_metadata_for_copy,
@@ -297,6 +297,11 @@ use crate::app::object_data_cache::{
 #[cfg(test)]
 use crate::app::object_data_cache::{ColdFillRole, ColdFillWaitOutcome, scope_cold_fill_disk_permit_owner_for_test};
 use crate::app::object_traffic_health::ObjectTrafficHealth;
+
+struct RenameSource {
+    bucket_incarnation: Uuid,
+    snapshot: Arc<CurrentObjectSnapshot>,
+}
 
 #[derive(Clone, Default)]
 pub struct DefaultObjectUsecase {

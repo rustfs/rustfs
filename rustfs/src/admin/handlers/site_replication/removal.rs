@@ -106,7 +106,7 @@ impl Operation for SiteRemovalV2Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
         reject_site_replicator_on_public_admin(&cred)?;
-        let endpoint = site_replication_local_endpoint(req.uri(), req.headers());
+        let endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let input: SRRemoveV2Req = read_site_replication_json(req, "", false).await?;
         if input.mode == "dry-run" && input.preflight_token.is_some() {
             return Err(s3_error!(InvalidRequest, "dry-run does not accept preflightToken"));

@@ -26,6 +26,12 @@ initiation is in flight. Before completion, received parts do not replace an exi
 A lost or failed completion response may have an ambiguous outcome; clients
 should verify the destination before retrying.
 
+## Rename
+
+`RNFR`/`RNTO` copies an individual object to the destination and then deletes the source. The rename requires `s3:GetObject` on the source, `s3:PutObject` on the destination, and `s3:DeleteObject` on the source; all three are authorized before the copy starts. Directory renames and sources larger than the 5 GiB single-`CopyObject` limit are refused.
+
+The copy and delete are separate commits. RustFS checks the source bucket and object generation under the delete lock. If a concurrent writer replaces the source, cleanup fails and the new source survives, even when the content has the same ETag. A failed or interrupted rename can leave both objects present. Backends without guarded deletion cannot perform this rename.
+
 ## Authorization
 
 FTP and FTPS operations use RustFS's S3 IAM and bucket-policy evaluator. An

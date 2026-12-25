@@ -67,6 +67,21 @@ pub const FORMAT_CONFIG_FILE: &str = "format.json";
 pub(crate) const FORMAT_BOOTSTRAP_FILE: &str = "format.json.bootstrap";
 pub(crate) const FORMAT_BOOTSTRAP_DONE_FILE: &str = "format.json.bootstrap.done";
 
+/// Accept only a bucket name for deletion. Only DeletePaths can also target
+/// the exact multipart staging volume. Validate before filesystem normalization.
+///
+/// # Errors
+/// Returns a disk argument error for reserved volumes, aliases and invalid names.
+pub fn validate_delete_volume(volume: &str, allow_multipart_staging: bool) -> Result<()> {
+    if allow_multipart_staging && volume == RUSTFS_META_MULTIPART_BUCKET {
+        return Ok(());
+    }
+    if (cfg!(windows) && volume.contains(':')) || crate::bucket::utils::check_valid_bucket_name(volume).is_err() {
+        return Err(DiskError::other("Invalid arguments specified"));
+    }
+    Ok(())
+}
+
 /// Validate an internal format control filename for atomic publication.
 ///
 /// # Errors
