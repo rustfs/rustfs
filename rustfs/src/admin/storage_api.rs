@@ -605,7 +605,7 @@ pub(crate) mod replication {
         REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS, REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS,
         REPLICA_REPAIR_EVIDENCE_SHA256, REPLICATION_CAPABILITY_CONTRACT_VERSION, REPLICATION_READ_ONLY_HISTORICAL_FIELDS,
         REPLICATION_WRITABLE_FIELDS, ReplicaTagRepairRequest, assign_site_replication_rule_priorities, effective_role_target_arn,
-        inspect_legacy_replica_metadata, merge_incoming_replication_config, replication_target_arn_deployment_id,
+        inspect_legacy_replica_metadata_with_site_admin, merge_incoming_replication_config, replication_target_arn_deployment_id,
         site_replication_rule_deployment_id,
     };
     pub(crate) type BucketReplicationResyncStatus = super::ecstore_bucket::replication::BucketReplicationResyncStatus;

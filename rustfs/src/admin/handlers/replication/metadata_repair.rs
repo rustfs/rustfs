@@ -21,21 +21,26 @@ use crate::admin::runtime_sources::{app_context_from_envelope, current_region, o
 use crate::admin::storage_api::access::ReqInfo;
 use crate::admin::storage_api::replication::{
     AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, REPLICA_REPAIR_EVIDENCE_SHA256, ReplicaTagRepairRequest,
-    inspect_legacy_replica_metadata,
+    inspect_legacy_replica_metadata_with_site_admin,
 };
 use crate::admin::utils::{owned_empty_response, owned_json_response, query_value_exact, query_values_exact};
 use crate::app::object::shared::{reject_veeam_sosapi_mutation, validate_table_catalog_object_mutation};
 use crate::app::storage_api::object_meta_usecase::{encode_stored_tags, validate_tag_set_entries};
 use crate::error::ApiError;
+use crate::site_replication::registered_peer_admin_connection;
 use crate::storage::access_owned::object_meta::{
     RequestedObjectTags, authorize_replica_checksum_repair, authorize_replica_tag_repair,
 };
 use crate::storage::authorization::apply_bucket_generation_guard;
 use crate::storage::storage_api::contract::object::ObjectOperations as _;
 use crate::storage::storage_api::ecstore_object::ReplicaTagRepairCondition;
+use futures::future::BoxFuture;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use matchit::Params;
-use rustfs_ecstore::api::bucket::replication::{REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_GUARDED_DIGEST_HEADER};
+use rustfs_ecstore::api::bucket::replication::{
+    REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_GUARDED_DIGEST_HEADER, SiteReplicaRepairEndpoint,
+    SiteReplicaRepairEndpointResolver,
+};
 use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
 use rustfs_s3_types::{Body, S3Result, s3_error};
 use std::sync::Arc;
@@ -161,9 +166,28 @@ impl LegacyReplicaQuery {
     ) -> S3Result<AdminResponse> {
         let store = object_store_from_envelope(req.envelope())
             .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is unavailable"))?;
-        let report = inspect_legacy_replica_metadata(store, &self.bucket, &self.key, self.version, &self.arn, apply, evidence)
-            .await
-            .map_err(ApiError::from)?;
+        let resolve_site_admin = |peer| -> BoxFuture<'static, S3Result<Option<SiteReplicaRepairEndpoint>>> {
+            let store = Arc::clone(&store);
+            Box::pin(async move {
+                Ok(registered_peer_admin_connection(store, &peer)
+                    .await?
+                    .map(|connection| SiteReplicaRepairEndpoint {
+                        origin: connection.endpoint().to_owned(),
+                        ca_cert_pem: connection.ca_cert_pem,
+                    }))
+            })
+        };
+        let report = inspect_legacy_replica_metadata_with_site_admin(
+            Arc::clone(&store),
+            &self.bucket,
+            &self.key,
+            self.version,
+            &self.arn,
+            apply.then_some(&resolve_site_admin as &SiteReplicaRepairEndpointResolver<'_>),
+            evidence,
+        )
+        .await
+        .map_err(ApiError::from)?;
         owned_json_response(StatusCode::OK, &report)
     }
 }

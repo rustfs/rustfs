@@ -21,6 +21,18 @@ Before upgrading a replication destination, check the effective IAM policy of th
 
 A marker hides the current object while preserving earlier versions. Denying `s3:DeleteObjectVersion` still prevents permanent deletion of a specified version. To block replicated deletes altogether, deny `s3:ReplicateDelete` for that principal. During a rolling upgrade, older destinations can still require `s3:DeleteObjectVersion` for marker delivery. Check failed replication after the upgrade and resync affected versions. Downgrading restores the older permission check and keeps markers already written.
 
+## Register separate management listeners
+
+On each participating site, send a SigV4-signed `PUT /rustfs/admin/v3/site-replication/admin-endpoint` to that site's management listener with `admin:SiteReplicationAdd`. Register every participant, including the receiving site itself, before sending a legacy add with the original S3 origins.
+
+The JSON request takes `dataEndpoint`, `adminEndpoint`, `accessKey`, `secretKey`, `expectedDeploymentId`, and `expectedRevision`. Both endpoints are HTTP(S) origins. Optional `dataCaCertPem` and `adminCaCertPem` supply independent trust bundles for the two probes. The peer credentials must be able to read site metainfo and list buckets. Use a trusted management connection to transmit the request. RustFS uses the peer credentials for verification and does not persist them in the registry.
+
+Registration succeeds when signed requests to both origins confirm the same deployment UUID. Use revision `0` for the first registration and the last returned revision for replacement. The response returns `deploymentId` and `revision`. Confirm the ID against your deployment inventory before moving on to the next site.
+
+To read the current revision, send a signed `GET /rustfs/admin/v3/site-replication/admin-endpoint?deploymentId=<uuid>` with the same permission. The response includes `deploymentId`, `dataEndpoint`, `adminEndpoint`, and `revision`. A missing registration returns HTTP 404 with `NoSuchKey`.
+
+For a management address change, register the replacement on each participating site with the same data origin and current revision. Before disabling the shared listener, verify both directions and confirm the original S3 origins in the topology. Only administration and guarded replica repair use the registered management transport.
+
 ## Routine checks
 
 Run these commands from an admin workstation with one alias per site:

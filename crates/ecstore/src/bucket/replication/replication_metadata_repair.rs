@@ -21,8 +21,12 @@ use super::replication_resyncer::{head_object_not_found, replica_identity};
 use super::replication_storage_boundary::{ObjectOperations as _, ObjectOptions, ReplicationObjectStore};
 use super::replication_tagging_boundary::ReplicationTagFilter;
 use super::replication_target_boundary::{ReplicaEvidence, ReplicaTagRepairError, ReplicationTargetStore, TargetClient};
+use crate::bucket::target::BucketTarget;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
+use futures::future::BoxFuture;
 use rustfs_gateway_types::cors_tagging::PersistedTag;
+use rustfs_madmin::PeerInfo;
+use rustfs_s3_types::S3Result;
 use rustfs_utils::http::{AMZ_CHECKSUM_TYPE, SUFFIX_TAGGING_TIMESTAMP, get_consistent_str, replication_target_versions};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -34,6 +38,18 @@ use uuid::Uuid;
 pub const REPLICA_TAG_REPAIR_PATH: &str = "/rustfs/admin/v3/replication/replica-tags";
 pub const REPLICA_REPAIR_DEPLOYMENT_HEADER: &str = "x-rustfs-replica-repair-deployment-id";
 pub const REPLICA_REPAIR_GUARDED_DIGEST_HEADER: &str = "x-rustfs-replica-repair-evidence-sha256";
+
+/// Verified management origin and its independent CA bundle.
+pub struct SiteReplicaRepairEndpoint {
+    pub origin: String,
+    pub ca_cert_pem: String,
+}
+
+/// Resolves a registration for the target's deployment ID and current data origin.
+pub type SiteReplicaRepairEndpointResolver<'a> =
+    dyn Fn(PeerInfo) -> BoxFuture<'static, S3Result<Option<SiteReplicaRepairEndpoint>>> + Sync + 'a;
+
+pub(crate) type SiteReplicaRepairTransport<'a> = (&'a BucketTarget, &'a SiteReplicaRepairEndpointResolver<'a>);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -147,6 +163,7 @@ impl ReplicaMetadataReport {
 /// Compare one completed source version and its exact configured replica. An apply request
 /// can fill missing tags through an upgraded RustFS target's guarded metadata operation.
 /// It does not queue resync or create target versions. Running the same request again is safe.
+/// Uses the legacy transport for site peers without an explicit target repair endpoint.
 ///
 /// # Errors
 /// Returns a storage or configuration error when the source version or configured target
@@ -158,6 +175,37 @@ pub async fn inspect_legacy_replica_metadata(
     source_version_id: Uuid,
     arn: &str,
     apply: bool,
+    evidence: Option<&LegacyReplicaRepairEvidence>,
+) -> Result<ReplicaMetadataReport> {
+    let legacy_transport =
+        |_| -> BoxFuture<'static, S3Result<Option<SiteReplicaRepairEndpoint>>> { Box::pin(std::future::ready(Ok(None))) };
+    inspect_legacy_replica_metadata_with_site_admin(
+        store,
+        bucket,
+        key,
+        source_version_id,
+        arn,
+        apply.then_some(&legacy_transport as &SiteReplicaRepairEndpointResolver<'_>),
+        evidence,
+    )
+    .await
+}
+
+/// Inspects an exact replica and optionally applies a repair. Providing a resolver
+/// enables writes and resolves the management endpoint only when sending a site
+/// repair. A missing registration permits the legacy transport. Resolver errors
+/// reject the repair before any write is sent.
+///
+/// # Errors
+/// Returns a storage or configuration error when the source version or configured
+/// target cannot be read. Repair rejections are recorded in the report.
+pub async fn inspect_legacy_replica_metadata_with_site_admin(
+    store: Arc<ReplicationObjectStore>,
+    bucket: &str,
+    key: &str,
+    source_version_id: Uuid,
+    arn: &str,
+    resolve_site_admin: Option<&SiteReplicaRepairEndpointResolver<'_>>,
     evidence: Option<&LegacyReplicaRepairEvidence>,
 ) -> Result<ReplicaMetadataReport> {
     if source_version_id.is_nil() {
@@ -212,12 +260,12 @@ pub async fn inspect_legacy_replica_metadata(
             "replication target is not active for the source version".to_owned(),
         ));
     }
-    let target = metadata
+    let configured_target = metadata
         .bucket_target_config
         .as_ref()
         .and_then(|config| config.targets.iter().find(|target| target.arn == arn))
         .ok_or_else(|| Error::other("configured replication target is unavailable"))?;
-    let target = ReplicationTargetStore::replica_metadata_client(target)
+    let target = ReplicationTargetStore::replica_metadata_client(configured_target)
         .await
         .map_err(|_| Error::other("configured replication target client is unavailable"))?;
 
@@ -281,8 +329,19 @@ pub async fn inspect_legacy_replica_metadata(
     report.checksums =
         compare_legacy_checksums(&source_checksums, multipart_checksums, &source.user_defined, &head, checksum_available);
 
-    if apply && let Some(evidence) = evidence {
-        let status = apply_audited_replica(&store, &source, &target, evidence, &mut report, &source_checksums).await;
+    if let Some(resolve_site_admin) = resolve_site_admin
+        && let Some(evidence) = evidence
+    {
+        let status = apply_audited_replica(
+            &store,
+            &source,
+            &target,
+            evidence,
+            &mut report,
+            &source_checksums,
+            (configured_target, resolve_site_admin),
+        )
+        .await;
         report.audited_repair = Some(status);
         return Ok(report);
     }
@@ -317,7 +376,7 @@ pub async fn inspect_legacy_replica_metadata(
         source_tagging_timestamp,
     );
 
-    if apply
+    if let Some(resolve_site_admin) = resolve_site_admin
         && report.tags == ReplicaTagStatus::RepairCandidate
         && let (Some(tagging_timestamp), Some(etag)) = (source_tagging_timestamp, head.e_tag())
     {
@@ -336,7 +395,10 @@ pub async fn inspect_legacy_replica_metadata(
             tagging_timestamp,
             tags,
         };
-        report.tags = match target.repair_replica_tags(&request).await {
+        report.tags = match target
+            .repair_replica_tags(&request, (configured_target, resolve_site_admin))
+            .await
+        {
             Ok(response_version) if response_version.as_deref() == Some(version_id) => {
                 match target
                     .get_object_tagging(&target.bucket, key, Some(version_id.to_owned()))
@@ -367,6 +429,7 @@ async fn apply_audited_replica(
     evidence: &LegacyReplicaRepairEvidence,
     report: &mut ReplicaMetadataReport,
     source_checksums: &HashMap<String, String>,
+    site_admin: SiteReplicaRepairTransport<'_>,
 ) -> AuditedRepairStatus {
     use AuditedRepairStatus::*;
 
@@ -389,7 +452,7 @@ async fn apply_audited_replica(
     }
 
     let version = evidence.target.version_id.to_string();
-    match target.repair_replica_from_evidence(evidence).await {
+    match target.repair_replica_from_evidence(evidence, site_admin).await {
         Ok(response) if response.as_deref() == Some(version.as_str()) => {}
         Ok(_) => return TargetUnconfirmed,
         Err(ReplicaTagRepairError::Unsupported) => return TargetUnsupported,

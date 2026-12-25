@@ -1,0 +1,372 @@
+// Copyright 2026 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::host::{ConfigLockError, ConfigObjectWriteTx, SiteReplicationHost};
+use crate::transport::PeerConnection;
+use rustfs_madmin::PeerInfo;
+use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+use uuid::Uuid;
+
+/// Stored independently of PeerInfo so older nodes can save the topology
+/// without dropping a registered management endpoint.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteAdminEndpoint {
+    deployment_id: Uuid,
+    revision: NonZeroU64,
+    data_origin: String,
+    admin_origin: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    admin_ca_cert_pem: String,
+}
+
+impl SiteAdminEndpoint {
+    /// The deployment identity proven on the two registered endpoints.
+    pub fn deployment_id(&self) -> Uuid {
+        self.deployment_id
+    }
+
+    /// The canonical S3 origin proven at registration.
+    pub fn data_origin(&self) -> &str {
+        &self.data_origin
+    }
+
+    /// The canonical management origin proven at registration.
+    pub fn admin_origin(&self) -> &str {
+        &self.admin_origin
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.get()
+    }
+
+    /// Returns the management transport for this peer's current data origin.
+    ///
+    /// # Errors
+    ///
+    /// Returns a precondition failure if the peer identity or data origin has
+    /// changed, or an error if either origin no longer satisfies transport policy.
+    pub fn admin_connection(&self, peer: &PeerInfo) -> S3Result<PeerConnection> {
+        if Uuid::parse_str(&peer.deployment_id).ok() != Some(self.deployment_id) {
+            return Err(s3_error!(
+                PreconditionFailed,
+                "site replication peer does not match the management registration"
+            ));
+        }
+        let data = PeerConnection::try_from(peer)?;
+        if data.endpoint() != self.data_origin {
+            return Err(s3_error!(
+                PreconditionFailed,
+                "site replication data endpoint changed since management verification"
+            ));
+        }
+        self.management_connection()
+    }
+
+    /// Resolves the registered management origin without a topology snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if the origin no longer satisfies transport policy.
+    pub fn management_connection(&self) -> S3Result<PeerConnection> {
+        PeerConnection::new(&self.admin_origin, false, &self.admin_ca_cert_pem)
+    }
+}
+
+/// Signed header used to request confirmation of a data endpoint's deployment.
+pub const EXPECTED_DEPLOYMENT_ID: &str = "x-rustfs-expected-deployment-id";
+
+/// Response header confirming the requested deployment on the data endpoint.
+pub const SOURCE_DEPLOYMENT_ID: &str = "x-rustfs-source-deployment-id";
+
+/// Configuration object containing the deployment-keyed management registry.
+pub const ENDPOINTS_PATH: &str = "config/site-replication/admin-endpoints.json";
+
+fn decode_endpoints(bytes: Option<&[u8]>) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
+    let Some(bytes) = bytes else {
+        return Ok(BTreeMap::new());
+    };
+    let bindings: BTreeMap<Uuid, SiteAdminEndpoint> = serde_json::from_slice(bytes)
+        .map_err(|_| s3_error!(InternalError, "invalid persisted site replication management endpoints"))?;
+    if bindings
+        .iter()
+        .any(|(id, binding)| id.is_nil() || *id != binding.deployment_id)
+    {
+        return Err(s3_error!(
+            InternalError,
+            "site replication management registration has the wrong deployment ID"
+        ));
+    }
+    Ok(bindings)
+}
+
+fn config_error(error: ConfigLockError) -> S3Error {
+    match error {
+        ConfigLockError::NotInit => s3_error!(InternalError, "site replication storage is not initialized"),
+        ConfigLockError::Storage { s3_error, .. } => s3_error,
+    }
+}
+
+/// Reads the endpoint registered for a deployment. Absence preserves the
+/// single-address peer protocol. Failed reads and invalid records propagate.
+///
+/// # Errors
+///
+/// Returns an error if the config object cannot be read or decoded.
+pub async fn load_site_admin_endpoint(
+    host: &dyn SiteReplicationHost,
+    deployment_id: Uuid,
+) -> S3Result<Option<SiteAdminEndpoint>> {
+    let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
+    site_admin_endpoint_from_config(bytes.as_deref(), deployment_id)
+}
+
+/// Decodes a registry read by a caller using an explicit storage context.
+///
+/// # Errors
+/// Returns an error for malformed bytes or a mismatched stored deployment ID.
+pub fn site_admin_endpoint_from_config(bytes: Option<&[u8]>, deployment_id: Uuid) -> S3Result<Option<SiteAdminEndpoint>> {
+    Ok(decode_endpoints(bytes)?.remove(&deployment_id))
+}
+
+/// Reads a consistent snapshot for operations that validate several peers.
+///
+/// # Errors
+/// Returns an error if the registry cannot be read or decoded.
+pub async fn load_site_admin_endpoints(host: &dyn SiteReplicationHost) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
+    let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
+    decode_endpoints(bytes.as_deref())
+}
+
+/// Finds the optional registration for the requested S3 connection before add
+/// has discovered the deployment ID.
+///
+/// # Errors
+/// Returns an error if the registry cannot be read or decoded.
+pub async fn find_site_admin_endpoint(
+    host: &dyn SiteReplicationHost,
+    data: &PeerConnection,
+) -> S3Result<Option<SiteAdminEndpoint>> {
+    Ok(load_site_admin_endpoints(host)
+        .await?
+        .into_values()
+        .find(|binding| binding.data_origin == data.endpoint()))
+}
+
+/// Saves an operator-supplied management endpoint after the caller has
+/// authenticated and independently probed both origins. A revision of zero
+/// means the deployment must have no prior registration.
+///
+/// # Errors
+///
+/// Returns an error if either origin fails policy, the probed identities
+/// disagree with the peer, the expected revision is stale, or storage fails.
+pub async fn save_verified_site_admin_endpoint(
+    host: &dyn SiteReplicationHost,
+    peer: &PeerInfo,
+    admin_origin: &str,
+    admin_ca_cert_pem: &str,
+    data_deployment: Uuid,
+    admin_deployment: Uuid,
+    expected_revision: u64,
+) -> S3Result<u64> {
+    let deployment_id = Uuid::parse_str(&peer.deployment_id)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| s3_error!(InvalidRequest, "site replication management registration requires a valid deployment ID"))?;
+    if data_deployment != deployment_id || admin_deployment != deployment_id {
+        return Err(s3_error!(PreconditionFailed, "site replication endpoint deployment IDs do not match"));
+    }
+    let data = PeerConnection::try_from(peer)?;
+    let admin = PeerConnection::new(admin_origin, false, admin_ca_cert_pem)?;
+    let next = expected_revision
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| s3_error!(PreconditionFailed, "site replication management endpoint revision is exhausted"))?;
+    let endpoint = SiteAdminEndpoint {
+        deployment_id,
+        revision: next,
+        data_origin: data.endpoint().to_owned(),
+        admin_origin: admin.endpoint().to_owned(),
+        admin_ca_cert_pem: admin.ca_cert_pem,
+    };
+    host.with_config_write_lock(
+        ENDPOINTS_PATH.to_owned(),
+        Box::new(move |tx| {
+            Box::pin(async move {
+                save_endpoint_under_lock(tx.as_ref(), expected_revision, endpoint).await?;
+                Ok(Box::new(()) as crate::host::BoxedAny)
+            })
+        }),
+    )
+    .await
+    .map_err(config_error)??;
+    Ok(next.get())
+}
+
+async fn save_endpoint_under_lock(
+    tx: &dyn ConfigObjectWriteTx,
+    expected_revision: u64,
+    endpoint: SiteAdminEndpoint,
+) -> S3Result<()> {
+    let bytes = tx
+        .read_no_lock(ENDPOINTS_PATH)
+        .await
+        .map_err(|_| s3_error!(InternalError, "failed to read site replication management endpoint"))?;
+    let mut bindings = decode_endpoints(bytes.as_deref())?;
+    let current = bindings.get(&endpoint.deployment_id).map_or(0, SiteAdminEndpoint::revision);
+    if current != expected_revision {
+        return Err(s3_error!(PreconditionFailed, "site replication management endpoint revision changed"));
+    }
+    if bindings
+        .values()
+        .any(|binding| binding.deployment_id != endpoint.deployment_id && binding.data_origin == endpoint.data_origin)
+    {
+        return Err(s3_error!(
+            PreconditionFailed,
+            "site replication data origin is registered to another deployment"
+        ));
+    }
+    bindings.insert(endpoint.deployment_id, endpoint);
+    let bytes = serde_json::to_vec(&bindings)
+        .map_err(|_| s3_error!(InternalError, "failed to serialize site replication management endpoint"))?;
+    tx.save_no_lock(ENDPOINTS_PATH, bytes)
+        .await
+        .map_err(|_| s3_error!(InternalError, "failed to save site replication management endpoint"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TEST_HOST;
+    use async_trait::async_trait;
+    use rustfs_s3_types::S3ErrorCode;
+    use tokio::sync::Mutex;
+
+    #[derive(Default)]
+    struct ConfigTx(Mutex<Option<Vec<u8>>>);
+
+    #[async_trait]
+    impl ConfigObjectWriteTx for ConfigTx {
+        async fn read_no_lock(&self, _path: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().await.clone())
+        }
+
+        async fn save_no_lock(&self, _path: &str, data: Vec<u8>) -> Result<(), String> {
+            *self.0.lock().await = Some(data);
+            Ok(())
+        }
+
+        async fn delete_no_lock(&self, _path: &str) -> Result<(), String> {
+            *self.0.lock().await = None;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_registration_when_either_probe_observes_another_deployment() {
+        let deployment_id = Uuid::new_v4();
+        let wrong_deployment = Uuid::new_v4();
+        let peer = PeerInfo {
+            deployment_id: deployment_id.to_string(),
+            endpoint: "https://data.example.com:9000".into(),
+            ..Default::default()
+        };
+        for (data_deployment, admin_deployment) in [(deployment_id, wrong_deployment), (wrong_deployment, deployment_id)] {
+            let error = save_verified_site_admin_endpoint(
+                &TEST_HOST,
+                &peer,
+                "https://admin.example.com:9001",
+                "",
+                data_deployment,
+                admin_deployment,
+                0,
+            )
+            .await
+            .expect_err("deployment mismatch must fail before acquiring the storage lock");
+            assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+        }
+    }
+
+    #[tokio::test]
+    async fn persists_both_origins_and_fences_stale_updates() {
+        let tx = ConfigTx::default();
+        let deployment_id = Uuid::new_v4();
+        let peer = PeerInfo {
+            deployment_id: deployment_id.to_string(),
+            endpoint: "https://data.example.com:9000".into(),
+            ..Default::default()
+        };
+        let endpoint = |revision, admin_origin: &str| SiteAdminEndpoint {
+            deployment_id,
+            revision: NonZeroU64::new(revision).expect("nonzero fixture revision"),
+            data_origin: peer.endpoint.clone(),
+            admin_origin: admin_origin.into(),
+            admin_ca_cert_pem: String::new(),
+        };
+        assert!(decode_endpoints(None).expect("legacy registration is absent").is_empty());
+        save_endpoint_under_lock(&tx, 0, endpoint(1, "https://admin.example.com:9001"))
+            .await
+            .expect("save initial registration");
+        let stale = save_endpoint_under_lock(&tx, 0, endpoint(1, "https://other.example.com:9001"))
+            .await
+            .expect_err("stale registration must fail");
+        assert_eq!(stale.code(), &S3ErrorCode::PreconditionFailed);
+
+        let bytes = tx.read_no_lock(ENDPOINTS_PATH).await.expect("read persisted bytes");
+        let stored = decode_endpoints(bytes.as_deref())
+            .expect("decode persisted bytes")
+            .remove(&deployment_id)
+            .expect("registration was persisted");
+        assert_eq!(stored.revision(), 1);
+        assert_eq!(
+            stored.admin_connection(&peer).expect("management connection").endpoint(),
+            "https://admin.example.com:9001"
+        );
+        assert_eq!(
+            PeerConnection::try_from(&peer).expect("data connection").endpoint(),
+            "https://data.example.com:9000"
+        );
+
+        let conflicting = SiteAdminEndpoint {
+            deployment_id: Uuid::new_v4(),
+            ..endpoint(1, "https://elsewhere.example.com:9001")
+        };
+        assert_eq!(
+            save_endpoint_under_lock(&tx, 0, conflicting).await.unwrap_err().code(),
+            &S3ErrorCode::PreconditionFailed
+        );
+        let wrong_peer = PeerInfo {
+            deployment_id: Uuid::new_v4().to_string(),
+            ..peer.clone()
+        };
+        assert_eq!(
+            stored
+                .admin_connection(&wrong_peer)
+                .expect_err("deployment ID changed")
+                .code(),
+            &S3ErrorCode::PreconditionFailed
+        );
+        let changed = PeerInfo {
+            endpoint: "https://new-data.example.com:9000".into(),
+            ..peer
+        };
+        assert_eq!(
+            stored.admin_connection(&changed).expect_err("data address changed").code(),
+            &S3ErrorCode::PreconditionFailed
+        );
+    }
+}

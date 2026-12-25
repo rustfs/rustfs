@@ -180,7 +180,7 @@ fn probe_removal_peers<'a>(plan: &'a SiteRemovalPlan, state: &'a SiteReplication
                 .original_peers
                 .get(&id)
                 .ok_or_else(|| s3_error!(InvalidRequest, "required peer is missing"))?;
-            let connection = runtime_peer_connection(peer)?;
+            let connection = runtime_peer_admin_connection(peer).await?;
             let body = PeerAdminRequest::get(&connection, SITE_REMOVE_V2_CAPABILITY_PATH, access_key)
                 .send_get(&secret)
                 .await?;
@@ -316,7 +316,7 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
                     plan: pending.plan.clone(),
                 };
                 let result = async {
-                    let connection = runtime_peer_connection(peer)?;
+                    let connection = runtime_peer_admin_connection(peer).await?;
                     let body = PeerAdminRequest::put(&connection, SITE_PEER_REMOVE_V2_PATH, &pending.access_key)
                         .send_with_secret_candidates(&candidates, &request)
                         .await?;

@@ -187,9 +187,9 @@ pub(crate) mod state_lock {
 // Host implementation
 // ---------------------------------------------------------------------------
 
-struct RustfsSiteReplicationHost;
+pub(crate) struct RustfsSiteReplicationHost;
 
-static HOST: RustfsSiteReplicationHost = RustfsSiteReplicationHost;
+pub(crate) static HOST: RustfsSiteReplicationHost = RustfsSiteReplicationHost;
 
 struct RustfsConfigReadTx {
     store: Arc<ECStore>,
@@ -1214,6 +1214,25 @@ pub(crate) fn site_replicator_service_account_secret(access_key: &str) -> BoxFut
 
 pub(crate) fn site_replication_client_for(connection: &PeerConnection) -> BoxFuture<'_, S3Result<reqwest::Client>> {
     rustfs_site_replication::site_replication_client_for(&HOST, connection)
+}
+
+pub(crate) async fn runtime_peer_admin_connection(peer: &PeerInfo) -> S3Result<PeerConnection> {
+    rustfs_site_replication::runtime_peer_admin_connection(&HOST, peer).await
+}
+
+pub(crate) async fn registered_peer_admin_connection(store: Arc<ECStore>, peer: &PeerInfo) -> S3Result<Option<PeerConnection>> {
+    use rustfs_site_replication::admin_endpoint::{ENDPOINTS_PATH, site_admin_endpoint_from_config};
+
+    let deployment_id =
+        Uuid::parse_str(&peer.deployment_id).map_err(|_| s3_error!(InvalidRequest, "invalid site replication deployment ID"))?;
+    let bytes = match read_admin_config(store, ENDPOINTS_PATH).await {
+        Ok(bytes) => bytes,
+        Err(StorageError::ConfigNotFound) => return Ok(None),
+        Err(err) => return Err(ApiError::from(err).into()),
+    };
+    site_admin_endpoint_from_config(Some(&bytes), deployment_id)?
+        .map(|registration| registration.admin_connection(peer))
+        .transpose()
 }
 
 pub(crate) fn runtime_site_replication_targets() -> BoxFuture<'static, S3Result<Option<SiteReplicationRuntime>>> {
