@@ -60,11 +60,13 @@ native_routes!(
     delete_v3_bucket_etag_by_bucket::DeleteV3BucketEtagByBucket,
     delete_v3_target_by_target_type_by_target_name::DeleteV3TargetByTargetTypeByTargetName,
     delete_v5_buckets_by_bucket_replication_targets_by_target::DeleteV5BucketsByBucketReplicationTargetsByTarget,
+    delete_v5_uploads_by_upload::DeleteV5UploadsByUpload,
+    get_media_v5_artifacts_by_artifact::GetMediaV5ArtifactsByArtifact,
     get_v3_bucket_etag_by_bucket::GetV3BucketEtagByBucket,
     get_v3_pools_maintenance_status::GetV3PoolsMaintenanceStatus,
     get_v3_replication_legacy_metadata::GetV3ReplicationLegacyMetadata,
-    get_v3_storage_units::GetV3StorageUnits,
     get_v3_site_replication_remove_v2_capabilities::GetV3SiteReplicationRemoveV2Capabilities,
+    get_v3_storage_units::GetV3StorageUnits,
     get_v3_version_check::GetV3VersionCheck,
     get_v4_buckets_by_bucket_lifecycle_hourly::GetV4BucketsByBucketLifecycleHourly,
     get_v4_heal_delete_residue::GetV4HealDeleteResidue,
@@ -79,6 +81,7 @@ native_routes!(
     get_v5_account_mfa::GetV5AccountMfa,
     get_v5_account_usage::GetV5AccountUsage,
     get_v5_api_capabilities::GetV5ApiCapabilities,
+    get_v5_artifacts_by_artifact::GetV5ArtifactsByArtifact,
     get_v5_audit_targets::GetV5AuditTargets,
     get_v5_bucket_summaries::GetV5BucketSummaries,
     get_v5_buckets_by_bucket_backfill::GetV5BucketsByBucketBackfill,
@@ -123,6 +126,7 @@ native_routes!(
     get_v5_temporary_accounts_by_temporary_account::GetV5TemporaryAccountsByTemporaryAccount,
     get_v5_tiers::GetV5Tiers,
     get_v5_tiers_by_tier_deletion_check::GetV5TiersByTierDeletionCheck,
+    get_v5_uploads_by_upload::GetV5UploadsByUpload,
     get_v5_users::GetV5Users,
     get_v5_users_by_user::GetV5UsersByUser,
     get_v5_users_by_user_mfa::GetV5UsersByUserMfa,
@@ -158,9 +162,12 @@ native_routes!(
     post_v5_buckets_by_bucket_replication_remove_rule::PostV5BucketsByBucketReplicationRemoveRule,
     post_v5_buckets_by_bucket_replication_save_rule::PostV5BucketsByBucketReplicationSaveRule,
     post_v5_buckets_by_bucket_settings_clear::PostV5BucketsByBucketSettingsClear,
+    post_v5_iam_exports::PostV5IamExports,
     post_v5_operations_by_operation_cancel::PostV5OperationsByOperationCancel,
+    post_v5_uploads::PostV5Uploads,
     post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::PostV5VectorBucketsByVectorBucketIndexesByIndexVectorsCheckKeys,
     post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::PostV5VectorBucketsByVectorBucketIndexesByIndexVectorsQueryByKey,
+    put_media_v5_uploads_by_upload::PutMediaV5UploadsByUpload,
     put_v3_bucket_etag_by_bucket::PutV3BucketEtagByBucket,
     put_v3_site_replication_peer_remove_v2::PutV3SiteReplicationPeerRemoveV2,
     put_v3_site_replication_remove_v2::PutV3SiteReplicationRemoveV2,
@@ -212,7 +219,7 @@ mod tests {
         let (v5, legacy) = added
             .iter()
             .copied()
-            .partition::<Vec<&RouteRecord>, _>(|record| record.path.starts_with("/rustfs/admin/v5/"));
+            .partition::<Vec<&RouteRecord>, _>(|record| crate::admin::route_table::is_admin_v5_path(record.path));
         assert_eq!(legacy.iter().filter(|record| record.method == "GET").count(), 14);
         assert_eq!(legacy.iter().filter(|record| record.method != "GET").count(), 19);
 
@@ -225,8 +232,9 @@ mod tests {
                 .replace("{vectorBucket}", "{vector_bucket}")
                 .replace("{serviceAccount}", "{service_account}")
                 .replace("{temporaryAccount}", "{temporary_account}");
-            for verb in verbs.as_object().unwrap().keys() {
-                declared.push(format!("{} /rustfs/admin/v5{path}", verb.to_ascii_uppercase()));
+            for (verb, operation) in verbs.as_object().unwrap() {
+                let base = crate::admin::router::v5_operation_base(operation).unwrap();
+                declared.push(format!("{} {base}{path}", verb.to_ascii_uppercase()));
             }
         }
         let mut mounted = v5
@@ -272,13 +280,19 @@ mod tests {
                     .iter()
                     .any(|shadow| shadow.winner == record.operation && shadow.shadowed == NAME)
             );
-            let v5 = record.path.starts_with("/rustfs/admin/v5/");
+            let v5 = crate::admin::route_table::is_admin_v5_path(record.path);
             assert_eq!(record.alias.is_none(), v5, "{}", record.path);
             assert_eq!(op.entries().len(), if v5 { 1 } else { 2 });
             for (entry, path) in op.entries().iter().zip(std::iter::once(record.path).chain(record.alias)) {
                 let path = path
                     .split('/')
-                    .map(|segment| if segment.starts_with('{') { "example" } else { segment })
+                    .map(|segment| {
+                        if let Some((_, suffix)) = segment.strip_prefix('{').and_then(|param| param.split_once('}')) {
+                            format!("example{suffix}")
+                        } else {
+                            segment.to_owned()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("/");
                 assert!(entry.template().matches(&path), "{path}");

@@ -45,6 +45,8 @@ pub(super) async fn authorize(
         request.operation,
         ops::get_v3_storage_units::NAME
             | ops::delete_v5_buckets_by_bucket_replication_targets_by_target::NAME
+            | ops::delete_v5_uploads_by_upload::NAME
+            | ops::get_media_v5_artifacts_by_artifact::NAME
             | ops::get_v5_access_keys::NAME
             | ops::get_v5_access_keys_by_key::NAME
             | ops::get_v5_account::NAME
@@ -52,6 +54,7 @@ pub(super) async fn authorize(
             | ops::get_v5_account_mfa::NAME
             | ops::get_v5_account_usage::NAME
             | ops::get_v5_api_capabilities::NAME
+            | ops::get_v5_artifacts_by_artifact::NAME
             | ops::get_v5_audit_targets::NAME
             | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_backfill::NAME
@@ -96,6 +99,7 @@ pub(super) async fn authorize(
             | ops::get_v5_temporary_accounts_by_temporary_account::NAME
             | ops::get_v5_tiers::NAME
             | ops::get_v5_tiers_by_tier_deletion_check::NAME
+            | ops::get_v5_uploads_by_upload::NAME
             | ops::get_v5_users::NAME
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
@@ -116,9 +120,12 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_replication_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
+            | ops::post_v5_iam_exports::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
+            | ops::post_v5_uploads::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
+            | ops::put_media_v5_uploads_by_upload::NAME
     ) {
         // The edge pins the operation and target. The serving instance checks
         // the caller's permissions for the selected scope.
@@ -275,9 +282,18 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     // Aggregate operations authorize the individual sections and their visible buckets in
     // the handler. A successful check for one action never grants another section.
     let v5_service = match request.operation {
+        ops::delete_v5_uploads_by_upload::NAME => {
+            Some((ops::delete_v5_uploads_by_upload::AUTH, Some(AdminAction::ImportIAMAction)))
+        }
+        ops::get_media_v5_artifacts_by_artifact::NAME => {
+            Some((ops::get_media_v5_artifacts_by_artifact::AUTH, Some(AdminAction::ExportIAMAction)))
+        }
         ops::get_v5_access_keys::NAME => Some((ops::get_v5_access_keys::AUTH, Some(AdminAction::ListServiceAccountsAdminAction))),
         ops::get_v5_access_keys_by_key::NAME => {
             Some((ops::get_v5_access_keys_by_key::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
+        }
+        ops::get_v5_artifacts_by_artifact::NAME => {
+            Some((ops::get_v5_artifacts_by_artifact::AUTH, Some(AdminAction::ExportIAMAction)))
         }
         ops::get_v5_audit_targets::NAME => Some((ops::get_v5_audit_targets::AUTH, Some(AdminAction::GetBucketTargetAction))),
         ops::get_v5_bucket_summaries::NAME => Some((ops::get_v5_bucket_summaries::AUTH, None)),
@@ -332,13 +348,16 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_tiers_by_tier_deletion_check::NAME => {
             Some((ops::get_v5_tiers_by_tier_deletion_check::AUTH, Some(AdminAction::ListTierAction)))
         }
+        ops::get_v5_uploads_by_upload::NAME => Some((ops::get_v5_uploads_by_upload::AUTH, Some(AdminAction::ImportIAMAction))),
         ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
         ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::get_v5_users_by_user_mfa::NAME => Some((ops::get_v5_users_by_user_mfa::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::post_v5_access_keys_search::NAME => {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
+        ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
+        ops::post_v5_uploads::NAME => Some((ops::post_v5_uploads::AUTH, Some(AdminAction::ImportIAMAction))),
         ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME => Some((
             ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::AUTH,
             None,
@@ -347,6 +366,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::AUTH,
             None,
         )),
+        ops::put_media_v5_uploads_by_upload::NAME => {
+            Some((ops::put_media_v5_uploads_by_upload::AUTH, Some(AdminAction::ImportIAMAction)))
+        }
         _ => None,
     };
     if let Some((auth, required)) = v5_service {
