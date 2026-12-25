@@ -594,11 +594,11 @@ impl VaultTestEnvironment {
 
     /// Create a new Vault test environment
     pub async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Self::with_env(RustFSTestEnvironment::new().await?))
+        Ok(Self::with_env(RustFSTestEnvironment::new_with_management().await?))
     }
 
     pub async fn new_https() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Self::with_env(RustFSTestEnvironment::new_https().await?))
+        Ok(Self::with_env(RustFSTestEnvironment::new_https().await?.with_management().await?))
     }
 
     fn with_env(base_env: RustFSTestEnvironment) -> Self {
@@ -968,11 +968,11 @@ pub struct LocalKMSTestEnvironment {
 impl LocalKMSTestEnvironment {
     /// Create a new Local KMS test environment
     pub async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::with_env(RustFSTestEnvironment::new().await?).await
+        Self::with_env(RustFSTestEnvironment::new_with_management().await?).await
     }
 
     pub async fn new_https() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::with_env(RustFSTestEnvironment::new_https().await?).await
+        Self::with_env(RustFSTestEnvironment::new_https().await?.with_management().await?).await
     }
 
     async fn with_env(base_env: RustFSTestEnvironment) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {

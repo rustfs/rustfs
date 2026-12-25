@@ -416,9 +416,10 @@ async fn test_configured_local_kms_admin_and_versioned_cleanup() -> TestResult {
     let default_key_id = env.configure_local_kms().await?;
     start_kms(&env.base_env).await?;
     assert_configured_status(&env.base_env, "local", &default_key_id).await?;
-    let key_id = create_and_verify_key(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
+    let management_url = env.base_env.management_url()?;
+    let key_id = create_and_verify_key(&management_url, &env.base_env.access_key, &env.base_env.secret_key).await?;
     assert_versioned_sse_kms_roundtrip_and_cleanup(&env.base_env, &key_id, "kms-local-configured").await?;
-    assert_key_deletion_lifecycle(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key, &key_id).await?;
+    assert_key_deletion_lifecycle(&management_url, &env.base_env.access_key, &env.base_env.secret_key, &key_id).await?;
     Ok(())
 }
 
@@ -457,9 +458,10 @@ async fn test_configured_vault_kms_admin_and_versioned_cleanup() -> TestResult {
     start_kms(&env.base_env).await?;
     assert_configured_status(&env.base_env, "vault-transit", VAULT_KEY_NAME).await?;
 
-    let key_id = create_and_verify_key(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key).await?;
+    let management_url = env.base_env.management_url()?;
+    let key_id = create_and_verify_key(&management_url, &env.base_env.access_key, &env.base_env.secret_key).await?;
     assert_ne!(key_id, VAULT_KEY_NAME, "key lifecycle test must create a distinct Vault key");
     assert_versioned_sse_kms_roundtrip_and_cleanup(&env.base_env, &key_id, "kms-vault-configured").await?;
-    assert_key_deletion_lifecycle(&env.base_env.url, &env.base_env.access_key, &env.base_env.secret_key, &key_id).await?;
+    assert_key_deletion_lifecycle(&management_url, &env.base_env.access_key, &env.base_env.secret_key, &key_id).await?;
     Ok(())
 }

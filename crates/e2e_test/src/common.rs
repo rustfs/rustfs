@@ -576,14 +576,15 @@ impl RustFSTestEnvironment {
     }
 }
 
-/// Sends a root-credential admin request and returns its successful response body.
+/// Sends a root-credential admin request to the fixture’s admin listener and returns its body.
 pub(crate) async fn admin_ok(
     env: &RustFSTestEnvironment,
     method: http::Method,
     path_and_query: &str,
     body: Option<String>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let url = format!("{}{path_and_query}", env.url);
+    let base_url = env.management_url().unwrap_or_else(|_| env.url.clone());
+    let url = format!("{base_url}{path_and_query}");
     let content_type = body.as_ref().map(|_| "application/json");
     let response = env
         .signed_s3_request(method.clone(), &url, body, content_type, &http::HeaderMap::new())
@@ -783,12 +784,15 @@ impl RustFSTestEnvironment {
 
     /// Start with separate data and management addresses when the test starts the server.
     pub(crate) async fn new_with_management() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut env = Self::new().await?;
-        let data_port = env.address.parse::<SocketAddr>()?.port();
+        Self::new().await?.with_management().await
+    }
+
+    pub(crate) async fn with_management(mut self) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let data_port = self.address.parse::<SocketAddr>()?.port();
         let reserved = [data_port.saturating_sub(1), data_port, data_port.saturating_add(1)];
         let management_port = Self::find_available_port_excluding(&reserved).await?;
-        env.management_address = Some(format!("127.0.0.1:{management_port}"));
-        Ok(env)
+        self.management_address = Some(format!("127.0.0.1:{management_port}"));
+        Ok(self)
     }
 
     /// Return the configured management endpoint for a split-listener test.

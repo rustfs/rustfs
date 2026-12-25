@@ -58,6 +58,14 @@ async fn test_local_kms_end_to_end() -> Result<(), Box<dyn std::error::Error + S
         }
     }
 
+    let env = &kms_env.base_env;
+    let data_status_url = format!("{}/rustfs/admin/v3/kms/status", env.url);
+    let response = env
+        .signed_s3_request(http::Method::GET, &data_status_url, None, None, &http::HeaderMap::new())
+        .await?;
+    assert_eq!(response.url().as_str(), data_status_url);
+    assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+
     // Create S3 client and test bucket
     let s3_client = kms_env.base_env.create_s3_client();
     kms_env

@@ -294,7 +294,8 @@ async fn manual_transition_run(
     let tier = urlencoding::encode(TIER_NAME);
     let path =
         format!("/rustfs/admin/v3/ilm/transition/run?bucket={bucket}&prefix={prefix}&tier={tier}&dryRun=false&maxObjects=10");
-    let (status, body) = admin_request(&hot.url, http::Method::POST, &path, None, &hot.access_key, &hot.secret_key).await?;
+    let (status, body) =
+        admin_request(&hot.management_url()?, http::Method::POST, &path, None, &hot.access_key, &hot.secret_key).await?;
     if !status.is_success() {
         return Err(format!("manual transition run failed: status={status}, body={body}").into());
     }
@@ -355,7 +356,7 @@ async fn add_rustfs_tier(hot: &RustFSTestEnvironment, cold: &RustFSTestEnvironme
     .to_string();
 
     let (status, resp) = admin_request(
-        &hot.url,
+        &hot.management_url()?,
         http::Method::PUT,
         "/rustfs/admin/v3/tier",
         Some(body),

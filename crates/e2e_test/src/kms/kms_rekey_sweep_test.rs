@@ -85,7 +85,7 @@ async fn kms_rekey_sweep_rewraps_rotated_envelopes_and_converges() -> Result<(),
     start_kms(&env.base_env).await?;
     wait_for_kms_ready(&env.base_env).await?;
 
-    let base_url = env.base_env.url.clone();
+    let base_url = env.base_env.management_url()?;
     let access_key = env.base_env.access_key.clone();
     let secret_key = env.base_env.secret_key.clone();
 
@@ -176,7 +176,7 @@ async fn kms_rekey_refuses_a_backend_without_rewrap_support() -> Result<(), Box<
     kms_env.wait_for_kms_ready().await?;
 
     let error = kms_admin_request(
-        &kms_env.base_env.url,
+        &kms_env.base_env.management_url()?,
         http::Method::POST,
         "/rustfs/admin/v3/kms/keys/rekey",
         Some("{}"),
