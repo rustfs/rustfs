@@ -93,6 +93,7 @@ def drift_percent(first, second):
 
 def measure(cluster, case, count, size, batch, repeat):
     client = cluster.clients[0]
+    admin = cluster.admin_client()
     bucket = f"delete-perf-{case}-{repeat}"
     payload = random.Random(2849 + size).randbytes(size)
     keys = [f"object-{index:04d}" for index in range(count)]
@@ -115,7 +116,7 @@ def measure(cluster, case, count, size, batch, repeat):
     ready_seconds = time.perf_counter() - restart_started
     deadline = time.monotonic() + 90
     while True:
-        startup_operations, completed = operation_snapshot(client)
+        startup_operations, completed = operation_snapshot(admin)
         if all(count >= 1 for count in completed):
             break
         if time.monotonic() >= deadline:
@@ -135,7 +136,7 @@ def measure(cluster, case, count, size, batch, repeat):
     # Compare DELETE at the same process age. A faster startup must not move
     # only the candidate into earlier periodic maintenance phases.
     time.sleep(max(0, 35 - (time.perf_counter() - restart_started)))
-    before, _ = operation_snapshot(client)
+    before, _ = operation_snapshot(admin)
     latencies = []
     started = time.perf_counter()
     if batch:
@@ -146,7 +147,7 @@ def measure(cluster, case, count, size, batch, repeat):
             client.delete(bucket, key)
             latencies.append(time.perf_counter() - tick)
     elapsed = time.perf_counter() - started
-    after, _ = operation_snapshot(client)
+    after, _ = operation_snapshot(admin)
     if time.perf_counter() - restart_started >= 59:
         raise ValueError("the process-age bound no longer protects the rolling operation window")
     assert client.list(bucket) == []
@@ -195,13 +196,16 @@ def main():
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--cpuset-cpus", required=True)
     parser.add_argument("--memory", default="4g")
-    parser.add_argument("--port", type=int, default=19640)
+    parser.add_argument("--port", type=int, default=19640, help="S3 localhost port")
+    parser.add_argument("--admin-port", type=int, default=19740, help="Dedicated admin localhost port")
+    parser.add_argument("--baseline-dedicated-admin", action="store_true",
+                        help="Use the admin port for a baseline built with a dedicated admin listener")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--drift-limit-percent", type=float, default=10)
     args = parser.parse_args()
     if args.repetitions < 3 or not 0 < args.drift_limit_percent <= 10:
         parser.error("at least three repetitions and a drift limit in (0, 10] are required")
-    if not 1024 <= args.port <= 65532 or not re.fullmatch(r"[0-9,-]+", args.cpuset_cpus):
+    if not harness.valid_port_ranges(args.port, args.admin_port, nodes=1) or not re.fullmatch(r"[0-9,-]+", args.cpuset_cpus):
         parser.error("invalid port or CPU set")
     baseline = binary_receipt(args.baseline_binary, args.baseline_receipt)
     candidate = binary_receipt(args.candidate_binary, args.candidate_receipt)
@@ -220,16 +224,18 @@ def main():
 
     harness.docker = resource_matched_docker
     samples = {}
-    for cohort, binary in (("A1", args.baseline_binary), ("B1", args.candidate_binary),
-                           ("B2", args.candidate_binary), ("A2", args.baseline_binary)):
+    legacy_admin_binaries = () if args.baseline_dedicated_admin else ("baseline",)
+    for cohort, binary in (("A1", "baseline"), ("B1", "candidate"),
+                           ("B2", "candidate"), ("A2", "baseline")):
         root = args.artifact_dir / cohort
         root.mkdir()
         harness.ROOT, harness.PREFIX = root, f"delete-perf-{uuid.uuid4().hex[:12]}"
-        harness.IMAGE, harness.PORT = image, args.port
-        harness.CANDIDATE, harness.BASELINE = binary.resolve(), None
+        harness.IMAGE, harness.PORT, harness.ADMIN_PORT = image, args.port, args.admin_port
+        harness.CANDIDATE, harness.BASELINE = args.candidate_binary.resolve(), args.baseline_binary.resolve()
         # Keep normal scanner/heal work out of stage attribution. Automatic
         # transaction recovery is initialized by ECStore and remains enabled.
-        cluster = harness.Cluster("strict", drives=4, extra_env={
+        cluster = harness.Cluster("strict", drives=4, binary_by_node={0: binary},
+                                  legacy_admin_binaries=legacy_admin_binaries, extra_env={
             "RUSTFS_SCANNER_ENABLED": "false", "RUSTFS_HEAL_ENABLED": "false",
         })
         samples[cohort] = []
