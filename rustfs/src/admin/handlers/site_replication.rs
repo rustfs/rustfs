@@ -2217,13 +2217,15 @@ fn reconcile_site_replication_retry_drain() -> std::pin::Pin<Box<dyn std::future
 
 fn reconcile_site_replication_wiring() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async {
-        // The scheduler starts before IAM and the object store are guaranteed ready (IAM
-        // bootstrap may still be recovering), so an early tick returns quietly instead of
-        // logging a failure for every reconciler.
-        let Some(lifecycle) = SiteReplicationLifecycleGuard::try_acquire() else {
+        // The lightweight drain can take the same lock on this tick. Wait for
+        // brief contention so it cannot delay snapshot replay by another interval.
+        let Ok(lifecycle) = SiteReplicationLifecycleGuard::acquire().await else {
             return;
         };
 
+        // The scheduler starts before IAM and the object store are guaranteed ready (IAM
+        // bootstrap may still be recovering), so an early tick returns quietly instead of
+        // logging a failure for every reconciler.
         if !site_replication_reconcile_prerequisites_ready().await {
             return;
         }

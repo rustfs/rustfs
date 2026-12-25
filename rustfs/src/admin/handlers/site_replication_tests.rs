@@ -3514,6 +3514,36 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
         .expect("acquire after release");
 }
 
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_heavy_reconcile_waits_for_lifecycle_lock() {
+    let holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
+    let mut heavy = reconcile_site_replication_wiring();
+    assert!(futures::poll!(heavy.as_mut()).is_pending());
+
+    let mut light = reconcile_site_replication_retry_drain();
+    assert!(futures::poll!(light.as_mut()).is_ready());
+
+    drop(holder);
+    tokio::time::timeout(Duration::from_secs(1), heavy)
+        .await
+        .expect("heavy reconcile should resume on the same tick after the lock is released");
+}
+
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_heavy_reconcile_times_out_waiting_for_lifecycle_lock() {
+    let _holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT + Duration::from_secs(1),
+        reconcile_site_replication_wiring(),
+    )
+    .await
+    .expect("heavy reconcile must stop waiting at the lifecycle deadline");
+    assert!(started.elapsed() >= SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT);
+}
+
 #[derive(Clone)]
 struct PreflightFanoutTestState {
     metainfo_barrier: Arc<tokio::sync::Barrier>,
