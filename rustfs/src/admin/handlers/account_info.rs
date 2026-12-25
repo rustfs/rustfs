@@ -320,6 +320,15 @@ impl Operation for AccountInfoHandler {
 
         let default_claims = HashMap::new();
         let claims = cred.claims.as_ref().unwrap_or(&default_claims);
+        let Some(admin_cred) = action_credentials_from_envelope(req.envelope()) else {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InternalError,
+                "action credentials are not initialized".to_string(),
+            ));
+        };
+        let effective_owner = owner
+            || (!rustfs_iam::sys::is_rustfs_oidc_claims(claims)
+                && crate::auth::constant_time_eq(&cred.parent_user, &admin_cred.access_key));
 
         let cred_clone = cred.clone();
         let remote_addr = req.policy_source_addr();
@@ -351,7 +360,7 @@ impl Operation for AccountInfoHandler {
                         &iam_clone,
                         &cred_clone,
                         &conditions,
-                        owner,
+                        effective_owner,
                         &name,
                         resource_policy.as_ref(),
                         S3Action::ListBucketAction,
@@ -362,16 +371,22 @@ impl Operation for AccountInfoHandler {
                         &iam_clone,
                         &cred_clone,
                         &conditions,
-                        owner,
+                        effective_owner,
                         &name,
                         resource_policy.as_ref(),
                         S3Action::GetBucketLocationAction,
                     )
                     .await;
 
-                    let can_put_object =
-                        bucket_write_potential(&iam_clone, &cred_clone, &conditions, owner, &name, resource_policy.as_ref())
-                            .await;
+                    let can_put_object = bucket_write_potential(
+                        &iam_clone,
+                        &cred_clone,
+                        &conditions,
+                        effective_owner,
+                        &name,
+                        resource_policy.as_ref(),
+                    )
+                    .await;
 
                     resolve_bucket_access(can_list_bucket, can_get_bucket_location, can_put_object)
                 }
@@ -382,13 +397,6 @@ impl Operation for AccountInfoHandler {
             cred.parent_user.clone()
         } else {
             cred.access_key.clone()
-        };
-
-        let Some(admin_cred) = action_credentials_from_envelope(req.envelope()) else {
-            return Err(S3Error::with_message(
-                S3ErrorCode::InternalError,
-                "action credentials are not initialized".to_string(),
-            ));
         };
 
         let mut effective_policy: rustfs_policy::policy::Policy = Default::default();

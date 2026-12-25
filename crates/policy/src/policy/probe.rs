@@ -161,17 +161,56 @@ fn resource_may_name_bucket(resource: &Resource, bucket: &str) -> bool {
     }
 }
 
+fn object_pattern_covers_all_objects(pattern: &str) -> bool {
+    !pattern.is_empty() && pattern.bytes().all(|byte| byte == b'*')
+}
+
 fn resource_covers_bucket(resource: &Resource, bucket: &str) -> bool {
     match resource {
         Resource::All => true,
-        Resource::S3(pattern) if !pattern.contains("${") => {
-            pattern == "*"
-                || pattern.split_once('/').is_some_and(|(bucket_pattern, object_pattern)| {
-                    object_pattern == "*" && !bucket.is_empty() && wildcard::is_match(bucket_pattern, bucket)
-                })
+        Resource::S3(pattern) => {
+            if pattern.contains("${") {
+                // A variable resource may resolve to the whole bucket.
+                return true;
+            }
+            if pattern == "*" {
+                return true;
+            }
+            if let Some((bucket_pattern, object_pattern)) = pattern.split_once('/') {
+                return object_pattern_covers_all_objects(object_pattern)
+                    && !bucket.is_empty()
+                    && wildcard::is_match(bucket_pattern, bucket);
+            }
+            // A bucket-pattern wildcard such as `bucket*` also matches every
+            // object ARN in that bucket.
+            !bucket.is_empty() && wildcard::is_match(pattern, &format!("{bucket}/"))
         }
         _ => false,
     }
+}
+
+fn resource_overlaps_bucket_objects(resource: &Resource, bucket: &str) -> bool {
+    match resource {
+        Resource::All => true,
+        Resource::S3(pattern) => {
+            if pattern.contains("${") || pattern == "*" {
+                return true;
+            }
+            if let Some((bucket_pattern, object_pattern)) = pattern.split_once('/') {
+                return !object_pattern.is_empty() && !bucket.is_empty() && wildcard::is_match(bucket_pattern, bucket);
+            }
+            !bucket.is_empty()
+                && (wildcard::is_match(pattern, &format!("{bucket}/")) || wildcard::is_match(pattern, &format!("{bucket}/probe")))
+        }
+        Resource::Kms(_) | Resource::S3Vectors(_) => false,
+    }
+}
+
+fn deny_covers_bucket(resources: &ResourceSet, not_resources: &ResourceSet, bucket: &str) -> bool {
+    (resources.is_empty() || resources.iter().any(|resource| resource_covers_bucket(resource, bucket)))
+        && !not_resources
+            .iter()
+            .any(|resource| resource_overlaps_bucket_objects(resource, bucket))
 }
 
 fn possible_resources(resources: &ResourceSet, not_resources: &ResourceSet, bucket: &str) -> bool {
@@ -185,11 +224,7 @@ pub async fn bucket_policy_blocks_action_potential(policy: &BucketPolicy, args: 
         if matches!(statement.effect, Effect::Deny)
             && statement.principal.is_match(args.account)
             && statement.actions.statement_covers(&statement.not_actions, &args.action, true)
-            && statement.not_resources.is_empty()
-            && statement
-                .resources
-                .iter()
-                .any(|resource| resource_covers_bucket(resource, args.bucket))
+            && deny_covers_bucket(&statement.resources, &statement.not_resources, args.bucket)
             && conditions_known_for_probe(&statement.conditions, args.conditions)
             && statement.conditions.evaluate(args.conditions).await
         {
@@ -205,11 +240,7 @@ pub async fn policy_blocks_action_potential(policy: &Policy, args: &Args<'_>) ->
     for statement in &policy.statements {
         if matches!(statement.effect, Effect::Deny)
             && statement.actions.statement_covers(&statement.not_actions, &args.action, true)
-            && statement.not_resources.is_empty()
-            && statement
-                .resources
-                .iter()
-                .any(|resource| resource_covers_bucket(resource, args.bucket))
+            && deny_covers_bucket(&statement.resources, &statement.not_resources, args.bucket)
             && conditions_known_for_probe(&statement.conditions, args.conditions)
             && statement
                 .conditions
@@ -248,13 +279,7 @@ pub async fn policy_action_potential(policy: &Policy, args: &Args<'_>) -> bool {
             continue;
         }
         if deny {
-            if known
-                && statement.not_resources.is_empty()
-                && statement
-                    .resources
-                    .iter()
-                    .any(|resource| resource_covers_bucket(resource, args.bucket))
-            {
+            if known && deny_covers_bucket(&statement.resources, &statement.not_resources, args.bucket) {
                 return false;
             }
         } else {
@@ -283,13 +308,7 @@ pub async fn bucket_policy_action_potential(policy: &BucketPolicy, args: &Bucket
             continue;
         }
         if deny {
-            if known
-                && statement.not_resources.is_empty()
-                && statement
-                    .resources
-                    .iter()
-                    .any(|resource| resource_covers_bucket(resource, args.bucket))
-            {
+            if known && deny_covers_bucket(&statement.resources, &statement.not_resources, args.bucket) {
                 return false;
             }
         } else {
@@ -359,6 +378,108 @@ mod tests {
         }]}))
         .expect("allow bucket policy parses");
         assert!(!policy_blocks_action_potential(&allow_bucket, &args).await);
+    }
+
+    #[tokio::test]
+    async fn potential_denies_ignore_object_sentinels_and_match_bucket_wildcards() {
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args = args(&conditions, &claims);
+        for (document, expected) in [
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/logs/*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","NotResource":"arn:aws:s3:::alice-data/logs/*"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/logs/*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data"}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data*"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","NotResource":"arn:aws:s3:::alice-data"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/logs/*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/**"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","NotResource":"arn:aws:s3:::alice-*"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","NotResource":"arn:aws:s3:::alice-data/**"}
+                ]}),
+                false,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/logs/*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/*",
+                     "Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}
+                ]}),
+                true,
+            ),
+            (
+                serde_json::json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::alice-data/*"},
+                    {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::${aws:username}/*"}
+                ]}),
+                false,
+            ),
+        ] {
+            let policy: Policy = decode(document.clone()).expect("identity probe policy parses");
+            assert_eq!(
+                !policy_blocks_action_potential(&policy, &args).await && policy_action_potential(&policy, &args).await,
+                expected,
+                "identity policy {document}"
+            );
+            let bucket_policy: BucketPolicy = decode(serde_json::json!({
+                "Version":"2012-10-17",
+                "Statement": document["Statement"].as_array().expect("statement array").iter().map(|statement| {
+                    let mut statement = statement.clone();
+                    statement["Principal"] = serde_json::json!({"AWS":"alice"});
+                    statement
+                }).collect::<Vec<_>>()
+            }))
+            .expect("bucket probe policy parses");
+            let bucket_args = BucketPolicyArgs {
+                account: "alice",
+                groups: &None,
+                action: super::super::action::Action::S3Action(S3Action::PutObjectAction),
+                bucket: "alice-data",
+                object: "",
+                conditions: &conditions,
+                is_owner: false,
+            };
+            assert_eq!(
+                !bucket_policy_blocks_action_potential(&bucket_policy, &bucket_args).await
+                    && bucket_policy_action_potential(&bucket_policy, &bucket_args).await,
+                expected,
+                "bucket policy {document}"
+            );
+        }
     }
 
     #[tokio::test]
