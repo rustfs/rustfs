@@ -28,7 +28,7 @@ spec:
       image: "{{ .Values.image.rustfs.repository }}:{{ .Values.image.rustfs.tag | default .Chart.AppVersion }}"
       imagePullPolicy: {{ .Values.image.rustfs.pullPolicy }}
       command:
-        {{- include "rustfs.tlsHealthCommand" (dict "root" . "host" $host "endpointPath" "/health" "clientCert" "/opt/tls/client_cert.pem" "clientKey" "/opt/tls/client_key.pem") | nindent 8 }}
+        {{- include "rustfs.tlsHealthCommand" (dict "root" . "host" $host "endpointPath" "/health" "clientCert" "/opt/tls/client_cert.pem" "clientKey" "/opt/tls/client_key.pem" "retryServiceConnection" true) | nindent 8 }}
       securityContext:
         {{- toYaml .Values.containerSecurityContext | nindent 8 }}
       {{- if $mountTrust }}

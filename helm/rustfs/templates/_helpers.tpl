@@ -402,6 +402,13 @@ Render RUSTFS_SERVER_DOMAINS
 - "%{http_code}"
 - --max-time
 - {{ $root.Values.readinessProbe.timeoutSeconds | default 3 | quote }}
+{{- if .retryServiceConnection }}
+- --retry
+- "3"
+- --retry-connrefused
+- --retry-max-time
+- "8"
+{{- end }}
 {{- if $root.Values.mtls.enabled }}
 - --cacert
 - /opt/tls/ca.crt

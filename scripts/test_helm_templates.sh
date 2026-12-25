@@ -832,8 +832,9 @@ yq eval -e 'select(.kind == "Certificate" and .metadata.name == "tenant-rustfs-s
 
 test_hook='select(.kind == "Pod" and .metadata.annotations."helm.sh/hook" == "test")'
 mtls_hook_command=$(yq eval "$test_hook | .spec.containers[0].command | @json" - <<<"$nondefault_generated")
-if [[ "$mtls_hook_command" != "$tls_probe_prefix$mtls_probe_identity"',"https://tenant-rustfs-svc.object-storage.svc.cluster.corp:9443/health"]' ]]; then
-  echo "mTLS Helm test must validate the data Service certificate: $mtls_hook_command" >&2
+tls_hook_retry=',"--retry","3","--retry-connrefused","--retry-max-time","8"'
+if [[ "$mtls_hook_command" != "$tls_probe_prefix$tls_hook_retry$mtls_probe_identity"',"https://tenant-rustfs-svc.object-storage.svc.cluster.corp:9443/health"]' ]]; then
+  echo "mTLS Helm test must validate the data Service certificate and bound retries: $mtls_hook_command" >&2
   exit 1
 fi
 yq eval -e "$test_hook"' |
@@ -843,7 +844,7 @@ yq eval -e "$test_hook"' |
 
 native_tls_connection=$(render_chart --set tls.enabled=true --set tls.existingSecret=server-tls --set tls.trustSecret=private-ca)
 native_tls_hook_command=$(yq eval "$test_hook | .spec.containers[0].command | @json" - <<<"$native_tls_connection")
-if [[ "$native_tls_hook_command" != "$tls_probe_prefix"',"--cacert","/opt/tls/ca.crt","https://rustfs-svc.rustfs.svc.cluster.local:9000/health"]' ]]; then
+if [[ "$native_tls_hook_command" != "$tls_probe_prefix$tls_hook_retry"',"--cacert","/opt/tls/ca.crt","https://rustfs-svc.rustfs.svc.cluster.local:9000/health"]' ]]; then
   echo "Native TLS Helm test must use the configured private CA: $native_tls_hook_command" >&2
   exit 1
 fi
@@ -853,7 +854,7 @@ yq eval -e "$test_hook"' |
 
 public_tls_connection=$(render_chart --set tls.enabled=true --set tls.existingSecret=server-tls)
 public_tls_hook_command=$(yq eval "$test_hook | .spec.containers[0].command | @json" - <<<"$public_tls_connection")
-if [[ "$public_tls_hook_command" != "$tls_probe_prefix"',"https://rustfs-svc.rustfs.svc.cluster.local:9000/health"]' ]]; then
+if [[ "$public_tls_hook_command" != "$tls_probe_prefix$tls_hook_retry"',"https://rustfs-svc.rustfs.svc.cluster.local:9000/health"]' ]]; then
   echo "Native TLS Helm test must support system trust roots: $public_tls_hook_command" >&2
   exit 1
 fi
