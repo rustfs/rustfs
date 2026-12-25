@@ -199,6 +199,7 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{1...4}:9000/root/data/target/volume/test{1...4}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_OBS_ENDPOINT=http://otel-collector:4318
       - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES:-rustfs.cluster.id=rustfs-dev}
@@ -206,6 +207,7 @@ services:
     platform: linux/amd64
     ports:
       - "9001:9000"
+      - "127.0.0.1:${RUSTFS_NODE1_MANAGEMENT_PORT:-19001}:9001"
     networks:
       - rustfs-network
     depends_on:
@@ -219,6 +221,7 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{1...4}:9000/root/data/target/volume/test{1...4}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_OBS_ENDPOINT=http://otel-collector:4318
       - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES:-rustfs.cluster.id=rustfs-dev}
@@ -226,6 +229,7 @@ services:
     platform: linux/amd64
     ports:
       - "9002:9000"
+      - "127.0.0.1:${RUSTFS_NODE2_MANAGEMENT_PORT:-19002}:9001"
     networks:
       - rustfs-network
     depends_on:
@@ -239,6 +243,7 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{1...4}:9000/root/data/target/volume/test{1...4}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_OBS_ENDPOINT=http://otel-collector:4318
       - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES:-rustfs.cluster.id=rustfs-dev}
@@ -246,6 +251,7 @@ services:
     platform: linux/amd64
     ports:
       - "9003:9000"
+      - "127.0.0.1:${RUSTFS_NODE3_MANAGEMENT_PORT:-19003}:9001"
     networks:
       - rustfs-network
     depends_on:
@@ -259,6 +265,7 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{1...4}:9000/root/data/target/volume/test{1...4}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_OBS_ENDPOINT=http://otel-collector:4318
       - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES:-rustfs.cluster.id=rustfs-dev}
@@ -266,6 +273,7 @@ services:
     platform: linux/amd64
     ports:
       - "9004:9000"
+      - "127.0.0.1:${RUSTFS_NODE4_MANAGEMENT_PORT:-19004}:9001"
     networks:
       - rustfs-network
     depends_on:

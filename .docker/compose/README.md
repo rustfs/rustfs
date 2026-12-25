@@ -36,6 +36,16 @@ To start a 4-node cluster for distributed testing:
 docker compose -f .docker/compose/docker-compose.cluster.yaml up -d
 ```
 
+The cluster examples publish S3 on their existing host ports and publish each management endpoint on loopback. Use the explicit addresses below for admin clients and the Console. A management client inside the Compose network uses the node service name and port `9001`.
+
+| Compose file | Node order | S3 host ports | Management URLs |
+| --- | --- | --- | --- |
+| `docker-compose.cluster.yaml` | `node0`–`node3` | `9000`, `9001`, `9002`, `9003` | `http://127.0.0.1:19000`, `http://127.0.0.1:19001`, `http://127.0.0.1:19002`, `http://127.0.0.1:19003` |
+| Local build and profiling | `node1`–`node4` | `9000`, `9001`, `9002`, `9003` | `http://127.0.0.1:19001`, `http://127.0.0.1:19002`, `http://127.0.0.1:19003`, `http://127.0.0.1:19004` |
+| `docker-compose.observability.yaml` | `node1`–`node4` | `9001`, `9002`, `9003`, `9004` | `http://127.0.0.1:19001`, `http://127.0.0.1:19002`, `http://127.0.0.1:19003`, `http://127.0.0.1:19004` |
+
+Set the corresponding `RUSTFS_NODE0_MANAGEMENT_PORT` through `RUSTFS_NODE4_MANAGEMENT_PORT` variable if a loopback port is in use. Apply a port change with `docker compose up -d` and keep the existing volumes. For remote administration, put a trusted proxy on the private network and point clients at the proxy's explicit management URL.
+
 ### Script-Based 4-Node Validation (Recommended)
 
 Use the local validation script when you need local-source image build, failover checks,
