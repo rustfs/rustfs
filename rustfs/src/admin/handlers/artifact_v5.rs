@@ -7,7 +7,7 @@ use super::admin_v5::read_json_body_with_validated_query;
 use super::bucket_settings_v5::authenticate_settings_request;
 use super::operation_claims_v5::caller_digest;
 use super::pagination_v5::parse_query;
-use super::upload_v5::{canonical_id, request_id};
+use super::upload_v5::{canonical_id, request_id, request_id_reused};
 use super::user::{IAM_EXPORT_FILES, build_iam_export_archive};
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -25,7 +25,7 @@ use http::{HeaderMap, HeaderValue, StatusCode, header};
 use matchit::Params;
 use rustfs_config::MAX_IAM_IMPORT_SIZE;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
+use rustfs_s3_types::{Body, S3Error, S3Result, s3_error};
 use rustfs_utils::http::metadata_compat::{get_str_ref, insert_str};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -149,12 +149,6 @@ fn not_found() -> S3Error {
     s3_error!(NoSuchKey, "IAM archive not found")
 }
 
-fn request_conflict() -> S3Error {
-    let mut error = S3Error::new(S3ErrorCode::Custom("RequestIdReused".into()));
-    error.set_status_code(StatusCode::CONFLICT);
-    error
-}
-
 fn artifact_id(req: &AdminRequest, params: &Params<'_, '_>) -> S3Result<Uuid> {
     if req.uri().query().is_some_and(|query| !query.is_empty()) {
         return Err(s3_error!(InvalidArgument, "artifact reads take no query parameters"));
@@ -244,7 +238,7 @@ impl Caller {
         com::save_config_with_opts_quiet(self.store.clone(), &self.path(id), ciphertext, &options)
             .await
             .map_err(|error| match error {
-                StorageError::PreconditionFailed => request_conflict(),
+                StorageError::PreconditionFailed => request_id_reused(),
                 _ => unavailable(),
             })
     }
@@ -252,7 +246,7 @@ impl Caller {
 
 fn reissue(artifact: &Artifact, id: Uuid, files: &[&str]) -> S3Result<AdminResponse> {
     if !artifact.files.iter().map(String::as_str).eq(files.iter().copied()) {
-        return Err(request_conflict());
+        return Err(request_id_reused());
     }
     artifact.operation(id)
 }

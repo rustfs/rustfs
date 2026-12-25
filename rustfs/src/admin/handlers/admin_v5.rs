@@ -451,6 +451,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         let body = error_details(status, "ABORTED", "REQUEST_ID_REUSED", "The request ID belongs to another request.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "UploadStateChanged" {
+        let body = error_details(
+            status,
+            "ABORTED",
+            "UPLOAD_STATE_CHANGED",
+            "The upload state changed. Read its current state.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "BackfillRunChanged" {
         let body = error_details(
             status,

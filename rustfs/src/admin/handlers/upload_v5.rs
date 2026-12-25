@@ -23,7 +23,7 @@ use http::{StatusCode, header};
 use matchit::Params;
 use rustfs_config::MAX_IAM_IMPORT_SIZE;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::http::metadata_compat::{get_str_ref, insert_str};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -198,7 +198,13 @@ fn not_found() -> S3Error {
 }
 
 fn conflict() -> S3Error {
-    let mut error = s3_error!(OperationAborted, "upload state or request binding changed");
+    let mut error = S3Error::new(S3ErrorCode::Custom("UploadStateChanged".into()));
+    error.set_status_code(StatusCode::CONFLICT);
+    error
+}
+
+pub(super) fn request_id_reused() -> S3Error {
+    let mut error = S3Error::new(S3ErrorCode::Custom("RequestIdReused".into()));
     error.set_status_code(StatusCode::CONFLICT);
     error
 }
@@ -367,7 +373,7 @@ impl Operation for CreateUpload {
             caller.reauthorize(&mut req).await?;
             if let Some(StoredUpload { upload, .. }) = caller.load_upload(id).await? {
                 if upload.binding != binding {
-                    return Err(conflict());
+                    return Err(request_id_reused());
                 }
                 if !upload.active() {
                     return Err(not_found());
@@ -487,7 +493,7 @@ impl Operation for DeleteUpload {
                 && let Some(stored) = caller.read::<DeleteClaim>(path).await?
             {
                 if stored != claim {
-                    return Err(conflict());
+                    return Err(request_id_reused());
                 }
                 replay = true;
             }
@@ -565,6 +571,23 @@ mod tests {
                 .is_err()
         );
         assert!(read_create_request(&mut request("?unknown=value")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn upload_conflicts_keep_their_error_reasons() {
+        use super::super::admin_v5::{handler_error, response};
+
+        for (error, reason) in [
+            (conflict(), "UPLOAD_STATE_CHANGED"),
+            (request_id_reused(), "REQUEST_ID_REUSED"),
+        ] {
+            let (status, _, mut body) = response(handler_error(error)).into_parts();
+            let bytes = body.store_all_limited(4096).await.unwrap();
+            let wire: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(wire["error"]["status"], "ABORTED");
+            assert_eq!(wire["error"]["details"][0]["reason"], reason);
+        }
     }
 
     #[tokio::test]
