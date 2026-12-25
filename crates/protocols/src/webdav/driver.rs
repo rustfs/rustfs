@@ -1850,16 +1850,6 @@ where
             }
 
             if let Some(key_str) = key {
-                // MKCOL on an existing file or collection must fail with 405
-                // instead of overwriting the directory marker. A caller with
-                // no read visibility cannot probe and keeps the write path.
-                let lookup_key = key_str.trim_end_matches('/');
-                match self.resolve_path(&bucket, lookup_key).await {
-                    Ok(_) => return Err(FsError::Exists),
-                    Err(FsError::NotFound | FsError::Forbidden) => {}
-                    Err(error) => return Err(error),
-                }
-
                 // Creating a "directory" in S3 by creating a zero-byte object with trailing slash
                 let dir_key = if key_str.ends_with('/') {
                     key_str.to_string()
@@ -1871,6 +1861,16 @@ where
                     .authorize_operation(&self.session_context, &S3Action::PutObject, &bucket, Some(&dir_key))
                     .await
                     .map_err(|_| FsError::Forbidden)?;
+
+                // MKCOL on an existing file or collection must fail with 405
+                // instead of overwriting the directory marker. Unauthorized
+                // callers fail the write check above before any existence probe.
+                let lookup_key = key_str.trim_end_matches('/');
+                match self.resolve_path(&bucket, lookup_key).await {
+                    Ok(_) => return Err(FsError::Exists),
+                    Err(FsError::NotFound | FsError::Forbidden) => {}
+                    Err(error) => return Err(error),
+                }
 
                 // Create empty streaming blob for directory marker
                 let streaming_blob = ByteStream::from_bytes(Bytes::new());
@@ -1917,6 +1917,13 @@ where
                 }
             }
 
+            // Authorize bucket creation before probing so read-only callers
+            // receive Forbidden instead of Exists or backend probe failures.
+            self.storage
+                .authorize_operation(&self.session_context, &S3Action::CreateBucket, &bucket, None)
+                .await
+                .map_err(|_| FsError::Forbidden)?;
+
             // MKCOL on an existing bucket must report Exists rather than
             // silently succeeding through the idempotent CreateBucket path.
             match self
@@ -1945,12 +1952,6 @@ where
                 Err(AuthorizationError::AccessDenied) => {}
                 Err(AuthorizationError::IamUnavailable) => return Err(FsError::GeneralFailure),
             }
-
-            // Create bucket
-            self.storage
-                .authorize_operation(&self.session_context, &S3Action::CreateBucket, &bucket, None)
-                .await
-                .map_err(|_| FsError::Forbidden)?;
 
             match self.storage.create_bucket_if_absent(&bucket, self.credentials()).await {
                 Ok(_) => {
@@ -3053,6 +3054,39 @@ mod tests {
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0].key, "private/");
         assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn mkcol_read_only_caller_is_forbidden_before_probe() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(0, None);
+        backend.queue_head_bucket_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+
+        let file_path = DavPath::new("/bucket/file.txt").expect("path");
+        let file_result = with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::PutObject | S3Action::CreateBucket),
+            driver.create_dir(&file_path),
+        )
+        .await;
+        assert!(
+            matches!(file_result, Err(FsError::Forbidden)),
+            "MKCOL must authorize PutObject before existence probing"
+        );
+        assert!(backend.head_object_calls().is_empty());
+        assert!(backend.put_object_calls().is_empty());
+
+        let bucket_path = DavPath::new("/bucket/").expect("path");
+        let bucket_result = with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::PutObject | S3Action::CreateBucket),
+            driver.create_dir(&bucket_path),
+        )
+        .await;
+        assert!(
+            matches!(bucket_result, Err(FsError::Forbidden)),
+            "MKCOL must authorize CreateBucket before existence probing"
+        );
+        assert!(backend.create_bucket_calls().is_empty());
     }
 
     #[tokio::test]
