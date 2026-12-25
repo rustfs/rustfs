@@ -511,7 +511,13 @@ put_lifecycle() {
 <LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Rule>
     <ID>manual-transition-1508</ID>
-    <Filter><And><Prefix>${JOB_PREFIX}/</Prefix><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></And></Filter>
+    <Filter>
+      <And>
+        <Prefix>${JOB_PREFIX}/</Prefix>
+        <Tag><Key>manual-transition</Key><Value>ready</Value></Tag>
+        <ObjectSizeGreaterThan>0</ObjectSizeGreaterThan>
+      </And>
+    </Filter>
     <Status>Enabled</Status>
     <Transition><Days>0</Days><StorageClass>${TIER_NAME}</StorageClass></Transition>
   </Rule>
@@ -541,6 +547,30 @@ seed_objects() {
       -w "%{http_code}\n" >"${OUT_DIR}/put-object-${index}.http_code"
     printf '%s\n' "$key" >>"${OUT_DIR}/object-keys.txt"
   done
+}
+
+tag_objects_for_transition() {
+  local tagging="${OUT_DIR}/tagging.xml"
+  local key checksum index=0
+  cat >"$tagging" <<'EOF'
+<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <TagSet><Tag><Key>manual-transition</Key><Value>ready</Value></Tag></TagSet>
+</Tagging>
+EOF
+  checksum="$(openssl dgst -sha256 -binary "$tagging" | openssl base64 -A)"
+  while IFS= read -r key; do
+    index=$((index + 1))
+    curl_hot PUT "$(hot_endpoint 2)/${JOB_BUCKET}/${key}?tagging" \
+      -H 'Content-Type: application/xml' \
+      -H "x-amz-checksum-sha256: ${checksum}" \
+      --data-binary "@${tagging}" \
+      -o "${OUT_DIR}/tag-object-${index}.response" \
+      -w "%{http_code}\n" >"${OUT_DIR}/tag-object-${index}.http_code"
+    if [[ "$(cat "${OUT_DIR}/tag-object-${index}.http_code")" != 200 ]]; then
+      log_error "S3 rejected the transition tag; see ${OUT_DIR}/tag-object-${index}.response"
+      return 1
+    fi
+  done <"${OUT_DIR}/object-keys.txt"
 }
 
 start_transition_job() {
@@ -840,8 +870,8 @@ main() {
   curl_cold PUT "$(cold_endpoint)/${TIER_BUCKET}" -o "${OUT_DIR}/create-cold-bucket.response" -w "%{http_code}\n" >"${OUT_DIR}/create-cold-bucket.http_code"
   create_bucket "$(hot_endpoint 2)" "$JOB_BUCKET" "${OUT_DIR}/create-hot-bucket"
   add_tier
-  seed_objects
   put_lifecycle
+  seed_objects
   if [[ "$OLD_NODE_PHASE" == "before-job" ]]; then
     replace_hot_node_with_old_image 1 before-job-old
     wait_http_ok "$(hot_endpoint 1)/health" "node1-old-live" || true
@@ -850,6 +880,8 @@ main() {
       wait_http_ok "$(hot_admin_endpoint 1)/health/ready" "node1-old-admin-ready" || true
     fi
   fi
+  # Keep probe objects ineligible during lifecycle setup and initial PUT.
+  tag_objects_for_transition
   if start_transition_job; then
     if [[ "$ROLLBACK_PHASE" == "in-flight" ]]; then
       replace_hot_node_with_old_image 2 rollback-old
