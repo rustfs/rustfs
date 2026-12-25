@@ -118,6 +118,13 @@ fn registered_admin_router() -> S3Router<AdminOperation> {
 fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
     vec![
         admin_route(Method::GET, "/v5/apiCapabilities"),
+        admin_route(Method::POST, "/v5/uploads"),
+        admin_route_sample(Method::GET, "/v5/uploads/{upload}", "/v5/uploads/example"),
+        admin_route_sample(Method::DELETE, "/v5/uploads/{upload}", "/v5/uploads/example"),
+        admin_route_sample(Method::PUT, "/media/v5/uploads/{upload}", "/media/v5/uploads/example"),
+        admin_route(Method::POST, "/v5/iamExports"),
+        admin_route_sample(Method::GET, "/v5/artifacts/{artifact}", "/v5/artifacts/example"),
+        admin_route_sample(Method::GET, "/media/v5/artifacts/{artifact}", "/media/v5/artifacts/example"),
         admin_route_sample(Method::GET, "/v5/buckets/{bucket}/quota", "/v5/buckets/photos/quota"),
         admin_route_sample(Method::PATCH, "/v5/buckets/{bucket}/quota", "/v5/buckets/photos/quota"),
         admin_route_sample(Method::POST, "/v5/buckets/{bucket}/quota:clear", "/v5/buckets/photos/quota:clear"),
@@ -1114,8 +1121,9 @@ fn v5_openapi_matches_registered_methods_and_paths() {
             .replace("{vectorBucket}", "{vector_bucket}")
             .replace("{serviceAccount}", "{service_account}")
             .replace("{temporaryAccount}", "{temporary_account}");
-        for verb in operations.as_object().unwrap().keys() {
-            declared.insert(format!("{}|{base}{path}", verb.to_ascii_uppercase()));
+        for (verb, operation) in operations.as_object().unwrap() {
+            let operation_base = super::router::v5_operation_base(operation).unwrap();
+            declared.insert(format!("{}|{operation_base}{path}", verb.to_ascii_uppercase()));
         }
     }
     let mut router = registered_admin_router();
@@ -1131,6 +1139,11 @@ fn v5_openapi_matches_registered_methods_and_paths() {
     assert_eq!(registered, declared);
     for key in [
         "GET|/minio/admin/v5/account",
+        "PUT|/minio/admin/media/v5/uploads/fixture",
+        "GET|/minio/admin/media/v5/artifacts/fixture",
+        "PUT|/rustfs/admin/media/v5/artifacts/fixture",
+        "PUT|/rustfs/admin/v5/uploads/fixture",
+        "GET|/rustfs/admin/media/v5/uploads/fixture",
         "GET|/rustfs/admin/v5/buckets/photos/quota:clear",
         "POST|/rustfs/admin/v5/buckets/photos/quota",
         "PATCH|/minio/admin/v5/buckets/photos/quota",
@@ -1145,9 +1158,15 @@ fn v5_openapi_matches_registered_methods_and_paths() {
             "DeleteReplicationTarget".into(),
             "ListOperations".into(),
             "ListOperationResults".into(),
+            "WriteUpload".into(),
+            "DownloadArtifact".into(),
         ])
         .unwrap();
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations"));
+    assert!(!router.contains_compatible_route(Method::PUT, "/rustfs/admin/media/v5/uploads/fixture"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/uploads/fixture"));
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/media/v5/artifacts/fixture"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/artifacts/fixture"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations/save-replication-rule-example"));
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations/save-replication-rule-example/results"));
     assert!(!router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v5/buckets/photos/replicationTargets/target"));
@@ -1296,7 +1315,7 @@ fn test_admin_route_matrix_preserves_minio_admin_aliases() {
         let alias = compat_admin_alias_path(suffix);
         assert_eq!(
             router.contains_compatible_route(route.method.clone(), &alias),
-            !route.pattern.starts_with("/rustfs/admin/v5/"),
+            !super::route_table::is_admin_v5_path(&route.pattern),
             "unexpected MinIO admin alias behavior: {} {}",
             route.method.as_str(),
             alias

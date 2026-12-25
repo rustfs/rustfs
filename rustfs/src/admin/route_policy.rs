@@ -2175,6 +2175,41 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         DeferredRoutePolicyReason::ContextualAuthorization,
     ),
     deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/uploads",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/uploads/{upload}",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Delete,
+        "/rustfs/admin/v5/uploads/{upload}",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Put,
+        "/rustfs/admin/media/v5/uploads/{upload}",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/iamExports",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/artifacts/{artifact}",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/media/v5/artifacts/{artifact}",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
         HttpMethod::Get,
         "/rustfs/admin/v5/buckets/{bucket}/notifications",
         DeferredRoutePolicyReason::MultipleActions,

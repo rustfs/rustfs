@@ -17,6 +17,84 @@
         }
       }
     },
+    "/uploads": {
+      "post": {
+        "operationId": "CreateUpload",
+        "description": "Reserve a short-lived upload for the caller and target. Reuse a request ID only for the same binding.",
+        "parameters": [{"name": "requestId", "in": "query", "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadBinding"}}}},
+        "responses": {
+          "200": {"description": "Reserved upload", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Upload"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/uploads/{upload}": {
+      "get": {
+        "operationId": "GetUpload",
+        "description": "Read the state of an unexpired upload. Requires ownership and permission for its purpose.",
+        "parameters": [{"name": "upload", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "responses": {
+          "200": {"description": "Upload state", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Upload"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "delete": {
+        "operationId": "DeleteUpload",
+        "description": "Discard an unused upload if its ETag matches. Reusing the request ID with a different upload or ETag is a conflict.",
+        "parameters": [{"name": "upload", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}, {"name": "etag", "in": "query", "required": true, "schema": {"type": "string"}}, {"name": "requestId", "in": "query", "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "responses": {
+          "200": {"description": "Upload discarded", "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "put": {
+        "operationId": "WriteUpload",
+        "description": "Write one upload body. Ownership and purpose permission are rechecked before commit. A length or SHA-256 mismatch invalidates the upload.",
+        "parameters": [{"name": "upload", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "servers": [{"url": "/rustfs/admin/media/v5"}],
+        "requestBody": {"required": true, "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+        "responses": {
+          "200": {"description": "Verified upload", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadReceipt"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/iamExports": {
+      "post": {
+        "operationId": "CreateIamExport",
+        "description": "Create a short-lived IAM ZIP for the signed caller. Requires admin:ExportIAM. A request ID may only replay the same selection.",
+        "parameters": [{"name": "requestId", "in": "query", "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateIamExportRequest"}}}},
+        "responses": {
+          "200": {"description": "Completed IAM export operation", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/artifacts/{artifact}": {
+      "get": {
+        "operationId": "GetArtifact",
+        "description": "Read the description of an unexpired archive owned by the caller. Requires permission to export its source.",
+        "parameters": [{"name": "artifact", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "responses": {
+          "200": {"description": "Archive description", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Artifact"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/{artifact}": {
+      "get": {
+        "operationId": "DownloadArtifact",
+        "description": "Download an unexpired archive with a newly signed request from its owner. Requires current permission to export its source.",
+        "servers": [{"url": "/rustfs/admin/media/v5/artifacts"}],
+        "parameters": [{"name": "artifact", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "responses": {
+          "200": {"description": "IAM ZIP attachment", "content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/operations": {
       "get": {
         "operationId": "ListOperations",
@@ -39,9 +117,9 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read a replication rule save receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
+        "description": "Read a replication rule save or IAM export receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(save-replication-rule|rebalance|kms-rekey)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(save-replication-rule|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
         ],
         "responses": {
           "200": {
@@ -2006,6 +2084,64 @@
       }
     },
     "schemas": {
+      "UploadBinding": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["purpose", "target", "sizeBytes", "sha256"],
+        "properties": {
+          "purpose": {"type": "string", "enum": ["IAM_IMPORT"]},
+          "target": {"type": "string", "enum": ["iamImports"]},
+          "sizeBytes": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "Byte length, at most 10485760."},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      },
+      "Upload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "purpose", "target", "sizeBytes", "sha256", "state", "expireTime", "etag"],
+        "properties": {
+          "name": {"type": "string"},
+          "purpose": {"type": "string", "enum": ["IAM_IMPORT"]},
+          "target": {"type": "string", "enum": ["iamImports"]},
+          "sizeBytes": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "Byte length, at most 10485760."},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "state": {"type": "string", "enum": ["PENDING", "READY", "INVALID", "CONSUMED"]},
+          "expireTime": {"type": "string", "format": "date-time"},
+          "etag": {"type": "string"}
+        }
+      },
+      "UploadReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "sizeBytes", "sha256", "state"],
+        "properties": {
+          "name": {"type": "string"},
+          "sizeBytes": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "Byte length, at most 10485760."},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "state": {"type": "string", "enum": ["READY"]}
+        }
+      },
+      "CreateIamExportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"include": {
+          "type": "array", "minItems": 1, "maxItems": 7, "uniqueItems": true,
+          "description": "Archive member names without the iam-assets prefix. If omitted, all seven are exported.",
+          "items": {"type": "string", "enum": ["policies.json", "users.json", "groups.json", "svcaccts.json", "user_mappings.json", "group_mappings.json", "stsuser_mappings.json"]}
+        }}
+      },
+      "Artifact": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "mediaType", "sizeBytes", "sha256", "expireTime"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^artifacts/[^/]+$"},
+          "mediaType": {"type": "string", "const": "application/zip"},
+          "sizeBytes": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "ZIP byte length, at most 10485760."},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "expireTime": {"type": "string", "format": "date-time"}
+        }
+      },
       "ApiCapabilities": {
         "type": "object",
         "required": ["name", "apiVersion", "methods"],
@@ -3193,7 +3329,8 @@
           "response": {"oneOf": [
             {"$ref": "#/components/schemas/SavedReplicationRule"},
             {"$ref": "#/components/schemas/Rebalance"},
-            {"$ref": "#/components/schemas/RekeyStatus"}
+            {"$ref": "#/components/schemas/RekeyStatus"},
+            {"$ref": "#/components/schemas/Artifact"}
           ]},
           "error": {"$ref": "#/components/schemas/RpcStatus"}
         },

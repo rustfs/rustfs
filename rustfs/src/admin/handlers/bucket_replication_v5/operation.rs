@@ -5,6 +5,7 @@ use super::{
     AdminRequest, AdminResponse, BucketSettingsSnapshot, Operation, Params, READ_RULES, S3Result, StatusCode,
     authenticate_settings_request, authorize_bucket_setting_read, json, owned_json_response, s3_error, valid_bucket,
 };
+use crate::admin::handlers::artifact_v5::read_export_operation;
 use crate::admin::handlers::operation_cancel_v5::{parse_target, read_managed_operation};
 use crate::admin::handlers::operation_claims_v5::{
     OperationReceipt, SitePropagation, SitePropagationOutcome, caller_digest, list_replication_operation_ids,
@@ -235,6 +236,9 @@ impl Operation for GetOperationV5Handler {
         }
         let not_found = || s3_error!(NoSuchKey, "operation not found");
         let name = params.get("operation").ok_or_else(not_found)?;
+        if let Some(operation) = read_export_operation(&mut req, store.clone(), name).await? {
+            return Ok(operation);
+        }
         if let Some(target) = parse_target(name) {
             let operation = read_managed_operation(&req, &store, name, target).await?;
             return owned_json_response(StatusCode::OK, &operation);

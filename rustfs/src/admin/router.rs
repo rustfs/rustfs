@@ -1005,12 +1005,24 @@ fn is_object_zip_download_token_path(method: &Method, uri: &Uri) -> bool {
         && query_value_exact(uri, "token").is_some_and(|token| !token.is_empty())
 }
 
-const ADMIN_V5_METHODS: [(&str, Method); 4] = [
+const ADMIN_V5_METHODS: [(&str, Method); 5] = [
     ("get", Method::GET),
     ("patch", Method::PATCH),
     ("post", Method::POST),
     ("delete", Method::DELETE),
+    ("put", Method::PUT),
 ];
+
+pub(crate) fn v5_operation_base(operation: &serde_json::Value) -> std::io::Result<&'static str> {
+    let Some(servers) = operation.get("servers") else {
+        return Ok("/rustfs/admin/v5");
+    };
+    match servers.as_array().map(Vec::as_slice) {
+        Some([server]) if server["url"] == "/rustfs/admin/media/v5" => Ok("/rustfs/admin/media/v5"),
+        Some([server]) if server["url"] == "/rustfs/admin/media/v5/artifacts" => Ok("/rustfs/admin/media/v5/artifacts"),
+        _ => Err(std::io::Error::other("invalid Admin v5 operation base")),
+    }
+}
 
 impl<T> S3Router<T> {
     pub(crate) fn console_enabled(&self) -> bool {
@@ -1031,6 +1043,7 @@ impl<T> S3Router<T> {
         let mut disabled = methods.to_vec();
         if methods.iter().any(|method| method == "GetOperation") {
             disabled.push("SaveBucketReplicationRule".into());
+            disabled.push("CreateIamExport".into());
         }
         if !cfg!(feature = "bucket-engines") {
             disabled.push("GetKvOverview".into());
@@ -1054,13 +1067,13 @@ impl<T> S3Router<T> {
             if method == "GetApiCapabilities" {
                 return Err(std::io::Error::other("Admin v5 discovery must remain available"));
             }
-            let (path, verb) = paths
+            let (path, verb, operation) = paths
                 .iter()
                 .find_map(|(path, item)| {
                     ADMIN_V5_METHODS
                         .into_iter()
                         .find(|(key, _)| item[*key]["operationId"] == method.as_str())
-                        .map(|(_, verb)| (path, verb))
+                        .map(|(key, verb)| (path, verb, &item[key]))
                 })
                 .ok_or_else(|| std::io::Error::other(format!("unknown Admin v5 method {method}")))?;
             // Matchit requires the registered parameter names when removing a route.
@@ -1068,7 +1081,8 @@ impl<T> S3Router<T> {
                 .replace("{vectorBucket}", "{vector_bucket}")
                 .replace("{serviceAccount}", "{service_account}")
                 .replace("{temporaryAccount}", "{temporary_account}");
-            if !self.table.remove(&verb, &format!("/rustfs/admin/v5{path}")) {
+            let base = v5_operation_base(operation)?;
+            if !self.table.remove(&verb, &format!("{base}{path}")) {
                 return Err(std::io::Error::other(format!("unregistered Admin v5 method {method}")));
             }
         }

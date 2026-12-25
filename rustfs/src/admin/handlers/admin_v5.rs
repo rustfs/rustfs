@@ -8,6 +8,7 @@ use super::{
     account::{GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
+    artifact_v5::{CreateIamExport, DownloadArtifact, GetArtifact},
     bucket_lifecycle_v5::{GetBucketLifecycleV5Handler, RemoveBucketLifecycleRuleV5Handler, SaveBucketLifecycleRuleV5Handler},
     bucket_notifications_v5::{
         GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
@@ -42,6 +43,7 @@ use super::{
     temporary_accounts_v5::GetTemporaryAccountV5Handler,
     tier::GetTierDeletionCheckV5Handler,
     tier_lists_v5::ListTiersV5Handler,
+    upload_v5::{CreateUpload, DeleteUpload, GetUpload, WriteUpload},
     usage_v5::GetDataUsageV5Handler,
     users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler},
     vector_keys_v5::CheckVectorKeysV5Handler,
@@ -78,6 +80,17 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetOperationV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/operations", AdminOperation(&ListOperationsV5Handler))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/uploads", AdminOperation(&CreateUpload))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/uploads/{upload}", AdminOperation(&GetUpload))?;
+    router.insert(Method::DELETE, "/rustfs/admin/v5/uploads/{upload}", AdminOperation(&DeleteUpload))?;
+    router.insert(Method::PUT, "/rustfs/admin/media/v5/uploads/{upload}", AdminOperation(&WriteUpload))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/iamExports", AdminOperation(&CreateIamExport))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/artifacts/{artifact}", AdminOperation(&GetArtifact))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/media/v5/artifacts/{artifact}",
+        AdminOperation(&DownloadArtifact),
+    )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/operations/{operation}:cancel",
@@ -490,7 +503,11 @@ pub(crate) fn response(result: Result<AdminResponse, StatusCode>) -> AdminRespon
         Ok(response) => response.into_parts(),
         Err(status) => (status, HeaderMap::new(), Body::from(error_body(status))),
     };
-    json_headers(&mut headers);
+    if status.is_success() && headers.contains_key(header::CONTENT_TYPE) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    } else {
+        json_headers(&mut headers);
+    }
     AdminResponse::with_headers(status, body, headers)
 }
 
@@ -547,6 +564,13 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "CancelOperation",
         "ListOperations",
         "ListOperationResults",
+        "CreateUpload",
+        "GetUpload",
+        "DeleteUpload",
+        "WriteUpload",
+        "CreateIamExport",
+        "GetArtifact",
+        "DownloadArtifact",
         "GetBucketQuota",
         "UpdateBucketQuota",
         "ClearBucketQuota",
@@ -625,7 +649,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         .into_iter()
         .filter(|name| !matches!(*name, "GetKvOverview" | "VerifyKvEntryRead") || cfg!(feature = "bucket-engines"))
         .filter(|name| *name != "GetClusterSnapshot" || supports_section)
-        .filter(|name| *name != "SaveBucketReplicationRule" || !disabled.iter().any(|disabled| disabled == "GetOperation"))
+        .filter(|name| {
+            !matches!(*name, "SaveBucketReplicationRule" | "CreateIamExport")
+                || !disabled.iter().any(|disabled| disabled == "GetOperation")
+        })
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
         .collect()
 }
@@ -778,6 +805,17 @@ mod tests {
     fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         let methods = if single_node { local_methods(disabled) } else { Vec::new() };
         render_capabilities(methods)
+    }
+
+    #[test]
+    fn archive_success_preserves_its_content_type_and_disables_caching() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+        let (_, headers, _) =
+            response(Ok(AdminResponse::with_headers(StatusCode::OK, Body::from("zip bytes"), headers))).into_parts();
+
+        assert_eq!(headers[header::CONTENT_TYPE], "application/zip");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     }
 
     #[tokio::test]

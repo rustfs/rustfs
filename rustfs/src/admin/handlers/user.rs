@@ -31,8 +31,8 @@ use matchit::Params;
 use rustfs_config::{MAX_ADMIN_REQUEST_BODY_SIZE, MAX_IAM_IMPORT_EXPANDED_SIZE, MAX_IAM_IMPORT_SIZE};
 use rustfs_credentials::Credentials;
 use rustfs_iam::{
-    store::{GroupInfo, MappedPolicy, UserType},
-    sys::{NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UpdateServiceAccountOpts},
+    store::{GroupInfo, MappedPolicy, UserType, object::ObjectStore},
+    sys::{IamSys, NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UpdateServiceAccountOpts},
 };
 use rustfs_madmin::{
     AccountStatus, AddOrUpdateUserReq, IAMEntities, IAMErrEntities, IAMErrEntity, IAMErrPolicyEntity, SITE_REPL_API_VERSION,
@@ -729,7 +729,7 @@ const GROUP_POLICY_MAPPING_USER_TYPE: UserType = UserType::Reg;
 
 const IAM_ASSETS_DIR: &str = "iam-assets";
 
-const IAM_EXPORT_FILES: &[&str] = &[
+pub(super) const IAM_EXPORT_FILES: &[&str] = &[
     ALL_POLICIES_FILE,
     ALL_USERS_FILE,
     ALL_GROUPS_FILE,
@@ -753,200 +753,205 @@ impl Operation for ExportIam {
             return Err(s3_error!(InvalidRequest, "iam not init"));
         };
 
-        let mut zip_writer = ZipWriter::new(Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default();
-
-        for &file in IAM_EXPORT_FILES {
-            let file_path = path_join_buf(&[IAM_ASSETS_DIR, file]);
-            match file {
-                ALL_POLICIES_FILE => {
-                    let policies: HashMap<String, rustfs_policy::policy::Policy> = iam_store
-                        .list_policies("")
-                        .await
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    let policies = policies
-                        .into_iter()
-                        .map(|(name, policy)| policy.to_export_value().map(|document| (name, document)))
-                        .collect::<Result<HashMap<_, _>, _>>()
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    let json_str = serde_json::to_vec(&policies)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .start_file(file_path, options)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .write_all(&json_str)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                }
-                ALL_USERS_FILE => {
-                    let mut users = HashMap::new();
-                    iam_store
-                        .load_users(UserType::Reg, &mut users)
-                        .await
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-
-                    let users: HashMap<String, AddOrUpdateUserReq> = users
-                        .into_iter()
-                        .map(|(k, v)| {
-                            (
-                                k,
-                                AddOrUpdateUserReq {
-                                    secret_key: v.credentials.secret_key,
-                                    status: {
-                                        if v.credentials.status == "off" {
-                                            AccountStatus::Disabled
-                                        } else {
-                                            AccountStatus::Enabled
-                                        }
-                                    },
-                                    policy: None,
-                                },
-                            )
-                        })
-                        .collect::<HashMap<String, AddOrUpdateUserReq>>();
-
-                    let json_str = serde_json::to_vec(&users)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .start_file(file_path, options)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .write_all(&json_str)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                }
-                ALL_GROUPS_FILE => {
-                    let mut groups: HashMap<String, GroupInfo> = HashMap::new();
-                    iam_store
-                        .load_groups(&mut groups)
-                        .await
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-
-                    let json_str = serde_json::to_vec(&groups)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .start_file(file_path, options)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .write_all(&json_str)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                }
-                ALL_SVC_ACCTS_FILE => {
-                    let mut service_accounts = HashMap::new();
-                    iam_store
-                        .load_users(UserType::Svc, &mut service_accounts)
-                        .await
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-
-                    retain_exportable_service_accounts(&mut service_accounts);
-                    let mut svc_accts: HashMap<String, SRSvcAccCreate> = HashMap::new();
-                    for (k, acc) in service_accounts {
-                        let claims = iam_store
-                            .get_claims_for_svc_acc(&acc.credentials.access_key)
-                            .await
-                            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-
-                        let (sa, police) = iam_store
-                            .get_service_account(&acc.credentials.access_key)
-                            .await
-                            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-
-                        let police_json = if let Some(police) = police {
-                            police
-                                .to_export_value()
-                                .and_then(|document| serde_json::to_string(&document))
-                                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?
-                        } else {
-                            "null".to_string()
-                        };
-
-                        let svc_acc_create_req = SRSvcAccCreate {
-                            parent: acc.credentials.parent_user,
-                            access_key: k.clone(),
-                            secret_key: acc.credentials.secret_key,
-                            groups: acc.credentials.groups.unwrap_or_default(),
-                            claims,
-                            session_policy: SRSessionPolicy::from_json(&police_json).unwrap_or_default(),
-                            status: acc.credentials.status,
-                            name: sa.name.unwrap_or_default(),
-                            description: sa.description.unwrap_or_default(),
-                            expiration: sa.expiration,
-                            api_version: None,
-                        };
-                        svc_accts.insert(k.clone(), svc_acc_create_req);
-                    }
-
-                    let json_str = serde_json::to_vec(&svc_accts)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .start_file(file_path, options)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .write_all(&json_str)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                }
-                USER_POLICY_MAPPINGS_FILE => {
-                    let mut user_policy_mappings: HashMap<String, MappedPolicy> = HashMap::new();
-                    iam_store
-                        .load_mapped_policies(UserType::Reg, false, &mut user_policy_mappings)
-                        .await
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-
-                    let json_str = serde_json::to_vec(&user_policy_mappings)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .start_file(file_path, options)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .write_all(&json_str)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                }
-                GROUP_POLICY_MAPPINGS_FILE => {
-                    let mut group_policy_mappings = HashMap::new();
-                    iam_store
-                        .load_mapped_policies(GROUP_POLICY_MAPPING_USER_TYPE, true, &mut group_policy_mappings)
-                        .await
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-
-                    let json_str = serde_json::to_vec(&group_policy_mappings)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .start_file(file_path, options)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .write_all(&json_str)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                }
-                STS_USER_POLICY_MAPPINGS_FILE => {
-                    let mut sts_user_policy_mappings: HashMap<String, MappedPolicy> = HashMap::new();
-                    iam_store
-                        .load_mapped_policies(UserType::Sts, false, &mut sts_user_policy_mappings)
-                        .await
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    let json_str = serde_json::to_vec(&sts_user_policy_mappings)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .start_file(file_path, options)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                    zip_writer
-                        .write_all(&json_str)
-                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
-                }
-                _ => continue,
-            }
-        }
-
-        let zip_bytes = zip_writer
-            .finish()
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+        let zip_bytes = build_iam_export_archive(&iam_store, IAM_EXPORT_FILES).await?;
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/zip".parse().expect("valid header value"));
         header.insert(
             CONTENT_DISPOSITION,
             "attachment; filename=iam-assets.zip".parse().expect("valid header value"),
         );
-        header.insert(CONTENT_LENGTH, zip_bytes.get_ref().len().to_string().parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(zip_bytes.into_inner()), header))
+        header.insert(CONTENT_LENGTH, zip_bytes.len().to_string().parse().expect("valid header value"));
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(zip_bytes), header))
     }
+}
+
+pub(super) async fn build_iam_export_archive(iam_store: &IamSys<ObjectStore>, files: &[&str]) -> S3Result<Vec<u8>> {
+    let mut zip_writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+
+    for &file in files {
+        let file_path = path_join_buf(&[IAM_ASSETS_DIR, file]);
+        match file {
+            ALL_POLICIES_FILE => {
+                let policies: HashMap<String, rustfs_policy::policy::Policy> = iam_store
+                    .list_policies("")
+                    .await
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                let policies = policies
+                    .into_iter()
+                    .map(|(name, policy)| policy.to_export_value().map(|document| (name, document)))
+                    .collect::<Result<HashMap<_, _>, _>>()
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                let json_str = serde_json::to_vec(&policies)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .start_file(file_path, options)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .write_all(&json_str)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+            }
+            ALL_USERS_FILE => {
+                let mut users = HashMap::new();
+                iam_store
+                    .load_users(UserType::Reg, &mut users)
+                    .await
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+
+                let users: HashMap<String, AddOrUpdateUserReq> = users
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            k,
+                            AddOrUpdateUserReq {
+                                secret_key: v.credentials.secret_key,
+                                status: {
+                                    if v.credentials.status == "off" {
+                                        AccountStatus::Disabled
+                                    } else {
+                                        AccountStatus::Enabled
+                                    }
+                                },
+                                policy: None,
+                            },
+                        )
+                    })
+                    .collect::<HashMap<String, AddOrUpdateUserReq>>();
+
+                let json_str =
+                    serde_json::to_vec(&users).map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .start_file(file_path, options)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .write_all(&json_str)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+            }
+            ALL_GROUPS_FILE => {
+                let mut groups: HashMap<String, GroupInfo> = HashMap::new();
+                iam_store
+                    .load_groups(&mut groups)
+                    .await
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+
+                let json_str =
+                    serde_json::to_vec(&groups).map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .start_file(file_path, options)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .write_all(&json_str)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+            }
+            ALL_SVC_ACCTS_FILE => {
+                let mut service_accounts = HashMap::new();
+                iam_store
+                    .load_users(UserType::Svc, &mut service_accounts)
+                    .await
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+
+                retain_exportable_service_accounts(&mut service_accounts);
+                let mut svc_accts: HashMap<String, SRSvcAccCreate> = HashMap::new();
+                for (k, acc) in service_accounts {
+                    let claims = iam_store
+                        .get_claims_for_svc_acc(&acc.credentials.access_key)
+                        .await
+                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+
+                    let (sa, police) = iam_store
+                        .get_service_account(&acc.credentials.access_key)
+                        .await
+                        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+
+                    let police_json = if let Some(police) = police {
+                        police
+                            .to_export_value()
+                            .and_then(|document| serde_json::to_string(&document))
+                            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?
+                    } else {
+                        "null".to_string()
+                    };
+
+                    let svc_acc_create_req = SRSvcAccCreate {
+                        parent: acc.credentials.parent_user,
+                        access_key: k.clone(),
+                        secret_key: acc.credentials.secret_key,
+                        groups: acc.credentials.groups.unwrap_or_default(),
+                        claims,
+                        session_policy: SRSessionPolicy::from_json(&police_json).unwrap_or_default(),
+                        status: acc.credentials.status,
+                        name: sa.name.unwrap_or_default(),
+                        description: sa.description.unwrap_or_default(),
+                        expiration: sa.expiration,
+                        api_version: None,
+                    };
+                    svc_accts.insert(k.clone(), svc_acc_create_req);
+                }
+
+                let json_str = serde_json::to_vec(&svc_accts)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .start_file(file_path, options)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .write_all(&json_str)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+            }
+            USER_POLICY_MAPPINGS_FILE => {
+                let mut user_policy_mappings: HashMap<String, MappedPolicy> = HashMap::new();
+                iam_store
+                    .load_mapped_policies(UserType::Reg, false, &mut user_policy_mappings)
+                    .await
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+
+                let json_str = serde_json::to_vec(&user_policy_mappings)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .start_file(file_path, options)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .write_all(&json_str)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+            }
+            GROUP_POLICY_MAPPINGS_FILE => {
+                let mut group_policy_mappings = HashMap::new();
+                iam_store
+                    .load_mapped_policies(GROUP_POLICY_MAPPING_USER_TYPE, true, &mut group_policy_mappings)
+                    .await
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+
+                let json_str = serde_json::to_vec(&group_policy_mappings)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .start_file(file_path, options)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .write_all(&json_str)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+            }
+            STS_USER_POLICY_MAPPINGS_FILE => {
+                let mut sts_user_policy_mappings: HashMap<String, MappedPolicy> = HashMap::new();
+                iam_store
+                    .load_mapped_policies(UserType::Sts, false, &mut sts_user_policy_mappings)
+                    .await
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                let json_str = serde_json::to_vec(&sts_user_policy_mappings)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .start_file(file_path, options)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+                zip_writer
+                    .write_all(&json_str)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+            }
+            _ => continue,
+        }
+    }
+
+    zip_writer
+        .finish()
+        .map(Cursor::into_inner)
+        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))
 }
 
 /// Read one member of an IAM import archive, drawing from a shared expansion budget.
@@ -1651,7 +1656,7 @@ mod tests {
             .split("\n#[cfg(test)]\n")
             .next()
             .expect("production source");
-        let export = source_block(source, "impl Operation for ExportIam");
+        let export = source_block(source, "async fn build_iam_export_archive");
         let guard = export
             .find("retain_exportable_service_accounts(&mut service_accounts)")
             .expect("export uses the canonical reserved identity");
