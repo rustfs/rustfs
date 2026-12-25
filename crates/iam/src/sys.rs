@@ -3115,6 +3115,16 @@ where
             if !tolerated {
                 return Err(error.into());
             }
+            for statement in &policy.statements {
+                if let Err(statement_error) = statement.is_valid()
+                    && !matches!(
+                        statement_error,
+                        rustfs_policy::error::Error::PolicyError(rustfs_policy::policy::Error::KmsUnsupportedInBucketPolicy)
+                    )
+                {
+                    return Err(statement_error.into());
+                }
+            }
         }
 
         let plugin = Self::policy_plugin_state().await;
@@ -3394,7 +3404,7 @@ where
         } else {
             false
         };
-        let owner = !oidc && ((args.is_owner && !federated) || crate::is_root_access_key(parent_user));
+        let owner = args.is_owner && !federated;
         let parent = if federated || owner {
             None
         } else {
@@ -4768,7 +4778,7 @@ mod tests {
                     request.action = Action::S3Action(S3Action::ListBucketAction);
                     request.bucket = "bucket";
                     request.object = "";
-                    request.is_owner = false;
+                    request.is_owner = true;
                     let result = iam.is_allowed_with_resource_policy(&request, None).await;
                     assert!(
                         matches!(result, Ok(value) if value == expected),
@@ -4877,6 +4887,36 @@ mod tests {
                         "policy {document}, bucket {bucket}, expected {expected}, got {result:?}"
                     );
                 }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn legacy_kms_bucket_policy_still_validates_following_statements() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3:ListBucket")));
+                let claims = HashMap::new();
+                let mut request = args(ACCOUNT, &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                let invalid: BucketPolicy = serde_json::from_value(json!({
+                    "Version":"2012-10-17",
+                    "Statement":[
+                        {"Effect":"Allow","Principal":{"AWS":ACCOUNT},"Action":"kms:Decrypt",
+                         "Resource":"arn:aws:kms:us-east-1:123456789012:key/abc"},
+                        {"Effect":"Allow","Principal":{"AWS":ACCOUNT},"Action":"s3:ListBucket",
+                         "Resource":"arn:aws:s3:::bucket","NotResource":"arn:aws:s3:::other/*"}
+                    ]
+                }))
+                .expect("parse legacy KMS bucket policy with malformed trailing statement");
+                let result = iam.is_allowed_with_resource_policy(&request, Some(&invalid)).await;
+                assert!(
+                    result.is_err(),
+                    "policy validation must not stop at the tolerated KMS statement: {result:?}"
+                );
             })
             .await;
         }
