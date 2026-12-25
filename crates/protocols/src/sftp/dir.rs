@@ -321,12 +321,10 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         // historical write path and do not gain an existence probe. The file
         // key and the trailing-slash marker key can carry different policies,
         // so each probe is authorized against its exact key.
-        let mut can_head_object = false;
         for key in [object_key, dir_key.as_str()] {
             if !self.is_authorized(&S3Action::HeadObject, bucket, Some(key)).await? {
                 continue;
             }
-            can_head_object |= key == object_key;
             match self
                 .run_backend_with_err("head_object", self.storage.head_object(bucket, key, self.credentials()))
                 .await?
@@ -336,13 +334,13 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
                 Err(error) => return Err(s3_error_to_sftp("head_object", error)),
             }
         }
-        if can_head_object {
-            let list_input = ListObjectsV2Input::builder()
-                .bucket(BucketName::new(bucket.to_owned()).map_err(|e| s3_error_to_sftp("build_list_objects", e))?)
-                .prefix(dir_key.clone())
-                .max_keys(1)
-                .build();
-            if self.authorize_list_objects(&list_input).await.is_ok() {
+        let list_input = ListObjectsV2Input::builder()
+            .bucket(BucketName::new(bucket.to_owned()).map_err(|e| s3_error_to_sftp("build_list_objects", e))?)
+            .prefix(dir_key.clone())
+            .max_keys(1)
+            .build();
+        match self.authorize_list_objects(&list_input).await {
+            Ok(()) => {
                 let out = self
                     .run_backend("list_objects_v2", self.storage.list_objects_v2(&self.session_context, list_input))
                     .await?;
@@ -350,6 +348,8 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
                     return Err(SftpError::code(StatusCode::Failure));
                 }
             }
+            Err(error) if error.0 == StatusCode::PermissionDenied => {}
+            Err(error) => return Err(error),
         }
 
         let streaming = ByteStream::from_bytes(Bytes::new());
@@ -507,7 +507,7 @@ mod tests {
     use super::super::state::{DirCursor, HandleState, ListingContinuation};
     use super::super::test_support::{TEST_PART_SIZE, build_driver, build_driver_with_timeout, capture_tracing_at};
     use crate::common::dummy_storage::{DummyBackend, DummyError};
-    use crate::common::gateway::{S3Action, with_test_auth_override, with_test_iam_unavailable};
+    use crate::common::gateway::{S3Action, with_test_auth_override, with_test_auth_unavailable_for, with_test_iam_unavailable};
     use russh_sftp::protocol::StatusCode;
     use russh_sftp::server::Handler;
     use std::sync::Arc;
@@ -976,6 +976,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mkdir_implicit_directory_probe_handles_prefix_scoped_head_grants() {
+        for (label, head_grant_key, expected_head_key) in [
+            ("marker-only", "photos/2024/", "photos/2024/"),
+            ("file-only", "photos/2024", "photos/2024"),
+        ] {
+            let backend = Arc::new(DummyBackend::new());
+            backend.queue_head_object_not_found();
+            backend.queue_list_objects_v2_ok_with_keys(&["photos/2024/file"]);
+            let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+            let error = with_test_auth_override(
+                move |action, _, key| match action {
+                    S3Action::PutObject | S3Action::ListBucket => true,
+                    S3Action::HeadObject => key == Some(head_grant_key),
+                    _ => false,
+                },
+                driver.mkdir(10, "/bucket/photos/2024".to_string(), russh_sftp::protocol::FileAttributes::default()),
+            )
+            .await
+            .expect_err("an implicit directory must fail when ListBucket can see it");
+            assert!(matches!(StatusCode::from(error), StatusCode::Failure), "{label}");
+            let heads = backend.head_object_calls();
+            assert_eq!(heads.len(), 1, "{label}");
+            assert_eq!(heads[0].key, expected_head_key, "{label}");
+            assert_eq!(backend.list_objects_calls().len(), 1, "{label}");
+            assert!(backend.put_object_calls().is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mkdir_list_authorization_outage_fails_closed() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_not_found();
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+        let error = with_test_auth_unavailable_for(S3Action::ListBucket, async {
+            with_test_auth_override(
+                |action, _, _| matches!(action, S3Action::PutObject | S3Action::HeadObject),
+                driver.mkdir(11, "/bucket/photos/2024".to_string(), russh_sftp::protocol::FileAttributes::default()),
+            )
+            .await
+        })
+        .await
+        .expect_err("list authorization outage must fail closed");
+        assert!(matches!(StatusCode::from(error), StatusCode::Failure));
+        assert!(backend.list_objects_calls().is_empty());
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
     async fn mkdir_existing_marker_file_and_implicit_directory_fail() {
         for (label, queues) in [("marker", "marker"), ("file", "file"), ("implicit", "implicit")] {
             let backend = Arc::new(DummyBackend::new());
@@ -1020,11 +1069,18 @@ mod tests {
 
         assert!(matches!(StatusCode::from(error), StatusCode::Failure));
         assert!(backend.create_bucket_calls().is_empty());
+        assert!(
+            backend.create_bucket_if_absent_calls().is_empty(),
+            "existing bucket must fail before falling through to create_bucket_if_absent"
+        );
     }
 
     #[tokio::test]
     async fn mkdir_bucket_write_only_uses_create_only_and_reports_conflict() {
         let backend = Arc::new(DummyBackend::new());
+        // A write-only caller must not probe HeadBucket: if it did, this
+        // queued Ok would turn the first create into a conflict.
+        backend.queue_head_bucket_ok();
         backend.queue_create_bucket_ok();
         backend.queue_create_bucket_err(DummyError::BucketAlreadyExists("bucket".to_string()));
         let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);

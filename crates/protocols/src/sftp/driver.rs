@@ -671,6 +671,7 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
             key,
             attrs,
             open_attrs,
+            exclusive,
             phase,
         }) = removed
         else {
@@ -681,7 +682,7 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
             WritePhase::Buffering { part_buffer } => {
                 // Small-file path. No multipart state exists so nothing
                 // to abort on failure.
-                self.commit_write(&bucket, &key, &open_attrs, part_buffer).await?;
+                self.commit_write(&bucket, &key, &open_attrs, part_buffer, exclusive).await?;
             }
             WritePhase::Streaming {
                 upload_id,
@@ -718,7 +719,16 @@ impl<S: StorageBackend + Send + Sync + 'static> russh_sftp::server::Handler for 
                     build_write_tombstone(&bucket, &key, &attrs, upload_id.clone(), abort_authorized),
                 );
                 let result = self
-                    .close_streaming(&bucket, &key, upload_id, abort_authorized, part_buffer, uploaded_parts, next_part_number)
+                    .close_streaming(
+                        &bucket,
+                        &key,
+                        upload_id,
+                        abort_authorized,
+                        part_buffer,
+                        uploaded_parts,
+                        next_part_number,
+                        exclusive,
+                    )
                     .await;
                 match result {
                     Ok(()) => {
