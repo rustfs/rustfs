@@ -603,7 +603,9 @@ impl Statement {
                 break 'c false;
             }
 
-            self.conditions.evaluate_with_resolver(args.conditions, Some(&resolver)).await
+            self.conditions
+                .evaluate_for_effect(args.conditions, Some(&resolver), deny)
+                .await
         };
 
         self.effect.is_allowed(check)
@@ -815,12 +817,13 @@ impl BPStatement {
     }
 
     pub async fn is_allowed(&self, args: &BucketPolicyArgs<'_>) -> bool {
+        let deny = matches!(self.effect, Effect::Deny);
         let check = 'c: {
             if !self.request_reaches_condition_eval(args).await {
                 break 'c false;
             }
 
-            self.conditions.evaluate(args.conditions).await
+            self.conditions.evaluate_for_effect(args.conditions, None, deny).await
         };
 
         self.effect.is_allowed(check)
