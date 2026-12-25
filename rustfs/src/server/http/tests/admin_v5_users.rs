@@ -120,9 +120,18 @@ fn admin_v5_get_user_preserves_self_denials_and_scoped_admin_access() {
         }
         v5_json(get(READER, USERS, "").await, StatusCode::FORBIDDEN);
         v5_json(get(READER, MISSING, "").await, StatusCode::NOT_FOUND);
-        for query in ["view=ACCESS", "view=detail", "view=basic", "accessKey=other"] {
+        for query in ["view=UNKNOWN", "view=detail", "view=basic", "accessKey=other"] {
             v5_json(get(READER, SELF, query).await, StatusCode::BAD_REQUEST);
         }
+        assert_eq!(
+            v5_json(get(READER, SELF, "view=ACCESS").await, StatusCode::OK),
+            json!({
+                "name": "users/info-allowed",
+                "accessKey": "info-allowed",
+                "status": "ENABLED",
+                "policyStatus": {"state": "PERMISSION_DENIED"}
+            })
+        );
         iam.set_policy(
             USER,
             policy(json!([
