@@ -145,7 +145,7 @@ DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 ./scripts/s3-tests/run.s
   - `implemented`: run only the `implemented_tests.txt` whitelist (the PR gate)
   - `all`: run the entire upstream suite (used by the weekly full sweep)
 - `MAXFAIL`: Stop after N failures, `0` = never stop (default: `1`)
-- `XDIST`: Enable parallel execution with N workers (default: `0`, disabled)
+- `XDIST`: Enable parallel execution with N workers (default: `0`, disabled). Form POST cases share one worker to stay within the staging limit. Other cases still run in parallel.
 - `S3TESTS_REPO`: s3-tests repository URL (default: `https://github.com/ceph/s3-tests.git`)
 - `S3TESTS_REV`: Pinned s3-tests commit for reproducible runs
   - Bump deliberately: upstream changes can rename tests or change assertions,

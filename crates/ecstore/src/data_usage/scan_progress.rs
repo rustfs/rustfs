@@ -40,7 +40,7 @@ pub async fn load_bucket_scan_progress_for_admin(
 ) -> HashMap<String, BucketScanProgress> {
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     let read_deadline = deadline - ADMIN_USAGE_INCARNATION_TIMEOUT / 4;
-    tokio::time::timeout_at(deadline, load_progress(store, buckets, baseline, read_deadline, false))
+    tokio::time::timeout_at(deadline, load_progress(store, buckets, baseline, read_deadline, false, None))
         .await
         .unwrap_or_default()
 }
@@ -49,12 +49,16 @@ pub(super) async fn load_initial_bucket_scan_progress(
     store: Arc<ECStore>,
     buckets: &[String],
     baseline: &DataUsageInfo,
+    known_incarnations: &HashMap<String, String>,
 ) -> HashMap<String, BucketScanProgress> {
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     let read_deadline = deadline - ADMIN_USAGE_INCARNATION_TIMEOUT / 4;
-    tokio::time::timeout_at(deadline, load_progress(store, buckets, baseline, read_deadline, true))
-        .await
-        .unwrap_or_default()
+    tokio::time::timeout_at(
+        deadline,
+        load_progress(store, buckets, baseline, read_deadline, true, Some(known_incarnations)),
+    )
+    .await
+    .unwrap_or_default()
 }
 
 async fn bucket_progress_sources(
@@ -63,13 +67,17 @@ async fn bucket_progress_sources(
     sets: Arc<Vec<Arc<SetDisks>>>,
     movement_generation: u64,
     initial_baseline: Option<&DataUsageInfo>,
+    known_incarnation: Option<uuid::Uuid>,
 ) -> BoxStream<'static, ProgressEvent> {
-    let Some(incarnation) = store
-        .bucket_incarnation_id_from_disk(&bucket)
-        .await
-        .ok()
-        .filter(|id| !id.is_nil())
-    else {
+    let incarnation = match known_incarnation.filter(|id| !id.is_nil()) {
+        Some(id) => Some(id),
+        None => store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .ok()
+            .filter(|id| !id.is_nil()),
+    };
+    let Some(incarnation) = incarnation else {
         return futures::stream::empty().boxed();
     };
     if initial_baseline.as_ref().is_some_and(|baseline| {
@@ -151,6 +159,7 @@ async fn load_progress(
     baseline: &DataUsageInfo,
     read_deadline: tokio::time::Instant,
     initial_only: bool,
+    known_incarnations: Option<&HashMap<String, String>>,
 ) -> HashMap<String, BucketScanProgress> {
     let Some(epoch) = store.scanner_data_usage_publication_epoch().await else {
         return HashMap::new();
@@ -174,7 +183,19 @@ async fn load_progress(
     // source must not hide its healthy sample behind a whole-bucket future.
     let initial_baseline = initial_only.then_some(baseline);
     let work = futures::stream::iter(buckets.iter().cloned())
-        .map(|bucket| bucket_progress_sources(store.clone(), bucket, sets.clone(), movement_generation, initial_baseline))
+        .map(|bucket| {
+            let known_incarnation = known_incarnations
+                .and_then(|map| map.get(&bucket))
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok());
+            bucket_progress_sources(
+                store.clone(),
+                bucket,
+                sets.clone(),
+                movement_generation,
+                initial_baseline,
+                known_incarnation,
+            )
+        })
         .buffer_unordered(4)
         .flatten_unordered(4);
     let samples = collect_progress_until(read_deadline, work).await;

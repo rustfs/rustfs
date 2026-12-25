@@ -1034,6 +1034,21 @@ where
     }
 }
 
+fn mkcol_write_error(error: &(dyn std::error::Error + 'static)) -> FsError {
+    let s3_exists = error
+        .downcast_ref::<rustfs_s3_types::S3Error>()
+        .is_some_and(|err| matches!(err.code(), S3ErrorCode::PreconditionFailed | S3ErrorCode::BucketAlreadyExists));
+    #[cfg(test)]
+    let exists = s3_exists
+        || matches!(
+            error.downcast_ref::<crate::common::dummy_storage::DummyError>(),
+            Some(crate::common::dummy_storage::DummyError::BucketAlreadyExists(_))
+        );
+    #[cfg(not(test))]
+    let exists = s3_exists;
+    if exists { FsError::Exists } else { FsError::GeneralFailure }
+}
+
 impl<S> WebDavDriver<S>
 where
     S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
@@ -1069,12 +1084,20 @@ where
         self.session_context.credentials()
     }
 
-    fn is_missing_head_object_error(error: &str) -> bool {
-        let lower = error.to_ascii_lowercase();
-        lower.contains("nosuchkey")
-            || lower.contains("notfound")
-            || lower.contains("not found")
-            || lower.contains("status code: 404")
+    fn is_missing_head_object_error<E: std::fmt::Display + 'static>(error: &E) -> bool {
+        let any = error as &dyn std::any::Any;
+        if let Some(err) = any.downcast_ref::<rustfs_s3_types::S3Error>() {
+            return matches!(err.code(), S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchBucket);
+        }
+        #[cfg(test)]
+        if let Some(err) = any.downcast_ref::<crate::common::dummy_storage::DummyError>() {
+            return matches!(
+                err,
+                crate::common::dummy_storage::DummyError::NoSuchKey(_)
+                    | crate::common::dummy_storage::DummyError::NoSuchBucket(_)
+            );
+        }
+        false
     }
 
     async fn prefix_has_entries(&self, bucket: &str, prefix: &str) -> FsResult<bool> {
@@ -1087,7 +1110,10 @@ where
         self.storage
             .authorize_list_objects(&self.session_context, &list_input)
             .await
-            .map_err(|_| FsError::Forbidden)?;
+            .map_err(|error| match error {
+                AuthorizationError::AccessDenied => FsError::Forbidden,
+                AuthorizationError::IamUnavailable => FsError::GeneralFailure,
+            })?;
 
         let output = self
             .storage
@@ -1225,20 +1251,21 @@ where
     async fn probe_head_object(&self, bucket: &str, key: &str) -> FsResult<HeadObjectProbe> {
         let credentials = self.credentials();
 
-        if self
+        match self
             .storage
             .authorize_operation(&self.session_context, &S3Action::HeadObject, bucket, Some(key))
             .await
-            .is_err()
         {
-            return Ok(HeadObjectProbe::Forbidden);
+            Ok(()) => {}
+            Err(AuthorizationError::AccessDenied) => return Ok(HeadObjectProbe::Forbidden),
+            Err(AuthorizationError::IamUnavailable) => return Err(FsError::GeneralFailure),
         }
 
         match self.storage.head_object(bucket, key, credentials).await {
             Ok(output) => Ok(HeadObjectProbe::Found(Box::new(output))),
             Err(e) => {
                 let err_msg = e.to_string();
-                if Self::is_missing_head_object_error(&err_msg) {
+                if Self::is_missing_head_object_error(&e) {
                     Ok(HeadObjectProbe::Missing)
                 } else {
                     error!(
@@ -1341,7 +1368,7 @@ where
             return Ok((String::new(), None));
         }
 
-        if object.contains(path::GLOBAL_DIR_SUFFIX) {
+        if path::contains_dir_marker(&object) {
             return Err(FsError::GeneralFailure);
         }
 
@@ -1568,26 +1595,54 @@ where
                 .await
                 .map_err(|_| FsError::Forbidden)?;
 
-            if let Ok(output) = self.storage.list_objects_v2(&self.session_context, list_input).await {
-                // Delete all objects in this page
-                for obj in output.contents {
-                    let obj_key = obj.key.as_str();
-                    self.storage
-                        .authorize_operation(&self.session_context, &S3Action::DeleteObject, bucket, Some(obj_key))
-                        .await
-                        .map_err(|_| FsError::Forbidden)?;
+            let output = self
+                .storage
+                .list_objects_v2(&self.session_context, list_input)
+                .await
+                .map_err(|e| {
+                    error!(
+                        event = EVENT_WEBDAV_LIST_FAILED,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                        bucket = %bucket,
+                        prefix = "",
+                        error = %e,
+                        "webdav list failed"
+                    );
+                    FsError::GeneralFailure
+                })?;
 
-                    let _ = self.storage.delete_object(bucket, obj_key, self.credentials()).await;
-                }
+            // Delete all objects in this page
+            for obj in output.contents {
+                let obj_key = obj.key.as_str();
+                self.storage
+                    .authorize_operation(&self.session_context, &S3Action::DeleteObject, bucket, Some(obj_key))
+                    .await
+                    .map_err(|_| FsError::Forbidden)?;
 
-                // Check if there are more objects
-                if !output.is_truncated {
-                    break;
-                }
-                continuation_token = output.next_continuation_token;
-            } else {
+                self.storage
+                    .delete_object(bucket, obj_key, self.credentials())
+                    .await
+                    .map_err(|e| {
+                        error!(
+                            event = EVENT_WEBDAV_DELETE_FAILED,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                            state = "bucket_child_delete_failed",
+                            bucket = %bucket,
+                            object = %obj_key,
+                            error = %e,
+                            "webdav delete failed"
+                        );
+                        FsError::GeneralFailure
+                    })?;
+            }
+
+            // Check if there are more objects
+            if !output.is_truncated {
                 break;
             }
+            continuation_token = output.next_continuation_token;
         }
 
         // Then delete the bucket
@@ -1819,6 +1874,16 @@ where
                     .await
                     .map_err(|_| FsError::Forbidden)?;
 
+                // MKCOL on an existing file or collection must fail with 405
+                // instead of overwriting the directory marker. Unauthorized
+                // callers fail the write check above before any existence probe.
+                let lookup_key = key_str.trim_end_matches('/');
+                match self.resolve_path(&bucket, lookup_key).await {
+                    Ok(_) => return Err(FsError::Exists),
+                    Err(FsError::NotFound | FsError::Forbidden) => {}
+                    Err(error) => return Err(error),
+                }
+
                 // Create empty streaming blob for directory marker
                 let streaming_blob = ByteStream::from_bytes(Bytes::new());
 
@@ -1826,6 +1891,7 @@ where
                     .bucket(BucketName::new(bucket.clone()).map_err(|_| FsError::GeneralFailure)?)
                     .key(ObjectKey::new(dir_key.clone()).map_err(|_| FsError::GeneralFailure)?)
                     .content_length(0)
+                    .if_none_match("*".to_owned())
                     .content_type("application/x-directory".to_string())
                     .body(streaming_blob)
                     .build();
@@ -1844,6 +1910,10 @@ where
                         return Ok(());
                     }
                     Err(e) => {
+                        let failure = mkcol_write_error(&e);
+                        if matches!(failure, FsError::Exists) {
+                            return Err(failure);
+                        }
                         error!(
                             event = EVENT_WEBDAV_DIRECTORY_STATE,
                             component = LOG_COMPONENT_PROTOCOLS,
@@ -1854,18 +1924,48 @@ where
                             error = %e,
                             "WebDAV directory marker create failed"
                         );
-                        return Err(FsError::GeneralFailure);
+                        return Err(failure);
                     }
                 }
             }
 
-            // Create bucket
+            // Authorize bucket creation before probing so read-only callers
+            // receive Forbidden instead of Exists or backend probe failures.
             self.storage
                 .authorize_operation(&self.session_context, &S3Action::CreateBucket, &bucket, None)
                 .await
                 .map_err(|_| FsError::Forbidden)?;
 
-            match self.storage.create_bucket(&bucket, self.credentials()).await {
+            // MKCOL on an existing bucket must report Exists rather than
+            // silently succeeding through the idempotent CreateBucket path.
+            match self
+                .storage
+                .authorize_operation(&self.session_context, &S3Action::HeadBucket, &bucket, None)
+                .await
+            {
+                Ok(()) => match self.storage.head_bucket(&bucket, self.credentials()).await {
+                    Ok(_) => return Err(FsError::Exists),
+                    Err(error) => {
+                        let error = &error as &dyn std::any::Any;
+                        let missing = error
+                            .downcast_ref::<rustfs_s3_types::S3Error>()
+                            .is_some_and(|err| matches!(err.code(), S3ErrorCode::NoSuchBucket));
+                        #[cfg(test)]
+                        let missing = missing
+                            || matches!(
+                                error.downcast_ref::<crate::common::dummy_storage::DummyError>(),
+                                Some(crate::common::dummy_storage::DummyError::NoSuchBucket(_))
+                            );
+                        if !missing {
+                            return Err(FsError::GeneralFailure);
+                        }
+                    }
+                },
+                Err(AuthorizationError::AccessDenied) => {}
+                Err(AuthorizationError::IamUnavailable) => return Err(FsError::GeneralFailure),
+            }
+
+            match self.storage.create_bucket_if_absent(&bucket, self.credentials()).await {
                 Ok(_) => {
                     debug!(
                         event = EVENT_WEBDAV_DIRECTORY_STATE,
@@ -1878,6 +1978,10 @@ where
                     Ok(())
                 }
                 Err(e) => {
+                    let failure = mkcol_write_error(&e);
+                    if matches!(failure, FsError::Exists) {
+                        return Err(failure);
+                    }
                     error!(
                         event = EVENT_WEBDAV_DIRECTORY_STATE,
                         component = LOG_COMPONENT_PROTOCOLS,
@@ -1887,7 +1991,7 @@ where
                         error = %e,
                         "WebDAV bucket create failed"
                     );
-                    Err(FsError::GeneralFailure)
+                    Err(failure)
                 }
             }
         }
@@ -1937,31 +2041,71 @@ where
                         .await
                         .map_err(|_| FsError::Forbidden)?;
 
-                    if let Ok(output) = self.storage.list_objects_v2(&self.session_context, list_input).await {
-                        for obj in output.contents {
-                            let obj_key = obj.key.as_str();
-                            self.storage
-                                .authorize_operation(&self.session_context, &S3Action::DeleteObject, &bucket, Some(obj_key))
-                                .await
-                                .map_err(|_| FsError::Forbidden)?;
+                    let output = self
+                        .storage
+                        .list_objects_v2(&self.session_context, list_input)
+                        .await
+                        .map_err(|e| {
+                            error!(
+                                event = EVENT_WEBDAV_LIST_FAILED,
+                                component = LOG_COMPONENT_PROTOCOLS,
+                                subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                                bucket = %bucket,
+                                prefix = %prefix_with_slash,
+                                error = %e,
+                                "webdav list failed"
+                            );
+                            FsError::GeneralFailure
+                        })?;
 
-                            let _ = self.storage.delete_object(&bucket, obj_key, self.credentials()).await;
-                        }
+                    for obj in output.contents {
+                        let obj_key = obj.key.as_str();
+                        self.storage
+                            .authorize_operation(&self.session_context, &S3Action::DeleteObject, &bucket, Some(obj_key))
+                            .await
+                            .map_err(|_| FsError::Forbidden)?;
 
-                        if !output.is_truncated {
-                            break;
-                        }
-                        continuation_token = output.next_continuation_token;
-                    } else {
+                        self.storage
+                            .delete_object(&bucket, obj_key, self.credentials())
+                            .await
+                            .map_err(|e| {
+                                error!(
+                                    event = EVENT_WEBDAV_DELETE_FAILED,
+                                    component = LOG_COMPONENT_PROTOCOLS,
+                                    subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                                    state = "directory_child_delete_failed",
+                                    bucket = %bucket,
+                                    object = %obj_key,
+                                    error = %e,
+                                    "webdav delete failed"
+                                );
+                                FsError::GeneralFailure
+                            })?;
+                    }
+
+                    if !output.is_truncated {
                         break;
                     }
+                    continuation_token = output.next_continuation_token;
                 }
 
                 // Also delete the directory marker itself
-                let _ = self
-                    .storage
+                self.storage
                     .delete_object(&bucket, &prefix_with_slash, self.credentials())
-                    .await;
+                    .await
+                    .map_err(|e| {
+                        error!(
+                            event = EVENT_WEBDAV_DELETE_FAILED,
+                            component = LOG_COMPONENT_PROTOCOLS,
+                            subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                            state = "directory_marker_delete_failed",
+                            bucket = %bucket,
+                            object = %prefix_with_slash,
+                            error = %e,
+                            "webdav delete failed"
+                        );
+                        FsError::GeneralFailure
+                    })?;
 
                 return Ok(());
             }
@@ -1992,6 +2136,11 @@ where
                 .authorize_operation(&self.session_context, &S3Action::DeleteObject, &bucket, Some(&key))
                 .await
                 .map_err(|_| FsError::Forbidden)?;
+
+            match self.probe_head_object(&bucket, &key).await? {
+                HeadObjectProbe::Missing => return Err(FsError::NotFound),
+                HeadObjectProbe::Found(_) | HeadObjectProbe::Forbidden => {}
+            }
 
             match self.storage.delete_object(&bucket, &key, self.credentials()).await {
                 Ok(_) => {
@@ -2798,6 +2947,230 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mkcol_on_existing_file_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(0, None);
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/file.txt").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a file must fail with 405");
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_existing_directory_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_ok(0, None);
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/existing-dir/").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a directory must fail with 405");
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_existing_bucket_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_bucket_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "MKCOL on a bucket must fail with 405");
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_creates_a_bucket_only_after_confirmed_absence() {
+        let backend = DummyBackend::new();
+        backend.queue_head_bucket_err(DummyError::Injected("NoSuchBucket lookup timed out".to_string()));
+        backend.queue_create_bucket_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/").expect("path");
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+        assert!(matches!(result, Err(FsError::GeneralFailure)));
+        assert!(backend.create_bucket_calls().is_empty());
+
+        with_test_auth_override(|_, _, _| true, driver.create_dir(&path))
+            .await
+            .expect("missing bucket may be created");
+        assert_eq!(backend.create_bucket_if_absent_calls(), ["bucket"]);
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_bucket_write_only_create_only_conflict_returns_exists() {
+        let backend = DummyBackend::new();
+        // A write-only caller must not probe HeadBucket: if it did, this queued
+        // Ok would turn the first create into Exists before create_bucket_if_absent.
+        backend.queue_head_bucket_ok();
+        backend.queue_create_bucket_err(DummyError::BucketAlreadyExists("bucket".to_string()));
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/").expect("path");
+
+        let result =
+            with_test_auth_override(|action, _, _| matches!(action, S3Action::CreateBucket), driver.create_dir(&path)).await;
+
+        assert!(
+            matches!(result, Err(FsError::Exists)),
+            "write-only MKCOL on an existing bucket must fail with 405"
+        );
+        assert_eq!(backend.create_bucket_if_absent_calls(), ["bucket"]);
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_creates_missing_directory_marker() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_not_found();
+        backend.queue_put_object_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/new-dir").expect("path");
+
+        with_test_auth_override(|_, _, _| true, driver.create_dir(&path))
+            .await
+            .expect("MKCOL on a missing path creates the marker");
+
+        let puts = backend.put_object_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].key, "new-dir/");
+        assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn mkcol_maps_create_conflicts_to_exists() {
+        let conflict = rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::PreconditionFailed);
+        assert!(matches!(super::mkcol_write_error(&conflict), FsError::Exists));
+        let bucket_conflict = rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::BucketAlreadyExists);
+        assert!(matches!(super::mkcol_write_error(&bucket_conflict), FsError::Exists));
+        let other = DummyError::Injected("PreconditionFailed".to_owned());
+        assert!(matches!(super::mkcol_write_error(&other), FsError::GeneralFailure));
+    }
+
+    #[tokio::test]
+    async fn mkcol_write_only_creates_conditionally_without_reading() {
+        let backend = DummyBackend::new();
+        backend.queue_put_object_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/private").expect("path");
+        with_test_auth_override(|action, _, _| matches!(action, S3Action::PutObject), driver.create_dir(&path))
+            .await
+            .expect("write-only caller can create a missing marker");
+        assert!(backend.head_object_calls().is_empty());
+        assert!(backend.list_objects_calls().is_empty());
+        let puts = backend.put_object_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].key, "private/");
+        assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn mkcol_on_implicit_directory_returns_exists() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_not_found();
+        backend.queue_list_objects_v2_ok_with_keys(&["dir/file"]);
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/dir").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::Exists)), "implicit directory must report Exists");
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_head_object_text_not_found_is_not_treated_as_missing() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_err(DummyError::Injected("backend node not found".to_owned()));
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/dir").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.create_dir(&path)).await;
+
+        assert!(matches!(result, Err(FsError::GeneralFailure)));
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_probe_iam_outage_is_general_failure() {
+        let backend = DummyBackend::new();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+
+        let probe = with_test_iam_unavailable(driver.probe_head_object("bucket", "dir")).await;
+        assert!(matches!(probe, Err(FsError::GeneralFailure)));
+        assert!(backend.head_object_calls().is_empty());
+
+        let list = with_test_iam_unavailable(driver.prefix_has_entries("bucket", "dir/")).await;
+        assert!(matches!(list, Err(FsError::GeneralFailure)));
+        assert!(backend.list_objects_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkcol_read_only_caller_is_forbidden_before_probe() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(0, None);
+        backend.queue_head_bucket_ok();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+
+        let file_path = DavPath::new("/bucket/file.txt").expect("path");
+        let file_result = with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::PutObject | S3Action::CreateBucket),
+            driver.create_dir(&file_path),
+        )
+        .await;
+        assert!(
+            matches!(file_result, Err(FsError::Forbidden)),
+            "MKCOL must authorize PutObject before existence probing"
+        );
+        assert!(backend.head_object_calls().is_empty());
+        assert!(backend.put_object_calls().is_empty());
+
+        let bucket_path = DavPath::new("/bucket/").expect("path");
+        let bucket_result = with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::PutObject | S3Action::CreateBucket),
+            driver.create_dir(&bucket_path),
+        )
+        .await;
+        assert!(
+            matches!(bucket_result, Err(FsError::Forbidden)),
+            "MKCOL must authorize CreateBucket before existence probing"
+        );
+        assert!(backend.create_bucket_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_missing_object_returns_not_found() {
+        let backend = DummyBackend::new();
+        let driver = WebDavDriver::new(backend, Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/missing.txt").expect("path");
+
+        let result = with_test_auth_override(|_, _, _| true, driver.remove_file(&path)).await;
+
+        assert!(matches!(result, Err(FsError::NotFound)), "missing object DELETE must be 404");
+    }
+
+    #[tokio::test]
+    async fn delete_without_read_visibility_remains_idempotent() {
+        let backend = DummyBackend::new();
+        backend.queue_delete_object_ok();
+        let driver = WebDavDriver::new(backend, Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/delete-only.txt").expect("path");
+
+        let result =
+            with_test_auth_override(|action, _, _| !matches!(action, S3Action::HeadObject), driver.remove_file(&path)).await;
+
+        assert!(result.is_ok(), "delete-only callers must not lose idempotent DELETE");
+    }
+
     #[derive(Clone)]
     struct DummyStorage;
 
@@ -2872,6 +3245,14 @@ mod tests {
 
         async fn create_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error> {
             unreachable!("parse_path tests should not hit storage")
+        }
+
+        async fn create_bucket_if_absent(
+            &self,
+            bucket: &str,
+            credentials: &Credentials,
+        ) -> Result<CreateBucketOutput, Self::Error> {
+            self.create_bucket(bucket, credentials).await
         }
 
         async fn delete_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<DeleteBucketOutput, Self::Error> {
@@ -3080,6 +3461,7 @@ mod tests {
         delete_keys: Vec<String>,
         deleted_buckets: Vec<String>,
         fail_delete_keys: HashSet<String>,
+        fail_list: bool,
     }
 
     #[derive(Clone, Default)]
@@ -3192,6 +3574,10 @@ mod tests {
             _session: &SessionContext,
             input: ListObjectsV2Input,
         ) -> Result<ListObjectsV2Output, Self::Error> {
+            let fail_list = self.state.lock().expect("recording storage lock poisoned").fail_list;
+            if fail_list {
+                return Err(std::io::Error::other("injected list failure"));
+            }
             let prefix = input.prefix.unwrap_or_default();
             let mut keys: Vec<String> = self
                 .state
@@ -3223,6 +3609,14 @@ mod tests {
 
         async fn create_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<CreateBucketOutput, Self::Error> {
             unreachable!("create_bucket is not used in rename regression tests")
+        }
+
+        async fn create_bucket_if_absent(
+            &self,
+            bucket: &str,
+            credentials: &Credentials,
+        ) -> Result<CreateBucketOutput, Self::Error> {
+            self.create_bucket(bucket, credentials).await
         }
 
         async fn delete_bucket(&self, bucket: &str, _credentials: &Credentials) -> Result<DeleteBucketOutput, Self::Error> {
@@ -3402,13 +3796,23 @@ mod tests {
     #[test]
     fn parse_path_rejects_internal_directory_marker() {
         let driver = driver();
-        let path = DavPath::new("/bucket/__XLDIR__").expect("path should parse");
-
-        let err = driver
-            .parse_path(&path)
-            .expect_err("internal directory marker should be rejected");
-
-        assert_eq!(err, FsError::GeneralFailure);
+        for marker_path in [
+            "/bucket/__XLDIR__",
+            "/bucket/__XLDIR__/",
+            "/bucket/prefix__XLDIR__/file",
+            "/bucket/dir/__XLDIR__/child",
+        ] {
+            let path = DavPath::new(marker_path).expect("path should parse");
+            let err = driver
+                .parse_path(&path)
+                .expect_err("internal directory marker should be rejected");
+            assert_eq!(err, FsError::GeneralFailure);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let path = DavPath::new("/bucket/__xldir__").expect("path should parse");
+            assert_eq!(driver.parse_path(&path).expect_err("case variant"), FsError::GeneralFailure);
+        }
     }
 
     proptest::proptest! {
@@ -3434,7 +3838,7 @@ mod tests {
                         proptest::prop_assert!(!k.chars().any(char::is_control));
                         proptest::prop_assert!(!k.starts_with('/'));
                         proptest::prop_assert!(!k.split('/').any(|segment| segment == ".."));
-                        proptest::prop_assert!(!k.contains(rustfs_utils::path::GLOBAL_DIR_SUFFIX));
+                        proptest::prop_assert!(!rustfs_utils::path::contains_dir_marker(k));
                     }
                 }
             }
@@ -3496,6 +3900,74 @@ mod tests {
                 .objects
                 .contains_key(&("bucket".to_string(), "dir/child.txt".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn directory_delete_propagates_list_failure() {
+        let (driver, storage) = recording_driver(&[("bucket", "dir/child.txt", b"child")], &[]);
+        storage.state.lock().expect("recording storage lock poisoned").fail_list = true;
+        let path = DavPath::new("/bucket/dir/").expect("path should parse");
+
+        let err = with_test_auth_override(|_, _, _| true, driver.remove_dir(&path))
+            .await
+            .expect_err("list failure must fail the directory delete");
+
+        assert_eq!(err, FsError::GeneralFailure);
+        let state = storage.state.lock().expect("recording storage lock poisoned");
+        assert!(state.delete_keys.is_empty(), "no child or marker delete after a list failure");
+        assert!(
+            state
+                .objects
+                .contains_key(&("bucket".to_string(), "dir/child.txt".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn directory_delete_propagates_child_delete_failure() {
+        let (driver, storage) = recording_driver(&[("bucket", "dir/child.txt", b"child")], &["dir/child.txt"]);
+        let path = DavPath::new("/bucket/dir/").expect("path should parse");
+
+        let err = with_test_auth_override(|_, _, _| true, driver.remove_dir(&path))
+            .await
+            .expect_err("child delete failure must not report success");
+
+        assert_eq!(err, FsError::GeneralFailure);
+        let state = storage.state.lock().expect("recording storage lock poisoned");
+        assert!(
+            state
+                .objects
+                .contains_key(&("bucket".to_string(), "dir/child.txt".to_string()))
+        );
+        assert!(
+            !state.delete_keys.iter().any(|key| key == "dir/"),
+            "marker delete must not run after a failed child delete"
+        );
+    }
+
+    #[tokio::test]
+    async fn bucket_delete_propagates_list_and_child_delete_failures() {
+        let (driver, storage) = recording_driver(&[("bucket", "secret.txt", b"secret")], &[]);
+        storage.state.lock().expect("recording storage lock poisoned").fail_list = true;
+        let path = DavPath::new("/bucket/").expect("path should parse");
+
+        let err = with_test_auth_override(|_, _, _| true, driver.remove_dir(&path))
+            .await
+            .expect_err("list failure must fail the bucket delete");
+        assert_eq!(err, FsError::GeneralFailure);
+        {
+            let state = storage.state.lock().expect("recording storage lock poisoned");
+            assert!(state.delete_keys.is_empty());
+            assert!(state.deleted_buckets.is_empty());
+        }
+
+        let (driver, storage) = recording_driver(&[("bucket", "secret.txt", b"secret")], &["secret.txt"]);
+        let err = with_test_auth_override(|_, _, _| true, driver.remove_dir(&path))
+            .await
+            .expect_err("child delete failure must fail the bucket delete");
+        assert_eq!(err, FsError::GeneralFailure);
+        let state = storage.state.lock().expect("recording storage lock poisoned");
+        assert!(state.objects.contains_key(&("bucket".to_string(), "secret.txt".to_string())));
+        assert!(state.deleted_buckets.is_empty(), "bucket must survive a failed child delete");
     }
 
     #[tokio::test]

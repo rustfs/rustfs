@@ -41,7 +41,7 @@ pub mod bitrot {
 }
 
 pub mod bucket {
-    pub use crate::store::BucketIncarnationFenceGuard;
+    pub use crate::store::{BucketIncarnationFenceGuard, ManagedBucketRetirementOutcome};
     pub mod bandwidth {
         pub mod monitor {
             pub use crate::bucket::bandwidth::monitor::{BandwidthDetails, Monitor};
@@ -480,18 +480,18 @@ pub mod data_usage {
     pub use crate::data_usage::seed_bucket_usage_memory_for_test;
     pub use crate::data_usage::{AdminUsageSnapshot, ObservedBucketUsage, load_admin_usage_snapshot};
     pub use crate::data_usage::{
-        BucketUsagePendingReason, BucketUsageStatus, BucketUsageUnavailableReason, DATA_USAGE_CACHE_NAME, PutUsageReceipt,
-        apply_bucket_usage_memory_overlay, compute_bucket_usage, init_compression_total_memory_from_backend,
-        invalidate_admin_data_usage_snapshot_cache, invalidate_data_usage_snapshot_cache, live_bucket_usage_computations,
-        load_admin_data_usage_from_backend_cached, load_admin_data_usage_with_memory_overlay,
-        load_bucket_scan_progress_for_admin, load_bucket_usage_certification_from_backend_cached,
-        load_bucket_usage_from_backend_cached, load_compression_total_from_memory, load_data_usage_from_backend,
-        load_data_usage_from_backend_cached, quota_object_size, record_bucket_delete_marker_memory,
-        record_bucket_object_delete_memory, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
-        record_bucket_object_write_unknown_previous_memory, record_compression_total_memory,
+        BucketUsagePendingReason, BucketUsageStatus, BucketUsageUnavailableReason, DATA_USAGE_CACHE_NAME,
+        PrefixUsageInvalidationHook, PutUsageReceipt, apply_bucket_usage_memory_overlay, compute_bucket_usage,
+        init_compression_total_memory_from_backend, invalidate_admin_data_usage_snapshot_cache,
+        invalidate_data_usage_snapshot_cache, live_bucket_usage_computations, load_admin_data_usage_from_backend_cached,
+        load_admin_data_usage_with_memory_overlay, load_bucket_scan_progress_for_admin,
+        load_bucket_usage_certification_from_backend_cached, load_bucket_usage_from_backend_cached,
+        load_compression_total_from_memory, load_data_usage_from_backend, load_data_usage_from_backend_cached, quota_object_size,
+        record_bucket_delete_marker_memory, record_bucket_object_delete_memory, record_bucket_object_version_write_memory,
+        record_bucket_object_write_memory, record_bucket_object_write_unknown_previous_memory, record_compression_total_memory,
         refresh_bucket_usage_from_object_layer, refresh_versioned_bucket_usage_from_object_layer,
-        remove_bucket_usage_from_backend, replace_bucket_usage_memory_from_info, store_compression_total_in_backend,
-        store_data_usage_in_backend, verified_account_bucket_usage,
+        register_prefix_usage_invalidation_hook, remove_bucket_usage_from_backend, replace_bucket_usage_memory_from_info,
+        store_compression_total_in_backend, store_data_usage_in_backend, verified_account_bucket_usage,
     };
     pub use crate::data_usage::{get_bucket_usage_memory, lookup_degraded_bucket_usage_baseline};
 }
@@ -538,7 +538,7 @@ pub mod disk {
         QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RenameDataResp, STORAGE_FORMAT_FILE, SnapshotLeaseToken,
         UNCLEAN_SHUTDOWN_MARKER_PATH, UpdateMetadataOpts, VolumeInfo, WalkDirOptions, is_quota_mutation_fence_path, new_disk,
-        validate_batch_read_version_item_count, validate_format_control_path,
+        validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
     };
     pub use crate::disk::{BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION, can_coalesce_file_writer_bytes, write_file_writer_bytes};
     pub use crate::disk::{
@@ -604,10 +604,11 @@ pub mod runtime {
     pub use crate::runtime::global::set_object_store_resolver;
     pub use crate::runtime::instance::{InstanceContext, StagedLocalIdentitiesGuard, bootstrap_ctx};
     pub use crate::runtime::sources::{
-        ScannerRecoveryWakeHook, boot_time, bucket_monitor, deployment_id, endpoint_pools, expiry_state_handle,
-        first_cluster_node_is_local, global_lock_client, global_lock_clients, global_tier_config_mgr, local_disk_map_read,
-        object_store_handle, region, register_scanner_recovery_wake_hook, rustfs_port, setup_is_dist_erasure, setup_is_erasure,
-        setup_is_erasure_sd, transition_state_handle,
+        ScannerMaintenanceChangeHook, ScannerRecoveryWakeHook, boot_time, bucket_monitor, deployment_id, endpoint_pools,
+        expiry_state_handle, first_cluster_node_is_local, global_lock_client, global_lock_clients, global_tier_config_mgr,
+        local_disk_map_read, notify_scanner_maintenance_change, object_store_handle, region,
+        register_scanner_maintenance_change_hook, register_scanner_recovery_wake_hook, rustfs_port, setup_is_dist_erasure,
+        setup_is_erasure, setup_is_erasure_sd, transition_state_handle,
     };
     pub use crate::runtime::usage_watch::{
         SCANNER_USAGE_WATCH_COVERAGE_VERSION, SCANNER_USAGE_WATCH_LEASE_MS, ScannerUsageWatchKnown, ScannerUsageWatchObservation,
@@ -666,15 +667,16 @@ pub mod object {
         ERASURE_ALGORITHM, EcBlockSizeHintError, EcBlockSizeHintIgnoreReason, EcBlockSizeHintOutcome, EncryptionResolutionError,
         EncryptionResolutionErrorKind, GetObjectBodyCacheHook, GetObjectBodyCacheHookLookup, GetObjectBodySource,
         GetObjectReadCondition, GetObjectReadMetadata, GetObjectReader, GetObjectSink, GetObjectSinkSegmentFactory,
-        GetObjectSinkSegments, GetObjectSinkStream, GetObjectSinkWriter, NamespaceLockFence, ObjectEncryptionResolver,
-        ObjectInfo, ObjectLockConfigSnapshot, ObjectMutationHook, ObjectOptions, PutObjReader, QuotaAdmission,
-        RangedDecompressReader, ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition,
-        ResolvedEcBlockSize, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY, ScannerPublicationCommitScope,
-        ScannerPublicationCommitStartError, ScannerPublicationCommitState, ShardIntegrityWriteMode, StreamConsumer,
-        SwiftExpirationTarget, WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len,
-        is_supported_ec_block_size, lookup_get_object_body_cache_hook, parse_ec_block_size_hint,
-        register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint, take_ec_block_size_hint,
-        unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
+        GetObjectSinkSegments, GetObjectSinkStream, GetObjectSinkWriter, HourlyExpiryTarget as CurrentObjectSnapshot,
+        NamespaceLockFence, ObjectEncryptionResolver, ObjectInfo, ObjectLockConfigSnapshot, ObjectMutationHook, ObjectOptions,
+        PutObjReader, QuotaAdmission, RangedDecompressReader, ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest,
+        ReplicaTagRepairCondition, ResolvedEcBlockSize, SCANNER_PUBLICATION_LEASE_FENCE_METADATA_KEY,
+        ScannerPublicationCommitScope, ScannerPublicationCommitStartError, ScannerPublicationCommitState,
+        ShardIntegrityWriteMode, StreamConsumer, SwiftExpirationTarget, WriteCommitGuard, WriteCompletion,
+        get_object_body_cache_plaintext_len, is_supported_ec_block_size, lookup_get_object_body_cache_hook, notify_bucket_delete,
+        parse_ec_block_size_hint, register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint,
+        take_ec_block_size_hint, unregister_get_object_body_cache_hook, unregister_object_mutation_hook,
+        with_get_object_read_condition,
     };
     pub use crate::store::{
         ActiveMultipartPart, CompletedMultipartObject, PrepareSelectObjectSnapshotError, PreparedGetObjectReader,
@@ -753,7 +755,7 @@ pub mod rpc {
         PEER_REST_POOL_RELOAD_PAYLOAD, PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID,
         PEER_REST_SCANNER_RESET_YIELD_TOKEN, PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL,
         PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerCapabilityBitsetObservation, PeerDriveAdmissionView,
-        PeerFleetCapabilityObservation, PeerRestClient, PeerS3Client, RPC_CAPABILITY_BITSET_HEADER,
+        PeerFleetCapabilityObservation, PeerLiveEventsFilter, PeerRestClient, PeerS3Client, RPC_CAPABILITY_BITSET_HEADER,
         RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1, RpcReplayCacheAdmissionError, S3PeerSys,
         SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM, SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing,
         ScannerDirtyUsageAcknowledgement, ScannerPeerActivity, ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot,
@@ -893,16 +895,22 @@ pub mod tier {
 
 #[cfg(feature = "dst")]
 pub mod dst {
-    pub use crate::disk::dst_sim::{DstSimDisk, DstSimSetFixture, dst_object_options, make_dst_sim_set_disks};
+    pub use crate::disk::dst_sim::{
+        DstSimDisk, DstSimMultiPoolFixture, DstSimSetFixture, dst_object_options, make_dst_sim_ecstore, make_dst_sim_set_disks,
+    };
     pub use crate::disk::format::{DistributionAlgoVersion, FormatBackend, FormatErasureV3, FormatErasureVersion, FormatV3};
     pub use crate::disk::{
         CHECK_PART_DISK_NOT_FOUND, CHECK_PART_FILE_CORRUPT, CHECK_PART_FILE_NOT_FOUND, CHECK_PART_SUCCESS, CHECK_PART_UNKNOWN,
         CHECK_PART_VOLUME_NOT_FOUND,
     };
     pub use crate::store::init_format::{load_format_erasure, save_format_file};
+    pub use rustfs_dst_faults::buggify::Buggify;
     pub use rustfs_dst_faults::crash::{CrashPoint, CrashRegistry};
+    pub use rustfs_dst_faults::probe::ProbeRegistry;
     pub use rustfs_dst_runtime::{
+        clock::{Clock, SimClock, SimInstant},
         disk::{CrashSemantics, DiskError as SimDiskError, DiskFaultConfig, DiskIo, SimDiskIo},
+        network::{LinkFaultProfile, SimNetwork},
         rng::{RngSource, SimRng},
     };
     pub use rustfs_heal_contracts::heal_channel::{DriveState, HealOpts, HealScanMode};

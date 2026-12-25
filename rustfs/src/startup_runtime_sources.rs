@@ -43,6 +43,12 @@ pub(crate) fn publish_action_credentials_tolerant(
     }
 }
 
+/// Load the RPC secrets from the RPC secret file when one is configured.
+pub(crate) fn init_rpc_secrets()
+-> Result<Option<rustfs_credentials::RpcSecretFileLoaded>, rustfs_credentials::RpcSecretFileLoadError> {
+    rustfs_credentials::init_rpc_secrets()
+}
+
 pub(crate) fn publish_region(
     instance_ctx: &Arc<InstanceContext>,
     region: rustfs_s3_types::Region,

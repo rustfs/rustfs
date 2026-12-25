@@ -11,7 +11,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use rustix::fs::{Dir, FileType as NativeType, Mode, OFlags, SeekFrom};
+use rustix::fs::{Dir, FileType as NativeType, SeekFrom};
+#[cfg(target_os = "linux")]
+use rustix::fs::{Mode, OFlags};
 use sha2::{Digest, Sha256};
 
 use super::{DirEntry, DirectoryAnchor, EntryFileType, EntrySource, PositionedEntry};
@@ -62,10 +64,12 @@ pub(super) struct Reader {
     dir: Dir,
     parent: Arc<Path>,
     directory_type: FileType,
-    regular_type: Option<FileType>,
-    link_type: Option<FileType>,
+    regular_type: Option<EntryFileType>,
+    link_type: Option<EntryFileType>,
     identity: [u8; 32],
     next_cookie: Option<u64>,
+    #[cfg(target_os = "macos")]
+    track_anchors: bool,
     #[cfg(target_os = "macos")]
     page: DarwinPage,
 }
@@ -80,11 +84,33 @@ struct DarwinPage {
 
 impl Reader {
     pub(super) fn open(path: &Path, resume: Option<&DirectoryAnchor>) -> io::Result<Self> {
-        let fd = File::from(rustix::fs::open(
+        Self::open_inner(
             path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )?);
+            resume,
+            #[cfg(target_os = "macos")]
+            true,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn open_unindexed(path: &Path) -> io::Result<Self> {
+        Self::open_inner(path, None, false)
+    }
+
+    fn open_inner(
+        path: &Path,
+        resume: Option<&DirectoryAnchor>,
+        #[cfg(target_os = "macos")] track_anchors: bool,
+    ) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let fd = {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            rustix::fs::open(path, flags, Mode::empty())?
+        };
+        // A UUID child can exceed Darwin's PATH_MAX while its object's xl.meta still fits.
+        #[cfg(target_os = "macos")]
+        let fd = super::open_dir(path, true)?;
+        let fd = File::from(fd);
         let meta = fd.metadata()?;
         let identity = identity(&meta);
         let cookie = resume.map_or(0, |anchor| anchor.cookie);
@@ -112,6 +138,8 @@ impl Reader {
             identity,
             next_cookie: Some(cookie),
             #[cfg(target_os = "macos")]
+            track_anchors,
+            #[cfg(target_os = "macos")]
             page,
         };
         if let Some(expected) = resume {
@@ -131,6 +159,10 @@ impl Reader {
     }
 
     fn anchor(&mut self, record: &rustix::fs::DirEntry) -> Option<DirectoryAnchor> {
+        #[cfg(target_os = "macos")]
+        if !self.track_anchors {
+            return None;
+        }
         #[cfg(target_os = "linux")]
         let mut single = Sha256::new();
         #[cfg(target_os = "linux")]
@@ -163,18 +195,26 @@ impl Reader {
         })
     }
 
-    fn file_type(&mut self, kind: NativeType, name: &OsStr) -> Option<FileType> {
+    fn file_type(&mut self, kind: NativeType, name: &OsStr) -> Option<EntryFileType> {
         // std::fs::FileType has no public constructor. Reuse the observed type
         // only when the kernel dirent identified the same class. DT_UNKNOWN
         // and special files retain the per-entry symlink_metadata fallback.
         let cached = match kind {
-            NativeType::Directory => return Some(self.directory_type),
+            NativeType::Directory => return Some(EntryFileType::Os(self.directory_type)),
             NativeType::RegularFile => &mut self.regular_type,
             NativeType::Symlink => &mut self.link_type,
             _ => return None,
         };
         if cached.is_none() {
-            let ty = std::fs::symlink_metadata(self.parent.join(name)).ok()?.file_type();
+            let ty = match std::fs::symlink_metadata(self.parent.join(name)) {
+                Ok(meta) => EntryFileType::Os(meta.file_type()),
+                #[cfg(target_os = "macos")]
+                Err(error) if super::is_name_too_long(&error) => {
+                    let stat = rustix::fs::statat(&self.page.position, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()?;
+                    EntryFileType::Stat(super::EntryKind::from_raw_mode(stat.st_mode))
+                }
+                Err(_) => return None,
+            };
             if (ty.is_file() && kind == NativeType::RegularFile) || (ty.is_symlink() && kind == NativeType::Symlink) {
                 *cached = Some(ty);
             }
@@ -195,7 +235,7 @@ impl Reader {
                 continue;
             }
             let name = OsStr::from_bytes(bytes);
-            let file_type = self.file_type(raw.file_type(), name).map(EntryFileType::Os);
+            let file_type = self.file_type(raw.file_type(), name);
             return Some(Ok(DirEntry {
                 source: EntrySource::Positioned(Arc::new(PositionedEntry {
                     parent: self.parent.clone(),

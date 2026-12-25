@@ -527,6 +527,13 @@ name = "corpus_smoke"
 required-features = ["core"]
 
 [[bin]]
+name = "grpc_connection_generation"
+path = "fuzz_targets/grpc_connection_generation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "heal_admission"
 path = "fuzz_targets/heal_admission.rs"
 test = false
@@ -702,6 +709,22 @@ bench = false
 [[bin]]
 name = "fuzz_usage_cache_pages"
 path = "fuzz_targets/fuzz_usage_cache_pages.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_multipool_read_quorum"
+path = "fuzz_targets/fuzz_multipool_read_quorum.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_admin_inputs"
+path = "fuzz_targets/fuzz_admin_inputs.rs"
 required-features = ["core"]
 test = false
 doc = false

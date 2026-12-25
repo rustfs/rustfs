@@ -242,6 +242,8 @@ fn action_tag_metric_label(action: &Action) -> &'static str {
         Action::S3Action(S3Action::GetIncompleteUploadAction) => "get_incomplete_upload",
         Action::S3Action(S3Action::GetObjectAttributesAction) => "get_object_attributes",
         Action::S3Action(S3Action::GetObjectVersionAction) => "get_object_version",
+        Action::S3Action(S3Action::GetObjectVersionAclAction) => "get_object_version_acl",
+        Action::S3Action(S3Action::GetObjectAclAction) => "get_object_acl",
         Action::S3Action(S3Action::GetObjectVersionAttributesAction) => "get_object_version_attributes",
         Action::S3Action(S3Action::GetObjectTaggingAction) => "get_object_tagging",
         Action::S3Action(S3Action::DeleteObjectAction) => "delete_object",

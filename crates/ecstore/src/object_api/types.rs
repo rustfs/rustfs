@@ -1415,6 +1415,9 @@ pub struct ObjectOptions {
     /// Object and matching attributes observed when current-version expiry was scheduled.
     #[doc(hidden)]
     pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
+    /// Source observed by a copy, required to match under the delete write lock.
+    #[doc(hidden)]
+    pub rename_source: Option<Arc<HourlyExpiryTarget>>,
     /// Swift expiration generation and `x-delete-at` observed before deletion.
     /// Rechecked under the object write lock; never serialized or logged.
     #[doc(hidden)]
@@ -1535,9 +1538,10 @@ pub struct ObjectOptions {
     /// Proves an upper layer holds the bucket lifecycle sentinel. A separate
     /// fence avoids recursively acquiring the read lock behind a queued writer.
     pub bucket_lifecycle_lock_fence: Option<NamespaceLockFence>,
-    /// Retains the actual lifecycle guard for an owned multipart commit. A
-    /// lock-loss fence alone does not keep a cancelled caller's lock alive. The
-    /// owner also retains the continuous incarnation-validation coverage.
+    /// Retains the actual lifecycle guard for an owned object or multipart
+    /// commit. A lock-loss fence alone does not keep a cancelled caller's lock
+    /// alive. The owner also retains the continuous incarnation-validation
+    /// coverage.
     pub bucket_lifecycle_lock_owner: Option<Arc<crate::store::BucketIncarnationFenceGuard>>,
     pub replication_request: bool,
     /// True when the inbound request carried the
@@ -2939,8 +2943,30 @@ impl ObjectInfo {
             prefix,
             delimiter,
             after_version_marker,
-            false,
-            false,
+            VersionProjectionOptions::default(),
+        )
+        .await
+        .0
+    }
+
+    pub(crate) async fn from_meta_cache_entries_sorted_versions_bounded(
+        entries: &MetaCacheEntriesSorted,
+        bucket: &str,
+        prefix: &str,
+        delimiter: Option<String>,
+        after_version_marker: Option<VersionMarker>,
+        max_objects: Option<usize>,
+    ) -> Vec<ObjectInfo> {
+        Self::from_meta_cache_entries_sorted_versions_with_purge(
+            entries,
+            bucket,
+            prefix,
+            delimiter,
+            after_version_marker,
+            VersionProjectionOptions {
+                max_objects,
+                ..Default::default()
+            },
         )
         .await
         .0
@@ -2959,8 +2985,10 @@ impl ObjectInfo {
             prefix,
             delimiter,
             after_version_marker,
-            true,
-            false,
+            VersionProjectionOptions {
+                include_version_purge: true,
+                ..Default::default()
+            },
         )
         .await
         .0
@@ -2979,8 +3007,11 @@ impl ObjectInfo {
             prefix,
             delimiter,
             after_version_marker,
-            true,
-            true,
+            VersionProjectionOptions {
+                include_version_purge: true,
+                fail_on_decode_error: true,
+                ..Default::default()
+            },
         )
         .await;
         match error {
@@ -2995,11 +3026,18 @@ impl ObjectInfo {
         prefix: &str,
         delimiter: Option<String>,
         after_version_marker: Option<VersionMarker>,
-        include_version_purge: bool,
-        fail_on_decode_error: bool,
+        options: VersionProjectionOptions,
     ) -> (Vec<ObjectInfo>, Option<Error>) {
+        // Common-prefix listings filter prefixes against KeyMarker after projection,
+        // so only delimiter-free projections may stop at `max_keys + 1`.
+        let max_objects = options.max_objects.filter(|_| delimiter.is_none());
+        if max_objects == Some(0) {
+            return (Vec::new(), None);
+        }
+
         let vcfg = get_versioning_config(bucket).await.ok();
-        let mut objects = Vec::with_capacity(entries.entries().len());
+        let initial_capacity = max_objects.map_or(entries.entries().len(), |limit| entries.entries().len().min(limit));
+        let mut objects = Vec::with_capacity(initial_capacity);
         let mut prev_prefix = "";
         let mut after_version_marker = after_version_marker;
         for entry in entries.entries() {
@@ -3030,10 +3068,10 @@ impl ObjectInfo {
                     }
                 }
 
-                let mut file_infos = match entry.file_info_versions(bucket) {
+                let file_infos = match entry.file_info_versions(bucket) {
                     Ok(res) => res,
                     Err(err) => {
-                        if fail_on_decode_error {
+                        if options.fail_on_decode_error {
                             return (objects, Some(err.into()));
                         }
                         warn!("file_info_versions err {:?}", err);
@@ -3047,12 +3085,15 @@ impl ObjectInfo {
                     .map_or(0, |idx| idx + 1);
                 let versioned = vcfg.as_ref().is_some_and(|(v, _)| v.versioned(&entry.name));
 
-                for fi in file_infos.versions.drain(start_idx..) {
-                    if !include_version_purge && !fi.version_purge_status().is_empty() {
+                for fi in file_infos.versions.into_iter().skip(start_idx) {
+                    if !options.include_version_purge && !fi.version_purge_status().is_empty() {
                         continue;
                     }
 
                     objects.push(ObjectInfo::from_owned_file_info(fi, bucket, &entry.name, versioned));
+                    if max_objects.is_some_and(|limit| objects.len() >= limit) {
+                        return (objects, None);
+                    }
                 }
                 continue;
             }
@@ -3287,6 +3328,13 @@ impl ObjectInfo {
         }
         (checksums, is_multipart)
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct VersionProjectionOptions {
+    include_version_purge: bool,
+    fail_on_decode_error: bool,
+    max_objects: Option<usize>,
 }
 
 fn version_marker_index(file_infos: &rustfs_filemeta::FileInfoVersions, marker: VersionMarker) -> Option<usize> {
@@ -4072,6 +4120,314 @@ mod tests {
         );
         assert_eq!(lifecycle_versions.len(), 1, "lifecycle cleanup still needs the pending purge record");
         assert_eq!(lifecycle_versions[0].version_purge_status, VersionPurgeStatusType::Pending);
+    }
+
+    fn assert_object_info_fields_equal(left: &ObjectInfo, right: &ObjectInfo) {
+        assert_eq!(left.bucket, right.bucket);
+        assert_eq!(left.name, right.name);
+        assert_eq!(left.storage_class, right.storage_class);
+        assert_eq!(left.mod_time, right.mod_time);
+        assert_eq!(left.size, right.size);
+        assert_eq!(left.actual_size, right.actual_size);
+        assert_eq!(left.is_dir, right.is_dir);
+        assert_eq!(left.user_defined, right.user_defined);
+        assert_eq!(left.parity_blocks, right.parity_blocks);
+        assert_eq!(left.data_blocks, right.data_blocks);
+        assert_eq!(left.version_id, right.version_id);
+        assert_eq!(left.data_dir, right.data_dir);
+        assert_eq!(left.delete_marker, right.delete_marker);
+        assert_eq!(left.transition_version_state, right.transition_version_state);
+        assert_eq!(left.restore_ongoing, right.restore_ongoing);
+        assert_eq!(left.restore_expires, right.restore_expires);
+        assert_eq!(left.user_tags, right.user_tags);
+        assert_eq!(left.parts.len(), right.parts.len());
+        assert_eq!(left.is_latest, right.is_latest);
+        assert_eq!(left.content_type, right.content_type);
+        assert_eq!(left.content_encoding, right.content_encoding);
+        assert_eq!(left.expires, right.expires);
+        assert_eq!(left.num_versions, right.num_versions);
+        assert_eq!(left.successor_mod_time, right.successor_mod_time);
+        assert_eq!(left.etag, right.etag);
+        assert_eq!(left.inlined, right.inlined);
+        assert_eq!(left.replication_status_internal, right.replication_status_internal);
+        assert_eq!(left.replication_status, right.replication_status);
+        assert_eq!(left.version_purge_status_internal, right.version_purge_status_internal);
+        assert_eq!(left.version_purge_status, right.version_purge_status);
+        assert_eq!(left.replication_decision, right.replication_decision);
+        assert_eq!(left.checksum, right.checksum);
+        assert_eq!(left.ec_block_size, right.ec_block_size);
+    }
+
+    fn build_multi_version_entry(bucket: &str, key: &str, versions_per_key: usize, key_index: usize) -> MetaCacheEntry {
+        let base_time = OffsetDateTime::from_unix_timestamp(1_705_312_000).expect("valid base timestamp");
+        let mut fm = FileMeta::new();
+        for v in 0..versions_per_key {
+            let vid = Uuid::from_u128(((key_index as u128 + 1) << 32) | (v as u128 + 1));
+            fm.add_version(FileInfo {
+                volume: bucket.to_string(),
+                name: key.to_string(),
+                version_id: Some(vid),
+                mod_time: Some(base_time + time::Duration::seconds(v as i64)),
+                size: 4096 + v as i64,
+                metadata: HashMap::from([
+                    ("etag".to_string(), format!("{key_index:08x}{v:08x}")),
+                    ("content-type".to_string(), "application/octet-stream".to_string()),
+                ]),
+                ..Default::default()
+            })
+            .expect("test version should be added");
+        }
+        MetaCacheEntry {
+            name: key.to_string(),
+            metadata: fm.marshal_msg().expect("test metadata should marshal"),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_versions_projection_caps_materialization_to_max_keys_plus_one_and_matches_unbounded() {
+        const KEYS: usize = 1_001;
+        const VERSIONS_PER_KEY: usize = 100;
+        const MAX_KEYS: usize = 1_000;
+        const LOOKAHEAD_LIMIT: usize = MAX_KEYS + 1;
+
+        let bucket = "bounded-versions-bench";
+        let raw_entries: Vec<Option<MetaCacheEntry>> = (0..KEYS)
+            .map(|idx| Some(build_multi_version_entry(bucket, &format!("key-{idx:04}"), VERSIONS_PER_KEY, idx)))
+            .collect();
+        let entries = MetaCacheEntriesSorted {
+            o: rustfs_filemeta::MetaCacheEntries(raw_entries),
+            ..Default::default()
+        };
+
+        let unbounded = ObjectInfo::from_meta_cache_entries_sorted_versions(&entries, bucket, "", None, None).await;
+        let bounded =
+            ObjectInfo::from_meta_cache_entries_sorted_versions_bounded(&entries, bucket, "", None, None, Some(LOOKAHEAD_LIMIT))
+                .await;
+
+        assert_eq!(unbounded.len(), KEYS * VERSIONS_PER_KEY);
+        assert_eq!(bounded.len(), LOOKAHEAD_LIMIT);
+        assert_eq!(bounded.capacity(), LOOKAHEAD_LIMIT);
+        assert!(
+            bounded.capacity() * std::mem::size_of::<ObjectInfo>()
+                < unbounded.capacity() * std::mem::size_of::<ObjectInfo>() / 100
+        );
+        for (left, right) in bounded.iter().zip(unbounded.iter().take(LOOKAHEAD_LIMIT)) {
+            assert_object_info_fields_equal(left, right);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_versions_projection_skips_decoding_entries_past_limit() {
+        let bucket = "bounded-skip-decode";
+        let mut raw_entries = Vec::with_capacity(15);
+        for idx in 0..11 {
+            raw_entries.push(Some(build_multi_version_entry(bucket, &format!("key-{idx:04}"), 100, idx)));
+        }
+        // Entries after the 11th key are intentionally unreadable; failing on
+        // decode proves bounded projection never decodes them.
+        for idx in 11..15 {
+            raw_entries.push(Some(MetaCacheEntry {
+                name: format!("key-{idx:04}"),
+                metadata: vec![0xFF, 0x00, 0xFE],
+                ..Default::default()
+            }));
+        }
+        let entries = MetaCacheEntriesSorted {
+            o: rustfs_filemeta::MetaCacheEntries(raw_entries),
+            ..Default::default()
+        };
+
+        let (objects, error) = ObjectInfo::from_meta_cache_entries_sorted_versions_with_purge(
+            &entries,
+            bucket,
+            "",
+            None,
+            None,
+            VersionProjectionOptions {
+                fail_on_decode_error: true,
+                max_objects: Some(1_001),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(error.is_none(), "entries beyond max_keys + 1 must not be decoded");
+        assert_eq!(objects.len(), 1_001);
+        assert_eq!(objects.last().expect("lookahead entry must exist").name, "key-0010");
+    }
+
+    #[tokio::test]
+    async fn bounded_versions_projection_handles_zero_markers_delete_markers_null_and_purged() {
+        let bucket = "bounded-mixed";
+        let base_time = OffsetDateTime::from_unix_timestamp(1_705_312_000).expect("valid base timestamp");
+        let purge_status = || {
+            Some(crate::bucket::replication::replication_state_to_filemeta(&ReplicationState {
+                version_purge_status_internal: Some("arn:target-a=PENDING;".to_string()),
+                purge_targets: version_purge_statuses_map("arn:target-a=PENDING;"),
+                ..Default::default()
+            }))
+        };
+
+        // k0: newest -> oldest: purged_top, delete_marker_v, null version, regular_v, purged_bottom
+        let purged_bottom = Uuid::from_u128(10);
+        let regular_v = Uuid::from_u128(11);
+        let delete_marker_v = Uuid::from_u128(12);
+        let purged_top = Uuid::from_u128(13);
+        let mut fm0 = FileMeta::new();
+        fm0.add_version(FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(purged_bottom),
+            mod_time: Some(base_time),
+            ..Default::default()
+        })
+        .expect("add purged_bottom");
+        fm0.delete_version(&FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(purged_bottom),
+            replication_state_internal: purge_status(),
+            ..Default::default()
+        })
+        .expect("mark purged_bottom");
+        fm0.add_version(FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(regular_v),
+            mod_time: Some(base_time + time::Duration::seconds(1)),
+            size: 111,
+            ..Default::default()
+        })
+        .expect("add regular_v");
+        fm0.add_version(FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: None,
+            mod_time: Some(base_time + time::Duration::seconds(2)),
+            size: 222,
+            ..Default::default()
+        })
+        .expect("add null version");
+        fm0.add_version(FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(delete_marker_v),
+            deleted: true,
+            mod_time: Some(base_time + time::Duration::seconds(3)),
+            ..Default::default()
+        })
+        .expect("add delete marker");
+        fm0.add_version(FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(purged_top),
+            mod_time: Some(base_time + time::Duration::seconds(4)),
+            ..Default::default()
+        })
+        .expect("add purged_top");
+        fm0.delete_version(&FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(purged_top),
+            replication_state_internal: purge_status(),
+            ..Default::default()
+        })
+        .expect("mark purged_top");
+
+        // k1: all versions pending purge (0 visible)
+        let k1_purged = Uuid::from_u128(20);
+        let mut fm1 = FileMeta::new();
+        fm1.add_version(FileInfo {
+            volume: bucket.to_string(),
+            name: "k1".to_string(),
+            version_id: Some(k1_purged),
+            mod_time: Some(base_time),
+            ..Default::default()
+        })
+        .expect("add k1_purged");
+        fm1.delete_version(&FileInfo {
+            volume: bucket.to_string(),
+            name: "k1".to_string(),
+            version_id: Some(k1_purged),
+            replication_state_internal: purge_status(),
+            ..Default::default()
+        })
+        .expect("mark k1_purged");
+
+        // k2: 2 visible versions under a slash-prefixed key to also test delimiter path
+        let mut fm2 = FileMeta::new();
+        for (i, id) in [30u128, 31u128].into_iter().enumerate() {
+            fm2.add_version(FileInfo {
+                volume: bucket.to_string(),
+                name: "dir/k2".to_string(),
+                version_id: Some(Uuid::from_u128(id)),
+                mod_time: Some(base_time + time::Duration::seconds(i as i64)),
+                size: 300 + i as i64,
+                ..Default::default()
+            })
+            .expect("add k2 version");
+        }
+
+        let entries = MetaCacheEntriesSorted {
+            o: rustfs_filemeta::MetaCacheEntries(vec![
+                Some(MetaCacheEntry {
+                    name: "k0".to_string(),
+                    metadata: fm0.marshal_msg().expect("marshal fm0"),
+                    ..Default::default()
+                }),
+                Some(MetaCacheEntry {
+                    name: "k1".to_string(),
+                    metadata: fm1.marshal_msg().expect("marshal fm1"),
+                    ..Default::default()
+                }),
+                Some(MetaCacheEntry {
+                    name: "dir/k2".to_string(),
+                    metadata: fm2.marshal_msg().expect("marshal fm2"),
+                    ..Default::default()
+                }),
+            ]),
+            ..Default::default()
+        };
+
+        // max_objects = Some(0) short-circuits without materializing any ObjectInfo.
+        let zero = ObjectInfo::from_meta_cache_entries_sorted_versions_bounded(&entries, bucket, "", None, None, Some(0)).await;
+        assert!(zero.is_empty());
+
+        for marker in [
+            None,
+            Some(VersionMarker::Version(delete_marker_v)),
+            Some(VersionMarker::Null),
+            Some(VersionMarker::Version(regular_v)),
+        ] {
+            let unbounded = ObjectInfo::from_meta_cache_entries_sorted_versions(&entries, bucket, "", None, marker).await;
+            for limit in [1, 2, 3, 4, 5, 10] {
+                let bounded =
+                    ObjectInfo::from_meta_cache_entries_sorted_versions_bounded(&entries, bucket, "", None, marker, Some(limit))
+                        .await;
+                let expected_len = unbounded.len().min(limit);
+                assert_eq!(bounded.len(), expected_len, "bounded length mismatch for marker={marker:?} limit={limit}");
+                for (left, right) in bounded.iter().zip(unbounded.iter().take(expected_len)) {
+                    assert_object_info_fields_equal(left, right);
+                }
+            }
+        }
+
+        // Delimiter requests keep unbounded projection even if a limit is supplied.
+        let delim_unbounded =
+            ObjectInfo::from_meta_cache_entries_sorted_versions(&entries, bucket, "", Some("/".to_string()), None).await;
+        let delim_with_limit = ObjectInfo::from_meta_cache_entries_sorted_versions_bounded(
+            &entries,
+            bucket,
+            "",
+            Some("/".to_string()),
+            None,
+            Some(1),
+        )
+        .await;
+        assert_eq!(delim_with_limit.len(), delim_unbounded.len());
+        for (left, right) in delim_with_limit.iter().zip(delim_unbounded.iter()) {
+            assert_object_info_fields_equal(left, right);
+        }
     }
 
     #[test]

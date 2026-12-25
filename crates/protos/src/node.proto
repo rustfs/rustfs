@@ -1412,6 +1412,14 @@ message GetLiveEventsRequest {
   // empty event payload so a fresh stream can start at its subscription point
   // instead of replaying retained pre-subscription history.
   bool head_only = 5;
+  // Optional listener filter. Responders skip retained events that do not
+  // match before counting them toward limit; empty fields and zero masks match
+  // everything so older callers and responders remain compatible.
+  string filter_bucket = 6;
+  string filter_prefix = 7;
+  string filter_suffix = 8;
+  uint64 event_mask_lo = 9;
+  uint64 event_mask_hi = 10;
 }
 
 message GetLiveEventsResponse {

@@ -772,16 +772,33 @@ mod tests {
         let key = "checksum-type-mismatch.bin";
         let (upload_id, completed_parts) = start_full_object_crc32_upload(&client, bucket, key, &[&part1, &part2]).await;
 
-        let err = client
-            .complete_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(&upload_id)
-            .multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(completed_parts)).build())
-            // The upload was created as FULL_OBJECT; claiming COMPOSITE here
-            // contradicts it.
+        let complete = || {
+            client
+                .complete_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(&upload_id)
+                .multipart_upload(
+                    CompletedMultipartUpload::builder()
+                        .set_parts(Some(completed_parts.clone()))
+                        .build(),
+                )
+        };
+
+        // A full-object value paired with COMPOSITE conflicts within the request itself.
+        let conflict = complete()
             .checksum_type(SdkChecksumType::Composite)
             .checksum_crc32(full_object_crc32.clone())
+            .send()
+            .await
+            .expect_err("a full-object CRC32 cannot describe a composite checksum")
+            .into_service_error();
+        assert_eq!(conflict.meta().code(), Some("InvalidRequest"));
+        assert!(conflict.meta().message().unwrap_or_default().contains("x-amz-checksum-type"));
+
+        // Omit the value so the server has to compare the type with the upload record.
+        let err = complete()
+            .checksum_type(SdkChecksumType::Composite)
             .send()
             .await
             .expect_err("COMPOSITE on a FULL_OBJECT upload must be rejected");
@@ -813,6 +830,33 @@ mod tests {
             .await
             .expect("upload must survive the rejected completion");
         assert_eq!(listed.parts().len(), 2, "both parts must still be listed after the rejection");
+
+        complete()
+            .checksum_type(SdkChecksumType::FullObject)
+            .checksum_crc32(full_object_crc32.clone())
+            .send()
+            .await
+            .expect("a corrected completion must succeed on the same upload");
+
+        let object = client
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .checksum_mode(ChecksumMode::Enabled)
+            .send()
+            .await
+            .expect("get the completed object");
+        assert_eq!(object.checksum_crc32(), Some(full_object_crc32.as_str()));
+        assert_eq!(
+            object
+                .body
+                .collect()
+                .await
+                .expect("read the completed object")
+                .into_bytes()
+                .as_ref(),
+            content.as_slice()
+        );
 
         info!("PASSED: contradicting checksum type rejected as InvalidRequest");
     }

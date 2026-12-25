@@ -329,16 +329,28 @@ impl DataUsageCache {
         store: Arc<S>,
         prepared: Option<(String, Vec<u8>, DataUsageCacheRevision)>,
         expected_epoch: Option<u64>,
+        bucket: Option<&persistence::CacheBucket>,
     ) {
         let (Some((path, data, revision)), Some(epoch)) = (prepared, expected_epoch) else {
             return;
         };
         // A diagnostic write failure must not invalidate a durable checkpoint.
         // The next admitted checkpoint retries, with no request-path S3 listing.
-        let result = timeout(
-            Duration::from_secs(2),
-            crate::save_config_with_publication_admission_for_epoch(store, &path, data, revision.preconditions(), epoch),
-        )
+        let result = timeout(Duration::from_secs(2), async {
+            let bucket_fence = persistence::CacheBucket::write_fence(bucket, store.as_ref()).await?;
+            let Some(_admission) = scanner_publication_admission_for_epoch(store.clone(), epoch).await else {
+                return Err(StorageError::other(crate::SCANNER_PUBLICATION_EPOCH_CHANGED));
+            };
+            crate::save_bucket_metadata_with_preconditions(
+                store,
+                &path,
+                Bytes::from(data),
+                None,
+                revision.preconditions(),
+                bucket_fence,
+            )
+            .await
+        })
         .await;
         rustfs_scanner_metrics::metrics::global_metrics().record_scanner_progress_write(matches!(result, Ok(Ok(_))));
     }

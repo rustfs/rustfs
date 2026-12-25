@@ -286,6 +286,14 @@ impl TryFrom<&str> for Action {
     }
 }
 
+impl std::str::FromStr for Action {
+    type Err = Error;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 /// S3 Vectors actions from the fixed 2025-07-15 service model.
 #[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, IntoStaticStr, Debug, Copy, EnumString)]
 #[serde(try_from = "&str", into = "&str")]
@@ -387,6 +395,8 @@ pub enum S3Action {
     GetIncompleteUploadAction,
     #[strum(serialize = "s3:GetObjectAcl")]
     GetObjectAclAction,
+    #[strum(serialize = "s3:GetObjectVersionAcl")]
+    GetObjectVersionAclAction,
     #[strum(serialize = "s3:GetObjectAttributes")]
     GetObjectAttributesAction,
     #[strum(serialize = "s3:HeadBucket")]
@@ -736,7 +746,8 @@ impl AdminAction {
     pub(crate) fn is_table_resource_scoped(&self) -> bool {
         matches!(
             self,
-            AdminAction::GetTableBucketAction
+            AdminAction::GetTableCatalogAction
+                | AdminAction::GetTableBucketAction
                 | AdminAction::SetTableBucketAction
                 | AdminAction::MigrateTableCatalogAction
                 | AdminAction::GetTableNamespaceAction
@@ -1127,6 +1138,38 @@ mod tests {
     }
 
     #[test]
+    fn get_object_version_acl_is_distinct_from_get_object_acl() {
+        let current = Action::S3Action(S3Action::GetObjectAclAction);
+        let version = Action::S3Action(S3Action::GetObjectVersionAclAction);
+        let name: &str = (&version).into();
+        assert_eq!(name, "s3:GetObjectVersionAcl");
+        assert_eq!(Action::try_from("s3:GetObjectVersionAcl").expect("parse versioned ACL action"), version);
+
+        let version_only = ActionSet(vec![version]);
+        assert!(
+            !version_only.is_match_for_effect(&current, false),
+            "GetObjectVersionAcl must not allow GetObjectAcl"
+        );
+        assert!(
+            !version_only.is_match_for_effect(&current, true),
+            "GetObjectVersionAcl must not deny GetObjectAcl"
+        );
+        assert!(version_only.is_match_for_effect(&version, false));
+        assert!(version_only.is_match_for_effect(&version, true));
+
+        let current_only = ActionSet(vec![current]);
+        assert!(
+            !current_only.is_match_for_effect(&version, false),
+            "GetObjectAcl must not allow GetObjectVersionAcl"
+        );
+        assert!(
+            !current_only.is_match_for_effect(&version, true),
+            "GetObjectAcl must not deny GetObjectVersionAcl"
+        );
+        assert!(current_only.is_match_for_effect(&current, false));
+    }
+
+    #[test]
     fn plugin_delegation_actions_are_explicit_and_unscoped() {
         for (name, expected) in [
             ("admin:GetPluginDelegation", AdminAction::GetPluginDelegationAction),
@@ -1250,6 +1293,9 @@ mod tests {
         assert_eq!(migrate_action, AdminAction::MigrateTableCatalogAction);
         assert!(get_action.is_valid());
         assert!(migrate_action.is_valid());
+        assert!(get_action.is_table_resource_scoped());
+        assert!(get_action.is_resource_scoped());
+        assert!(migrate_action.is_table_resource_scoped());
     }
 
     #[test]

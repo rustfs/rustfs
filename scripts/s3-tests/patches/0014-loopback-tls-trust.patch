@@ -1,0 +1,14 @@
+--- a/s3tests/functional/__init__.py
++++ b/s3tests/functional/__init__.py
+@@ -210,4 +210,11 @@
+     except configparser.NoOptionError:
+         config.default_ssl_verify = False
++
++    # Use the same loopback CA for botocore, requests and raw TLS sockets.
++    ca_bundle = cfg.get('DEFAULT', 'ssl_ca_bundle', fallback=None)
++    if config.default_is_secure and ca_bundle:
++        config.default_ssl_verify = ca_bundle
++        os.environ['REQUESTS_CA_BUNDLE'] = ca_bundle
++        os.environ['SSL_CERT_FILE'] = ca_bundle
+
+     # Disable InsecureRequestWarning reported by urllib3 when ssl_verify is False

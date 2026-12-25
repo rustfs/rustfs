@@ -1279,6 +1279,11 @@ impl Drop for RemotePeerS3Client {
 }
 
 impl RemotePeerS3Client {
+    #[cfg(test)]
+    pub(super) fn is_faulty_for_test(&self) -> bool {
+        self.health.is_faulty()
+    }
+
     fn encode_delete_bucket_options(opts: &DeleteBucketOptions) -> Result<String> {
         let mut remote_opts = opts.clone();
         // Older peers promote `force_if_empty` to recursive force after their
@@ -1377,7 +1382,7 @@ impl RemotePeerS3Client {
                             let span = Self::recovery_monitor_span(&addr_clone);
 
                             super::spawn_background_monitor(span, async move {
-                                Self::monitor_remote_peer_recovery(addr_clone, health_clone, cancel_clone).await;
+                                Self::monitor_remote_peer_recovery(addr_clone, health_clone, cancel_clone, true).await;
                             });
                         }
                     }
@@ -1391,6 +1396,7 @@ impl RemotePeerS3Client {
         addr: String,
         health: Arc<DiskHealthTracker>,
         cancel_token: CancellationToken,
+        mut transport_failed: bool,
     ) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             let mut interval = time::interval(Duration::from_secs(5)); // Check every 5 seconds
@@ -1401,11 +1407,24 @@ impl RemotePeerS3Client {
                         return;
                     }
                     _ = interval.tick() => {
-                        if Self::perform_connectivity_check(&addr).await.is_ok() {
-                            info!("Remote peer recovered: {}", addr);
-                            health.set_ok();
+                        if Self::perform_connectivity_check(&addr).await.is_err() {
+                            transport_failed = true;
+                            continue;
+                        }
+                        if cancel_token.is_cancelled() || !health.is_faulty() {
                             return;
                         }
+                        // An operation timeout alone can mean overload. Restored TCP
+                        // connectivity only wakes probes. Each drive still has to
+                        // pass its own recovery checks before it can serve I/O.
+                        if transport_failed {
+                            super::remote_locker::expedite_lock_probe_for_peer(&addr);
+                            let key = rustfs_io_metrics::internode_metrics::normalize_peer_key(&addr);
+                            super::remote_disk::peer_health_for_addr(key).notify_recovery_probe();
+                        }
+                        info!("Remote peer recovered: {}", addr);
+                        health.set_ok();
+                        return;
                     }
                 }
             }
@@ -1498,7 +1517,7 @@ impl RemotePeerS3Client {
                 let addr = self.addr.clone();
                 let span = Self::recovery_monitor_span(&addr);
                 super::spawn_background_monitor(span, async move {
-                    Self::monitor_remote_peer_recovery(addr, health, cancel_token).await;
+                    Self::monitor_remote_peer_recovery(addr, health, cancel_token, false).await;
                 });
             }
         })

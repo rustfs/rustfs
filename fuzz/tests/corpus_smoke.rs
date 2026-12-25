@@ -56,6 +56,16 @@ fn smoke_fuzz_usage_observation() {
 }
 
 #[test]
+fn smoke_fuzz_multipool_read_quorum() {
+    replay_checked_in_corpus("fuzz_multipool_read_quorum", rustfs_fuzz::fuzz_multipool_read_quorum);
+}
+
+#[test]
+fn smoke_fuzz_admin_inputs() {
+    replay_checked_in_corpus("fuzz_admin_inputs", rustfs_fuzz::fuzz_admin_inputs);
+}
+
+#[test]
 fn smoke_fuzz_compression_stream() {
     replay_checked_in_corpus("fuzz_compression_stream", rustfs_fuzz::fuzz_compression_stream);
 }

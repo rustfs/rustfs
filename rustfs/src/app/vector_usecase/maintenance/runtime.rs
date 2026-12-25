@@ -41,12 +41,12 @@ pub(crate) fn spawn(
         let config = app.server_config().get().unwrap_or_default();
         let enabled = super::super::s3vectors_enabled_from_env();
         if enabled {
-            run_directory_pass(&app, &cancellation).await;
+            run_directory_pass_with_requests(&app, None, &cancellation).await;
         }
         if cancellation.is_cancelled() {
             return Ok(());
         }
-        let result = admitted_runtime(app.clone(), server, config, node_admission, &cancellation).await;
+        let result = admitted_runtime(app.clone(), server.clone(), config, node_admission, &cancellation).await;
         let mut worker = match result {
             Ok(Some(worker)) => worker,
             Ok(None) => return Ok(()),
@@ -64,16 +64,48 @@ pub(crate) fn spawn(
         let period = crate::table_catalog::DEFAULT_VECTOR_BUCKET_RESERVATION_LEASE;
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let result = loop {
-            tokio::select! {
-                biased;
-                result = worker.join_result() => break result,
-                _ = cancellation.cancelled() => break worker.join_result().await,
-                _ = interval.tick(), if enabled => {
-                    tokio::select! {
-                        biased;
-                        result = worker.join_result() => break result,
-                        () = run_directory_pass(&app, &cancellation) => {}
+        let directory_runtime = app.vector_bucket_directory_runtime();
+        let result = 'run: {
+            let mut deferred_backoff_until: Option<tokio::time::Instant> = None;
+            if enabled {
+                let deferred_only = tokio::select! {
+                    biased;
+                    result = worker.join_result() => break 'run result,
+                    deferred_only = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => deferred_only,
+                };
+                deferred_backoff_until =
+                    deferred_only.then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(100));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    result = worker.join_result() => break result,
+                    _ = cancellation.cancelled() => break worker.join_result().await,
+                    _ = directory_runtime.bucket_retirement_notified(), if enabled => {
+                        if let Some(until) = deferred_backoff_until
+                            && tokio::time::Instant::now() < until
+                        {
+                            tokio::select! {
+                                biased;
+                                result = worker.join_result() => break result,
+                                _ = cancellation.cancelled() => break worker.join_result().await,
+                                _ = tokio::time::sleep_until(until) => {}
+                            }
+                        }
+                        let deferred_only = tokio::select! {
+                            biased;
+                            result = worker.join_result() => break result,
+                            deferred_only = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => deferred_only,
+                        };
+                        deferred_backoff_until = deferred_only.then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(100));
+                    }
+                    _ = interval.tick(), if enabled => {
+                        let deferred_only = tokio::select! {
+                            biased;
+                            result = worker.join_result() => break result,
+                            deferred_only = run_directory_pass_with_requests(&app, Some(&server.text_build_requests), &cancellation) => deferred_only,
+                        };
+                        deferred_backoff_until = deferred_only.then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(100));
                     }
                 }
             }
@@ -139,7 +171,7 @@ pub(crate) fn ensure_directory_initialized(
                 let imported = usecase
                     .import_legacy_vector_buckets(&crate::app::storage_api::managed::AccountNamespaceId::empty(), &region)
                     .await;
-                recover_directory(app, single_node_restart).await;
+                recover_directory(app, single_node_restart, None).await;
                 imported
             })
             .await?;
@@ -154,20 +186,31 @@ fn directory_region(app: &AppContext) -> String {
         .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned())
 }
 
+#[cfg(test)]
 pub(in crate::app::vector_usecase) async fn run_directory_pass(app: &Arc<AppContext>, cancellation: &CancellationToken) {
+    let _ = run_directory_pass_with_requests(app, None, cancellation).await;
+}
+
+/// Returns `true` when the pass observed at least one `Deferred` retirement and zero
+/// `CleanedUp` completions, allowing notification bursts to coalesce cleanly.
+async fn run_directory_pass_with_requests(
+    app: &Arc<AppContext>,
+    text_build_requests: Option<&crate::table_catalog::VectorTextBuildRequests>,
+    cancellation: &CancellationToken,
+) -> bool {
     if cancellation.is_cancelled() {
-        return;
+        return false;
     }
     if app.vector_bucket_directory_runtime().startup.initialized() {
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => {}
-            () = recover_directory(app, false) => {}
+            _ = cancellation.cancelled() => false,
+            deferred_only = recover_directory(app, false, text_build_requests) => deferred_only,
         }
     } else {
         let result = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return,
+            _ = cancellation.cancelled() => return false,
             result = ensure_directory_initialized(app) => result,
         };
         if let Err(error) = result {
@@ -177,26 +220,52 @@ pub(in crate::app::vector_usecase) async fn run_directory_pass(app: &Arc<AppCont
                 error = %error,
                 "Vector bucket directory initialization failed"
             );
+            false
+        } else if text_build_requests.is_some() && !cancellation.is_cancelled() {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => false,
+                deferred_only = recover_directory(app, false, text_build_requests) => deferred_only,
+            }
+        } else {
+            false
         }
     }
 }
 
-async fn recover_directory(app: &Arc<AppContext>, single_node_restart: bool) {
+async fn recover_directory(
+    app: &Arc<AppContext>,
+    single_node_restart: bool,
+    text_build_requests: Option<&crate::table_catalog::VectorTextBuildRequests>,
+) -> bool {
     let usecase = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(app.clone()));
-    if let Err(error) = usecase
-        .recover_vector_bucket_directory(
+    match usecase
+        .recover_vector_bucket_directory_with_requests(
             &crate::app::storage_api::managed::AccountNamespaceId::empty(),
             &directory_region(app),
             single_node_restart,
+            text_build_requests,
         )
         .await
     {
-        tracing::warn!(
-            event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
-            component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM, result = "retry",
-            error = %error,
-            "Vector bucket directory recovery incomplete"
-        );
+        Ok(outcomes) => {
+            let any_deferred = outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, crate::app::bucket_usecase::VectorBucketRecoveryOutcome::Deferred));
+            let any_cleaned = outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, crate::app::bucket_usecase::VectorBucketRecoveryOutcome::CleanedUp));
+            any_deferred && !any_cleaned
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
+                component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM, result = "retry",
+                error = %error,
+                "Vector bucket directory recovery incomplete"
+            );
+            true
+        }
     }
 }
 
@@ -278,7 +347,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn opted_in_vector_worker_starts_with_system_identity_and_reports_clean_shutdown() {
+    fn default_vector_worker_starts_with_system_identity_and_honors_explicit_off() {
         use crate::table_catalog::{ENV_S3VECTORS_MAINTENANCE_ENABLE, ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT};
 
         temp_env::with_vars(
@@ -288,24 +357,24 @@ mod tests {
                 (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
             ],
             || {
-                crate::app::gating_test_env::run_large_stack_test("vector-worker-opt-in", || async {
+                crate::app::gating_test_env::run_large_stack_test("vector-worker-default-on", || async {
                     let fixture = crate::app::vector_usecase::tests::Fixture::new().await;
                     let app = fixture.app;
                     let server = fixture.service.server;
                     let shutdown = CancellationToken::new();
-                    let previous = Config::unmarshal(br#"{}"#).expect("load configuration without maintenance");
+                    let disabled = Config::unmarshal(br#"{"s3vectors_maintenance":{"_":[{"key":"enable","value":"off"}]}}"#)
+                        .expect("load explicit opt-out configuration");
                     assert!(
-                        admitted_runtime(app.clone(), server.clone(), previous, None, &shutdown)
+                        admitted_runtime(app.clone(), server.clone(), disabled, None, &shutdown)
                             .await
-                            .expect("read unconfigured maintenance")
+                            .expect("read explicitly disabled maintenance")
                             .is_none()
                     );
-                    let configured = Config::unmarshal(br#"{"s3vectors_maintenance":{"_":[{"key":"enable","value":"on"}]}}"#)
-                        .expect("load explicit opt-in with default execution account");
-                    let worker = admitted_runtime(app, server, configured, None, &shutdown)
+                    let unconfigured = Config::unmarshal(br#"{}"#).expect("load configuration without maintenance override");
+                    let worker = admitted_runtime(app, server, unconfigured, None, &shutdown)
                         .await
                         .expect("admit the system maintenance identity")
-                        .expect("explicit opt-in starts the worker");
+                        .expect("default configuration starts the worker");
                     crate::startup_shutdown::stop_catalog_background_task(Some(worker))
                         .await
                         .expect("receive a successful maintenance shutdown receipt");

@@ -1248,6 +1248,7 @@ pub(crate) use core::io_primitives::{ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, ren
 pub(crate) use core::read_budget;
 mod ctx;
 mod metadata;
+pub(crate) use metadata::KeyAbsence;
 mod ops;
 pub(crate) use ops::bucket::BucketInfoQuorum;
 pub use ops::delete_recovery::scoped::{
@@ -6490,6 +6491,24 @@ impl SetDisks {
             return Err(Error::other("bucket retirement metadata belongs to another instance"));
         }
         crate::bucket::retirement::is_retired(store, bucket, incarnation).await
+    }
+
+    /// Exclude deletion of `bucket` while this set writes below its metadata
+    /// prefix; see [`ECStore::acquire_bucket_metadata_write_fence`].
+    ///
+    /// # Errors
+    /// Returns an error when the instance owner is unavailable, and
+    /// `BucketNotFound` once the expected generation is gone.
+    pub async fn acquire_bucket_metadata_write_fence(
+        &self,
+        bucket: &str,
+        expected: Option<Uuid>,
+    ) -> Result<crate::store::BucketIncarnationFenceGuard> {
+        let store = metadata_sys::object_store_in(&self.ctx).await?;
+        if !Arc::ptr_eq(&store.ctx, &self.ctx) {
+            return Err(Error::other("bucket metadata fence belongs to another instance"));
+        }
+        store.acquire_bucket_metadata_write_fence(bucket, expected).await
     }
 
     /// Shared durable movement generation used for display-only scan samples.

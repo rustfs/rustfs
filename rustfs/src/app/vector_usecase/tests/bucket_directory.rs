@@ -1238,8 +1238,8 @@ fn vector_bucket_recovery_cleans_half_written_intent_and_half_retired_metadata_w
         use super::bucket::{VectorBucketPauseGuard, VectorBucketPausePoint};
         use crate::app::storage_api::managed::load_vector_bucket_metadata_for_recovery;
         use crate::table_catalog::{
-            TableCatalogObjectBackend as _, VectorBucketDirectoryPhase, allocate_vector_bucket_handle,
-            lookup_vector_bucket_directory_entry, reserve_vector_bucket,
+            TableCatalogObjectBackend as _, allocate_vector_bucket_handle, lookup_vector_bucket_directory_entry,
+            reserve_vector_bucket,
         };
         use std::time::Duration;
 
@@ -1379,6 +1379,10 @@ fn vector_bucket_recovery_cleans_half_written_intent_and_half_retired_metadata_w
         let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
         let target_handle = retired_handle.clone();
+        node.service
+            .delete_vector_bucket_for_test(&retired_handle)
+            .await
+            .expect("atomic DeleteVectorBucket unbinds immediately and persists pending retirement");
         {
             let _pause = VectorBucketPauseGuard::install(move |observed, stage| {
                 let tx = if observed == target_handle && stage == VectorBucketPausePoint::AfterPhysicalDelete {
@@ -1397,8 +1401,13 @@ fn vector_bucket_recovery_cleans_half_written_intent_and_half_retired_metadata_w
                 }
             });
             let svc = node.service.clone();
-            let delete_target = retired_handle.clone();
-            let task = tokio::spawn(async move { svc.delete_vector_bucket_for_test(&delete_target).await });
+            let recover_account = account.clone();
+            let recover_region = region.to_owned();
+            let task = tokio::spawn(async move {
+                svc.buckets()
+                    .recover_vector_bucket_directory(&recover_account, &recover_region, false)
+                    .await
+            });
             tokio::time::timeout(Duration::from_secs(10), paused_rx)
                 .await
                 .unwrap()
@@ -1423,24 +1432,29 @@ fn vector_bucket_recovery_cleans_half_written_intent_and_half_retired_metadata_w
             .await
             .expect_err("foreground reads must reject retired metadata without its sidecar");
         assert!(retired_error.to_string().contains("sidecar is missing"), "{retired_error}");
-        let pending_deleting = lookup_vector_bucket_directory_entry(&backend, &account, region, &retired_public)
+        assert!(
+            lookup_vector_bucket_directory_entry(&backend, &account, region, &retired_public)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let pending_retirement = crate::table_catalog::lookup_pending_vector_bucket_retirement(&backend, &retired_handle)
             .await
             .unwrap()
-            .expect("Deleting directory entry remains before recovery");
-        assert_eq!(pending_deleting.record.phase, VectorBucketDirectoryPhase::Deleting);
+            .expect("pending retirement record remains before finalize");
 
         assert_eq!(
             cluster
                 .node_b
                 .service
                 .buckets()
-                .recover_vector_bucket_reservation(&pending_deleting, false)
+                .recover_pending_vector_bucket_retirement(&pending_retirement, None)
                 .await
                 .unwrap(),
             VectorBucketRecoveryOutcome::CleanedUp
         );
         assert!(
-            lookup_vector_bucket_directory_entry(&backend, &account, region, &retired_public)
+            crate::table_catalog::lookup_pending_vector_bucket_retirement(&backend, &retired_handle)
                 .await
                 .unwrap()
                 .is_none()
@@ -1462,10 +1476,7 @@ fn vector_bucket_recovery_cleans_half_written_intent_and_half_retired_metadata_w
 fn vector_bucket_delete_and_create_races_never_return_false_409_or_404() {
     run_large_stack_test("vector-bucket-delete-create-races", || async {
         use super::bucket::{VectorBucketPauseGuard, VectorBucketPausePoint};
-        use crate::table_catalog::{
-            allocate_vector_bucket_handle, finish_vector_bucket_cleanup, lookup_vector_bucket_directory_entry,
-            reserve_vector_bucket,
-        };
+        use crate::table_catalog::{allocate_vector_bucket_handle, reserve_vector_bucket};
         use std::time::Duration;
 
         let cluster = IsolatedCluster::new().await;
@@ -1476,12 +1487,12 @@ fn vector_bucket_delete_and_create_races_never_return_false_409_or_404() {
         let region = cluster.node_a.service.region.clone();
 
         // (a) DeleteVectorBucket on node_a racing with 30s peer sweep on node_b AND
-        // concurrent removal + immediate same-name CreateVectorBucket on node_b:
+        // immediate same-name CreateVectorBucket on node_b while node_a is paused right
+        // after atomic directory unbind (`AfterDeletePreparation`):
         // 1. While node_a holds storage_id deletion locks, both local and peer sweeps
         //    observe ActiveInFlight without blocking or trampling node_a.
-        // 2. Even if pending is concurrently removed and a new same-name CreateVectorBucket
-        //    commits before node_a finishes `finish_vector_bucket_cleanup`, DeleteVectorBucket
-        //    returns 200 OK (never 409 Conflict) and the new bucket stays intact!
+        // 2. Peer node_b can immediately execute same-name CreateVectorBucket without
+        //    waiting for physical cleanup, and node_a's DeleteVectorBucket returns 200 OK!
         let race_name = "delete-sweep-recreate-race";
         let race_public = BucketPublicName::try_new(race_name.to_owned()).unwrap();
         cluster
@@ -1505,7 +1516,7 @@ fn vector_bucket_delete_and_create_races_never_return_false_409_or_404() {
         let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
         let pause_target = old_handle.clone();
         let _pause = VectorBucketPauseGuard::install(move |observed, stage| {
-            let tx = if observed == pause_target && stage == VectorBucketPausePoint::AfterPhysicalDelete {
+            let tx = if observed == pause_target && stage == VectorBucketPausePoint::AfterDeletePreparation {
                 paused_tx.lock().unwrap().take()
             } else {
                 None
@@ -1533,7 +1544,7 @@ fn vector_bucket_delete_and_create_races_never_return_false_409_or_404() {
 
         tokio::time::timeout(Duration::from_secs(10), paused_rx)
             .await
-            .expect("DeleteVectorBucket reaches AfterPhysicalDelete under held storage_id locks")
+            .expect("DeleteVectorBucket reaches AfterDeletePreparation under held storage_id locks")
             .unwrap();
 
         // Both node_a (active_cleanups) and node_b (try_managed_bucket_delete_state non-blocking lock probe)
@@ -1564,20 +1575,15 @@ fn vector_bucket_delete_and_create_races_never_return_false_409_or_404() {
         .unwrap();
         assert_eq!(peer_sweep, vec![VectorBucketRecoveryOutcome::ActiveInFlight]);
 
-        // Also simulate a peer sweep that finished removing `pending` + immediate same-name CreateVectorBucket
-        // right before `DeleteVectorBucket` runs `finish_vector_bucket_cleanup`:
-        let pending_snapshot = lookup_vector_bucket_directory_entry(&backend, &account, &region, &race_public)
-            .await
-            .unwrap()
-            .expect("Deleting entry present");
-        finish_vector_bucket_cleanup(&backend, &pending_snapshot).await.unwrap();
+        // Public name is already unbound on node_b, so immediate same-name CreateVectorBucket succeeds
+        // even while node_a still holds old_handle's physical locks!
         let recreate_out = cluster
             .node_b
             .execute(Request::CreateVectorBucket(
                 serde_json::from_value(json!({"vectorBucketName": race_name, "tags": {"gen": "new"}})).unwrap(),
             ))
             .await
-            .expect("immediate same-name CreateVectorBucket succeeds once pending entry is cleared");
+            .expect("immediate same-name CreateVectorBucket succeeds once directory unbind commits");
         assert!(matches!(recreate_out, Response::CreateVectorBucket(_)));
 
         release_tx.send(()).unwrap();
@@ -1588,6 +1594,26 @@ fn vector_bucket_delete_and_create_races_never_return_false_409_or_404() {
             .expect("completed DeleteVectorBucket must return 200 OK, never 409 Conflict");
         assert!(matches!(delete_res, Response::DeleteVectorBucket(_)));
         drop(_pause);
+
+        let completed_sweep = tokio::time::timeout(
+            Duration::from_secs(5),
+            cluster
+                .node_b
+                .service
+                .buckets()
+                .recover_vector_bucket_directory(&account, &region, false),
+        )
+        .await
+        .expect("background retirement reclaims old_handle after DeleteVectorBucket releases locks")
+        .unwrap();
+        assert_eq!(completed_sweep, vec![VectorBucketRecoveryOutcome::CleanedUp]);
+        assert!(matches!(
+            cluster
+                .store
+                .get_bucket_metadata_from_disk(old_handle.storage_bucket_id().as_str())
+                .await,
+            Err(crate::app::storage_api::vector_usecase::StorageError::ConfigNotFound)
+        ));
 
         let new_handle = cluster
             .node_b
@@ -1749,5 +1775,823 @@ fn vector_bucket_legacy_import_skips_uncommitted_intent_other_region_and_concurr
                 .unwrap_or_else(|err| panic!("CreateVectorBucket({name}) must succeed, got {err:?}"));
             assert!(matches!(created, Response::CreateVectorBucket(_)));
         }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_bucket_multi_node_pre_and_post_unbind_crash_atomicity_and_legacy_retirement_fence() {
+    run_large_stack_test("vector-bucket-multi-node-unbind-crash-and-legacy-fence", || async {
+        use super::bucket::{VectorBucketPauseGuard, VectorBucketPausePoint};
+        use crate::app::bucket_usecase::legacy_vector_storage_bucket_id;
+        use crate::table_catalog::{is_committed_pending_vector_bucket_retirement, lookup_pending_vector_bucket_retirement};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let cluster = IsolatedCluster::new().await;
+        maintenance::ensure_directory_initialized(&cluster.node_a.app).await.unwrap();
+        maintenance::ensure_directory_initialized(&cluster.node_b.app).await.unwrap();
+        let backend = EcStoreTableCatalogObjectBackend::new(cluster.store.clone());
+        let account = AccountNamespaceId::empty();
+        let region = cluster.node_a.service.region.clone();
+
+        // 1. Multi-node crash on node_a BEFORE directory conditional unbind (`BeforeDirectoryUnbind`):
+        //    node_b continues to see the bucket intact (GetVectorBucket 200, ListVectorBuckets includes it,
+        //    index & vectors remain readable, same-name CreateVectorBucket returns 409), and node_b recovery
+        //    rolls back the uncommitted staged record cleanly.
+        let pre_name = "multi-node-pre-unbind-crash";
+        let pre_public = BucketPublicName::try_new(pre_name.to_owned()).unwrap();
+        cluster
+            .node_a
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": pre_name, "tags": {"gen": "pre"}})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let pre_handle = cluster
+            .node_a
+            .service
+            .buckets()
+            .resolve_bucket_handle(BucketKind::Vector, &account, &region, &pre_public)
+            .await
+            .unwrap();
+
+        {
+            let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<()>();
+            let paused_tx = Arc::new(StdMutex::new(Some(paused_tx)));
+            let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+            let target = pre_handle.clone();
+            let _pause = VectorBucketPauseGuard::install(move |observed, stage| {
+                let tx = if observed == target && stage == VectorBucketPausePoint::BeforeDirectoryUnbind {
+                    paused_tx.lock().unwrap().take()
+                } else {
+                    None
+                };
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                        if let Some(rx) = release_rx.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                    }
+                }
+            });
+            let svc_a = cluster.node_a.service.clone();
+            let del_handle = pre_handle.clone();
+            let task = tokio::spawn(async move { svc_a.delete_vector_bucket_for_test(&del_handle).await });
+            tokio::time::timeout(Duration::from_secs(10), paused_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+
+        // Peer node_b immediately sees the bucket intact and listed!
+        assert!(matches!(
+            cluster
+                .node_b
+                .execute(Request::GetVectorBucket(
+                    serde_json::from_value(json!({"vectorBucketName": pre_name})).unwrap(),
+                ))
+                .await
+                .unwrap(),
+            Response::GetVectorBucket(_)
+        ));
+        let visible_pre: Vec<String> = list_all_vector_bucket_names(&cluster.node_b, Some(pre_name), 10)
+            .await
+            .into_iter()
+            .map(|b| b.vector_bucket_name)
+            .collect();
+        assert_eq!(visible_pre, vec![pre_name.to_owned()]);
+        assert_eq!(
+            cluster
+                .node_b
+                .execute(Request::CreateVectorBucket(
+                    serde_json::from_value(json!({"vectorBucketName": pre_name})).unwrap(),
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            cluster
+                .node_b
+                .service
+                .buckets()
+                .recover_vector_bucket_directory(&account, &region, false)
+                .await
+                .unwrap(),
+            vec![VectorBucketRecoveryOutcome::CleanedUp]
+        );
+        assert!(
+            lookup_pending_vector_bucket_retirement(&backend, &pre_handle)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            cluster
+                .node_b
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &pre_public)
+                .await
+                .unwrap(),
+            pre_handle
+        );
+
+        // 2. Multi-node crash on peer_a AFTER directory conditional unbind (`AfterDeletePreparation`)
+        //    with retired index data still on disk:
+        //    peer_b (distinct AppContext, distinct VectorBucketDirectoryRuntime & boot_id, distinct
+        //    ServerContextSlot) immediately sees 404 NotFoundException, omits it from ListVectorBuckets,
+        //    allows immediate same-name CreateVectorBucket, and peer_b's default background maintenance
+        //    takes over, retires the old index's Lance artifacts, and physically reclaims old_handle!
+        let peer_a = Fixture::new().await;
+        let peer_b_app = Arc::new(AppContext::new(peer_a.app.object_store(), peer_a.app.iam(), peer_a.app.kms()));
+        if let Some(root) = peer_a.app.action_credentials().get() {
+            let _ = peer_b_app.publish_action_credentials(root);
+        }
+        let peer_b = IsolatedCluster::build_node_fixture(peer_b_app, peer_a.credentials.clone(), peer_a.policy.clone());
+        assert_ne!(
+            peer_a.app.vector_bucket_directory_runtime().boot_id(),
+            peer_b.app.vector_bucket_directory_runtime().boot_id()
+        );
+        maintenance::ensure_directory_initialized(&peer_a.app).await.unwrap();
+        maintenance::ensure_directory_initialized(&peer_b.app).await.unwrap();
+        let peer_store = peer_a.app.object_store();
+        let peer_backend = EcStoreTableCatalogObjectBackend::new(peer_store.clone());
+        let peer_region = peer_a.service.region.clone();
+
+        let post_name = format!("multi-node-post-{}", Uuid::new_v4().simple());
+        let post_public = BucketPublicName::try_new(post_name.clone()).unwrap();
+        peer_a
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": post_name})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        peer_a
+            .execute(Request::CreateIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": post_name,
+                    "indexName": "retiring.idx",
+                    "dataType": "float32",
+                    "dimension": 2,
+                    "distanceMetric": "euclidean"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        peer_a
+            .execute(Request::PutVectors(
+                serde_json::from_value(json!({
+                    "vectorBucketName": post_name,
+                    "indexName": "retiring.idx",
+                    "vectors": [{"key": "v1", "data": {"float32": [1.0, 2.0]}}]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        peer_a
+            .execute(Request::DeleteIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": post_name,
+                    "indexName": "retiring.idx"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let post_old_handle = peer_a
+            .service
+            .buckets()
+            .resolve_bucket_handle(BucketKind::Vector, &account, &peer_region, &post_public)
+            .await
+            .unwrap();
+
+        {
+            let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<()>();
+            let paused_tx = Arc::new(StdMutex::new(Some(paused_tx)));
+            let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+            let target = post_old_handle.clone();
+            let _pause = VectorBucketPauseGuard::install(move |observed, stage| {
+                let tx = if observed == target && stage == VectorBucketPausePoint::AfterDeletePreparation {
+                    paused_tx.lock().unwrap().take()
+                } else {
+                    None
+                };
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                        if let Some(rx) = release_rx.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                    }
+                }
+            });
+            let svc_a = peer_a.service.clone();
+            let del_handle = post_old_handle.clone();
+            let task = tokio::spawn(async move { svc_a.delete_vector_bucket_for_test(&del_handle).await });
+            tokio::time::timeout(Duration::from_secs(10), paused_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+
+        // Peer peer_b immediately sees 404 and empty listing!
+        assert_eq!(
+            peer_b
+                .execute(Request::GetVectorBucket(
+                    serde_json::from_value(json!({"vectorBucketName": post_name})).unwrap(),
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::NotFound
+        );
+        assert!(list_all_vector_bucket_names(&peer_b, Some(&post_name), 10).await.is_empty());
+        assert!(
+            is_committed_pending_vector_bucket_retirement(&peer_backend, &post_old_handle)
+                .await
+                .unwrap()
+        );
+
+        // Peer peer_b immediately recreates same-name bucket with a fresh identity!
+        peer_b
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": post_name, "tags": {"gen": "replacement"}})).unwrap(),
+            ))
+            .await
+            .expect("peer node recreates same-name bucket immediately after post-unbind crash");
+        let post_new_handle = peer_b
+            .service
+            .buckets()
+            .resolve_bucket_handle(BucketKind::Vector, &account, &peer_region, &post_public)
+            .await
+            .unwrap();
+        assert_ne!(post_new_handle.storage_bucket_id(), post_old_handle.storage_bucket_id());
+        assert_ne!(post_new_handle.incarnation(), post_old_handle.incarnation());
+
+        // Start default maintenance runtime on peer_b (no s3vectors_maintenance override!) and verify takeover reclamation!
+        let shutdown = CancellationToken::new();
+        let mut maint_task = maintenance::spawn(peer_b.service.server.clone(), None, &shutdown);
+        let old_storage_id = post_old_handle.storage_bucket_id().as_str();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let pending_gone = lookup_pending_vector_bucket_retirement(&peer_backend, &post_old_handle)
+                    .await
+                    .unwrap()
+                    .is_none();
+                let meta_gone = matches!(
+                    peer_store.get_bucket_metadata_from_disk(old_storage_id).await,
+                    Err(crate::app::storage_api::vector_usecase::StorageError::ConfigNotFound)
+                );
+                if pending_gone && meta_gone {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("peer_b default maintenance runtime reclaims retired bucket after peer_a post-unbind crash");
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), maint_task.join()).await;
+
+        assert!(
+            peer_store
+                .is_bucket_incarnation_retired(old_storage_id, post_old_handle.incarnation().as_uuid())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            peer_b
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &peer_region, &post_public)
+                .await
+                .unwrap(),
+            post_new_handle
+        );
+
+        // 3. Legacy deterministic 48-hex bucket retired before physical deletion finishes is NOT resurrected
+        //    by `import_legacy_vector_buckets` or same-name `CreateVectorBucket`!
+        let legacy_name = "legacy-retiring-no-resurrect";
+        let legacy_public = BucketPublicName::try_new(legacy_name.to_owned()).unwrap();
+        let legacy_id = legacy_vector_storage_bucket_id(&account, &region, &legacy_public).unwrap();
+        let legacy_handle = BucketHandle::try_from_parts(
+            BucketKind::Vector,
+            account.clone(),
+            region.clone(),
+            legacy_public.clone(),
+            legacy_id.clone(),
+            BucketIncarnation::try_new(Uuid::new_v4()).unwrap(),
+        )
+        .unwrap();
+        create_physical_bucket(&cluster, &legacy_handle).await;
+        cluster
+            .node_a
+            .service
+            .buckets()
+            .import_legacy_vector_buckets(&account, &region)
+            .await
+            .unwrap();
+        assert_eq!(
+            cluster
+                .node_a
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+                .await
+                .unwrap(),
+            legacy_handle
+        );
+        cluster
+            .node_a
+            .execute(Request::DeleteVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": legacy_name})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        // Physical metadata still exists before background sweep, yet startup legacy scan & same-name CreateVectorBucket
+        // must respect the pending retirement record and never resurrect legacy_handle!
+        assert!(cluster.store.get_bucket_metadata_from_disk(legacy_id.as_str()).await.is_ok());
+        cluster
+            .node_b
+            .service
+            .buckets()
+            .import_legacy_vector_buckets(&account, &region)
+            .await
+            .unwrap();
+        assert!(
+            cluster
+                .node_b
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+                .await
+                .is_err()
+        );
+        cluster
+            .node_b
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": legacy_name})).unwrap(),
+            ))
+            .await
+            .expect("same-name CreateVectorBucket after legacy DeleteVectorBucket allocates a fresh UUIDv4 handle");
+        let fresh_after_legacy = cluster
+            .node_b
+            .service
+            .buckets()
+            .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+            .await
+            .unwrap();
+        assert_ne!(fresh_after_legacy.storage_bucket_id(), legacy_handle.storage_bucket_id());
+        assert_eq!(
+            cluster
+                .node_b
+                .service
+                .buckets()
+                .recover_vector_bucket_directory(&account, &region, false)
+                .await
+                .unwrap(),
+            vec![VectorBucketRecoveryOutcome::CleanedUp]
+        );
+        assert!(matches!(
+            cluster.store.get_bucket_metadata_from_disk(legacy_id.as_str()).await,
+            Err(crate::app::storage_api::vector_usecase::StorageError::ConfigNotFound)
+        ));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_bucket_previous_binary_restart_between_unbind_and_cleanup_never_resurrects_legacy_bucket() {
+    run_large_stack_test("vector-bucket-prev-binary-restart-legacy-fence", || async {
+        use crate::app::bucket_usecase::legacy_vector_storage_bucket_id;
+        use crate::table_catalog::{
+            import_legacy_vector_bucket, is_committed_pending_vector_bucket_retirement, lookup_pending_vector_bucket_retirement,
+        };
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let peer_a = Fixture::new().await;
+        let peer_b_app = Arc::new(AppContext::new(peer_a.app.object_store(), peer_a.app.iam(), peer_a.app.kms()));
+        if let Some(root) = peer_a.app.action_credentials().get() {
+            let _ = peer_b_app.publish_action_credentials(root);
+        }
+        let peer_b = IsolatedCluster::build_node_fixture(peer_b_app, peer_a.credentials.clone(), peer_a.policy.clone());
+        maintenance::ensure_directory_initialized(&peer_a.app).await.unwrap();
+        maintenance::ensure_directory_initialized(&peer_b.app).await.unwrap();
+        let store = peer_a.app.object_store();
+        let backend = EcStoreTableCatalogObjectBackend::new(store.clone());
+        let account = AccountNamespaceId::empty();
+        let region = peer_a.service.region.clone();
+
+        // Seed a legacy 48-hex Vector bucket with an index and live Lance objects, then
+        // logically delete the index so physical cleanup is genuinely delayed after unbind.
+        let legacy_name = format!("legacy-prev-bin-{}", Uuid::new_v4().simple());
+        let legacy_public = BucketPublicName::try_new(legacy_name.clone()).unwrap();
+        let legacy_id = legacy_vector_storage_bucket_id(&account, &region, &legacy_public).unwrap();
+        let legacy_handle = BucketHandle::try_from_parts(
+            BucketKind::Vector,
+            account.clone(),
+            region.clone(),
+            legacy_public.clone(),
+            legacy_id.clone(),
+            BucketIncarnation::try_new(Uuid::new_v4()).unwrap(),
+        )
+        .unwrap();
+        crate::app::storage_api::managed::make_managed_bucket(&store, &legacy_handle, &[], &[], &MakeBucketOptions::default())
+            .await
+            .unwrap();
+        peer_a
+            .service
+            .buckets()
+            .import_legacy_vector_buckets(&account, &region)
+            .await
+            .unwrap();
+        peer_a
+            .execute(Request::CreateIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": legacy_name,
+                    "indexName": "delayed.idx",
+                    "dataType": "float32",
+                    "dimension": 2,
+                    "distanceMetric": "euclidean"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        peer_a
+            .execute(Request::PutVectors(
+                serde_json::from_value(json!({
+                    "vectorBucketName": legacy_name,
+                    "indexName": "delayed.idx",
+                    "vectors": [{"key": "v1", "data": {"float32": [1.0, 2.0]}}]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        peer_a
+            .execute(Request::DeleteIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": legacy_name,
+                    "indexName": "delayed.idx"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        // Upgraded `peer_a` commits `DeleteVectorBucket` (no background worker spawned yet,
+        // so physical volume, Lance files, and `.metadata.bin` remain live on disk).
+        peer_a
+            .execute(Request::DeleteVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": legacy_name})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let disk_meta = store.get_bucket_metadata_from_disk(legacy_id.as_str()).await.unwrap();
+        assert!(
+            disk_meta.is_retiring_vector_bucket().unwrap(),
+            "upgraded node must mark physical .metadata.bin retiring before directory unbind"
+        );
+        assert!(
+            is_committed_pending_vector_bucket_retirement(&backend, &legacy_handle)
+                .await
+                .unwrap()
+        );
+
+        // Simulate a peer running the unmodified PREVIOUS BINARY (`origin/main`) restarting
+        // between directory unbind and physical cleanup:
+        // Read the raw `.rustfs.sys/buckets/<legacy_id>/.metadata.bin` object bytes from
+        // storage and strip `BucketRetirementCommitted` by re-decoding only the fields
+        // known to `origin/main`, then execute `origin/main`'s exact legacy-import gates
+        // (which do NOT consult `bucket-pending-retirements/v1/`).
+        let raw_meta_key = format!("buckets/{}/.metadata.bin", legacy_id.as_str());
+        let raw_meta_obj = crate::table_catalog::TableCatalogObjectBackend::read_object(
+            &backend,
+            crate::table_catalog::CATALOG_META_BUCKET,
+            &raw_meta_key,
+        )
+        .await
+        .unwrap()
+        .expect("persisted .metadata.bin between unbind and cleanup");
+        assert!(raw_meta_obj.data.len() > 4);
+        let msgpack_payload = &raw_meta_obj.data[4..];
+        let false_field = b"\xb7BucketCreationCommitted\xc2";
+        let true_field = b"\xb7BucketCreationCommitted\xc3";
+        let retiring_field = b"\xb9BucketRetirementCommitted\xc3";
+        assert!(
+            msgpack_payload.windows(false_field.len()).any(|w| w == false_field)
+                && !msgpack_payload.windows(true_field.len()).any(|w| w == true_field),
+            "previous binary (`origin/main`) must observe `BucketCreationCommitted = false` in `.metadata.bin` and skip legacy re-import"
+        );
+        assert!(
+            msgpack_payload.windows(retiring_field.len()).any(|w| w == retiring_field),
+            "upgraded binary must persist `BucketRetirementCommitted = true` in `.metadata.bin`"
+        );
+        // Because `base_revision_is_uncommitted_intent` is true, `origin/main`'s
+        // `import_legacy_vector_bucket` returns `Ok(())` at its first gate without
+        // inserting into `bucket-directory/v1/`.
+        assert!(
+            peer_b
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+                .await
+                .is_err()
+        );
+
+        // Defense-in-depth: even if a stale `Committed` directory entry with a new
+        // `reservation_id` were force-inserted for `legacy_handle`, upgraded `peer_b`'s
+        // reconciliation must repair/unbind it rather than rolling back as `RolledBackPreCommit`,
+        // and default background maintenance must drain Lance objects and reclaim `legacy_id`.
+        import_legacy_vector_bucket(
+            &backend,
+            &legacy_handle,
+            disk_meta.created,
+            peer_b.app.vector_bucket_directory_runtime().boot_id(),
+        )
+        .await
+        .unwrap();
+        let outcome = peer_b
+            .service
+            .buckets()
+            .recover_pending_vector_bucket_retirement(
+                &lookup_pending_vector_bucket_retirement(&backend, &legacy_handle)
+                    .await
+                    .unwrap()
+                    .expect("pending retirement still present"),
+                Some(&peer_b.service.server.text_build_requests),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, VectorBucketRecoveryOutcome::Deferred);
+        assert!(
+            peer_b
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+                .await
+                .is_err(),
+            "reconcile_pending_vector_bucket_retirement must unbind resurrected directory entry"
+        );
+
+        // Immediate same-name recreation now succeeds cleanly while `legacy_id` drains!
+        peer_b
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": legacy_name, "tags": {"gen": "recreated"}})).unwrap(),
+            ))
+            .await
+            .expect("recreate same-name bucket after repairing resurrected legacy binding");
+        let recreated_handle = peer_b
+            .service
+            .buckets()
+            .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+            .await
+            .unwrap();
+        assert_ne!(recreated_handle.storage_bucket_id(), legacy_handle.storage_bucket_id());
+
+        let shutdown = CancellationToken::new();
+        let mut maint_task = maintenance::spawn(peer_b.service.server.clone(), None, &shutdown);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let pending_gone = lookup_pending_vector_bucket_retirement(&backend, &legacy_handle)
+                    .await
+                    .unwrap()
+                    .is_none();
+                let meta_gone = matches!(
+                    store.get_bucket_metadata_from_disk(legacy_id.as_str()).await,
+                    Err(crate::app::storage_api::vector_usecase::StorageError::ConfigNotFound)
+                );
+                if pending_gone && meta_gone {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("background maintenance drains delayed legacy bucket and completes physical cleanup");
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), maint_task.join()).await;
+
+        assert!(
+            store
+                .is_bucket_incarnation_retired(legacy_id.as_str(), legacy_handle.incarnation().as_uuid())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            peer_b
+                .service
+                .buckets()
+                .resolve_bucket_handle(BucketKind::Vector, &account, &region, &legacy_public)
+                .await
+                .unwrap(),
+            recreated_handle
+        );
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn vector_bucket_retirement_deferred_on_backoff_and_sibling_complete_never_busy_spins() {
+    run_large_stack_test("vector-bucket-deferred-no-busy-spin", || async {
+        use crate::table_catalog::{
+            CatalogName, Namespace, ObjectTableCatalogStore, VECTOR_MAINTENANCE_SYSTEM_GENERATION,
+            VectorMaintenanceClaimCondition, VectorMaintenanceClaimOutcome, VectorMaintenanceExecutionIdentityV1,
+            VectorMaintenanceInputV1, VectorMaintenanceJobSpec, VectorMaintenanceJobState, VectorMaintenanceKind,
+            VectorMaintenanceOrigin, VectorMaintenancePolicyV1, VectorMaintenanceSemanticSpec, VectorMaintenanceSourceKind,
+            VectorMaintenanceSourceV1, VectorMaintenanceWorker, lookup_pending_vector_bucket_retirement,
+        };
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let fixture = Fixture::new().await;
+        maintenance::ensure_directory_initialized(&fixture.app).await.unwrap();
+        let store = fixture.app.object_store();
+        let backend = EcStoreTableCatalogObjectBackend::new(store.clone());
+        let account = AccountNamespaceId::empty();
+        let region = fixture.service.region.clone();
+        let bucket_name = format!("no-spin-{}", Uuid::new_v4().simple());
+        let public = BucketPublicName::try_new(bucket_name.clone()).unwrap();
+
+        fixture
+            .execute(Request::CreateVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": bucket_name})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        for idx in ["done.idx", "blocked.idx"] {
+            fixture
+                .execute(Request::CreateIndex(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": bucket_name,
+                        "indexName": idx,
+                        "dataType": "float32",
+                        "dimension": 2,
+                        "distanceMetric": "euclidean"
+                    }))
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+            fixture
+                .execute(Request::DeleteIndex(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": bucket_name,
+                        "indexName": idx
+                    }))
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+        let handle = fixture
+            .service
+            .buckets()
+            .resolve_bucket_handle(BucketKind::Vector, &account, &region, &public)
+            .await
+            .unwrap();
+        let catalog = ObjectTableCatalogStore::for_vector_scope(backend.clone(), handle.clone())
+            .await
+            .unwrap();
+        let guard = fixture.service.buckets().acquire_bucket_handle_guard(&handle).await.unwrap();
+        let resources = catalog
+            .ensure_no_active_vector_indexes(&handle, Arc::new(guard))
+            .await
+            .unwrap();
+        assert_eq!(resources.len(), 2);
+        let done_resource = resources.iter().find(|res| res.name() == "done.idx").unwrap().clone();
+        let blocked_resource = resources.iter().find(|res| res.name() == "blocked.idx").unwrap().clone();
+
+        // Seed an unfinished `Running` job with an unexpired 900s lease (simulating a
+        // peer worker whose lease has not yet expired) on `blocked.idx` so
+        // `prepare_vector_bucket_delete` hits a draining `Conflict` while `done.idx`
+        // completes `DeleteRecovery` with 0 objects.
+        let blocked_id = blocked_resource.identity().unwrap();
+        let ns = Namespace::parse(blocked_resource.namespace()).unwrap();
+        let cname = CatalogName::parse(blocked_resource.name()).unwrap();
+        let observed = catalog
+            .read_vector_maintenance_resource(&blocked_id, &ns, &cname)
+            .await
+            .unwrap();
+        let source_ref = catalog
+            .copy_vector_maintenance_source(&blocked_id, observed.source_intent().unwrap())
+            .await
+            .unwrap();
+        let exec_id =
+            VectorMaintenanceExecutionIdentityV1::try_new("sys:vector-maintenance".into(), VECTOR_MAINTENANCE_SYSTEM_GENERATION)
+                .unwrap();
+        let spec = VectorMaintenanceSemanticSpec::try_new(
+            blocked_resource.clone(),
+            VectorMaintenanceKind::DeleteRecovery,
+            VectorMaintenanceOrigin::Recovery,
+            VectorMaintenanceInputV1::try_new(
+                None,
+                Some(
+                    VectorMaintenanceSourceV1::try_new(VectorMaintenanceSourceKind::DeleteIntent, (&source_ref).into()).unwrap(),
+                ),
+                None,
+            )
+            .unwrap(),
+            exec_id.clone(),
+            None,
+            VectorMaintenancePolicyV1::try_new(900, 60, 3, 1, 1).unwrap(),
+        )
+        .unwrap();
+        let job = catalog
+            .create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(spec).unwrap())
+            .await
+            .unwrap();
+        let VectorMaintenanceClaimOutcome::Acquired(work) = catalog
+            .claim_vector_maintenance_job(
+                &blocked_id,
+                *job.job().job_id(),
+                VectorMaintenanceClaimCondition::from_snapshot(&job, observed.clone()),
+                VectorMaintenanceWorker::try_new("backoff-test".into(), Uuid::new_v4(), exec_id).unwrap(),
+                Uuid::new_v4(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected job lease");
+        };
+        assert_eq!(*work.snapshot().job().state(), VectorMaintenanceJobState::Running);
+
+        fixture
+            .execute(Request::DeleteVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName": bucket_name})).unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let shutdown = CancellationToken::new();
+        let mut maint_task = maintenance::spawn(fixture.service.server.clone(), None, &shutdown);
+        // Wait for `done.idx` to finish its full `DeleteRecovery -> HistoryGc -> OrphanGc`
+        // physical object reclamation AND for `OrphanGc`'s own `finish_vector_maintenance_job`
+        // diagnostic record to settle, then verify zero additional maintenance tasks execute
+        // over a 600ms window while `blocked.idx` remains leased.
+        let done_prefix = format!(".rustfs-table/{}/", done_resource.table_id());
+        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut prev_recorded = None;
+        loop {
+            let page = crate::table_catalog::TableCatalogObjectBackend::list_catalog_objects_page(
+                &backend,
+                handle.storage_bucket_id().as_str(),
+                &done_prefix,
+                None,
+                std::num::NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+            let current_recorded = fixture.app.vector_diagnostics().snapshot().total_maintenance_recorded;
+            if page.objects.is_empty() && current_recorded >= 4 {
+                if prev_recorded == Some(current_recorded) {
+                    break;
+                }
+                prev_recorded = Some(current_recorded);
+                // Require a full quiet interval so a slow CI worker finishing queued work
+                // cannot raise the counter just after the baseline sample.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            assert!(
+                tokio::time::Instant::now() < settle_deadline,
+                "timed out waiting for done.idx physical reclamation to complete (remaining_objects={}, recorded={current_recorded})",
+                page.objects.len()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let recorded_before = fixture.app.vector_diagnostics().snapshot().total_maintenance_recorded;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let recorded_after = fixture.app.vector_diagnostics().snapshot().total_maintenance_recorded;
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), maint_task.join()).await;
+
+        assert!(
+            lookup_pending_vector_bucket_retirement(&backend, &handle)
+                .await
+                .unwrap()
+                .is_some(),
+            "bucket retirement must remain durably deferred while blocked.idx awaits retry backoff"
+        );
+        assert_eq!(
+            recorded_after, recorded_before,
+            "deferred bucket retirement must not busy-spin maintenance tasks on completed sibling indexes"
+        );
     });
 }

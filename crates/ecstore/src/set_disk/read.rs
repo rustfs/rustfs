@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::core::metadata_quorum::versioned_put_absence;
+use super::core::metadata_read::AbsencePolicy;
 use super::metadata::{MetadataQuorum, MetadataQuorumFailure};
 use super::{
     Arc, Bytes, DiskError, DiskOption, DiskStore, Endpoint, ErasureCache, Error, FileInfo, GetCodecStreamingFallbackReason,
@@ -551,6 +553,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GetObjectDownstreamWriter<W> {
 enum MetadataReadPurpose {
     FullLayout,
     GetObjectReader,
+}
+
+pub(in crate::set_disk) struct VersionedPutTargets<'a> {
+    pub(in crate::set_disk) disks: &'a mut [Option<DiskStore>],
+    pub(in crate::set_disk) write_quorum: usize,
 }
 
 /// Upper bound on exact-version reads a latest read spends looking past
@@ -1104,11 +1111,17 @@ impl SetDisks {
             caller_allows_early_stop,
             MetadataReadPurpose::FullLayout,
             DanglingRead::KeepQuorumError,
+            None,
         )
         .await
     }
 
-    pub(in crate::set_disk) async fn versioned_put_head(&self, bucket: &str, object: &str) -> Result<GetObjectFileInfo> {
+    pub(in crate::set_disk) async fn versioned_put_head(
+        &self,
+        bucket: &str,
+        object: &str,
+        commit_disks: Option<VersionedPutTargets<'_>>,
+    ) -> Result<GetObjectFileInfo> {
         let lookup = ObjectOptions {
             no_lock: true,
             metadata_cache_safe: false,
@@ -1124,6 +1137,7 @@ impl SetDisks {
             false,
             MetadataReadPurpose::FullLayout,
             DanglingRead::VersionedPut,
+            commit_disks,
         )
         .await
         .map_err(|err| to_object_err(err, vec![bucket, object]))
@@ -1147,6 +1161,7 @@ impl SetDisks {
                 false,
                 MetadataReadPurpose::FullLayout,
                 DanglingRead::RequireAbsenceQuorum,
+                None,
             )
             .await
             .map(|snapshot| snapshot.into_object_info(bucket, object, opts.versioned || opts.version_suspended))
@@ -1174,6 +1189,7 @@ impl SetDisks {
             caller_allows_early_stop,
             MetadataReadPurpose::FullLayout,
             DanglingRead::ReportNotFound,
+            None,
         )
         .await
     }
@@ -1196,6 +1212,7 @@ impl SetDisks {
             caller_allows_early_stop,
             MetadataReadPurpose::GetObjectReader,
             DanglingRead::ReportNotFound,
+            None,
         )
         .await
     }
@@ -1222,6 +1239,7 @@ impl SetDisks {
             allow_early_stop,
             MetadataReadPurpose::FullLayout,
             DanglingRead::KeepQuorumError,
+            None,
         )
         .await
     }
@@ -1245,6 +1263,7 @@ impl SetDisks {
             false,
             MetadataReadPurpose::FullLayout,
             DanglingRead::SkipDanglingVersions,
+            None,
         )
         .await
     }
@@ -1294,6 +1313,7 @@ impl SetDisks {
         allow_early_stop: bool,
         purpose: MetadataReadPurpose,
         dangling_read: DanglingRead,
+        commit_disks: Option<VersionedPutTargets<'_>>,
     ) -> Result<GetObjectFileInfo> {
         let vid = opts.version_id.as_deref().unwrap_or_default();
         let is_meta_bucket = crate::bucket::utils::is_meta_bucketname(bucket);
@@ -1417,9 +1437,18 @@ impl SetDisks {
         } else {
             super::core::metadata_read::MetadataBatching::for_delete_source(opts)
         };
-        // Absence proofs that need every drive keep the full fan-out; every
-        // other mode reports a decided not-found answer unchanged.
-        let allow_absence_cutoff = !matches!(dangling_read, DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut);
+        let absence_policy = match (dangling_read, &commit_disks) {
+            (DanglingRead::VersionedPut, Some(targets))
+                if vid.is_empty() && !is_meta_bucket && disks.len() == self.set_drive_count =>
+            {
+                AbsencePolicy::VersionedPutHead {
+                    staged: targets.disks,
+                    write_quorum: targets.write_quorum,
+                }
+            }
+            (DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut, _) => AbsencePolicy::Wait,
+            _ => AbsencePolicy::ReturnWhenDecided,
+        };
         let metadata_read = Self::read_metadata_for_object_lookup(
             &disks,
             bucket,
@@ -1430,7 +1459,7 @@ impl SetDisks {
             allow_early_stop,
             self.default_parity_count,
             batching,
-            allow_absence_cutoff,
+            absence_policy,
         );
         #[cfg(feature = "diagnostic-read-version-caller")]
         let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
@@ -1463,6 +1492,28 @@ impl SetDisks {
             }
         };
         let metadata_fanout_complete = metadata_read.is_complete();
+        // Recheck every response received during the grace period before the
+        // legacy adapter converts unanswered slots to timeouts.
+        let put_absence_proven = matches!(absence_policy, AbsencePolicy::VersionedPutHead { .. })
+            && versioned_put_absence(&metadata_read.slots, self.default_parity_count);
+        if put_absence_proven && let Some(targets) = commit_disks {
+            // The write layout is shuffled, and a replacement may have taken
+            // over a slot since staging. Only the exact disks that proved a
+            // miss may publish. Leave the other replicas to normal repair:
+            // an unobserved index could still contain recoverable inline data.
+            for target in targets.disks {
+                if let Some(disk) = target
+                    && !metadata_read.slots.iter().any(|slot| {
+                        matches!(slot.result, Some(Err(DiskError::FileNotFound)))
+                            && disks[slot.disk_index]
+                                .as_ref()
+                                .is_some_and(|observed| Arc::ptr_eq(disk, observed))
+                    })
+                {
+                    *target = None;
+                }
+            }
+        }
         // Keep the original cache exclusion even when only admission failed.
         let bypass_error_snapshot = !opts.suppress_read_repair && metadata_read.has_disk_error();
         let observed_disk_failure = bypass_error_snapshot && metadata_read.has_repair_evidence();
@@ -1491,7 +1542,12 @@ impl SetDisks {
                 quorum = Self::evaluate_object_quorum(&parts_metadata, &errs, self.default_parity_count);
             }
         }
-        let check_local_absence = |error| check_absence(error, metadata_fanout_complete.then_some(errs.as_slice()));
+        let check_local_absence = |error| {
+            if put_absence_proven && error == DiskError::FileNotFound {
+                return error;
+            }
+            check_absence(error, metadata_fanout_complete.then_some(errs.as_slice()))
+        };
 
         // Like MinIO, check for a dangling object after either metadata quorum
         // reduction fails; only a read-quorum failure is reclassified.
@@ -1993,6 +2049,7 @@ impl SetDisks {
                         } else {
                             DanglingRead::ReportNotFound
                         },
+                        None,
                     )
                     .boxed()
                     .await
@@ -13944,19 +14001,173 @@ mod dangling_read_tests {
     }
 
     #[tokio::test]
+    async fn versioned_put_decisive_absence_survives_two_stalled_drives() {
+        use crate::set_disk::rename_fanout_barrier::{PHASE_READ_VERSION, arm};
+
+        let bucket = "versioned-put-quorum";
+        let key = "new-key-with-stalled-predecessor-reads";
+        let (_dirs, set) = dangling_test_set_with(bucket, 6, 3).await;
+        let stalled = [2, 3].map(|index| arm(key, index, PHASE_READ_VERSION));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), put(&set, bucket, key, b"first", true)).await;
+        assert!(stalled.iter().all(|barrier| barrier.is_paused()), "both metadata reads must stall");
+        let created = result.expect("four definite misses must let an EC:3 PUT finish before the stalled peer replies");
+        drop(stalled);
+        let version = created
+            .version_id
+            .expect("the acknowledged PUT must be versioned")
+            .to_string();
+        let body = get(&set, bucket, key, Some(&version))
+            .await
+            .expect("read the committed version");
+        assert_eq!(body, b"first");
+    }
+
+    #[tokio::test]
+    async fn versioned_put_does_not_replace_an_unobserved_nonempty_index() {
+        use crate::set_disk::rename_fanout_barrier::{PHASE_READ_VERSION, arm};
+
+        let bucket = "versioned-put-unseen-index";
+        let key = "preserve/late-index";
+        let (dirs, set) = dangling_test_set_with(bucket, 6, 3).await;
+        let directory = object_dir(&dirs, 4, bucket, key);
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .expect("create the unobserved replica");
+        let path = directory.join(STORAGE_FORMAT_FILE);
+        let original = b"damaged but nonempty index";
+        tokio::fs::write(&path, original).await.expect("seed the unreadable index");
+        let stalled = arm(key, 4, PHASE_READ_VERSION);
+        let created = tokio::time::timeout(std::time::Duration::from_secs(5), put(&set, bucket, key, b"new", true))
+            .await
+            .expect("five proven misses allow the other drives to commit");
+        assert!(stalled.is_paused(), "only the predecessor read is stalled");
+        assert_eq!(
+            tokio::fs::read(&path).await.expect("the unobserved index must survive"),
+            original,
+            "the foreground commit must not replace an unobserved index"
+        );
+        drop(stalled);
+        let version = created.version_id.expect("new version").to_string();
+        assert_eq!(get(&set, bucket, key, Some(&version)).await.expect("read the new version"), b"new");
+    }
+
+    #[tokio::test]
+    async fn versioned_put_waits_for_enough_staged_shards_even_after_decisive_misses() {
+        use crate::set_disk::rename_fanout_barrier::{PHASE_READ_VERSION, arm};
+        use std::time::Duration;
+
+        let bucket = "versioned-put-staged-quorum";
+        let (_dirs, set) = dangling_test_set_with(bucket, 6, 3).await;
+        let (_other_dirs, other) = dangling_test_set_with("versioned-put-replacement", 6, 3).await;
+        for (key, write_quorum) in [("rrs-needs-five", 5), ("replaced-staging-disk", 4)] {
+            let mut targets = set.get_disks_internal().await;
+            if write_quorum == 4 {
+                targets[0] = other.get_disks_internal().await[0].clone();
+            }
+            targets.rotate_right(2);
+            let late = arm(key, 4, PHASE_READ_VERSION);
+            let stalled = arm(key, 5, PHASE_READ_VERSION);
+            {
+                let head = set.versioned_put_head(
+                    bucket,
+                    key,
+                    Some(VersionedPutTargets {
+                        disks: &mut targets,
+                        write_quorum,
+                    }),
+                );
+                tokio::pin!(head);
+                assert!(tokio::time::timeout(Duration::from_secs(1), &mut head).await.is_err());
+                assert!(late.is_paused() && stalled.is_paused());
+                late.release();
+                let Err(error) = tokio::time::timeout(Duration::from_secs(3), head)
+                    .await
+                    .expect("the fifth reply suffices without disk six")
+                else {
+                    panic!("the fresh key must have no predecessor");
+                };
+                assert!(crate::error::is_err_object_not_found(&error), "{error:?}");
+            }
+            assert!(targets[1].is_none(), "the unobserved drive must not publish");
+            assert_eq!(targets[2].is_none(), write_quorum == 4, "do not target a replaced drive");
+            assert_eq!(targets.iter().flatten().count(), write_quorum);
+        }
+    }
+
+    #[tokio::test]
+    async fn versioned_put_late_index_vetoes_absence_during_grace() {
+        use crate::set_disk::rename_fanout_barrier::{PHASE_READ_VERSION, arm};
+        use std::time::Duration;
+
+        let bucket = "versioned-put-late-index";
+        let key = "torn/late-index";
+        let (dirs, set) = dangling_test_set_with(bucket, 6, 3).await;
+        put(&set, bucket, key, b"first", true).await;
+        remove_object_from(&dirs, bucket, key, &[0, 1, 2, 3, 5]).await;
+
+        // Park all six reads before ordering the four misses and the lone
+        // surviving index. Drive five never replies, so only the grace timer
+        // armed by the fourth miss can finish the fan-out.
+        let disks = set.get_disks_internal().await;
+        let gates = [0, 1, 2, 3, 4, 5].map(|index| arm(key, index, PHASE_READ_VERSION));
+        let mut targets = disks.clone();
+        let head = set.versioned_put_head(
+            bucket,
+            key,
+            Some(VersionedPutTargets {
+                disks: &mut targets,
+                write_quorum: 4,
+            }),
+        );
+        tokio::pin!(head);
+        tokio::select! {
+            _ = &mut head => panic!("the predecessor read must reach all six drives"),
+            _ = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                for gate in &gates {
+                    gate.wait_until_paused_before(deadline).await;
+                }
+            } => {}
+        }
+
+        // Each spawned reader owns a disk reference until the local I/O
+        // completes. On this single-thread runtime, poll the reducer after
+        // each reader exits, without spending any of the grace on real I/O.
+        tokio::time::pause();
+        let started = std::time::Instant::now();
+        for (gate, disk) in gates.iter().zip(&disks).take(5) {
+            let disk = disk.as_ref().expect("the local drive is online");
+            let parked = Arc::strong_count(disk);
+            gate.release();
+            while Arc::strong_count(disk) >= parked {
+                assert!(started.elapsed() < Duration::from_secs(5), "the released read must finish");
+                tokio::task::yield_now().await;
+            }
+            assert!(futures::poll!(head.as_mut()).is_pending(), "wait through the grace period");
+        }
+        let Err(err) = tokio::time::timeout(Duration::from_secs(5), head)
+            .await
+            .expect("the last drive must remain stalled past the grace period")
+        else {
+            panic!("one index cannot establish a predecessor");
+        };
+        assert!(is_read_quorum_error(&err), "the late index must prevent a false absence: {err:?}");
+    }
+
+    #[tokio::test]
     async fn versioned_put_requires_a_proven_head_or_absence() {
         let bucket = "versioned-put-head";
         let object = "torn/latest";
         let (dirs, set) = dangling_test_set(bucket).await;
         let (committed, _) = put_committed_below_dangling(&set, bucket, object).await;
         let prior = set
-            .versioned_put_head(bucket, object)
+            .versioned_put_head(bucket, object, None)
             .await
             .expect("resolve the committed version");
         assert_eq!(prior.fi().version_id, Some(committed));
 
         let offline = set.disks.write().await[5].take().expect("drive five starts online");
-        let Err(err) = set.versioned_put_head(bucket, object).await else {
+        let Err(err) = set.versioned_put_head(bucket, object, None).await else {
             panic!("one offline drive could carry the missing vote for the newer version");
         };
         assert!(is_read_quorum_error(&err), "keep an uncertain predecessor: {err:?}");
@@ -13967,7 +14178,7 @@ mod dangling_read_tests {
 
         put(&set, bucket, "torn/first", b"incomplete first write", true).await;
         remove_object_from(&dirs, bucket, "torn/first", &[3, 4, 5]).await;
-        let Err(err) = set.versioned_put_head(bucket, "torn/first").await else {
+        let Err(err) = set.versioned_put_head(bucket, "torn/first", None).await else {
             panic!("a torn first version has no committed predecessor to select");
         };
         assert!(is_read_quorum_error(&err), "keep torn writes distinct from absence: {err:?}");
@@ -13975,7 +14186,7 @@ mod dangling_read_tests {
         for disk in &mut set.disks.write().await[1..] {
             *disk = None;
         }
-        let Err(err) = set.versioned_put_head(bucket, "missing").await else {
+        let Err(err) = set.versioned_put_head(bucket, "missing", None).await else {
             panic!("one missing reply is not evidence of absence");
         };
         assert!(is_read_quorum_error(&err), "require a read quorum of definite misses: {err:?}");

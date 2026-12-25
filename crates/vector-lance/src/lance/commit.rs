@@ -234,6 +234,7 @@ pub struct LanceNumericProofCache {
     snapshot_owner: OnceLock<uuid::Uuid>,
     session_caches: std::sync::OnceLock<SharedSessionCaches>,
     spill_store: std::sync::OnceLock<Arc<EncryptedSpillStore>>,
+    list_vectors_budget: std::sync::OnceLock<Arc<super::ListVectorsMemoryBudget>>,
 }
 
 impl Drop for LanceNumericProofCache {
@@ -245,6 +246,13 @@ impl Drop for LanceNumericProofCache {
 }
 
 impl LanceNumericProofCache {
+    pub fn list_vectors_budget(&self) -> Arc<super::ListVectorsMemoryBudget> {
+        Arc::clone(
+            self.list_vectors_budget
+                .get_or_init(|| Arc::new(super::ListVectorsMemoryBudget::default())),
+        )
+    }
+
     fn get_entry(&self, key: &[u8; 32]) -> Result<Option<Option<usize>>, LanceManifestError> {
         let mut cache = self.entries.lock().map_err(|_| LanceManifestError::ReferenceMismatch {
             reason: "numeric proof cache is unavailable",
@@ -1196,6 +1204,7 @@ pub struct DatasetSnapshot<B: TableCatalogObjectBackend> {
 }
 
 type LanceBatchStream = BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>;
+type LanceMeteredBatchStream = BoxStream<'static, Result<dataset::MeteredVectorBatch, DatasetError>>;
 
 impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
     pub fn info(&self) -> &CommittedManifestInfo {
@@ -1240,6 +1249,27 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
             self.owner.check_guard()?;
             let owner = self.owner.clone();
             let stream = dataset::list_stream(&self.dataset, offset, stride, projection).await?;
+            Ok(stream
+                .map(move |batch| {
+                    owner.check_guard()?;
+                    batch
+                })
+                .boxed())
+        })
+    }
+
+    pub fn list_metered_stream<'a>(
+        &'a self,
+        offset: u64,
+        stride: NonZeroU8,
+        projection: VectorProjection,
+        max_rows: Option<std::num::NonZeroUsize>,
+        budget: Option<Arc<super::ListVectorsMemoryBudget>>,
+    ) -> BoxFuture<'a, Result<LanceMeteredBatchStream, DatasetError>> {
+        Box::pin(async move {
+            self.owner.check_guard()?;
+            let owner = self.owner.clone();
+            let stream = dataset::list_metered_stream(&self.dataset, offset, stride, projection, max_rows, budget).await?;
             Ok(stream
                 .map(move |batch| {
                     owner.check_guard()?;
@@ -2851,7 +2881,7 @@ impl<B: TableCatalogObjectBackend> CompactionCommitHandler<B> {
                 .ok_or_else(|| lance_core::Error::prerequisite_failed("compaction stage has no bound request"))?;
             let head = handler.adapter.head().await.map_err(to_engine_error)?;
             if head.expected_head() != expected.parts.expected_head {
-                return Err(lance_core::Error::prerequisite_failed("compaction Catalog head changed"));
+                return Err(to_engine_error(LanceManifestError::ExpectedHeadConflict));
             }
             Ok(())
         })
@@ -2947,9 +2977,7 @@ impl<B: TableCatalogObjectBackend> CommitHandler for CompactionCommitHandler<B> 
             .publish(manifest, indices, base, writer, transaction)
             .await
             .map_err(|error| match error {
-                CommitError::CommitConflict => {
-                    CommitError::OtherError(lance_core::Error::prerequisite_failed("compaction stage publication conflicted"))
-                }
+                CommitError::CommitConflict => CommitError::OtherError(to_engine_error(LanceManifestError::ExpectedHeadConflict)),
                 error => error,
             })?;
         if reserve {
@@ -3142,9 +3170,11 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                         || candidate.max_fragment_id != base.manifest().max_fragment_id
                         || new_indices.is_empty()
                         || !(1..=2).contains(&indices.len())
-                        || removed_indices
-                            .iter()
-                            .any(|removed| !base.indices().iter().any(|existing| existing == removed))
+                        || removed_indices.iter().any(|removed| {
+                            !base.indices().iter().any(|existing| {
+                                persisted_indices_match(std::slice::from_ref(existing), std::slice::from_ref(removed))
+                            })
+                        })
                         || !persisted_indices_match(&expected_final, indices)
                     {
                         return Err(LanceManifestError::ReferenceMismatch {
@@ -3178,9 +3208,11 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     }
                 }
                 Operation::ReserveFragments { num_fragments } => {
+                    // Shared Lance sessions retain `CreateIndex` metadata with nanosecond `created_at`,
+                    // whereas persisted manifest protobufs store millisecond precision.
                     if transaction.read_version != base.manifest().version
                         || candidate.fragments != base.manifest().fragments
-                        || indices != base.indices()
+                        || !persisted_indices_match(indices, base.indices())
                         || base.manifest().max_fragment_id.unwrap_or(0).checked_add(*num_fragments) != candidate.max_fragment_id
                     {
                         return Err(LanceManifestError::ReferenceMismatch {
@@ -3334,7 +3366,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                                     reason: "remapped coverage differs from rewrite",
                                 });
                             }
-                        } else if current != previous {
+                        } else if !persisted_indices_match(std::slice::from_ref(current), std::slice::from_ref(previous)) {
                             return Err(LanceManifestError::ReferenceMismatch {
                                 reason: "unchanged index differs from original",
                             });
@@ -3384,7 +3416,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .engine_stages()
                 .first()
                 .ok_or_else(|| TableCatalogStoreError::Invalid("Lance compute requires an engine job".into()))?;
-            if *job.kind() == VectorMaintenanceKind::Compaction && self.inner.index.search.build.is_some() {
+            if job.kind().is_performance_optimization() && self.inner.index.search.build.is_some() {
                 return self
                     .maintenance_no_work(&work, VectorMaintenanceNoWorkReason::NoCandidates)
                     .await;
@@ -3653,21 +3685,44 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
 }
 
 fn maintenance_execution_error(error: impl Into<DatasetError>) -> crate::table_catalog::VectorMaintenanceExecutionError {
-    use crate::table_catalog::{VectorMaintenanceBudgetError::Stopped, VectorMaintenanceFailureCode};
+    use crate::table_catalog::{
+        VectorMaintenanceBudgetError::{Exceeded, Stopped, Unavailable},
+        VectorMaintenanceFailureCode,
+    };
 
     let error = error.into();
-    // Lance can return an admission stop through the managed object store.
+    // Lance can return an admission stop or budget rejection through the managed object store.
     // Inspect the typed cause rather than interpreting engine error messages.
     let root: &(dyn std::error::Error + 'static) = &error;
-    let stopped = std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
-        matches!(cause.downcast_ref::<DatasetError>(), Some(DatasetError::Budget(Stopped)))
+    let mut stopped = false;
+    let mut capacity_exceeded = false;
+    for cause in std::iter::successors(Some(root), |cause| cause.source()) {
+        if matches!(cause.downcast_ref::<DatasetError>(), Some(DatasetError::Budget(Stopped)))
             || matches!(cause.downcast_ref::<LanceManifestError>(), Some(LanceManifestError::Budget(Stopped)))
             || matches!(cause.downcast_ref::<crate::table_catalog::VectorMaintenanceBudgetError>(), Some(Stopped))
-    });
+        {
+            stopped = true;
+            break;
+        }
+        if matches!(
+            cause.downcast_ref::<DatasetError>(),
+            Some(DatasetError::Budget(Unavailable | Exceeded { .. }))
+        ) || matches!(
+            cause.downcast_ref::<LanceManifestError>(),
+            Some(LanceManifestError::Budget(Unavailable | Exceeded { .. }))
+        ) || matches!(
+            cause.downcast_ref::<crate::table_catalog::VectorMaintenanceBudgetError>(),
+            Some(Unavailable | Exceeded { .. })
+        ) {
+            capacity_exceeded = true;
+        }
+    }
     let category = if error.is_definite_conflict() {
         VectorMaintenanceFailureCode::Conflict
     } else if stopped {
         return Stopped.into();
+    } else if capacity_exceeded {
+        VectorMaintenanceFailureCode::CapacityExceeded
     } else {
         VectorMaintenanceFailureCode::UnknownOutcome
     };

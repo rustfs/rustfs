@@ -873,6 +873,61 @@ fn unknown_client_address_is_the_empty_string_not_an_absent_key() {
     assert_eq!(conditions.get("SourceIp"), Some(&vec![String::new()]));
 }
 
+#[tokio::test]
+async fn null_source_ip_deny_matches_missing_and_untrusted_client_addresses() {
+    use rustfs_policy::policy::Policy;
+
+    let deny_missing = Policy::parse_config(
+        br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"]},
+            {"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"],"Condition":{"Null":{"aws:SourceIp":"true"}}}
+        ]}"#,
+    )
+    .expect("Null true policy parses");
+    let deny_present = Policy::parse_config(
+        br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"]},
+            {"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"],"Condition":{"Null":{"aws:SourceIp":"false"}}}
+        ]}"#,
+    )
+    .expect("Null false policy parses");
+    let credentials = credentials(Who::User);
+    let root = root_access_key();
+    let now = OffsetDateTime::now_utc();
+
+    for case in [
+        Case::new("peerless", Who::User),
+        Case::new("untrusted_forwarded", Who::User).header("X-Forwarded-For", "203.0.113.9"),
+    ] {
+        let facts = case.facts(now);
+        let principal = AuthzPrincipal::new(&credentials, &root);
+        let conditions = build_conditions(&principal, &facts);
+        assert!(
+            !deny_missing.is_allowed(&build_args(&principal, &facts, &conditions)).await,
+            "{}: Null aws:SourceIp true must deny requests without a verified source address",
+            case.name
+        );
+        assert!(
+            deny_present.is_allowed(&build_args(&principal, &facts, &conditions)).await,
+            "{}: a missing source address must not match Null aws:SourceIp false",
+            case.name
+        );
+    }
+
+    let with_peer = Case::new("peer", Who::User).peer("203.0.113.7:443");
+    let facts = with_peer.facts(now);
+    let principal = AuthzPrincipal::new(&credentials, &root);
+    let conditions = build_conditions(&principal, &facts);
+    assert!(
+        deny_missing.is_allowed(&build_args(&principal, &facts, &conditions)).await,
+        "a verified source address must not match Null aws:SourceIp true"
+    );
+    assert!(
+        !deny_present.is_allowed(&build_args(&principal, &facts, &conditions)).await,
+        "a verified source address must match Null aws:SourceIp false"
+    );
+}
+
 #[test]
 fn plaintext_and_unattested_transports_are_not_secure() {
     for case in [

@@ -27,8 +27,8 @@ pub const S3VECTORS_MAINTENANCE_SUB_SYS: &str = "s3vectors_maintenance";
 /// Deployment-wide Console storage-unit preference in the shared server config.
 pub const CONSOLE_STORAGE_UNITS_SUB_SYS: &str = "console_storage_units";
 pub const CONSOLE_STORAGE_UNITS_MODE: &str = "mode";
-/// Background maintenance starts only when explicitly enabled.
-pub const DEFAULT_S3VECTORS_MAINTENANCE_ENABLE: EnableState = EnableState::Off;
+/// Periodic Vector performance optimization (`AnnBuild` and `Compaction`) is enabled by default.
+pub const DEFAULT_S3VECTORS_MAINTENANCE_ENABLE: EnableState = EnableState::On;
 /// Existing ordinary IAM account selected to execute Vector maintenance.
 pub const S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT: &str = "execution_account";
 /// Internal account selected only by an empty Vector maintenance account setting.
@@ -233,6 +233,8 @@ pub const ENV_RUSTFS_CONSOLE_ADDRESS: &str = "RUSTFS_CONSOLE_ADDRESS";
 
 /// URL path prefix for the embedded console, read once at server startup.
 pub const ENV_RUSTFS_CONSOLE_PREFIX: &str = "RUSTFS_CONSOLE_PREFIX";
+/// Optional URL path prefix for the embedded console's admin, STS and S3 requests.
+pub const ENV_RUSTFS_CONSOLE_API_PREFIX: &str = "RUSTFS_CONSOLE_API_PREFIX";
 /// Default embedded console URL path prefix.
 pub const DEFAULT_CONSOLE_PREFIX: &str = "/rustfs/console";
 
@@ -356,6 +358,9 @@ pub const RUSTFS_REGION: &str = "us-east-1";
 
 /// Environment variable for server region.
 pub const ENV_RUSTFS_REGION: &str = "RUSTFS_REGION";
+
+/// Comma-separated S3 compatibility exceptions to retire at startup.
+pub const ENV_RUSTFS_S3_STRICT_CHECKS: &str = "RUSTFS_S3_STRICT_CHECKS";
 
 /// Environment variable for server license.
 pub const ENV_RUSTFS_LICENSE: &str = "RUSTFS_LICENSE";

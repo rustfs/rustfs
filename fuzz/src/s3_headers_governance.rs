@@ -113,7 +113,11 @@ fn exercise_utils_differential(raw: &[u8], text: &str) {
     let _ = match_pattern(mid_str, text);
     if text.len() <= 128
         && let Ok(pat) = find_ellipses_patterns(text)
-        && pat.total_sizes() <= 128
+        && pat
+            .as_ref()
+            .iter()
+            .try_fold(1usize, |size, range| size.checked_mul(range.len()))
+            .is_some_and(|size| size <= 128)
     {
         let _ = pat.expand();
     }

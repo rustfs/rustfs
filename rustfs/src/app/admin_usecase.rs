@@ -1843,4 +1843,33 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn admin_pool_status_wire_contract_preserves_zero_used_bytes_when_pool_is_drained() {
+        let capacity = 1_099_511_627_776_usize;
+        let item = DefaultAdminUsecase::pool_list_item_from_status(
+            PoolStatus {
+                id: 0,
+                cmd_line: "http://node{1...4}:9000/data/rustfs{1...4}".to_string(),
+                last_update: OffsetDateTime::UNIX_EPOCH,
+                decommission: Some(PoolDecommissionInfo {
+                    total_size: capacity,
+                    current_size: capacity,
+                    start_size: capacity / 2,
+                    complete: true,
+                    ..Default::default()
+                }),
+            },
+            (RebalStatus::None, false),
+        );
+
+        let value = serde_json::to_value(item).expect("pool status should serialize");
+        assert_eq!(value["totalSize"], serde_json::json!(capacity));
+        assert_eq!(value["currentSize"], serde_json::json!(capacity));
+        assert_eq!(value["usedSize"], serde_json::json!(0));
+        assert_eq!(value["used"], serde_json::json!(0.0));
+        assert_eq!(value["status"], serde_json::json!("decommissioned"));
+        assert_eq!(value["decommissionStatus"], serde_json::json!("complete"));
+        assert_eq!(value["decommissionInfo"]["currentSize"], serde_json::json!(capacity));
+    }
 }

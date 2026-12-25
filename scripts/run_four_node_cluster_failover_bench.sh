@@ -324,6 +324,7 @@ check_cluster_volumes_writable() {
       if ! docker run --rm --entrypoint sh -v "${volume_name}:/probe" "${IMAGE_TAG}" -c \
         'set -e; touch /probe/.rwtest; rm -f /probe/.rwtest' >/dev/null 2>&1; then
         log_error "volume write check failed: ${volume_name}"
+        log_error "volumes created by older root-running containers may be root-owned; remove them or run chown -R 10001:10001 /probe as root"
         exit 1
       fi
     done

@@ -117,6 +117,8 @@ where
         .await;
     let next_revisions = match checkpoint_save {
         Ok(revisions) => revisions,
+        // The bucket was deleted under this walk, whose end rejects its result.
+        Err(StorageError::BucketNotFound(_)) => return ScannerCheckpointPersistResult::Skipped,
         Err(error) => {
             record_checkpoint_save_failure(cache_name, checkpoint, &error);
             return if matches!(error, StorageError::PreconditionFailed) {
@@ -379,6 +381,50 @@ pub(crate) struct DataUsageCacheReuseOptions {
     /// The last authoritative aggregate's cycle. Later completed bucket
     /// sweeps are still checkpoints of an unpublished aggregate.
     pub(crate) completed_checkpoint_cycle_floor: Option<ScannerPublicationFloor>,
+    /// Populated from cached `BucketMetadataSys` only when `cache.info.snapshot_complete`
+    /// so unpublished completion cannot short-circuit buckets with active lifecycle
+    /// or hourly-lifecycle rules (including `hourly_lifecycle`, which is `#[serde(skip)]`).
+    pub(crate) has_active_lifecycle: bool,
+}
+
+pub(crate) async fn bucket_has_active_lifecycle(store: Option<&ECStore>, bucket: &str) -> bool {
+    let (standard, hourly) = if let Some(store) = store
+        && let Ok(sys) = store.instance_bucket_metadata_sys().await
+    {
+        sys.get_expiration_lifecycle_configs(bucket).await.unwrap_or((None, None))
+    } else {
+        crate::storage_api::ecstore_get_expiration_lifecycle_configs(bucket)
+            .await
+            .unwrap_or((None, None))
+    };
+    standard.as_ref().is_some_and(|config| config.has_active_rules(""))
+        || hourly.as_ref().is_some_and(|config| config.has_active_rules(""))
+}
+
+pub(crate) async fn bucket_has_active_maintenance(store: Option<&ECStore>, bucket: &str) -> (bool, bool) {
+    if let Some(store) = store
+        && let Ok(sys) = store.instance_bucket_metadata_sys().await
+    {
+        let (standard, hourly) = sys.get_expiration_lifecycle_configs(bucket).await.unwrap_or((None, None));
+        let has_lifecycle = standard.as_ref().is_some_and(|config| config.has_active_rules(""))
+            || hourly.as_ref().is_some_and(|config| config.has_active_rules(""));
+        let has_replication = sys
+            .get_replication_config(bucket)
+            .await
+            .ok()
+            .is_some_and(|(config, _)| config.has_active_rules("", true));
+        return (has_lifecycle, has_replication);
+    }
+    let (standard, hourly) = crate::storage_api::ecstore_get_expiration_lifecycle_configs(bucket)
+        .await
+        .unwrap_or((None, None));
+    let has_lifecycle = standard.as_ref().is_some_and(|config| config.has_active_rules(""))
+        || hourly.as_ref().is_some_and(|config| config.has_active_rules(""));
+    let has_replication = crate::storage_api::ecstore_get_replication_config(bucket)
+        .await
+        .ok()
+        .is_some_and(|(config, _)| config.has_active_rules("", true));
+    (has_lifecycle, has_replication)
 }
 
 pub(crate) fn completed_checkpoint_cycle_floor(
@@ -480,6 +526,7 @@ pub(crate) fn current_cache_root_or_prepare(
             checkpoint_identity: None,
             checkpoint_plan_digest: None,
             completed_checkpoint_cycle_floor: None,
+            has_active_lifecycle: false,
         },
     )
 }
@@ -526,7 +573,18 @@ pub(crate) fn current_cache_root_or_prepare_with_generation(
             .info
             .replication
             .as_ref()
-            .is_some_and(|config| config.has_active_rules("", true));
+            .is_some_and(|config| config.has_active_rules("", true))
+        && !options.has_active_lifecycle
+        && !cache
+            .info
+            .lifecycle
+            .as_ref()
+            .is_some_and(|config| config.has_active_rules(""))
+        && !cache
+            .info
+            .hourly_lifecycle
+            .as_ref()
+            .is_some_and(|config| config.has_active_rules(""));
     if unpublished_completion && let Ok(root) = cache_root_entry_info(cache) {
         return DataUsageCacheScanState::Current(Box::new(root));
     }

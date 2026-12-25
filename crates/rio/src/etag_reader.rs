@@ -278,6 +278,9 @@ where
     fn is_etag_reader(&self) -> bool {
         !self.delegate_inner_etag || self.inner.is_etag_reader()
     }
+    fn is_content_md5_reader(&self) -> bool {
+        self.xxh3.is_none() && self.encrypted_etag_mac.is_none()
+    }
     fn try_resolve_etag(&mut self) -> Option<String> {
         if let Some(mut mac) = self.encrypted_etag_mac.clone() {
             if !self.finished {

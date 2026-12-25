@@ -34,7 +34,7 @@ async fn test_kms_zero_byte_file_encryption() -> Result<(), Box<dyn std::error::
     init_logging();
     info!("🧪 Testing KMS encryption with zero-byte files");
 
-    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    let mut kms_env = LocalKMSTestEnvironment::new_https().await?;
     let _default_key_id = kms_env.start_rustfs_for_local_kms().await?;
     kms_env.wait_for_kms_ready().await?;
 
@@ -107,7 +107,7 @@ async fn test_kms_single_byte_file_encryption() -> Result<(), Box<dyn std::error
     init_logging();
     info!("🧪 Testing KMS encryption with single-byte files");
 
-    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    let mut kms_env = LocalKMSTestEnvironment::new_https().await?;
     let _default_key_id = kms_env.start_rustfs_for_local_kms().await?;
     kms_env.wait_for_kms_ready().await?;
 
@@ -274,7 +274,7 @@ async fn test_kms_invalid_key_scenarios() -> Result<(), Box<dyn std::error::Erro
     init_logging();
     info!("🧪 Testing KMS invalid key scenarios and error handling");
 
-    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    let mut kms_env = LocalKMSTestEnvironment::new_https().await?;
     let _default_key_id = kms_env.start_rustfs_for_local_kms().await?;
     kms_env.wait_for_kms_ready().await?;
 
@@ -520,7 +520,7 @@ async fn test_kms_key_validation_security() -> Result<(), Box<dyn std::error::Er
     init_logging();
     info!("🧪 Testing KMS key validation and security properties");
 
-    let mut kms_env = LocalKMSTestEnvironment::new().await?;
+    let mut kms_env = LocalKMSTestEnvironment::new_https().await?;
     let _default_key_id = kms_env.start_rustfs_for_local_kms().await?;
     kms_env.wait_for_kms_ready().await?;
 

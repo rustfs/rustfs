@@ -22,7 +22,7 @@ use crate::disk::{
     error::DiskError,
     error_reduce::{BUCKET_OP_IGNORED_ERRS, reduce_write_quorum_errs},
 };
-use crate::error::is_err_bucket_not_found;
+use crate::error::{is_err_bucket_not_found, is_err_strict_volume_not_found};
 use crate::runtime::sources as runtime_sources;
 use crate::set_disk::{BucketInfoQuorum, SetDisks, get_lock_acquire_timeout};
 use crate::storage_api_contracts::admin::DiskSetSelector;
@@ -33,6 +33,19 @@ use rustfs_policy::policy::BucketPolicy;
 use std::collections::BTreeMap;
 use std::future::Future;
 use tracing::Instrument as _;
+
+enum BucketListScope<'a> {
+    All,
+    Set(DiskSetSelector),
+    Rebalance(&'a crate::core::pools::PoolMeta),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedBucketRetirementOutcome {
+    ActiveInFlight,
+    DeferredNotEmpty,
+    Completed,
+}
 
 struct ManagedBucketDeleteState {
     store: Arc<ECStore>,
@@ -591,7 +604,7 @@ impl ECStore {
         }
     }
 
-    async fn ensure_bucket_volume_absent_on_all_sets(&self, bucket: &str) -> Result<()> {
+    pub(super) async fn ensure_bucket_volume_absent_on_all_sets(&self, bucket: &str) -> Result<()> {
         let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
         if sets.is_empty() {
             return Err(StorageError::ErasureReadQuorum);
@@ -1187,6 +1200,77 @@ impl ECStore {
         self.delete_managed_bucket_with_precheck_preparation_and_finalize(identity, precheck, prepare, || async { Ok(()) })
     }
 
+    /// Persist or clear the cross-version physical retiring marker on a Vector
+    /// bucket's `.metadata.bin` while the caller holds the physical bucket
+    /// deletion locks (`publication`, `lifecycle`, `metadata transaction`, and
+    /// `namespace`).
+    pub fn set_vector_bucket_retiring_state<'a>(
+        &'a self,
+        identity: &'a BucketHandle,
+        retiring: bool,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        metadata_sys::set_vector_bucket_retiring_state_in(&self.ctx, self.id, identity, retiring)
+    }
+
+    /// Authorize and durably unbind a Vector bucket under the physical bucket
+    /// lifecycle and deletion locks without running synchronous physical volume
+    /// removal on the request path.
+    pub fn retire_managed_bucket_with_precheck<'a, P, PFut, F, Fut, E>(
+        &'a self,
+        identity: &'a BucketHandle,
+        precheck: P,
+        commit_unbind: F,
+    ) -> futures::future::BoxFuture<
+        'a,
+        std::result::Result<(), crate::storage_api_contracts::bucket::ManagedBucketPrecheckError<E, Error>>,
+    >
+    where
+        P: FnOnce(&BucketMetadata) -> PFut + Send + 'a,
+        PFut: Future<Output = std::result::Result<(), E>> + Send + 'a,
+        E: Send + 'a,
+        F: FnOnce(Arc<super::BucketIncarnationFenceGuard>) -> Fut + Send + 'a,
+        Fut: Future<Output = Result<()>> + Send + 'a,
+    {
+        Box::pin(async move {
+            use crate::storage_api_contracts::bucket::ManagedBucketPrecheckError;
+
+            let state = self
+                .managed_bucket_delete_state(identity)
+                .await
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            let bucket = identity.storage_bucket_id().as_str();
+            let lifecycle = state
+                .lifecycle
+                .namespace_lock_guard()
+                .ok_or(ManagedBucketPrecheckError::Storage(Error::PreconditionFailed))?;
+            let retirement = async {
+                self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
+                let metadata = self.validate_managed_bucket_delete_identity(identity, &state.store).await?;
+                metadata.validate_managed_authoritative_configs()?;
+                if let Err(error) = precheck(&metadata).await {
+                    self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
+                    return Ok(Err(error));
+                }
+                self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
+                commit_unbind(state.lifecycle.clone()).await?;
+                self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
+                Ok(Ok(()))
+            }
+            .boxed();
+            let outcome = await_orphan_bucket_recovery(
+                bucket,
+                &state.publication,
+                lifecycle,
+                &state.transaction,
+                &state.namespace,
+                retirement,
+            )
+            .await
+            .map_err(ManagedBucketPrecheckError::Storage)?;
+            outcome.map_err(ManagedBucketPrecheckError::Precheck)
+        })
+    }
+
     /// Delete an empty Vector bucket and run `finalize` (such as releasing the
     /// directory reservation/pending-delete record) before releasing the
     /// physical bucket deletion locks.
@@ -1512,6 +1596,105 @@ impl ECStore {
         })
     }
 
+    /// Reconcile or physically reclaim a pending Vector bucket retirement record
+    /// under non-blocking physical deletion locks.
+    pub fn recover_retired_managed_bucket_cleanup<'a, V, VFut, C, CFut, Fin, FinFut>(
+        &'a self,
+        identity: &'a BucketHandle,
+        verify_committed_unbind: V,
+        prepare_catalog: C,
+        finalize: Fin,
+    ) -> futures::future::BoxFuture<'a, Result<ManagedBucketRetirementOutcome>>
+    where
+        V: FnOnce(Arc<super::BucketIncarnationFenceGuard>) -> VFut + Send + 'a,
+        VFut: Future<Output = Result<bool>> + Send + 'a,
+        C: FnOnce(Arc<super::BucketIncarnationFenceGuard>) -> CFut + Send + 'a,
+        CFut: Future<Output = Result<()>> + Send + 'a,
+        Fin: FnOnce() -> FinFut + Send + 'a,
+        FinFut: Future<Output = Result<()>> + Send + 'a,
+    {
+        Box::pin(async move {
+            let Some(state) = self.try_managed_bucket_delete_state(identity).await? else {
+                return Ok(ManagedBucketRetirementOutcome::ActiveInFlight);
+            };
+            let bucket = identity.storage_bucket_id().as_str();
+            let lifecycle = state.lifecycle.namespace_lock_guard().ok_or(Error::PreconditionFailed)?;
+            let cleanup = async {
+                self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
+                let current_store = state.metadata.object_store_if_live().ok_or(Error::PreconditionFailed)?;
+                if current_store.id != state.store.id {
+                    return Err(Error::PreconditionFailed);
+                }
+                if !verify_committed_unbind(state.lifecycle.clone()).await? {
+                    return Ok(ManagedBucketRetirementOutcome::Completed);
+                }
+                self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
+                let metadata =
+                    crate::bucket::metadata::load_vector_bucket_metadata_for_recovery(state.store.clone(), bucket).await?;
+                if metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta.bucket_incarnation_sidecar && !meta.bucket_retirement_committed)
+                {
+                    self.set_vector_bucket_retiring_state(identity, true).await?;
+                }
+                let present = match self.ensure_bucket_volume_absent_on_all_sets(bucket).await {
+                    Ok(()) => false,
+                    Err(Error::BucketExists(_)) => true,
+                    Err(error) => return Err(error),
+                };
+                let already_retired =
+                    crate::bucket::retirement::is_retired(state.store.clone(), bucket, identity.incarnation().as_uuid()).await?;
+                let has_metadata_or_sidecar = if let Some(metadata) = metadata {
+                    let allow_retired_without_sidecar = !metadata.bucket_incarnation_sidecar && already_retired;
+                    metadata.validate_managed_bucket_delete_identity_for_recovery(identity, allow_retired_without_sidecar)?;
+                    metadata.validate_managed_authoritative_configs()?;
+                    true
+                } else {
+                    if present {
+                        return Err(Error::ConfigNotFound);
+                    }
+                    let current = crate::bucket::metadata::load_bucket_incarnation(state.store.clone(), bucket).await?;
+                    let incarnation = identity.incarnation().as_uuid();
+                    if current.is_some_and(|id| id != incarnation) {
+                        return Err(Error::PreconditionFailed);
+                    }
+                    if current.is_none() && !already_retired {
+                        return Err(Error::PreconditionFailed);
+                    }
+                    current.is_some()
+                };
+                if present {
+                    match self.ensure_managed_bucket_empty(bucket, &state).await {
+                        Ok(()) => {}
+                        Err(Error::BucketNotEmpty(_) | Error::BucketNotEmptyWithDetails { .. }) => {
+                            return Ok(ManagedBucketRetirementOutcome::DeferredNotEmpty);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if !already_retired && (has_metadata_or_sidecar || present) {
+                    match prepare_catalog(state.lifecycle.clone()).await {
+                        Ok(()) => {}
+                        Err(Error::BucketNotEmpty(_) | Error::BucketNotEmptyWithDetails { .. }) => {
+                            return Ok(ManagedBucketRetirementOutcome::DeferredNotEmpty);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
+                if present {
+                    self.remove_managed_bucket_volume(bucket, &state).await?;
+                }
+                self.finish_managed_bucket_cleanup(identity, &state).await?;
+                finalize().await?;
+                Ok(ManagedBucketRetirementOutcome::Completed)
+            }
+            .boxed();
+            await_orphan_bucket_recovery(bucket, &state.publication, lifecycle, &state.transaction, &state.namespace, cleanup)
+                .await
+        })
+    }
+
     async fn validate_managed_bucket_delete_identity(
         &self,
         identity: &BucketHandle,
@@ -1550,6 +1733,16 @@ impl ECStore {
 
     pub fn bucket_incarnation_id_from_disk<'a>(&'a self, bucket: &'a str) -> futures::future::BoxFuture<'a, Result<Uuid>> {
         metadata_sys::get_bucket_incarnation_id_in(&self.ctx, bucket)
+    }
+
+    /// Read-only disk lookup of `bucket`'s persisted `.bucket-incarnation` UUID
+    /// under a shared metadata transaction guard without consulting process-local
+    /// caches or triggering exclusive-lock legacy metadata migration.
+    pub fn find_live_bucket_incarnation_id_from_disk<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Option<Uuid>>> {
+        metadata_sys::find_live_bucket_incarnation_id_in(&self.ctx, bucket)
     }
 
     /// Admit a new repair or migration on the current bucket generation.
@@ -1607,6 +1800,50 @@ impl ECStore {
     ) -> Result<super::BucketIncarnationFenceGuard> {
         self.acquire_bucket_incarnation_fence_with_options(bucket, expected, None)
             .await
+    }
+
+    /// Exclude deletion of `bucket` while its owner writes below the bucket's
+    /// metadata prefix. Deletion removes that prefix once, so an unfenced late
+    /// write would recreate a directory that nothing removes again.
+    ///
+    /// `expected` is the generation the caller read its data from; `None` only
+    /// proves that some generation of a bucket without a persisted identity exists.
+    /// Attach the guard to the write with
+    /// [`super::BucketIncarnationFenceGuard::attach_owner_to_object_options`].
+    ///
+    /// Lock order: bucket lifecycle, then data movement, then object namespace.
+    ///
+    /// # Errors
+    /// Returns `BucketNotFound` once the expected generation is gone, and the
+    /// lock or metadata error when that cannot be decided.
+    pub async fn acquire_bucket_metadata_write_fence(
+        &self,
+        bucket: &str,
+        expected: Option<Uuid>,
+    ) -> Result<super::BucketIncarnationFenceGuard> {
+        let inner = self.acquire_bucket_lifecycle_read_lock(bucket).await?;
+        let mut guard = super::BucketIncarnationFenceGuard::new(
+            Arc::clone(&self.bucket_fence_registry),
+            bucket,
+            inner,
+            expected.is_some() && !self.ctx.lock_manager().is_disabled(),
+        );
+        let Some(expected) = expected else {
+            metadata_sys::find_live_bucket_incarnation_id_in(&self.ctx, bucket).await?;
+            guard.ensure_held()?;
+            return Ok(guard);
+        };
+        let current = guard
+            .validate(true, || async {
+                metadata_sys::find_bucket_incarnation_id_in(&self.ctx, bucket)
+                    .await?
+                    .ok_or_else(|| StorageError::BucketNotFound(bucket.to_owned()))
+            })
+            .await?;
+        if current != expected {
+            return Err(StorageError::BucketNotFound(bucket.to_owned()));
+        }
+        Ok(guard)
     }
 
     /// Verify that a borrowed lifecycle guard belongs to this store and bucket.
@@ -1975,12 +2212,15 @@ impl ECStore {
     }
 
     async fn cleanup_bucket_usage(&self, bucket: &str, guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>) -> Result<()> {
+        crate::data_usage::notify_prefix_usage_invalidation(bucket);
         let namespace_guard = guard.map(Arc::as_ref);
-        run_bucket_usage_cleanup(namespace_guard, bucket, async {
+        let result = run_bucket_usage_cleanup(namespace_guard, bucket, async {
             crate::data_usage::prepare_bucket_usage_for_namespace_change(bucket, namespace_guard).await?;
             crate::data_usage::remove_bucket_usage_from_backend_with_guard_fenced(self, bucket, guard).await
         })
-        .await
+        .await;
+        crate::data_usage::notify_prefix_usage_invalidation(bucket);
+        result
     }
 
     async fn cleanup_bucket_usage_best_effort(&self, bucket: &str, guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>) {
@@ -2220,7 +2460,12 @@ impl ECStore {
         let existing_bucket_info = match self.get_bucket_info_from_sets(bucket, &BucketOptions::default()).await {
             Ok(info) => Some(info),
             Err(err) => {
-                if is_err_bucket_not_found(&err) {
+                let missing = if opts.create_only {
+                    is_err_strict_volume_not_found(&err)
+                } else {
+                    is_err_bucket_not_found(&err)
+                };
+                if missing {
                     None
                 } else {
                     return Err(to_object_err(err, vec![bucket]));
@@ -2228,6 +2473,9 @@ impl ECStore {
             }
         };
         let confirmed_missing = existing_bucket_info.is_none();
+        if opts.create_only && !confirmed_missing {
+            return Err(StorageError::BucketExists(bucket.to_string()));
+        }
         let mut retry_metadata = None;
         if confirmed_missing
             && !opts.no_lock
@@ -2687,7 +2935,10 @@ impl ECStore {
                 // permission to serve degraded reads.
                 return Err(Error::ErasureReadQuorum);
             }
-            if (metadata.lock_enabled || metadata.bucket_kind()? == BucketKind::Vector) && !metadata.bucket_creation_committed {
+            if (metadata.lock_enabled || metadata.bucket_kind()? == BucketKind::Vector)
+                && !metadata.bucket_creation_committed
+                && !metadata.bucket_retirement_committed
+            {
                 return Err(Error::ErasureWriteQuorum);
             }
             if metadata.name != bucket {
@@ -2717,7 +2968,7 @@ impl ECStore {
                 let total_sets: usize = self.pools.iter().map(|pool| pool.disk_set.len()).sum();
                 let max_concurrency = Self::bucket_sets_concurrency_limit(total_sets).unwrap_or(usize::MAX);
                 Ok(self
-                    .list_bucket_from_sets(opts, max_concurrency, BucketInfoQuorum::Write, None)
+                    .list_bucket_from_sets(opts, max_concurrency, BucketInfoQuorum::Write, BucketListScope::All)
                     .await?
                     .buckets)
             }
@@ -2730,7 +2981,7 @@ impl ECStore {
         opts: &'a BucketOptions,
     ) -> futures::future::BoxFuture<'a, Result<crate::cluster::rpc::ScannerBucketListing>> {
         Box::pin(async move {
-            self.list_bucket_from_sets(opts, SCANNER_BUCKET_LIST_SET_CONCURRENCY, BucketInfoQuorum::Write, None)
+            self.list_bucket_from_sets(opts, SCANNER_BUCKET_LIST_SET_CONCURRENCY, BucketInfoQuorum::Write, BucketListScope::All)
                 .await
         })
     }
@@ -2749,7 +3000,7 @@ impl ECStore {
                     },
                     STARTUP_BUCKET_LIST_SET_CONCURRENCY,
                     BucketInfoQuorum::Read,
-                    None,
+                    BucketListScope::All,
                 )
                 .await?
                 .buckets)
@@ -2770,10 +3021,27 @@ impl ECStore {
                 },
                 SCANNER_BUCKET_LIST_SET_CONCURRENCY,
                 BucketInfoQuorum::HealCandidates,
-                selector,
+                selector.map_or(BucketListScope::All, BucketListScope::Set),
             )
             .await
         })
+    }
+
+    /// Keep the write quorum for every eligible set. Suspended pools may
+    /// lack namespace quorum and cannot contribute to a rebalance plan.
+    pub(crate) async fn list_rebalance_buckets(&self, pools: &crate::core::pools::PoolMeta) -> Result<Vec<String>> {
+        let listing = self
+            .list_bucket_from_sets(
+                &BucketOptions {
+                    no_metadata: true,
+                    ..Default::default()
+                },
+                SCANNER_BUCKET_LIST_SET_CONCURRENCY,
+                BucketInfoQuorum::Write,
+                BucketListScope::Rebalance(pools),
+            )
+            .await?;
+        Ok(listing.buckets.into_iter().map(|bucket| bucket.name).collect())
     }
 
     async fn list_bucket_from_sets(
@@ -2781,11 +3049,15 @@ impl ECStore {
         opts: &BucketOptions,
         max_concurrency: usize,
         quorum: BucketInfoQuorum,
-        selector: Option<DiskSetSelector>,
+        scope: BucketListScope<'_>,
     ) -> Result<crate::cluster::rpc::ScannerBucketListing> {
         let sets = self
             .bucket_sets()
-            .filter(|(pool, set, _)| selector.is_none_or(|scope| scope.pool_idx == *pool && scope.set_idx == *set))
+            .filter(|(pool, set, _)| match &scope {
+                BucketListScope::All => true,
+                BucketListScope::Set(selector) => selector.pool_idx == *pool && selector.set_idx == *set,
+                BucketListScope::Rebalance(pools) => !pools.is_suspended(*pool),
+            })
             .collect::<Vec<_>>();
         let set_count = sets.len();
         let concurrency = bucket_list_set_concurrency(set_count, max_concurrency);
@@ -5569,6 +5841,14 @@ mod tests {
         drives_per_pool: &[usize],
         standard_parity: Option<usize>,
     ) -> (tempfile::TempDir, Arc<ECStore>) {
+        setup_bucket_quorum_test_env_in(Arc::new(InstanceContext::new()), drives_per_pool, standard_parity).await
+    }
+
+    async fn setup_bucket_quorum_test_env_in(
+        instance_ctx: Arc<InstanceContext>,
+        drives_per_pool: &[usize],
+        standard_parity: Option<usize>,
+    ) -> (tempfile::TempDir, Arc<ECStore>) {
         let temp_dir = tempfile::tempdir().expect("multi-pool bucket test directory should be created");
         let mut pools = Vec::new();
         for (pool_index, &drive_count) in drives_per_pool.iter().enumerate() {
@@ -5596,7 +5876,6 @@ mod tests {
         }
 
         let endpoint_pools = EndpointServerPools(pools);
-        let instance_ctx = Arc::new(InstanceContext::new());
         instance_ctx.set_endpoints(endpoint_pools.clone());
         init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools.clone())
             .await
@@ -5622,6 +5901,464 @@ mod tests {
         }
 
         (temp_dir, ecstore)
+    }
+
+    const DELETED_BUCKET: &str = "deleted-bucket";
+
+    async fn save_scanner_caches(store: &Arc<ECStore>, bucket: &str) {
+        for name in [".usage-cache.bin", ".usage-cache.bin.bkp", ".usage-progress.json"] {
+            crate::config::com::save_config(store.clone(), &format!("{BUCKET_META_PREFIX}/{bucket}/{name}"), b"cache".to_vec())
+                .await
+                .expect("scanner cache fixture");
+        }
+    }
+
+    fn drive_metadata_prefix(root: &std::path::Path, drive: usize, bucket: &str) -> std::path::PathBuf {
+        root.join(format!("pool0-disk{drive}"))
+            .join(RUSTFS_META_BUCKET)
+            .join(BUCKET_META_PREFIX)
+            .join(bucket)
+    }
+
+    fn drives_with_metadata_prefix(root: &std::path::Path, bucket: &str) -> usize {
+        (0..4)
+            .filter(|drive| drive_metadata_prefix(root, *drive, bucket).exists())
+            .count()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_cache_reclaim_removes_only_scanner_caches_of_deleted_buckets() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket("live-bucket", &MakeBucketOptions::default())
+            .await
+            .expect("live bucket");
+        let kept = ["live-bucket", "unknown-content", crate::disk::HEAL_REPLACEMENT_RECOVERY_DIR];
+        for bucket in kept.into_iter().chain([DELETED_BUCKET]) {
+            save_scanner_caches(&store, bucket).await;
+        }
+        crate::config::com::save_config(
+            store.clone(),
+            &format!("{BUCKET_META_PREFIX}/unknown-content/other.json"),
+            b"{}".to_vec(),
+        )
+        .await
+        .expect("content the scanner does not own");
+        let cancel = CancellationToken::new();
+
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
+
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+        for bucket in kept {
+            assert_eq!(drives_with_metadata_prefix(dirs.path(), bucket), 4, "{bucket}");
+        }
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("a second run"), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_cache_reclaim_defers_while_deletion_is_unproven() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        save_scanner_caches(&store, DELETED_BUCKET).await;
+        let cancel = CancellationToken::new();
+
+        let in_use = store
+            .acquire_bucket_lifecycle_read_lock(DELETED_BUCKET)
+            .await
+            .expect("another operation on the name");
+        assert_eq!(
+            store
+                .reclaim_deleted_bucket_metadata(&cancel)
+                .await
+                .expect("a busy name is skipped"),
+            0
+        );
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
+        drop(in_use);
+
+        let set = store.pools[0].disk_set[0].clone();
+        let offline = take_set_disks_offline(&store, &set, &[0]).await;
+        store
+            .reclaim_deleted_bucket_metadata(&cancel)
+            .await
+            .expect_err("a drive that cannot answer could still hold the bucket");
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
+        restore_set_disks(&store, &set, offline).await;
+
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn deleted_bucket_metadata_is_reclaimed_under_the_distributed_lock() {
+        use rustfs_lock::{GlobalLockManager, LocalClient, LockClient, NamespaceLockGuard};
+        let ctx = Arc::new(InstanceContext::new());
+        let lockers = (0..3)
+            .map(|_| Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))) as Arc<dyn LockClient>)
+            .collect();
+        let _lockers = crate::core::sets::ScopedSetLockers::install(ctx.clone(), lockers);
+        let (dirs, store) = setup_bucket_quorum_test_env_in(ctx.clone(), &[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        save_scanner_caches(&store, DELETED_BUCKET).await;
+        ctx.update_erasure_type(crate::layout::endpoints::SetupType::DistErasure)
+            .await;
+        let cancel = CancellationToken::new();
+
+        let in_use = store
+            .acquire_bucket_lifecycle_read_lock(DELETED_BUCKET)
+            .await
+            .expect("another operation on the name");
+        assert!(
+            matches!(in_use, NamespaceLockGuard::Standard(_)),
+            "the fixture must use the distributed lock"
+        );
+        assert_eq!(
+            store
+                .reclaim_deleted_bucket_metadata(&cancel)
+                .await
+                .expect("a busy name is skipped"),
+            0
+        );
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
+        drop(in_use);
+
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+    }
+
+    fn identity_object(bucket: &str) -> String {
+        format!("{BUCKET_META_PREFIX}/{bucket}/{}", crate::bucket::metadata::BUCKET_INCARNATION_FILE)
+    }
+
+    async fn bucket_identity(store: &Arc<ECStore>, bucket: &str) -> Uuid {
+        crate::bucket::metadata::load_bucket_incarnation(store.clone(), bucket)
+            .await
+            .expect("identity read")
+            .expect("identity")
+    }
+
+    async fn repair_identity(store: &Arc<ECStore>, bucket: &str) -> Option<StorageError> {
+        let opts = rustfs_heal_contracts::heal_channel::HealOpts {
+            read_repair: true,
+            pool: Some(0),
+            set: Some(0),
+            ..Default::default()
+        };
+        store
+            .heal_object_with_proof(RUSTFS_META_BUCKET, &identity_object(bucket), "", &opts)
+            .await
+            .expect("repair result")
+            .error
+    }
+
+    /// Delete a bucket and put its identity file back on `drives`, as a repair
+    /// that outlived the deletion did. Returns the deleted generation.
+    async fn leave_identity_copies(root: &std::path::Path, store: &Arc<ECStore>, drives: &[usize]) -> Uuid {
+        store
+            .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let identity = bucket_identity(store, DELETED_BUCKET).await;
+        let copies: Vec<_> = drives
+            .iter()
+            .map(|drive| {
+                let path = drive_metadata_prefix(root, *drive, DELETED_BUCKET)
+                    .join(crate::bucket::metadata::BUCKET_INCARNATION_FILE)
+                    .join(crate::disk::STORAGE_FORMAT_FILE);
+                let content = std::fs::read(&path).expect("identity copy");
+                (path, content)
+            })
+            .collect();
+        store
+            .delete_bucket(DELETED_BUCKET, &DeleteBucketOptions::default())
+            .await
+            .expect("deletion");
+        assert_eq!(drives_with_metadata_prefix(root, DELETED_BUCKET), 0);
+        for (path, content) in copies {
+            std::fs::create_dir_all(path.parent().expect("identity directory")).expect("identity directory");
+            std::fs::write(path, content).expect("identity copy");
+        }
+        identity
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn fenced_metadata_write_excludes_bucket_deletion_until_its_slowest_drive_ends() {
+        use crate::set_disk::rename_fanout_barrier::{PHASE_RENAME, arm};
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let identity = bucket_identity(&store, DELETED_BUCKET).await;
+        let object = format!("{BUCKET_META_PREFIX}/{DELETED_BUCKET}/.usage-cache.bin");
+        let slow_drive = arm(&object, 0, PHASE_RENAME);
+        let write = tokio::spawn({
+            let store = store.clone();
+            let object = object.clone();
+            async move {
+                let fence = store
+                    .acquire_bucket_metadata_write_fence(DELETED_BUCKET, Some(identity))
+                    .await?;
+                let mut opts = ObjectOptions {
+                    max_parity: true,
+                    ..Default::default()
+                };
+                Arc::new(fence).attach_owner_to_object_options(&mut opts);
+                crate::config::com::save_config_with_opts(store, &object, b"cache".to_vec(), &opts).await
+            }
+        });
+        let bound = std::time::Duration::from_secs(20);
+        tokio::time::timeout(bound, slow_drive.wait_until_paused())
+            .await
+            .expect("one drive is about to publish");
+        tokio::time::timeout(bound, write)
+            .await
+            .expect("a write quorum acknowledges the write")
+            .expect("write task")
+            .expect("write");
+
+        // The coordinator stops waiting for that drive soon after the acknowledgement.
+        let mut writer = std::pin::pin!(store.acquire_bucket_lifecycle_write_lock(DELETED_BUCKET));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer)
+                .await
+                .is_err(),
+            "deletion must wait for a drive that can still publish"
+        );
+        slow_drive.release();
+        drop(
+            tokio::time::timeout(bound, writer)
+                .await
+                .expect("the write ends")
+                .expect("lifecycle writer"),
+        );
+        store
+            .delete_bucket(DELETED_BUCKET, &DeleteBucketOptions::default())
+            .await
+            .expect("deletion");
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+    }
+
+    // Prefix removal cannot be paused on Windows; see `prepared_publication_test_hooks`.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn identity_repair_cannot_outlive_bucket_deletion() {
+        use crate::disk::os::prepared_publication_test_hooks::{Stage, install_at};
+        const FINISHED: [usize; 2] = [2, 3];
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+
+        // Two drives stop just before they drop the prefix, the other two drop it.
+        let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+        let mut hooks = Vec::new();
+        let mut releases = Vec::new();
+        for (index, disk) in store.pools[0].disk_set[0].disks.read().await.iter().enumerate() {
+            if FINISHED.contains(&index) {
+                continue;
+            }
+            let Some(crate::disk::Disk::Local(local)) = disk.as_deref() else {
+                panic!("local fixture required");
+            };
+            // Linux renames through the mount lease, so the plain drive path never matches.
+            let prefix = local
+                .get_disk()
+                .get_object_path_for_io(RUSTFS_META_BUCKET, &format!("{BUCKET_META_PREFIX}/{DELETED_BUCKET}"))
+                .expect("prefix path");
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let arrived_tx = arrived_tx.clone();
+            hooks.push(install_at(Stage::Rename, &prefix, move || {
+                let _ = arrived_tx.send(());
+                let _ = released.recv();
+            }));
+            releases.push(release);
+        }
+        let deletion = tokio::spawn({
+            let store = store.clone();
+            async move { store.delete_bucket(DELETED_BUCKET, &DeleteBucketOptions::default()).await }
+        });
+        let bound = std::time::Duration::from_secs(20);
+        for _ in 0..releases.len() {
+            tokio::time::timeout(bound, arrived.recv())
+                .await
+                .expect("the slower drives reach their prefix removal");
+        }
+        tokio::time::timeout(bound, async {
+            while drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET) > releases.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the faster drives drop their prefix");
+
+        let mut repair = tokio::spawn({
+            let store = store.clone();
+            async move { repair_identity(&store, DELETED_BUCKET).await }
+        });
+        // An unfenced repair ends here and has already restored the identity.
+        let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut repair).await;
+        drop(releases);
+        tokio::time::timeout(bound, deletion)
+            .await
+            .expect("deletion ends")
+            .expect("deletion task")
+            .expect("deletion");
+        let repaired = match early {
+            Ok(repaired) => repaired,
+            Err(_) => tokio::time::timeout(bound, repair)
+                .await
+                .expect("the repair ends after the deletion"),
+        }
+        .expect("repair task");
+
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0, "{repaired:?}");
+        assert!(repaired.as_ref().is_some_and(crate::error::is_err_object_not_found), "{repaired:?}");
+        store
+            .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+            .await
+            .expect("the name can be used again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn cancelled_identity_repair_excludes_bucket_deletion_until_it_ends() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "repaired-bucket";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let lost = drive_metadata_prefix(dirs.path(), 3, bucket).join(crate::bucket::metadata::BUCKET_INCARNATION_FILE);
+        std::fs::remove_dir_all(&lost).expect("lose one identity copy");
+
+        let object = identity_object(bucket);
+        let (_pause, arrived, release) = crate::set_disk::ReadRepairPauseScope::install(RUSTFS_META_BUCKET, &object);
+        let caller = tokio::spawn({
+            let store = store.clone();
+            async move { repair_identity(&store, bucket).await }
+        });
+        let bound = std::time::Duration::from_secs(20);
+        tokio::time::timeout(bound, arrived.notified())
+            .await
+            .expect("the repair reaches its commit");
+        caller.abort();
+        assert!(caller.await.expect_err("the caller is gone").is_cancelled());
+
+        let mut writer = std::pin::pin!(store.acquire_bucket_lifecycle_write_lock(bucket));
+        assert!(futures::poll!(&mut writer).is_pending(), "deletion must wait for the repair");
+        assert!(!lost.exists());
+        release.notify_one();
+        let _writer = tokio::time::timeout(bound, writer)
+            .await
+            .expect("the repair ends")
+            .expect("lifecycle writer");
+        assert!(lost.exists(), "the copy of a live bucket is repaired");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn identity_repair_reuses_the_lifecycle_lock_of_its_bucket_heal() {
+        let (_dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "repaired-bucket";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        let identity = bucket_identity(&store, bucket).await;
+
+        let opts = Default::default();
+        let heal = store.run_bucket_heal_at_incarnation(bucket, identity, &opts, |store, bucket, _| async move {
+            let mut writer = std::pin::pin!(store.acquire_bucket_lifecycle_write_lock(&bucket));
+            assert!(futures::poll!(&mut writer).is_pending(), "the bucket heal holds the reader");
+            let reader = store.acquire_bucket_lifecycle_read_lock(&bucket);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), reader)
+                    .await
+                    .is_err(),
+                "a new reader waits behind the queued writer until it times out"
+            );
+            Ok(repair_identity(&store, &bucket).await)
+        });
+        assert!(heal.await.expect("bucket heal").is_none());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn leftover_identity_is_neither_repaired_nor_kept() {
+        for drives in [&[0][..], &[0, 1]] {
+            let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+            metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+            let retired = leave_identity_copies(dirs.path(), &store, drives).await;
+
+            let error = repair_identity(&store, DELETED_BUCKET).await;
+            assert!(error.as_ref().is_some_and(crate::error::is_err_object_not_found), "{error:?}");
+            assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), drives.len());
+
+            let cancel = CancellationToken::new();
+            assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
+            assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+            assert!(
+                store
+                    .is_bucket_incarnation_retired(DELETED_BUCKET, retired)
+                    .await
+                    .expect("retirement"),
+                "the retirement record outlives the reclaim"
+            );
+            store
+                .make_bucket(DELETED_BUCKET, &MakeBucketOptions::default())
+                .await
+                .expect("the name can be used again");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn identity_of_an_unproven_deletion_is_kept() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let cancel = CancellationToken::new();
+        crate::bucket::metadata::save_bucket_incarnation(store.clone(), DELETED_BUCKET, Uuid::new_v4())
+            .await
+            .expect("identity without a bucket");
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 0);
+
+        // The record of one generation proves nothing about another.
+        crate::bucket::retirement::commit_retirement(
+            store.clone(),
+            DELETED_BUCKET,
+            Uuid::new_v4(),
+            &ObjectOptions {
+                max_parity: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("retirement of another generation");
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 0);
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 4);
+
+        // Too few copies to read, and no record that the name was ever deleted.
+        let unrecorded = "unrecorded-bucket";
+        crate::bucket::metadata::save_bucket_incarnation(store.clone(), unrecorded, Uuid::new_v4())
+            .await
+            .expect("identity without a bucket");
+        for drive in 1..4 {
+            std::fs::remove_dir_all(drive_metadata_prefix(dirs.path(), drive, unrecorded)).expect("lose a copy");
+        }
+        assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 0);
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), unrecorded), 1);
     }
 
     async fn take_set_disks_offline(

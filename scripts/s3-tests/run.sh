@@ -261,9 +261,18 @@ else
 fi
 DATA_DIR="${DATA_BASE}/test-data/${CONTAINER_NAME}"
 RUSTFS_PID=""
+S3_ENDPOINT="http://${S3_HOST}:${S3_PORT}"
+S3_TLS_DIR=""
 RUSTFS_KMS_ARGS=()
 S3TESTS_KMS_HOST_KEY_DIR="${S3TESTS_KMS_KEY_DIR:-${DATA_BASE}/kms-keys/${CONTAINER_NAME}}"
 S3TESTS_KMS_RUNTIME_KEY_DIR="${S3TESTS_KMS_HOST_KEY_DIR}"
+DOCKER_DATA_DIR="/tmp/${CONTAINER_NAME}"
+DOCKER_DATA_DIR_TEMP=false
+if [ "${DEPLOY_MODE}" = "docker" ] && [ -e "${DOCKER_DATA_DIR}" ] && [ ! -w "${DOCKER_DATA_DIR}" ]; then
+    DOCKER_DATA_DIR="$(mktemp -d "/tmp/${CONTAINER_NAME}.XXXXXX")"
+    DOCKER_DATA_DIR_TEMP=true
+    log_warn "Using fresh Docker data directory ${DOCKER_DATA_DIR}; existing /tmp/${CONTAINER_NAME} is not writable by the host user"
+fi
 
 if [ "${DEPLOY_MODE}" != "existing" ] && [ -z "${RUSTFS_SSE_S3_MASTER_KEY:-}" ]; then
     export RUSTFS_SSE_S3_MASTER_KEY="${S3TESTS_LOCAL_SSE_MASTER_KEY_DEFAULT}"
@@ -351,12 +360,19 @@ cleanup() {
     if [ "${DEPLOY_MODE}" = "docker" ]; then
         docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
         docker network rm "${NETWORK_NAME}" >/dev/null 2>&1 || true
+        if [ "${DOCKER_DATA_DIR_TEMP:-false}" = "true" ]; then
+            rm -rf -- "${DOCKER_DATA_DIR}"
+        fi
     elif [ "${DEPLOY_MODE}" = "build" ] || [ "${DEPLOY_MODE}" = "binary" ]; then
         if [ -n "${RUSTFS_PID}" ]; then
             log_info "Stopping RustFS process (PID: ${RUSTFS_PID})..."
             kill "${RUSTFS_PID}" 2>/dev/null || true
             wait "${RUSTFS_PID}" 2>/dev/null || true
         fi
+    fi
+    if [[ -n "$S3_TLS_DIR" ]]; then
+        rm -f "$S3_TLS_DIR/rustfs_key.pem" "$S3_TLS_DIR/rustfs_cert.pem"
+        rmdir "$S3_TLS_DIR"
     fi
 }
 
@@ -375,7 +391,7 @@ prepare_s3tests_local_kms() {
         return 1
     fi
     if [ "${DEPLOY_MODE}" = "docker" ] && [ -z "${S3TESTS_KMS_KEY_DIR:-}" ]; then
-        S3TESTS_KMS_HOST_KEY_DIR="/tmp/${CONTAINER_NAME}/kms-keys"
+        S3TESTS_KMS_HOST_KEY_DIR="${DOCKER_DATA_DIR}/kms-keys"
         S3TESTS_KMS_RUNTIME_KEY_DIR="/data/kms-keys"
     fi
 
@@ -455,6 +471,17 @@ if [ "${DEPLOY_MODE}" != "existing" ]; then
 fi
 
 prepare_s3tests_local_kms
+
+# SSE-C requires HTTPS. Only configure servers we spawn on loopback.
+if [[ ( "$DEPLOY_MODE" == binary || "$DEPLOY_MODE" == build ) &&
+      ( "$S3_HOST" == 127.0.0.1 || "$S3_HOST" == localhost ) ]]; then
+    S3_TLS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/s3tests-tls.XXXXXXXX")
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" \
+        -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" \
+        -keyout "$S3_TLS_DIR/rustfs_key.pem" -out "$S3_TLS_DIR/rustfs_cert.pem"
+    export RUSTFS_TLS_PATH="$S3_TLS_DIR"
+    S3_ENDPOINT="https://${S3_HOST}:${S3_PORT}"
+fi
 
 # Start RustFS based on deployment mode
 if [ "${DEPLOY_MODE}" = "existing" ]; then
@@ -580,10 +607,15 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
     log_info "Removing existing container (if any)..."
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
+    # Prepare the host bind mount and run as the host user so the container
+    # can write the data directory while the image default stays non-root.
+    mkdir -p "${DOCKER_DATA_DIR}"
+
     # Start RustFS container
     log_info "Starting RustFS container..."
     docker run -d --name "${CONTAINER_NAME}" \
         --network "${NETWORK_NAME}" \
+        --user "$(id -u):$(id -g)" \
         -p "${S3_PORT}:9000" \
         -e RUSTFS_ADDRESS=0.0.0.0:9000 \
         -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
@@ -598,7 +630,7 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
         -e RUSTFS_SCANNER_START_DELAY_SECS="${RUSTFS_SCANNER_START_DELAY_SECS}" \
         -e RUSTFS_SCANNER_CYCLE="${RUSTFS_SCANNER_CYCLE}" \
         -e RUSTFS_VOLUMES="/data/rustfs0 /data/rustfs1 /data/rustfs2 /data/rustfs3" \
-        -v "/tmp/${CONTAINER_NAME}:/data" \
+        -v "${DOCKER_DATA_DIR}:/data" \
         rustfs-ci || {
         log_error "Failed to start container"
         docker logs "${CONTAINER_NAME}" || true
@@ -670,12 +702,29 @@ check_server_ready_from_log() {
     return 1
 }
 
+# Keep the test trust root local to probes and provisioning, away from package installers.
+s3_curl() {
+    if [[ -n "$S3_TLS_DIR" ]]; then
+        curl --cacert "$S3_TLS_DIR/rustfs_cert.pem" "$@"
+    else
+        curl "$@"
+    fi
+}
+
+s3_awscurl() {
+    if [[ -n "$S3_TLS_DIR" ]]; then
+        REQUESTS_CA_BUNDLE="$S3_TLS_DIR/rustfs_cert.pem" awscurl "$@"
+    else
+        awscurl "$@"
+    fi
+}
+
 # Test S3 API readiness
 test_s3_api_ready() {
     # Step 1: Require the dependency-aware readiness endpoint.
-    READY_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+    READY_CODE=$(s3_curl -s -o /dev/null -w "%{http_code}" \
         -X GET \
-        "http://${S3_HOST}:${S3_PORT}/health/ready" \
+        "${S3_ENDPOINT}/health/ready" \
         --max-time 5 2>/dev/null || echo "000")
 
     if [ "${READY_CODE}" = "000" ]; then
@@ -690,10 +739,10 @@ test_s3_api_ready() {
     # This tests if S3 API is actually ready and can process requests
     if command -v awscurl >/dev/null 2>&1; then
         export PATH="$HOME/.local/bin:$PATH"
-        RESPONSE=$(awscurl --service s3 --region "${S3_REGION}" \
+        RESPONSE=$(s3_awscurl --service s3 --region "${S3_REGION}" \
             --access_key "${S3_ACCESS_KEY}" \
             --secret_key "${S3_SECRET_KEY}" \
-            -X GET "http://${S3_HOST}:${S3_PORT}/" 2>&1)
+            -X GET "${S3_ENDPOINT}/" 2>&1)
 
         if echo "${RESPONSE}" | grep -q "<ListAllMyBucketsResult"; then
             # S3 API is ready and responding correctly
@@ -755,29 +804,29 @@ for i in {1..20}; do
 
         # Test /health endpoint (probe path, bypasses readiness gate)
         log_error "Step 1: Testing /health endpoint (probe path):"
-        HEALTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+        HEALTH_CODE=$(s3_curl -s -o /dev/null -w "%{http_code}" \
             -X GET \
-            "http://${S3_HOST}:${S3_PORT}/health" \
+            "${S3_ENDPOINT}/health" \
             --max-time 5 2>&1 || echo "000")
         log_error "  /health HTTP status code: ${HEALTH_CODE}"
         if [ "${HEALTH_CODE}" != "200" ]; then
             log_error "  /health endpoint response:"
-            curl -s "http://${S3_HOST}:${S3_PORT}/health" 2>&1 | head -5 || true
+            s3_curl -s "${S3_ENDPOINT}/health" 2>&1 | head -5 || true
         fi
 
         # Test S3 API with signed request if awscurl is available
         if command -v awscurl >/dev/null 2>&1; then
             export PATH="$HOME/.local/bin:$PATH"
             log_error "Step 2: Testing S3 API with awscurl (signed request):"
-            awscurl --service s3 --region "${S3_REGION}" \
+            s3_awscurl --service s3 --region "${S3_REGION}" \
                 --access_key "${S3_ACCESS_KEY}" \
                 --secret_key "${S3_SECRET_KEY}" \
-                -X GET "http://${S3_HOST}:${S3_PORT}/" 2>&1 | head -20
+                -X GET "${S3_ENDPOINT}/" 2>&1 | head -20
         else
             log_error "Step 2: Testing S3 API root path (unsigned HEAD request):"
-            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+            HTTP_CODE=$(s3_curl -s -o /dev/null -w "%{http_code}" \
                 -X HEAD \
-                "http://${S3_HOST}:${S3_PORT}/" \
+                "${S3_ENDPOINT}/" \
                 --max-time 5 2>&1 || echo "000")
             log_error "  Root path HTTP status code: ${HTTP_CODE}"
             if [ "${HTTP_CODE}" = "503" ]; then
@@ -857,6 +906,19 @@ if [ -n "${S3_KMS_KEY_ID:-}" ]; then
         -e "s|^#kms_default_keyid =.*$|kms_default_keyid = ${S3_KMS_DEFAULT_KEY_ID}|" \
         "${CONF_OUTPUT_PATH}" > "${tmp_conf}"
     mv "${tmp_conf}" "${CONF_OUTPUT_PATH}"
+fi
+
+if [[ -n "$S3_TLS_DIR" ]]; then
+    python3 - "$CONF_OUTPUT_PATH" "$S3_TLS_DIR/rustfs_cert.pem" <<'PYTHON'
+import configparser
+import sys
+config = configparser.RawConfigParser()
+with open(sys.argv[1]) as source:
+    config.read_file(source)
+config["DEFAULT"].update(is_secure="True", ssl_verify="True", ssl_ca_bundle=sys.argv[2])
+with open(sys.argv[1], "w") as output:
+    config.write(output)
+PYTHON
 fi
 
 # Step 7: Provision s3-tests alt user
@@ -955,7 +1017,7 @@ provision_awscurl() {
     shift
     local response
     local error_element='<([[:alnum:]_.-]+:)?Error([[:space:]/>])'
-    if ! response=$(awscurl --fail-with-body "$@" 2>/dev/null) || [[ "$response" =~ $error_element ]]; then
+    if ! response=$(s3_awscurl --fail-with-body "$@" 2>/dev/null) || [[ "$response" =~ $error_element ]]; then
         log_error "$desc"
         return 1
     fi
@@ -971,7 +1033,7 @@ provision_awscurl "Failed to add alt user" \
     -X PUT \
     -H 'Content-Type: application/json' \
     -d "$alt_user_payload" \
-    "http://${S3_HOST}:${S3_PORT}/rustfs/admin/v3/add-user?accessKey=${alt_user_query}" || exit 1
+    "${S3_ENDPOINT}/rustfs/admin/v3/add-user?accessKey=${alt_user_query}" || exit 1
 
 # Explicitly attach built-in policy via policy mapping
 provision_awscurl "Failed to set user policy" \
@@ -980,7 +1042,7 @@ provision_awscurl "Failed to set user policy" \
     --access_key "${S3_ACCESS_KEY}" \
     --secret_key "${S3_SECRET_KEY}" \
     -X PUT \
-    "http://${S3_HOST}:${S3_PORT}/rustfs/admin/v3/set-user-or-group-policy?policyName=readwrite&userOrGroup=${alt_user_query}&isGroup=false" || exit 1
+    "${S3_ENDPOINT}/rustfs/admin/v3/set-user-or-group-policy?policyName=readwrite&userOrGroup=${alt_user_query}&isGroup=false" || exit 1
 
 # Sanity check: alt user can list buckets
 provision_awscurl "Alt user cannot list buckets" \
@@ -989,7 +1051,7 @@ provision_awscurl "Alt user cannot list buckets" \
     --access_key "${S3_ALT_ACCESS_KEY}" \
     --secret_key "${S3_ALT_SECRET_KEY}" \
     -X GET \
-    "http://${S3_HOST}:${S3_PORT}/" || exit 1
+    "${S3_ENDPOINT}/" || exit 1
 
 log_info "Alt user provisioned successfully"
 
@@ -1047,7 +1109,7 @@ XDIST_ARGS=""
 if [ "${XDIST}" != "0" ]; then
     # Add pytest-xdist to requirements.txt so tox installs it inside its virtualenv
     grep -qxF "pytest-xdist==3.8.0" requirements.txt || echo "pytest-xdist==3.8.0" >> requirements.txt
-    XDIST_ARGS="-n ${XDIST} --dist=loadgroup"
+    XDIST_ARGS="-n ${XDIST} --dist=loadgroup -o pythonpath=../scripts/s3-tests -p rustfs_s3_scheduler"
 fi
 grep -qxF "pytest-timeout==2.4.0" requirements.txt || echo "pytest-timeout==2.4.0" >> requirements.txt
 grep -qxF "tox==4.60.0" requirements.txt || echo "tox==4.60.0" >> requirements.txt
