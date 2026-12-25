@@ -1216,6 +1216,10 @@ pub(crate) fn site_replication_client_for(connection: &PeerConnection) -> BoxFut
     rustfs_site_replication::site_replication_client_for(&HOST, connection)
 }
 
+pub(crate) async fn runtime_peer_admin_connection(peer: &PeerInfo) -> S3Result<PeerConnection> {
+    rustfs_site_replication::runtime_peer_admin_connection(&HOST, peer).await
+}
+
 pub(crate) fn runtime_site_replication_targets() -> BoxFuture<'static, S3Result<Option<SiteReplicationRuntime>>> {
     rustfs_site_replication::runtime_site_replication_targets(&HOST)
 }

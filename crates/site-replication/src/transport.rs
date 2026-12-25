@@ -339,6 +339,24 @@ pub fn runtime_peer_connection(peer: &PeerInfo) -> S3Result<PeerConnection> {
     })
 }
 
+/// Resolves the verified management endpoint for a stored peer. Peers without
+/// a registration still use the legacy shared listener.
+///
+/// # Errors
+///
+/// Returns an error if a registration cannot be read or no longer matches the
+/// peer's identity and data origin.
+pub async fn runtime_peer_admin_connection(host: &dyn SiteReplicationHost, peer: &PeerInfo) -> S3Result<PeerConnection> {
+    if let Ok(deployment_id) = Uuid::parse_str(&peer.deployment_id)
+        && !deployment_id.is_nil()
+        && let Some(binding) = admin_endpoint::load_site_admin_endpoint(host, deployment_id).await?
+    {
+        return binding.admin_connection(peer);
+    }
+
+    runtime_peer_connection(peer)
+}
+
 #[derive(Clone)]
 pub struct PeerTransport {
     pub connection: PeerConnection,
@@ -348,7 +366,7 @@ pub struct PeerTransport {
 impl PeerTransport {
     pub fn for_runtime_peer<'a>(host: &'static dyn SiteReplicationHost, peer: &'a PeerInfo) -> BoxFuture<'a, S3Result<Self>> {
         Box::pin(async move {
-            let connection = runtime_peer_connection(peer)?;
+            let connection = runtime_peer_admin_connection(host, peer).await?;
             let client = site_replication_client_for(host, &connection).await.map_err(|err| {
                 S3Error::with_message(
                     S3ErrorCode::InternalError,
@@ -1077,6 +1095,28 @@ mod tests {
     #[test]
     fn test_summarize_peer_error_detail_passes_short_details_through() {
         assert_eq!(summarize_peer_error_detail("  short error  "), "short error");
+    }
+
+    #[tokio::test]
+    async fn runtime_peer_admin_connection_preserves_legacy_ids_and_refuses_failed_registration_reads() {
+        let mut peer = PeerInfo {
+            endpoint: "https://site.example.com:9000".to_string(),
+            deployment_id: "legacy-deployment".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            runtime_peer_admin_connection(&TEST_HOST, &peer)
+                .await
+                .expect("legacy peer origin")
+                .endpoint(),
+            peer.endpoint
+        );
+
+        peer.deployment_id = Uuid::new_v4().to_string();
+        let error = runtime_peer_admin_connection(&TEST_HOST, &peer)
+            .await
+            .expect_err("an unreadable registration must not send credentials to the data origin");
+        assert_eq!(error.code(), &S3ErrorCode::InternalError);
     }
 
     #[tokio::test]

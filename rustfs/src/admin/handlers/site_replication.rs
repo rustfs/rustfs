@@ -2683,10 +2683,10 @@ fn fetch_peer_sr_info<'a>(
             return Err(s3_error!(InvalidRequest, "site replication service account is not configured"));
         }
 
-        let body =
-            PeerAdminRequest::get(&runtime_peer_connection(peer)?, &sr_metainfo_path(uri), &state.service_account_access_key)
-                .send_get(service_account_secret_key)
-                .await?;
+        let connection = runtime_peer_admin_connection(peer).await?;
+        let body = PeerAdminRequest::get(&connection, &sr_metainfo_path(uri), &state.service_account_access_key)
+            .send_get(service_account_secret_key)
+            .await?;
 
         serde_json::from_slice(&body).map_err(|e| {
             S3Error::with_message(
@@ -4584,7 +4584,7 @@ fn drive_pending_rotation<'a>(
             // finalize a rotation half the mesh cannot authenticate against
             // (rustfs/rustfs#5963).
             let rotation_error = match PeerAdminRequest::put(
-                &runtime_peer_connection(peer)?,
+                &runtime_peer_admin_connection(peer).await?,
                 SITE_REPLICATION_PEER_JOIN_PATH,
                 &pending.access_key,
             )
@@ -4926,7 +4926,7 @@ fn drive_pending_remove<'a>(
                         .unwrap_or_default()
                 );
                 if let Err(err) = PeerAdminRequest::put(
-                    &runtime_peer_connection(peer)?,
+                    &runtime_peer_admin_connection(peer).await?,
                     &remove_path,
                     &pending_remove.service_account_access_key,
                 )
@@ -5754,7 +5754,7 @@ fn probe_reverse_peer_reachability<'a>(
             if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
                 continue;
             }
-            let connection = match runtime_peer_connection(peer) {
+            let connection = match runtime_peer_admin_connection(peer).await {
                 Ok(connection) => connection,
                 Err(err) => {
                     errors.push(format!("{} is not reachable from this site: {err}", peer.endpoint));
