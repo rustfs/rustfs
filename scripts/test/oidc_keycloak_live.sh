@@ -531,6 +531,39 @@ def request_with_cookies(method, url, form_data=None):
     return resp
 
 
+admin_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+token_req = urllib.request.Request(
+    f"{keycloak_origin}/realms/master/protocol/openid-connect/token",
+    data=urllib.parse.urlencode({
+        "client_id": "admin-cli",
+        "grant_type": "password",
+        "username": "admin",
+        "password": "admin",
+    }).encode("utf-8"),
+    headers={"Content-Type": "application/x-www-form-urlencoded"},
+    method="POST",
+)
+with admin_opener.open(token_req, timeout=15) as tr:
+    admin_tok = json.loads(tr.read().decode("utf-8"))["access_token"]
+
+
+def list_alice_session_ids():
+    sess_req = urllib.request.Request(
+        f"{keycloak_origin}/admin/realms/rustfs-ci/users/00000000-0000-0000-0000-000000000001/sessions",
+        headers={"Authorization": f"Bearer {admin_tok}"},
+        method="GET",
+    )
+    with admin_opener.open(sess_req, timeout=15) as sr:
+        sessions = json.loads(sr.read().decode("utf-8"))
+    return {s["id"] for s in sessions if s.get("id")}
+
+
+# Keycloak UserSessionRepresentation `start` timestamps have whole-second granularity,
+# so back-to-back logins within the same second tie on `start`. Diffing active user
+# session IDs before and after the browser flow deterministically identifies the newly
+# created Keycloak session regardless of clock granularity or cookie encoding.
+before_session_ids = list_alice_session_ids()
+
 resp = request_with_cookies("GET", f"{site1_origin}/rustfs/admin/v3/oidc/authorize/default")
 assert resp.status in (302, 303), f"expected redirect from OIDC authorize, got {resp.status}"
 auth_url = resp.headers["Location"]
@@ -557,15 +590,6 @@ assert login_resp.status in (302, 303), (
 callback_url = login_resp.headers["Location"]
 assert "/rustfs/admin/v3/oidc/callback/default" in callback_url, f"unexpected callback redirect: {callback_url}"
 
-kc_netloc = urllib.parse.urlsplit(keycloak_origin).netloc
-kc_session_id = ""
-for cname in ("KEYCLOAK_SESSION", "KEYCLOAK_SESSION_LEGACY"):
-    cval = cookies_by_netloc.get(kc_netloc, {}).get(cname, "")
-    parts = cval.strip('"').split("/")
-    if len(parts) >= 3 and parts[2]:
-        kc_session_id = parts[2]
-        break
-
 cb_resp = request_with_cookies("GET", callback_url)
 assert cb_resp.status in (302, 303), f"expected redirect from RustFS OIDC callback, got {cb_resp.status}"
 console_location = cb_resp.headers["Location"]
@@ -574,30 +598,11 @@ params = dict(urllib.parse.parse_qsl(fragment, keep_blank_values=True))
 for required in ("accessKey", "secretKey", "sessionToken", "expiration"):
     assert params.get(required), f"missing Console callback fragment field: {required}"
 
-if not kc_session_id:
-    admin_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    token_req = urllib.request.Request(
-        f"{keycloak_origin}/realms/master/protocol/openid-connect/token",
-        data=urllib.parse.urlencode({
-            "client_id": "admin-cli",
-            "grant_type": "password",
-            "username": "admin",
-            "password": "admin",
-        }).encode("utf-8"),
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
-    with admin_opener.open(token_req, timeout=15) as tr:
-        admin_tok = json.loads(tr.read().decode("utf-8"))["access_token"]
-    sess_req = urllib.request.Request(
-        f"{keycloak_origin}/admin/realms/rustfs-ci/users/00000000-0000-0000-0000-000000000001/sessions",
-        headers={"Authorization": f"Bearer {admin_tok}"},
-        method="GET",
-    )
-    with admin_opener.open(sess_req, timeout=15) as sr:
-        sessions = json.loads(sr.read().decode("utf-8"))
-    assert sessions, "expected active Keycloak session after Console login"
-    kc_session_id = max(sessions, key=lambda s: s.get("start", 0))["id"]
+created_session_ids = sorted(list_alice_session_ids() - before_session_ids)
+assert len(created_session_ids) == 1, (
+    f"expected Console login to create 1 new Keycloak session, got {len(created_session_ids)}"
+)
+kc_session_id = created_session_ids[0]
 
 print("\t".join([params["accessKey"], params["secretKey"], params["sessionToken"], kc_session_id]))
 PY
