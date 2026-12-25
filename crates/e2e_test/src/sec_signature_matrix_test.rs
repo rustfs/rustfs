@@ -634,10 +634,12 @@ struct PostFormParams<'a> {
     object_key: &'a str,
     access_key: &'a str,
     secret_key: &'a str,
+    session_token: Option<&'a str>,
     service: &'a str,
     form_timestamp: OffsetDateTime,
     expiration: OffsetDateTime,
     tamper_sig: bool,
+    tamper_expiration: Option<OffsetDateTime>,
     include_host: bool,
     anonymous_unsigned: bool,
     extra_headers: Vec<(String, String)>,
@@ -652,10 +654,12 @@ impl<'a> PostFormParams<'a> {
             object_key,
             access_key: &env.access_key,
             secret_key: &env.secret_key,
+            session_token: None,
             service: "s3",
             form_timestamp: now,
             expiration: now + Duration::minutes(5),
             tamper_sig: false,
+            tamper_expiration: None,
             include_host: true,
             anonymous_unsigned: false,
             extra_headers: Vec::new(),
@@ -675,6 +679,9 @@ impl<'a> PostFormParams<'a> {
             fields.push(("x-amz-algorithm", "AWS4-HMAC-SHA256".to_owned()));
             fields.push(("x-amz-credential", credential));
             fields.push(("x-amz-date", amz_date));
+            if let Some(token) = self.session_token {
+                fields.push(("x-amz-security-token", token.to_owned()));
+            }
         }
 
         let conditions: Vec<serde_json::Value> = fields.iter().map(|(k, v)| json!({ (*k): v })).collect();
@@ -682,12 +689,22 @@ impl<'a> PostFormParams<'a> {
             "expiration": expiration_str,
             "conditions": conditions,
         });
-        let policy_b64 = base64_simd::STANDARD.encode_to_string(policy_doc.to_string().as_bytes());
-        fields.push(("policy", policy_b64.clone()));
+        let signed_policy_b64 = base64_simd::STANDARD.encode_to_string(policy_doc.to_string().as_bytes());
+        let submitted_policy_b64 = if let Some(tampered_exp) = self.tamper_expiration {
+            let tampered_exp_str = tampered_exp.format(&Rfc3339).expect("format tampered POST policy expiration");
+            let tampered_doc = json!({
+                "expiration": tampered_exp_str,
+                "conditions": conditions,
+            });
+            base64_simd::STANDARD.encode_to_string(tampered_doc.to_string().as_bytes())
+        } else {
+            signed_policy_b64.clone()
+        };
+        fields.push(("policy", submitted_policy_b64));
 
         if !self.anonymous_unsigned {
             let signing_key = sigv4_signing_key(self.secret_key, &cred_day, REGION, self.service);
-            let mut signature = hex_lower(&hmac_sha256(&signing_key, policy_b64.as_bytes()));
+            let mut signature = hex_lower(&hmac_sha256(&signing_key, signed_policy_b64.as_bytes()));
             if self.tamper_sig {
                 signature = flip_hex_digits(&signature);
             }
@@ -1443,6 +1460,161 @@ async fn sec_signature_matrix_post_policy() -> TestResult {
     );
     assert_object_absent_both_stacks(&pair, PRIVATE_BUCKET, exp_key, "post_policy/expired_timestamp").await?;
 
+    // (3b) unexpired_policy_past_skew_window (#10856):
+    // A SigV4 POST policy signs its own `expiration`, so a form signed 60 minutes ago with an
+    // unexpired policy (+2h) must be accepted (204) and stored. Legacy 1.0.5 (`s3s`) wrongly
+    // enforced a bilateral 15-minute clock-skew bound on `x-amz-date` (403 RequestTimeTooSkewed).
+    let aged_ok_key = "post-aged-unexpired.bin";
+    let aged_signed_at = OffsetDateTime::now_utc() - Duration::minutes(60);
+    let aged_exp = OffsetDateTime::now_utc() + Duration::hours(2);
+    let (leg, gw) = send_pair(&pair, |env| {
+        let mut p = PostFormParams::valid(env, aged_ok_key);
+        p.form_timestamp = aged_signed_at;
+        p.expiration = aged_exp;
+        p.build()
+    })
+    .await?;
+    if pair.is_reference_binary {
+        assert_eq!(
+            (leg.status, leg.error_code()),
+            (403, Some("RequestTimeTooSkewed")),
+            "[{scheme}/unexpired_policy_past_skew_window] historical 1.0.5 baseline body: {:?}",
+            leg.body
+        );
+        assert_eq!(
+            gw.status, 204,
+            "[{scheme}/unexpired_policy_past_skew_window] gateway must accept aged unexpired form, got {} with body: {:?}",
+            gw.status, gw.body
+        );
+        assert!(gw.body.is_empty(), "204 POST response body must be empty");
+        let obj = pair
+            .gateway
+            .create_s3_client()
+            .get_object()
+            .bucket(PRIVATE_BUCKET)
+            .key(aged_ok_key)
+            .send()
+            .await?;
+        assert_eq!(obj.body.collect().await?.into_bytes().as_ref(), b"post-policy-payload");
+    } else {
+        assert_eq!(
+            (leg.status, gw.status),
+            (204, 204),
+            "[{scheme}/unexpired_policy_past_skew_window] must return 204 on both stacks; leg={:?} gw={:?}",
+            leg.body,
+            gw.body
+        );
+        assert!(leg.body.is_empty() && gw.body.is_empty(), "204 POST response body must be empty");
+        for env in [&pair.legacy, &pair.gateway] {
+            let obj = env
+                .create_s3_client()
+                .get_object()
+                .bucket(PRIVATE_BUCKET)
+                .key(aged_ok_key)
+                .send()
+                .await?;
+            assert_eq!(obj.body.collect().await?.into_bytes().as_ref(), b"post-policy-payload");
+        }
+    }
+
+    // (3c) expired_policy_past_skew_window (#10856):
+    // When both `x-amz-date` (-2h) and policy `expiration` (-1h) are in the past, gateway refuses
+    // based on policy expiration (`403 InvalidAccessKeyId`), not `RequestTimeTooSkewed`.
+    let aged_exp_key = "post-aged-expired.bin";
+    let aged_exp_signed_at = OffsetDateTime::now_utc() - Duration::hours(2);
+    let aged_exp_deadline = OffsetDateTime::now_utc() - Duration::hours(1);
+    let (leg, gw) = send_pair(&pair, |env| {
+        let mut p = PostFormParams::valid(env, aged_exp_key);
+        p.form_timestamp = aged_exp_signed_at;
+        p.expiration = aged_exp_deadline;
+        p.build()
+    })
+    .await?;
+    assert_gateway_hardening_delta(
+        &pair,
+        scheme,
+        "expired_policy_past_skew_window",
+        &leg,
+        &gw,
+        (403, Some("RequestTimeTooSkewed")),
+        (403, "InvalidAccessKeyId"),
+    );
+    assert_object_absent_both_stacks(&pair, PRIVATE_BUCKET, aged_exp_key, "post_policy/expired_policy_past_skew_window").await?;
+
+    // (3d) aged_tampered_signature (#10856):
+    // An aged (-60m) unexpired (+2h) form whose signature was tampered must fail signature
+    // verification (403 SignatureDoesNotMatch) and store nothing.
+    let aged_bad_sig_key = "post-aged-bad-sig.bin";
+    let (leg, gw) = send_pair(&pair, |env| {
+        let mut p = PostFormParams::valid(env, aged_bad_sig_key);
+        p.form_timestamp = aged_signed_at;
+        p.expiration = aged_exp;
+        p.tamper_sig = true;
+        p.build()
+    })
+    .await?;
+    assert_gateway_hardening_delta(
+        &pair,
+        scheme,
+        "aged_tampered_signature",
+        &leg,
+        &gw,
+        (403, Some("RequestTimeTooSkewed")),
+        (403, "SignatureDoesNotMatch"),
+    );
+    assert_object_absent_both_stacks(&pair, PRIVATE_BUCKET, aged_bad_sig_key, "post_policy/aged_tampered_signature").await?;
+
+    // (3e) aged_tampered_expiration (#10856):
+    // Mutating the base64 policy JSON's `expiration` from expired (-10m) to future (+2h) after
+    // signing (-60m) invalidates the SigV4 policy HMAC and must be refused (403 SignatureDoesNotMatch).
+    let aged_tampered_exp_key = "post-aged-tampered-exp.bin";
+    let aged_orig_expired = OffsetDateTime::now_utc() - Duration::minutes(10);
+    let (leg, gw) = send_pair(&pair, |env| {
+        let mut p = PostFormParams::valid(env, aged_tampered_exp_key);
+        p.form_timestamp = aged_signed_at;
+        p.expiration = aged_orig_expired;
+        p.tamper_expiration = Some(aged_exp);
+        p.build()
+    })
+    .await?;
+    assert_gateway_hardening_delta(
+        &pair,
+        scheme,
+        "aged_tampered_expiration",
+        &leg,
+        &gw,
+        (403, Some("RequestTimeTooSkewed")),
+        (403, "SignatureDoesNotMatch"),
+    );
+    assert_object_absent_both_stacks(&pair, PRIVATE_BUCKET, aged_tampered_exp_key, "post_policy/aged_tampered_expiration")
+        .await?;
+
+    // (3f) past_seven_day_signing_key_ceiling (#10856):
+    // Even with a valid signature and a far-future policy `expiration` (+30d), a form signed more
+    // than 7 days ago (-8d) exceeds AWS SigV4's derived signing-key lifetime and must be rejected
+    // at the security floor (403 RequestTimeTooSkewed) without storing an object.
+    let over_7d_key = "post-over-7d-ceiling.bin";
+    let over_7d_signed_at = OffsetDateTime::now_utc() - Duration::days(8);
+    let over_7d_exp = OffsetDateTime::now_utc() + Duration::days(30);
+    let (leg, gw) = send_pair(&pair, |env| {
+        let mut p = PostFormParams::valid(env, over_7d_key);
+        p.form_timestamp = over_7d_signed_at;
+        p.expiration = over_7d_exp;
+        p.build()
+    })
+    .await?;
+    assert_dual_stack_rejection(
+        scheme,
+        "past_seven_day_signing_key_ceiling",
+        pair.legacy_label,
+        &leg,
+        &gw,
+        &[403],
+        Some(&["RequestTimeTooSkewed"]),
+    );
+    assert_object_absent_both_stacks(&pair, PRIVATE_BUCKET, over_7d_key, "post_policy/past_seven_day_signing_key_ceiling")
+        .await?;
+
     // (4) future_skewed_timestamp (x-amz-date 20 min in the future -> 403 RequestTimeTooSkewed on both stacks)
     let skew_key = "post-future-skew.bin";
     let future_date = OffsetDateTime::now_utc() + Duration::minutes(20);
@@ -1496,7 +1668,9 @@ async fn sec_signature_matrix_post_policy() -> TestResult {
     assert_object_absent_after_gateway_rejection(&pair, PRIVATE_BUCKET, dup_auth_key, "post_policy/duplicate_authorization")
         .await?;
 
-    // (7) wrong_service_scope (`ec2` and `kms` in x-amz-credential of POST policy -> 501 NotImplemented)
+    // (7) wrong_service_scope (`ec2` and `kms` in x-amz-credential of POST policy):
+    // Legacy 1.0.5 (`s3s`) answered 501 NotImplemented; gateway >= #1968 enforces AWS-standard
+    // 400 AuthorizationHeaderMalformed ("The signing scope does not match the request.").
     for bad_service in ["ec2", "kms"] {
         let bad_scope_key = format!("post-bad-scope-{bad_service}.bin");
         let (leg, gw) = send_pair(&pair, |env| {
@@ -1505,16 +1679,169 @@ async fn sec_signature_matrix_post_policy() -> TestResult {
             p.build()
         })
         .await?;
-        assert_dual_stack_rejection(
+        assert_gateway_hardening_delta(
+            &pair,
             scheme,
             &format!("wrong_service_scope_{bad_service}"),
-            pair.legacy_label,
             &leg,
             &gw,
-            &[501],
-            Some(&["NotImplemented"]),
+            (501, Some("NotImplemented")),
+            (400, "AuthorizationHeaderMalformed"),
         );
         assert_object_absent_both_stacks(&pair, PRIVATE_BUCKET, &bad_scope_key, "post_policy/wrong_service_scope").await?;
+    }
+
+    // (8) previous_utc_day_unexpired (#10856):
+    // A form signed 25 hours ago (previous UTC calendar day) with an unexpired policy (+2h)
+    // must be accepted using the `x-amz-date` credential scope day, not server `now` day.
+    let prev_day_key = "post-prev-utc-day.bin";
+    let prev_day_signed_at = OffsetDateTime::now_utc() - Duration::hours(25);
+    let prev_day_exp = OffsetDateTime::now_utc() + Duration::hours(2);
+    let (leg, gw) = send_pair(&pair, |env| {
+        let mut p = PostFormParams::valid(env, prev_day_key);
+        p.form_timestamp = prev_day_signed_at;
+        p.expiration = prev_day_exp;
+        p.build()
+    })
+    .await?;
+    if pair.is_reference_binary {
+        assert_eq!(
+            (leg.status, leg.error_code()),
+            (403, Some("RequestTimeTooSkewed")),
+            "[{scheme}/previous_utc_day_unexpired] historical 1.0.5 baseline body: {:?}",
+            leg.body
+        );
+        assert_eq!(gw.status, 204, "[{scheme}/previous_utc_day_unexpired] gateway body: {:?}", gw.body);
+        let obj = pair
+            .gateway
+            .create_s3_client()
+            .get_object()
+            .bucket(PRIVATE_BUCKET)
+            .key(prev_day_key)
+            .send()
+            .await?;
+        assert_eq!(obj.body.collect().await?.into_bytes().as_ref(), b"post-policy-payload");
+    } else {
+        assert_eq!(
+            (leg.status, gw.status),
+            (204, 204),
+            "[{scheme}/previous_utc_day_unexpired] must return 204; leg={:?} gw={:?}",
+            leg.body,
+            gw.body
+        );
+        for env in [&pair.legacy, &pair.gateway] {
+            let obj = env
+                .create_s3_client()
+                .get_object()
+                .bucket(PRIVATE_BUCKET)
+                .key(prev_day_key)
+                .send()
+                .await?;
+            assert_eq!(obj.body.collect().await?.into_bytes().as_ref(), b"post-policy-payload");
+        }
+    }
+
+    // (9) aged_sts_session_form (#10856 + #9730):
+    // An STS AssumeRole POST form carrying `x-amz-security-token` in form fields and signed
+    // 20 minutes ago with an unexpired policy (+2h) must succeed (204) and persist bytes.
+    let sts_user = "sec-post-aged-sts";
+    let sts_secret = "SecPostAgedSts123!";
+    let sts_policy = json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            { "Effect": "Allow", "Action": ["sts:AssumeRole"], "Resource": ["arn:aws:s3:::*"] },
+            { "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": [format!("arn:aws:s3:::{PRIVATE_BUCKET}/*")] }
+        ]
+    });
+    for env in [&pair.legacy, &pair.gateway] {
+        create_scoped_iam_user(env, sts_user, sts_secret, "sec-post-aged-sts-pol", &sts_policy).await?;
+    }
+    let leg_sts = build_test_sts_client(&pair.legacy.url, sts_user, sts_secret, None, "sec-post-aged-leg");
+    let gw_sts = build_test_sts_client(&pair.gateway.url, sts_user, sts_secret, None, "sec-post-aged-gw");
+    let (leg_role, gw_role) = tokio::try_join!(
+        leg_sts
+            .assume_role()
+            .duration_seconds(3600)
+            .role_arn("arn:aws:iam::123456789012:role/post")
+            .role_session_name("aged-leg")
+            .send(),
+        gw_sts
+            .assume_role()
+            .duration_seconds(3600)
+            .role_arn("arn:aws:iam::123456789012:role/post")
+            .role_session_name("aged-gw")
+            .send(),
+    )?;
+    let leg_creds = leg_role.credentials().ok_or("missing legacy STS credentials")?;
+    let gw_creds = gw_role.credentials().ok_or("missing gateway STS credentials")?;
+    let (leg_ak, leg_sk, leg_tok) = (
+        leg_creds.access_key_id().to_owned(),
+        leg_creds.secret_access_key().to_owned(),
+        leg_creds.session_token().to_owned(),
+    );
+    let (gw_ak, gw_sk, gw_tok) = (
+        gw_creds.access_key_id().to_owned(),
+        gw_creds.secret_access_key().to_owned(),
+        gw_creds.session_token().to_owned(),
+    );
+    let aged_sts_key = "post-aged-sts.bin";
+    let aged_sts_signed_at = OffsetDateTime::now_utc() - Duration::minutes(20);
+    let aged_sts_exp = OffsetDateTime::now_utc() + Duration::hours(2);
+    let leg_sts_req = {
+        let mut p = PostFormParams::valid(&pair.legacy, aged_sts_key);
+        p.access_key = &leg_ak;
+        p.secret_key = &leg_sk;
+        p.session_token = Some(&leg_tok);
+        p.form_timestamp = aged_sts_signed_at;
+        p.expiration = aged_sts_exp;
+        p.build()
+    };
+    let gw_sts_req = {
+        let mut p = PostFormParams::valid(&pair.gateway, aged_sts_key);
+        p.access_key = &gw_ak;
+        p.secret_key = &gw_sk;
+        p.session_token = Some(&gw_tok);
+        p.form_timestamp = aged_sts_signed_at;
+        p.expiration = aged_sts_exp;
+        p.build()
+    };
+    let (leg_sts_resp, gw_sts_resp) = tokio::try_join!(
+        send_raw_http1(&pair.legacy.address, &leg_sts_req),
+        send_raw_http1(&pair.gateway.address, &gw_sts_req),
+    )?;
+    if pair.is_reference_binary {
+        assert_eq!(
+            gw_sts_resp.status, 204,
+            "[{scheme}/aged_sts_session_form] gateway body: {:?}",
+            gw_sts_resp.body
+        );
+        let obj = pair
+            .gateway
+            .create_s3_client()
+            .get_object()
+            .bucket(PRIVATE_BUCKET)
+            .key(aged_sts_key)
+            .send()
+            .await?;
+        assert_eq!(obj.body.collect().await?.into_bytes().as_ref(), b"post-policy-payload");
+    } else {
+        assert_eq!(
+            (leg_sts_resp.status, gw_sts_resp.status),
+            (204, 204),
+            "[{scheme}/aged_sts_session_form] must return 204; leg={:?} gw={:?}",
+            leg_sts_resp.body,
+            gw_sts_resp.body
+        );
+        for env in [&pair.legacy, &pair.gateway] {
+            let obj = env
+                .create_s3_client()
+                .get_object()
+                .bucket(PRIVATE_BUCKET)
+                .key(aged_sts_key)
+                .send()
+                .await?;
+            assert_eq!(obj.body.collect().await?.into_bytes().as_ref(), b"post-policy-payload");
+        }
     }
 
     Ok(())
