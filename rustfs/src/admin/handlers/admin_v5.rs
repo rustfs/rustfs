@@ -445,20 +445,26 @@ fn error_details(code: StatusCode, status: &str, reason: &str, message: &str) ->
     )
 }
 
+pub(crate) const UPLOAD_PERMISSION_DENIED: &str = "AdminV5UploadPermissionDenied";
+pub(super) const UPLOAD_STATE_CHANGED: &str = "UploadStateChanged";
+
+fn upload_state_changed_body() -> Bytes {
+    error_details(
+        StatusCode::CONFLICT,
+        "ABORTED",
+        "UPLOAD_STATE_CHANGED",
+        "The upload state changed. Read its current state.",
+    )
+}
+
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     if status == StatusCode::CONFLICT && error.code().as_str() == "RequestIdReused" {
         let body = error_details(status, "ABORTED", "REQUEST_ID_REUSED", "The request ID belongs to another request.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
-    if status == StatusCode::CONFLICT && error.code().as_str() == "UploadStateChanged" {
-        let body = error_details(
-            status,
-            "ABORTED",
-            "UPLOAD_STATE_CHANGED",
-            "The upload state changed. Read its current state.",
-        );
-        return Ok(AdminResponse::new(status, Body::from(body)));
+    if status == StatusCode::CONFLICT && error.code().as_str() == UPLOAD_STATE_CHANGED {
+        return Ok(AdminResponse::new(status, Body::from(upload_state_changed_body())));
     }
     if status == StatusCode::CONFLICT && error.code().as_str() == "BackfillRunChanged" {
         let body = error_details(
@@ -538,6 +544,12 @@ pub(crate) fn write_error<B>(
     head: bool,
     make_body: impl FnOnce(Bytes) -> B,
 ) {
+    let upload_conflict = status == StatusCode::CONFLICT
+        && response
+            .extensions()
+            .get::<rustfs_gateway::S3Error>()
+            .and_then(rustfs_gateway::S3Error::code)
+            .is_some_and(|code| code.as_str() == UPLOAD_STATE_CHANGED);
     *response.status_mut() = status;
     let headers = response.headers_mut();
     json_headers(headers);
@@ -546,7 +558,11 @@ pub(crate) fn write_error<B>(
     }
     headers.remove(header::CONTENT_ENCODING);
     headers.remove(header::TRANSFER_ENCODING);
-    let body = error_body(status);
+    let body = if upload_conflict {
+        upload_state_changed_body()
+    } else {
+        error_body(status)
+    };
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
     *response.body_mut() = make_body(if head { Bytes::new() } else { body });
 }

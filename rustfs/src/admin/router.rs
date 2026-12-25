@@ -1341,6 +1341,25 @@ pub(crate) fn dispatch<T: OwnedOperation>(
     envelope: crate::app::RequestEnvelope,
     body: rustfs_s3_types::Body,
 ) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
+    dispatch_with_v5_errors(router, envelope, body, false)
+}
+
+/// A streaming v5 handler must return a typed refusal to the gateway when it can
+/// reject the caller before consuming the request body.
+pub(crate) fn dispatch_streamed_v5<T: OwnedOperation>(
+    router: &S3Router<T>,
+    envelope: crate::app::RequestEnvelope,
+    body: rustfs_s3_types::Body,
+) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
+    dispatch_with_v5_errors(router, envelope, body, true)
+}
+
+fn dispatch_with_v5_errors<T: OwnedOperation>(
+    router: &S3Router<T>,
+    envelope: crate::app::RequestEnvelope,
+    body: rustfs_s3_types::Body,
+    preserve_v5_refusal: bool,
+) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
     Box::pin(async move {
         if is_admin_v5_path(envelope.uri().path()) {
             let path = envelope.uri().path();
@@ -1348,16 +1367,20 @@ pub(crate) fn dispatch<T: OwnedOperation>(
             let result = if let Ok(mat) = router.table.at(&key) {
                 let mut request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
                 request.disabled_v5_methods.clone_from(&router.disabled_v5_methods);
-                mat.value
-                    .call(request, mat.params)
-                    .await
-                    .or_else(super::handlers::admin_v5::handler_error)
+                let result = mat.value.call(request, mat.params).await;
+                if preserve_v5_refusal {
+                    return result.map(|response| super::handlers::admin_v5::response(Ok(response)));
+                }
+                result.or_else(super::handlers::admin_v5::handler_error)
             } else {
                 let allowed: Vec<_> = ADMIN_V5_METHODS
                     .iter()
                     .filter_map(|(_, method)| router.table.at(&route_key(method, path)).is_ok().then_some(method.as_str()))
                     .collect();
                 if allowed.is_empty() {
+                    if preserve_v5_refusal {
+                        return Err(s3_error!(NoSuchKey));
+                    }
                     Err(StatusCode::NOT_FOUND)
                 } else {
                     super::handlers::admin_v5::method_not_allowed(&allowed.join(", "))

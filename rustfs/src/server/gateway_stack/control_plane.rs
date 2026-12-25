@@ -28,7 +28,7 @@ mod native_routes;
 
 use super::{GatewayAssembly, GatewayAssemblyError, GatewayStack};
 use crate::admin::operation::AdminResponse;
-use crate::admin::router::{AdminOperation, S3Router, dispatch, object_lambda_target, serve_object_lambda};
+use crate::admin::router::{AdminOperation, S3Router, dispatch, dispatch_streamed_v5, object_lambda_target, serve_object_lambda};
 use crate::app::RequestEnvelope;
 use crate::runtime_sources::ServerContextSlot;
 use crate::server::gateway_handlers::handler_error;
@@ -54,6 +54,7 @@ use rustfs_gateway_core::{DerivedResourceError, NoDerived};
 use rustfs_gateway_dialect_rustfs_admin::native::extensions::control_plane;
 use rustfs_gateway_dialect_rustfs_admin::native::ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys;
 use rustfs_gateway_dialect_rustfs_admin::native::ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key as vector_query;
+use rustfs_gateway_dialect_rustfs_admin::native::ops::put_media_v5_uploads_by_upload as write_upload;
 // Keep codec-only operations out of the grouped `ops::{...}` import: the pinned gateway
 // admin-route inventory collector reads that group as the borrowed control-plane table.
 use rustfs_gateway_dialect_rustfs_admin::ops::sts_form_post::StsFormPost;
@@ -621,6 +622,9 @@ impl Admission {
                     .map_err(handler_error)?;
             }
             if let Err(error) = native_authority::authorize(context, request, head, &self.server_ctx).await {
+                if request.operation == write_upload::NAME {
+                    return Err(upload_handler_error(error));
+                }
                 if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied {
                     return Ok(Decision::Deny);
                 }
@@ -718,6 +722,12 @@ where
         }
         // `Admission` ran `S3Router::admit` on this request before its body was read.
         let body = request.into_input().into_admin_body();
+        if O::NAME == write_upload::NAME {
+            let response = dispatch_streamed_v5(router, envelope, body)
+                .await
+                .map_err(upload_handler_error)?;
+            return respond(response, false);
+        }
         let object_lambda = object_lambda_target(envelope.method(), envelope.uri());
         let protect_lambda = router.console_enabled() && object_lambda.is_some();
         let response = match object_lambda {
@@ -727,6 +737,23 @@ where
         .map_err(handler_error)?;
         respond(response, protect_lambda)
     }
+}
+
+fn upload_handler_error(error: rustfs_s3_types::S3Error) -> HandlerError {
+    let error = if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied {
+        // A valid signature reached the upload permission check. Keep it distinct
+        // from the gateway's unauthenticated refusal.
+        HandlerError::new(
+            rustfs_gateway::ErrorCode::custom(
+                crate::admin::handlers::admin_v5::UPLOAD_PERMISSION_DENIED.to_owned(),
+                http::StatusCode::FORBIDDEN,
+            ),
+            "The caller does not have permission.",
+        )
+    } else {
+        handler_error(error)
+    };
+    error.with_partial_body_refusal()
 }
 
 /// The handler's answer as the gateway writes it: its status, its headers except those the

@@ -260,6 +260,54 @@ fn admin_v5_federated_service_account_uses_its_virtual_parent() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_upload_preserves_early_refusals() {
+    use crate::server::gateway_handlers::test_support::signed_body_request;
+    use sha2::{Digest, Sha256};
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-upload-refusals", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        iam.set_policy(
+            READER,
+            super::admin_v5_users::policy(json!([{"Effect":"Allow","Action":"admin:ImportIAM"}])),
+        )
+        .await
+        .unwrap();
+        let config = config::Config::new("127.0.0.1:9001", Vec::new());
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let payload = Bytes::from_static(b"iam upload fixture");
+        let binding = json!({
+            "purpose": "IAM_IMPORT",
+            "target": "iamImports",
+            "sizeBytes": payload.len().to_string(),
+            "sha256": faster_hex::hex_string(&Sha256::digest(&payload)),
+        });
+        let create = signed_json("/rustfs/admin/v5/uploads", ROOT, &serde_json::to_vec(&binding).unwrap());
+        let reserved = v5_json(answer(edge.clone(), create).await, StatusCode::OK);
+        let upload = reserved["name"].as_str().unwrap();
+        let media = format!("/rustfs/admin/media/v5/{upload}");
+        let write = |key, secret| {
+            let mut request = signed_body_request(Method::PUT, &media, "", key, secret, payload.clone());
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, http::HeaderValue::from_static("application/octet-stream"));
+            answer(edge.clone(), request)
+        };
+        v5_json(write(READER, USER_SECRET).await, StatusCode::NOT_FOUND);
+        v5_json(write("info-no-policy", USER_SECRET).await, StatusCode::FORBIDDEN);
+        let lookup = format!("/rustfs/admin/v5/{upload}");
+        let read = super::admin_v5_users::request(ROOT, &lookup, "");
+        assert_eq!(v5_json(answer(edge.clone(), read).await, StatusCode::OK), reserved);
+
+        assert_eq!(v5_json(write(ROOT, ROOT_SECRET).await, StatusCode::OK)["state"], "READY");
+        let repeated = v5_json(write(ROOT, ROOT_SECRET).await, StatusCode::CONFLICT);
+        assert_eq!(repeated["error"]["status"], "ABORTED");
+        assert_eq!(repeated["error"]["details"][0]["reason"], "UPLOAD_STATE_CHANGED");
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-reads", || async {
         let (env, slot, _legacy) = admin_fixture().await;

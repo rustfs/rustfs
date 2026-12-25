@@ -98,6 +98,11 @@ fn v5_gateway_status<B>(response: &Response<B>) -> http::StatusCode {
     // query names. Keep its 400 so a bad request cannot expire a valid session.
     match response.status() {
         _ if code == Some(&rustfs_gateway::ErrorCode::EXPIRED_TOKEN) => StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN
+            if code.is_some_and(|code| code.as_str() == crate::admin::handlers::admin_v5::UPLOAD_PERMISSION_DENIED) =>
+        {
+            StatusCode::FORBIDDEN
+        }
         StatusCode::FORBIDDEN => StatusCode::UNAUTHORIZED,
         StatusCode::NOT_IMPLEMENTED => StatusCode::NOT_FOUND,
         status => status,

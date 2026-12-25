@@ -3,7 +3,7 @@
 
 //! Admission and byte staging for short-lived, caller-owned administrative uploads.
 
-use super::admin_v5::read_json_body_with_validated_query;
+use super::admin_v5::{UPLOAD_STATE_CHANGED, read_json_body_with_validated_query};
 use super::bucket_settings_v5::{authenticate_settings_request, settings_etag_mismatch};
 use super::operation_claims_v5::caller_digest;
 use super::pagination_v5::parse_query;
@@ -198,7 +198,7 @@ fn not_found() -> S3Error {
 }
 
 fn conflict() -> S3Error {
-    let mut error = S3Error::new(S3ErrorCode::Custom("UploadStateChanged".into()));
+    let mut error = S3Error::new(S3ErrorCode::Custom(UPLOAD_STATE_CHANGED.into()));
     error.set_status_code(StatusCode::CONFLICT);
     error
 }
