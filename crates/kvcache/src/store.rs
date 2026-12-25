@@ -335,14 +335,22 @@ impl KvStore {
     }
 
     fn create_segment(&self, drive: u16, state: &DriveState, force: bool) -> KvResult<SegmentWriter> {
-        let reservation = match *self.allocation_watermarks.read() {
+        let watermarks = *self.allocation_watermarks.read();
+        let reservation = match watermarks {
             Some(watermarks) => {
-                let reservation =
-                    reserve_segment_allocation(&StatvfsFs, &state.dir, self.options.segment_bytes, watermarks.high, force);
-                if reservation.is_none() && !force {
-                    return Err(KvError::CacheFull { drive });
+                match reserve_segment_allocation(&StatvfsFs, &state.dir, self.options.segment_bytes, watermarks.high, force) {
+                    Ok(reservation) => {
+                        if reservation.is_none() && !force {
+                            return Err(KvError::CacheFull { drive });
+                        }
+                        reservation
+                    }
+                    // Forced tombstone allocation proceeds without a reservation;
+                    // the preallocation attempt still fails closed if the drive
+                    // has no space.
+                    Err(_) if force => None,
+                    Err(err) => return Err(KvError::Io(err)),
                 }
-                reservation
             }
             None => None,
         };
@@ -394,8 +402,10 @@ impl KvStore {
     /// pass finds it below.
     pub fn evict(&self, fs: &dyn FsStats, policy: &CapacityPolicy, now_ms: u64) -> KvResult<EvictionReport> {
         let mut report = EvictionReport::default();
+        let mut first_error: Option<KvError> = None;
         for (drive, state) in self.drives.iter().enumerate() {
             let drive = drive as u16;
+            let mut drive_error: Option<KvError> = None;
             if let Some(max_age_ms) = policy.max_age_ms {
                 let expired = |newest_write_ms: u64| newest_write_ms.saturating_add(max_age_ms) <= now_ms;
                 {
@@ -421,7 +431,13 @@ impl KvStore {
                     .map(|segment| segment.id)
                     .collect();
                 for id in aged {
-                    report.keys_removed += self.drop_segment(drive, id)?;
+                    match self.drop_segment(drive, id) {
+                        Ok(removed) => report.keys_removed += removed,
+                        Err(err) => {
+                            drive_error.get_or_insert(err);
+                            break;
+                        }
+                    }
                     report.aged_segments += 1;
                 }
             }
@@ -436,7 +452,14 @@ impl KvStore {
                 }
                 Ok((used, total))
             };
-            let (mut used, mut total) = measure()?;
+            let (mut used, mut total) = match measure() {
+                Ok(values) => values,
+                Err(err) => {
+                    state.full.store(true, Ordering::Release);
+                    first_error.get_or_insert(err.into());
+                    continue;
+                }
+            };
             if used / total >= policy.watermarks.high {
                 // A sparse spare may free no blocks. Close the file before
                 // measuring what was reclaimed, outside the spare pool lock.
@@ -451,10 +474,23 @@ impl KvStore {
                     match std::fs::remove_file(spare.path()) {
                         Ok(()) => {}
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(err.into()),
+                        Err(err) => {
+                            // The spare file is still present: keep it tracked
+                            // so a later pass can retry its removal.
+                            state.spares.lock().push(spare);
+                            drive_error.get_or_insert(err.into());
+                            break;
+                        }
                     }
                     drop(spare);
-                    (used, total) = measure()?;
+                    match measure() {
+                        Ok(values) => (used, total) = values,
+                        Err(err) => {
+                            state.full.store(true, Ordering::Release);
+                            drive_error.get_or_insert(err.into());
+                            break;
+                        }
+                    }
                 }
             }
             if used / total >= policy.watermarks.high {
@@ -462,18 +498,34 @@ impl KvStore {
                     self.segments(drive).into_iter().filter(|segment| segment.sealed).collect();
                 candidates.sort_by_key(|segment| (segment.newest_write_ms, segment.id));
                 let evicted = !candidates.is_empty();
+                let mut candidates_dropped = 0usize;
                 for segment in candidates {
                     if used / total < policy.watermarks.low {
                         break;
                     }
-                    report.keys_removed += self.drop_segment(drive, segment.id)?;
-                    report.capacity_segments += 1;
-                    used = (used - self.options.segment_bytes as f64).max(0.0);
+                    match self.drop_segment(drive, segment.id) {
+                        Ok(removed) => {
+                            report.keys_removed += removed;
+                            candidates_dropped += 1;
+                            used = (used - self.options.segment_bytes as f64).max(0.0);
+                        }
+                        Err(err) => {
+                            drive_error.get_or_insert(err);
+                            break;
+                        }
+                    }
                 }
+                report.capacity_segments += candidates_dropped;
                 // Readers may still own unlinked segments. Use an estimate
                 // for the eviction batch, but real usage for write admission.
                 if evicted {
-                    (used, total) = measure()?;
+                    match measure() {
+                        Ok(values) => (used, total) = values,
+                        Err(err) => {
+                            state.full.store(true, Ordering::Release);
+                            drive_error.get_or_insert(err.into());
+                        }
+                    }
                 }
             }
             let full = used / total >= policy.watermarks.emergency;
@@ -481,6 +533,10 @@ impl KvStore {
             if full {
                 report.full_drives.push(drive);
             }
+            first_error = first_error.or(drive_error);
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
         Ok(report)
     }
@@ -792,6 +848,16 @@ impl KvStore {
             state.segments.write().insert(id, info);
             return Err(KvError::Corrupt(format!("segment {id} is still open")));
         }
+        match std::fs::remove_file(info.file.path()) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                // Keep the segment and its index entries intact so a later
+                // pass can retry the unlink.
+                state.segments.write().insert(id, info);
+                return Err(err.into());
+            }
+        }
         let mut removed = 0;
         for key in &info.keys {
             let mut shard = self.index[shard_of(key)].write();
@@ -802,11 +868,6 @@ impl KvStore {
                 shard.remove(key);
                 removed += 1;
             }
-        }
-        match std::fs::remove_file(info.file.path()) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
         }
         Ok(removed)
     }
@@ -1210,6 +1271,59 @@ mod tests {
         assert!(!reader.segment.path().exists());
         assert_eq!(report.full_drives, vec![0]);
         assert!(matches!(store.put(0, "new", b"x", 11), Err(KvError::CacheFull { drive: 0 })));
+    }
+
+    #[test]
+    fn failed_segment_unlink_keeps_the_segment_and_keys_for_retry() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        store.put(0, "k", b"value", 1).expect("put");
+        store.seal_open_segments(2).expect("seal");
+        let segment = store
+            .segments(0)
+            .into_iter()
+            .find(|segment| segment.sealed)
+            .expect("sealed segment");
+        let path = store.drives[0]
+            .segments
+            .read()
+            .get(&segment.id)
+            .expect("segment info")
+            .file
+            .path()
+            .to_owned();
+        std::fs::remove_file(&path).expect("unlink original");
+        std::fs::create_dir(&path).expect("block unlink");
+
+        assert!(matches!(store.drop_segment(0, segment.id), Err(KvError::Io(_))));
+        assert!(store.contains("k"), "keys must stay indexed when unlink fails");
+        assert!(
+            store.segments(0).iter().any(|current| current.id == segment.id),
+            "segment metadata must stay tracked for retry"
+        );
+
+        std::fs::remove_dir(&path).expect("unblock unlink");
+        assert_eq!(store.drop_segment(0, segment.id).expect("retry drop"), 1);
+        assert!(!store.contains("k"));
+        assert!(!store.segments(0).iter().any(|current| current.id == segment.id));
+    }
+
+    #[test]
+    fn missing_drive_measurement_surfaces_io_not_cache_full() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        store.set_allocation_watermarks(Watermarks {
+            low: 0.0000001,
+            high: 0.0000002,
+            emergency: 0.0000003,
+        });
+        std::fs::remove_dir_all(&dirs[0]).expect("remove drive directory");
+        assert!(
+            matches!(store.put(0, "k", b"value", 1), Err(KvError::Io(_))),
+            "capacity measurement failure must not be reported as CacheFull"
+        );
     }
 
     #[test]

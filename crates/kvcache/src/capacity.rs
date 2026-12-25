@@ -127,22 +127,24 @@ fn reserve_for_key(
     segment_bytes: u64,
     high: f64,
     force: bool,
-) -> Option<Arc<AllocationReservation>> {
-    let mut reserved = RESERVATIONS.lock();
-    let usage = fs.usage(dir).ok()?;
+) -> io::Result<Option<Arc<AllocationReservation>>> {
+    // Sample filesystem usage before taking the process-wide reservation
+    // mutex so a slow statvfs on one filesystem cannot block unrelated ones.
+    let usage = fs.usage(dir)?;
     let total = usage.total_bytes.max(1) as f64;
     let used = usage.total_bytes.saturating_sub(usage.available_bytes);
+    let mut reserved = RESERVATIONS.lock();
     let pending = reserved.get(&key).copied().unwrap_or(0);
     let projected = used.saturating_add(pending).saturating_add(segment_bytes);
     if !force && (projected as f64) / total >= high {
-        return None;
+        return Ok(None);
     }
     reserved.insert(key, pending.saturating_add(segment_bytes));
     drop(reserved);
-    Some(Arc::new(AllocationReservation {
+    Ok(Some(Arc::new(AllocationReservation {
         key,
         remaining: Mutex::new(segment_bytes),
-    }))
+    })))
 }
 
 /// Reserves `segment_bytes` against a filesystem's high watermark across every
@@ -154,8 +156,8 @@ pub(crate) fn reserve_segment_allocation(
     segment_bytes: u64,
     high: f64,
     force: bool,
-) -> Option<Arc<AllocationReservation>> {
-    let key = filesystem_key(dir)?;
+) -> io::Result<Option<Arc<AllocationReservation>>> {
+    let key = filesystem_key(dir).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "filesystem identity unavailable"))?;
     reserve_for_key(fs, dir, key, segment_bytes, high, force)
 }
 
@@ -246,13 +248,18 @@ mod tests {
             available_bytes: 900,
         });
         let key = 0x5eed_0001;
-        let first = reserve_for_key(&fs, Path::new("unused"), key, 400, 0.7, false).expect("first reservation fits");
+        let first = reserve_for_key(&fs, Path::new("unused"), key, 400, 0.7, false)
+            .expect("usage")
+            .expect("first reservation fits");
         assert!(
-            reserve_for_key(&fs, Path::new("unused"), key, 400, 0.7, false).is_none(),
+            reserve_for_key(&fs, Path::new("unused"), key, 400, 0.7, false)
+                .expect("usage")
+                .is_none(),
             "a second reservation on the same filesystem must account for the first"
         );
         first.consume(300);
         let third = reserve_for_key(&fs, Path::new("unused"), key, 400, 0.7, false)
+            .expect("usage")
             .expect("consumed bytes free the reservation headroom");
         drop(third);
         drop(first);
@@ -274,7 +281,7 @@ mod tests {
                 let barrier = &barrier;
                 handles.push(scope.spawn(move || {
                     barrier.wait();
-                    reserve_for_key(fs, Path::new("unused"), key, 400, 0.7, false)
+                    reserve_for_key(fs, Path::new("unused"), key, 400, 0.7, false).expect("usage")
                 }));
             }
             handles
@@ -297,9 +304,24 @@ mod tests {
         });
         let key = 0x5eed_0003;
         let forced = reserve_for_key(&fs, Path::new("unused"), key, 800, 0.7, true)
+            .expect("usage")
             .expect("forced allocation reserves space above the high watermark");
         assert_eq!(RESERVATIONS.lock().get(&key), Some(&800));
         drop(forced);
         assert!(!RESERVATIONS.lock().contains_key(&key));
+    }
+
+    #[test]
+    fn measurement_errors_are_not_reported_as_capacity_refusals() {
+        struct FailingFs;
+        impl FsStats for FailingFs {
+            fn usage(&self, _dir: &Path) -> io::Result<DiskUsage> {
+                Err(io::Error::other("statvfs failed"))
+            }
+        }
+        let err = reserve_for_key(&FailingFs, Path::new("unused"), 0x5eed_0004, 400, 0.7, false)
+            .expect_err("measurement failure must surface as an I/O error");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(!RESERVATIONS.lock().contains_key(&0x5eed_0004));
     }
 }

@@ -177,11 +177,17 @@ impl DefaultBucketUsecase {
             }
             let bucket = input.bucket.as_str().to_owned();
             let lock_enabled = input.object_lock_enabled_for_bucket.is_some_and(|v| v);
-            if !envelope.req_info().is_some_and(|info| info.is_owner)
-                && envelope
-                    .headers()
-                    .contains_key(rustfs_bucket_engine::CREATE_BUCKET_ENGINE_HEADER)
-            {
+            let requests_non_object_engine = envelope
+                .headers()
+                .get(rustfs_bucket_engine::CREATE_BUCKET_ENGINE_HEADER)
+                .is_some_and(|value| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(str::trim)
+                        .is_none_or(|name| name != rustfs_bucket_engine::OBJECT_ENGINE)
+                });
+            if !envelope.req_info().is_some_and(|info| info.is_owner) && requests_non_object_engine {
                 return Err(rustfs_s3_types::s3_error!(
                     AccessDenied,
                     "only the root identity may bind a bucket to a non-object engine"
@@ -684,6 +690,39 @@ mod tests {
                 .expect_err("a non-root caller must not probe or bind a bucket engine");
             assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
         }
+
+        // The explicit "object" spelling requests no binding and must not be
+        // rejected at the root-only engine gate.
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            rustfs_bucket_engine::CREATE_BUCKET_ENGINE_HEADER,
+            http::HeaderValue::from_static(rustfs_bucket_engine::OBJECT_ENGINE),
+        );
+        let mut extensions = http::Extensions::new();
+        extensions.insert(ReqInfo {
+            is_owner: false,
+            ..Default::default()
+        });
+        let request = RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: Method::PUT,
+                uri: http::Uri::from_static("/"),
+                headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        );
+        let error = DefaultBucketUsecase::without_context()
+            .execute_create_bucket(request, create_input("engine-object-spelling", None))
+            .await
+            .expect_err("without a store the request still fails after the engine gate");
+        assert_ne!(
+            error.code(),
+            &rustfs_s3_types::S3ErrorCode::AccessDenied,
+            "the object engine spelling must not be treated as a non-object binding"
+        );
     }
 
     #[tokio::test]
