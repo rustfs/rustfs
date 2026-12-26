@@ -37,6 +37,7 @@ impl Key {
 
     fn path(self) -> String {
         let name = match self.method {
+            Method::Member => "update-replication-site",
             Method::Update => "update-site-replication",
             Method::Edit => "edit-site-replication-state",
         };
@@ -100,7 +101,7 @@ pub(super) struct Record {
 
 impl Record {
     pub(super) fn new(key: Key, digest: [u8; 32], mut response: Value) -> Self {
-        if key.method == Method::Update {
+        if matches!(key.method, Method::Member | Method::Update) {
             response["propagationStatus"] = json!({"state":"UNAVAILABLE","reason":"PEER_EDIT_PENDING"});
         }
         Self {
@@ -154,18 +155,23 @@ impl Record {
         }
         Ok(self.response)
     }
+    pub(super) async fn verify_commit(&self) -> S3Result<()> {
+        // A lost completion record can only be confirmed by the exact
+        // reserved topology revision. Never repeat the edit or its sends.
+        let state = load_site_replication_state().await?;
+        let view = health_v5::topology(&state, &admin_endpoint::registered_peers().await?)?;
+        if view["etag"] != self.response["etag"] {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
     pub(super) async fn replay(self, digest: [u8; 32]) -> S3Result<Value> {
         if digest != self.digest {
             return Err(request_id_reused());
         }
         if !self.committed {
-            // A lost completion record can only be confirmed by the exact
-            // reserved topology revision. Never repeat the edit or its sends.
-            let state = load_site_replication_state().await?;
-            let view = health_v5::topology(&state, &admin_endpoint::registered_peers().await?)?;
-            if view["etag"] != self.response["etag"] {
-                return Err(unavailable());
-            }
+            self.verify_commit().await?;
         }
         Ok(self.response)
     }

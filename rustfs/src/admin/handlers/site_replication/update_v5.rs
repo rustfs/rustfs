@@ -31,6 +31,7 @@ use std::{sync::Arc, time::Duration};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub(in crate::admin::handlers) mod member;
 mod receipt;
 #[cfg(test)]
 mod tests;
@@ -128,6 +129,7 @@ fn unavailable() -> S3Error {
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 enum Method {
+    Member,
     Update,
     Edit,
 }
@@ -135,13 +137,14 @@ enum Method {
 impl Method {
     fn name(self) -> &'static str {
         match self {
+            Self::Member => "UpdateReplicationSite",
             Self::Update => "UpdateSiteReplication",
             Self::Edit => "EditSiteReplicationState",
         }
     }
     async fn owner(self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<[u8; 32]> {
         let action = match self {
-            Self::Update => AdminAction::SiteReplicationAddAction,
+            Self::Member | Self::Update => AdminAction::SiteReplicationAddAction,
             Self::Edit => AdminAction::SiteReplicationOperationAction,
         };
         let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
@@ -172,20 +175,24 @@ struct Distribution {
     local: String,
     generation: u64,
     peers: Vec<PeerInfo>,
+    member: Option<usize>,
     access_key: String,
 }
 
 impl Distribution {
     async fn deliver(self) -> S3Result<bool> {
         let secret = site_replicator_service_account_secret(&self.access_key).await?;
+        let records = match self.member {
+            Some(index) => std::slice::from_ref(self.peers.get(index).ok_or_else(unavailable)?),
+            None => self.peers.as_slice(),
+        };
         let mut delivered = true;
         for peer in &self.peers {
             if peer.deployment_id == self.local {
                 continue;
             }
             let ack =
-                deliver_committed_peer_edit(&HOST, &self.local, self.generation, peer, &self.peers, &self.access_key, &secret)
-                    .await;
+                deliver_committed_peer_edit(&HOST, &self.local, self.generation, peer, records, &self.access_key, &secret).await;
             delivered &= matches!(ack, Ok(true));
         }
         Ok(delivered)
@@ -221,6 +228,7 @@ fn schedule(state: &mut SiteReplicationState, local: String, generation: u64) ->
         local,
         generation,
         peers,
+        member: None,
         access_key: state.service_account_access_key.clone(),
     })
 }

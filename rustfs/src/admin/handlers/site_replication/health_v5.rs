@@ -160,12 +160,30 @@ fn revision(value: &impl Serialize) -> S3Result<String> {
 }
 
 pub(super) fn topology(state: &SiteReplicationState, endpoints: &BTreeMap<Uuid, SiteAdminEndpoint>) -> S3Result<Value> {
+    topology_view(state, endpoints, false)
+}
+
+// Registration proves both origins before an endpoint refresh changes the
+// stored peer. Let the reader see that intermediate revision without routing
+// traffic to it. All ordinary writes still use the strict topology above.
+pub(super) fn registered_topology(
+    state: &SiteReplicationState,
+    endpoints: &BTreeMap<Uuid, SiteAdminEndpoint>,
+) -> S3Result<Value> {
+    topology_view(state, endpoints, true)
+}
+
+fn topology_view(
+    state: &SiteReplicationState,
+    endpoints: &BTreeMap<Uuid, SiteAdminEndpoint>,
+    allow_staged: bool,
+) -> S3Result<Value> {
+    let generation = revision(&(state.edit_generation, &state.applied_edit_generations))?;
     let mut sites = Vec::with_capacity(state.peers.len());
     for (id, peer) in &state.peers {
         if !valid_id(id) || peer.deployment_id != *id {
             return Err(s3_error!(ServiceUnavailable));
         }
-        admin_endpoint::validate_registered_peer(endpoints, peer)?;
         let registered = Uuid::parse_str(id).ok().and_then(|id| endpoints.get(&id));
         let sync = match peer.sync_state {
             SyncStatus::Enable => "ENABLED",
@@ -174,7 +192,7 @@ pub(super) fn topology(state: &SiteReplicationState, endpoints: &BTreeMap<Uuid, 
         };
         // Only configuration contributes to the revision. Retry progress,
         // reachability, queue counters and resync samples change independently.
-        let etag = revision(&(id, peer, registered.map(SiteAdminEndpoint::revision)))?;
+        let etag = revision(&(id, peer, registered.map(SiteAdminEndpoint::revision), &generation))?;
         let data_origin = canonical_endpoint(&peer.endpoint);
         if !url::Url::parse(&data_origin).is_ok_and(|url| {
             matches!(url.scheme(), "http" | "https") && url.has_host() && url.username().is_empty() && url.password().is_none()
@@ -188,6 +206,15 @@ pub(super) fn topology(state: &SiteReplicationState, endpoints: &BTreeMap<Uuid, 
                 "bandwidthLimitPerBucket":peer.default_bandwidth.limit.to_string(),"bandwidthSet":peer.default_bandwidth.set},
         });
         if let Some(endpoint) = registered {
+            if allow_staged && canonical_endpoint(endpoint.data_origin()) != data_origin {
+                // A verified S3 address may be staged; neither an invalid
+                // management origin nor a malformed current peer is valid.
+                endpoint.management_connection()?;
+                super::PeerConnection::try_from(peer)?;
+                row["options"]["pendingS3Endpoint"] = json!(endpoint.data_origin());
+            } else {
+                endpoint.admin_connection(peer)?;
+            }
             row["adminEndpoint"] = json!(endpoint.admin_origin());
         }
         sites.push(row);
@@ -435,7 +462,11 @@ async fn read(req: AdminRequest, detail: bool) -> S3Result<AdminResponse> {
     } else {
         admin_endpoint::registered_peers().await?
     };
-    let mut result = topology(&state, &endpoints)?;
+    let mut result = if detail {
+        topology(&state, &endpoints)?
+    } else {
+        registered_topology(&state, &endpoints)?
+    };
     // The v3 helper also accepts an endpoint-derived fallback. It is not
     // evidence of the local deployment and must not be used for v5 attribution.
     let local = current_deployment_id().filter(|id| state.peers.contains_key(id));

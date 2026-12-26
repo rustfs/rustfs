@@ -134,7 +134,12 @@ impl Operation for SiteAdminEndpointHandler {
     }
 }
 
-async fn confirm_data_origin(data: &PeerConnection, deployment_id: Uuid, access_key: &str, secret_key: &str) -> S3Result<Uuid> {
+pub(super) async fn confirm_data_origin(
+    data: &PeerConnection,
+    deployment_id: Uuid,
+    access_key: &str,
+    secret_key: &str,
+) -> S3Result<Uuid> {
     let mut url = data.endpoint.clone();
     url.set_query(Some("max-buckets=1"));
     let uri: http::Uri = url
