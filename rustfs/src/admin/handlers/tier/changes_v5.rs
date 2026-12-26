@@ -8,7 +8,7 @@ use super::*;
 use crate::admin::handlers::{
     admin_v5::{etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag},
     bucket_settings_v5::present_value,
-    operation_claims_v5::caller_digest,
+    operation_claims_v5::{caller_digest, credential_digest},
     pagination_v5::parse_query,
     tier_lists_v5::{public_endpoint, tier_etag},
     upload_v5::{canonical_id, request_id, request_id_reused},
@@ -45,8 +45,8 @@ async fn authorize(req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<[u8; 32
     if store.id.is_nil() || !object_store_from_envelope(req.envelope()).is_some_and(|live| Arc::ptr_eq(&live, store)) {
         return Err(unavailable());
     }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
-    caller_digest(req)
+    let credentials = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
+    Ok(credential_digest(&credentials))
 }
 
 async fn context(req: &AdminRequest) -> S3Result<Arc<AppContext>> {

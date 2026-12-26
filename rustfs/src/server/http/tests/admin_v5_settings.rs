@@ -905,6 +905,12 @@ fn admin_v5_bucket_lifecycle_keeps_rule_versioning_and_tier_grants_independent()
         v5_json(get(READER, TIERS, "view=BASIC").await, StatusCode::FORBIDDEN);
         v5_json(get(READER, TIERS, "view=WITH_STATS").await, StatusCode::FORBIDDEN);
         v5_json(get(TIER_READER, TIERS, "view=UNKNOWN").await, StatusCode::BAD_REQUEST);
+        // A write uses the credentials resolved by the admin authorizer.
+        // Only an authorized caller may reach the missing tierId check.
+        for (key, expected) in [(TIER_READER, StatusCode::FORBIDDEN), (ROOT, StatusCode::BAD_REQUEST)] {
+            let request = super::admin_v5::signed_json(TIERS, key, b"{}");
+            v5_json(answer(edge.clone(), request).await, expected);
+        }
         let stats = v5_json(get(TIER_READER, TIERS, "view=WITH_STATS").await, StatusCode::OK);
         assert_eq!(stats["tiers"], json!([]));
         assert!(matches!(stats["statsStatus"]["status"].as_str(), Some("not-accounted" | "unavailable")));
