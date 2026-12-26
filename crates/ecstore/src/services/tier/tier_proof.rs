@@ -181,6 +181,14 @@ impl ProofControl {
         self.intent.affected_targets.iter().any(|target| target.tier_name == tier)
     }
 
+    pub(super) fn failed_target(&self, tier: &str) -> Option<(&str, [u8; 32])> {
+        if !matches!(self.status_state(), ProofState::Aborted | ProofState::TimedOut) {
+            return None;
+        }
+        let target = self.intent.affected_targets.iter().find(|target| target.tier_name == tier)?;
+        Some((self.intent.old_config_etag.as_deref()?, target.old_backend_identity?))
+    }
+
     pub(super) fn status_state(&self) -> ProofState {
         match (self.state, self.cleanup_confirmed_at_unix_nanos) {
             (ProofState::Cancelled, None) => ProofState::CancelCleanupPending,

@@ -42,7 +42,7 @@ fn reply(req: &AdminRequest, app: &Arc<AppContext>, value: Value) -> S3Result<Ad
     owned_json_response(StatusCode::OK, &value)
 }
 
-fn check_tier(tier: &str) -> S3Result<()> {
+pub(super) fn check_tier(tier: &str) -> S3Result<()> {
     if tier.trim().is_empty() || tier.contains('/') || tier.chars().any(char::is_control) {
         return Err(s3_error!(InvalidArgument));
     }
@@ -119,7 +119,7 @@ impl Operation for VerifyTierV5Handler {
 
 // Only the durable decision phase participates. Elapsed time and a node's
 // local scan position can change without changing the cancellable generation.
-fn mutation(deployment: Uuid, tier: &str, id: Uuid, phase: &str) -> Value {
+pub(super) fn mutation(deployment: Uuid, tier: &str, id: Uuid, phase: &str) -> Value {
     let name = format!("tiers/{}/mutations/{id}", urlencoding::encode(tier));
     let mut hash = Sha256::new();
     hash.update(b"rustfs.admin.v5.tier-mutation.v1\0");

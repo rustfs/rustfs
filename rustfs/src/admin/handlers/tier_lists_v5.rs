@@ -11,6 +11,7 @@ use crate::admin::auth::{
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
+use crate::admin::storage_api::runtime_sources::TierConfigMgr;
 use crate::admin::storage_api::tier::{TierConfig, TierType};
 use crate::admin::utils::owned_json_response;
 use http::StatusCode;
@@ -20,6 +21,7 @@ use rustfs_data_usage::TierStats;
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -33,6 +35,8 @@ const WITH_STATS: &str = "WITH_STATS";
 pub(super) struct TierChoice {
     name: String,
     provider: TierType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -72,7 +76,17 @@ async fn configs(app: &AppContext) -> Vec<TierConfig> {
     tier_config.read().await.list_tiers()
 }
 
-fn directory(configs: &[TierConfig]) -> BTreeMap<String, TierChoice> {
+pub(super) fn tier_etag(deployment: uuid::Uuid, name: &str, revision: [u8; 32]) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"rustfs.admin.v5.tier.v1\0")
+        .chain_update(deployment.as_bytes())
+        .chain_update(revision)
+        .chain_update(name.as_bytes())
+        .finalize();
+    format!("\"{}\"", faster_hex::hex_string(&digest))
+}
+
+fn directory(configs: &[TierConfig], stamp: Option<(uuid::Uuid, [u8; 32])>) -> BTreeMap<String, TierChoice> {
     configs
         .iter()
         .map(|tier| {
@@ -81,6 +95,7 @@ fn directory(configs: &[TierConfig]) -> BTreeMap<String, TierChoice> {
                 TierChoice {
                     name: tier.name.clone(),
                     provider: tier.tier_type.clone(),
+                    etag: stamp.map(|(deployment, revision)| tier_etag(deployment, &tier.name, revision)),
                 },
             )
         })
@@ -92,7 +107,7 @@ pub(super) async fn lifecycle_tier_choices(
     app: &AppContext,
     references: &BTreeSet<&str>,
 ) -> S3Result<(Vec<TierChoice>, Vec<TierChoice>, Option<String>)> {
-    let rows = directory(&configs(app).await);
+    let rows = directory(&configs(app).await, None);
     let linked = references.iter().filter_map(|key| rows.get(*key).cloned()).collect();
     let (_, page) = Query::default().page()?;
     let (page, token) = page.select(req, METHOD, &BASIC, rows)?;
@@ -159,7 +174,7 @@ struct TierSummary {
     transitions_updated_at: Option<String>,
 }
 
-fn public_endpoint(endpoint: String) -> String {
+pub(super) fn public_endpoint(endpoint: String) -> String {
     let parsed = if endpoint.contains("://") {
         url::Url::parse(&endpoint)
     } else {
@@ -227,8 +242,12 @@ impl Operation for ListTiersV5Handler {
 
         let query: Query = parse_query(req.uri().query())?;
         let (view, page) = query.page()?;
-        let configs = configs(&app).await;
-        let rows = directory(&configs);
+        let store = app.object_store();
+        let deployment = store.id;
+        let (configs, revision) = TierConfigMgr::list_with_revision(store)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        let rows = directory(&configs, revision.map(|stamp| (deployment, stamp)));
         let response = if view == WITH_STATS {
             let configs: BTreeMap<_, _> = configs.iter().map(|config| (config.name.as_str(), config)).collect();
             let (tiers, next_page_token) = page.select_searching(&req, METHOD, &view, rows, |row, term| {

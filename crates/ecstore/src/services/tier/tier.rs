@@ -887,6 +887,7 @@ fn tier_configs_match(tier_name: &str, current: &TierConfig, replacement: &TierC
 
 #[derive(Debug)]
 pub enum TierConfigUpdateError {
+    StaleRevision,
     Load(io::Error),
     Mutation(AdminError),
     Save(io::Error),
@@ -898,6 +899,7 @@ enum TierCandidateMutation {
     Edit(String, TierCreds),
     Remove(String, bool),
     Clear(bool),
+    RemoveSelected(Vec<String>),
     Prevalidated(Box<PrevalidatedTierCandidateMutation>),
 }
 
@@ -930,7 +932,7 @@ impl TierCandidateMutation {
             Self::Add(_, _) => TierMutationIntentKind::Add,
             Self::Edit(_, _) => TierMutationIntentKind::Edit,
             Self::Remove(_, _) => TierMutationIntentKind::Remove,
-            Self::Clear(_) => TierMutationIntentKind::Clear,
+            Self::Clear(_) | Self::RemoveSelected(_) => TierMutationIntentKind::Clear,
             Self::Prevalidated(prepared) => prepared.kind,
         }
     }
@@ -941,7 +943,7 @@ impl TierCandidateMutation {
     fn force(&self) -> bool {
         match self {
             Self::Add(_, force) | Self::Remove(_, force) | Self::Clear(force) => *force,
-            Self::Edit(_, _) => false,
+            Self::Edit(_, _) | Self::RemoveSelected(_) => false,
             Self::Prevalidated(prepared) => prepared.force,
         }
     }
@@ -950,7 +952,7 @@ impl TierCandidateMutation {
         match self {
             Self::Add(config, _) => Some(&config.name),
             Self::Edit(tier_name, _) | Self::Remove(tier_name, _) => Some(tier_name),
-            Self::Clear(_) => None,
+            Self::Clear(_) | Self::RemoveSelected(_) => None,
             Self::Prevalidated(prepared) => prepared.explicit_tier_name.as_deref(),
         }
     }
@@ -972,6 +974,7 @@ impl TierCandidateMutation {
             Self::Clear(_) => {
                 targets.extend(manager.tiers.keys().chain(candidate.tiers.keys()).cloned());
             }
+            Self::RemoveSelected(names) => targets.extend(names.iter().cloned()),
             Self::Prevalidated(_) => {
                 targets.extend(changed_tier_names(manager, candidate));
             }
@@ -1017,6 +1020,15 @@ impl TierCandidateMutation {
                 candidate.clear_tier(force).await?;
                 Ok(None)
             }
+            Self::RemoveSelected(names) => {
+                if names.is_empty() {
+                    return Err(tier_invalid_config("Expected at least one remote tier"));
+                }
+                for name in names {
+                    candidate.remove(&name, false).await?;
+                }
+                Ok(None)
+            }
             Self::Prevalidated(_) => unreachable!("prevalidated tier mutation must bypass backend validation"),
         }
     }
@@ -1038,7 +1050,9 @@ fn tier_mutation_proof_targets(
             }
         }
         TierMutationIntentKind::Clear => {
-            targets.extend(current.tiers.keys().chain(candidate.tiers.keys()).cloned());
+            // A selected clear keeps all unselected backends. Any unexpected
+            // addition or edit still fails the removal-only shape check.
+            targets.extend(changed_tier_names(current, candidate));
         }
     }
     targets
@@ -4613,7 +4627,19 @@ impl TierConfigMgr {
     async fn update_candidate_with_config_lock<S>(
         handle: &Arc<RwLock<Self>>,
         api: Arc<S>,
+        mutation: TierCandidateMutation,
+    ) -> std::result::Result<(), TierConfigUpdateError>
+    where
+        S: TierReferenceProofStore + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper> + 'static,
+    {
+        Self::update_candidate_if_current(handle, api, mutation, None).await
+    }
+
+    async fn update_candidate_if_current<S>(
+        handle: &Arc<RwLock<Self>>,
+        api: Arc<S>,
         mut mutation: TierCandidateMutation,
+        expected: Option<[u8; 32]>,
     ) -> std::result::Result<(), TierConfigUpdateError>
     where
         S: TierReferenceProofStore + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper> + 'static,
@@ -4631,9 +4657,7 @@ impl TierConfigMgr {
                 )));
             }
             Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
-            let (candidate, version) = load_tier_config_for_update(api.clone())
-                .await
-                .map_err(TierConfigUpdateError::Load)?;
+            let (candidate, version) = load_matching_tier_config(api.clone(), expected).await?;
             drop(initial_config_lock);
             drop(initial_ownership);
 
@@ -4650,9 +4674,7 @@ impl TierConfigMgr {
             }
             Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
             let update = Self::admin_update_lock(handle).await;
-            let (candidate, version) = load_tier_config_for_update(api.clone())
-                .await
-                .map_err(TierConfigUpdateError::Load)?;
+            let (candidate, version) = load_matching_tier_config(api.clone(), expected).await?;
             if version != prepared.version {
                 return Err(TierConfigUpdateError::Load(io::Error::other(
                     "tier configuration changed while the remote backend mutation was being validated",
@@ -7076,6 +7098,53 @@ impl TierConfigMgr {
         }
     }
 
+    /// Return the redacted rows and revision from a single durable read.
+    /// Pre-revision configurations remain readable but cannot authorize a write.
+    pub async fn list_with_revision(api: Arc<ECStore>) -> io::Result<(Vec<TierConfig>, Option<[u8; 32]>)> {
+        let loaded = load_tier_config_for_recovery(api).await?;
+        Ok((loaded.config.list_tiers(), loaded.revision))
+    }
+
+    /// Exercise the same name, destination and credential checks as an add,
+    /// without publishing the candidate or claiming a mutation.
+    pub async fn validate_add(api: Arc<ECStore>, config: TierConfig) -> std::result::Result<TierConfig, TierConfigUpdateError> {
+        let mutation = TierCandidateMutation::add(config, false).map_err(TierConfigUpdateError::Mutation)?;
+        let (current, version) = load_tier_config_for_update(api).await.map_err(TierConfigUpdateError::Load)?;
+        let prepared = Self::prevalidate_candidate_owned(current, version, mutation).await?;
+        prepared
+            .explicit_tier_name
+            .as_ref()
+            .and_then(|name| prepared.candidate.tiers.get(name))
+            .cloned()
+            .ok_or_else(|| TierConfigUpdateError::Mutation(ERR_TIER_NOT_FOUND.clone()))
+    }
+
+    pub async fn edit_if_current(
+        handle: &Arc<RwLock<Self>>,
+        api: Arc<ECStore>,
+        tier_name: &str,
+        credentials: TierCreds,
+        revision: [u8; 32],
+    ) -> std::result::Result<(), TierConfigUpdateError> {
+        let mutation = TierCandidateMutation::Edit(tier_name.to_owned(), credentials);
+        Self::update_candidate_if_current(handle, api, mutation, Some(revision)).await
+    }
+
+    /// Remove only named backends as one candidate. The existing reference,
+    /// lease and peer proofs are mandatory for every affected target.
+    pub async fn remove_if_current(
+        handle: &Arc<RwLock<Self>>,
+        api: Arc<ECStore>,
+        names: Vec<String>,
+        revision: [u8; 32],
+    ) -> std::result::Result<(), TierConfigUpdateError> {
+        let mutation = match names.as_slice() {
+            [name] => TierCandidateMutation::Remove(name.clone(), false),
+            _ => TierCandidateMutation::RemoveSelected(names),
+        };
+        Self::update_candidate_if_current(handle, api, mutation, Some(revision)).await
+    }
+
     pub async fn add_and_save(
         handle: &Arc<RwLock<Self>>,
         api: Arc<ECStore>,
@@ -7231,6 +7300,42 @@ impl TierConfigMgr {
         })
         .await
         .map_err(|_| io::Error::other("remote tier verification task failed"))?
+    }
+
+    /// Retry a failed proof against its original destination only. Keep the
+    /// identity lease until the cleanup scanner has drained.
+    pub async fn retry_failed_cleanup(
+        api: Arc<ECStore>,
+        tier_name: &str,
+        id: uuid::Uuid,
+    ) -> std::result::Result<(), TierConfigUpdateError> {
+        use crate::bucket::lifecycle::tier_free_version_recovery::{TierCleanupRetryStatus, retry_tier_free_version_cleanup};
+
+        let (record, _) = ProofControl::read(api.clone(), id)
+            .await
+            .map_err(|err| TierConfigUpdateError::Load(io::Error::other(err)))?
+            .ok_or(TierConfigUpdateError::StaleRevision)?;
+        let (etag, identity) = record.failed_target(tier_name).ok_or(TierConfigUpdateError::StaleRevision)?;
+        let _lease = Self::acquire_operation_lease_for_backend_identity(&api.tier_config_mgr(), tier_name, identity)
+            .await
+            .map_err(TierConfigUpdateError::Mutation)?;
+        if !tier_config_etag_matches(api.clone(), etag)
+            .await
+            .map_err(TierConfigUpdateError::Load)?
+        {
+            return Err(TierConfigUpdateError::StaleRevision);
+        }
+        let report = retry_tier_free_version_cleanup(api, tier_name)
+            .await
+            .map_err(TierConfigUpdateError::Mutation)?;
+        if report.status != TierCleanupRetryStatus::Accepted
+            || report.failed != 0
+            || report.unreadable_objects != 0
+            || report.scan_truncated
+        {
+            return Err(TierConfigUpdateError::Load(io::Error::other("Tier cleanup scan incomplete")));
+        }
+        Ok(())
     }
 
     pub(crate) async fn acquire_operation_lease_for_backend_identity(
@@ -7972,7 +8077,32 @@ where
 struct LoadedTierConfigForRecovery {
     config: TierConfigMgr,
     etag: Option<String>,
+    revision: Option<[u8; 32]>,
     persisted_digest: Option<TierMutationDigest>,
+}
+
+// The persisted ETag alone can repeat after deletion and re-creation. Tie
+// conditional admin writes to the same write observed by the list request.
+fn tier_write_revision(etag: &str, time: OffsetDateTime) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"tier-config-v1")
+        .chain_update(time.unix_timestamp_nanos().to_be_bytes())
+        .chain_update(etag.as_bytes())
+        .finalize()
+        .into()
+}
+
+async fn load_matching_tier_config<S: EcstoreObjectIO>(
+    api: Arc<S>,
+    expected: Option<[u8; 32]>,
+) -> std::result::Result<(TierConfigMgr, Option<String>), TierConfigUpdateError> {
+    let loaded = load_tier_config_for_recovery(api)
+        .await
+        .map_err(TierConfigUpdateError::Load)?;
+    if expected.is_some() && loaded.revision != expected {
+        return Err(TierConfigUpdateError::StaleRevision);
+    }
+    Ok((loaded.config, loaded.etag))
 }
 
 fn loaded_tier_config_matches_candidate_digest(
@@ -8006,6 +8136,7 @@ where
                 .ok_or_else(|| io::Error::other("tier configuration object is missing an ETag"))?;
             Ok(LoadedTierConfigForRecovery {
                 config: decode_tiering_config_blob(&data)?,
+                revision: object_info.mod_time.map(|time| tier_write_revision(&etag, time)),
                 etag: Some(etag),
                 persisted_digest: Some(tier_config_digest(&data)),
             })
@@ -8016,6 +8147,7 @@ where
                 Ok(data) => Ok(LoadedTierConfigForRecovery {
                     config: TierConfigMgr::unmarshal(&data)?,
                     etag: None,
+                    revision: None,
                     persisted_digest: Some(tier_config_digest(&data)),
                 }),
                 Err(legacy_err) if is_err_config_not_found(&legacy_err) => Ok(LoadedTierConfigForRecovery {
@@ -8025,6 +8157,7 @@ where
                         last_refreshed_at: OffsetDateTime::now_utc(),
                     },
                     etag: None,
+                    revision: None,
                     persisted_digest: None,
                 }),
                 Err(legacy_err) => Err(io::Error::other(legacy_err)),

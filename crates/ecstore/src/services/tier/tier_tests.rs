@@ -2071,6 +2071,56 @@ async fn persisted_remove_nonforce_preserves_backend_in_use_error() {
     assert!(candidate.tiers.contains_key("COLD-A"));
 }
 
+#[test]
+fn tier_write_revision_fences_identical_configuration_after_recreation() {
+    let time = OffsetDateTime::UNIX_EPOCH;
+    let before = tier_write_revision("same", time);
+    assert_eq!(before, tier_write_revision("same", time));
+    assert_ne!(before, tier_write_revision("same", time + time::Duration::SECOND));
+    assert_ne!(before, tier_write_revision("changed", time));
+}
+
+#[tokio::test]
+async fn selected_tier_clear_proves_only_removed_backends_and_rejects_empty_selection() {
+    let mut candidate = empty_mgr();
+    let mut current = empty_mgr();
+    for name in ["COLD-A", "COLD-B", "COLD-C"] {
+        current.tiers.insert(name.to_owned(), build_s3_tier(name));
+        inject_mock(
+            &mut candidate,
+            name,
+            build_s3_tier(name),
+            MockWarmBackend {
+                in_use_value: Some(name == "COLD-B"),
+                healthy: true,
+                probe_present: AtomicBool::new(false),
+            },
+        );
+    }
+    assert!(
+        TierCandidateMutation::RemoveSelected(Vec::new())
+            .apply(&mut candidate, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        TierCandidateMutation::RemoveSelected(vec!["COLD-B".into()])
+            .apply(&mut candidate, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(candidate.tiers.len(), 3);
+    let names = vec!["COLD-A".to_owned(), "COLD-C".to_owned()];
+    TierCandidateMutation::RemoveSelected(names.clone())
+        .apply(&mut candidate, None)
+        .await
+        .unwrap();
+    assert_eq!(candidate.tiers.len(), 1);
+    assert!(candidate.tiers.contains_key("COLD-B"));
+    let targets = tier_mutation_proof_targets(TierMutationIntentKind::Clear, None, &current, &candidate);
+    assert_eq!(targets, names.into_iter().collect());
+}
+
 #[tokio::test]
 async fn clear_preserves_force_and_nonforce_semantics() {
     let mut forced = empty_mgr();

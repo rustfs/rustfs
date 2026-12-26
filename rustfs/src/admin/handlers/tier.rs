@@ -13,7 +13,13 @@
 // limitations under the License.
 #![allow(unused_variables, unused_mut, unused_must_use)]
 
+mod changes_v5;
 mod reads_v5;
+pub(super) use changes_v5::{
+    CancelTierMutationV5Handler, ClearTiersV5Handler, CreateTierV5Handler, DeleteTierV5Handler, RetryTierCleanupV5Handler,
+    UpdateTierV5Handler,
+};
+pub(super) use changes_v5::{get as get_change, list_ids as list_change_ids, visible as visible_change};
 pub(super) use reads_v5::{GetLatestTierMutationV5Handler, GetTierMutationV5Handler, GetTierStatsV5Handler, VerifyTierV5Handler};
 
 use super::tier_lists_v5::authorize_list_tiers;
@@ -183,6 +189,7 @@ fn tier_mutation_error(
     failure_code: &'static str,
 ) -> Result<AdminError, S3Error> {
     match update_error {
+        TierConfigUpdateError::StaleRevision => Err(s3_error!(PreconditionFailed)),
         TierConfigUpdateError::Load(err) => {
             warn!(
                 event = EVENT_ADMIN_TIER_STATE,
@@ -1343,6 +1350,7 @@ impl Operation for ClearTier {
         let tier_config_mgr_handle = current_tier_config_handle();
         if let Err(update_err) = TierConfigMgr::clear_and_save(&tier_config_mgr_handle, store, force).await {
             let err = match update_err {
+                TierConfigUpdateError::StaleRevision => return Err(s3_error!(PreconditionFailed)),
                 TierConfigUpdateError::Load(err) => {
                     warn!(
                         event = EVENT_ADMIN_TIER_STATE,
