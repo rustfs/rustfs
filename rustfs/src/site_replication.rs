@@ -1155,6 +1155,17 @@ pub(crate) fn site_replication_enabled() -> BoxFuture<'static, S3Result<bool>> {
     rustfs_site_replication::site_replication_enabled(&HOST)
 }
 
+/// Read the serving instance's topology, including any removal in progress.
+pub(crate) async fn site_replication_inactive_on(store: Arc<ECStore>) -> S3Result<bool> {
+    let bytes = match read_admin_config(store, state_lock::SITE_REPLICATION_STATE_PATH).await {
+        Ok(bytes) => bytes,
+        Err(StorageError::ConfigNotFound) => return Ok(true),
+        Err(_) => return Err(s3_error!(ServiceUnavailable)),
+    };
+    let state = rustfs_site_replication::parse_site_replication_state(&bytes).map_err(|_| s3_error!(ServiceUnavailable))?;
+    Ok(!state.enabled() && !state.removal_pending() && state.pending_endpoint_refresh.is_none())
+}
+
 pub(crate) fn site_replication_edit_context() -> BoxFuture<'static, S3Result<(HashSet<String>, OperatorRuleContract)>> {
     rustfs_site_replication::site_replication_edit_context(&HOST)
 }

@@ -21,7 +21,7 @@ use super::{
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
-    groups_v5::{GetGroupV5Handler, ListGroupsV5Handler},
+    groups_v5::{CreateGroupV5Handler, GetGroupV5Handler, ListGroupsV5Handler},
     health_report_v5::GetHealthReportV5Handler,
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     inspection_v5::InspectObjectV5Handler,
@@ -170,6 +170,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetIdentityProviderV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/groups", AdminOperation(&ListGroupsV5Handler))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/groups", AdminOperation(&CreateGroupV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/groups/{group}", AdminOperation(&GetGroupV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/policies", AdminOperation(&ListPoliciesV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/policies/{policy}", AdminOperation(&GetPolicyV5Handler))?;
@@ -459,6 +460,10 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::CONFLICT && error.code().as_str() == "GroupAlreadyExists" {
+        let body = error_details(status, "ALREADY_EXISTS", "GROUP_ALREADY_EXISTS", "The group already exists.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "RequestIdReused" {
         let body = error_details(status, "ABORTED", "REQUEST_ID_REUSED", "The request ID belongs to another request.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -616,6 +621,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListIdentityProviders",
         "GetIdentityProvider",
         "ListGroups",
+        "CreateGroup",
         "GetGroup",
         "ListPolicies",
         "GetPolicy",
@@ -815,7 +821,14 @@ impl Operation for GetApiCapabilitiesHandler {
             return Err(s3_error!(InvalidArgument, "apiCapabilities takes no query parameters"));
         }
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let methods = deployment_methods(&req, &store).await;
+        let mut methods = deployment_methods(&req, &store).await;
+        if methods.contains(&"CreateGroup")
+            && !crate::site_replication::site_replication_inactive_on(store)
+                .await
+                .unwrap_or(false)
+        {
+            methods.retain(|method| *method != "CreateGroup");
+        }
         Ok(AdminResponse::new(StatusCode::OK, Body::from(render_capabilities(methods).to_string())))
     }
 }

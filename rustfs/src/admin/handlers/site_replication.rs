@@ -293,7 +293,7 @@ struct SiteReplicationAddInProgressGuard {
     _lifecycle: SiteReplicationLifecycleGuard,
 }
 
-struct SiteReplicationLifecycleGuard {
+pub(super) struct SiteReplicationLifecycleGuard {
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -302,7 +302,7 @@ impl SiteReplicationLifecycleGuard {
     /// costs up to [`SITE_REPLICATION_PEER_REQUEST_TIMEOUT`]) must not hang
     /// every other lifecycle operation indefinitely, so waiters get a
     /// retryable 503 after [`SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT`].
-    fn acquire() -> BoxFuture<'static, S3Result<Self>> {
+    pub(super) fn acquire() -> BoxFuture<'static, S3Result<Self>> {
         async move {
             match tokio::time::timeout(SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT, SITE_REPLICATION_LIFECYCLE_LOCK.lock()).await {
                 Ok(guard) => Ok(Self { _guard: guard }),

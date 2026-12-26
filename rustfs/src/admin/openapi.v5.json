@@ -343,6 +343,32 @@
           },
           "default": {"$ref": "#/components/responses/Error"}
         }
+      },
+      "post": {
+        "operationId": "CreateGroup",
+        "description": "Create an enabled group with admin:AddUserToGroup. An existing group returns 409 without changing members or status. Only offered on a single node without site replication. No requestId or automatic retry is supported.",
+        "parameters": [
+          {
+            "name": "groupId",
+            "in": "query",
+            "required": true,
+            "description": "New group ID, at most 256 UTF-8 bytes. Supply the ID without a groups/ prefix.",
+            "schema": {"type": "string", "minLength": 1, "maxLength": 256}
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Send an empty object for an empty group. The signed body is limited to 1 MiB.",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateGroupRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The newly created group name and status. No policy or membership details.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Group"}}}
+          },
+          "409": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
       }
     },
     "/groups/{group}": {
@@ -2283,7 +2309,7 @@
       },
       "Group": {
         "type": "object",
-        "description": "Read-only group record. The IAM index provides no write-safe group or binding revision. Details include both reference arrays, even when empty.",
+        "description": "Group summary. Only GetGroup includes both reference arrays, even when empty. No write-safe group or binding revision is exposed.",
         "required": ["name", "status"],
         "properties": {
           "name": {"type": "string", "pattern": "^groups/.+$"},
@@ -2298,6 +2324,17 @@
             "type": "array",
             "items": {"type": "string", "pattern": "^policies/.+$"},
             "description": "GetGroup only. Directly bound policy resource names, including bindings on disabled groups."
+          }
+        }
+      },
+      "CreateGroupRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "members": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^users/[^/]+$"},
+            "description": "Direct references to existing regular users. Duplicate names are applied once."
           }
         }
       },

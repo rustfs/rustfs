@@ -34,6 +34,7 @@ const GET_PLUGIN_DELEGATION: AdminActionRef = AdminActionRef::new("GetPluginDele
 const CREATE_PLUGIN_DELEGATION: AdminActionRef = AdminActionRef::new("CreatePluginDelegationAction");
 const REVOKE_PLUGIN_DELEGATION: AdminActionRef = AdminActionRef::new("RevokePluginDelegationAction");
 const CREATE_POLICY: AdminActionRef = AdminActionRef::new("CreatePolicyAdminAction");
+const ADD_USER_TO_GROUP: AdminActionRef = AdminActionRef::new("AddUserToGroupAdminAction");
 const CREATE_USER: AdminActionRef = AdminActionRef::new("CreateUserAdminAction");
 const CREATE_SERVICE_ACCOUNT: AdminActionRef = AdminActionRef::new("CreateServiceAccountAdminAction");
 const CREATE_TABLE: AdminActionRef = AdminActionRef::new("CreateTableAction");
@@ -207,6 +208,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/groups", LIST_GROUPS, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/groups", ADD_USER_TO_GROUP, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/groups/{group}", GET_GROUP, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Get,

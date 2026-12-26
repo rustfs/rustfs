@@ -159,6 +159,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/identityProviders"),
         admin_route_sample(Method::GET, "/v5/identityProviders/{provider}", "/v5/identityProviders/oidc:default"),
         admin_route(Method::GET, "/v5/groups"),
+        admin_route(Method::POST, "/v5/groups"),
         admin_route_sample(Method::GET, "/v5/groups/{group}", "/v5/groups/example"),
         admin_route(Method::GET, "/v5/policies"),
         admin_route_sample(Method::GET, "/v5/policies/{policy}", "/v5/policies/example"),

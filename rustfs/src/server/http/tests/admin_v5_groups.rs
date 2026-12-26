@@ -10,6 +10,73 @@ const TEAM: &str = "/rustfs/admin/v5/groups/team-alpha";
 const READER: &str = "info-no-policy";
 const LISTER: &str = "info-unrelated";
 
+fn create_group(key: &str, query: &str, body: &'static [u8]) -> HttpRequest<http_body_util::Full<Bytes>> {
+    let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+    let mut request = crate::server::gateway_handlers::test_support::signed_body_request(
+        Method::POST,
+        GROUPS,
+        query,
+        key,
+        secret,
+        Bytes::from_static(body),
+    );
+    request
+        .headers_mut()
+        .insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+    request
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_create_group_never_upserts_and_checks_write_permission_before_existence() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-create-group", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let doc = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:AddUserToGroup"}]});
+        iam.set_policy(LISTER, Policy::parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.policy_db_set(LISTER, UserType::Reg, false, LISTER).await.unwrap();
+        let config = config::Config::new("127.0.0.1:9001", Vec::new());
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let post = |key, query, body| answer(edge.clone(), create_group(key, query, body));
+        let team = "groupId=team-alpha";
+        v5_json(post(READER, team, b"{}").await, StatusCode::FORBIDDEN);
+        for body in [
+            br#"{"members":["users/valid","not-a-resource"]}"#.as_slice(),
+            b"[]",
+            br#"{"name":"second"}"#,
+        ] {
+            v5_json(post(LISTER, team, body).await, StatusCode::BAD_REQUEST);
+        }
+        v5_json(post(LISTER, "groupId=team-alpha&requestId=invalid", b"{}").await, StatusCode::BAD_REQUEST);
+        v5_json(
+            post(LISTER, team, br#"{"members":["users/info-allowed","users/absent"]}"#).await,
+            StatusCode::NOT_FOUND,
+        );
+        assert!(iam.get_group_description("team-alpha").await.is_err());
+        let created = v5_json(
+            post(LISTER, team, br#"{"members":["users/info-allowed","users/info-allowed"]}"#).await,
+            StatusCode::OK,
+        );
+        assert_eq!(created, json!({"name":"groups/team-alpha","status":"ENABLED"}));
+        v5_json(
+            answer(edge.clone(), signed(TEAM, "", "localhost:9001", LISTER, USER_SECRET, Signed::Header)).await,
+            StatusCode::FORBIDDEN,
+        );
+        iam.set_group_status("team-alpha", false).await.unwrap();
+        v5_json(post(READER, team, b"{}").await, StatusCode::FORBIDDEN);
+        let conflict = v5_json(post(LISTER, team, br#"{"members":["users/quota-allowed"]}"#).await, StatusCode::CONFLICT);
+        assert_eq!(conflict["error"]["status"], "ALREADY_EXISTS");
+        assert_eq!(conflict["error"]["details"][0]["reason"], "GROUP_ALREADY_EXISTS");
+        let prior = iam.get_group_description("team-alpha").await.unwrap();
+        assert_eq!(prior.members, ["info-allowed"]);
+        assert_eq!(prior.status, "disabled");
+        v5_json(post(LISTER, "groupId=empty", b"{}").await, StatusCode::OK);
+        assert!(iam.get_group_description("empty").await.unwrap().members.is_empty());
+    });
+}
+
 #[test]
 #[serial_test::serial]
 fn admin_v5_groups_separate_directory_and_membership_permissions() {
