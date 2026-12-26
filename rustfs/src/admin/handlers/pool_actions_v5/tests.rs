@@ -7,6 +7,7 @@ use crate::pool_reload::PoolMaintenanceState;
 use http::Method;
 use proptest::prelude::*;
 use serde_json::json;
+use uuid::Uuid;
 
 fn names() -> Vec<String> {
     vec![format!("pools/{:064x}", 1), format!("pools/{:064x}", 2)]
