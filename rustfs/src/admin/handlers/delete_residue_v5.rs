@@ -84,6 +84,7 @@ struct Discard {
 struct Context {
     store: Arc<ECStore>,
     pools: Inventory,
+    owner: [u8; 32],
 }
 
 fn unavailable() -> S3Error {
@@ -117,7 +118,7 @@ fn bucket_filter(filter: &str) -> S3Result<String> {
 }
 
 async fn authorize(req: &AdminRequest) -> S3Result<Context> {
-    authorize_admin_envelope_with_context_and_scope(
+    let credential = authorize_admin_envelope_with_context_and_scope(
         req.envelope(),
         vec![Action::AdminAction(AdminAction::HealAdminAction)],
         AdminResourceScope::bucket_object("", ""),
@@ -127,7 +128,11 @@ async fn authorize(req: &AdminRequest) -> S3Result<Context> {
     let store = app.object_store();
     recovery_identity::check(req.headers(), req.uri().query(), store.id)?;
     let pools = inventory(&app, false).await?;
-    let context = Context { store, pools };
+    let context = Context {
+        store,
+        pools,
+        owner: super::operation_claims_v5::credential_digest(&credential),
+    };
     context.check(req)?;
     Ok(context)
 }
@@ -394,11 +399,12 @@ impl Operation for DiscardDeleteResidueV5Handler {
         }
         let id = params.get("residue").ok_or_else(|| s3_error!(InvalidArgument))?;
         let (target, pool) = context.resolve(&req, id).await?;
-        let request = Request::new(
+        let request = Request::for_owner(
             &req,
             "DiscardDeleteResidue",
             body.request_id.as_deref(),
             &(&target, &body.expected_fingerprint),
+            || Ok(context.owner),
         )?;
         if let Some(value) = request.lookup(&context.store).await? {
             return context.response(&req, &value);
