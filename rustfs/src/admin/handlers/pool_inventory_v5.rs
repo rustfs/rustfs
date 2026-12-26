@@ -125,6 +125,12 @@ fn decommission(deployment: Uuid, pool: &str, row: &PoolStatus) -> S3Result<Opti
     }))
 }
 
+pub(super) fn decommission_value(deployment: Uuid, pool: &str, row: &PoolStatus) -> S3Result<Value> {
+    decommission(deployment, pool, row)?
+        .map(|record| record.value)
+        .ok_or_else(unavailable)
+}
+
 async fn read_decommissions(store: &ECStore, names: &[String]) -> S3Result<Vec<Option<Decommission>>> {
     let snapshot = store.admin_pool_meta_read_snapshot().await.map_err(|_| unavailable())?;
     if snapshot.pools.len() != names.len() {
