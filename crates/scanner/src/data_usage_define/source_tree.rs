@@ -76,6 +76,10 @@ impl SourceTree {
         self.coverage.as_ref().map(|receipt| receipt.through.as_str())
     }
 
+    pub(super) fn maintenance_revisited(&self) -> bool {
+        self.maintenance_revisited
+    }
+
     /// Validate a dormant linked replica tree against the pre-mutation sweep
     /// state before re-binding its coverage receipt to the downgraded plan.
     /// Corrupt or mismatched dormant trees are dropped rather than re-signed.

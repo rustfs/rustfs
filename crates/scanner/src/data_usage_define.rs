@@ -706,6 +706,7 @@ pub(crate) struct DataUsageDurableProgress {
     compacted: Vec<crate::scanner_folder::DirectoryProgress>,
     listings: Vec<crate::scanner_folder::DirectoryReadProgress>,
     active_source: Option<String>,
+    maintenance_revisited: HashSet<String>,
 }
 
 fn directory_progress_for<'a, T>(
@@ -770,21 +771,46 @@ impl DataUsageDurableProgress {
         let active = self.active_source.as_deref();
         let old = previous.active_source.as_deref();
         let switched = old.is_some() && active != old;
-        // A frontier can move from active to dormant without earning a turn.
-        // Retention and forward movement are compared only on the same source.
-        if previous.frontier.as_deref().is_some_and(|path| !self.covers_on(old, path))
-            || previous
-                .dormant
-                .iter()
-                .any(|(source, path)| !self.covers_on(Some(source), path))
+        // An intentional rewind installs a new scheduling baseline. Accept
+        // that transition only on its physical source and with saved work;
+        // coverage proofs and display ordering still use the actual positions.
+        if active
+            .is_some_and(|source| previous.maintenance_revisited.contains(source) && !self.maintenance_revisited.contains(source))
         {
             return false;
         }
-        let mut advanced = self.frontier.as_deref().is_some_and(|now| {
-            previous
-                .source_frontier(active)
-                .is_none_or(|before| before != now && scan_frontier_covers_path(before, now))
+        let linked_rewound = active.is_some_and(|source| {
+            self.maintenance_revisited.contains(source)
+                && !previous.maintenance_revisited.contains(source)
+                && previous.source_frontier(active).is_some()
+                && (self.frontier.is_some()
+                    || !self.raw.is_empty()
+                    || self.listings.iter().any(|entry| entry.physical.endpoint == source))
         });
+        // A frontier can move from active to dormant without earning a turn.
+        // Retention and forward movement are compared only on the same source.
+        if previous
+            .frontier
+            .as_deref()
+            .is_some_and(|path| !(linked_rewound && old == active) && !self.covers_on(old, path))
+            || previous
+                .dormant
+                .iter()
+                .any(|(source, path)| !(linked_rewound && Some(source.as_str()) == active) && !self.covers_on(Some(source), path))
+        {
+            return false;
+        }
+        let mut advanced = linked_rewound
+            || self.frontier.as_deref().is_some_and(|now| {
+                previous
+                    .source_frontier(active)
+                    .is_none_or(|before| before != now && scan_frontier_covers_path(before, now))
+            });
+        let restarted_directory = |before: &crate::scanner_folder::DirectoryProgress| {
+            Some(before.physical.endpoint.as_str()) == active
+                && directory_progress_for(&self.listings, &before.parent, |entry| &entry.parent)
+                    .any(|after| after.restarted_maintenance(before))
+        };
         if switched {
             // Legacy raw-name pages are local to their writer. The physical
             // root position must still exist for that writer across rotation.
@@ -797,11 +823,18 @@ impl DataUsageDurableProgress {
             {
                 return false;
             }
-        } else {
+        } else if !linked_rewound {
             for (parent, before) in &previous.raw {
                 match self.raw.get(parent) {
                     Some(after) if after.extends(before) => {}
                     None if self.covers_on(active, parent) => {}
+                    // A compacted rewind returns to an earlier child. The
+                    // former in-flight child's raw cursor no longer belongs
+                    // to the active walk, but sibling directories still do.
+                    _ if parent.match_indices('/').any(|(separator, _)| {
+                        directory_progress_for(&previous.compacted, &parent[..separator], |entry| &entry.parent)
+                            .any(restarted_directory)
+                    }) => {}
                     _ => return false,
                 }
             }
@@ -818,7 +851,10 @@ impl DataUsageDurableProgress {
             }
         }
         for before in &previous.compacted {
-            if !directory_progress_for(&self.compacted, &before.parent, |entry| &entry.parent).any(|after| after.extends(before))
+            if restarted_directory(before) {
+                advanced = true;
+            } else if !directory_progress_for(&self.compacted, &before.parent, |entry| &entry.parent)
+                .any(|after| after.retains_scheduling_position(before))
                 && !self.covers_on(Some(&before.physical.endpoint), &before.parent)
             {
                 return false;
@@ -1526,19 +1562,30 @@ impl DataUsageCache {
             listings.sort_unstable_by(|left, right| left.parent.cmp(&right.parent));
             compacted.sort_unstable_by(|left, right| left.parent.cmp(&right.parent));
         }
+        let mut dormant = HashMap::new();
+        let mut maintenance_revisited = HashSet::new();
+        for (source, tree) in &self.info.scan_source_trees {
+            if let Some(last) = tree.frontier(&self.info) {
+                dormant.insert(source.clone(), last.to_owned());
+                if tree.maintenance_revisited() {
+                    maintenance_revisited.insert(source.clone());
+                }
+            }
+        }
+        if self.info.scan_maintenance_revisited
+            && let Some(source) = &self.info.scan_directory_source
+        {
+            maintenance_revisited.insert(source.clone());
+        }
         DataUsageDurableProgress {
             bucket: self.info.name.clone(),
             source: self.info.source,
             identity: self.info.scan_identity,
             started_plan: self.info.scan_progress.map(|progress| progress.started_plan),
             frontier: self.validated_scan_frontier().map(str::to_owned),
-            dormant: self
-                .info
-                .scan_source_trees
-                .iter()
-                .filter_map(|(source, tree)| tree.frontier(&self.info).map(|last| (source.clone(), last.to_owned())))
-                .collect(),
+            dormant,
             active_source: self.info.scan_directory_source.clone(),
+            maintenance_revisited,
             listings,
             compacted,
             raw: self

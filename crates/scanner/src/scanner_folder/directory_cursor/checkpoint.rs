@@ -200,6 +200,7 @@ pub(crate) struct DirectoryReadProgress {
     pub(crate) parent: String,
     pub(crate) physical: Physical,
     position: (u64, bool),
+    maintenance_manifest: Option<[u8; 32]>,
 }
 impl DirectoryReadProgress {
     pub(crate) fn same_source(&self, other: &Self) -> bool {
@@ -207,6 +208,12 @@ impl DirectoryReadProgress {
     }
     pub(crate) fn extends(&self, older: &Self) -> bool {
         self.same_source(older) && self.position >= older.position
+    }
+    pub(crate) fn restarted_maintenance(&self, previous: &DirectoryProgress) -> bool {
+        !previous.maintenance_revisited
+            && self.parent == previous.parent
+            && self.physical == previous.physical
+            && self.maintenance_manifest == Some(previous.manifest)
     }
 }
 
@@ -217,6 +224,7 @@ pub(crate) struct DirectoryProgress {
     manifest: [u8; 32],
     through: String,
     pivot: Option<String>,
+    maintenance_revisited: bool,
 }
 impl DirectoryProgress {
     pub(crate) fn same_source(&self, previous: &Self) -> bool {
@@ -228,6 +236,9 @@ impl DirectoryProgress {
     pub(crate) fn extends(&self, previous: &Self) -> bool {
         let position = |receipt: &Self| receipt.pivot.as_ref().is_some_and(|pivot| &receipt.through <= pivot);
         self.same_source(previous) && (position(self), &self.through) >= (position(previous), &previous.through)
+    }
+    pub(crate) fn retains_scheduling_position(&self, previous: &Self) -> bool {
+        (!previous.maintenance_revisited || self.maintenance_revisited) && self.extends(previous)
     }
     pub(crate) fn covers(&self, path: &str) -> bool {
         compacted_child_covers(&self.parent, self.pivot.as_deref(), &self.through, path)
@@ -390,6 +401,7 @@ impl DirectoryCheckpoint {
             parent: self.parent.clone(),
             physical: physical.clone(),
             position: (self.entries_read, self.sealed),
+            maintenance_manifest: (self.sealed && self.maintenance_revisited).then_some(manifest),
         });
         let compacted = self
             .aggregate
@@ -404,6 +416,7 @@ impl DirectoryCheckpoint {
             manifest,
             through: through.to_owned(),
             pivot: self.pivot.clone(),
+            maintenance_revisited: self.maintenance_revisited,
         }
     }
     pub(crate) fn progress(&self, info: &DataUsageCacheInfo) -> Option<DirectoryProgress> {

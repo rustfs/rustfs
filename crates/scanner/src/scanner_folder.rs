@@ -3916,16 +3916,42 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
             let coverage_gap = scanner.coverage_gap;
             scanner.reconcile_failed_objects_after_full_scan();
             scanner.reconcile_size_reconciliation_after_full_scan();
-            // A change first found below the root can leave already reused
-            // siblings unchecked. Keep the mixed plan for a pass from the root.
-            let revisit_frontier = scanner
-                .resume_frontier
-                .as_ref()
-                .filter(|_| scanner.linked_maintenance_revisit_pending())
-                .map(|previous| clone_cache_value(scanner.coverage_frontier.as_ref().unwrap_or(previous)));
-            let revisit_pending = revisit_frontier.is_some();
+            // A late mutation can leave already reused work unchecked. Both
+            // linked prefixes and compacted subtotals can supply that work.
+            let late_revisit = resume_position_on_entry && scanner.linked_maintenance_revisit_pending();
+            let revisit_frontier = late_revisit
+                .then(|| scanner.coverage_frontier.as_ref().or(scanner.resume_frontier.as_ref()))
+                .flatten()
+                .map(clone_cache_value);
+            let mut revisit_directories = Vec::new();
+            if late_revisit {
+                revisit_directories = scanner.saved_directories();
+                // A changed reader drops its slot. A receipt from before the
+                // turn can still carry the mixed scope into the next turn;
+                // opening that directory will revalidate its physical stamp.
+                let saved: HashSet<_> = revisit_directories
+                    .iter()
+                    .map(|receipt| (receipt.parent().to_owned(), receipt.endpoint().to_owned()))
+                    .collect();
+                revisit_directories.extend(
+                    scanner
+                        .old_cache
+                        .info
+                        .scan_directory_work
+                        .iter()
+                        .filter(|receipt| !saved.contains(&(receipt.parent().to_owned(), receipt.endpoint().to_owned())))
+                        .filter_map(|receipt| receipt.clone().downgrade_after_mutation(&scanner.old_cache.info)),
+                );
+            }
             let new_cache = scanner.as_mut_new_cache();
-            new_cache.force_compact(force_compact_limit_for_sweep(revisit_pending));
+            new_cache.force_compact(force_compact_limit_for_sweep(late_revisit));
+            let revisit_frontier = revisit_frontier.filter(|path| path.len() <= 16 * 1024 && new_cache.find(path).is_some());
+            if revisit_frontier.is_some() {
+                // A fresh listing on this replica must not reject the link
+                // cursor because of an obsolete physical directory stamp.
+                revisit_directories.retain(|receipt| Some(receipt.endpoint()) != new_cache.info.scan_directory_source.as_deref());
+            }
+            let revisit_pending = revisit_frontier.is_some() || !revisit_directories.is_empty();
             new_cache.info.last_update = Some(SystemTime::now());
             new_cache.info.next_cycle = next_cycle;
             let unresolved_objects = coverage_gap
@@ -3937,7 +3963,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                 .scan_progress
                 .is_some_and(|progress| progress.started_plan != progress.requested_plan);
             new_cache.info.snapshot_complete = !unresolved_objects && !mixed_coverage;
-            if mixed_coverage && !unresolved_objects && !revisit_pending {
+            if mixed_coverage && !unresolved_objects && !late_revisit {
                 new_cache.record_completed_bucket_observation();
                 // A companion is not an old-reader LKG or a reusable main value.
                 new_cache.info.lkg_snapshot_complete = false;
@@ -3964,11 +3990,18 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
             let had_scan_checkpoint = had_scan_checkpoint || new_cache.info.scan_checkpoint.is_some();
             let mutation_origin = new_cache.info.scan_mutation_origin;
             let directory_source = new_cache.info.scan_directory_source.take();
+            let source_trees = if revisit_pending {
+                std::mem::take(&mut new_cache.info.scan_source_trees)
+            } else {
+                Default::default()
+            };
             clear_sweep_position(&mut new_cache.info);
-            if let Some(frontier) = revisit_frontier {
+            if revisit_pending {
                 new_cache.info.scan_mutation_origin = mutation_origin;
                 new_cache.info.scan_directory_source = directory_source;
-                new_cache.seal_scan_frontier(Some(&frontier))?;
+                new_cache.info.scan_source_trees = source_trees;
+                new_cache.info.scan_directory_work = revisit_directories;
+                new_cache.seal_scan_frontier(revisit_frontier.as_deref())?;
             }
             if had_scan_checkpoint {
                 global_metrics().record_scanner_checkpoint_cleared();

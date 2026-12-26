@@ -15,6 +15,130 @@ fn rule_evaluations(object: &str) -> usize {
     RULE_EVALUATIONS.with(|seen| seen.borrow().iter().filter(|name| name.as_str() == object).count())
 }
 
+#[tokio::test]
+#[serial]
+async fn maintenance_rewind_counts_as_durable_progress_once() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    for compact in [false, true] {
+        let disk_root = temp.path().join(compact.to_string());
+        let walk = async {
+            let mut cache = seed_flat_bucket(&disk_root, 40).await;
+            cache.info.lifecycle = Some(keep_everything_rule());
+            let config = ScannerCycleBudgetConfig {
+                max_objects: Some(6),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let round = scan_one_restart_round(&disk_root, cache, config).await;
+                assert!(!round.finished);
+                cache = round.outcome;
+            }
+            let compacted_objects = |cache: &DataUsageCache| {
+                cache
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .find(|receipt| receipt.parent() == "bucket")
+                    .and_then(|receipt| receipt.display_usage(&cache.info))
+                    .map_or(0, |(_, usage, _)| usage.objects)
+            };
+            let previous_objects = compacted_objects(&cache);
+            let previous_frontier = cache.validated_scan_frontier().map(str::to_owned);
+            let previous = cache.durable_scan_progress();
+            cache.info.scan_progress.as_mut().expect("active sweep").requested_plan = crate::DataUsageScanPlanDigest([90; 32]);
+            let result = scan_one_restart_round(
+                &disk_root,
+                cache,
+                ScannerCycleBudgetConfig {
+                    max_objects: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(!result.finished);
+            if compact {
+                assert!(previous_objects > 6, "fixture must hold a later subtotal");
+                assert!(compacted_objects(&result.outcome) < previous_objects);
+            } else {
+                let before = previous_frontier.as_deref().expect("old linked frontier");
+                let after = result.outcome.validated_scan_frontier().expect("rewound linked frontier");
+                assert!(
+                    after != before && crate::data_usage_define::scan_frontier_covers_path(after, before),
+                    "the new frontier {after} must precede {before}"
+                );
+            }
+            let rewound = result.outcome.durable_scan_progress();
+            assert!(
+                rewound.advanced_from(&previous),
+                "compact={compact}: the saved rewind must earn a turn and survive shutdown: {previous:?} -> {rewound:?}"
+            );
+            assert!(!previous.advanced_from(&rewound), "a pre-rewind position cannot displace the revisit");
+            assert!(!rewound.advanced_from(&rewound), "the same rewind cannot earn a second turn");
+        };
+        if compact {
+            crate::scanner_folder::TEST_FORCE_COMPACTION_WIDTH.scope(16, walk).await;
+        } else {
+            walk.await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial]
+async fn late_mutation_keeps_a_compacted_revisit_without_a_linked_frontier() {
+    use super::super::checkpoint_fixture::write_checkpoint_object;
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let root = temp.path().join("disk");
+    let walk = async {
+        let mut cache = seed_flat_bucket(&root, 40).await;
+        cache.info.lifecycle = Some(keep_everything_rule());
+        let first = scan_one_restart_round(
+            &root,
+            cache,
+            ScannerCycleBudgetConfig {
+                max_objects: Some(6),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!first.finished);
+        assert!(!first.outcome.info.scan_directory_work.is_empty());
+        assert!(first.outcome.validated_scan_frontier().is_none());
+        assert_eq!(rule_evaluations("object-0000"), 1);
+        write_checkpoint_object(&root, "object-0000", &[(Some(Uuid::from_u128(1)), 11)]).await;
+        let bucket = root.join("bucket");
+        let second = BEFORE_VERIFY_CURRENT_HOOK
+            .scope(
+                std::cell::RefCell::new(Some((
+                    "bucket".to_owned(),
+                    Box::new(move || {
+                        std::fs::File::open(bucket)
+                            .expect("open fixture bucket")
+                            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                            .expect("change directory stamp at verification");
+                    }),
+                ))),
+                scan_one_restart_round(&root, first.outcome, Default::default()),
+            )
+            .await;
+        assert!(!second.finished);
+        assert_eq!(rule_evaluations("object-0000"), 1, "the pre-mutation subtotal was reused");
+        assert!(second.outcome.completed_bucket_observation().is_none());
+        assert!(second.outcome.has_validated_directory_position());
+        let third = scan_one_restart_round(&root, second.outcome, Default::default()).await;
+        let observed = third
+            .outcome
+            .completed_bucket_observation()
+            .expect("the mixed revisit completed");
+        assert_eq!((observed.entry.objects, observed.entry.size), (40, 50));
+        assert_eq!(rule_evaluations("object-0000"), 2);
+    };
+    crate::scanner_folder::TEST_FORCE_COMPACTION_WIDTH
+        .scope(16, RULE_EVALUATIONS.scope(Default::default(), walk))
+        .await;
+}
+
 /// Active rules revisit the counted prefix once when a sweep becomes mixed.
 /// Every later turn, in this process or another, continues from there.
 #[tokio::test]
