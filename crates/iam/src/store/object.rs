@@ -2295,6 +2295,157 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn modify_group_members_locks_both_directions_and_keeps_an_empty_disabled_group() {
+        use crate::store::{GroupChange::ModifyMembers, Store};
+        use crate::{manager::IamCache, sys::IamSys};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let users: Vec<_> = (0..100).map(|i| format!("delta-{i:02}")).collect();
+        let mut user = plugin_delegation_identity();
+        for name in &users {
+            user.credentials.access_key.clone_from(name);
+            store
+                .save_regular_user_revision(name, &user, None)
+                .await
+                .expect("save regular user");
+        }
+        let cache = IamCache::new(store.clone()).await.expect("create group cache");
+        let removed = cache.cache.parent_mutation_lock(&users[0]);
+        let added = cache.cache.parent_mutation_lock(&users[99]);
+        let iam = IamSys::new(cache);
+        let group = "delta-limit";
+        iam.create_group(group, users[..99].to_vec()).await.expect("seed group");
+        iam.set_group_status(group, false).await.expect("disable group");
+        let before = store.group_record(group).await.expect("read disabled group").revision;
+        let changed = iam
+            .update_group_if_revision(
+                group,
+                |revision| {
+                    assert!(removed.try_lock().is_err());
+                    assert!(added.try_lock().is_err());
+                    Some(revision) == before
+                },
+                ModifyMembers {
+                    add: users[99..].to_vec(),
+                    remove: users[..99].to_vec(),
+                },
+            )
+            .await
+            .expect("100 member changes share one revision");
+        assert_eq!(changed.members, users[99..]);
+        assert_eq!(changed.status, "disabled");
+        let after = store.group_record(group).await.expect("read committed delta");
+        assert_ne!(after.revision, before);
+        assert_eq!(after.group.members, changed.members);
+        assert_eq!(after.group.status, "disabled");
+        assert_eq!(iam.get_group_info(group).await.expect("cached delta").members, changed.members);
+        assert!(users[..99].iter().all(|name| iam.user_group_memberships(name).is_empty()));
+        assert_eq!(iam.user_group_memberships(&users[99]), [group]);
+
+        let remove_last = || ModifyMembers {
+            add: vec![],
+            remove: users[99..].to_vec(),
+        };
+        assert!(matches!(
+            iam.update_group_if_revision(group, |r| Some(r) == before, remove_last())
+                .await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        assert_eq!(store.group_record(group).await.expect("stale edit rejected").revision, after.revision);
+        assert_eq!(iam.user_group_memberships(&users[99]), [group]);
+        iam.update_group_if_revision(group, |r| Some(r) == after.revision, remove_last())
+            .await
+            .expect("one-member delta");
+        let empty = store.group_record(group).await.expect("group survives last removal");
+        assert!(empty.group.members.is_empty());
+        assert_eq!(empty.group.status, "disabled");
+        assert!(iam.user_group_memberships(&users[99]).is_empty());
+
+        let add_one = |user: &String| ModifyMembers {
+            add: vec![user.clone()],
+            remove: vec![],
+        };
+        let (left, right) = tokio::join!(
+            iam.update_group_if_revision(group, |r| Some(r) == empty.revision, add_one(&users[0])),
+            iam.update_group_if_revision(group, |r| Some(r) == empty.revision, add_one(&users[1])),
+        );
+        let (winner, loser) = match (left, right) {
+            (Ok(_), Err(Error::GroupRevisionMismatch)) => (&users[0], &users[1]),
+            (Err(Error::GroupRevisionMismatch), Ok(_)) => (&users[1], &users[0]),
+            _ => panic!("only one delta may consume the same group revision"),
+        };
+        let stored = store.group_record(group).await.expect("read winning edit");
+        assert_eq!(stored.group.members, std::slice::from_ref(winner));
+        assert_eq!(stored.group.status, "disabled");
+        assert_eq!(iam.user_group_memberships(winner), [group]);
+        assert!(iam.user_group_memberships(loser).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn modify_group_members_rejects_invalid_deltas_without_publishing_either_half() {
+        use crate::store::{GroupChange::ModifyMembers, Store};
+        use crate::{manager::IamCache, sys::IamSys};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let (old, new) = ("delta-old".to_owned(), "delta-new".to_owned());
+        let mut user = plugin_delegation_identity();
+        for name in [&old, &new] {
+            user.credentials.access_key.clone_from(name);
+            store
+                .save_regular_user_revision(name, &user, None)
+                .await
+                .expect("seed regular user");
+        }
+        user.credentials.access_key = "derived".into();
+        user.credentials.parent_user.clone_from(&old);
+        store
+            .save_regular_user_revision("derived", &user, None)
+            .await
+            .expect("seed derived identity");
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("create group cache"));
+        let group = "delta-failures";
+        iam.create_group(group, vec![old.clone()]).await.expect("seed group");
+        let revision = store.group_record(group).await.expect("read group").revision;
+        for (add, remove) in [
+            (vec![], vec![]),
+            (vec![new.clone(); 2], vec![]),
+            (vec![], vec![old.clone(); 2]),
+            (vec![new.clone()], vec![new.clone()]),
+            ((0..100).map(|i| format!("user-{i}")).collect(), vec![old.clone()]),
+        ] {
+            assert!(matches!(
+                iam.update_group_if_revision(
+                    group,
+                    |_| panic!("invalid delta reached revision check"),
+                    ModifyMembers { add, remove }
+                )
+                .await,
+                Err(Error::InvalidArgument)
+            ));
+        }
+        for invalid in ["missing", "../invalid", "derived"] {
+            for (add, remove) in [
+                (vec![new.clone(), invalid.into()], vec![old.clone()]),
+                (vec![new.clone()], vec![old.clone(), invalid.into()]),
+            ] {
+                assert!(matches!(
+                    iam.update_group_if_revision(group, |r| Some(r) == revision, ModifyMembers { add, remove })
+                        .await,
+                    Err(Error::NoSuchUser(_) | Error::InvalidArgument | Error::IAMActionNotAllowed)
+                ));
+            }
+        }
+        let stored = store.group_record(group).await.expect("group still present");
+        assert_eq!(stored.revision, revision);
+        assert_eq!(stored.group.members, std::slice::from_ref(&old));
+        assert_eq!(iam.get_group_info(group).await.expect("unchanged cache").members, stored.group.members);
+        assert_eq!(iam.user_group_memberships(&old), [group]);
+        assert!(iam.user_group_memberships(&new).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn group_revision_serializes_with_legacy_writes_and_direct_rewrites() {
         use crate::store::{GroupChange, GroupInfo, Store};
         use crate::{manager::IamCache, sys::IamSys};

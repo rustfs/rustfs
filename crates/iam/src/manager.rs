@@ -2143,11 +2143,15 @@ where
         }
     }
 
-    async fn lock_group_members(&self, members: &mut Vec<String>) -> Vec<OwnedMutexGuard<MutationLockState>> {
-        // Deletion reads the membership index while holding the parent lock, then edits groups.
-        // Lock unique parents in the same name order as delegated issuance and keep them through publication.
+    fn unique_group_members(members: &mut Vec<String>) -> BTreeSet<String> {
         let mut parents = BTreeSet::new();
         members.retain(|member| parents.insert(member.clone()));
+        parents
+    }
+
+    async fn lock_group_parents(&self, parents: BTreeSet<String>) -> Vec<OwnedMutexGuard<MutationLockState>> {
+        // Deletion reads the membership index while holding the parent lock, then edits groups.
+        // Lock unique parents in the same name order as delegated issuance and keep them through publication.
         let mut parent_guards = Vec::with_capacity(parents.len());
         for parent in parents {
             parent_guards.push(self.cache.parent_mutation_lock(&parent).lock_owned().await);
@@ -2169,7 +2173,7 @@ where
     }
 
     pub(crate) async fn create_group(&self, group: &str, mut members: Vec<String>) -> Result<GroupInfo> {
-        let _parents = self.lock_group_members(&mut members).await;
+        let _parents = self.lock_group_parents(Self::unique_group_members(&mut members)).await;
         let (edit, current) = self.api.begin_group_edit(group).await?;
         if current.is_some() {
             return Err(Error::GroupAlreadyExists);
@@ -2184,15 +2188,27 @@ where
         matches: impl FnOnce([u8; 16]) -> bool + Send,
         mut change: GroupChange,
     ) -> Result<GroupInfo> {
-        let _parents = match &mut change {
+        let parents = match &mut change {
             GroupChange::AddMembers(members) | GroupChange::RemoveMembers(members) => {
                 if members.is_empty() {
                     return Err(Error::InvalidArgument);
                 }
-                self.lock_group_members(members).await
+                Self::unique_group_members(members)
             }
-            GroupChange::SetEnabled(_) => Vec::new(),
+            GroupChange::ModifyMembers { add, remove } => {
+                let count = add.len().checked_add(remove.len()).ok_or(Error::InvalidArgument)?;
+                if !(1..=100).contains(&count) {
+                    return Err(Error::InvalidArgument);
+                }
+                let parents: BTreeSet<_> = add.iter().chain(remove.iter()).cloned().collect();
+                if parents.len() != count {
+                    return Err(Error::InvalidArgument);
+                }
+                parents
+            }
+            GroupChange::SetEnabled(_) => BTreeSet::new(),
         };
+        let _parents = self.lock_group_parents(parents).await;
         let (edit, record) = self.api.begin_group_update(group).await?;
         let revision = record.revision.ok_or(Error::GroupRevisionUnavailable)?;
         if !matches(revision) {
@@ -2201,22 +2217,29 @@ where
 
         let mut current = record.group;
         match change {
-            GroupChange::AddMembers(members) => {
-                self.validate_group_members(&members).await?;
-                let existing: HashSet<_> = current.members.iter().cloned().collect();
-                current.members.extend(members.into_iter().filter(|m| !existing.contains(m)));
-            }
-            GroupChange::RemoveMembers(members) => {
-                self.validate_group_members(&members).await?;
-                let removed: HashSet<_> = members.into_iter().collect();
-                current.members.retain(|m| !removed.contains(m));
-            }
+            GroupChange::AddMembers(members) => self.modify_group_members(&mut current, members, Vec::new()).await?,
+            GroupChange::RemoveMembers(members) => self.modify_group_members(&mut current, Vec::new(), members).await?,
+            GroupChange::ModifyMembers { add, remove } => self.modify_group_members(&mut current, add, remove).await?,
             GroupChange::SetEnabled(enable) => {
                 current.status = if enable { STATUS_ENABLED } else { STATUS_DISABLED }.to_owned();
             }
         }
         current.update_at = Some(OffsetDateTime::now_utc());
         self.save_group_and_publish(group, &*edit, current).await
+    }
+
+    async fn modify_group_members(&self, group: &mut GroupInfo, add: Vec<String>, remove: Vec<String>) -> Result<()> {
+        self.validate_group_members(&add).await?;
+        self.validate_group_members(&remove).await?;
+        if !remove.is_empty() {
+            let removed: HashSet<_> = remove.into_iter().collect();
+            group.members.retain(|member| !removed.contains(member));
+        }
+        if !add.is_empty() {
+            let existing: HashSet<_> = group.members.iter().cloned().collect();
+            group.members.extend(add.into_iter().filter(|m| !existing.contains(m)));
+        }
+        Ok(())
     }
 
     pub async fn add_users_to_group(&self, group: &str, members: Vec<String>) -> Result<OffsetDateTime> {

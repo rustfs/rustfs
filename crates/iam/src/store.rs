@@ -33,6 +33,11 @@ pub trait GroupEdit: Send + Sync {
 pub enum GroupChange {
     AddMembers(Vec<String>),
     RemoveMembers(Vec<String>),
+    /// Apply one batch item atomically. Its two lists must contain 1–100 distinct users in total.
+    ModifyMembers {
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
     SetEnabled(bool),
 }
 
