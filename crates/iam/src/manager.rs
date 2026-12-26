@@ -1639,12 +1639,11 @@ where
             let mut policies = Vec::new();
             if let Some(p) = policies_cache.get(k) {
                 policies.push(p.policies.clone());
-
-                if let Some(groups) = group_members.get(k) {
-                    for group in groups {
-                        if let Some(p) = group_policy_cache.get(group) {
-                            policies.push(p.policies.clone());
-                        }
+            }
+            if let Some(groups) = group_members.get(k) {
+                for group in groups {
+                    if let Some(p) = group_policy_cache.get(group) {
+                        policies.push(p.policies.clone());
                     }
                 }
             }
