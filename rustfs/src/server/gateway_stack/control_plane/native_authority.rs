@@ -94,6 +94,7 @@ pub(super) async fn authorize(
             | ops::get_v5_kms_config::NAME
             | ops::get_v5_kms_rekey_status::NAME
             | ops::get_v5_kms_status::NAME
+            | ops::get_v5_legacy_replica_metadata::NAME
             | ops::get_v5_module_switches::NAME
             | ops::get_v5_notification_targets::NAME
             | ops::get_v5_object_data_cache::NAME
@@ -107,8 +108,12 @@ pub(super) async fn authorize(
             | ops::get_v5_pools_by_pool::NAME
             | ops::get_v5_profiling_status::NAME
             | ops::get_v5_rebalance::NAME
+            | ops::get_v5_recovery_records::NAME
+            | ops::get_v5_recovery_records_by_record::NAME
             | ops::get_v5_release_info::NAME
             | ops::get_v5_replacement_recovery::NAME
+            | ops::get_v5_replication_failures::NAME
+            | ops::get_v5_replication_metrics::NAME
             | ops::get_v5_runtime_capabilities::NAME
             | ops::get_v5_scanner::NAME
             | ops::get_v5_service_accounts::NAME
@@ -122,10 +127,16 @@ pub(super) async fn authorize(
             | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
             | ops::get_v5_temporary_accounts_by_temporary_account::NAME
+            | ops::get_v5_tier_stats::NAME
             | ops::get_v5_tiers::NAME
             | ops::get_v5_tiers_by_tier_deletion_check::NAME
+            | ops::get_v5_tiers_by_tier_latest_mutation::NAME
+            | ops::get_v5_tiers_by_tier_mutations_by_mutation::NAME
             | ops::get_v5_tls_certificate::NAME
             | ops::get_v5_tls_diagnostics::NAME
+            | ops::get_v5_transition_jobs_by_job::NAME
+            | ops::get_v5_transition_state::NAME
+            | ops::get_v5_transition_transactions_by_transaction::NAME
             | ops::get_v5_uploads_by_upload::NAME
             | ops::get_v5_usage_recovery_intents_by_intent::NAME
             | ops::get_v5_users::NAME
@@ -145,6 +156,10 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_backfill_start::NAME
             | ops::post_v5_buckets_by_bucket_durability_reset::NAME
             | ops::post_v5_buckets_by_bucket_etag_config_reset::NAME
+            | ops::post_v5_buckets_by_bucket_integrity_jobs::NAME
+            | ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_cancel::NAME
+            | ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_pause::NAME
+            | ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::NAME
             | ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_save_rule::NAME
@@ -155,10 +170,13 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
             | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
             | ops::post_v5_buckets_by_bucket_objects_modify_tags::NAME
+            | ops::post_v5_buckets_by_bucket_quota_check::NAME
             | ops::post_v5_buckets_by_bucket_quota_clear::NAME
+            | ops::post_v5_buckets_by_bucket_recover::NAME
             | ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_replication_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
+            | ops::post_v5_buckets_migrate_quota_protocol::NAME
             | ops::post_v5_buckets_provision::NAME
             | ops::post_v5_groups::NAME
             | ops::post_v5_groups_batch_modify_members::NAME
@@ -170,6 +188,8 @@ pub(super) async fn authorize(
             | ops::post_v5_object_transfers::NAME
             | ops::post_v5_object_zip_downloads::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
+            | ops::post_v5_site_replication_test_network::NAME
+            | ops::post_v5_tiers_by_tier_verify::NAME
             | ops::post_v5_uploads::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
@@ -371,6 +391,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_kms_config::NAME => Some((ops::get_v5_kms_config::AUTH, None)),
         ops::get_v5_kms_rekey_status::NAME => Some((ops::get_v5_kms_rekey_status::AUTH, None)),
         ops::get_v5_kms_status::NAME => Some((ops::get_v5_kms_status::AUTH, None)),
+        ops::get_v5_legacy_replica_metadata::NAME => {
+            Some((ops::get_v5_legacy_replica_metadata::AUTH, Some(AdminAction::ReplicationDiff)))
+        }
         ops::get_v5_module_switches::NAME => Some((ops::get_v5_module_switches::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_notification_targets::NAME => {
             Some((ops::get_v5_notification_targets::AUTH, Some(AdminAction::GetBucketTargetAction)))
@@ -390,9 +413,19 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_pools_by_pool::NAME => Some((ops::get_v5_pools_by_pool::AUTH, None)),
         ops::get_v5_profiling_status::NAME => Some((ops::get_v5_profiling_status::AUTH, Some(AdminAction::ProfilingAdminAction))),
         ops::get_v5_rebalance::NAME => Some((ops::get_v5_rebalance::AUTH, Some(AdminAction::RebalanceAdminAction))),
+        ops::get_v5_recovery_records::NAME => Some((ops::get_v5_recovery_records::AUTH, Some(AdminAction::ListTierAction))),
+        ops::get_v5_recovery_records_by_record::NAME => {
+            Some((ops::get_v5_recovery_records_by_record::AUTH, Some(AdminAction::ListTierAction)))
+        }
         ops::get_v5_release_info::NAME => Some((ops::get_v5_release_info::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_replacement_recovery::NAME => {
             Some((ops::get_v5_replacement_recovery::AUTH, Some(AdminAction::HealAdminAction)))
+        }
+        ops::get_v5_replication_failures::NAME => {
+            Some((ops::get_v5_replication_failures::AUTH, Some(AdminAction::ReplicationDiff)))
+        }
+        ops::get_v5_replication_metrics::NAME => {
+            Some((ops::get_v5_replication_metrics::AUTH, Some(AdminAction::GetReplicationMetricsAction)))
         }
         ops::get_v5_runtime_capabilities::NAME => {
             Some((ops::get_v5_runtime_capabilities::AUTH, Some(AdminAction::ServerInfoAdminAction)))
@@ -430,14 +463,29 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             ops::get_v5_temporary_accounts_by_temporary_account::AUTH,
             Some(AdminAction::ListTemporaryAccountsAdminAction),
         )),
+        ops::get_v5_tier_stats::NAME => Some((ops::get_v5_tier_stats::AUTH, Some(AdminAction::ListTierAction))),
         ops::get_v5_tiers::NAME => Some((ops::get_v5_tiers::AUTH, Some(AdminAction::ListTierAction))),
         ops::get_v5_tiers_by_tier_deletion_check::NAME => {
             Some((ops::get_v5_tiers_by_tier_deletion_check::AUTH, Some(AdminAction::ListTierAction)))
+        }
+        ops::get_v5_tiers_by_tier_latest_mutation::NAME => {
+            Some((ops::get_v5_tiers_by_tier_latest_mutation::AUTH, Some(AdminAction::ListTierAction)))
+        }
+        ops::get_v5_tiers_by_tier_mutations_by_mutation::NAME => {
+            Some((ops::get_v5_tiers_by_tier_mutations_by_mutation::AUTH, Some(AdminAction::ListTierAction)))
         }
         ops::get_v5_tls_certificate::NAME => {
             Some((ops::get_v5_tls_certificate::AUTH, Some(AdminAction::TLSCertificateStatusAdminAction)))
         }
         ops::get_v5_tls_diagnostics::NAME => Some((ops::get_v5_tls_diagnostics::AUTH, Some(AdminAction::ProfilingAdminAction))),
+        ops::get_v5_transition_jobs_by_job::NAME => {
+            Some((ops::get_v5_transition_jobs_by_job::AUTH, Some(AdminAction::SetTierAction)))
+        }
+        ops::get_v5_transition_state::NAME => Some((ops::get_v5_transition_state::AUTH, Some(AdminAction::ListTierAction))),
+        ops::get_v5_transition_transactions_by_transaction::NAME => Some((
+            ops::get_v5_transition_transactions_by_transaction::AUTH,
+            Some(AdminAction::ListTierAction),
+        )),
         ops::get_v5_uploads_by_upload::NAME => Some((ops::get_v5_uploads_by_upload::AUTH, Some(AdminAction::ImportIAMAction))),
         ops::get_v5_usage_recovery_intents_by_intent::NAME => Some((
             ops::get_v5_usage_recovery_intents_by_intent::AUTH,
@@ -450,6 +498,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
         ops::post_v5_bucket_setups_by_setup_resume::NAME => Some((ops::post_v5_bucket_setups_by_setup_resume::AUTH, None)),
+        ops::post_v5_buckets_migrate_quota_protocol::NAME => Some((
+            ops::post_v5_buckets_migrate_quota_protocol::AUTH,
+            Some(AdminAction::SetBucketQuotaAdminAction),
+        )),
         ops::post_v5_buckets_provision::NAME => Some((ops::post_v5_buckets_provision::AUTH, None)),
         ops::post_v5_groups::NAME => Some((ops::post_v5_groups::AUTH, Some(AdminAction::AddUserToGroupAdminAction))),
         ops::post_v5_groups_batch_modify_members::NAME => Some((ops::post_v5_groups_batch_modify_members::AUTH, None)),
@@ -471,6 +523,13 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_object_transfers::NAME => Some((ops::post_v5_object_transfers::AUTH, None)),
         ops::post_v5_object_zip_downloads::NAME => Some((ops::post_v5_object_zip_downloads::AUTH, None)),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
+        ops::post_v5_site_replication_test_network::NAME => Some((
+            ops::post_v5_site_replication_test_network::AUTH,
+            Some(AdminAction::SiteReplicationOperationAction),
+        )),
+        ops::post_v5_tiers_by_tier_verify::NAME => {
+            Some((ops::post_v5_tiers_by_tier_verify::AUTH, Some(AdminAction::ListTierAction)))
+        }
         ops::post_v5_uploads::NAME => Some((ops::post_v5_uploads::AUTH, Some(AdminAction::ImportIAMAction))),
         ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME => Some((
             ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::AUTH,
@@ -544,6 +603,16 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_buckets_by_bucket_backfill_start::NAME => Some(ops::post_v5_buckets_by_bucket_backfill_start::AUTH),
         ops::post_v5_buckets_by_bucket_durability_reset::NAME => Some(ops::post_v5_buckets_by_bucket_durability_reset::AUTH),
         ops::post_v5_buckets_by_bucket_etag_config_reset::NAME => Some(ops::post_v5_buckets_by_bucket_etag_config_reset::AUTH),
+        ops::post_v5_buckets_by_bucket_integrity_jobs::NAME => Some(ops::post_v5_buckets_by_bucket_integrity_jobs::AUTH),
+        ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_cancel::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_cancel::AUTH)
+        }
+        ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_pause::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_pause::AUTH)
+        }
+        ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::AUTH)
+        }
         ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME => {
             Some(ops::post_v5_buckets_by_bucket_kv_entries_verify_read::AUTH)
         }
@@ -568,7 +637,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_buckets_by_bucket_objects_modify_tags::NAME => {
             Some(ops::post_v5_buckets_by_bucket_objects_modify_tags::AUTH)
         }
+        ops::post_v5_buckets_by_bucket_quota_check::NAME => Some(ops::post_v5_buckets_by_bucket_quota_check::AUTH),
         ops::post_v5_buckets_by_bucket_quota_clear::NAME => Some(ops::post_v5_buckets_by_bucket_quota_clear::AUTH),
+        ops::post_v5_buckets_by_bucket_recover::NAME => Some(ops::post_v5_buckets_by_bucket_recover::AUTH),
         ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME => {
             Some(ops::post_v5_buckets_by_bucket_replication_remove_rule::AUTH)
         }
@@ -1033,6 +1104,27 @@ mod tests {
                 ops::get_v5_buckets_by_bucket_integrity_jobs_by_job::NAME,
                 ops::get_v5_buckets_by_bucket_integrity_jobs_by_job::AUTH,
             ),
+            (
+                ops::post_v5_buckets_by_bucket_integrity_jobs::NAME,
+                ops::post_v5_buckets_by_bucket_integrity_jobs::AUTH,
+            ),
+            (
+                ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_cancel::NAME,
+                ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_cancel::AUTH,
+            ),
+            (
+                ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_pause::NAME,
+                ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_pause::AUTH,
+            ),
+            (
+                ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::NAME,
+                ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::AUTH,
+            ),
+            (
+                ops::post_v5_buckets_by_bucket_quota_check::NAME,
+                ops::post_v5_buckets_by_bucket_quota_check::AUTH,
+            ),
+            (ops::post_v5_buckets_by_bucket_recover::NAME, ops::post_v5_buckets_by_bucket_recover::AUTH),
             (ops::get_v5_buckets_by_bucket_usage::NAME, ops::get_v5_buckets_by_bucket_usage::AUTH),
             (
                 ops::patch_v5_buckets_by_bucket_durability::NAME,
@@ -1322,6 +1414,76 @@ mod tests {
             (health::NAME, health::AUTH, Some(AdminAction::HealthInfoAdminAction)),
             (snapshot::NAME, snapshot::AUTH, None),
             (usage::NAME, usage::AUTH, None),
+            (
+                ops::get_v5_legacy_replica_metadata::NAME,
+                ops::get_v5_legacy_replica_metadata::AUTH,
+                Some(AdminAction::ReplicationDiff),
+            ),
+            (
+                ops::get_v5_recovery_records::NAME,
+                ops::get_v5_recovery_records::AUTH,
+                Some(AdminAction::ListTierAction),
+            ),
+            (
+                ops::get_v5_recovery_records_by_record::NAME,
+                ops::get_v5_recovery_records_by_record::AUTH,
+                Some(AdminAction::ListTierAction),
+            ),
+            (
+                ops::get_v5_replication_failures::NAME,
+                ops::get_v5_replication_failures::AUTH,
+                Some(AdminAction::ReplicationDiff),
+            ),
+            (
+                ops::get_v5_replication_metrics::NAME,
+                ops::get_v5_replication_metrics::AUTH,
+                Some(AdminAction::GetReplicationMetricsAction),
+            ),
+            (
+                ops::get_v5_tier_stats::NAME,
+                ops::get_v5_tier_stats::AUTH,
+                Some(AdminAction::ListTierAction),
+            ),
+            (
+                ops::get_v5_tiers_by_tier_latest_mutation::NAME,
+                ops::get_v5_tiers_by_tier_latest_mutation::AUTH,
+                Some(AdminAction::ListTierAction),
+            ),
+            (
+                ops::get_v5_tiers_by_tier_mutations_by_mutation::NAME,
+                ops::get_v5_tiers_by_tier_mutations_by_mutation::AUTH,
+                Some(AdminAction::ListTierAction),
+            ),
+            (
+                ops::get_v5_transition_jobs_by_job::NAME,
+                ops::get_v5_transition_jobs_by_job::AUTH,
+                Some(AdminAction::SetTierAction),
+            ),
+            (
+                ops::get_v5_transition_state::NAME,
+                ops::get_v5_transition_state::AUTH,
+                Some(AdminAction::ListTierAction),
+            ),
+            (
+                ops::get_v5_transition_transactions_by_transaction::NAME,
+                ops::get_v5_transition_transactions_by_transaction::AUTH,
+                Some(AdminAction::ListTierAction),
+            ),
+            (
+                ops::post_v5_buckets_migrate_quota_protocol::NAME,
+                ops::post_v5_buckets_migrate_quota_protocol::AUTH,
+                Some(AdminAction::SetBucketQuotaAdminAction),
+            ),
+            (
+                ops::post_v5_site_replication_test_network::NAME,
+                ops::post_v5_site_replication_test_network::AUTH,
+                Some(AdminAction::SiteReplicationOperationAction),
+            ),
+            (
+                ops::post_v5_tiers_by_tier_verify::NAME,
+                ops::post_v5_tiers_by_tier_verify::AUTH,
+                Some(AdminAction::ListTierAction),
+            ),
             (operations::NAME, operations::AUTH, None),
             (operation::NAME, operation::AUTH, None),
             (operation_results::NAME, operation_results::AUTH, None),
