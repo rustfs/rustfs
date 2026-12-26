@@ -722,7 +722,17 @@ pub enum AdminAction {
 }
 
 impl AdminAction {
-    pub(crate) fn is_resource_scoped(&self) -> bool {
+    pub(crate) fn is_resource_scoped(&self, bucket: &str) -> bool {
+        // Legacy metadata endpoints authorize once without a bucket. Requests
+        // selecting an actual bucket must honor Resource and NotResource.
+        if matches!(
+            self,
+            AdminAction::ImportBucketMetadataAction
+                | AdminAction::ExportBucketMetadataAction
+                | AdminAction::RecoverOrphanedBucketAction
+        ) {
+            return !bucket.is_empty();
+        }
         self.is_table_resource_scoped()
             || matches!(
                 self,

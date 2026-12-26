@@ -2477,6 +2477,54 @@ mod test {
     }
 
     #[tokio::test]
+    async fn bucket_metadata_actions_match_selected_buckets_and_preserve_legacy_unscoped_calls() -> Result<()> {
+        use crate::policy::action::{Action, AdminAction};
+
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let groups = None;
+        for action in [
+            AdminAction::ImportBucketMetadataAction,
+            AdminAction::ExportBucketMetadataAction,
+            AdminAction::RecoverOrphanedBucketAction,
+        ] {
+            let action_name = <&str>::from(action);
+            let parse = |statements: serde_json::Value| {
+                Policy::parse_config(
+                    serde_json::json!({"Version":"2012-10-17","Statement": statements})
+                        .to_string()
+                        .as_bytes(),
+                )
+            };
+            let scoped = parse(serde_json::json!([{
+                "Effect":"Allow","Action":[action_name],"Resource":["arn:aws:s3:::allowed-bucket"]
+            }]))?;
+            let global = parse(serde_json::json!([{"Effect":"Allow","Action":[action_name]}]))?;
+            let denied = parse(serde_json::json!([
+                {"Effect":"Allow","Action":[action_name],"Resource":["*"]},
+                {"Effect":"Deny","Action":[action_name],"Resource":["arn:aws:s3:::other-bucket"]}
+            ]))?;
+            for bucket in ["allowed-bucket", "other-bucket", ""] {
+                let args = Args {
+                    account: "testuser",
+                    groups: &groups,
+                    action: Action::AdminAction(action),
+                    bucket,
+                    conditions: &conditions,
+                    is_owner: false,
+                    object: "",
+                    claims: &claims,
+                    deny_only: false,
+                };
+                assert!(global.is_allowed(&args).await);
+                assert_eq!(scoped.is_allowed(&args).await, bucket != "other-bucket", "{action_name} allow {bucket}");
+                assert_eq!(denied.is_allowed(&args).await, bucket == "allowed-bucket", "{action_name} deny {bucket}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_bucket_and_object_scoped_admin_actions_enforce_resource_bounds() -> Result<()> {
         use crate::policy::action::{Action, AdminAction};
 
