@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Swift container listing query values containing '=' must be honored.
+//! Swift container listings honor '=' in query values, paginate past the storage page size,
+//! enforce the listing limit, emit delimiter subdirectories, and resume after literal markers.
 
 #![cfg(feature = "swift")]
 
@@ -84,9 +85,12 @@ async fn send_swift(
     (status, body)
 }
 
+fn listed_json(body: &[u8]) -> Vec<serde_json::Value> {
+    serde_json::from_slice(body).expect("parse listing JSON")
+}
+
 fn listed_names(body: &[u8]) -> BTreeSet<String> {
-    serde_json::from_slice::<Vec<serde_json::Value>>(body)
-        .expect("parse listing JSON")
+    listed_json(body)
         .into_iter()
         .map(|value| value["name"].as_str().expect("object name").to_string())
         .collect()
@@ -146,6 +150,78 @@ fn container_listing_honors_query_values_containing_equals() {
             listed_names(&body),
             BTreeSet::from(["a=b/c.txt".to_string()]),
             "marker and end_marker values containing '=' filter correctly"
+        );
+
+        // A listing larger than the storage page size follows continuation tokens.
+        let pages_container = "listing-pages";
+        let pages_bucket = ContainerMapper::default().swift_to_s3_bucket(pages_container, project_id);
+        env.make_bucket(&pages_bucket, false).await;
+        for index in 0..1005 {
+            env.put_object_bytes(&pages_bucket, &format!("leaf-{index:04}"), vec![b'x'])
+                .await;
+        }
+        let pages_path = format!("/v1/{account}/{pages_container}");
+        let (status, body) = send_swift(Method::GET, &pages_path, &[], &[], creds.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed_names(&body).len(), 1005, "listing crosses the 1000-key storage page");
+        let (status, body) = send_swift(Method::GET, &format!("{pages_path}?limit=1001"), &[], &[], creds.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed_names(&body).len(), 1001, "limit is honored across storage pages");
+        for limit in ["10001", "2147483647"] {
+            let (status, _) = send_swift(Method::GET, &format!("{pages_path}?limit={limit}"), &[], &[], creds.clone()).await;
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED, "limit {limit} exceeds the Swift listing ceiling");
+        }
+
+        // Delimiter listings return subdirectories and count them toward the limit.
+        let dirs_container = "listing-dirs";
+        let dirs_bucket = ContainerMapper::default().swift_to_s3_bucket(dirs_container, project_id);
+        env.make_bucket(&dirs_bucket, false).await;
+        for dir in ["alpha", "beta", "gamma"] {
+            for leaf in 0..3 {
+                env.put_object_bytes(&dirs_bucket, &format!("{dir}/leaf-{leaf}"), vec![b'x'])
+                    .await;
+            }
+        }
+        env.put_object_bytes(&dirs_bucket, "root.txt", vec![b'x']).await;
+        let dirs_path = format!("/v1/{account}/{dirs_container}");
+        let (status, body) = send_swift(Method::GET, &format!("{dirs_path}?delimiter=/&limit=2"), &[], &[], creds.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed_json(&body),
+            vec![json!({"subdir": "alpha/"}), json!({"subdir": "beta/"})],
+            "prefix-only pages return subdirectories and count toward the limit"
+        );
+        let next = urlencoding::encode("beta/");
+        let (status, body) = send_swift(
+            Method::GET,
+            &format!("{dirs_path}?delimiter=/&limit=2&marker={next}"),
+            &[],
+            &[],
+            creds.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = listed_json(&body);
+        assert_eq!(entries.len(), 2, "second page continues after the subdir marker");
+        assert_eq!(entries[0], json!({"subdir": "gamma/"}));
+        assert_eq!(entries[1]["name"], "root.txt");
+
+        // A literal marker that looks like a legacy listing cursor resumes after that exact key.
+        let marker_container = "listing-marker";
+        let marker_bucket = ContainerMapper::default().swift_to_s3_bucket(marker_container, project_id);
+        env.make_bucket(&marker_bucket, false).await;
+        let cursor_like_key = "a[rustfs_cache:v2,id:literal]";
+        for key in [cursor_like_key, "b.txt", "c.txt"] {
+            env.put_object_bytes(&marker_bucket, key, vec![b'x']).await;
+        }
+        let marker_path = format!("/v1/{account}/{marker_container}");
+        let marker = urlencoding::encode(cursor_like_key);
+        let (status, body) = send_swift(Method::GET, &format!("{marker_path}?marker={marker}"), &[], &[], creds.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed_names(&body),
+            BTreeSet::from(["b.txt".to_string(), "c.txt".to_string()]),
+            "a cursor-shaped literal marker resumes after that exact key"
         );
     }));
     runtime.block_on(handle).expect("listing query integration task panicked");

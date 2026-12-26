@@ -21,7 +21,7 @@ use super::metadata_update::{CONTAINER_META_TAG_PREFIX, MetadataUpdate};
 use super::storage_api::container::{
     BucketInfo, BucketOperations, BucketOptions, DeleteBucketOptions, ListOperations as _, MakeBucketOptions,
 };
-use super::types::Container;
+use super::types::{Container, ContainerListingEntry};
 use super::{SwiftError, SwiftResult};
 use super::{get_swift_bucket_metadata, get_swift_bucket_usage, resolve_swift_object_store_handle, update_swift_bucket_tagging};
 use rustfs_credentials::Credentials;
@@ -584,14 +584,15 @@ pub async fn delete_container(account: &str, container: &str, credentials: &Cred
 /// * `account` - Swift account identifier (AUTH_{project_id})
 /// * `container` - Container name
 /// * `credentials` - Keystone credentials from middleware
-/// * `limit` - Maximum number of objects to return (default 10000)
-/// * `marker` - Pagination marker (start after this object name)
+/// * `limit` - Maximum number of entries to return (default and ceiling 10000; above it returns 412)
+/// * `marker` - Pagination marker (start after this entry name)
 /// * `prefix` - Filter objects by prefix
 /// * `delimiter` - Delimiter for hierarchical listings (usually "/")
 ///
 /// # Returns
 ///
-/// A vector of Object structs containing object metadata
+/// A vector of Object structs containing object metadata; delimiter-folded
+/// subdirectories are omitted.
 ///
 /// # Errors
 ///
@@ -608,6 +609,29 @@ pub async fn list_objects(
     prefix: Option<String>,
     delimiter: Option<String>,
 ) -> SwiftResult<Vec<super::types::Object>> {
+    Ok(list_container_entries(account, container, credentials, limit, marker, prefix, delimiter)
+        .await?
+        .into_iter()
+        .filter_map(|entry| match entry {
+            ContainerListingEntry::Object(object) => Some(object),
+            ContainerListingEntry::Subdir { .. } => None,
+        })
+        .collect())
+}
+
+/// List objects and delimiter-folded subdirectories in a container.
+///
+/// The `limit` counts objects and subdirectories together. Page one resumes after the literal
+/// `marker` via `start_after`; later pages follow the storage continuation token.
+pub(crate) async fn list_container_entries(
+    account: &str,
+    container: &str,
+    credentials: &Credentials,
+    limit: Option<i32>,
+    marker: Option<String>,
+    prefix: Option<String>,
+    delimiter: Option<String>,
+) -> SwiftResult<Vec<ContainerListingEntry>> {
     use super::types::Object;
 
     // Validate account access and extract project_id
@@ -632,13 +656,22 @@ pub async fn list_objects(
     })?;
 
     // Prepare list parameters
-    let max_keys = usize::try_from(limit.unwrap_or(10_000).max(0)).unwrap_or(usize::MAX);
+    let max_keys = match limit {
+        Some(limit) => {
+            let requested = usize::try_from(limit.max(0)).unwrap_or(0);
+            if requested > SWIFT_LIST_MAX_LIMIT {
+                return Err(SwiftError::PreconditionFailed(format!("Maximum limit is {SWIFT_LIST_MAX_LIMIT}")));
+            }
+            requested
+        }
+        None => SWIFT_LIST_MAX_LIMIT,
+    };
     let prefix_str = prefix.unwrap_or_default();
     let delimiter_opt = delimiter.filter(|d| !d.is_empty());
 
-    // List objects from storage, following continuation tokens until the
+    // List entries from storage, following continuation tokens until the
     // requested limit or the end of the listing.
-    let object_infos = collect_paged_objects(marker, max_keys, |continuation_token, page_max_keys| {
+    collect_paged_entries(marker, max_keys, |continuation_token, start_after, page_max_keys| {
         let store = std::sync::Arc::clone(&store);
         let bucket = bucket.clone();
         let prefix_str = prefix_str.clone();
@@ -652,71 +685,92 @@ pub async fn list_objects(
                     delimiter_opt,
                     page_max_keys,
                     false, // fetch_owner
-                    None,  // start_after
+                    start_after,
                     false, // include_deleted
                 )
                 .await
                 .map_err(|e| sanitize_storage_error("Object listing", e))?;
-            Ok((infos.objects, infos.is_truncated, infos.next_continuation_token))
+            let mut page: Vec<ContainerListingEntry> = infos
+                .objects
+                .into_iter()
+                .filter_map(|obj_info| {
+                    // Skip empty names
+                    if obj_info.name.is_empty() {
+                        return None;
+                    }
+
+                    // Format last_modified as ISO 8601
+                    let last_modified = if let Some(mod_time) = obj_info.mod_time {
+                        mod_time
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+
+                    let bytes = obj_info.get_actual_size().unwrap_or(obj_info.size).max(0) as u64;
+                    Some(ContainerListingEntry::Object(Object {
+                        name: obj_info.name,
+                        hash: obj_info.etag.unwrap_or_default(),
+                        bytes,
+                        content_type: obj_info
+                            .content_type
+                            .unwrap_or_else(|| "application/octet-stream".to_string()),
+                        last_modified,
+                    }))
+                })
+                .chain(
+                    infos
+                        .prefixes
+                        .into_iter()
+                        .map(|subdir| ContainerListingEntry::Subdir { subdir }),
+                )
+                .collect();
+            page.sort_by(|left, right| left.name().cmp(right.name()));
+            Ok((page, infos.is_truncated, infos.next_continuation_token))
         }
     })
-    .await?;
-
-    // Convert ObjectInfo to Swift Object format
-    let mut swift_objects = Vec::new();
-    for obj_info in object_infos {
-        // Skip empty names
-        if obj_info.name.is_empty() {
-            continue;
-        }
-
-        // Format last_modified as ISO 8601
-        let last_modified = if let Some(mod_time) = obj_info.mod_time {
-            mod_time
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        let bytes = obj_info.get_actual_size().unwrap_or(obj_info.size).max(0) as u64;
-        swift_objects.push(Object {
-            name: obj_info.name,
-            hash: obj_info.etag.unwrap_or_default(),
-            bytes,
-            content_type: obj_info
-                .content_type
-                .unwrap_or_else(|| "application/octet-stream".to_string()),
-            last_modified,
-        });
-    }
-
-    Ok(swift_objects)
+    .await
 }
 
+/// OpenStack Swift's default container listing limit and ceiling (`max_listing_limit`).
+const SWIFT_LIST_MAX_LIMIT: usize = 10_000;
 const SWIFT_LIST_PAGE_MAX_KEYS: usize = 1000;
+/// Consecutive truncated pages that add no new entry before the listing fails closed.
+const SWIFT_LIST_MAX_EMPTY_PAGES: usize = 16;
 
-async fn collect_paged_objects<T, F, Fut>(
-    initial_token: Option<String>,
+async fn collect_paged_entries<F, Fut>(
+    initial_marker: Option<String>,
     max_keys: usize,
     mut fetch_page: F,
-) -> SwiftResult<Vec<T>>
+) -> SwiftResult<Vec<ContainerListingEntry>>
 where
-    F: FnMut(Option<String>, i32) -> Fut,
-    Fut: std::future::Future<Output = SwiftResult<(Vec<T>, bool, Option<String>)>>,
+    F: FnMut(Option<String>, Option<String>, i32) -> Fut,
+    Fut: std::future::Future<Output = SwiftResult<(Vec<ContainerListingEntry>, bool, Option<String>)>>,
 {
     let mut collected = Vec::new();
-    let mut token = initial_token.filter(|token| !token.is_empty());
+    let mut token: Option<String> = None;
+    let mut start_after = initial_marker.filter(|marker| !marker.is_empty());
     let mut seen_tokens = std::collections::HashSet::new();
-    if let Some(initial) = token.clone() {
-        seen_tokens.insert(initial);
-    }
+    let mut seen_subdirs = std::collections::HashSet::new();
+    let mut empty_pages = 0usize;
     while collected.len() < max_keys {
         let remaining = max_keys - collected.len();
         let page_max_keys = i32::try_from(remaining.min(SWIFT_LIST_PAGE_MAX_KEYS)).unwrap_or(i32::MAX);
-        let (mut page, is_truncated, next_token) = fetch_page(token.clone(), page_max_keys).await?;
-        let take = remaining.min(page.len());
-        collected.extend(page.drain(..take));
+        let (page, is_truncated, next_token) = fetch_page(token.take(), start_after.take(), page_max_keys).await?;
+        let mut added = 0usize;
+        for entry in page {
+            if collected.len() >= max_keys {
+                break;
+            }
+            if let ContainerListingEntry::Subdir { subdir } = &entry
+                && !seen_subdirs.insert(subdir.clone())
+            {
+                continue;
+            }
+            collected.push(entry);
+            added += 1;
+        }
         if collected.len() >= max_keys || !is_truncated {
             break;
         }
@@ -729,6 +783,14 @@ where
             return Err(SwiftError::InternalServerError(
                 "Object listing returned a repeated continuation token".to_string(),
             ));
+        }
+        if added == 0 {
+            empty_pages += 1;
+            if empty_pages > SWIFT_LIST_MAX_EMPTY_PAGES {
+                return Err(SwiftError::InternalServerError("Object listing made no progress".to_string()));
+            }
+        } else {
+            empty_pages = 0;
         }
         token = Some(next);
     }
@@ -1823,42 +1885,71 @@ mod tests {
         ));
     }
 
+    fn object_entry(name: &str) -> ContainerListingEntry {
+        ContainerListingEntry::Object(super::super::types::Object {
+            name: name.to_string(),
+            hash: String::new(),
+            bytes: 0,
+            content_type: String::new(),
+            last_modified: String::new(),
+        })
+    }
+
+    fn subdir_entry(name: &str) -> ContainerListingEntry {
+        ContainerListingEntry::Subdir {
+            subdir: name.to_string(),
+        }
+    }
+
+    fn entry_names(entries: &[ContainerListingEntry]) -> Vec<&str> {
+        entries.iter().map(ContainerListingEntry::name).collect()
+    }
+
     #[tokio::test]
-    async fn collect_paged_objects_follows_continuation_tokens() {
+    async fn collect_paged_entries_follows_continuation_tokens() {
         let pages = [
-            (vec!["a".to_string(), "b".to_string()], true, Some("t1".to_string())),
-            (vec!["c".to_string()], true, Some("t2".to_string())),
-            (vec!["d".to_string()], false, None),
+            (vec![object_entry("a"), object_entry("b")], true, Some("t1".to_string())),
+            (vec![object_entry("c")], true, Some("t2".to_string())),
+            (vec![object_entry("d")], false, None),
         ];
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = std::sync::Arc::clone(&calls);
         let mut index = 0;
-        let objects = collect_paged_objects(None, 10_000, move |token, page_max| {
-            recorded.lock().expect("calls lock").push((token, page_max));
-            let page = pages[index].clone();
-            index += 1;
-            async move { Ok::<_, SwiftError>(page) }
-        })
+        let entries = collect_paged_entries(
+            Some("literal[rustfs_cache:key".to_string()),
+            10_000,
+            move |token, start_after, page_max| {
+                recorded.lock().expect("calls lock").push((token, start_after, page_max));
+                let page = pages[index].clone();
+                index += 1;
+                async move { Ok::<_, SwiftError>(page) }
+            },
+        )
         .await
         .expect("all pages collected");
 
-        assert_eq!(objects, vec!["a", "b", "c", "d"]);
+        assert_eq!(entry_names(&entries), vec!["a", "b", "c", "d"]);
         assert_eq!(
             *calls.lock().expect("calls lock"),
-            vec![(None, 1000), (Some("t1".to_string()), 1000), (Some("t2".to_string()), 1000),]
+            vec![
+                (None, Some("literal[rustfs_cache:key".to_string()), 1000),
+                (Some("t1".to_string()), None, 1000),
+                (Some("t2".to_string()), None, 1000),
+            ],
+            "page one resumes after the literal marker; later pages use continuation tokens"
         );
     }
 
     #[tokio::test]
-    async fn collect_paged_objects_honors_limit_and_zero() {
+    async fn collect_paged_entries_honors_limit_and_zero() {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let recorded = std::sync::Arc::clone(&calls);
-        let objects = collect_paged_objects(None, 3, move |_token, page_max| {
+        let entries = collect_paged_entries(None, 3, move |_token, _start_after, page_max| {
             recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(page_max, 3);
             async move {
                 Ok::<_, SwiftError>((
-                    vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()],
+                    vec![object_entry("a"), object_entry("b"), object_entry("c"), object_entry("d")],
                     true,
                     Some("t1".to_string()),
                 ))
@@ -1866,12 +1957,12 @@ mod tests {
         })
         .await
         .expect("limited objects");
-        assert_eq!(objects, vec!["a", "b", "c"]);
+        assert_eq!(entry_names(&entries), vec!["a", "b", "c"]);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let zero_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let recorded = std::sync::Arc::clone(&zero_calls);
-        let empty = collect_paged_objects::<String, _, _>(None, 0, move |_, _| {
+        let empty = collect_paged_entries(None, 0, move |_, _, _| {
             recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move { Ok::<_, SwiftError>((Vec::new(), false, None)) }
         })
@@ -1882,16 +1973,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collect_paged_objects_rejects_truncated_or_repeated_tokens() {
-        let err = collect_paged_objects::<String, _, _>(None, 10, |_, _| async {
-            Ok::<_, SwiftError>((vec!["a".to_string()], true, None))
+    async fn collect_paged_entries_counts_subdirs_toward_limit_and_dedupes() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = std::sync::Arc::clone(&calls);
+        let entries =
+            collect_paged_entries(None, 1, move |_token, _start_after, _page_max| {
+                recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    Ok::<_, SwiftError>((vec![subdir_entry("dir-a/"), subdir_entry("dir-b/")], true, Some("t1".to_string())))
+                }
+            })
+            .await
+            .expect("prefix-only page satisfies the limit");
+        assert_eq!(entry_names(&entries), vec!["dir-a/"]);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a prefix-only page must satisfy the limit instead of paging forever"
+        );
+
+        let mut index = 0usize;
+        let pages = [
+            (vec![subdir_entry("dir-a/")], true, Some("t1".to_string())),
+            (vec![subdir_entry("dir-a/"), subdir_entry("dir-b/")], true, Some("t2".to_string())),
+            (vec![object_entry("dir-b/file")], false, None),
+        ];
+        let entries = collect_paged_entries(None, 10, move |_token, _start_after, _page_max| {
+            let page = pages[index].clone();
+            index += 1;
+            async move { Ok::<_, SwiftError>(page) }
         })
         .await
-        .expect_err("truncated listing without a token must fail");
+        .expect("subdirectory repeated across pages is collected once");
+        assert_eq!(entry_names(&entries), vec!["dir-a/", "dir-b/", "dir-b/file"]);
+    }
+
+    #[tokio::test]
+    async fn collect_paged_entries_fails_closed_when_pages_make_no_progress() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = std::sync::Arc::clone(&calls);
+        let err = collect_paged_entries(None, 10, move |_token, _start_after, _page_max| {
+            let call = recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { Ok::<_, SwiftError>((vec![subdir_entry("dir-a/")], true, Some(format!("t{call}")))) }
+        })
+        .await
+        .expect_err("pages adding no new entry must fail closed");
+        assert!(matches!(err, SwiftError::InternalServerError(_)));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1 + SWIFT_LIST_MAX_EMPTY_PAGES + 1,
+            "the first page makes progress, then the empty-page budget stops the loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_paged_entries_rejects_truncated_or_repeated_tokens() {
+        let err = collect_paged_entries(None, 10, |_, _, _| async { Ok::<_, SwiftError>((vec![object_entry("a")], true, None)) })
+            .await
+            .expect_err("truncated listing without a token must fail");
         assert!(matches!(err, SwiftError::InternalServerError(_)));
 
-        let err = collect_paged_objects::<String, _, _>(None, 10, |_, _| async {
-            Ok::<_, SwiftError>((vec!["a".to_string()], true, Some("same".to_string())))
+        let err = collect_paged_entries(None, 10, |_, _, _| async {
+            Ok::<_, SwiftError>((vec![object_entry("a")], true, Some("same".to_string())))
         })
         .await
         .expect_err("repeated continuation token must fail");

@@ -593,8 +593,8 @@ async fn handle_authenticated_request(
                     // values may contain '=' (e.g. prefix=a=b or delimiter==).
                     let params = parse_container_list_params(uri_query);
 
-                    // List objects in container
-                    let mut objects = container::list_objects(
+                    // List objects and delimiter-folded subdirectories in container
+                    let mut entries = container::list_container_entries(
                         &account,
                         &container,
                         &credentials,
@@ -607,11 +607,11 @@ async fn handle_authenticated_request(
 
                     // Apply end_marker filtering if provided
                     if let Some(end) = params.end_marker {
-                        objects.retain(|obj| obj.name < end);
+                        entries.retain(|entry| entry.name() < end.as_str());
                     }
 
                     // Generate JSON response
-                    let json = serde_json::to_string(&objects)
+                    let json = serde_json::to_string(&entries)
                         .map_err(|e| SwiftError::InternalServerError(format!("JSON serialization failed: {}", e)))?;
 
                     let trans_id = generate_trans_id();
