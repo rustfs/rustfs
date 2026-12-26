@@ -294,6 +294,18 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     ),
     admin(
         HttpMethod::Get,
+        "/rustfs/admin/v5/siteReplication",
+        SITE_REPLICATION_INFO,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/siteReplication/status",
+        SITE_REPLICATION_INFO,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
         "/rustfs/admin/v5/siteResyncs/{resync}",
         SITE_REPLICATION_RESYNC,
         RouteRiskLevel::Sensitive,

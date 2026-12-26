@@ -1757,6 +1757,125 @@
           }
         }
       },
+      "/siteReplication": {
+        "get": {
+          "operationId": "GetSiteReplication",
+          "description": "Read the site topology with admin:SiteReplicationInfo. BASIC performs no peer probes. HEALTH includes the local identity only with admin:ServerInfo. Health is sampled only when replication is enabled. Retry and resync observations never change the topology etag. Continue drift with GetSiteReplicationStatus and no filters.",
+          "parameters": [
+            {
+              "name": "view",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "BASIC",
+                  "HEALTH"
+                ],
+                "default": "BASIC"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Topology and optional health sections.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SiteReplication"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/siteReplication/status": {
+        "get": {
+          "operationId": "GetSiteReplicationStatus",
+          "description": "Read site health and page drift with admin:SiteReplicationInfo. Filters select one site and the exact resources to compare. Failed probes appear as unreachable sites, never as empty inventories. Queue counters require admin:SiteReplicationOperation. Resync references require admin:SiteReplicationResync. A changed topology or drift set invalidates the page token.",
+          "parameters": [
+            {
+              "name": "site",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "bucket",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "policy",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "user",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "group",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 50
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Reachability and one page of drift across the sampled sites.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SiteStatus"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/siteResyncs/{resync}": {
         "get": {
           "operationId": "GetSiteResync",
@@ -4669,6 +4788,162 @@
             "responded": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "unknown": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "reasons": {"type": "array", "items": {"type": "string", "enum": ["NOTIFICATION_SYSTEM_UNAVAILABLE", "PEER_TOPOLOGY_INCOMPLETE", "PEER_STATUS_UNSUPPORTED", "PEER_STATUS_UNAVAILABLE"]}}
+          }
+        },
+        "SiteReplication": {
+          "type": "object",
+          "required": [
+            "name",
+            "sites",
+            "etag",
+            "enabled"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "siteReplication"
+            },
+            "sites": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/ReplicationSite"
+              }
+            },
+            "etag": {
+              "$ref": "#/components/schemas/Etag"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "replicateIlmExpiry": {
+              "type": "boolean"
+            },
+            "identityStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "localSite": {
+              "type": "string"
+            },
+            "healthStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "health": {
+              "$ref": "#/components/schemas/SiteStatus"
+            }
+          }
+        },
+        "ReplicationSite": {
+          "type": "object",
+          "required": [
+            "name",
+            "displayName",
+            "s3Endpoint",
+            "state",
+            "etag"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "displayName": {
+              "type": "string"
+            },
+            "s3Endpoint": {
+              "type": "string"
+            },
+            "adminEndpoint": {
+              "type": "string"
+            },
+            "options": {
+              "type": "object"
+            },
+            "state": {
+              "type": "string"
+            },
+            "etag": {
+              "$ref": "#/components/schemas/Etag"
+            }
+          }
+        },
+        "SiteQueue": {
+          "type": "object",
+          "required": [
+            "pendingCount"
+          ],
+          "properties": {
+            "pendingCount": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            },
+            "failedCount": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          }
+        },
+        "PeerHealth": {
+          "type": "object",
+          "required": [
+            "site",
+            "state"
+          ],
+          "properties": {
+            "site": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            },
+            "lastError": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "queue": {
+              "$ref": "#/components/schemas/SiteQueue"
+            },
+            "resync": {
+              "type": "string"
+            }
+          }
+        },
+        "SiteStatus": {
+          "type": "object",
+          "required": [
+            "name",
+            "state"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "siteReplication/status"
+            },
+            "state": {
+              "type": "string"
+            },
+            "unreachable": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "sampleTime": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "peers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/PeerHealth"
+              }
+            },
+            "drift": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Finding"
+              }
+            },
+            "nextPageToken": {
+              "type": "string"
+            }
           }
         },
         "SiteResync": {
