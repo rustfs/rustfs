@@ -7,6 +7,19 @@ use proptest::prelude::*;
 use serde_json::json;
 
 #[test]
+fn concurrent_start_keeps_a_confirmed_conflict_unless_the_same_run_is_visible() {
+    let rejected = || Err(s3_error!(OperationAborted));
+    let error = reconcile_start(rejected(), Err(unavailable())).expect_err("conflict survives a busy read");
+    assert_eq!(error.code(), &S3ErrorCode::OperationAborted);
+    let run = json!({"name":"operations/rebalance-original"});
+    assert_eq!(reconcile_start(rejected(), Ok(Some(run.clone()))).unwrap(), run);
+    let hidden = reconcile_start(rejected(), Err(not_found())).expect_err("expired run stays hidden");
+    assert_eq!(hidden.code(), &S3ErrorCode::NoSuchKey);
+    let unknown = reconcile_start(Ok(String::new()), Ok(None)).expect_err("publication is unconfirmed");
+    assert_eq!(unknown.code(), &S3ErrorCode::ServiceUnavailable);
+}
+
+#[test]
 fn rebalance_start_scope_and_request_id_are_strict() {
     let deployment = Uuid::new_v4();
     let request = Uuid::new_v4();

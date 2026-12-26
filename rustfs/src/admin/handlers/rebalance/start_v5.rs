@@ -22,7 +22,7 @@ use crate::storage::storage_api::{ECStore, ecstore_error::Error as StorageError}
 use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -109,11 +109,21 @@ fn render(id: Uuid, mut view: Value, current: bool) -> S3Result<Value> {
     Ok(result)
 }
 
-async fn snapshot(store: &ECStore) -> S3Result<Option<RebalanceMeta>> {
-    timeout(READ_TIMEOUT, RebalanceMeta::read_admin_snapshot(store))
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())
+async fn snapshot(store: &ECStore, after_start: bool) -> S3Result<Option<RebalanceMeta>> {
+    timeout(READ_TIMEOUT, async {
+        match RebalanceMeta::read_admin_snapshot(store).await {
+            // A concurrent activation can advance the status fence during the read.
+            // Retry only that read within its original budget, never the mutation.
+            Err(StorageError::SlowDown) if after_start => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                RebalanceMeta::read_admin_snapshot(store).await
+            }
+            result => result,
+        }
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())
 }
 
 fn admitted(meta: &RebalanceMeta, cutoff: Option<OffsetDateTime>) -> bool {
@@ -166,7 +176,7 @@ pub(in crate::admin::handlers) async fn visible(
 ) -> S3Result<Option<Value>> {
     authorize(req, store).await?;
     let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
-    lookup(&app, snapshot(store).await?.as_ref(), id, admitted_by, false).await
+    lookup(&app, snapshot(store, false).await?.as_ref(), id, admitted_by, false).await
 }
 
 pub(in crate::admin::handlers) async fn operation(req: &AdminRequest, store: &Arc<ECStore>, id: Uuid) -> S3Result<Value> {
@@ -218,7 +228,7 @@ pub(in crate::admin::handlers) async fn list_ids(
 
 async fn submit(req: AdminRequest, store: Arc<ECStore>, owner: [u8; 32], id: Uuid) -> S3Result<Value> {
     let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
-    let before = snapshot(&store).await?;
+    let before = snapshot(&store, false).await?;
     if let Some(original) = lookup(&app, before.as_ref(), id, None, true).await? {
         return Ok(original);
     }
@@ -231,11 +241,25 @@ async fn submit(req: AdminRequest, store: Arc<ECStore>, owner: [u8; 32], id: Uui
     if authorize(&req, &store).await? != owner {
         return Err(s3_error!(AccessDenied));
     }
-    if let Some(operation) = lookup(&app, snapshot(&store).await?.as_ref(), id, None, true).await? {
-        return Ok(operation);
+    let observed = async {
+        let after = snapshot(&store, true).await?;
+        lookup(&app, after.as_ref(), id, None, true).await
     }
-    started?;
-    Err(unavailable())
+    .await;
+    reconcile_start(started, observed)
+}
+
+fn reconcile_start(started: S3Result<String>, observed: S3Result<Option<Value>>) -> S3Result<Value> {
+    match (started, observed) {
+        (_, Ok(Some(operation))) => Ok(operation),
+        (Err(rejected), Err(read))
+            if rejected.code() == &S3ErrorCode::OperationAborted && read.code() == &S3ErrorCode::ServiceUnavailable =>
+        {
+            Err(rejected)
+        }
+        (_, Err(error)) | (Err(error), Ok(None)) => Err(error),
+        (Ok(_), Ok(None)) => Err(unavailable()),
+    }
 }
 
 #[async_trait::async_trait]
