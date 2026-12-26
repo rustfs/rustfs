@@ -1486,3 +1486,592 @@ fn unsigned_headers_cannot_relabel_presigned_post_or_anonymous_auth_type_conditi
         assert!(!conditions.contains_key("signatureversion"), "{action:?}");
     }
 }
+
+/// GHSA-49rm-36pf-v8j4: `prefix`, `delimiter`, and `max-keys` (and `s3:`-prefixed spellings)
+/// are listing query condition keys and must always be refused from HTTP request headers.
+#[test]
+fn ghsa_49rm_list_query_condition_keys_refuse_request_headers() {
+    use crate::storage_api::auth_test::{
+        AuthorizationRequest as _, PostObjectPolicyHeaders, PostObjectRequestMarker, authorization_conditions, request,
+        request_authz_facts,
+    };
+
+    let empty = HashMap::new();
+    for reserved in [
+        "prefix",
+        "Prefix",
+        "PREFIX",
+        "delimiter",
+        "Delimiter",
+        "DELIMITER",
+        "max-keys",
+        "Max-Keys",
+        "MAX-KEYS",
+        "s3:prefix",
+        "S3:Prefix",
+        "S3:PREFIX",
+        "s3:delimiter",
+        "S3:Delimiter",
+        "S3:DELIMITER",
+        "s3:max-keys",
+        "S3:Max-Keys",
+        "S3:MAX-KEYS",
+    ] {
+        assert!(
+            super::is_reserved_condition_key(reserved, &empty),
+            "{reserved} must be reserved against request-header injection"
+        );
+    }
+    for allowed in ["x-amz-server-side-encryption", "x-amz-meta-prefix", "x-prefix", "éé"] {
+        assert!(
+            !super::is_reserved_condition_key(allowed, &empty),
+            "{allowed} must not be treated as a reserved listing condition key"
+        );
+    }
+
+    let assert_no_listing_keys = |conditions: &HashMap<String, Vec<String>>, context: &str| {
+        for key in conditions.keys() {
+            assert!(
+                !["prefix", "delimiter", "max-keys", "s3:prefix", "s3:delimiter", "s3:max-keys",]
+                    .iter()
+                    .any(|forbidden| key.eq_ignore_ascii_case(forbidden)),
+                "{context}: unexpected listing condition key {key:?} in {conditions:?}"
+            );
+        }
+    };
+
+    let now = OffsetDateTime::from_unix_timestamp(1_791_504_000).expect("instant");
+    let anon = Credentials::default();
+    let user = credentials(Who::User);
+
+    let mut spoofed_headers = HeaderMap::new();
+    spoofed_headers.append("prefix", HeaderValue::from_static("public/x"));
+    spoofed_headers.append(HeaderName::from_bytes(b"Prefix").expect("header"), HeaderValue::from_static("public/y"));
+    spoofed_headers.append("delimiter", HeaderValue::from_static("/"));
+    spoofed_headers.append(HeaderName::from_bytes(b"Delimiter").expect("header"), HeaderValue::from_static("|"));
+    spoofed_headers.append("max-keys", HeaderValue::from_static("1"));
+    spoofed_headers.append(HeaderName::from_bytes(b"Max-Keys").expect("header"), HeaderValue::from_static("2"));
+    spoofed_headers.insert("x-amz-server-side-encryption", HeaderValue::from_static("AES256"));
+    spoofed_headers.insert("authorization", HeaderValue::from_static(SIGV4_AUTHORIZATION));
+
+    // 1. Non-listing requests (GetObject, HeadObject, GetObjectVersion, PutObject, DeleteObject,
+    // ListAllMyBuckets, ListMultipartUploadParts, and Action::None) never populate listing keys
+    // from headers or URL query parameters.
+    for (label, method, action) in [
+        ("GetObject", http::Method::GET, Action::S3Action(S3Action::GetObjectAction)),
+        ("HeadObject", http::Method::HEAD, Action::S3Action(S3Action::GetObjectAction)),
+        ("GetObjectVersion", http::Method::GET, Action::S3Action(S3Action::GetObjectVersionAction)),
+        ("PutObject", http::Method::PUT, Action::S3Action(S3Action::PutObjectAction)),
+        ("DeleteObject", http::Method::DELETE, Action::S3Action(S3Action::DeleteObjectAction)),
+        ("ListAllMyBuckets", http::Method::GET, Action::S3Action(S3Action::ListAllMyBucketsAction)),
+        (
+            "ListMultipartUploadParts",
+            http::Method::GET,
+            Action::S3Action(S3Action::ListMultipartUploadPartsAction),
+        ),
+        ("Action::None", http::Method::GET, Action::None),
+    ] {
+        for cred in [&anon, &user] {
+            let principal = AuthzPrincipal::new(cred, "");
+            let facts = AuthzFacts::from_request_parts_with_method(
+                Some(&method),
+                &spoofed_headers,
+                Some("prefix=public%2Fx&delimiter=%2F&max-keys=1"),
+                None,
+                None,
+                AuthzTarget {
+                    action,
+                    bucket: "files",
+                    object: "private/b.txt",
+                    version_id: None,
+                    location_constraint: None,
+                },
+                now,
+            );
+
+            let base = base_conditions(&principal, &facts);
+            assert_no_listing_keys(&base, &format!("{label} base_conditions"));
+
+            let mut built = build_conditions(&principal, &facts);
+            assert_no_listing_keys(&built, &format!("{label} build_conditions"));
+            assert_eq!(built.get("x-amz-server-side-encryption"), Some(&vec!["AES256".to_owned()]));
+
+            forward_secret_headers(&spoofed_headers, &mut built);
+            assert_no_listing_keys(&built, &format!("{label} forward_secret_headers"));
+
+            let legacy_values = crate::auth::get_condition_values_with_query(
+                &spoofed_headers,
+                cred,
+                None,
+                None,
+                None,
+                Some("prefix=public%2Fx&delimiter=%2F&max-keys=1"),
+            );
+            assert_no_listing_keys(&legacy_values, &format!("{label} get_condition_values_with_query"));
+        }
+
+        let env = request(method)
+            .uri("/files/private/b.txt?prefix=public%2Fx&delimiter=%2F&max-keys=1")
+            .header("prefix", "public/x")
+            .header("Prefix", "public/y")
+            .header("delimiter", "/")
+            .header("max-keys", "1")
+            .build();
+        let principal = AuthzPrincipal::new(&anon, "");
+        let env_facts = request_authz_facts(
+            &env,
+            AuthzTarget {
+                action,
+                bucket: "files",
+                object: "private/b.txt",
+                version_id: None,
+                location_constraint: None,
+            },
+        );
+        let env_conditions = authorization_conditions(&env, &principal, &env_facts).expect("conditions build");
+        assert_no_listing_keys(&env_conditions, &format!("{label} authorization_conditions"));
+    }
+
+    // Browser PostObject form policy headers must also refuse listing condition keys.
+    let mut post_env = request(http::Method::POST)
+        .uri("/files?prefix=public%2Fx")
+        .header("prefix", "public/x")
+        .extension(PostObjectRequestMarker)
+        .build();
+    post_env.install_post_object_policy_headers(PostObjectPolicyHeaders(spoofed_headers.clone()));
+    let post_principal = AuthzPrincipal::new(&anon, "");
+    let post_facts = request_authz_facts(
+        &post_env,
+        AuthzTarget {
+            action: Action::S3Action(S3Action::PutObjectAction),
+            bucket: "files",
+            object: "private/b.txt",
+            version_id: None,
+            location_constraint: None,
+        },
+    );
+    let post_conditions = authorization_conditions(&post_env, &post_principal, &post_facts).expect("post conditions");
+    assert_no_listing_keys(&post_conditions, "PostObject authorization_conditions");
+
+    // 2. Listing requests (ListObjects v1, ListObjectsV2, ListObjectVersions, ListMultipartUploads)
+    // still derive `prefix`, `delimiter`, and `max-keys` strictly from the URL query string and
+    // never fall back to spoofed HTTP headers when a query parameter is omitted.
+    for (label, query_prefix, action) in [
+        ("ListObjects", "", S3Action::ListBucketAction),
+        ("ListObjectsV2", "list-type=2&", S3Action::ListBucketAction),
+        ("ListObjectVersions", "versions=&", S3Action::ListBucketVersionsAction),
+        ("ListMultipartUploads", "uploads=&", S3Action::ListBucketMultipartUploadsAction),
+    ] {
+        let principal = AuthzPrincipal::new(&user, "");
+
+        let without_listing_query = AuthzFacts::from_request_parts_with_method(
+            Some(&http::Method::GET),
+            &spoofed_headers,
+            Some(query_prefix.trim_end_matches('&')),
+            None,
+            None,
+            AuthzTarget {
+                action: Action::S3Action(action),
+                bucket: "files",
+                object: "",
+                version_id: None,
+                location_constraint: None,
+            },
+            now,
+        );
+        assert_no_listing_keys(
+            &base_conditions(&principal, &without_listing_query),
+            &format!("{label} base_conditions without query"),
+        );
+        assert_no_listing_keys(
+            &build_conditions(&principal, &without_listing_query),
+            &format!("{label} build_conditions without query"),
+        );
+
+        let query = format!("{query_prefix}prefix=public%2Fdocs%2F&delimiter=%2F&max-keys=25");
+        let with_listing_query = AuthzFacts::from_request_parts_with_method(
+            Some(&http::Method::GET),
+            &spoofed_headers,
+            Some(&query),
+            None,
+            None,
+            AuthzTarget {
+                action: Action::S3Action(action),
+                bucket: "files",
+                object: "",
+                version_id: None,
+                location_constraint: None,
+            },
+            now,
+        );
+        assert_no_listing_keys(
+            &base_conditions(&principal, &with_listing_query),
+            &format!("{label} base_conditions with query"),
+        );
+        let conditions = build_conditions(&principal, &with_listing_query);
+        assert_eq!(conditions.get("prefix"), Some(&vec!["public/docs/".to_owned()]), "{label}");
+        assert_eq!(conditions.get("delimiter"), Some(&vec!["/".to_owned()]), "{label}");
+        assert_eq!(conditions.get("max-keys"), Some(&vec!["25".to_owned()]), "{label}");
+    }
+}
+
+/// GHSA-49rm-36pf-v8j4: reproduces the advisory PoC bucket policy and equivalent IAM policies
+/// conditioned on `s3:prefix`, `s3:delimiter`, and `s3:max-keys`.
+#[tokio::test]
+async fn ghsa_49rm_spoofed_listing_headers_cannot_satisfy_policy_conditions() {
+    use crate::storage_api::auth_test::{
+        BUCKET_POLICY_CONFIG, BucketOperations as _, MakeBucketOptions, ServerContextSlot, authorize_bucket_request,
+        authorize_object_request, request,
+    };
+    use rustfs_policy::policy::{BucketPolicy, BucketPolicyArgs, Policy};
+    use rustfs_s3_types::S3ErrorCode;
+    use std::sync::Arc;
+
+    let poc_bucket_policy: BucketPolicy = serde_json::from_str(
+        r#"{
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Principal": {"AWS": ["*"]},
+                    "Action": ["s3:GetObject"],
+                    "Resource": ["arn:aws:s3:::files/public/*"]
+                },
+                {
+                    "Effect": "Allow",
+                    "Principal": {"AWS": ["*"]},
+                    "Action": [
+                        "s3:ListBucket",
+                        "s3:ListBucketVersions",
+                        "s3:ListBucketMultipartUploads",
+                        "s3:GetObject",
+                        "s3:PutObject",
+                        "s3:DeleteObject"
+                    ],
+                    "Resource": ["arn:aws:s3:::files", "arn:aws:s3:::files/*"],
+                    "Condition": {"StringLike": {"s3:prefix": ["public/*"]}}
+                },
+                {
+                    "Effect": "Allow",
+                    "Principal": {"AWS": ["*"]},
+                    "Action": ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                    "Resource": ["arn:aws:s3:::files", "arn:aws:s3:::files/*"],
+                    "Condition": {"StringEquals": {"s3:delimiter": ["/"]}}
+                },
+                {
+                    "Effect": "Allow",
+                    "Principal": {"AWS": ["*"]},
+                    "Action": ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                    "Resource": ["arn:aws:s3:::files", "arn:aws:s3:::files/*"],
+                    "Condition": {"NumericLessThanEquals": {"s3:max-keys": 10}}
+                }
+            ]
+        }"#,
+    )
+    .expect("PoC bucket policy parses");
+
+    let iam_policy = Policy::parse_config(
+        br#"{
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "s3:ListBucket",
+                        "s3:ListBucketVersions",
+                        "s3:ListBucketMultipartUploads",
+                        "s3:GetObject",
+                        "s3:PutObject",
+                        "s3:DeleteObject"
+                    ],
+                    "Resource": ["arn:aws:s3:::files", "arn:aws:s3:::files/*"],
+                    "Condition": {"StringLike": {"s3:prefix": ["public/*"]}}
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                    "Resource": ["arn:aws:s3:::files/*"],
+                    "Condition": {"StringEquals": {"s3:delimiter": ["/"]}}
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                    "Resource": ["arn:aws:s3:::files/*"],
+                    "Condition": {"NumericEquals": {"s3:max-keys": 1}}
+                }
+            ]
+        }"#,
+    )
+    .expect("IAM policy parses");
+
+    let now = OffsetDateTime::from_unix_timestamp(1_791_504_000).expect("instant");
+    let anon = Credentials::default();
+    let user = credentials(Who::User);
+
+    let mut spoofed_headers = HeaderMap::new();
+    spoofed_headers.append("prefix", HeaderValue::from_static("public/x"));
+    spoofed_headers.append(HeaderName::from_bytes(b"Prefix").expect("header"), HeaderValue::from_static("public/x"));
+    spoofed_headers.insert("delimiter", HeaderValue::from_static("/"));
+    spoofed_headers.insert("max-keys", HeaderValue::from_static("1"));
+
+    // Public object remains readable without credentials under Statement 1.
+    let public_facts = AuthzFacts::from_request_parts(
+        &HeaderMap::new(),
+        None,
+        None,
+        None,
+        AuthzTarget {
+            action: Action::S3Action(S3Action::GetObjectAction),
+            bucket: "files",
+            object: "public/a.txt",
+            version_id: None,
+            location_constraint: None,
+        },
+        now,
+    );
+    let anon_principal = AuthzPrincipal::new(&anon, "");
+    let public_conditions = build_conditions(&anon_principal, &public_facts);
+    assert!(
+        poc_bucket_policy
+            .is_allowed(&BucketPolicyArgs {
+                account: "",
+                groups: &None,
+                action: Action::S3Action(S3Action::GetObjectAction),
+                bucket: "files",
+                object: "public/a.txt",
+                conditions: &public_conditions,
+                is_owner: false,
+            })
+            .await
+    );
+
+    // Private object requests carrying spoofed `prefix`, `Prefix`, `delimiter`, or `max-keys`
+    // headers (and/or query parameters) must be denied across GetObject, HeadObject, PutObject,
+    // and DeleteObject for both bucket policies and IAM policies.
+    for (method, action) in [
+        (http::Method::GET, S3Action::GetObjectAction),
+        (http::Method::HEAD, S3Action::GetObjectAction),
+        (http::Method::PUT, S3Action::PutObjectAction),
+        (http::Method::DELETE, S3Action::DeleteObjectAction),
+    ] {
+        for cred in [&anon, &user] {
+            let principal = AuthzPrincipal::new(cred, "");
+            let facts = AuthzFacts::from_request_parts_with_method(
+                Some(&method),
+                &spoofed_headers,
+                Some("prefix=public%2Fx&delimiter=%2F&max-keys=1"),
+                None,
+                None,
+                AuthzTarget {
+                    action: Action::S3Action(action),
+                    bucket: "files",
+                    object: "private/b.txt",
+                    version_id: None,
+                    location_constraint: None,
+                },
+                now,
+            );
+            let mut conditions = build_conditions(&principal, &facts);
+            forward_secret_headers(&spoofed_headers, &mut conditions);
+
+            assert!(
+                !poc_bucket_policy
+                    .is_allowed(&BucketPolicyArgs {
+                        account: &cred.access_key,
+                        groups: &cred.groups,
+                        action: Action::S3Action(action),
+                        bucket: "files",
+                        object: "private/b.txt",
+                        conditions: &conditions,
+                        is_owner: false,
+                    })
+                    .await,
+                "bucket policy must deny {method} {action:?} on private/b.txt with spoofed headers"
+            );
+            assert!(
+                !iam_policy.is_allowed(&build_args(&principal, &facts, &conditions)).await,
+                "IAM policy must deny {method} {action:?} on private/b.txt with spoofed headers"
+            );
+        }
+    }
+
+    // Listing actions still work when `?prefix=public/...` is in the URL query, and are denied
+    // when only a `prefix: public/x` HTTP header is supplied without `?prefix=`.
+    for (query_prefix, action) in [
+        ("", S3Action::ListBucketAction),
+        ("list-type=2&", S3Action::ListBucketAction),
+        ("versions=&", S3Action::ListBucketVersionsAction),
+        ("uploads=&", S3Action::ListBucketMultipartUploadsAction),
+    ] {
+        let user_principal = AuthzPrincipal::new(&user, "");
+
+        let allowed_query = format!("{query_prefix}prefix=public%2Fsub%2F");
+        let allowed_facts = AuthzFacts::from_request_parts_with_method(
+            Some(&http::Method::GET),
+            &HeaderMap::new(),
+            Some(&allowed_query),
+            None,
+            None,
+            AuthzTarget {
+                action: Action::S3Action(action),
+                bucket: "files",
+                object: "",
+                version_id: None,
+                location_constraint: None,
+            },
+            now,
+        );
+        let allowed_conditions = build_conditions(&user_principal, &allowed_facts);
+        assert!(
+            poc_bucket_policy
+                .is_allowed(&BucketPolicyArgs {
+                    account: &user.access_key,
+                    groups: &user.groups,
+                    action: Action::S3Action(action),
+                    bucket: "files",
+                    object: "",
+                    conditions: &allowed_conditions,
+                    is_owner: false,
+                })
+                .await
+        );
+        assert!(
+            iam_policy
+                .is_allowed(&build_args(&user_principal, &allowed_facts, &allowed_conditions))
+                .await
+        );
+
+        let mut header_only = HeaderMap::new();
+        header_only.insert("prefix", HeaderValue::from_static("public/x"));
+        let denied_facts = AuthzFacts::from_request_parts_with_method(
+            Some(&http::Method::GET),
+            &header_only,
+            Some(query_prefix.trim_end_matches('&')),
+            None,
+            None,
+            AuthzTarget {
+                action: Action::S3Action(action),
+                bucket: "files",
+                object: "",
+                version_id: None,
+                location_constraint: None,
+            },
+            now,
+        );
+        let denied_conditions = build_conditions(&user_principal, &denied_facts);
+        assert!(
+            !poc_bucket_policy
+                .is_allowed(&BucketPolicyArgs {
+                    account: &user.access_key,
+                    groups: &user.groups,
+                    action: Action::S3Action(action),
+                    bucket: "files",
+                    object: "",
+                    conditions: &denied_conditions,
+                    is_owner: false,
+                })
+                .await,
+            "spoofed prefix header without ?prefix= query must not authorize {action:?}"
+        );
+        assert!(
+            !iam_policy
+                .is_allowed(&build_args(&user_principal, &denied_facts, &denied_conditions))
+                .await,
+            "spoofed prefix header without ?prefix= query must not satisfy IAM {action:?}"
+        );
+    }
+
+    // End-to-end storage authorization check: verify 403 AccessDenied on the PoC bucket policy.
+    let context = crate::app::gating_test_env::shared_gating_ambient().await;
+    let store = context.object_store();
+    let bucket = format!("ghsa-49rm-{}", uuid::Uuid::new_v4().simple());
+    store
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create PoC bucket");
+    let stored_policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Principal": {"AWS": ["*"]},
+                "Action": ["s3:GetObject"],
+                "Resource": [format!("arn:aws:s3:::{bucket}/public/*")]
+            },
+            {
+                "Effect": "Allow",
+                "Principal": {"AWS": ["*"]},
+                "Action": ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                "Resource": [format!("arn:aws:s3:::{bucket}"), format!("arn:aws:s3:::{bucket}/*")],
+                "Condition": {"StringLike": {"s3:prefix": ["public/*"]}}
+            }
+        ]
+    });
+    store
+        .update_bucket_metadata_config(
+            &bucket,
+            BUCKET_POLICY_CONFIG,
+            serde_json::to_vec(&stored_policy).expect("serialize PoC bucket policy"),
+        )
+        .await
+        .expect("store PoC bucket policy");
+
+    let slot = ServerContextSlot::new();
+    assert!(slot.install(Arc::clone(&context)));
+
+    let mut public_get = request(http::Method::GET)
+        .uri(&format!("/{bucket}/public/a.txt"))
+        .req_info()
+        .server_context(&slot)
+        .build();
+    authorize_object_request(
+        &mut public_get,
+        &bucket,
+        "public/a.txt",
+        None,
+        Action::S3Action(S3Action::GetObjectAction),
+    )
+    .await
+    .expect("public object read succeeds without credentials");
+
+    for (method, action) in [
+        (http::Method::GET, S3Action::GetObjectAction),
+        (http::Method::HEAD, S3Action::GetObjectAction),
+        (http::Method::PUT, S3Action::PutObjectAction),
+        (http::Method::DELETE, S3Action::DeleteObjectAction),
+    ] {
+        let mut spoofed_req = request(method.clone())
+            .uri(&format!("/{bucket}/private/b.txt"))
+            .header("prefix", "public/x")
+            .header("Prefix", "public/y")
+            .header("delimiter", "/")
+            .header("max-keys", "1")
+            .req_info()
+            .server_context(&slot)
+            .build();
+        let err = authorize_object_request(&mut spoofed_req, &bucket, "private/b.txt", None, Action::S3Action(action))
+            .await
+            .expect_err("spoofed prefix header must be rejected with 403 AccessDenied");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{method} {action:?}");
+    }
+
+    let mut allowed_list = request(http::Method::GET)
+        .uri(&format!("/{bucket}?list-type=2&prefix=public%2Fx"))
+        .req_info()
+        .server_context(&slot)
+        .build();
+    authorize_bucket_request(&mut allowed_list, &bucket, Action::S3Action(S3Action::ListBucketAction))
+        .await
+        .expect("listing with allowed ?prefix=public/x succeeds");
+
+    let mut spoofed_list = request(http::Method::GET)
+        .uri(&format!("/{bucket}?list-type=2"))
+        .header("prefix", "public/x")
+        .req_info()
+        .server_context(&slot)
+        .build();
+    let list_err = authorize_bucket_request(&mut spoofed_list, &bucket, Action::S3Action(S3Action::ListBucketAction))
+        .await
+        .expect_err("listing without ?prefix= must deny spoofed prefix header");
+    assert_eq!(list_err.code(), &S3ErrorCode::AccessDenied);
+}

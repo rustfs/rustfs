@@ -124,7 +124,7 @@ pub struct TraceEvent {
     pub object: Option<Arc<str>>,
     pub duration: Duration,
     pub bytes: u64,
-    pub attrs: SmallVec<[TraceAttr; TRACE_ATTR_INLINE_CAPACITY]>,
+    pub attrs: SmallVec<TraceAttr, TRACE_ATTR_INLINE_CAPACITY>,
 }
 
 /// A telemetry operation whose published shape cannot retain request data.

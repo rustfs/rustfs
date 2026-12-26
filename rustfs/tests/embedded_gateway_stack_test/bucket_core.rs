@@ -427,6 +427,17 @@ pub(super) async fn seed_website(bucket: &str) {
     seed_config(bucket, BUCKET_WEBSITE_CONFIG, WEBSITE_CONFIG).await;
 }
 
+async fn create_user_with_builtin_policy(access_key: &str, builtin_policy: &str) {
+    super::create_user_without_a_policy(access_key).await;
+    let iam = rustfs::app::context::get_global_app_context()
+        .expect("embedded server context")
+        .iam()
+        .handle();
+    iam.policy_db_set(access_key, rustfs_iam::store::UserType::Reg, false, builtin_policy)
+        .await
+        .expect("attach builtin policy");
+}
+
 async fn core_configuration_reads(server: RustFSServer, gateway: bool) {
     const CONFIGURED: &str = "core-config-granted";
     const EMPTY: &str = "core-config-empty";
@@ -462,11 +473,35 @@ async fn core_configuration_reads(server: RustFSServer, gateway: bool) {
     let endpoint = server.endpoint();
     let root = s3_client(&endpoint, server.access_key(), server.secret_key());
     let policy_user = "coreconfigpolicyreader";
+    let policy_writer_user = "coreconfigpolicywriterforreads";
+    let accelerate_user = "coreconfigacceleratereader";
+    let aws_accelerate_user = "coreconfigawsacceleratereader";
+    let payment_user = "coreconfigpaymentreader";
+    let website_user = "coreconfigwebsitereader";
     let logging_user = "coreconfigloggingreader";
+    let readwrite_user = "coreconfigreadwritereader";
+    let console_admin_user = "coreconfigconsoleadminreader";
+    let readonly_user = "coreconfigreadonlyreader";
     create_user_allowed_on_one_bucket(policy_user, "s3:GetBucketPolicy", CONFIGURED).await;
+    create_user_allowed_on_one_bucket(policy_writer_user, "s3:PutBucketPolicy", CONFIGURED).await;
+    create_user_allowed_on_one_bucket(accelerate_user, "s3:GetBucketAccelerateConfiguration", CONFIGURED).await;
+    create_user_allowed_on_one_bucket(aws_accelerate_user, "s3:GetAccelerateConfiguration", CONFIGURED).await;
+    create_user_allowed_on_one_bucket(payment_user, "s3:GetBucketRequestPayment", CONFIGURED).await;
+    create_user_allowed_on_one_bucket(website_user, "s3:GetBucketWebsite", CONFIGURED).await;
     create_user_allowed_on_one_bucket(logging_user, "s3:GetBucketLogging", CONFIGURED).await;
+    create_user_with_builtin_policy(readwrite_user, "readwrite").await;
+    create_user_with_builtin_policy(console_admin_user, "consoleAdmin").await;
+    create_user_with_builtin_policy(readonly_user, "readonly").await;
     let policy = s3_client(&endpoint, policy_user, USER_SECRET_KEY);
+    let policy_writer = s3_client(&endpoint, policy_writer_user, USER_SECRET_KEY);
+    let accelerate_reader = s3_client(&endpoint, accelerate_user, USER_SECRET_KEY);
+    let aws_accelerate_reader = s3_client(&endpoint, aws_accelerate_user, USER_SECRET_KEY);
+    let payment_reader = s3_client(&endpoint, payment_user, USER_SECRET_KEY);
+    let website_reader = s3_client(&endpoint, website_user, USER_SECRET_KEY);
     let logging = s3_client(&endpoint, logging_user, USER_SECRET_KEY);
+    let readwrite = s3_client(&endpoint, readwrite_user, USER_SECRET_KEY);
+    let console_admin = s3_client(&endpoint, console_admin_user, USER_SECRET_KEY);
+    let readonly = s3_client(&endpoint, readonly_user, USER_SECRET_KEY);
     let anonymous = anonymous_client(&endpoint).await;
 
     for row in MATRIX.iter().filter(|row| {
@@ -478,15 +513,30 @@ async fn core_configuration_reads(server: RustFSServer, gateway: bool) {
                 | S3Operation::GetBucketLogging
         )
     }) {
-        let (allowed, wrong_action) = if row.metric == S3Operation::GetBucketLogging {
-            (&logging, &policy)
-        } else {
-            (&policy, &logging)
+        // GHSA-67gh-pjf9-cq76: website, accelerate, and request-payment reads authorize their own actions.
+        let (allowed, wrong_action) = match row.metric {
+            S3Operation::GetBucketAccelerateConfiguration => (&accelerate_reader, &payment_reader),
+            S3Operation::GetBucketRequestPayment => (&payment_reader, &website_reader),
+            S3Operation::GetBucketWebsite => (&website_reader, &logging),
+            S3Operation::GetBucketLogging => (&logging, &accelerate_reader),
+            _ => unreachable!("only core bucket configuration reads"),
         };
         let operation = row.operation;
         let call = row.call;
         assert_eq!(call(allowed, CONFIGURED).await, Ok(()), "{operation} grant");
-        for (caller, bucket) in [(allowed, EMPTY), (wrong_action, CONFIGURED), (&anonymous, CONFIGURED)] {
+        assert_eq!(call(&readwrite, CONFIGURED).await, Ok(()), "{operation} readwrite");
+        assert_eq!(call(&console_admin, CONFIGURED).await, Ok(()), "{operation} consoleAdmin");
+        if row.metric == S3Operation::GetBucketAccelerateConfiguration {
+            assert_eq!(call(&aws_accelerate_reader, CONFIGURED).await, Ok(()), "{operation} AWS IAM alias grant");
+        }
+        for (caller, bucket) in [
+            (allowed, EMPTY),
+            (wrong_action, CONFIGURED),
+            (&policy, CONFIGURED),
+            (&policy_writer, CONFIGURED),
+            (&readonly, CONFIGURED),
+            (&anonymous, CONFIGURED),
+        ] {
             let error = call(caller, bucket).await.expect_err(operation);
             assert_eq!((error.code.as_deref(), error.status), (Some("AccessDenied"), Some(403)), "{operation}");
         }
@@ -917,12 +967,36 @@ async fn core_configuration_mutations(server: RustFSServer) {
 
     let endpoint = server.endpoint();
     let root = s3_client(&endpoint, server.access_key(), server.secret_key());
-    let writer = "coreconfigpolicywriter";
-    let reader = "coreconfigpolicyreader";
-    create_user_allowed_on_one_bucket(writer, "s3:PutBucketPolicy", WRITABLE).await;
-    create_user_allowed_on_one_bucket(reader, "s3:GetBucketPolicy", WRITABLE).await;
-    let writer = s3_client(&endpoint, writer, USER_SECRET_KEY);
-    let reader = s3_client(&endpoint, reader, USER_SECRET_KEY);
+    let policy_writer_user = "coreconfigpolicywriter";
+    let policy_other_writer_user = "coreconfigpolicyotherwriter";
+    let accelerate_writer_user = "coreconfigacceleratewriter";
+    let aws_accelerate_writer_user = "coreconfigawsacceleratewriter";
+    let payment_writer_user = "coreconfigpaymentwriter";
+    let website_writer_user = "coreconfigwebsitewriter";
+    let delete_website_writer_user = "coreconfigdeletewebsitewriter";
+    let wildcard_writer_user = "coreconfigwildcardwriter";
+    let readwrite_user = "coreconfigreadwritewriter";
+    let console_admin_user = "coreconfigconsoleadminwriter";
+    create_user_allowed_on_one_bucket(policy_writer_user, "s3:PutBucketPolicy", WRITABLE).await;
+    create_user_allowed_on_one_bucket(policy_other_writer_user, "s3:PutBucketPolicy", OTHER).await;
+    create_user_allowed_on_one_bucket(accelerate_writer_user, "s3:PutBucketAccelerateConfiguration", WRITABLE).await;
+    create_user_allowed_on_one_bucket(aws_accelerate_writer_user, "s3:PutAccelerateConfiguration", WRITABLE).await;
+    create_user_allowed_on_one_bucket(payment_writer_user, "s3:PutBucketRequestPayment", WRITABLE).await;
+    create_user_allowed_on_one_bucket(website_writer_user, "s3:PutBucketWebsite", WRITABLE).await;
+    create_user_allowed_on_one_bucket(delete_website_writer_user, "s3:DeleteBucketWebsite", WRITABLE).await;
+    create_user_allowed_on_one_bucket(wildcard_writer_user, "s3:*", WRITABLE).await;
+    create_user_with_builtin_policy(readwrite_user, "readwrite").await;
+    create_user_with_builtin_policy(console_admin_user, "consoleAdmin").await;
+    let policy = s3_client(&endpoint, policy_writer_user, USER_SECRET_KEY);
+    let policy_other = s3_client(&endpoint, policy_other_writer_user, USER_SECRET_KEY);
+    let accelerate_writer = s3_client(&endpoint, accelerate_writer_user, USER_SECRET_KEY);
+    let aws_accelerate_writer = s3_client(&endpoint, aws_accelerate_writer_user, USER_SECRET_KEY);
+    let payment_writer = s3_client(&endpoint, payment_writer_user, USER_SECRET_KEY);
+    let website_writer = s3_client(&endpoint, website_writer_user, USER_SECRET_KEY);
+    let delete_website_writer = s3_client(&endpoint, delete_website_writer_user, USER_SECRET_KEY);
+    let wildcard_writer = s3_client(&endpoint, wildcard_writer_user, USER_SECRET_KEY);
+    let readwrite = s3_client(&endpoint, readwrite_user, USER_SECRET_KEY);
+    let console_admin = s3_client(&endpoint, console_admin_user, USER_SECRET_KEY);
     let anonymous = anonymous_client(&endpoint).await;
 
     for row in MATRIX.iter().filter(|row| {
@@ -934,12 +1008,29 @@ async fn core_configuration_mutations(server: RustFSServer) {
                 | S3Operation::DeleteBucketWebsite
         )
     }) {
+        // GHSA-67gh-pjf9-cq76: website, accelerate, and request-payment mutations authorize their own actions.
+        let (writer, wrong_action) = match row.metric {
+            S3Operation::PutBucketAccelerateConfiguration => (&accelerate_writer, &payment_writer),
+            S3Operation::PutBucketRequestPayment => (&payment_writer, &website_writer),
+            S3Operation::PutBucketWebsite => (&website_writer, &delete_website_writer),
+            S3Operation::DeleteBucketWebsite => (&delete_website_writer, &accelerate_writer),
+            _ => unreachable!("only core bucket configuration mutations"),
+        };
         let operation = row.operation;
         let call = row.call;
-        assert_eq!(call(&writer, WRITABLE).await, Ok(()), "{operation} grant");
-        for (caller, bucket) in [(&writer, OTHER), (&reader, WRITABLE), (&anonymous, WRITABLE)] {
+        for (caller, bucket) in [
+            (writer, OTHER),
+            (wrong_action, WRITABLE),
+            (&policy, WRITABLE),
+            (&policy_other, OTHER),
+            (&anonymous, WRITABLE),
+        ] {
             let error = call(caller, bucket).await.expect_err(operation);
             assert_eq!((error.code.as_deref(), error.status), (Some("AccessDenied"), Some(403)), "{operation}");
+        }
+        assert_eq!(call(writer, WRITABLE).await, Ok(()), "{operation} grant");
+        if row.metric == S3Operation::PutBucketAccelerateConfiguration {
+            assert_eq!(call(&aws_accelerate_writer, WRITABLE).await, Ok(()), "{operation} AWS IAM alias grant");
         }
         let error = call(&root, MISSING).await.expect_err(operation);
         assert_eq!((error.code.as_deref(), error.status), (Some("NoSuchBucket"), Some(404)), "{operation}");
@@ -963,6 +1054,10 @@ async fn core_configuration_mutations(server: RustFSServer) {
             S3Operation::DeleteBucketWebsite => assert!(stored.website_config_xml.is_empty()),
             _ => unreachable!("only core bucket configuration mutations"),
         }
+
+        for privileged in [&wildcard_writer, &readwrite, &console_admin] {
+            assert_eq!(call(privileged, WRITABLE).await, Ok(()), "{operation} wildcard/builtin grant");
+        }
     }
     let stored = metadata_sys::get_config_from_disk(OTHER)
         .await
@@ -972,9 +1067,9 @@ async fn core_configuration_mutations(server: RustFSServer) {
     assert_eq!(stored.website_config_xml, WEBSITE_CONFIG);
 
     for (client, bucket, expected) in [
-        (&writer, WRITABLE, ("MalformedXML", 400)),
+        (&website_writer, WRITABLE, ("MalformedXML", 400)),
         (&root, MISSING, ("NoSuchBucket", 404)),
-        (&reader, WRITABLE, ("AccessDenied", 403)),
+        (&policy, WRITABLE, ("AccessDenied", 403)),
     ] {
         let result = client
             .put_bucket_website()
@@ -992,7 +1087,11 @@ async fn core_configuration_mutations(server: RustFSServer) {
             .website_config_xml
             .is_empty()
     );
-    assert_eq!(delete_bucket_website(&writer, WRITABLE).await, Ok(()), "delete without a stored website");
+    assert_eq!(
+        delete_bucket_website(&delete_website_writer, WRITABLE).await,
+        Ok(()),
+        "delete without a stored website"
+    );
 
     server.shutdown().await;
 }

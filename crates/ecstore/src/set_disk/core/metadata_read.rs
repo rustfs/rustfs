@@ -548,7 +548,7 @@ async fn flush_read_version_coalescer_pending(
         }
     }
 
-    let mut senders: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> = smallvec::SmallVec::with_capacity(pending.len());
+    let mut senders: smallvec::SmallVec<_, INLINE_READ_VERSION_BATCH_ITEMS> = smallvec::SmallVec::with_capacity(pending.len());
     let mut items = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostic-read-version-caller")]
     let mut contexts = Vec::with_capacity(pending.len());
@@ -559,7 +559,7 @@ async fn flush_read_version_coalescer_pending(
         contexts.push(request.context);
     }
 
-    let expected_items: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> =
+    let expected_items: smallvec::SmallVec<_, INLINE_READ_VERSION_BATCH_ITEMS> =
         items.iter().map(ExpectedBatchReadVersionItem::from).collect();
     record_read_version_coalescer_event("attempted_batch", items.len());
     let batch = async {
@@ -751,7 +751,7 @@ pub(in crate::set_disk) fn bounded_metadata_fanout_order(
     object: &str,
     total_disks: usize,
     default_parity_count: usize,
-) -> smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> {
+) -> smallvec::SmallVec<usize, MAX_ERASURE_SET_DRIVE_COUNT> {
     let mut order = smallvec::SmallVec::with_capacity(total_disks);
     if default_parity_count == 0 || default_parity_count >= total_disks {
         order.extend(0..total_disks);
@@ -893,7 +893,7 @@ impl MetadataFanoutDiagnostics {
             return Some(Duration::ZERO);
         }
 
-        let mut valid_latencies: smallvec::SmallVec<[Duration; MAX_ERASURE_SET_DRIVE_COUNT]> = self
+        let mut valid_latencies: smallvec::SmallVec<Duration, MAX_ERASURE_SET_DRIVE_COUNT> = self
             .observations
             .iter()
             .filter(|observation| observation.valid)
@@ -1084,8 +1084,8 @@ fn data_read_inline_missing_shards_are_pending(
         return false;
     }
     let distribution = &candidate.erasure.distribution;
-    let mut data_shards_seen_or_pending: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> =
-        smallvec::smallvec![false; data_shards];
+    let mut data_shards_seen_or_pending: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> =
+        std::iter::repeat_n(false, data_shards).collect();
     let mut missing_pending_data_shards = 0usize;
 
     for slot in slots {
@@ -1509,7 +1509,7 @@ impl SetDisks {
         if bound_stragglers {
             use futures::stream::{FuturesUnordered, StreamExt};
 
-            let fanout_host_progress: smallvec::SmallVec<[u64; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
+            let fanout_host_progress: smallvec::SmallVec<u64, MAX_ERASURE_SET_DRIVE_COUNT> = disks
                 .iter()
                 .map(|disk| match disk.as_deref() {
                     Some(Disk::Remote(remote)) => remote.host_completed_ops(),
@@ -1702,7 +1702,7 @@ impl SetDisks {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = stage_metrics_enabled.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
-        let mut tasks = smallvec::SmallVec::<[_; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(disks.len());
+        let mut tasks = smallvec::SmallVec::<_, MAX_ERASURE_SET_DRIVE_COUNT>::with_capacity(disks.len());
         tasks.resize(disks.len(), None);
         let mut observations = Vec::with_capacity(disks.len());
         let mut accumulator =

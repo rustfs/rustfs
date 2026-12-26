@@ -545,4 +545,104 @@ mod tests {
 
         assert_eq!(actual, plaintext);
     }
+
+    #[tokio::test]
+    async fn ghsa_pmvm_write_plan_multipart_direct_and_object_key_never_reuse_nonce() {
+        let first: Vec<u8> = (0..70_000).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        let second: Vec<u8> = (0..70_000).map(|i| ((i * 29 + 11) % 241) as u8).collect();
+        let part_two: Vec<u8> = (0..20_000).map(|i| ((i * 13 + 7) % 239) as u8).collect();
+        let key_bytes = [0x42u8; 32];
+        let base_nonce = [0x99u8; 12];
+
+        async fn encrypt_via_plan(data: &[u8], encryption: WriteEncryption) -> Vec<u8> {
+            let size = i64::try_from(data.len()).expect("part size fits i64");
+            let source =
+                HashReader::from_stream(Cursor::new(data.to_vec()), size, size, None, None, false).expect("part hash reader");
+            let mut reader = WritePlan::new()
+                .with_encryption(encryption)
+                .apply(source, size)
+                .expect("apply multipart write plan");
+            let mut ciphertext = Vec::new();
+            reader.read_to_end(&mut ciphertext).await.expect("encrypt part");
+            ciphertext
+        }
+
+        temp_env::async_with_vars([(rustfs_config::ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE, None::<&str>)], async {
+            #[cfg(not(feature = "m-compatible"))]
+            for object_key_mode in [false, true] {
+                let enc_part1 = || {
+                    if object_key_mode {
+                        WriteEncryption::multipart_object_key(key_bytes, 1)
+                    } else {
+                        WriteEncryption::multipart(key_bytes, base_nonce, 1)
+                    }
+                };
+                let enc_part2 = if object_key_mode {
+                    WriteEncryption::multipart_object_key(key_bytes, 2)
+                } else {
+                    WriteEncryption::multipart(key_bytes, base_nonce, 2)
+                };
+
+                let ct_first = encrypt_via_plan(&first, enc_part1()).await;
+                let ct_second = encrypt_via_plan(&second, enc_part1()).await;
+                let ct_part_two = encrypt_via_plan(&part_two, enc_part2).await;
+
+                // Both direct-key and object-key multipart writes must open with an
+                // authenticated 37-byte 0x03 segment-nonce frame carrying a fresh 12-byte nonce.
+                assert_eq!(ct_first[0], 0x03, "object_key_mode={object_key_mode}");
+                assert_eq!(ct_second[0], 0x03, "object_key_mode={object_key_mode}");
+                assert_ne!(
+                    &ct_first[9..21],
+                    &ct_second[9..21],
+                    "re-uploading part 1 must draw a distinct 12-byte segment nonce (object_key_mode={object_key_mode})"
+                );
+
+                let mut combined = ct_second;
+                combined.extend_from_slice(&ct_part_two);
+                let mut decrypt = if object_key_mode {
+                    decrypt_multipart_reader_with_object_key(Cursor::new(combined), key_bytes, vec![1, 2], 0)
+                } else {
+                    decrypt_multipart_reader(
+                        Cursor::new(combined),
+                        key_bytes,
+                        base_nonce,
+                        vec![1, 2],
+                        ReadEncryptionBackend::Legacy,
+                        0,
+                    )
+                };
+                let mut decoded = Vec::new();
+                decrypt
+                    .read_to_end(&mut decoded)
+                    .await
+                    .expect("multi-frame multipart object decrypts");
+                let mut expected = second.clone();
+                expected.extend_from_slice(&part_two);
+                assert_eq!(decoded, expected, "object_key_mode={object_key_mode}");
+            }
+
+            #[cfg(feature = "m-compatible")]
+            {
+                let ct_first = encrypt_via_plan(&first, WriteEncryption::multipart_object_key(key_bytes, 1)).await;
+                let ct_second = encrypt_via_plan(&second, WriteEncryption::multipart_object_key(key_bytes, 1)).await;
+                let ct_part_two = encrypt_via_plan(&part_two, WriteEncryption::multipart_object_key(key_bytes, 2)).await;
+
+                // DARE 2.0 header bytes [4..16] carry the per-upload random 12-byte stream nonce.
+                assert_ne!(&ct_first[4..16], &ct_second[4..16]);
+
+                let mut combined = ct_second;
+                combined.extend_from_slice(&ct_part_two);
+                let mut decrypt = decrypt_multipart_reader_with_object_key(Cursor::new(combined), key_bytes, vec![1, 2], 0);
+                let mut decoded = Vec::new();
+                decrypt
+                    .read_to_end(&mut decoded)
+                    .await
+                    .expect("multi-package object-key multipart object decrypts");
+                let mut expected = second.clone();
+                expected.extend_from_slice(&part_two);
+                assert_eq!(decoded, expected);
+            }
+        })
+        .await;
+    }
 }
