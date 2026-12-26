@@ -1,0 +1,217 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Local-process service control. The receiving node does not forward actions.
+
+use super::admin_v5::{etag_mismatch, read_json_body, valid_etag};
+use super::bucket_settings_v5::present_request_id;
+use super::cluster_v5::{authorize, local_node_generation};
+use super::mutation_receipt_v5::{Admission, Request};
+use super::{recovery_identity, system};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::AppContext;
+use crate::admin::utils::owned_json_response;
+use http::{Method, StatusCode};
+use matchit::Params;
+use rustfs_policy::policy::action::AdminAction;
+use rustfs_s3_types::{S3Result, s3_error};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub(super) struct RestartNodeV5Handler;
+pub(super) struct StopNodeV5Handler;
+
+#[derive(Clone, Copy)]
+enum Command {
+    Restart,
+    Stop,
+}
+
+impl Command {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Restart => "RestartNode",
+            Self::Stop => "StopNode",
+        }
+    }
+
+    fn receipt(self) -> Value {
+        let mut result = json!({"accepted":true,"state":"REQUESTED"});
+        if matches!(self, Self::Restart) {
+            result["warnings"] = json!(["RESTART_REQUIRES_PROCESS_MANAGER"]);
+        }
+        result
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Control {
+    etag: String,
+    reason: String,
+    #[serde(default, deserialize_with = "present_request_id")]
+    request_id: Option<String>,
+}
+
+impl Control {
+    fn target(&self, id: &str) -> S3Result<String> {
+        if id.len() != 64
+            || !id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || !valid_etag(&self.etag)
+            || self.reason.trim().is_empty()
+            || self.reason.len() > 512
+            || self.reason.chars().any(char::is_control)
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        Ok(format!("nodes/{id}"))
+    }
+}
+
+fn check_target(node: &str, etag: Option<&str>, local: &(String, String)) -> S3Result<()> {
+    if node != local.0 {
+        return Err(s3_error!(PreconditionFailed, "request must be sent to the selected node"));
+    }
+    if etag.is_some_and(|expected| expected != local.1) {
+        return Err(etag_mismatch());
+    }
+    Ok(())
+}
+
+async fn control(
+    mut req: AdminRequest,
+    params: Params<'_, '_>,
+    app: Arc<AppContext>,
+    command: Command,
+) -> S3Result<AdminResponse> {
+    if !cfg!(unix) {
+        return Err(s3_error!(NotImplemented));
+    }
+    if req.method() != Method::POST || req.uri().query().is_some() {
+        return Err(s3_error!(InvalidRequest));
+    }
+    let body: Control = read_json_body(&mut req).await?;
+    let node = body.target(params.get("node").ok_or_else(|| s3_error!(InvalidArgument))?)?;
+    recovery_identity::require_active(&req, &app)?;
+    let store = app.object_store();
+    recovery_identity::check(req.headers(), None, store.id)?;
+    let local = local_node_generation(&app)?;
+    check_target(&node, None, &local)?;
+
+    // A restarted process may acknowledge an earlier accepted request for the
+    // same node. Only fresh work requires the currently running generation.
+    let replay = Request::new(&req, command.method(), body.request_id.as_deref(), &(&node, &body.etag, &body.reason))?;
+    if let Some(receipt) = replay.lookup(&store).await? {
+        return owned_json_response(StatusCode::OK, &receipt);
+    }
+    check_target(&node, Some(&body.etag), &local)?;
+    let permit = match replay.begin(&store).await? {
+        Admission::Replay(receipt) => return owned_json_response(StatusCode::OK, &receipt),
+        Admission::Fresh(permit) => permit,
+    };
+    // Check again after durable admission. No await separates the last local
+    // identity check from scheduling this process's graceful shutdown.
+    recovery_identity::require_active(&req, &app)?;
+    check_target(&node, Some(&body.etag), &local_node_generation(&app)?)?;
+    system::request_graceful_shutdown();
+    let receipt = command.receipt();
+    permit.finish(&receipt).await?;
+    owned_json_response(StatusCode::OK, &receipt)
+}
+
+#[async_trait::async_trait]
+impl Operation for RestartNodeV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let app = authorize(&req, AdminAction::ServiceRestartAdminAction).await?;
+        control(req, params, app, Command::Restart).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for StopNodeV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let app = authorize(&req, AdminAction::ServiceStopAdminAction).await?;
+        control(req, params, app, Command::Stop).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn input() -> Control {
+        Control {
+            etag: format!("\"{}\"", "b".repeat(64)),
+            reason: "approved host maintenance".into(),
+            request_id: None,
+        }
+    }
+
+    #[test]
+    fn service_receipt_replay_never_changes_the_target_or_admits_an_old_generation() {
+        let body = input();
+        let node = body.target(&"a".repeat(64)).unwrap();
+        let local = (node.clone(), body.etag.clone());
+        assert!(check_target(&node, Some(&body.etag), &local).is_ok());
+        let other = (format!("nodes/{}", "c".repeat(64)), body.etag.clone());
+        for generation in [None, Some(body.etag.as_str())] {
+            assert_eq!(check_target(&node, generation, &other).unwrap_err().code().as_str(), "PreconditionFailed");
+        }
+        let replacement = (node.clone(), format!("\"{}\"", "d".repeat(64)));
+        assert!(check_target(&node, None, &replacement).is_ok());
+        assert_eq!(
+            check_target(&node, Some(&body.etag), &replacement)
+                .unwrap_err()
+                .code()
+                .as_str(),
+            "EtagMismatch"
+        );
+    }
+
+    #[test]
+    fn service_receipts_describe_admission_only_and_keep_distinct_operations() {
+        assert_eq!(Command::Stop.receipt(), json!({"accepted":true,"state":"REQUESTED"}));
+        assert_eq!(
+            Command::Restart.receipt(),
+            json!({
+                "accepted":true,"state":"REQUESTED","warnings":["RESTART_REQUIRES_PROCESS_MANAGER"]
+            })
+        );
+        assert_ne!(Command::Stop.method(), Command::Restart.method());
+    }
+
+    #[test]
+    fn service_controls_reject_ambiguous_actions_and_require_an_explicit_reason() {
+        let mut body = input();
+        let id = "1".repeat(64);
+        for reason in ["", " ", "unexpected\nline", "nul\0", &"a".repeat(513)] {
+            body.reason = reason.into();
+            assert!(body.target(&id).is_err());
+        }
+        body.reason = "a".repeat(512);
+        assert!(body.target(&id).is_ok());
+        for extras in [
+            json!({"action":"stop"}),
+            json!({"requestId":null}),
+            json!({"requestId":"bad"}),
+            json!({"force":true}),
+        ] {
+            let mut value = extras;
+            value["reason"] = json!("host maintenance");
+            value["etag"] = json!(body.etag);
+            assert!(serde_json::from_value::<Control>(value).is_err());
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn service_target_names_are_exact_lowercase_node_digests(id in ".{0,100}", length in 0..90usize) {
+            let body=input();
+            prop_assert_eq!(body.target(&id).is_ok(), id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            prop_assert_eq!(body.target(&"f".repeat(length)).is_ok(), length==64);
+            prop_assert!(body.target(&"F".repeat(length)).is_err());
+        }
+    }
+}
