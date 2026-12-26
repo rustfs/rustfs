@@ -192,7 +192,9 @@ impl Receipt {
             .and_then(|n| n.try_into().ok())
             .ok_or_else(unavailable)?;
         if plan.destination.observe(store, destination_bucket).await?.is_some() {
-            return Err(precondition());
+            let mut error = S3Error::new(S3ErrorCode::Custom("ObjectAlreadyExists".into()));
+            error.set_status_code(StatusCode::CONFLICT);
+            return Err(error);
         }
         let row = Self {
             version: 1,

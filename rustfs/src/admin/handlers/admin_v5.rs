@@ -670,6 +670,7 @@ pub(crate) fn error_body(code: StatusCode) -> Bytes {
             "METHOD_NOT_ALLOWED",
             "The HTTP method is not supported for this resource.",
         ),
+        StatusCode::PRECONDITION_FAILED => ("FAILED_PRECONDITION", "PRECONDITION_FAILED", "A request precondition was not met."),
         StatusCode::PAYLOAD_TOO_LARGE => ("RESOURCE_EXHAUSTED", "PAYLOAD_TOO_LARGE", "The request body is too large."),
         StatusCode::TOO_MANY_REQUESTS => ("RESOURCE_EXHAUSTED", "RATE_LIMITED", "Too many requests."),
         StatusCode::SERVICE_UNAVAILABLE => ("UNAVAILABLE", "SERVICE_UNAVAILABLE", "The service is temporarily unavailable."),
@@ -708,6 +709,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
     }
     if status == StatusCode::CONFLICT && error.code() == &S3ErrorCode::BucketAlreadyExists {
         let body = error_details(status, "ALREADY_EXISTS", "BUCKET_ALREADY_EXISTS", "The bucket already exists.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "ObjectAlreadyExists" {
+        let body = error_details(
+            status,
+            "ALREADY_EXISTS",
+            "OBJECT_ALREADY_EXISTS",
+            "The destination object already exists.",
+        );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
     if status == StatusCode::CONFLICT && error.code().as_str() == "GroupAlreadyExists" {

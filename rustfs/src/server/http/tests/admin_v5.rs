@@ -609,6 +609,65 @@ fn admin_v5_upload_preserves_early_refusals() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_transfer_rejects_an_existing_destination_and_a_stale_source_as_distinct_conflicts() {
+    crate::app::gating_test_env::run_large_stack_test("v5-transfer-conflicts", || async {
+        use crate::server::gateway_handlers::test_support::signed_body_request;
+        const BUCKET: &str = "transfer-conflicts";
+        let (env, slot, _legacy) = admin_fixture().await;
+        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
+            .await
+            .unwrap();
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        env.put_object_bytes(BUCKET, "source", b"source".to_vec()).await;
+        env.put_object_bytes(BUCKET, "existing", b"keep".to_vec()).await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        for (destination, code, status, reason) in [
+            ("existing", StatusCode::CONFLICT, "ALREADY_EXISTS", "OBJECT_ALREADY_EXISTS"),
+            ("absent", StatusCode::PRECONDITION_FAILED, "FAILED_PRECONDITION", "PRECONDITION_FAILED"),
+        ] {
+            let mut plan = json!({"mode":"MOVE", "source":{"bucket":BUCKET,"object":"source"},
+                "destination":{"bucket":BUCKET,"object":destination}});
+            if destination == "absent" {
+                plan["expectedSourceContentEtag"] = json!("stale");
+            }
+            let mut request = signed_body_request(
+                Method::POST,
+                "/rustfs/admin/v5/objectTransfers",
+                &format!("requestId={}", uuid::Uuid::new_v4()),
+                ROOT,
+                ROOT_SECRET,
+                Bytes::from(serde_json::to_vec(&plan).unwrap()),
+            );
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            let error = v5_json(answer(edge.clone(), request).await, code);
+            assert_eq!(error["error"]["code"], code.as_u16());
+            assert_eq!(error["error"]["status"], status);
+            assert_eq!(error["error"]["details"][0]["reason"], reason);
+        }
+        for (key, size) in [("source", 6), ("existing", 4)] {
+            let info = env
+                .ecstore
+                .get_object_info_for_delete(BUCKET, key, &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(info.size, size);
+        }
+        let absent = env
+            .ecstore
+            .get_object_info_for_delete(BUCKET, "absent", &Default::default())
+            .await
+            .unwrap_err();
+        assert!(crate::storage::storage_api::is_err_object_not_found(&absent));
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_deletion_receipt_is_private_paged_and_never_replays_against_a_replacement() {
     crate::app::gating_test_env::run_large_stack_test("v5-object-deletion", || async {
         const BUCKET: &str = "deletion-check";
