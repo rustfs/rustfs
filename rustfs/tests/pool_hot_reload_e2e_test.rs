@@ -38,6 +38,19 @@ fn find_distinct_port(used_ports: &[u16]) -> u16 {
     }
 }
 
+async fn assert_node_listeners(client: &Client, data: &str, management: &str) {
+    assert_ne!(data, management);
+    for endpoint in [data, management] {
+        for probe in ["/health", "/health/ready"] {
+            let url = format!("{endpoint}{probe}");
+            let response = client.get(&url).send().await.expect("probe node listener");
+            assert_eq!(response.status(), StatusCode::OK, "{url}");
+        }
+    }
+    let (status, _) = signed_http(client, data, Method::GET, "/rustfs/admin/v3/pools/maintenance/status", Vec::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     faster_hex::hex_string(digest.as_slice())
@@ -304,9 +317,7 @@ fn pool_maintenance_config_check_preflight_and_zero_downtime_hot_reload_e2e() {
         }
 
         // 3. Inspect baseline maintenance status.
-        let (wrong_listener, _) =
-            signed_http(&client, &endpoint, Method::GET, "/rustfs/admin/v3/pools/maintenance/status", Vec::new()).await;
-        assert_eq!(wrong_listener, StatusCode::NOT_FOUND);
+        assert_node_listeners(&client, &endpoint, &management).await;
         let (status, baseline) = signed_json_get(&client, &management, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK, "maintenance status should return 200: {baseline}");
         assert_eq!(baseline["active"], false);
@@ -726,6 +737,9 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
             .build()
             .expect("http client");
 
+        assert_node_listeners(&client, &ep1, &management1).await;
+        assert_node_listeners(&client, &ep2, &management2).await;
+
         // Seed a bucket + object on the 2-node distributed cluster.
         let (status, _) = signed_http(&client, &ep1, Method::PUT, "/dist-reload-bucket", Vec::new()).await;
         assert_eq!(status, StatusCode::OK, "create distributed bucket");
@@ -840,6 +854,9 @@ fn distributed_multi_node_partial_peer_commit_failure_and_retry_convergence_e2e(
             "node2 must converge onto exact targetGeneration: {n2_final}"
         );
 
+        assert_node_listeners(&client, &ep1, &management1).await;
+        assert_node_listeners(&client, &ep2, &management2).await;
+
         // Verify cross-node S3 GET & PUT after convergence.
         let (status, got_seed) = signed_http(&client, &ep2, Method::GET, "/dist-reload-bucket/seed.txt", Vec::new()).await;
         assert_eq!(status, StatusCode::OK);
@@ -920,6 +937,7 @@ fn multi_pool_1_to_2_to_3_expand_and_3_to_2_pool0_removal_with_concurrent_s3_io_
             .build()
             .expect("http client");
 
+        assert_node_listeners(&client, &endpoint, &management).await;
         let (status, baseline) = signed_json_get(&client, &management, "/rustfs/admin/v3/pools/maintenance/status").await;
         assert_eq!(status, StatusCode::OK);
         let pid_initial = baseline["processPid"].as_u64().expect("processPid");
