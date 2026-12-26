@@ -982,15 +982,19 @@ fn authorization_row(operation: &str) -> Option<Row> {
         dto::ListMultipartUploads::NAME => Row::Partial(Eval::Listing(S3Action::ListBucketMultipartUploadsAction)),
         dto::HeadBucket::NAME => Row::Full(Eval::Bucket(S3Action::ListBucketAction)),
         dto::GetBucketLocation::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketLocationAction)),
-        dto::GetBucketAccelerateConfiguration::NAME | dto::GetBucketRequestPayment::NAME | dto::GetBucketWebsite::NAME => {
-            Row::Full(Eval::Bucket(S3Action::GetBucketPolicyAction))
+        dto::GetBucketAccelerateConfiguration::NAME => {
+            Row::Full(Eval::Bucket(S3Action::GetBucketAccelerateConfigurationAction))
         }
+        dto::GetBucketRequestPayment::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketRequestPaymentAction)),
+        dto::GetBucketWebsite::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketWebsiteAction)),
         dto::GetBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketLoggingAction)),
         dto::PutBucketLogging::NAME | DeleteBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketLoggingAction)),
-        dto::PutBucketAccelerateConfiguration::NAME
-        | dto::PutBucketRequestPayment::NAME
-        | dto::PutBucketWebsite::NAME
-        | dto::DeleteBucketWebsite::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketPolicyAction)),
+        dto::PutBucketAccelerateConfiguration::NAME => {
+            Row::Full(Eval::Bucket(S3Action::PutBucketAccelerateConfigurationAction))
+        }
+        dto::PutBucketRequestPayment::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketRequestPaymentAction)),
+        dto::PutBucketWebsite::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketWebsiteAction)),
+        dto::DeleteBucketWebsite::NAME => Row::Full(Eval::Bucket(S3Action::DeleteBucketWebsiteAction)),
         dto::DeleteBucket::NAME => Row::Full(Eval::DeleteBucket),
         dto::GetBucketVersioning::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketVersioningAction)),
         dto::PutBucketVersioning::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketVersioningAction)),

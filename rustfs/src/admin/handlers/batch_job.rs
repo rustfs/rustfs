@@ -35,7 +35,10 @@
 //! When RustFS grows a real batch-job engine, these handlers should be rewired to
 //! it; the request parsing and response shapes here are intended to stay stable.
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{
+    AdminResourceScope, authenticate_envelope_credentials_with_context, authorize_admin_envelope,
+    authorize_authenticated_admin_envelope_with_context_and_scope,
+};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::utils::{extract_query_params, owned_json_response, read_compatible_admin_body};
@@ -92,6 +95,80 @@ fn detect_job_type(body: &[u8]) -> Option<String> {
     None
 }
 
+/// Collect S3 bucket names referenced by a batch-job definition. The handler
+/// rejects every job today, but authorization must still be scoped to the
+/// buckets the caller named so a bucket-scoped policy cannot cover another
+/// bucket's job.
+fn detect_job_buckets(body: &[u8]) -> Vec<String> {
+    let mut buckets = Vec::new();
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        collect_json_buckets(&value, &mut buckets);
+        return buckets;
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return buckets;
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.split(" #").next().unwrap_or(line).trim();
+        for mut segment in line.split(['{', '}', '[', ']', ',']) {
+            segment = segment.trim();
+            while let Some(rest) = segment.strip_prefix('-') {
+                if rest.starts_with(char::is_whitespace) || rest.starts_with(['"', '\'']) {
+                    segment = rest.trim_start();
+                } else {
+                    break;
+                }
+            }
+            let Some((key, value)) = segment.split_once(':') else {
+                continue;
+            };
+            if key.trim().trim_matches(['"', '\'']) != "bucket" {
+                continue;
+            }
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(value);
+            push_unique_bucket(&mut buckets, value);
+        }
+    }
+    buckets
+}
+
+fn collect_json_buckets(value: &serde_json::Value, buckets: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                if key == "bucket" {
+                    if let Some(bucket) = value.as_str() {
+                        push_unique_bucket(buckets, bucket);
+                    }
+                } else {
+                    collect_json_buckets(value, buckets);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_buckets(item, buckets);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_unique_bucket(buckets: &mut Vec<String>, bucket: &str) {
+    if !bucket.is_empty() && !buckets.iter().any(|existing| existing == bucket) {
+        buckets.push(bucket.to_string());
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ListBatchJobsResult {
     jobs: Vec<serde_json::Value>,
@@ -142,10 +219,26 @@ pub struct StartBatchJobHandler {}
 #[async_trait::async_trait]
 impl Operation for StartBatchJobHandler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let cred = validate_batch_job_admin_request(&req, AdminAction::StartBatchJobAction).await?;
+        let input_cred = req
+            .credentials()
+            .ok_or_else(|| s3_error!(InvalidRequest, "get cred failed"))?;
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
 
         let body =
             read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), &cred.secret_key).await?;
+
+        let actions = vec![Action::AdminAction(AdminAction::StartBatchJobAction)];
+        let buckets = detect_job_buckets(&body);
+        for bucket in buckets.iter().map(String::as_str).chain(buckets.is_empty().then_some("")) {
+            authorize_authenticated_admin_envelope_with_context_and_scope(
+                req.envelope(),
+                &cred,
+                owner,
+                actions.clone(),
+                AdminResourceScope::bucket(bucket),
+            )
+            .await?;
+        }
 
         if body.trim_ascii().is_empty() {
             return Err(s3_error!(InvalidRequest, "batch job definition is required"));
@@ -284,6 +377,35 @@ mod tests {
     #[test]
     fn detect_job_type_returns_none_for_unknown_type() {
         assert_eq!(detect_job_type(b"transmogrify:\n  foo: bar\n"), None);
+    }
+
+    #[test]
+    fn detect_job_buckets_collects_quoted_and_nested_bucket_fields() {
+        let body =
+            b"replicate:\n  source:\n    bucket: src\n  target:\n    - bucket: \"dst\" # comment\n    - { bucket: 'dst-flow' }\n";
+        assert_eq!(super::detect_job_buckets(body), ["src", "dst", "dst-flow"]);
+        assert!(super::detect_job_buckets(b"keyrotate:\n  apiVersion: v1\n").is_empty());
+        let json = br#"{"replicate":{"source":{"bucket":"src"},"target":[{"bucket":"dst"}]}}"#;
+        assert_eq!(super::detect_job_buckets(json), ["src", "dst"]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn detect_job_buckets_tolerates_arbitrary_input(text in ".{0,256}") {
+            let buckets = super::detect_job_buckets(text.as_bytes());
+            proptest::prop_assert!(buckets.iter().all(|bucket| !bucket.is_empty()));
+        }
+    }
+
+    #[test]
+    fn ghsa_cq6h_start_batch_job_authorizes_each_declared_bucket() {
+        let production = include_str!("batch_job.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("let buckets = detect_job_buckets(&body);"));
+        assert!(production.contains("authorize_authenticated_admin_envelope_with_context_and_scope("));
+        assert!(production.contains("AdminResourceScope::bucket(bucket)"));
     }
 
     /// `jobId` reaches the handler percent-decoded — the shared query parser

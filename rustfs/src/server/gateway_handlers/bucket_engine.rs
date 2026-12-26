@@ -32,12 +32,12 @@ use crate::bucket_engine::binding::engine_error;
 use crate::bucket_engine::dispatch::{self, ObjectRead};
 use crate::bucket_engine::rdma::{RDMA_BYTES_TRANSFERRED_HEADER, RDMA_REPLY_HEADER};
 use crate::runtime_sources::ServerContextSlot;
-use crate::storage_api::server::http::access::authorize_bucket_request;
+use crate::storage_api::server::http::access::{authorize_bucket_request, authorize_object_request};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rustfs_bucket_engine::{
-    BucketFeature, CustomOperationSpec, CustomRequest, ENGINE_OPERATION_QUERY, EngineObjectInfo, ListPage, ListQuery,
-    OperationAction, OperationName,
+    BucketFeature, CustomOperationKeyFormat, CustomOperationSpec, CustomRequest, ENGINE_OPERATION_QUERY, EngineObjectInfo,
+    ListPage, ListQuery, OperationAction, OperationName,
 };
 use rustfs_gateway::{Handler, HandlerResult, Operation, OperationFloor, Req, Resp, ServiceBuilder, dto};
 use rustfs_gateway_core::codec::{
@@ -499,17 +499,127 @@ fn operation_action(action: OperationAction) -> Action {
     })
 }
 
-async fn authorize_operation(envelope: &mut RequestEnvelope, input: &EngineOperationInput) -> S3Result<()> {
-    let operation = parse_operation(&input.operation)?;
-    let is_owner = envelope.req_info().is_some_and(|info| info.is_owner);
-    let (_, spec) = mask_resolution_error(is_owner, resolve_operation(input.bucket.as_str(), &operation))?;
-    authorize_bucket_request(envelope, input.bucket.as_str(), operation_action(spec.action)).await
+const MAX_ENGINE_OBJECT_KEY_BYTES: usize = 1024;
+const MAX_ENGINE_CUSTOM_OPERATION_KEYS: usize = 4096;
+
+#[derive(serde::Deserialize)]
+struct JsonKeysBody {
+    keys: Vec<String>,
 }
 
-async fn call_operation(input: EngineOperationInput, headers: &HeaderMap) -> S3Result<Resp<BucketEngineOperation>> {
-    // Resolved again: the binding may have changed since authorization, and
-    // the call must use the engine and limits that are current now.
+#[derive(serde::Deserialize)]
+struct HeaderItemsBody {
+    items: Vec<HeaderItemKey>,
+}
+
+#[derive(serde::Deserialize)]
+struct HeaderItemKey {
+    key: String,
+}
+
+fn validate_operation_key(key: &str) -> S3Result<()> {
+    crate::app::storage_api::object_usecase::validate_object_key(key, BucketEngineOperation::NAME)?;
+    if key.starts_with('/') || key.len() > MAX_ENGINE_OBJECT_KEY_BYTES {
+        return Err(s3_error!(InvalidArgument, "Invalid object key"));
+    }
+    Ok(())
+}
+
+/// Extracts and validates the object keys a custom operation acts on, so each
+/// one can be authorized against its own object ARN.
+fn operation_keys(format: CustomOperationKeyFormat, body: &Bytes) -> S3Result<Vec<String>> {
+    let invalid = |what: &str| s3_error!(InvalidArgument, "malformed engine operation request: {what}");
+    let keys = match format {
+        CustomOperationKeyFormat::Bucket => return Ok(Vec::new()),
+        CustomOperationKeyFormat::JsonKeys => serde_json::from_slice::<JsonKeysBody>(body)
+            .map(|request| request.keys)
+            .map_err(|_| invalid("expected a JSON object with a string keys array"))?,
+        CustomOperationKeyFormat::HeaderItemKeys => {
+            let Some(header_len) = body.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_le_bytes) else {
+                return Err(invalid("missing header length"));
+            };
+            let header_len = usize::try_from(header_len).map_err(|_| invalid("header length"))?;
+            let header_end = 4usize.checked_add(header_len).ok_or_else(|| invalid("header length"))?;
+            let header = body.get(4..header_end).ok_or_else(|| invalid("header length"))?;
+            serde_json::from_slice::<HeaderItemsBody>(header)
+                .map(|header| header.items.into_iter().map(|item| item.key).collect())
+                .map_err(|_| invalid("expected a JSON header with an items array of keyed entries"))?
+        }
+    };
+    if keys.len() > MAX_ENGINE_CUSTOM_OPERATION_KEYS {
+        return Err(s3_error!(
+            InvalidArgument,
+            "engine operation exceeds maximum of {} keys",
+            MAX_ENGINE_CUSTOM_OPERATION_KEYS
+        ));
+    }
+    for key in &keys {
+        validate_operation_key(key)?;
+    }
+    Ok(keys)
+}
+
+struct AuthorizedOperation {
+    bound: Arc<BoundBucket>,
+    spec: CustomOperationSpec,
+}
+
+impl std::fmt::Debug for AuthorizedOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedOperation")
+            .field("bucket", &self.bound.context.bucket)
+            .field("spec", &self.spec)
+            .finish()
+    }
+}
+
+async fn authorize_operation(envelope: &mut RequestEnvelope, input: &EngineOperationInput) -> S3Result<AuthorizedOperation> {
+    let operation = parse_operation(&input.operation)?;
+    let is_owner = envelope.req_info().is_some_and(|info| info.is_owner);
+    let (bound, spec) = mask_resolution_error(is_owner, resolve_operation(input.bucket.as_str(), &operation))?;
+    let action = operation_action(spec.action);
+    if u64::try_from(input.body.len()).unwrap_or(u64::MAX) > spec.max_request_bytes {
+        return Err(s3_error!(
+            EntityTooLarge,
+            "engine operation body exceeds {} bytes",
+            spec.max_request_bytes
+        ));
+    }
+    if spec.key_format == CustomOperationKeyFormat::Bucket {
+        authorize_bucket_request(envelope, input.bucket.as_str(), action).await?;
+        return Ok(AuthorizedOperation { bound, spec });
+    }
+    let keys = operation_keys(spec.key_format, &input.body)?;
+    if keys.is_empty() {
+        // An empty key list still asks for the object action, so it needs
+        // permission covering every key rather than only the bucket.
+        authorize_object_request(envelope, input.bucket.as_str(), "*", None, action).await?;
+        return Ok(AuthorizedOperation { bound, spec });
+    }
+    let mut authorized = std::collections::HashSet::with_capacity(keys.len());
+    for key in &keys {
+        if !authorized.insert(key.as_str()) {
+            continue;
+        }
+        authorize_object_request(envelope, input.bucket.as_str(), key, None, action).await?;
+    }
+    Ok(AuthorizedOperation { bound, spec })
+}
+
+async fn call_operation_with_resolved(
+    input: EngineOperationInput,
+    headers: &HeaderMap,
+    authorized: AuthorizedOperation,
+) -> S3Result<Resp<BucketEngineOperation>> {
+    // Re-check that the live bucket binding and declared operation spec still
+    // match the exact pair authorized in `authorize_operation`.
     let (bound, spec) = resolve(input.bucket.as_str(), &input.operation)?;
+    if !Arc::ptr_eq(&bound, &authorized.bound) || spec != authorized.spec {
+        return Err(S3Error::with_message(
+            S3ErrorCode::ServiceUnavailable,
+            "the bucket engine binding changed during the request",
+        ));
+    }
     if spec.action == OperationAction::PutObject {
         dispatch::refuse_encrypted_write(&bound, headers).await?;
     }
@@ -546,6 +656,12 @@ async fn call_operation(input: EngineOperationInput, headers: &HeaderMap) -> S3R
     Ok(Resp::new(response.body).with_extra_headers(headers))
 }
 
+#[cfg(test)]
+async fn call_operation(input: EngineOperationInput, headers: &HeaderMap) -> S3Result<Resp<BucketEngineOperation>> {
+    let (bound, spec) = resolve(input.bucket.as_str(), &input.operation)?;
+    call_operation_with_resolved(input, headers, AuthorizedOperation { bound, spec }).await
+}
+
 struct EngineOperations {
     server_ctx: Arc<ServerContextSlot>,
 }
@@ -560,12 +676,13 @@ impl Handler<BucketEngineOperation> for EngineOperations {
         let authorized = authorize_operation(&mut envelope, request.input()).await;
         let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
         let headers = envelope.headers().clone();
-        super::authorized_then(
-            authorized,
-            deferred,
-            || async move { call_operation(request.into_input(), &headers).await },
-        )
-        .await
+        let authorized = authorized.map_err(handler_error)?;
+        if let Some(refusal) = deferred {
+            return Err(refusal);
+        }
+        call_operation_with_resolved(request.into_input(), &headers, authorized)
+            .await
+            .map_err(handler_error)
     }
 }
 
@@ -600,10 +717,18 @@ pub(crate) fn dialect() -> Result<Dialect, Vec<DialectError>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::RequestHead;
     use crate::bucket_engine::EngineRegistry;
     use crate::bucket_engine::dispatch::test_support::{memory_bucket, put};
     use crate::bucket_engine::memory::{MemoryEngine, PREFIX_QUERY_OPERATION, PrefixQueryResponse};
-    use rustfs_bucket_engine::ObjectWriteMeta;
+    use crate::runtime_sources::ServerContextSlot;
+    use crate::storage_api::server::http::access::test_support::{
+        BucketOperations as _, MakeBucketOptions, ReqInfo, get_bucket_metadata, set_bucket_metadata,
+    };
+    use rustfs_bucket_engine::{
+        BucketContext, BucketEngineBinding, CustomResponse, EngineCapabilities, EngineDescriptor, EngineError, EngineName,
+        EngineResult, ObjectWriteMeta,
+    };
     use rustfs_gateway::Answer;
 
     /// Binds `bucket` to the memory engine in the process-wide registry the
@@ -682,6 +807,335 @@ mod tests {
         }
     }
 
+    #[test]
+    fn operation_keys_extracts_each_declared_request_format_and_rejects_unsafe_keys() {
+        assert_eq!(
+            operation_keys(CustomOperationKeyFormat::Bucket, &Bytes::from_static(b"anything")).expect("bucket format"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            operation_keys(CustomOperationKeyFormat::JsonKeys, &Bytes::from_static(br#"{"keys":["a","b"],"view":3}"#))
+                .expect("json keys"),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+        assert_eq!(
+            code(operation_keys(
+                CustomOperationKeyFormat::JsonKeys,
+                &Bytes::from_static(br#"{"keys":"a"}"#)
+            )),
+            S3ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            code(operation_keys(CustomOperationKeyFormat::JsonKeys, &Bytes::from_static(br#"{"view":1}"#))),
+            S3ErrorCode::InvalidArgument
+        );
+
+        let header = br#"{"items":[{"key":"a","size":1},{"key":"secret/b","size":0}],"view":2}"#;
+        let mut body = Vec::from((header.len() as u32).to_le_bytes());
+        body.extend_from_slice(header);
+        body.extend_from_slice(b"value");
+        assert_eq!(
+            operation_keys(CustomOperationKeyFormat::HeaderItemKeys, &Bytes::from(body)).expect("header item keys"),
+            vec!["a".to_owned(), "secret/b".to_owned()]
+        );
+
+        for malformed in [
+            Vec::new(),
+            b"\x01\x00".to_vec(),
+            u32::MAX.to_le_bytes().to_vec(),
+            [1u32.to_le_bytes().as_slice(), b"x"].concat(),
+            [6u32.to_le_bytes().as_slice(), b"notjsn"].concat(),
+            [17u32.to_le_bytes().as_slice(), b"{\"items\":\"bad\"}"].concat(),
+        ] {
+            assert_eq!(
+                code(operation_keys(CustomOperationKeyFormat::HeaderItemKeys, &Bytes::from(malformed))),
+                S3ErrorCode::InvalidArgument
+            );
+        }
+
+        let overlong = "k".repeat(MAX_ENGINE_OBJECT_KEY_BYTES + 1);
+        for unsafe_key in [
+            "",
+            "/",
+            "/secret/page",
+            "secret//page",
+            ".",
+            "..",
+            "secret/../public",
+            "../other-bucket/public",
+            "secret\\..\\public",
+            "a\0b",
+            "a\nb",
+            "a\rb",
+            "__XLDIR__",
+            "dir/__XLDIR__/file",
+            overlong.as_str(),
+        ] {
+            let json_body = Bytes::from(serde_json::to_vec(&serde_json::json!({"keys": ["ok", unsafe_key]})).expect("json"));
+            assert_eq!(
+                code(operation_keys(CustomOperationKeyFormat::JsonKeys, &json_body)),
+                S3ErrorCode::InvalidArgument,
+                "JsonKeys must reject unsafe key {unsafe_key:?}"
+            );
+            assert_eq!(
+                code(operation_keys(
+                    CustomOperationKeyFormat::HeaderItemKeys,
+                    &header_item_body(&[("ok", 1), (unsafe_key, 1)])
+                )),
+                S3ErrorCode::InvalidArgument,
+                "HeaderItemKeys must reject unsafe key {unsafe_key:?}"
+            );
+        }
+
+        let too_many_keys: Vec<String> = (0..=MAX_ENGINE_CUSTOM_OPERATION_KEYS).map(|i| format!("k{i}")).collect();
+        let too_many_json = Bytes::from(serde_json::to_vec(&serde_json::json!({"keys": too_many_keys})).expect("json"));
+        assert_eq!(
+            code(operation_keys(CustomOperationKeyFormat::JsonKeys, &too_many_json)),
+            S3ErrorCode::InvalidArgument
+        );
+        let too_many_items: Vec<(&str, usize)> = too_many_keys.iter().map(|k| (k.as_str(), 0usize)).collect();
+        assert_eq!(
+            code(operation_keys(
+                CustomOperationKeyFormat::HeaderItemKeys,
+                &header_item_body(&too_many_items)
+            )),
+            S3ErrorCode::InvalidArgument
+        );
+    }
+
+    struct KeyPutEngine {
+        descriptor: EngineDescriptor,
+    }
+
+    impl KeyPutEngine {
+        fn new() -> Self {
+            Self {
+                descriptor: EngineDescriptor {
+                    name: EngineName::new("auth-test").expect("static engine name is valid"),
+                    version: "1".to_owned(),
+                    config_version: 1,
+                    capabilities: EngineCapabilities {
+                        custom_operations: vec![CustomOperationSpec {
+                            name: OperationName::new("batch-write").expect("static operation name is valid"),
+                            action: OperationAction::PutObject,
+                            max_request_bytes: 256,
+                            key_format: CustomOperationKeyFormat::HeaderItemKeys,
+                        }],
+                        ..Default::default()
+                    },
+                },
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rustfs_bucket_engine::BucketEngine for KeyPutEngine {
+        fn descriptor(&self) -> &EngineDescriptor {
+            &self.descriptor
+        }
+
+        fn validate_config(&self, _binding: &BucketEngineBinding) -> EngineResult<()> {
+            Ok(())
+        }
+
+        async fn bind(&self, _bucket: &BucketContext) -> EngineResult<()> {
+            Ok(())
+        }
+
+        async fn attach(&self, _bucket: &BucketContext) -> EngineResult<()> {
+            Ok(())
+        }
+
+        async fn reconfigure(&self, _bucket: &BucketContext, _previous: &BucketEngineBinding) -> EngineResult<()> {
+            Ok(())
+        }
+
+        async fn holds_data(&self, _bucket: &BucketContext) -> EngineResult<bool> {
+            Ok(false)
+        }
+
+        async fn purge(&self, _bucket: &BucketContext) -> EngineResult<()> {
+            Ok(())
+        }
+
+        async fn custom_operation(&self, _bucket: &BucketContext, _request: CustomRequest) -> EngineResult<CustomResponse> {
+            Err(EngineError::UnknownOperation {
+                engine: self.descriptor.name.clone(),
+                operation: OperationName::new("batch-write").expect("static operation name is valid"),
+            })
+        }
+    }
+
+    fn anonymous_envelope(server: &Arc<ServerContextSlot>, headers: HeaderMap) -> RequestEnvelope {
+        let mut extensions = http::Extensions::new();
+        extensions.insert(Arc::clone(server));
+        extensions.insert(ReqInfo::default());
+        RequestEnvelope::from_parts(
+            RequestHead {
+                method: http::Method::POST,
+                uri: "/engine?x-rustfs-engine-op=prefix-query".parse().expect("valid URI"),
+                headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        )
+    }
+
+    fn header_item_body(items: &[(&str, usize)]) -> Bytes {
+        let header = serde_json::json!({
+            "items": items
+                .iter()
+                .map(|(key, size)| serde_json::json!({"key": key, "size": size}))
+                .collect::<Vec<_>>()
+        });
+        let header = serde_json::to_vec(&header).expect("header serializes");
+        let mut body = Vec::from((header.len() as u32).to_le_bytes());
+        body.extend_from_slice(&header);
+        body.resize(body.len() + items.iter().map(|(_, size)| *size).sum::<usize>(), b'x');
+        Bytes::from(body)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ghsa_mrjp_bucket_allow_does_not_bypass_object_deny_for_engine_operation_keys() {
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let server = ServerContextSlot::new();
+        assert!(server.install(crate::app::gating_test_env::shared_gating_ambient().await));
+        let make_bucket = |prefix: &'static str| {
+            let store = Arc::clone(&store);
+            async move {
+                let bucket = format!("gateway-engine-auth-{prefix}-{}", uuid::Uuid::new_v4().simple());
+                store
+                    .make_bucket(&bucket, &MakeBucketOptions::default())
+                    .await
+                    .expect("create bucket");
+                let policy = serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Principal": {"AWS": "*"},
+                            "Action": ["s3:GetObject", "s3:PutObject"],
+                            "Resource": format!("arn:aws:s3:::{bucket}/*"),
+                        },
+                        {
+                            "Effect": "Deny",
+                            "Principal": {"AWS": "*"},
+                            "Action": ["s3:GetObject", "s3:PutObject"],
+                            "Resource": format!("arn:aws:s3:::{bucket}/secret/*"),
+                        },
+                        {
+                            "Effect": "Deny",
+                            "Principal": {"AWS": "*"},
+                            "Action": ["s3:PutObject"],
+                            "Resource": format!("arn:aws:s3:::{bucket}/tagged/*"),
+                            "Condition": {
+                                "StringNotEquals": {
+                                    "s3:RequestObjectTag/env": "prod",
+                                },
+                            },
+                        },
+                    ],
+                });
+                let mut metadata = (*get_bucket_metadata(&bucket).await.expect("bucket metadata")).clone();
+                let policy_json = serde_json::to_vec(&policy).expect("policy json");
+                metadata.policy_config = Some(serde_json::from_slice(&policy_json).expect("policy config"));
+                metadata.policy_config_json = policy_json;
+                set_bucket_metadata(bucket.clone(), metadata)
+                    .await
+                    .expect("store bucket policy");
+                bucket
+            }
+        };
+
+        let query_bucket = make_bucket("query").await;
+        let _ = bind_memory_bucket(&query_bucket).await;
+        let query = |keys: &[&str]| EngineOperationInput {
+            bucket: bucket_name(&query_bucket),
+            operation: PREFIX_QUERY_OPERATION.to_owned(),
+            body: Bytes::from(serde_json::to_vec(&serde_json::json!({"keys": keys})).expect("query serializes")),
+        };
+
+        let mut envelope = anonymous_envelope(&server, HeaderMap::new());
+        authorize_operation(&mut envelope, &query(&["page", "page"]))
+            .await
+            .expect("allowed duplicate bucket keys pass");
+
+        let mut envelope = anonymous_envelope(&server, HeaderMap::new());
+        authorize_operation(&mut envelope, &query(&[]))
+            .await
+            .expect("empty key batch passes under bucket-wide object allow");
+
+        let mut envelope = anonymous_envelope(&server, HeaderMap::new());
+        let error = authorize_operation(&mut envelope, &query(&["page", "secret/page"]))
+            .await
+            .expect_err("denied object key in the same batch must refuse the request");
+        assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+
+        let mut envelope = anonymous_envelope(&server, HeaderMap::new());
+        let error = authorize_operation(&mut envelope, &query(&["secret/page"]))
+            .await
+            .expect_err("denied object key must refuse the request");
+        assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+
+        for unsafe_key in ["", "/", "secret/../page", "../other/page", "a\0b"] {
+            let mut envelope = anonymous_envelope(&server, HeaderMap::new());
+            let error = authorize_operation(&mut envelope, &query(&[unsafe_key]))
+                .await
+                .expect_err("unsafe key must fail closed before authorization grants access");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument, "unsafe key {unsafe_key:?}");
+        }
+
+        let write_bucket = make_bucket("write").await;
+        let registry = EngineRegistry::global();
+        let _ = registry.register_engine(Arc::new(KeyPutEngine::new()));
+        if let Some(task) = registry.publish(&write_bucket, Some((br#"{"engine":"auth-test","config_version":1}"#, 77))) {
+            task.await.expect("reconcile task");
+        }
+        let write = |items: &[(&str, usize)]| EngineOperationInput {
+            bucket: bucket_name(&write_bucket),
+            operation: "batch-write".to_owned(),
+            body: header_item_body(items),
+        };
+        let mut envelope = anonymous_envelope(&server, HeaderMap::new());
+        authorize_operation(&mut envelope, &write(&[("page", 4), ("page", 4)]))
+            .await
+            .expect("allowed write key passes");
+
+        let mut envelope = anonymous_envelope(&server, HeaderMap::new());
+        let error = authorize_operation(&mut envelope, &write(&[("page", 4), ("secret/page", 4)]))
+            .await
+            .expect_err("denied write key in the same batch must refuse the request");
+        assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+
+        let mut envelope = anonymous_envelope(&server, HeaderMap::new());
+        let error = authorize_operation(&mut envelope, &write(&[("tagged/page", 4)]))
+            .await
+            .expect_err("object-scoped PutObject condition must refuse untagged write");
+        assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+
+        let mut tagged_headers = HeaderMap::new();
+        tagged_headers.insert("x-amz-tagging", HeaderValue::from_static("env=prod"));
+        let mut envelope = anonymous_envelope(&server, tagged_headers);
+        authorize_operation(&mut envelope, &write(&[("tagged/page", 4)]))
+            .await
+            .expect("matching object-scoped PutObject condition passes");
+
+        // Body size cap must be enforced before parsing malformed header bytes.
+        let oversized = EngineOperationInput {
+            bucket: bucket_name(&write_bucket),
+            operation: "batch-write".to_owned(),
+            body: Bytes::from(vec![b'{'; 257]),
+        };
+        let mut envelope = anonymous_envelope(&server, HeaderMap::new());
+        let error = authorize_operation(&mut envelope, &oversized)
+            .await
+            .expect_err("oversized body must be rejected before header parsing");
+        assert_eq!(error.code(), &S3ErrorCode::EntityTooLarge);
+    }
+
     #[tokio::test]
     async fn prefix_query_runs_through_the_engine_with_filtered_headers() {
         let bound = bind_memory_bucket("gateway-call").await;
@@ -705,6 +1159,28 @@ mod tests {
         assert_eq!(
             code(call_operation(operation("gateway-call", r#"{"keys":"p1"}"#), &HeaderMap::new()).await),
             S3ErrorCode::InvalidArgument
+        );
+
+        let (stale_bound, stale_spec) = resolve("gateway-call", PREFIX_QUERY_OPERATION).expect("resolved");
+        if let Some(task) =
+            EngineRegistry::global().publish("gateway-call", Some((br#"{"engine":"memory","config_version":1}"#, 8)))
+        {
+            task.await.expect("reconcile rebind");
+        }
+        assert_eq!(
+            code(
+                call_operation_with_resolved(
+                    operation("gateway-call", r#"{"keys":["p1"]}"#),
+                    &HeaderMap::new(),
+                    AuthorizedOperation {
+                        bound: stale_bound,
+                        spec: stale_spec,
+                    }
+                )
+                .await
+            ),
+            S3ErrorCode::ServiceUnavailable,
+            "binding replacement between authorization and dispatch must fail closed"
         );
     }
 
