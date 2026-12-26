@@ -1014,6 +1014,10 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     result
 }
 
+fn requires_inactive_site_replication(method: &str) -> bool {
+    method == "ProvisionBucket" || super::groups_v5::is_group_write(method)
+}
+
 #[async_trait::async_trait]
 impl Operation for GetApiCapabilitiesHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -1026,12 +1030,12 @@ impl Operation for GetApiCapabilitiesHandler {
         }
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let mut methods = deployment_methods(&req, &store).await;
-        if methods.iter().any(|method| super::groups_v5::is_group_write(method))
+        if methods.iter().any(|method| requires_inactive_site_replication(method))
             && !crate::site_replication::site_replication_inactive_on(store)
                 .await
                 .unwrap_or(false)
         {
-            methods.retain(|method| !super::groups_v5::is_group_write(method));
+            methods.retain(|method| !requires_inactive_site_replication(method));
         }
         Ok(AdminResponse::new(StatusCode::OK, Body::from(render_capabilities(methods).to_string())))
     }
@@ -1078,6 +1082,13 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn site_replication_keeps_recovery_but_disables_new_bucket_setup_and_group_writes() {
+        assert!(requires_inactive_site_replication("ProvisionBucket"));
+        assert!(requires_inactive_site_replication("CreateGroup"));
+        assert!(!requires_inactive_site_replication("ResumeBucketProvisioning"));
     }
 
     #[test]
