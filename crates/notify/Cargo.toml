@@ -77,6 +77,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "fs"]
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
+urlencoding = { workspace = true }
 metrics = { workspace = true }
 
 # quick-xml dependencies for custom S3KeyFilter XML deserialization

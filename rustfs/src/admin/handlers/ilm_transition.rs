@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{current_action_credentials, object_store_from_envelope};
@@ -481,6 +481,18 @@ fn authorize_manual_transition_request<'a>(req: &'a AdminRequest) -> BoxFuture<'
     authorize_transition_admin_request(req, AdminAction::SetTierAction)
 }
 
+fn authorize_manual_transition_job_record<'a>(
+    req: &'a AdminRequest,
+    record: &'a ManualTransitionJobRecord,
+) -> BoxFuture<'a, S3Result<String>> {
+    let scope = if record.prefix.is_empty() {
+        AdminResourceScope::bucket(&record.bucket)
+    } else {
+        AdminResourceScope::bucket_object(&record.bucket, &record.prefix)
+    };
+    authorize_transition_admin_request_with_scope(req, AdminAction::SetTierAction, scope)
+}
+
 /// Recovery endpoints bind their audit actor to the authenticated access key
 /// (hashed, never the presented key itself); the credential pre-check keeps
 /// this endpoint family's historical missing-credentials message.
@@ -515,6 +527,24 @@ fn authorize_transition_admin_request<'a>(req: &'a AdminRequest, action: AdminAc
 fn transition_transaction_id_from_params(params: &Params<'_, '_>) -> S3Result<Uuid> {
     Uuid::parse_str(params.get("transaction_id").unwrap_or(""))
         .map_err(|_| s3_error!(InvalidArgument, "invalid transition transaction id"))
+}
+
+fn authorize_transition_admin_request_with_scope<'a>(
+    req: &'a AdminRequest,
+    action: AdminAction,
+    scope: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<String>> {
+    async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
+
+        authorize_admin_envelope_with_scope(req.envelope(), vec![Action::AdminAction(action)], scope).await?;
+
+        Ok(actor)
+    }
+    .boxed()
 }
 
 fn recovery_control_id_from_params(params: &Params<'_, '_>) -> S3Result<String> {
@@ -1609,8 +1639,34 @@ impl Operation for ManualTransitionRunHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
         let remote_addr = admin_remote_addr(&req).unwrap_or_default();
-        let actor = authorize_manual_transition_request(&req).await?;
-        let (bucket, options, run_mode) = match parse_manual_transition_query(req.uri().query()) {
+        let parsed = parse_manual_transition_query(req.uri().query());
+        let actor = match parsed.as_ref() {
+            Ok((bucket, options, _)) if !options.prefix.is_empty() => {
+                authorize_transition_admin_request_with_scope(
+                    &req,
+                    AdminAction::SetTierAction,
+                    AdminResourceScope::bucket_object(bucket, &options.prefix),
+                )
+                .await?
+            }
+            Ok((bucket, _, _)) => {
+                authorize_transition_admin_request_with_scope(
+                    &req,
+                    AdminAction::SetTierAction,
+                    AdminResourceScope::bucket(bucket),
+                )
+                .await?
+            }
+            Err(_) => {
+                authorize_transition_admin_request_with_scope(
+                    &req,
+                    AdminAction::SetTierAction,
+                    AdminResourceScope::bucket_object("", ""),
+                )
+                .await?
+            }
+        };
+        let (bucket, options, run_mode) = match parsed {
             Ok(parsed) => parsed,
             Err(err) => {
                 log_manual_transition_rejected("invalid_query_parameters", &request_id, &actor, &remote_addr);
@@ -1690,6 +1746,7 @@ impl Operation for ManualTransitionJobStatusHandler {
         let mut record = load_manual_transition_job_record(store.clone(), job_id)
             .await
             .map_err(|err| map_manual_transition_job_load_error(err, job_id))?;
+        authorize_manual_transition_job_record(&req, &record).await?;
         if record.state == ManualTransitionJobState::Running {
             let local_active = active_manual_transition_cancel_token(job_id).is_some();
             let leased_elsewhere = load_manual_transition_scope_admission(store.clone(), &record.scope_key)
@@ -1727,6 +1784,10 @@ impl Operation for ManualTransitionJobCancelHandler {
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
         };
+        let existing = load_manual_transition_job_record(store.clone(), job_id)
+            .await
+            .map_err(|err| map_manual_transition_job_load_error(err, job_id))?;
+        authorize_manual_transition_job_record(&req, &existing).await?;
         let record = request_manual_transition_job_cancel(store, job_id)
             .await
             .map_err(|err| map_manual_transition_job_load_error(err, job_id))?;
@@ -2109,8 +2170,13 @@ pub struct LegacyTransitionStateReconcileInspectHandler {}
 #[async_trait::async_trait]
 impl Operation for LegacyTransitionStateReconcileInspectHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authorize_transition_admin_request(&req, AdminAction::ListTierAction).await?;
-        let selector = parse_legacy_transition_state_reconcile_query(req.uri().query())?;
+        let selector = parse_legacy_transition_state_reconcile_query(req.uri().query());
+        let scope = match selector.as_ref() {
+            Ok(selector) => AdminResourceScope::bucket_object(&selector.bucket, &selector.object),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        authorize_transition_admin_request_with_scope(&req, AdminAction::ListTierAction, scope).await?;
+        let selector = selector?;
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(AdminS3ErrorCode::InternalError, "object store is not initialized"));
         };
@@ -2127,8 +2193,13 @@ pub struct LegacyTransitionStateReconcileApplyHandler {}
 #[async_trait::async_trait]
 impl Operation for LegacyTransitionStateReconcileApplyHandler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authorize_transition_admin_request(&req, AdminAction::SetTierAction).await?;
-        let selector = parse_legacy_transition_state_reconcile_query(req.uri().query())?;
+        let selector = parse_legacy_transition_state_reconcile_query(req.uri().query());
+        let scope = match selector.as_ref() {
+            Ok(selector) => AdminResourceScope::bucket_object(&selector.bucket, &selector.object),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        authorize_transition_admin_request_with_scope(&req, AdminAction::SetTierAction, scope).await?;
+        let selector = selector?;
         let store = object_store_from_envelope(req.envelope());
         let mut input = req.take_body();
         let body = input.store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await.map_err(|_| {
@@ -3454,6 +3525,60 @@ mod tests {
         assert!(log_block.contains("skipped_queue_full"));
         assert!(!log_block.contains("next_marker"));
         assert!(!log_block.contains("next_version_idmarker"));
+    }
+
+    #[test]
+    fn ghsa_cq6h_manual_transition_scopes_tier_actions_to_request_target() {
+        let src = include_str!("ilm_transition.rs");
+
+        let run = extract_block_between_markers(
+            src,
+            "impl Operation for ManualTransitionRunHandler",
+            "let Some(store) = object_store_from_envelope(req.envelope())",
+        );
+        assert!(run.contains("authorize_transition_admin_request_with_scope("));
+        assert!(run.contains("AdminAction::SetTierAction"));
+        assert!(run.contains("AdminResourceScope::bucket_object(bucket, &options.prefix)"));
+        assert!(run.contains("AdminResourceScope::bucket(bucket)"));
+
+        let inspect = extract_block_between_markers(
+            src,
+            "impl Operation for LegacyTransitionStateReconcileInspectHandler",
+            "let Some(store) = object_store_from_envelope(req.envelope())",
+        );
+        assert!(inspect.contains("authorize_transition_admin_request_with_scope("));
+        assert!(inspect.contains("AdminAction::ListTierAction"));
+        assert!(inspect.contains("AdminResourceScope::bucket_object(&selector.bucket, &selector.object)"));
+
+        let apply = extract_block_between_markers(
+            src,
+            "impl Operation for LegacyTransitionStateReconcileApplyHandler",
+            "let store = object_store_from_envelope(req.envelope())",
+        );
+        assert!(apply.contains("authorize_transition_admin_request_with_scope("));
+        assert!(apply.contains("AdminAction::SetTierAction"));
+        assert!(apply.contains("AdminResourceScope::bucket_object(&selector.bucket, &selector.object)"));
+
+        let status = extract_block_between_markers(
+            src,
+            "impl Operation for ManualTransitionJobStatusHandler",
+            "pub struct ManualTransitionJobCancelHandler",
+        );
+        assert!(status.contains("authorize_manual_transition_job_record(&req, &record).await?;"));
+        let cancel = extract_block_between_markers(
+            src,
+            "impl Operation for ManualTransitionJobCancelHandler",
+            "pub struct IlmRecoveryControlListHandler",
+        );
+        assert!(cancel.contains("authorize_manual_transition_job_record(&req, &existing).await?;"));
+
+        let helper = extract_block_between_markers(
+            src,
+            "fn authorize_transition_admin_request_with_scope",
+            "fn recovery_control_id_from_params",
+        );
+        assert!(helper.contains("authorize_admin_envelope_with_scope("));
+        assert!(helper.contains("MaskedAccessKey(input_cred.access_key())"));
     }
 
     fn extract_block_between_markers<'a>(src: &'a str, start_marker: &str, end_marker: &str) -> &'a str {

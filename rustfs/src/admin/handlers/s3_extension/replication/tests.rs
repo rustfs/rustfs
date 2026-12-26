@@ -67,6 +67,51 @@ fn parse_reset_start_target_defaults_reset_before_and_supports_older_than() {
 }
 
 #[test]
+fn parse_reset_start_target_rejects_older_than_out_of_range() {
+    let before = OffsetDateTime::now_utc();
+    let accepted: Uri = "/demo-bucket?replication-reset&older-than=100years"
+        .parse()
+        .expect("uri should parse");
+    let parsed = parse_reset_start_target(&accepted).expect("100 years should be accepted");
+    assert!(parsed.reset_before.expect("reset window") < before - time::Duration::days(36_000));
+
+    let nanosecond_carry: Uri = "/demo-bucket?replication-reset&older-than=1000000000ns"
+        .parse()
+        .expect("uri should parse");
+    let parsed = parse_reset_start_target(&nanosecond_carry).expect("1e9 ns should be accepted as one second");
+    let window = parsed.reset_before.expect("reset window");
+    let after = OffsetDateTime::now_utc();
+    assert!(window <= after - time::Duration::seconds(1));
+    assert!(window >= before - time::Duration::seconds(1) - time::Duration::seconds(1));
+
+    let max_seconds = 36_600i64 * 24 * 60 * 60;
+    let at_limit: Uri = format!("/demo-bucket?replication-reset&older-than={max_seconds}s")
+        .parse()
+        .expect("uri should parse");
+    let parsed = parse_reset_start_target(&at_limit).expect("exact 36,600-day limit should be accepted");
+    let window = parsed.reset_before.expect("reset window");
+    let after = OffsetDateTime::now_utc();
+    assert!(window <= after - time::Duration::seconds(max_seconds));
+    assert!(window >= before - time::Duration::seconds(max_seconds) - time::Duration::seconds(1));
+
+    let over_limit = format!("{}s", max_seconds + 1);
+    for older_than in [
+        "101years",
+        "20000years",
+        "18446744073709551615s",
+        "18446744073709551615s1000000000ns",
+        "18446744073709551615s%201000000000ns",
+        over_limit.as_str(),
+    ] {
+        let uri: Uri = format!("/demo-bucket?replication-reset&older-than={older_than}")
+            .parse()
+            .expect("uri should parse");
+        let err = parse_reset_start_target(&uri).expect_err("out-of-range duration must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest, "{older_than}");
+    }
+}
+
+#[test]
 fn resolve_replication_reset_target_arn_uses_single_existing_object_target_by_default() {
     let config = PersistedReplicationConfiguration {
         role: String::new(),

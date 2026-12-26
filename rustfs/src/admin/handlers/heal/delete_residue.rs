@@ -15,8 +15,9 @@
 use super::{
     ADMIN_PREFIX, AdminOperation, AdminRequest, AdminResponse, ApiError, Method, Operation, Params, S3ErrorCode, S3Result,
     S3Router, StatusCode, Uri, admin_error, is_reserved_or_invalid_bucket, is_valid_object_prefix, json_response,
-    validate_heal_admin_request,
+    validate_heal_admin_request_with_scope,
 };
+use crate::admin::auth::AdminResourceScope;
 use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::storage_api::runtime::ECStore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -120,8 +121,8 @@ fn response(result: &impl Serialize) -> S3Result<AdminResponse> {
     Ok(json_response(StatusCode::OK, bytes))
 }
 
-async fn authorized_store(req: &AdminRequest) -> S3Result<Arc<ECStore>> {
-    validate_heal_admin_request(req).await?;
+async fn authorized_store_with_scope(req: &AdminRequest, scope: AdminResourceScope<'_>) -> S3Result<Arc<ECStore>> {
+    validate_heal_admin_request_with_scope(req, scope).await?;
     object_store_from_envelope(req.envelope())
         .ok_or_else(|| admin_error(S3ErrorCode::ServiceUnavailable, "object store is not ready"))
 }
@@ -131,8 +132,10 @@ struct ListDeleteResidueHandler;
 #[async_trait::async_trait]
 impl Operation for ListDeleteResidueHandler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let store = authorized_store(&req).await?;
-        let q: ListQuery = query(req.uri())?;
+        let parsed = query::<ListQuery>(req.uri());
+        let bucket_scope = parsed.as_ref().map_or("", |q| q.bucket.as_str());
+        let store = authorized_store_with_scope(&req, AdminResourceScope::bucket(bucket_scope)).await?;
+        let q = parsed?;
         validate_bucket(&q.bucket)?;
         let page = store
             .list_delete_residue_candidates(&q.bucket, q.cursor, q.limit.unwrap_or(DEFAULT_LIMIT))
@@ -147,8 +150,13 @@ struct InspectDeleteResidueHandler;
 #[async_trait::async_trait]
 impl Operation for InspectDeleteResidueHandler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let store = authorized_store(&req).await?;
-        let q: Target = query(req.uri())?;
+        let parsed = query::<Target>(req.uri());
+        let scope = match parsed.as_ref() {
+            Ok(q) => AdminResourceScope::bucket_object(&q.bucket, &q.object),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        let store = authorized_store_with_scope(&req, scope).await?;
+        let q = parsed?;
         validate_target(&q.bucket, &q.object)?;
         let preview = store
             .inspect_delete_residue(&q.bucket, &q.object, q.pool, q.set)
@@ -163,8 +171,11 @@ struct DiscardDeleteResidueHandler;
 #[async_trait::async_trait]
 impl Operation for DiscardDeleteResidueHandler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let store = authorized_store(&req).await?;
+        if req.credentials().is_none() {
+            return Err(admin_error(S3ErrorCode::InvalidRequest, "authentication required"));
+        }
         if req.uri().query().is_some() {
+            validate_heal_admin_request_with_scope(&req, AdminResourceScope::bucket_object("", "")).await?;
             return Err(admin_error(S3ErrorCode::InvalidArgument, "discard accepts only a JSON body"));
         }
         let body = req
@@ -172,7 +183,13 @@ impl Operation for DiscardDeleteResidueHandler {
             .store_all_limited(16 * 1024)
             .await
             .map_err(|_| admin_error(S3ErrorCode::InvalidRequest, "delete residue request too large or unreadable"))?;
-        let q = parse_discard(&body)?;
+        let parsed = parse_discard(&body);
+        let scope = match parsed.as_ref() {
+            Ok(q) => AdminResourceScope::bucket_object(&q.bucket, &q.object),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        let store = authorized_store_with_scope(&req, scope).await?;
+        let q = parsed?;
         let result = store
             .discard_delete_residue(&q.bucket, &q.object, q.pool, q.set, &q.expected_fingerprint)
             .await
@@ -184,6 +201,18 @@ impl Operation for DiscardDeleteResidueHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ghsa_cq6h_delete_residue_handlers_scope_heal_to_target() {
+        let production = include_str!("delete_residue.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("validate_heal_admin_request_with_scope("));
+        assert!(production.contains("AdminResourceScope::bucket(bucket_scope)"));
+        assert!(production.contains("AdminResourceScope::bucket_object(&q.bucket, &q.object)"));
+        assert!(!production.contains("validate_heal_admin_request(req)"));
+    }
 
     #[test]
     fn delete_residue_requires_an_exact_unambiguous_target() {

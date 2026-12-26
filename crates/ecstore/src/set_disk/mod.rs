@@ -7419,7 +7419,7 @@ fn inline_erasure_shard_file_size(total_length: usize, block_size: usize, data_s
     num_shards * shard_size + last_shard_size
 }
 
-type InlineDataShardFiles<'a> = smallvec::SmallVec<[&'a FileInfo; shard_source::INLINE_SHARD_SLOTS]>;
+type InlineDataShardFiles<'a> = smallvec::SmallVec<&'a FileInfo, { shard_source::INLINE_SHARD_SLOTS }>;
 
 fn collect_inline_data_shard_fileinfos_by_index<'a>(
     parts_metadata: &'a [FileInfo],
@@ -7457,8 +7457,8 @@ fn collect_inline_data_shard_fileinfos_from_observations<'a>(
     if data_shards == 0 || data_shards != fi.erasure.data_blocks || data_shards > distribution.len() {
         return Err(GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_GEOMETRY);
     }
-    let mut data_files: smallvec::SmallVec<[Option<&FileInfo>; shard_source::INLINE_SHARD_SLOTS]> =
-        smallvec::smallvec![None; data_shards];
+    let mut data_files: smallvec::SmallVec<Option<&FileInfo>, { shard_source::INLINE_SHARD_SLOTS }> =
+        std::iter::repeat_n(None, data_shards).collect();
     let mut geometry_validated = false;
 
     for (disk_index, file_info) in observations {
