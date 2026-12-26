@@ -167,6 +167,26 @@ pub struct PolicyNameQuery {
     pub name: String,
 }
 
+pub(crate) fn validate_policy_name(name: &str) -> S3Result<()> {
+    if name.is_empty() {
+        return Err(s3_error!(InvalidArgument, "policy name is required"));
+    }
+    if matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
+        return Err(s3_error!(InvalidArgument, "policy name contains invalid path characters"));
+    }
+    if name.contains(',') {
+        return Err(s3_error!(InvalidArgument, "policy name contains a comma"));
+    }
+    if has_space_be(name) {
+        return Err(s3_error!(InvalidArgument, "policy name contains spaces"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(s3_error!(InvalidArgument, "policy name contains control characters"));
+    }
+    rustfs_iam::store::object::validate_iam_policy_name(name).map_err(|_| s3_error!(InvalidArgument, "invalid policy name"))?;
+    Ok(())
+}
+
 pub struct AddCannedPolicy {}
 #[async_trait::async_trait]
 impl Operation for AddCannedPolicy {
@@ -187,13 +207,7 @@ impl Operation for AddCannedPolicy {
             }
         };
 
-        if query.name.is_empty() {
-            return Err(s3_error!(InvalidArgument, "policy name is required"));
-        }
-
-        if has_space_be(&query.name) {
-            return Err(s3_error!(InvalidArgument, "policy name contains spaces"));
-        }
+        validate_policy_name(&query.name)?;
 
         if rustfs_policy::policy::default::DEFAULT_POLICIES
             .iter()
@@ -306,9 +320,7 @@ impl Operation for InfoCannedPolicy {
             }
         };
 
-        if query.name.is_empty() {
-            return Err(s3_error!(InvalidArgument, "policy name is required"));
-        }
+        validate_policy_name(&query.name)?;
 
         let policies = MappedPolicy::new(&query.name).to_slice();
         if policies.len() != 1 {
@@ -361,9 +373,7 @@ impl Operation for RemoveCannedPolicy {
             }
         };
 
-        if query.name.is_empty() {
-            return Err(s3_error!(InvalidArgument, "policy name is required"));
-        }
+        validate_policy_name(&query.name)?;
 
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InternalError, "iam is not initialized"));
@@ -678,18 +688,8 @@ fn validate_policy_association_req(req: &PolicyAssociationReq) -> S3Result<()> {
         }
 
         // Mapped policies are joined with commas, so an association name with a
-        // comma would silently attach or detach several policies.
-        if policy.contains(',') {
-            return Err(s3_error!(InvalidArgument, "policy name contains a comma"));
-        }
-
-        if has_space_be(policy) {
-            return Err(s3_error!(InvalidArgument, "policy name contains spaces"));
-        }
-
-        if policy.chars().any(char::is_control) {
-            return Err(s3_error!(InvalidArgument, "policy name contains control characters"));
-        }
+        // comma or path/whitespace/control characters must be rejected upfront.
+        validate_policy_name(policy)?;
     }
 
     let has_user = !req.user.is_empty();
@@ -1268,6 +1268,42 @@ mod tests {
     }
 
     #[test]
+    fn ghsa_v9wq_policy_name_validation_rejects_traversal_and_separators() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../policies/readwrite",
+            "./readwrite",
+            "readwrite/",
+            "/readwrite",
+            "policies/readwrite",
+            "..\\policies\\readwrite",
+            ".\\readwrite",
+            "readwrite\\",
+            "policy\0name",
+            "policy,name",
+            "policy name",
+            "policy\tname",
+            "policy\r\nname",
+            "policy\x7fname",
+        ] {
+            let err = validate_policy_name(name).expect_err("invalid policy name must be rejected");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "policy name {name:?}");
+            let assoc_err = validate_policy_association_req(&PolicyAssociationReq {
+                policies: vec![name.to_string()],
+                user: "user-a".to_string(),
+                group: String::new(),
+            })
+            .expect_err("invalid policy association name must be rejected");
+            assert_eq!(assoc_err.code(), &S3ErrorCode::InvalidArgument, "association policy name {name:?}");
+        }
+        for name in ["custom-policy", "team.policy_1", "KMSKeyUser", "policy+1=2@org"] {
+            validate_policy_name(name).unwrap_or_else(|err| panic!("valid policy name {name:?} rejected: {err}"));
+        }
+    }
+
+    #[test]
     fn policy_association_req_requires_exactly_one_target() {
         let err = validate_policy_association_req(&PolicyAssociationReq {
             policies: vec!["readonly".to_string()],
@@ -1713,5 +1749,128 @@ mod tests {
                 "rejected builtin association must not write a mapping (is_attach={is_attach})"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ghsa_v9wq_add_canned_policy_rejects_traversal_names() {
+        const POLICY_BODY: &[u8] =
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::*"]}]}"#;
+        let fixture = service_account_admin_fixture(
+            "v9wq-root-access",
+            "v9wq-root-secret",
+            "v9wq-parent",
+            "v9wq-service-account",
+            "v9wq-service-account-secret",
+        )
+        .await;
+        let readwrite_before = fixture.iam.get_policy_doc("readwrite").await.expect("built-in readwrite");
+        let request = |method: Method, uri: String, body: Vec<u8>| {
+            TestRequest::new(method, uri)
+                .credentials("v9wq-root-access", "v9wq-root-secret", None)
+                .body(body)
+                .build()
+        };
+        let add = AddCannedPolicy {};
+        let info = InfoCannedPolicy {};
+        let remove = RemoveCannedPolicy {};
+        for encoded_name in [
+            "..%2Fpolicies%2Freadwrite",
+            ".%2Freadwrite",
+            "readwrite%2F",
+            "%2Freadwrite",
+            "policies%2Freadwrite",
+            "..%5Cpolicies%5Creadwrite",
+            ".%5Creadwrite",
+            "readwrite%5C",
+            "readwrite%00",
+            "readwrite%2CconsoleAdmin",
+            "readwrite%20admin",
+            ".",
+            "..",
+        ] {
+            let cases: [(&dyn Operation, Method, String, Vec<u8>); 3] = [
+                (
+                    &add,
+                    Method::PUT,
+                    format!("/rustfs/admin/v3/add-canned-policy?name={encoded_name}"),
+                    POLICY_BODY.to_vec(),
+                ),
+                (
+                    &info,
+                    Method::GET,
+                    format!("/rustfs/admin/v3/info-canned-policy?name={encoded_name}"),
+                    Vec::new(),
+                ),
+                (
+                    &remove,
+                    Method::DELETE,
+                    format!("/rustfs/admin/v3/remove-canned-policy?name={encoded_name}"),
+                    Vec::new(),
+                ),
+            ];
+            for (operation, method, uri, body) in cases {
+                let req = request(method, uri.clone(), body);
+                let error = crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+                    operation.call(req, Params::new()).await
+                })
+                .await
+                .expect_err("a traversal or invalid policy name must be rejected");
+                assert_eq!(error.code(), &S3ErrorCode::InvalidArgument, "{uri}");
+            }
+        }
+
+        let policy = Policy::parse_config(POLICY_BODY).expect("parse test policy");
+        for raw_name in ["../policies/readwrite", "./readwrite", "readwrite/", r"..\policies\readwrite"] {
+            assert!(matches!(
+                fixture.iam.set_policy(raw_name, policy.clone()).await,
+                Err(rustfs_iam::error::Error::InvalidArgument)
+            ));
+            assert!(matches!(
+                fixture.iam.get_policy_doc(raw_name).await,
+                Err(rustfs_iam::error::Error::InvalidArgument)
+            ));
+            assert!(matches!(
+                fixture.iam.delete_policy(raw_name, true).await,
+                Err(rustfs_iam::error::Error::InvalidArgument)
+            ));
+            assert!(!fixture.iam.policy_exists(raw_name).await.expect("policy_exists"));
+        }
+        assert!(
+            !fixture
+                .iam
+                .policy_exists(r"EXAMPLE\Domain Users")
+                .await
+                .expect("directory group lookup")
+        );
+
+        let valid_put = request(
+            Method::PUT,
+            "/rustfs/admin/v3/add-canned-policy?name=v9wq-valid-policy".to_string(),
+            POLICY_BODY.to_vec(),
+        );
+        crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+            add.call(valid_put, Params::new()).await
+        })
+        .await
+        .expect("valid policy name with the same body must succeed");
+
+        let reloaded_docs = fixture.iam.list_policy_docs("").await.expect("reload policy docs");
+        assert!(reloaded_docs.contains_key("v9wq-valid-policy"));
+        let reloaded_readwrite = reloaded_docs.get("readwrite").expect("reloaded built-in readwrite");
+        let expected_readwrite = serde_json::to_value(&readwrite_before.policy).expect("serialize before");
+        assert_eq!(
+            serde_json::to_value(&reloaded_readwrite.policy).expect("serialize reloaded"),
+            expected_readwrite
+        );
+        let readwrite_after = fixture
+            .iam
+            .get_policy_doc("readwrite")
+            .await
+            .expect("built-in readwrite after");
+        assert_eq!(
+            serde_json::to_value(&readwrite_after.policy).expect("serialize after"),
+            expected_readwrite
+        );
     }
 }

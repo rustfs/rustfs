@@ -255,6 +255,31 @@ impl Condition {
         }
     }
 
+    pub(crate) fn evaluate_for_effect<'a>(
+        &'a self,
+        quantifier: Quantifier,
+        values: &'a HashMap<String, Vec<String>>,
+        resolver: Option<&'a dyn PolicyVariableResolver>,
+        deny: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            use Condition::*;
+            match self {
+                StringLike(s) | ArnLike(s) => s.evaluate_like_for_effect(quantifier, false, deny, values, resolver).await,
+                StringNotLike(s) | ArnNotLike(s) => s.evaluate_like_for_effect(quantifier, true, deny, values, resolver).await,
+                IpAddress(s) => s.evaluate_for_effect(quantifier, false, deny, values),
+                NotIpAddress(s) => s.evaluate_for_effect(quantifier, true, deny, values),
+                IfExists(inner) => {
+                    if !inner.has_any_key_in(values) {
+                        return true;
+                    }
+                    inner.evaluate_for_effect(quantifier, values, resolver, deny).await
+                }
+                _ => self.evaluate_with_resolver(quantifier, values, resolver).await,
+            }
+        })
+    }
+
     pub fn evaluate_with_resolver<'a>(
         &'a self,
         quantifier: Quantifier,
@@ -264,7 +289,7 @@ impl Condition {
         Box::pin(async move {
             use Condition::*;
 
-            let r = match self {
+            match self {
                 StringEquals(s) => {
                     s.evaluate_with_resolver(quantifier, false, false, false, values, resolver)
                         .await
@@ -305,42 +330,32 @@ impl Condition {
                     s.evaluate_with_resolver(quantifier, false, false, true, values, resolver)
                         .await
                 }
-                BinaryEquals(s) => s.evaluate(values),
-                IpAddress(s) => s.evaluate(values),
-                NotIpAddress(s) => s.evaluate(values),
-                Null(s) => s.evaluate_null(values),
-                Bool(s) => s.evaluate_bool(values),
-                NumericEquals(s) => s.evaluate(i64::eq, false, values),
-                NumericNotEquals(s) => s.evaluate(i64::ne, true, values),
-                NumericLessThan(s) => s.evaluate(i64::lt, false, values),
-                NumericLessThanEquals(s) => s.evaluate(i64::le, false, values),
-                NumericGreaterThan(s) => s.evaluate(i64::gt, false, values),
-                NumericGreaterThanIfExists(s) => s.evaluate(i64::gt, true, values),
-                NumericGreaterThanEquals(s) => s.evaluate(i64::ge, false, values),
-                DateEquals(s) => s.evaluate(OffsetDateTime::eq, false, values),
-                DateNotEquals(s) => s.evaluate(OffsetDateTime::ne, true, values),
-                DateLessThan(s) => s.evaluate(OffsetDateTime::lt, false, values),
-                DateLessThanEquals(s) => s.evaluate(OffsetDateTime::le, false, values),
-                DateGreaterThan(s) => s.evaluate(OffsetDateTime::gt, false, values),
-                DateGreaterThanEquals(s) => s.evaluate(OffsetDateTime::ge, false, values),
+                BinaryEquals(s) => s.evaluate_with_quantifier(quantifier, values),
+                IpAddress(s) => s.evaluate_with_quantifier(quantifier, false, values),
+                NotIpAddress(s) => s.evaluate_with_quantifier(quantifier, true, values),
+                Null(s) => s.evaluate_null_with_quantifier(quantifier, values),
+                Bool(s) => s.evaluate_bool_with_quantifier(quantifier, values),
+                NumericEquals(s) => s.evaluate_with_quantifier(quantifier, i64::eq, false, false, values),
+                NumericNotEquals(s) => s.evaluate_with_quantifier(quantifier, i64::ne, false, true, values),
+                NumericLessThan(s) => s.evaluate_with_quantifier(quantifier, i64::lt, false, false, values),
+                NumericLessThanEquals(s) => s.evaluate_with_quantifier(quantifier, i64::le, false, false, values),
+                NumericGreaterThan(s) => s.evaluate_with_quantifier(quantifier, i64::gt, false, false, values),
+                NumericGreaterThanIfExists(s) => s.evaluate_with_quantifier(quantifier, i64::gt, true, false, values),
+                NumericGreaterThanEquals(s) => s.evaluate_with_quantifier(quantifier, i64::ge, false, false, values),
+                DateEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::eq, false, false, values),
+                DateNotEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::ne, false, true, values),
+                DateLessThan(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::lt, false, false, values),
+                DateLessThanEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::le, false, false, values),
+                DateGreaterThan(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::gt, false, false, values),
+                DateGreaterThanEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::ge, false, false, values),
                 IfExists(inner) => {
                     if !inner.has_any_key_in(values) {
                         return true;
                     }
                     return inner.evaluate_with_resolver(quantifier, values, resolver).await;
                 }
-            };
-
-            if self.is_negate() { !r } else { r }
+            }
         })
-    }
-
-    #[inline]
-    pub fn is_negate(&self) -> bool {
-        use Condition::*;
-        // StringNotEquals/StringNotEqualsIgnoreCase handle negation via the
-        // `negate` parameter in `evaluate_with_resolver`; do NOT negate again here.
-        matches!(self, NotIpAddress(_))
     }
 
     pub fn serialize_map<T: SerializeMap>(&self, se: &mut T) -> Result<(), T::Error> {

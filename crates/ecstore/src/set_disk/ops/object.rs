@@ -5255,7 +5255,7 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
             continue;
         }
 
-        let mut next_values = smallvec::SmallVec::<[(&str, &str); 2]>::new();
+        let mut next_values = smallvec::SmallVec::<(&str, &str), 2>::new();
         for &canonical_key in value_keys {
             if let Some(value) = inbound.get(canonical_key) {
                 if canonical_key == AMZ_OBJECT_TAGGING && value.is_empty() {
@@ -13899,7 +13899,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 if let Some(t) = &mut timing {
                     t.transaction = transaction_summary.started.elapsed();
                 }
-                let mut failures = smallvec::SmallVec::<[(&str, Error); 1]>::new();
+                let mut failures = smallvec::SmallVec::<(&str, Error), 1>::new();
                 for (key, result) in keys.into_iter().zip(acquired) {
                     match result {
                         Ok(guard) => {

@@ -783,11 +783,17 @@ fn header_values(headers: &HeaderMap, name: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_list_query_condition_key(key: &str) -> bool {
+    let bare = key.strip_prefix("s3:").or_else(|| key.strip_prefix("S3:")).unwrap_or(key);
+    LIST_QUERY_KEYS.iter().any(|reserved| bare.eq_ignore_ascii_case(reserved))
+}
+
 /// Whether a request header is forbidden from contributing to policy condition key
 /// `key`, either because the server already derived that key from verified state or
-/// because it is a well-known identity/context key that only the server may populate.
+/// because it is a well-known identity/context/listing key that only the server may populate.
 fn is_reserved_condition_key(key: &str, server_derived: &HashMap<String, Vec<String>>) -> bool {
     server_derived.contains_key(key)
+        || is_list_query_condition_key(key)
         || OBJECT_LOCK_HEADERS
             .iter()
             .any(|header| key.eq_ignore_ascii_case(header.trim_start_matches("x-amz-")))

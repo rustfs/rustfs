@@ -101,10 +101,31 @@ pub(super) fn admit<'a>(
             }
         };
         envelope.install_req_info(req_info);
+        reject_sigv2_x_id_query(is_sigv2, envelope.uri().query())?;
         admit_operation(envelope.method(), envelope.headers(), envelope.uri().query(), operation, signature)?;
         enforce_sigv2_body_digest_requirement(is_sigv2, envelope.method(), envelope.headers(), operation)?;
         Ok(envelope)
     })
+}
+
+/// SigV2 does not include `x-id` in its signed subresource list, so a caller holding a SigV2
+/// presigned URL (or replaying a SigV2 header-signed request) could otherwise append `x-id` to
+/// select another S3 operation on the same target (`GHSA-47wx-45hh-m53c`).
+fn reject_sigv2_x_id_query(is_sigv2: bool, raw_query: Option<&str>) -> S3Result<()> {
+    if is_sigv2 && raw_query.is_some_and(query_has_x_id_parameter) {
+        return Err(rustfs_s3_types::s3_error!(
+            AccessDenied,
+            "SigV2 requests must not include the unsigned x-id query parameter"
+        ));
+    }
+    Ok(())
+}
+
+fn query_has_x_id_parameter(query: &str) -> bool {
+    query.split('&').filter(|seg| !seg.is_empty()).any(|seg| {
+        let raw_name = seg.split_once('=').map_or(seg, |(name, _)| name);
+        raw_name.eq_ignore_ascii_case("x-id")
+    }) || url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name.eq_ignore_ascii_case("x-id"))
 }
 
 /// Keep the handler check for operations whose Gateway checksum requirement is optional.
@@ -269,5 +290,40 @@ mod tests {
         assert!(enforce_sigv2_body_digest_requirement(true, &Method::PUT, &empty_headers, "PutObject").is_ok());
         assert!(enforce_sigv2_body_digest_requirement(false, &Method::POST, &empty_headers, "DeleteObjects").is_ok());
         assert!(enforce_sigv2_body_digest_requirement(false, &Method::PUT, &empty_headers, "PutBucketVersioning").is_ok());
+    }
+
+    #[test]
+    fn ghsa_47wx_reject_sigv2_x_id_query_blocks_raw_and_encoded_x_id_only_on_sigv2() {
+        for blocked in [
+            "x-id=GetObject",
+            "uploadId=u1&x-id=GetObject",
+            "partNumber=1&uploadId=u1&X-ID=PutObject",
+            "uploadId=u1&x-id=",
+            "uploadId=u1&x-id",
+            "uploadId=u1&%78-id=GetObject",
+            "uploadId=u1&x-%69d=PutObject",
+            "uploadId=u1&%58%2d%49%44=DeleteObject",
+        ] {
+            let err = reject_sigv2_x_id_query(true, Some(blocked)).expect_err("SigV2 query with x-id variant must fail closed");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "query={blocked}");
+            assert!(
+                reject_sigv2_x_id_query(false, Some(blocked)).is_ok(),
+                "non-SigV2 query must remain allowed at SigV2 gate: {blocked}"
+            );
+        }
+
+        for allowed in [
+            None,
+            Some(""),
+            Some("uploadId=u1&partNumber=1"),
+            Some("AWSAccessKeyId=ak&Expires=1800000000&Signature=abc"),
+            Some("prefix=x-id&delimiter=%2F"),
+            Some("x-id-extra=1"),
+        ] {
+            assert!(
+                reject_sigv2_x_id_query(true, allowed).is_ok(),
+                "SigV2 query without x-id parameter must pass: {allowed:?}"
+            );
+        }
     }
 }

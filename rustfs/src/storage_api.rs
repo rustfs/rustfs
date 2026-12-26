@@ -78,6 +78,9 @@ pub(crate) mod cluster {
 }
 
 #[cfg(test)]
+pub(crate) use crate::storage::storage_api::auth_test;
+
+#[cfg(test)]
 pub(crate) mod config_test {
     pub(crate) use crate::storage::storage_api::DisksLayout;
 }

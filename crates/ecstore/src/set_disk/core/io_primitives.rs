@@ -768,9 +768,9 @@ pub(in crate::set_disk) struct BitrotReaderSetup {
     /// when another disk subsequently fails.
     pub(in crate::set_disk) deferred_reopeners: Vec<Option<DeferredReaderReopener>>,
     pub(in crate::set_disk) errors: Vec<Option<DiskError>>,
-    pub(in crate::set_disk) scheduled: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
-    pub(in crate::set_disk) attempted: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
-    pub(in crate::set_disk) ready: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    pub(in crate::set_disk) scheduled: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT>,
+    pub(in crate::set_disk) attempted: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT>,
+    pub(in crate::set_disk) ready: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT>,
     pub(in crate::set_disk) scheduled_count: usize,
     pub(in crate::set_disk) attempted_count: usize,
     pub(in crate::set_disk) ready_count: usize,
@@ -933,9 +933,9 @@ impl BitrotReaderSetup {
             deferred_stripe_handles: (0..shards).map(|_| None).collect(),
             deferred_reopeners: (0..shards).map(|_| None).collect(),
             errors: vec![Some(DiskError::DiskNotFound); shards],
-            scheduled: smallvec::smallvec![false; shards],
-            attempted: smallvec::smallvec![false; shards],
-            ready: smallvec::smallvec![false; shards],
+            scheduled: std::iter::repeat_n(false, shards).collect(),
+            attempted: std::iter::repeat_n(false, shards).collect(),
+            ready: std::iter::repeat_n(false, shards).collect(),
             scheduled_count: 0,
             attempted_count: 0,
             ready_count: 0,
@@ -1648,7 +1648,7 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
                 record_decision(LocalBatchReadDecision::Selected);
                 selected_recorded = true;
             }
-            let mut indices = smallvec::SmallVec::<[usize; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(count);
+            let mut indices = smallvec::SmallVec::<usize, MAX_ERASURE_SET_DRIVE_COUNT>::with_capacity(count);
             let mut requests = Vec::with_capacity(count);
             for ((idx, path), permit) in pending.by_ref().take(count).zip(permits) {
                 setup.mark_scheduled(idx);
@@ -1834,7 +1834,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
 
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
-    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
+    let deprioritized: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> = disks
         .iter()
         .enumerate()
         .map(|(idx, disk)| {
@@ -2193,7 +2193,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
     let schedule_stage_start = stage_metrics.map(|_| Instant::now());
-    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
+    let deprioritized: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> = disks
         .iter()
         .enumerate()
         .map(|(idx, disk)| {
@@ -2202,7 +2202,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         .collect();
     let initial_target = setup.setup_target(data_shards, parity_shards, mode);
     let data_end = data_shards.min(total_shards);
-    let initial_indices: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = if deprioritized.iter().any(|flag| *flag) {
+    let initial_indices: smallvec::SmallVec<usize, MAX_ERASURE_SET_DRIVE_COUNT> = if deprioritized.iter().any(|flag| *flag) {
         (0..data_end)
             .filter(|&idx| !deprioritized[idx])
             .chain((data_shards..total_shards).filter(|&idx| !deprioritized[idx]))
@@ -4505,7 +4505,7 @@ async fn rollback_failed_rename(
     disks: Arc<Vec<Option<DiskStore>>>,
     file_infos: Arc<Vec<FileInfo>>,
     errs: Vec<Option<DiskError>>,
-    dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    dispatch_states: smallvec::SmallVec<RenameDispatchState, MAX_ERASURE_SET_DRIVE_COUNT>,
     rollback_dirs: Vec<Option<Uuid>>,
     paths: Arc<RenameSlotPaths>,
     ownership: RenameRollbackOwnership,
@@ -4527,7 +4527,7 @@ async fn rollback_failed_rename(
         let mut file_infos = Arc::try_unwrap(file_infos);
 
         let mut outcomes = Vec::with_capacity(disks.len());
-        let mut tasks: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::with_capacity(disks.len());
+        let mut tasks: smallvec::SmallVec<_, MAX_ERASURE_SET_DRIVE_COUNT> = smallvec::SmallVec::with_capacity(disks.len());
         for (disk_index, disk) in disks.iter().enumerate() {
             let rollback_dir = rollback_dirs.get(disk_index).copied().flatten();
             let outcome = match &errs[disk_index] {
@@ -5515,9 +5515,9 @@ impl SetDisks {
         struct BatchCandidate<'a> {
             addr: &'a str,
             representative: &'a DiskStore,
-            slots: smallvec::SmallVec<[usize; 4]>,
+            slots: smallvec::SmallVec<usize, 4>,
         }
-        let mut candidates = smallvec::SmallVec::<[BatchCandidate<'_>; MAX_ERASURE_SET_DRIVE_COUNT]>::new();
+        let mut candidates = smallvec::SmallVec::<BatchCandidate<'_>, MAX_ERASURE_SET_DRIVE_COUNT>::new();
         for (slot, disk, remote, file_info) in remote_slots {
             let scanner_lease = scanner_publication_lease_tokens.and_then(|tokens| tokens[slot]);
             if !Self::ordinary_rename_batch_eligible(file_info, scanner_lease, multipart, incarnation_bound) {
@@ -5529,7 +5529,7 @@ impl SetDisks {
                 candidates.push(BatchCandidate {
                     addr: &remote.addr,
                     representative: disk,
-                    slots: smallvec::smallvec![slot],
+                    slots: smallvec::SmallVec::from([slot]),
                 });
             }
         }
@@ -5887,21 +5887,21 @@ impl SetDisks {
                 let mut success_count = 0usize;
                 let mut fanout_panic = 0usize;
                 let mut results_seen = 0usize;
-                let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> =
-                    smallvec::smallvec![false; disk_count];
+                let mut seen_slots: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> =
+                    std::iter::repeat_n(false, disk_count).collect();
                 let mut errs = vec![Some(DiskError::Unexpected); disk_count];
                 // Missing task results cannot prove that a disk mutation never ran.
-                let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
-                    smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
+                let mut dispatch_states: smallvec::SmallVec<RenameDispatchState, MAX_ERASURE_SET_DRIVE_COUNT> =
+                    std::iter::repeat_n(RenameDispatchState::MayHavePublished, disk_count).collect();
                 let mut signatures = RenameSignatureAgreement::default();
                 let mut data_dirs = Vec::new();
                 let mut cleanup_data_dirs = Vec::new();
-                let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
-                    smallvec::smallvec![None; disk_count];
+                let mut old_current_sizes: smallvec::SmallVec<Option<OldCurrentSize>, MAX_ERASURE_SET_DRIVE_COUNT> =
+                    std::iter::repeat_n(None, disk_count).collect();
                 let mut old_current_source_checked_count = 0usize;
                 let mut old_current_sources = Vec::new();
                 let mut capacity_scope_generation = None;
-                let mut cleanup_at_snapshot: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+                let mut cleanup_at_snapshot: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> = smallvec::SmallVec::new();
 
                 let mut tail_after_quorum_started = None;
                 let mut post_quorum_tail_deadline: Option<tokio::time::Instant> = None;
@@ -6106,7 +6106,7 @@ impl SetDisks {
                         .collect()
                 });
 
-                let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+                let mut backup_reclaims: smallvec::SmallVec<_, MAX_ERASURE_SET_DRIVE_COUNT> = smallvec::SmallVec::new();
                 let mut first_backup_path = None;
                 for (idx, disk) in coordinator_disks.iter().enumerate() {
                     if errs[idx].is_some() {
@@ -6517,8 +6517,8 @@ impl SetDisks {
         let mut signatures = RenameSignatureAgreement::default();
         let mut data_dirs = Vec::new();
         let mut cleanup_data_dirs = Vec::new();
-        let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
-            smallvec::smallvec![None; disk_count];
+        let mut old_current_sizes: smallvec::SmallVec<Option<OldCurrentSize>, MAX_ERASURE_SET_DRIVE_COUNT> =
+            std::iter::repeat_n(None, disk_count).collect();
         let mut old_current_source_checked_count = 0usize;
         let mut old_current_source_all_successful_checked = true;
         let mut old_current_sources = Vec::new();
@@ -6574,9 +6574,10 @@ impl SetDisks {
                 namespace_commit_guard.clone(),
             )
         });
-        let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
-            smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
-        let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![false; disk_count];
+        let mut dispatch_states: smallvec::SmallVec<RenameDispatchState, MAX_ERASURE_SET_DRIVE_COUNT> =
+            std::iter::repeat_n(RenameDispatchState::MayHavePublished, disk_count).collect();
+        let mut seen_slots: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> =
+            std::iter::repeat_n(false, disk_count).collect();
         let mut success_count = 0;
         for outcome in results {
             let idx = outcome.slot;
@@ -6751,7 +6752,7 @@ impl SetDisks {
         // `commit_rename_data_dir`, this must never negate the already-durable
         // ACK.
         let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
-        let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+        let mut backup_reclaims: smallvec::SmallVec<_, MAX_ERASURE_SET_DRIVE_COUNT> = smallvec::SmallVec::new();
         let mut first_backup_path = None;
         for (idx, disk) in disks.iter().enumerate() {
             if errs[idx].is_some() {

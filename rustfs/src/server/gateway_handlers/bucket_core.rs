@@ -291,7 +291,7 @@ impl Served for dto::GetBucketAccelerateConfiguration {
 
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketPolicyAction);
+            let action = Action::S3Action(S3Action::GetBucketAccelerateConfigurationAction);
             authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
         })
     }
@@ -318,7 +318,7 @@ impl Served for dto::GetBucketRequestPayment {
 
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketPolicyAction);
+            let action = Action::S3Action(S3Action::GetBucketRequestPaymentAction);
             authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
         })
     }
@@ -344,7 +344,7 @@ impl Served for dto::GetBucketWebsite {
 
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketPolicyAction);
+            let action = Action::S3Action(S3Action::GetBucketWebsiteAction);
             authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
         })
     }
@@ -429,7 +429,7 @@ impl Served for dto::PutBucketAccelerateConfiguration {
 
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketPolicyAction);
+            let action = Action::S3Action(S3Action::PutBucketAccelerateConfigurationAction);
             authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
         })
     }
@@ -460,7 +460,7 @@ impl Served for dto::PutBucketRequestPayment {
 
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketPolicyAction);
+            let action = Action::S3Action(S3Action::PutBucketRequestPaymentAction);
             authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
         })
     }
@@ -491,7 +491,7 @@ impl Served for dto::PutBucketWebsite {
 
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketPolicyAction);
+            let action = Action::S3Action(S3Action::PutBucketWebsiteAction);
             authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
         })
     }
@@ -519,7 +519,7 @@ impl Served for dto::DeleteBucketWebsite {
 
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketPolicyAction);
+            let action = Action::S3Action(S3Action::DeleteBucketWebsiteAction);
             authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
         })
     }

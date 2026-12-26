@@ -461,6 +461,26 @@ pub enum S3Action {
     DeleteObjectAction,
     #[strum(serialize = "s3:GetBucketLocation")]
     GetBucketLocationAction,
+    #[strum(
+        to_string = "s3:GetBucketAccelerateConfiguration",
+        serialize = "s3:GetAccelerateConfiguration"
+    )]
+    GetBucketAccelerateConfigurationAction,
+    #[strum(
+        to_string = "s3:PutBucketAccelerateConfiguration",
+        serialize = "s3:PutAccelerateConfiguration"
+    )]
+    PutBucketAccelerateConfigurationAction,
+    #[strum(serialize = "s3:GetBucketRequestPayment")]
+    GetBucketRequestPaymentAction,
+    #[strum(serialize = "s3:PutBucketRequestPayment")]
+    PutBucketRequestPaymentAction,
+    #[strum(serialize = "s3:GetBucketWebsite")]
+    GetBucketWebsiteAction,
+    #[strum(serialize = "s3:PutBucketWebsite")]
+    PutBucketWebsiteAction,
+    #[strum(serialize = "s3:DeleteBucketWebsite")]
+    DeleteBucketWebsiteAction,
     #[strum(serialize = "s3:GetBucketNotification")]
     GetBucketNotificationAction,
     #[strum(serialize = "s3:GetBucketPolicy")]
@@ -824,6 +844,23 @@ impl AdminAction {
                     | AdminAction::SetBucketTargetAction
                     | AdminAction::GetBucketTargetAction
                     | AdminAction::InspectDataAction
+                    | AdminAction::SetBucketOnDemandMigrationAction
+                    | AdminAction::GetBucketOnDemandMigrationAction
+                    | AdminAction::ReplicationDiff
+                    | AdminAction::RepairReplicationMetadata
+                    | AdminAction::GetReplicationMetricsAction
+                    | AdminAction::ImportBucketMetadataAction
+                    | AdminAction::ExportBucketMetadataAction
+                    | AdminAction::RecoverOrphanedBucketAction
+                    | AdminAction::ConfigUpdateAdminAction
+                    | AdminAction::DescribeBatchJobAction
+                    | AdminAction::StartBatchJobAction
+                    | AdminAction::CancelBatchJobAction
+                    | AdminAction::ListBatchJobsAction
+                    | AdminAction::ForceUnlockAdminAction
+                    | AdminAction::HealAdminAction
+                    | AdminAction::SetTierAction
+                    | AdminAction::ListTierAction
             )
     }
 
@@ -1069,6 +1106,64 @@ mod tests {
                 let action = Action::try_from(spelling).unwrap_or_else(|err| panic!("invalid CORS spelling {spelling}: {err}"));
                 assert_eq!(action, Action::S3Action(expected), "{spelling}");
                 assert_eq!(serde_json::to_value(action).expect("serialize action"), canonical);
+            }
+        }
+    }
+
+    #[test]
+    fn ghsa_67gh_bucket_website_accelerate_and_request_payment_actions_round_trip() {
+        let canonical = [
+            ("s3:GetBucketAccelerateConfiguration", S3Action::GetBucketAccelerateConfigurationAction),
+            ("s3:PutBucketAccelerateConfiguration", S3Action::PutBucketAccelerateConfigurationAction),
+            ("s3:GetBucketRequestPayment", S3Action::GetBucketRequestPaymentAction),
+            ("s3:PutBucketRequestPayment", S3Action::PutBucketRequestPaymentAction),
+            ("s3:GetBucketWebsite", S3Action::GetBucketWebsiteAction),
+            ("s3:PutBucketWebsite", S3Action::PutBucketWebsiteAction),
+            ("s3:DeleteBucketWebsite", S3Action::DeleteBucketWebsiteAction),
+        ];
+        for (name, expected) in canonical {
+            let action = Action::try_from(name).unwrap_or_else(|err| panic!("parse {name}: {err}"));
+            assert_eq!(action, Action::S3Action(expected), "{name}");
+            assert_eq!(serde_json::to_value(action).expect("serialize action"), name);
+        }
+
+        for (aws_alias, expected, canonical_name) in [
+            (
+                "s3:GetAccelerateConfiguration",
+                S3Action::GetBucketAccelerateConfigurationAction,
+                "s3:GetBucketAccelerateConfiguration",
+            ),
+            (
+                "s3:PutAccelerateConfiguration",
+                S3Action::PutBucketAccelerateConfigurationAction,
+                "s3:PutBucketAccelerateConfiguration",
+            ),
+        ] {
+            let action = Action::try_from(aws_alias).unwrap_or_else(|err| panic!("parse {aws_alias}: {err}"));
+            assert_eq!(action, Action::S3Action(expected), "{aws_alias}");
+            assert_eq!(serde_json::to_value(action).expect("serialize alias"), canonical_name);
+        }
+
+        let s3_wildcard = Action::S3Action(S3Action::AllActions);
+        let star = Action::All;
+        let policy_actions = [
+            Action::S3Action(S3Action::GetBucketPolicyAction),
+            Action::S3Action(S3Action::PutBucketPolicyAction),
+            Action::S3Action(S3Action::DeleteBucketPolicyAction),
+        ];
+        for (_, subresource) in canonical {
+            let target = Action::S3Action(subresource);
+            assert!(s3_wildcard.is_match(&target));
+            assert!(s3_wildcard.is_match_for_effect(&target, true));
+            assert!(star.is_match(&target));
+            assert!(star.is_match_for_effect(&target, true));
+            for policy_action in policy_actions {
+                assert!(!policy_action.is_match(&target));
+                assert!(!policy_action.is_match_for_effect(&target, true));
+                assert!(!target.is_match(&policy_action));
+            }
+            for (_, other) in canonical {
+                assert_eq!(Action::S3Action(other).is_match(&target), other == subresource);
             }
         }
     }

@@ -72,7 +72,7 @@ pub async fn policy_probe_decision(policy: &Policy, args: &Args<'_>) -> Option<b
         if conditions_known_for_probe(&statement.conditions, args.conditions) {
             if !statement
                 .conditions
-                .evaluate_with_resolver(args.conditions, Some(&resolver))
+                .evaluate_for_effect(args.conditions, Some(&resolver), deny)
                 .await
             {
                 continue;
@@ -112,7 +112,7 @@ pub async fn bucket_policy_probe_decision(policy: &BucketPolicy, args: &BucketPo
         }
         let deny = matches!(statement.effect, Effect::Deny);
         if conditions_known_for_probe(&statement.conditions, args.conditions) {
-            if !statement.conditions.evaluate(args.conditions).await {
+            if !statement.conditions.evaluate_for_effect(args.conditions, None, deny).await {
                 continue;
             }
             if deny {
@@ -198,7 +198,7 @@ pub async fn bucket_policy_blocks_action_potential(policy: &BucketPolicy, args: 
                 .iter()
                 .any(|resource| resource_covers_bucket(resource, args.bucket))
             && conditions_known_for_probe(&statement.conditions, args.conditions)
-            && statement.conditions.evaluate(args.conditions).await
+            && statement.conditions.evaluate_for_effect(args.conditions, None, true).await
         {
             return true;
         }
@@ -226,7 +226,7 @@ pub async fn policy_action_potential(policy: &Policy, args: &Args<'_>) -> bool {
         if known
             && !statement
                 .conditions
-                .evaluate_with_resolver(args.conditions, Some(&resolver))
+                .evaluate_for_effect(args.conditions, Some(&resolver), deny)
                 .await
         {
             continue;
@@ -263,7 +263,7 @@ pub async fn bucket_policy_action_potential(policy: &BucketPolicy, args: &Bucket
             continue;
         }
         let known = conditions_known_for_probe(&statement.conditions, args.conditions);
-        if known && !statement.conditions.evaluate(args.conditions).await {
+        if known && !statement.conditions.evaluate_for_effect(args.conditions, None, deny).await {
             continue;
         }
         if deny {
