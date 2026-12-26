@@ -64,6 +64,80 @@ pub(super) fn v5_json((status, headers, body): (StatusCode, HeaderMap, Bytes), e
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independently() {
+    use super::admin_v5_users::{policy, request};
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-kms-reads", || async {
+        const OVERVIEW: &str = "/rustfs/admin/v5/kms";
+        const STATUS: &str = "/rustfs/admin/v5/kms/status";
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let app = slot.installed_app_context().unwrap();
+        let iam = app.iam().handle();
+        let kms = app.kms().handle();
+        for (user, statements) in [
+            (READER, json!([{"Effect":"Allow","Action":"kms:ServiceControl"}])),
+            ("info-unrelated", json!([{"Effect":"Allow","Action":"kms:Configure"}])),
+            (
+                "info-allowed",
+                json!([{"Effect":"Allow","Action":["kms:ServiceControl","kms:Configure"]}]),
+            ),
+            (
+                "info-denied",
+                json!([
+                    {"Effect":"Allow","Action":"kms:*"},
+                    {"Effect":"Deny","Action":"kms:Configure"}
+                ]),
+            ),
+            ("quota-writer", json!([{"Effect":"Allow","Action":"admin:*"}])),
+        ] {
+            iam.set_policy(user, policy(statements)).await.unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get = |key: &str, path: &str, query: &str| answer(edge.clone(), request(key, path, query));
+        let empty = v5_json(get(READER, OVERVIEW, "").await, StatusCode::OK);
+        assert_eq!(empty["state"], "NOT_CONFIGURED");
+        assert_eq!(empty["provider"], "unknown");
+        v5_json(get(READER, STATUS, "").await, StatusCode::INTERNAL_SERVER_ERROR);
+        let material = base64_simd::STANDARD.encode_to_string([0x41u8; 32]);
+        kms.configure(rustfs_kms::KmsConfig::static_kms("private-key-id".into(), material.clone()))
+            .await
+            .unwrap();
+        let configured = v5_json(get("info-allowed", OVERVIEW, "").await, StatusCode::OK);
+        assert_eq!(configured["state"], "CONFIGURED");
+        assert!(configured.get("healthy").is_none());
+        kms.start().await.unwrap();
+        for path in [OVERVIEW, STATUS] {
+            for key in ["info-unrelated", "quota-writer", "info-no-policy"] {
+                v5_json(get(key, path, "").await, StatusCode::FORBIDDEN);
+            }
+            v5_json(get(READER, path, "debug=1").await, StatusCode::BAD_REQUEST);
+            for key in [READER, "info-denied"] {
+                let value = v5_json(get(key, path, "").await, StatusCode::OK);
+                assert_eq!(value["provider"], "static");
+                assert_eq!(value["state"], "RUNNING");
+                assert!(!value.to_string().contains(&material));
+                assert!(!value.to_string().contains("private-key-id"));
+                for field in ["defaultKey", "configEtag", "configuration"] {
+                    assert!(value.get(field).is_none());
+                }
+            }
+        }
+        let allowed = v5_json(get("info-allowed", OVERVIEW, "").await, StatusCode::OK);
+        assert_eq!(allowed["healthy"], true);
+        assert_eq!(allowed["defaultKey"], "private-key-id");
+        assert_eq!(allowed["configuration"]["backendSummary"]["keyId"], "private-key-id");
+        assert!(allowed["configEtag"].is_string());
+        assert_eq!(configured["configEtag"], allowed["configEtag"]);
+        assert_ne!(configured["etag"], allowed["etag"]);
+        assert!(!allowed.to_string().contains(&material));
+        kms.stop().await.unwrap();
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_method_rollback_updates_discovery_and_existing_signed_clients() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-rollout", || async {
         let (_env, slot, _legacy) = admin_fixture().await;
@@ -384,6 +458,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetPoolMaintenance",
             "ListDecommissions",
             "GetRebalance",
+            "GetKms",
+            "GetKmsStatus",
             "GetKmsRekeyStatus",
             "GetStorage",
             "GetClusterSnapshot",

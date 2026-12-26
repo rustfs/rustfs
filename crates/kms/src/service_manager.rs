@@ -35,6 +35,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
 const LOG_COMPONENT_KMS: &str = "kms";
 const LOG_SUBSYSTEM_SERVICE: &str = "service";
@@ -169,9 +170,24 @@ impl Drop for DeletionWorkerHandle {
 
 #[derive(Clone)]
 struct RuntimeState {
+    revision: Uuid,
+    config_revision: Uuid,
     config: Option<KmsConfig>,
     status: KmsServiceStatus,
     current_service: Option<ServiceVersion>,
+}
+
+/// One published generation. Revisions are opaque, never derived from credentials.
+/// A new service instance changes the service revision, but starting or stopping
+/// the same configuration must not change its revision.
+pub struct KmsAdminSnapshot {
+    pub revision: Uuid,
+    pub config_revision: Uuid,
+    pub status: KmsServiceStatus,
+    pub backend: Option<crate::config::KmsBackend>,
+    pub cache_enabled: bool,
+    pub configuration: Option<crate::KmsConfigSummary>,
+    pub service: Option<Arc<ObjectEncryptionService>>,
 }
 
 /// Dynamic KMS service manager with versioned services for zero-downtime reconfiguration
@@ -194,6 +210,8 @@ impl KmsServiceManager {
     pub fn new() -> Self {
         Self {
             state: ArcSwap::from_pointee(RuntimeState {
+                revision: Uuid::new_v4(),
+                config_revision: Uuid::nil(),
                 config: None,
                 status: KmsServiceStatus::NotConfigured,
                 current_service: None,
@@ -251,6 +269,24 @@ impl KmsServiceManager {
         Some(config)
     }
 
+    /// Select all fields from one publication, including the service used for health checks.
+    pub fn admin_snapshot(&self, include_configuration: bool) -> KmsAdminSnapshot {
+        let state = self.state.load();
+        KmsAdminSnapshot {
+            revision: state.revision,
+            config_revision: state.config_revision,
+            status: state.status.clone(),
+            backend: state.config.as_ref().map(|config| config.backend.clone()),
+            cache_enabled: state.config.as_ref().is_some_and(|config| config.enable_cache),
+            configuration: state
+                .config
+                .as_ref()
+                .filter(|_| include_configuration)
+                .map(crate::KmsConfigSummary::from),
+            service: state.current_service.as_ref().map(|version| version.service.clone()),
+        }
+    }
+
     /// Get status and redacted configuration from the same published snapshot.
     pub async fn get_redacted_state(&self) -> (KmsServiceStatus, Option<KmsConfig>) {
         let state = self.state.load();
@@ -274,6 +310,8 @@ impl KmsServiceManager {
         }
 
         self.state.store(Arc::new(RuntimeState {
+            revision: Uuid::new_v4(),
+            config_revision: Uuid::nil(),
             config: None,
             status: KmsServiceStatus::Error(message.into()),
             current_service: None,
@@ -312,6 +350,8 @@ impl KmsServiceManager {
         }
         persist().await?;
         self.state.store(Arc::new(RuntimeState {
+            revision: Uuid::new_v4(),
+            config_revision: Uuid::new_v4(),
             config: Some(new_config),
             status: KmsServiceStatus::Configured,
             current_service: None,
@@ -357,6 +397,8 @@ impl KmsServiceManager {
                 let err_msg = "Cannot start KMS: no configuration provided";
                 error!("{}", err_msg);
                 self.state.store(Arc::new(RuntimeState {
+                    revision: Uuid::new_v4(),
+                    config_revision: Uuid::nil(),
                     config: None,
                     status: KmsServiceStatus::Error(err_msg.to_string()),
                     current_service: None,
@@ -376,7 +418,7 @@ impl KmsServiceManager {
 
         match self.create_healthy_service_version(&config).await {
             Ok(service_version) => {
-                self.publish_running(config, service_version);
+                self.publish_running(config, state.config_revision, service_version);
 
                 debug!(
                     event = EVENT_KMS_SERVICE_STATE,
@@ -392,6 +434,8 @@ impl KmsServiceManager {
                 error!("{}", err_msg);
                 if state.current_service.is_none() {
                     self.state.store(Arc::new(RuntimeState {
+                        revision: Uuid::new_v4(),
+                        config_revision: state.config_revision,
                         config: state.config.clone(),
                         status: KmsServiceStatus::Error(err_msg.clone()),
                         current_service: None,
@@ -434,6 +478,8 @@ impl KmsServiceManager {
             current.shutdown_background_workers();
         }
         self.state.store(Arc::new(RuntimeState {
+            revision: Uuid::new_v4(),
+            config_revision: state.config_revision,
             config: state.config.clone(),
             status: if state.config.is_some() {
                 KmsServiceStatus::Configured
@@ -509,7 +555,7 @@ impl KmsServiceManager {
 
                 persist().await?;
 
-                self.publish_running(new_config, new_service_version.clone());
+                self.publish_running(new_config, Uuid::new_v4(), new_service_version.clone());
 
                 if let Some(old_ver) = old_version {
                     info!(
@@ -720,7 +766,7 @@ impl KmsServiceManager {
         Ok(service_version)
     }
 
-    fn publish_running(&self, config: KmsConfig, mut service_version: ServiceVersion) {
+    fn publish_running(&self, config: KmsConfig, config_revision: Uuid, mut service_version: ServiceVersion) {
         if let Some(previous) = self.state.load().current_service.as_ref() {
             previous.shutdown_background_workers();
         }
@@ -730,6 +776,8 @@ impl KmsServiceManager {
         // leak a running task or publish probe results nobody asked for.
         service_version.probe_worker = spawn_probe_worker(service_version.manager.backend()).map(Arc::new);
         self.state.store(Arc::new(RuntimeState {
+            revision: Uuid::new_v4(),
+            config_revision,
             config: Some(config),
             status: KmsServiceStatus::Running,
             current_service: Some(service_version),
@@ -795,6 +843,42 @@ mod tests {
 
     fn static_config(key_id: &str, fill: u8) -> KmsConfig {
         KmsConfig::static_kms(key_id.to_string(), BASE64_STANDARD.encode_to_string([fill; 32]))
+    }
+
+    #[tokio::test]
+    async fn admin_snapshot_pins_the_service_and_tracks_secret_only_configuration_changes() {
+        let manager = KmsServiceManager::new();
+        let empty = manager.admin_snapshot(true);
+        assert!(empty.configuration.is_none());
+        manager
+            .configure(static_config("alpha", 1))
+            .await
+            .expect("configure static backend");
+        let configured = manager.admin_snapshot(true);
+        assert_ne!(empty.revision, configured.revision);
+        assert!(configured.configuration.is_some());
+        assert!(manager.admin_snapshot(false).configuration.is_none());
+        manager.start().await.expect("start static backend");
+        let running = manager.admin_snapshot(false);
+        assert_ne!(configured.revision, running.revision);
+        assert_eq!(configured.config_revision, running.config_revision);
+        assert!(running.service.is_some());
+        assert_eq!(running.revision, manager.admin_snapshot(true).revision);
+        manager.stop().await.expect("stop static backend");
+        let stopped = manager.admin_snapshot(true);
+        assert!(stopped.service.is_none());
+        assert_ne!(running.revision, stopped.revision);
+        assert_eq!(running.config_revision, stopped.config_revision);
+        manager
+            .configure(static_config("alpha", 2))
+            .await
+            .expect("replace static key");
+        let changed = manager.admin_snapshot(true);
+        assert_ne!(changed.config_revision, stopped.config_revision);
+        assert_eq!(
+            serde_json::to_value(changed.configuration).expect("serialize changed summary"),
+            serde_json::to_value(stopped.configuration).expect("serialize previous summary")
+        );
     }
 
     /// End-to-end wiring check for the AWS backend: an admin configure request

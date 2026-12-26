@@ -1599,6 +1599,32 @@
           }
         }
       },
+      "/kms": {
+        "get": {
+          "operationId": "GetKms",
+          "description": "Read service status with kms:ServiceControl. The optional configuration summary, configEtag and defaultKey require kms:Configure as well. Revisions identify the serving instance's published state.",
+          "responses": {
+            "200": {
+              "description": "The service overview without credentials or raw backend errors.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Kms"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kms/status": {
+        "get": {
+          "operationId": "GetKmsStatus",
+          "description": "Read diagnostics for the running service with kms:ServiceControl. Cluster consistency is reported without node addresses or configuration fingerprints.",
+          "responses": {
+            "200": {
+              "description": "The active backend, cache counters and capabilities.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsStatus"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/kms/rekeyStatus": {
         "get": {
           "operationId": "GetKmsRekeyStatus",
@@ -4133,6 +4159,164 @@
             "pendingTerminalReload": {
               "type": "boolean"
             }
+          }
+        },
+        "Kms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "state", "provider", "etag"],
+          "properties": {
+            "name": {"type": "string", "const": "kms"},
+            "state": {"type": "string", "enum": ["NOT_CONFIGURED", "CONFIGURED", "RUNNING", "ERROR"]},
+            "provider": {"$ref": "#/components/schemas/KmsProvider"},
+            "etag": {"$ref": "#/components/schemas/Etag"},
+            "healthy": {"type": "boolean"},
+            "configuration": {"$ref": "#/components/schemas/KmsConfigurationSummary"},
+            "configEtag": {"$ref": "#/components/schemas/Etag"},
+            "defaultKey": {"type": "string"}
+          }
+        },
+        "KmsProvider": {"type": "string", "enum": ["unknown", "local", "static", "vault-kv2", "vault-transit", "aws"]},
+        "KmsConfigurationSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["timeoutSeconds", "retryAttempts", "enableCache", "maxCachedKeys", "cacheTtlSeconds", "backendSummary"],
+          "properties": {
+            "timeoutSeconds": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "retryAttempts": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "enableCache": {"type": "boolean"},
+            "maxCachedKeys": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "cacheTtlSeconds": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "cacheSummary": {"$ref": "#/components/schemas/KmsCacheSummary"},
+            "backendSummary": {"$ref": "#/components/schemas/KmsBackendSummary"}
+          }
+        },
+        "KmsCacheSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["maxKeys", "ttlSeconds", "enableMetrics"],
+          "properties": {
+            "maxKeys": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "ttlSeconds": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "enableMetrics": {"type": "boolean"}
+          }
+        },
+        "KmsBackendSummary": {"oneOf": [{"$ref": "#/components/schemas/KmsLocalSummary"},{"$ref": "#/components/schemas/KmsStaticSummary"},{"$ref": "#/components/schemas/KmsVaultKv2Summary"},{"$ref": "#/components/schemas/KmsVaultTransitSummary"},{"$ref": "#/components/schemas/KmsAwsSummary"}]},
+        "KmsLocalSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backendType", "keyDir", "hasMasterKey"],
+          "properties": {
+            "backendType": {"type": "string", "const": "local"},
+            "keyDir": {"type": "string"},
+            "hasMasterKey": {"type": "boolean"},
+            "filePermissions": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+          }
+        },
+        "KmsStaticSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backendType", "keyId"],
+          "properties": {
+            "backendType": {"type": "string", "const": "static"},
+            "keyId": {"type": "string"}
+          }
+        },
+        "KmsVaultKv2Summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backendType", "address", "authMethodType", "hasStoredCredentials", "mountPath", "skipTlsVerify", "hasCustomCa", "hasClientIdentity", "kvMount", "keyPathPrefix"],
+          "properties": {
+            "backendType": {"type": "string", "const": "vault-kv2"},
+            "address": {"type": "string"},
+            "authMethodType": {"type": "string"},
+            "hasStoredCredentials": {"type": "boolean"},
+            "namespace": {"type": "string"},
+            "mountPath": {"type": "string"},
+            "skipTlsVerify": {"type": "boolean"},
+            "hasCustomCa": {"type": "boolean"},
+            "hasClientIdentity": {"type": "boolean"},
+            "kvMount": {"type": "string"},
+            "keyPathPrefix": {"type": "string"}
+          }
+        },
+        "KmsVaultTransitSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backendType", "address", "authMethodType", "hasStoredCredentials", "mountPath", "skipTlsVerify", "hasCustomCa", "hasClientIdentity"],
+          "properties": {
+            "backendType": {"type": "string", "const": "vault-transit"},
+            "address": {"type": "string"},
+            "authMethodType": {"type": "string"},
+            "hasStoredCredentials": {"type": "boolean"},
+            "namespace": {"type": "string"},
+            "mountPath": {"type": "string"},
+            "skipTlsVerify": {"type": "boolean"},
+            "hasCustomCa": {"type": "boolean"},
+            "hasClientIdentity": {"type": "boolean"}
+          }
+        },
+        "KmsAwsSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backendType"],
+          "properties": {
+            "backendType": {"type": "string", "const": "aws"},
+            "region": {"type": "string"},
+            "endpointUrl": {"type": "string"}
+          }
+        },
+        "KmsStatus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "state", "provider", "backendStatus", "checks", "cacheEnabled", "capabilities", "clusterConfig"],
+          "properties": {
+            "name": {"type": "string", "const": "kms/status"},
+            "state": {"type": "string", "const": "RUNNING"},
+            "provider": {"$ref": "#/components/schemas/KmsProvider"},
+            "backendStatus": {"type": "string", "enum": ["healthy", "unhealthy", "error"]},
+            "checks": {"type": "array", "items": {"$ref": "#/components/schemas/Finding"}},
+            "cacheEnabled": {"type": "boolean"},
+            "cacheStats": {"$ref": "#/components/schemas/KmsCacheStats"},
+            "capabilities": {"$ref": "#/components/schemas/KmsBackendCapabilities"},
+            "clusterConfig": {"$ref": "#/components/schemas/KmsClusterConfig"}
+          }
+        },
+        "KmsClusterConfig": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["consistent"],
+          "properties": {
+            "consistent": {"type": "boolean"}
+          }
+        },
+        "KmsCacheStats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hitCount", "missCount", "entryCount", "evictionCount"],
+          "properties": {
+            "hitCount": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "missCount": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "entryCount": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "evictionCount": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+          }
+        },
+        "KmsBackendCapabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["encrypt", "decrypt", "generateDataKey", "rotate", "enableDisable", "scheduleDeletion", "versioning", "physicalDelete", "updateKeyMetadata", "rewrap", "productionSupported"],
+          "properties": {
+            "encrypt": {"type": "boolean"},
+            "decrypt": {"type": "boolean"},
+            "generateDataKey": {"type": "boolean"},
+            "rotate": {"type": "boolean"},
+            "enableDisable": {"type": "boolean"},
+            "scheduleDeletion": {"type": "boolean"},
+            "versioning": {"type": "boolean"},
+            "physicalDelete": {"type": "boolean"},
+            "updateKeyMetadata": {"type": "boolean"},
+            "rewrap": {"type": "boolean"},
+            "productionSupported": {"type": "boolean"}
           }
         },
         "RekeyStatus": {

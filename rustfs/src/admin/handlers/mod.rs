@@ -63,6 +63,7 @@ pub mod kms_key_metadata;
 pub mod kms_keys;
 pub mod kms_management;
 pub mod kms_rekey;
+mod kms_v5;
 pub(crate) mod kv_overview;
 mod kv_verify_v5;
 pub mod mfa;

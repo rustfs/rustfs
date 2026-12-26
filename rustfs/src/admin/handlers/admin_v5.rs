@@ -28,6 +28,7 @@ use super::{
     health_report_v5::GetHealthReportV5Handler,
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     inspection_v5::InspectObjectV5Handler,
+    kms_v5::{GetKmsStatusV5Handler, GetKmsV5Handler},
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
     mfa::BeginMfaChallengeV5Handler,
@@ -249,6 +250,8 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&PoolRead::ListDecommissions),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/rebalance", AdminOperation(&PoolRead::GetRebalance))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/kms", AdminOperation(&GetKmsV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/kms/status", AdminOperation(&GetKmsStatusV5Handler))?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/kms/rekeyStatus",
@@ -685,6 +688,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetPoolMaintenance",
         "ListDecommissions",
         "GetRebalance",
+        "GetKms",
+        "GetKmsStatus",
         "GetKmsRekeyStatus",
         "GetStorage",
         "GetClusterSnapshot",

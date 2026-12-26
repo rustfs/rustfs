@@ -178,6 +178,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/poolMaintenance"),
         admin_route(Method::GET, "/v5/decommissions"),
         admin_route(Method::GET, "/v5/rebalance"),
+        admin_route(Method::GET, "/v5/kms"),
+        admin_route(Method::GET, "/v5/kms/status"),
         admin_route(Method::GET, "/v5/kms/rekeyStatus"),
         admin_route(Method::GET, "/v5/storage"),
         admin_route(Method::GET, "/v5/clusterSnapshot"),
