@@ -1107,15 +1107,22 @@ fn admin_v5_replication_sections_are_independent_and_target_cursor_stays_bucket_
         v5_json(get(ROOT, OTHER, &query).await, StatusCode::BAD_REQUEST);
 
         config.admin_v5_disabled_methods = vec!["ListReplicationTargets".into()];
-        let reduced = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let reduced = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
         let rollback = v5_json(
             answer(reduced.clone(), signed(PATH, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header)).await,
             StatusCode::OK,
         );
         assert_eq!(rollback["targets"]["state"], "UNSUPPORTED");
         assert!(rollback.get("nextTargetPageToken").is_none());
+        let write_only = answer(reduced, signed(TARGETS, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header)).await;
+        assert_eq!(write_only.1[http::header::ALLOW], "POST");
+        let denied = v5_json(write_only, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(denied["error"]["details"][0]["reason"], "METHOD_NOT_ALLOWED");
+
+        config.admin_v5_disabled_methods.push("CreateReplicationTarget".into());
+        let disabled = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
         v5_json(
-            answer(reduced, signed(TARGETS, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header)).await,
+            answer(disabled, signed(TARGETS, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header)).await,
             StatusCode::NOT_FOUND,
         );
     });
