@@ -32,8 +32,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use rustfs_bucket_engine::{
-    BucketContext, BucketEngine, BucketEngineBinding, BucketFeature, ByteRange, CustomOperationSpec, CustomRequest,
-    CustomResponse, EngineCapabilities, EngineDescriptor, EngineError, EngineName, EngineObject, EngineObjectInfo,
+    BucketContext, BucketEngine, BucketEngineBinding, BucketFeature, ByteRange, CustomOperationKeyFormat, CustomOperationSpec,
+    CustomRequest, CustomResponse, EngineCapabilities, EngineDescriptor, EngineError, EngineName, EngineObject, EngineObjectInfo,
     EngineObjectOperation, EngineResult, ListPage, ListPageBuilder, ListQuery, NodeEnvironment, ObjectWriteMeta, OperationAction,
     OperationName, RdmaTransfer,
 };
@@ -131,11 +131,17 @@ fn info_of(header: EntryHeader) -> EngineObjectInfo {
     }
 }
 
-fn operation_spec(name: &str, action: OperationAction, max_request_bytes: u64) -> CustomOperationSpec {
+fn operation_spec(
+    name: &str,
+    action: OperationAction,
+    max_request_bytes: u64,
+    key_format: CustomOperationKeyFormat,
+) -> CustomOperationSpec {
     CustomOperationSpec {
         name: OperationName::new(name).expect("static operation name is valid"),
         action,
         max_request_bytes,
+        key_format,
     }
 }
 
@@ -262,10 +268,30 @@ impl KvCacheEngine {
                     .into_iter()
                     .collect(),
                     custom_operations: vec![
-                        operation_spec(PREFIX_QUERY, OperationAction::GetObject, MAX_KEYS_REQUEST_BYTES),
-                        operation_spec(BATCH_READ, OperationAction::GetObject, MAX_KEYS_REQUEST_BYTES),
-                        operation_spec(BATCH_WRITE, OperationAction::PutObject, MAX_WRITE_REQUEST_BYTES),
-                        operation_spec(PLACEMENT_VIEW, OperationAction::GetObject, MAX_VIEW_REQUEST_BYTES),
+                        operation_spec(
+                            PREFIX_QUERY,
+                            OperationAction::GetObject,
+                            MAX_KEYS_REQUEST_BYTES,
+                            CustomOperationKeyFormat::JsonKeys,
+                        ),
+                        operation_spec(
+                            BATCH_READ,
+                            OperationAction::GetObject,
+                            MAX_KEYS_REQUEST_BYTES,
+                            CustomOperationKeyFormat::JsonKeys,
+                        ),
+                        operation_spec(
+                            BATCH_WRITE,
+                            OperationAction::PutObject,
+                            MAX_WRITE_REQUEST_BYTES,
+                            CustomOperationKeyFormat::HeaderItemKeys,
+                        ),
+                        operation_spec(
+                            PLACEMENT_VIEW,
+                            OperationAction::GetObject,
+                            MAX_VIEW_REQUEST_BYTES,
+                            CustomOperationKeyFormat::Bucket,
+                        ),
                     ],
                     consistent_listing: false,
                     refused_features: BucketFeature::ALL.into_iter().collect(),
@@ -1048,6 +1074,7 @@ impl BucketEngine for KvCacheEngine {
             }
             BATCH_WRITE => {
                 let (header, payload): (WriteHeader, Bytes) = wire::decode(request.body)?;
+                header.validate()?;
                 self.check_client_view(header.view)?;
                 let values = batch::split_values(&header.items, &payload)?;
                 let results = self.write_many(bucket, header.items, values).await?;
@@ -1408,7 +1435,22 @@ mod tests {
         let engine = KvCacheEngine::new(environment(root.path(), &["a:9000"]));
         let bucket = bucket(small_segments());
         engine.attach(&bucket).await.expect("attach");
-        assert_eq!(engine.descriptor().capabilities.custom_operations.len(), 4);
+        let operations: Vec<_> = engine
+            .descriptor()
+            .capabilities
+            .custom_operations
+            .iter()
+            .map(|spec| (spec.name.as_str(), spec.action, spec.key_format))
+            .collect();
+        assert_eq!(
+            operations,
+            [
+                (PREFIX_QUERY, OperationAction::GetObject, CustomOperationKeyFormat::JsonKeys),
+                (BATCH_READ, OperationAction::GetObject, CustomOperationKeyFormat::JsonKeys),
+                (BATCH_WRITE, OperationAction::PutObject, CustomOperationKeyFormat::HeaderItemKeys),
+                (PLACEMENT_VIEW, OperationAction::GetObject, CustomOperationKeyFormat::Bucket),
+            ]
+        );
 
         let keys: Vec<String> = (0..5).map(|i| format!("prompt/page-{i}")).collect();
         let items: Vec<WriteItem> = keys[..3]

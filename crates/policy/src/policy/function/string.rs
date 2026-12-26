@@ -41,6 +41,12 @@ impl StringFunc {
         values: &HashMap<String, Vec<String>>,
         resolver: Option<&dyn PolicyVariableResolver>,
     ) -> bool {
+        if like {
+            return self
+                .evaluate_like_for_effect(quantifier, negate, false, values, resolver)
+                .await;
+        }
+
         for inner in self.0.iter() {
             // For `ForAllValues:`/`ForAnyValue:` the negation belongs to the per-value
             // predicate, so it is pushed down into eval/eval_like. Without a qualifier
@@ -48,19 +54,41 @@ impl StringFunc {
             // negated here, which preserves AWS single-valued-key semantics.
             let result = match quantifier {
                 Quantifier::None => {
-                    let matched = if like {
-                        inner.eval_like(quantifier, false, values, resolver).await
-                    } else {
-                        inner.eval(quantifier, ignore_case, false, values, resolver).await
-                    };
+                    let matched = inner.eval(quantifier, ignore_case, false, values, resolver).await;
                     matched ^ negate
                 }
                 Quantifier::ForAnyValue | Quantifier::ForAllValues => {
-                    if like {
-                        inner.eval_like(quantifier, negate, values, resolver).await
-                    } else {
-                        inner.eval(quantifier, ignore_case, negate, values, resolver).await
-                    }
+                    inner.eval(quantifier, ignore_case, negate, values, resolver).await
+                }
+            };
+
+            if !result {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    pub(crate) async fn evaluate_like_for_effect(
+        &self,
+        quantifier: Quantifier,
+        negate: bool,
+        deny: bool,
+        values: &HashMap<String, Vec<String>>,
+        resolver: Option<&dyn PolicyVariableResolver>,
+    ) -> bool {
+        let unresolved_matches = deny ^ negate;
+        for inner in self.0.iter() {
+            let result = match quantifier {
+                Quantifier::None => {
+                    let matched = inner.eval_like(quantifier, false, unresolved_matches, values, resolver).await;
+                    matched ^ negate
+                }
+                Quantifier::ForAnyValue | Quantifier::ForAllValues => {
+                    inner
+                        .eval_like(quantifier, negate, unresolved_matches, values, resolver)
+                        .await
                 }
             };
 
@@ -85,6 +113,167 @@ fn substitute_common_keys(mut c: String, values: &HashMap<String, Vec<String>>) 
     }
 
     c
+}
+
+const MAX_LIKE_VARIABLE_DEPTH: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LikeToken {
+    Literal(Vec<u8>),
+    Star,
+    Any,
+    Values(Vec<String>),
+}
+
+fn push_literal(tokens: &mut Vec<LikeToken>, literal: &[u8]) {
+    if literal.is_empty() {
+        return;
+    }
+    if let Some(LikeToken::Literal(existing)) = tokens.last_mut() {
+        existing.extend_from_slice(literal);
+    } else {
+        tokens.push(LikeToken::Literal(literal.to_vec()));
+    }
+}
+
+/// Compile a `StringLike`/`ArnLike` policy pattern before substituting variables.
+/// Only `*` and `?` written at the top level of the policy pattern are wildcards;
+/// characters inside resolved variable values stay literal data, and unresolved or
+/// malformed placeholders return `None` so callers fail closed for the statement effect.
+async fn compile_like_pattern(
+    pattern: &str,
+    values: &HashMap<String, Vec<String>>,
+    resolver: Option<&dyn PolicyVariableResolver>,
+    depth: usize,
+) -> Option<Vec<LikeToken>> {
+    if depth >= MAX_LIKE_VARIABLE_DEPTH {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    let mut tokens = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos..].starts_with(b"${") {
+            let start = pos + 2;
+            let mut end = start;
+            let mut brace_depth = 1usize;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'{' => brace_depth += 1,
+                    b'}' => brace_depth -= 1,
+                    _ => {}
+                }
+                if brace_depth == 0 {
+                    break;
+                }
+                end += 1;
+            }
+            if brace_depth != 0 {
+                return None;
+            }
+            let variable = pattern.get(start..end)?;
+            if variable.contains("${") {
+                let nested = Box::pin(compile_like_pattern(variable, values, resolver, depth + 1)).await?;
+                for token in nested {
+                    match token {
+                        LikeToken::Literal(literal) => push_literal(&mut tokens, &literal),
+                        LikeToken::Star => push_literal(&mut tokens, b"*"),
+                        LikeToken::Any => push_literal(&mut tokens, b"?"),
+                        LikeToken::Values(resolved) => tokens.push(LikeToken::Values(resolved)),
+                    }
+                }
+            } else {
+                let mut resolved = match resolver {
+                    Some(resolver) => resolver.resolve_multiple(variable).await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                resolved.retain(|value| !value.is_empty());
+                if resolved.is_empty()
+                    && let Some(key) = KeyName::COMMON_KEYS.iter().find(|&key| <&str>::from(key) == variable)
+                    && let Some(common_values) = values.get(key.name())
+                {
+                    resolved.extend(common_values.iter().filter(|value| !value.is_empty()).cloned());
+                }
+                if resolved.is_empty() {
+                    return None;
+                }
+                tokens.push(LikeToken::Values(resolved));
+            }
+            pos = end + 1;
+        } else if depth > 0 {
+            push_literal(&mut tokens, &bytes[pos..=pos]);
+            pos += 1;
+        } else {
+            match bytes[pos] {
+                b'*' => {
+                    if !matches!(tokens.last(), Some(LikeToken::Star)) {
+                        tokens.push(LikeToken::Star);
+                    }
+                }
+                b'?' => tokens.push(LikeToken::Any),
+                byte => push_literal(&mut tokens, &[byte]),
+            }
+            pos += 1;
+        }
+    }
+    Some(tokens)
+}
+
+fn like_tokens_match(tokens: &[LikeToken], name: &str) -> bool {
+    let name = name.as_bytes();
+    let mut reachable = vec![false; name.len() + 1];
+    reachable[0] = true;
+    let mut next = vec![false; name.len() + 1];
+    for token in tokens {
+        next.fill(false);
+        let mut any_matched = false;
+        match token {
+            LikeToken::Literal(bytes) => {
+                if bytes.len() > name.len() {
+                    return false;
+                }
+                for pos in 0..=name.len() - bytes.len() {
+                    if reachable[pos] && name[pos..].starts_with(bytes) {
+                        next[pos + bytes.len()] = true;
+                        any_matched = true;
+                    }
+                }
+            }
+            LikeToken::Any => {
+                if name.is_empty() {
+                    return false;
+                }
+                next[1..=name.len()].copy_from_slice(&reachable[..name.len()]);
+                any_matched = next[1..=name.len()].iter().any(|&matched| matched);
+            }
+            LikeToken::Star => {
+                let Some(first) = reachable.iter().position(|&matched| matched) else {
+                    return false;
+                };
+                next[first..].fill(true);
+                any_matched = true;
+            }
+            LikeToken::Values(values) => {
+                for (pos, &is_reachable) in reachable.iter().enumerate() {
+                    if !is_reachable {
+                        continue;
+                    }
+                    for value in values {
+                        let bytes = value.as_bytes();
+                        if name[pos..].starts_with(bytes) {
+                            next[pos + bytes.len()] = true;
+                            any_matched = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !any_matched {
+            return false;
+        }
+        std::mem::swap(&mut reachable, &mut next);
+    }
+    reachable[name.len()]
 }
 
 impl FuncKeyValue<StringFuncValue> {
@@ -142,38 +331,24 @@ impl FuncKeyValue<StringFuncValue> {
         &self,
         quantifier: Quantifier,
         negate: bool,
+        unresolved_matches: bool,
         values: &HashMap<String, Vec<String>>,
         resolver: Option<&dyn PolicyVariableResolver>,
     ) -> bool {
-        if let Some(rvalues) = values.get(self.key.name().as_str()) {
-            for v in rvalues.iter() {
-                let resolved_futures: Vec<_> = self
-                    .values
-                    .0
-                    .iter()
-                    .map(|c| async {
-                        if let Some(res) = resolver {
-                            super::super::variables::resolve_aws_variables(c, res).await
-                        } else {
-                            vec![c.to_string()]
-                        }
-                    })
-                    .collect();
-                let resolved_values = future::join_all(resolved_futures).await;
-                let matched = resolved_values
-                    .into_iter()
-                    .flatten()
-                    .map(|resolved_c| substitute_common_keys(resolved_c, values))
-                    .any(|x| wildcard::is_match(x, v));
+        let Some(rvalues) = values.get(self.key.name().as_str()) else {
+            return quantifier == Quantifier::ForAllValues;
+        };
+        if rvalues.is_empty() {
+            return quantifier == Quantifier::ForAllValues;
+        }
 
-                // Unqualified evaluation reports the plain aggregate match and lets the
-                // caller negate it; the qualifiers fold negation into the per-value
-                // predicate so that ForAllValues/ForAnyValue keep their own meaning.
+        if !self.values.0.iter().any(|pattern| pattern.contains("${")) {
+            for v in rvalues.iter() {
+                let matched = self.values.0.iter().any(|pattern| wildcard::is_match(pattern, v));
                 let holds = match quantifier {
                     Quantifier::None => matched,
                     Quantifier::ForAllValues | Quantifier::ForAnyValue => matched ^ negate,
                 };
-
                 match quantifier {
                     Quantifier::ForAllValues => {
                         if !holds {
@@ -184,6 +359,43 @@ impl FuncKeyValue<StringFuncValue> {
                         if holds {
                             return true;
                         }
+                    }
+                }
+            }
+            return quantifier == Quantifier::ForAllValues;
+        }
+
+        let patterns = future::join_all(
+            self.values
+                .0
+                .iter()
+                .map(|pattern| compile_like_pattern(pattern, values, resolver, 0)),
+        )
+        .await;
+
+        for v in rvalues.iter() {
+            let matched = patterns.iter().any(|pattern| match pattern {
+                Some(tokens) => like_tokens_match(tokens, v),
+                None => unresolved_matches,
+            });
+
+            // Unqualified evaluation reports the plain aggregate match and lets the
+            // caller negate it; the qualifiers fold negation into the per-value
+            // predicate so that ForAllValues/ForAnyValue keep their own meaning.
+            let holds = match quantifier {
+                Quantifier::None => matched,
+                Quantifier::ForAllValues | Quantifier::ForAnyValue => matched ^ negate,
+            };
+
+            match quantifier {
+                Quantifier::ForAllValues => {
+                    if !holds {
+                        return false;
+                    }
+                }
+                Quantifier::None | Quantifier::ForAnyValue => {
+                    if holds {
+                        return true;
                     }
                 }
             }
@@ -525,9 +737,9 @@ mod tests {
             .collect();
 
         if for_all {
-            pollster::block_on(s.eval_like(Quantifier::ForAllValues, negate, &map, None))
+            pollster::block_on(s.eval_like(Quantifier::ForAllValues, negate, negate, &map, None))
         } else {
-            pollster::block_on(s.eval_like(Quantifier::None, false, &map, None)) ^ negate
+            pollster::block_on(s.eval_like(Quantifier::None, false, negate, &map, None)) ^ negate
         }
     }
 
@@ -574,5 +786,182 @@ mod tests {
     #[test_case(new_fkv("jwt:groups", vec!["prod*", "art"]), false, vec![("delimiter", vec!["/"])] => true ; "18")]
     fn test_string_not_like(s: FuncKeyValue<StringFuncValue>, for_all: bool, values: Vec<(&str, Vec<&str>)>) -> bool {
         test_eval_like(s, for_all, true, values)
+    }
+
+    #[test]
+    fn ghsa_x93v_common_key_values_are_literal_in_like_conditions() {
+        let evaluate = |username: &str, prefix: &str| {
+            test_eval_like(
+                new_fkv("s3:prefix", vec!["${aws:username}/*"]),
+                false,
+                false,
+                vec![("username", vec![username]), ("prefix", vec![prefix])],
+            )
+        };
+
+        assert!(!evaluate("*", "tenant-b/secret"), "star in a username must not become a wildcard");
+        assert!(evaluate("*", "*/*"), "literal star directories remain matchable");
+        assert!(
+            !evaluate("?", "tenant-b/secret"),
+            "question mark in a username must not become a wildcard"
+        );
+        assert!(evaluate("?", "?/secret"), "literal question mark directories remain matchable");
+        assert!(!evaluate("tenant\\b", "tenantb/secret"), "backslash in a username must stay literal");
+        assert!(evaluate("tenant\\b", "tenant\\b/secret"), "literal backslash remains matchable");
+        assert!(
+            !evaluate("tenant\\*", "tenant\\anything/secret"),
+            "backslash-star in a username must not escape or become a wildcard"
+        );
+        assert!(evaluate("tenant\\*", "tenant\\*/secret"));
+        assert!(
+            !evaluate("${jwt:preferred_username}", "alice/secret"),
+            "placeholder syntax inside a resolved variable value must not re-expand"
+        );
+        assert!(
+            test_eval_like(
+                new_fkv("s3:prefix", vec!["${aws:username}/*"]),
+                false,
+                false,
+                vec![
+                    ("username", vec!["${jwt:preferred_username}"]),
+                    ("preferred_username", vec!["alice"]),
+                    ("prefix", vec!["${jwt:preferred_username}/secret"]),
+                ],
+            ),
+            "placeholder syntax inside a resolved variable value remains matchable literally"
+        );
+        assert!(evaluate("alice", "alice/photos/a.jpg"), "ordinary usernames keep working");
+        assert!(!evaluate("alice", "bob/photos/a.jpg"), "ordinary usernames stay scoped");
+    }
+
+    #[test]
+    fn ghsa_x93v_resolver_claim_values_are_literal_in_like_conditions() {
+        use crate::policy::variables::{VariableContext, VariableResolver};
+
+        for (subject, matching, non_matching) in [
+            ("*", "*/*", "tenant-b/secret"),
+            ("?", "?/secret", "tenant-b/secret"),
+            ("tenant\\b", "tenant\\b/secret", "tenantb/secret"),
+            ("用户*?", "用户*?/secret", "用户ab/secret"),
+        ] {
+            let resolver = VariableResolver::new(VariableContext {
+                claims: Some(HashMap::from([("sub".to_owned(), serde_json::json!(subject))])),
+                ..Default::default()
+            });
+            let func = new_fkv("s3:prefix", vec!["${aws:userid}/*"]);
+            let request = |prefix: &str| HashMap::from([("prefix".to_owned(), vec![prefix.to_owned()])]);
+            assert!(
+                pollster::block_on(func.eval_like(Quantifier::None, false, false, &request(matching), Some(&resolver))),
+                "resolved value {subject:?} must match its literal prefix"
+            );
+            assert!(
+                !pollster::block_on(func.eval_like(Quantifier::None, false, false, &request(non_matching), Some(&resolver))),
+                "resolved value {subject:?} must not become a wildcard"
+            );
+        }
+
+        // Nested historical variable syntax preserves literal wildcard handling and depth bounds.
+        let nested_resolver = VariableResolver::new(VariableContext {
+            claims: Some(HashMap::from([("sub".to_owned(), serde_json::json!("user*"))])),
+            ..Default::default()
+        });
+        let nested_func = new_fkv("s3:prefix", vec!["${${aws:PrincipalType}**${aws:userid}}/*"]);
+        assert!(pollster::block_on(nested_func.eval_like(
+            Quantifier::None,
+            false,
+            false,
+            &HashMap::from([("prefix".to_owned(), vec!["User**user*/file".to_owned()])]),
+            Some(&nested_resolver),
+        )));
+        assert!(!pollster::block_on(nested_func.eval_like(
+            Quantifier::None,
+            false,
+            false,
+            &HashMap::from([("prefix".to_owned(), vec!["User-other-user-a/file".to_owned()])]),
+            Some(&nested_resolver),
+        )));
+    }
+
+    #[test]
+    fn ghsa_x93v_like_matcher_is_linear_and_preserves_quantified_negation() {
+        use super::{compile_like_pattern, like_tokens_match};
+        use crate::policy::Functions;
+        use crate::policy::utils::wildcard;
+
+        // Guard 1 (GHSA-c2xp): many `*` wildcards combined with variables and attacker-controlled
+        // request strings must run in linear/polynomial DP without stack overflow or backtracking.
+        let values = HashMap::from([("username".to_owned(), vec!["*".repeat(64)])]);
+        let adversarial_pattern = format!("{}${{aws:username}}/{}*b", "*".repeat(100_000), "*a".repeat(80));
+        let compiled = pollster::block_on(compile_like_pattern(&adversarial_pattern, &values, None, 0))
+            .expect("adversarial pattern with resolved variable compiles");
+        let non_matching_input = format!("{}/{}", "*".repeat(64), "a".repeat(800));
+        assert!(!like_tokens_match(&compiled, &non_matching_input));
+        assert!(like_tokens_match(&compiled, &format!("{non_matching_input}b")));
+
+        // Exhaustive small-alphabet check that compiled token matching agrees with wildcard::is_match.
+        fn strings(alphabet: &[u8], max_len: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut current = all.clone();
+            for _ in 0..max_len {
+                current = current
+                    .iter()
+                    .flat_map(|prefix| alphabet.iter().map(move |&b| format!("{prefix}{}", char::from(b))))
+                    .collect();
+                all.extend_from_slice(&current);
+            }
+            all
+        }
+        let empty_map = HashMap::new();
+        let names = strings(b"ab*?\\", 4);
+        for pattern in strings(b"ab*?\\", 4) {
+            let tokens =
+                pollster::block_on(compile_like_pattern(&pattern, &empty_map, None, 0)).expect("non-variable pattern compiles");
+            for name in &names {
+                assert_eq!(
+                    like_tokens_match(&tokens, name),
+                    wildcard::is_match(&pattern, name),
+                    "pattern={pattern:?} name={name:?}"
+                );
+            }
+        }
+
+        // Guard 2 (GHSA-v9cp): quantified StringNotLike/ArnNotLike with partially overlapping sets
+        // and wildcard characters inside substituted variable values.
+        let partial_ctx = HashMap::from([
+            ("username".to_owned(), vec!["*".to_owned()]),
+            ("groups".to_owned(), vec!["*-team".to_owned(), "hr-team".to_owned()]),
+            (
+                "SourceArn".to_owned(),
+                vec!["arn:aws:s3:::*-bucket/a".to_owned(), "arn:aws:s3:::hr-bucket/a".to_owned()],
+            ),
+        ]);
+        for (cond_json, expected) in [
+            (r#"{"ForAllValues:StringNotLike":{"jwt:groups":["${aws:username}-*"]}}"#, false),
+            (r#"{"ForAnyValue:StringNotLike":{"jwt:groups":["${aws:username}-*"]}}"#, true),
+            (
+                r#"{"ForAllValues:ArnNotLike":{"aws:SourceArn":["arn:aws:s3:::${aws:username}-bucket/*"]}}"#,
+                false,
+            ),
+            (
+                r#"{"ForAnyValue:ArnNotLike":{"aws:SourceArn":["arn:aws:s3:::${aws:username}-bucket/*"]}}"#,
+                true,
+            ),
+        ] {
+            let f: Functions = serde_json::from_str(cond_json).expect("parse quantified condition");
+            assert_eq!(pollster::block_on(f.evaluate(&partial_ctx)), expected, "{cond_json}");
+        }
+
+        // Disjoint from literal `*`, even though `*` as a glob would have matched both values!
+        let non_star_ctx = HashMap::from([
+            ("username".to_owned(), vec!["*".to_owned()]),
+            ("groups".to_owned(), vec!["eng-team".to_owned(), "hr-team".to_owned()]),
+        ]);
+        let all_not_like: Functions =
+            serde_json::from_str(r#"{"ForAllValues:StringNotLike":{"jwt:groups":["${aws:username}-*"]}}"#)
+                .expect("parse ForAllValues:StringNotLike");
+        assert!(
+            pollster::block_on(all_not_like.evaluate(&non_star_ctx)),
+            "literal star variable must not match eng-team or hr-team under ForAllValues:StringNotLike"
+        );
     }
 }

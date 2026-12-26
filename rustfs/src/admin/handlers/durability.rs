@@ -20,7 +20,7 @@
 //! entry) and consumed by the disk layer at commit points. System buckets
 //! can never carry an override. See docs/operations/durability-modes.md.
 
-use crate::admin::auth::validate_admin_request;
+use crate::admin::auth::validate_admin_request_with_bucket;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::current_notification_system;
@@ -121,7 +121,7 @@ fn notify_peers_reload(bucket: String, operation: &'static str) {
     });
 }
 
-fn authenticate_admin(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+fn authenticate_admin<'a>(req: &'a AdminRequest, bucket: &'a str) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         let Some(cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
@@ -130,13 +130,14 @@ fn authenticate_admin(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
         let (cred, owner) =
             check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
 
-        validate_admin_request(
+        validate_admin_request_with_bucket(
             req.headers(),
             &cred,
             owner,
             false,
             vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)],
             req.envelope(),
+            bucket,
         )
         .await?;
 
@@ -162,8 +163,7 @@ fn durability_response(bucket: String, mode: Option<String>) -> S3Result<AdminRe
 impl Operation for SetBucketDurabilityHandler {
     #[tracing::instrument(skip_all)]
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authenticate_admin(&req).await?;
-
+        authenticate_admin(&req, params.get("bucket").unwrap_or_default()).await?;
         let bucket = bucket_from_params(&params)?;
         let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(&bucket)
             .await
@@ -206,8 +206,7 @@ impl Operation for SetBucketDurabilityHandler {
 impl Operation for GetBucketDurabilityHandler {
     #[tracing::instrument(skip_all)]
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authenticate_admin(&req).await?;
-
+        authenticate_admin(&req, params.get("bucket").unwrap_or_default()).await?;
         let bucket = bucket_from_params(&params)?;
 
         let (config, _updated_at) = metadata_sys::get_durability_config(&bucket)
@@ -223,8 +222,7 @@ impl Operation for GetBucketDurabilityHandler {
 impl Operation for DeleteBucketDurabilityHandler {
     #[tracing::instrument(skip_all)]
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authenticate_admin(&req).await?;
-
+        authenticate_admin(&req, params.get("bucket").unwrap_or_default()).await?;
         let bucket = bucket_from_params(&params)?;
         let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(&bucket)
             .await
@@ -271,6 +269,16 @@ mod tests {
         assert!(normalize_mode("bogus").is_err());
         // The legacy full-off switch is process-wide only.
         assert!(normalize_mode("legacy-off").is_err());
+    }
+
+    #[test]
+    fn ghsa_cq6h_bucket_durability_handlers_scope_config_update_to_bucket() {
+        let production = include_str!("durability.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("validate_admin_request_with_bucket("));
+        assert!(production.contains("authenticate_admin(&req, params.get(\"bucket\").unwrap_or_default())"));
     }
 
     #[test]
