@@ -22,7 +22,7 @@ Required environment variables (all have defaults in `run.sh`):
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | main user credentials |
 | `S3_ALT_ACCESS_KEY` / `S3_ALT_SECRET_KEY` | alt user credentials (must differ from main) |
 
-TLS is disabled (`is_secure = False`).
+The shared template defaults to plaintext HTTP (`is_secure = False`). `scripts/s3-tests/run.sh` sets `RUSTFS_SSE_C_REQUIRE_TLS=false` for its spawned fixture servers only when the resolved config template explicitly sets `is_secure` to a disabled value (`False`, `no`, `0`, or `off`) and, in binary/build modes, `RUSTFS_TLS_PATH` is empty or whitespace. A template with `is_secure` enabled or missing, a non-empty `RUSTFS_TLS_PATH` in binary/build modes, or an explicit `RUSTFS_SSE_C_REQUIRE_TLS` value leaves the server default or operator override in place; HTTPS fixtures therefore keep `RUSTFS_SSE_C_REQUIRE_TLS=true` unless the operator overrides it. Docker mode starts a plaintext container, so there the template and explicit override determine the setting. The e2e test helpers and gateway corpus recorder apply the same plaintext-only opt-out for their owned HTTP fixtures only when `RUSTFS_SSE_C_REQUIRE_TLS` is unset, so an inherited operator override stays in effect. The TLS refusal itself has unit coverage.
 
 ## Test Selection Strategy
 
