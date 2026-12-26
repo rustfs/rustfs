@@ -30530,13 +30530,51 @@ fn plain_dir_prefetch_lists_a_tiny_plain_directory_and_its_children() {
         max_entries: 8,
         max_children: 4,
     };
-    let listing = probe.list("files/f1", &plain, prefetch, || false).expect("listing");
+    let (progress_tx, progress_rx) = tokio::sync::watch::channel(());
+    let listing = probe
+        .list("files/f1", &plain, prefetch, || false, Some(&progress_tx))
+        .expect("listing");
     assert!(listing.is_complete());
     assert_eq!(listing.entries, vec!["content/".to_owned()]);
     assert_eq!(listing.children.len(), 1);
     assert_eq!(listing.children[0].object_name, "files/f1/content");
     assert_eq!(listing.children[0].read.bytes, b"xl.meta bytes");
     assert!(listing.buffered_bytes() > 0);
+    assert!(
+        progress_rx.has_changed().expect("progress sender must remain open"),
+        "completed fused I/O must reset the local walk watchdog"
+    );
+}
+
+#[test]
+fn plain_dir_prefetch_empty_listing_notifies_walk_progress() {
+    let dir = tempfile::tempdir().expect("root");
+    let empty = dir.path().join("bucket").join("files").join("empty");
+    std::fs::create_dir_all(&empty).expect("empty plain dir");
+    let reads = std::cell::Cell::new(0);
+    let mut read = |_path: &Path| {
+        reads.set(reads.get() + 1);
+        Ok(listing_batch_fixture(Vec::new(), false))
+    };
+    let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
+    let (progress_tx, progress_rx) = tokio::sync::watch::channel(());
+    let listing = probe
+        .list("files/empty", &empty, PlainDirPrefetch::RECURSIVE, || false, Some(&progress_tx))
+        .expect("listing");
+    assert!(listing.is_complete());
+    assert!(listing.entries.is_empty());
+    assert!(listing.children.is_empty());
+    assert_eq!(reads.get(), 0, "an empty listing has no child metadata to prefetch");
+    assert!(
+        progress_rx.has_changed().expect("progress sender must remain open"),
+        "an empty directory still completed real read_dir I/O"
+    );
 }
 
 #[test]
@@ -30563,7 +30601,7 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
         max_entries: 8,
         max_children: 2,
     };
-    let listing = probe.list("files/f2", &plain, prefetch, || false).expect("listing");
+    let listing = probe.list("files/f2", &plain, prefetch, || false, None).expect("listing");
     assert!(listing.is_complete());
     assert_eq!(listing.entries.len(), 3);
     assert!(listing.children.is_empty());
@@ -30572,7 +30610,7 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
         max_entries: 2,
         max_children: 4,
     };
-    let listing = probe.list("files/f2", &plain, prefetch, || false).expect("listing");
+    let listing = probe.list("files/f2", &plain, prefetch, || false, None).expect("listing");
     assert!(!listing.is_complete());
     assert!(listing.children.is_empty());
     assert_eq!(reads.get(), 0, "no child metadata may be read for these listings");
@@ -30592,7 +30630,7 @@ fn plain_dir_prefetch_reports_an_unlistable_directory_as_none() {
     };
     assert!(
         probe
-            .list("files/absent", &missing, PlainDirPrefetch::RECURSIVE, || false)
+            .list("files/absent", &missing, PlainDirPrefetch::RECURSIVE, || false, None)
             .is_none()
     );
 }
@@ -30644,4 +30682,80 @@ fn pending_plain_dirs_keep_the_newest_listings_within_capacity() {
     let listing = pending.take(&newest).expect("newest listing");
     assert!(listing.entries.is_empty() && listing.is_complete());
     assert!(pending.take(&newest).is_none(), "a listing is consumed once");
+}
+
+#[test]
+fn plain_dir_prefetch_caps_entries_at_listing_cache_threshold() {
+    let bounded = PlainDirPrefetch::for_recursive_walk_with_cache_min(None);
+    assert_eq!(bounded.max_entries, PlainDirPrefetch::RECURSIVE.max_entries);
+    assert_eq!(bounded.max_children, PlainDirPrefetch::RECURSIVE.max_children);
+
+    let default_cache = PlainDirPrefetch::for_recursive_walk_with_cache_min(Some(1024));
+    assert_eq!(default_cache.max_entries, PlainDirPrefetch::RECURSIVE.max_entries);
+
+    let low_cache_threshold = PlainDirPrefetch::for_recursive_walk_with_cache_min(Some(16));
+    assert_eq!(low_cache_threshold.max_entries, 16);
+    assert_eq!(low_cache_threshold.max_children, PlainDirPrefetch::RECURSIVE.max_children);
+}
+
+#[test]
+#[serial_test::serial]
+fn recursive_scan_skips_read_dir_metrics_for_prefetched_plain_directory() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime should be created");
+    let recorder = crate::test_metrics::CapturingRecorder::default();
+    let previous_gate = rustfs_io_metrics::get_stage_metrics_enabled();
+    rustfs_io_metrics::set_get_stage_metrics_enabled(true);
+
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir should be created");
+            let bucket = "test-bucket";
+            let object_dir = dir.path().join(bucket).join("plain").join("child");
+            fs::create_dir_all(&object_dir)
+                .await
+                .expect("child object directory should be created");
+            fs::write(object_dir.join(STORAGE_FORMAT_FILE), b"meta")
+                .await
+                .expect("child object metadata should be written");
+
+            let endpoint =
+                Endpoint::try_from(dir.path().to_str().expect("tempdir path should be utf8")).expect("endpoint should parse");
+            let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+            let mut sink = tokio::io::sink();
+            let mut out = MetacacheWriter::new(&mut sink);
+            let opts = WalkDirOptions {
+                bucket: bucket.to_owned(),
+                recursive: true,
+                ..Default::default()
+            };
+            let mut objects_returned = 0;
+
+            disk.scan_dir(String::new(), String::new(), &opts, &mut out, &mut objects_returned, false, None)
+                .await
+                .expect("scan_dir should succeed");
+            out.close().await.expect("metacache writer should close");
+            assert_eq!(objects_returned, 1, "the prefetched child object must be emitted");
+        });
+    });
+    rustfs_io_metrics::set_get_stage_metrics_enabled(previous_gate);
+
+    assert_eq!(
+        recorder.counter_value(
+            "rustfs_s3_list_objects_local_read_dir_total",
+            &[("outcome", "ok"), ("count_mode", "whole"), ("is_root", "true")]
+        ),
+        1,
+        "the real root directory scan must still be recorded"
+    );
+    assert_eq!(
+        recorder.counter_value(
+            "rustfs_s3_list_objects_local_read_dir_total",
+            &[("outcome", "ok"), ("count_mode", "whole"), ("is_root", "false")]
+        ),
+        0,
+        "reusing a prefetched listing is not another read_dir call"
+    );
 }
