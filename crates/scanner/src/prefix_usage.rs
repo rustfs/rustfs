@@ -81,8 +81,8 @@ struct CachedResponse {
     response: Arc<BucketPrefixUsageResponse>,
 }
 
-/// Cache key: (lowercased bucket, live bucket incarnation, normalized prefix, max entries).
-type PrefixUsageCacheKey = (String, Option<Uuid>, String, usize);
+/// Cache key: (lowercased bucket, deployment ID, live bucket incarnation, normalized prefix, max entries).
+type PrefixUsageCacheKey = (String, Uuid, Option<Uuid>, String, usize);
 enum PrefixUsageCacheEntry {
     Computing(Arc<()>),
     Ready(CachedResponse),
@@ -131,18 +131,25 @@ pub async fn bucket_prefix_usage(
     if ecstore_is_reserved_or_invalid_bucket(bucket, true) {
         return Err(ScannerError::Other(format!("invalid bucket name: {bucket}")));
     }
-    ensure_prefix_usage_invalidation_hook_registered();
     let store = ecstore_resolve_object_store_handle()
         .ok_or_else(|| ScannerError::Other("object store is not initialized".to_string()))?;
     bucket_prefix_usage_for_store(store, bucket, prefix, max_entries).await
 }
 
-async fn bucket_prefix_usage_for_store(
+/// Read the prefix snapshot for the same deployment that authenticated the caller.
+///
+/// # Errors
+/// Returns an error for an invalid or missing bucket or unavailable metadata.
+pub async fn bucket_prefix_usage_for_store(
     store: Arc<EcstoreStore>,
     bucket: &str,
     prefix: &str,
     max_entries: usize,
 ) -> Result<BucketPrefixUsageResponse, ScannerError> {
+    if ecstore_is_reserved_or_invalid_bucket(bucket, true) {
+        return Err(ScannerError::Other(format!("invalid bucket name: {bucket}")));
+    }
+    ensure_prefix_usage_invalidation_hook_registered();
     let live_incarnation = match store.find_live_bucket_incarnation_id_from_disk(bucket).await {
         Ok(incarnation) => incarnation,
         Err(EcstoreErrorType::BucketNotFound(_)) => {
@@ -154,7 +161,13 @@ async fn bucket_prefix_usage_for_store(
         }
     };
     let normalized_prefix = prefix.trim_matches('/').to_string();
-    let cache_key = (bucket.to_ascii_lowercase(), live_incarnation, normalized_prefix.clone(), max_entries);
+    let cache_key = (
+        bucket.to_ascii_lowercase(),
+        store.id,
+        live_incarnation,
+        normalized_prefix.clone(),
+        max_entries,
+    );
     let reservation = match lookup_or_reserve(&cache_key) {
         PrefixUsageLookup::Hit(response) => return Ok((*response).clone()),
         PrefixUsageLookup::Compute(reservation) => reservation,
@@ -384,7 +397,7 @@ mod tests {
     }
 
     fn seed(bucket: &str, prefix: &str) {
-        let key = (bucket.to_ascii_lowercase(), None, prefix.to_string(), 10);
+        let key = (bucket.to_ascii_lowercase(), uuid::Uuid::nil(), None, prefix.to_string(), 10);
         if let PrefixUsageLookup::Compute(reservation) = lookup_or_reserve(&key) {
             store_cached(&key, &reservation, std::sync::Arc::new(response(bucket)));
         }
@@ -395,7 +408,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .as_ref()
-            .is_some_and(|map| map.contains_key(&(bucket.to_ascii_lowercase(), None, prefix.to_string(), 10)))
+            .is_some_and(|map| map.contains_key(&(bucket.to_ascii_lowercase(), uuid::Uuid::nil(), None, prefix.to_string(), 10)))
     }
 
     /// All cache tests serialize on `serial_test::serial` to keep the
@@ -412,12 +425,16 @@ mod tests {
         assert!(!contains("alpha", "x"));
         assert!(contains("beta", "y"));
 
+        // Even a legacy bucket without an incarnation belongs to one deployment.
+        let other = ("beta".to_owned(), uuid::Uuid::new_v4(), None, "y".to_owned(), 10);
+        assert!(matches!(lookup_or_reserve(&other), PrefixUsageLookup::Compute(_)));
+
         // Wholesale clear.
         invalidate_prefix_usage_cache("");
         assert!(!contains("beta", "y"));
 
         // A query on the previous generation may finish after its replacement.
-        let key = ("alpha".to_owned(), None, "x".to_owned(), 10);
+        let key = ("alpha".to_owned(), uuid::Uuid::nil(), None, "x".to_owned(), 10);
         for invalidate in ["alpha", ""] {
             let PrefixUsageLookup::Compute(old) = lookup_or_reserve(&key) else {
                 panic!("expected cold lookup")
@@ -455,8 +472,8 @@ mod tests {
         invalidate_prefix_usage_cache("");
         let inc1 = Some(uuid::Uuid::from_u128(1));
         let inc2 = Some(uuid::Uuid::from_u128(2));
-        let key1 = ("recreated".to_owned(), inc1, String::new(), 10);
-        let key2 = ("recreated".to_owned(), inc2, String::new(), 10);
+        let key1 = ("recreated".to_owned(), uuid::Uuid::nil(), inc1, String::new(), 10);
+        let key2 = ("recreated".to_owned(), uuid::Uuid::nil(), inc2, String::new(), 10);
         let PrefixUsageLookup::Compute(res1) = lookup_or_reserve(&key1) else {
             panic!("expected cold lookup for incarnation 1");
         };
