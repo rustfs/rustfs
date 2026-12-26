@@ -1184,9 +1184,11 @@ split_services=$(render_chart --set service.type=NodePort --set 'service.externa
   --set service.console.port=9755 --set config.rustfs.console_enable=false)
 yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-svc") |
   .spec.type == "NodePort" and .spec.externalIPs[0] == "203.0.113.1" and
+  .spec.publishNotReadyAddresses != true and
   (.spec.ports | length) == 1 and .spec.ports[0].nodePort == 32000' - <<<"$split_services" >/dev/null
 yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-management") |
   .spec.type == "ClusterIP" and .spec.externalIPs == null and
+  .spec.publishNotReadyAddresses != true and
   .metadata.annotations == null and (.spec.ports | length) == 1 and
   .spec.ports[0].nodePort == null and .spec.ports[0].port == 9755' - <<<"$split_services" >/dev/null
 yq eval -e 'select(.kind == "ConfigMap") |
@@ -1269,6 +1271,10 @@ yq eval -e 'select(.kind == "TLSRoute") |
   .spec.rules[0].backendRefs[0].name == "rustfs-management"' - <<<"$trusted_gateway" >/dev/null
 
 distributed_management=$(helm template rustfs "$CHART_DIR" --set secret.allowInsecureDefaults=true)
+for service in rustfs-svc rustfs-management; do
+  SERVICE_NAME="$service" yq eval -e 'select(.kind == "Service" and .metadata.name == strenv(SERVICE_NAME)) |
+    .spec.publishNotReadyAddresses != true' - <<<"$distributed_management" >/dev/null
+done
 yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-headless") |
   .spec.clusterIP == "None" and .spec.publishNotReadyAddresses and
   (.spec.ports | length) == 1 and .spec.ports[0].name == "endpoint"' - <<<"$distributed_management" >/dev/null

@@ -12,3 +12,8 @@
 
 Management access from your workstation:
   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "rustfs.managementServiceName" . }} {{ .Values.service.console.port }}:{{ .Values.service.console.port }}
+
+If data readiness removes a Pod from both Services, use a kubeconfig scoped to that Pod for recovery. Set POD to its name and verify its UID before and after opening the tunnel.
+  kubectl get pod -n {{ .Release.Namespace }} "$POD" -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,IP:.status.podIP
+  kubectl port-forward -n {{ .Release.Namespace }} --address 127.0.0.1 "pod/$POD" {{ .Values.service.console.port }}:{{ .Values.service.console.port }}
+On the forwarded management port, require HTTP 200 from GET /health/ready or use a signed node-local diagnostic if anonymous probes are disabled. Verify the CA and server name for TLS and supply the client identity for mTLS.
