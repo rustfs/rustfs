@@ -22,11 +22,14 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod diff;
 mod failures;
 mod legacy;
 mod metrics;
 #[cfg(test)]
 mod tests;
+
+pub(in crate::admin::handlers) use diff::CreateReplicationDiffV5Handler;
 
 pub(crate) struct GetReplicationMetricsV5Handler;
 pub(crate) struct ListReplicationFailuresV5Handler;

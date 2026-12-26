@@ -166,7 +166,7 @@ struct Caller {
 
 impl Caller {
     async fn authorize(req: &AdminRequest, store: Arc<ECStore>, purpose: Purpose) -> S3Result<Self> {
-        if purpose != Purpose::BucketMetadata {
+        if !matches!(purpose, Purpose::BucketMetadata | Purpose::ReplicationDiff) {
             purpose.authorize(req, "").await?;
         }
         Ok(Self {
@@ -255,6 +255,45 @@ fn root_key(app: &AppContext) -> Option<Vec<u8>> {
         .get_shared()
         .map(|credential| credential.secret_key.as_bytes().to_vec())
         .filter(|key| !key.is_empty())
+}
+
+pub(super) struct DiffExport {
+    caller: Caller,
+    source: Source,
+    id: Uuid,
+}
+
+impl DiffExport {
+    pub(super) async fn new(req: &mut AdminRequest, id: Uuid, bucket: &str, prefix: &str) -> S3Result<Self> {
+        let caller = Caller::authenticate(req, Purpose::ReplicationDiff).await?;
+        caller.purpose.authorize_key(req, bucket, prefix).await?;
+        let incarnation = caller
+            .store
+            .find_live_bucket_incarnation_id_from_disk(bucket)
+            .await
+            .map_err(|error| match error {
+                StorageError::BucketNotFound(_) => s3_error!(NoSuchBucket),
+                _ => unavailable(),
+            })?
+            .ok_or_else(|| s3_error!(NoSuchBucket))?;
+        Ok(Self {
+            caller,
+            source: Source::ReplicationDiff {
+                bucket: bucket.to_owned(),
+                prefix: prefix.to_owned(),
+                incarnation,
+            },
+            id,
+        })
+    }
+
+    pub(super) async fn existing(&self, req: &mut AdminRequest) -> S3Result<Option<AdminResponse>> {
+        existing(&self.caller, req, self.id, &self.source).await
+    }
+
+    pub(super) async fn publish(self, req: &mut AdminRequest, bytes: Vec<u8>) -> S3Result<AdminResponse> {
+        publish(&self.caller, req, self.id, self.source, bytes).await
+    }
 }
 
 pub(super) async fn read_export_operation(
@@ -412,6 +451,7 @@ impl Operation for DownloadArtifact {
             return Err(unavailable());
         }
         caller.reauthorize(&mut req, &artifact.source).await?;
+        artifact.source.authorize_payload(&req, &body).await?;
         artifact.require_active()?;
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(purpose.media_type()));

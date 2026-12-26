@@ -13,16 +13,18 @@ pub(super) enum Purpose {
     Iam,
     BucketMetadata,
     RecoveryRecord,
+    ReplicationDiff,
 }
 
 impl Purpose {
-    const ALL: [Self; 3] = [Self::BucketMetadata, Self::RecoveryRecord, Self::Iam];
+    const ALL: [Self; 4] = [Self::BucketMetadata, Self::RecoveryRecord, Self::ReplicationDiff, Self::Iam];
 
     pub(super) fn artifact_prefix(self) -> &'static str {
         match self {
             Self::Iam => "",
             Self::BucketMetadata => "bucket-metadata-",
             Self::RecoveryRecord => "recovery-record-",
+            Self::ReplicationDiff => "replication-diff-",
         }
     }
 
@@ -31,6 +33,7 @@ impl Purpose {
             Self::Iam => "create-iam-export-",
             Self::BucketMetadata => "create-bucket-metadata-export-",
             Self::RecoveryRecord => "export-recovery-record-",
+            Self::ReplicationDiff => "create-replication-diff-",
         }
     }
 
@@ -54,13 +57,14 @@ impl Purpose {
             Self::Iam => "iamExports",
             Self::BucketMetadata => "bucketMetadataExports",
             Self::RecoveryRecord => "recoveryRecords",
+            Self::ReplicationDiff => "replicationDiffs",
         }
     }
 
     pub(super) fn media_type(self) -> &'static str {
         match self {
             Self::Iam | Self::BucketMetadata => "application/zip",
-            Self::RecoveryRecord => "application/json",
+            Self::RecoveryRecord | Self::ReplicationDiff => "application/json",
         }
     }
 
@@ -69,6 +73,7 @@ impl Purpose {
             Self::Iam => "attachment; filename=iam-assets.zip",
             Self::BucketMetadata => "attachment; filename=bucket-meta.zip",
             Self::RecoveryRecord => "attachment; filename=recovery-record.json",
+            Self::ReplicationDiff => "attachment; filename=replication-diff.json",
         }
     }
 
@@ -77,29 +82,45 @@ impl Purpose {
             Self::Iam => "admin-v5-iam-export",
             Self::BucketMetadata => "admin-v5-bucket-metadata-export",
             Self::RecoveryRecord => "admin-v5-recovery-record-export",
+            Self::ReplicationDiff => "admin-v5-replication-diff",
         }
     }
 
     pub(super) fn max_record(self) -> usize {
-        if self == Self::BucketMetadata { 128 * 1024 } else { 2048 }
+        match self {
+            Self::BucketMetadata => 128 * 1024,
+            Self::ReplicationDiff => 8 * 1024,
+            _ => 2048,
+        }
     }
 
     pub(super) fn limit(self) -> usize {
         match self {
             Self::Iam | Self::RecoveryRecord => MAX_IAM_IMPORT_SIZE,
             Self::BucketMetadata => MAX_BUCKET_METADATA_IMPORT_SIZE,
+            Self::ReplicationDiff => 64 * 1024 * 1024,
         }
     }
 
     pub(super) fn sealed_limit(self) -> usize {
-        self.limit() + if self == Self::BucketMetadata { 128 * 1024 } else { 16 * 1024 }
+        self.limit()
+            + if matches!(self, Self::BucketMetadata | Self::ReplicationDiff) {
+                128 * 1024
+            } else {
+                16 * 1024
+            }
     }
 
     pub(super) async fn authorize(self, req: &AdminRequest, bucket: &str) -> S3Result<()> {
+        self.authorize_key(req, bucket, "").await
+    }
+
+    pub(super) async fn authorize_key(self, req: &AdminRequest, bucket: &str, key: &str) -> S3Result<()> {
         let action = match self {
             Self::Iam => AdminAction::ExportIAMAction,
+            Self::ReplicationDiff if !bucket.is_empty() => AdminAction::ReplicationDiff,
             Self::BucketMetadata if !bucket.is_empty() => AdminAction::ExportBucketMetadataAction,
-            Self::BucketMetadata => return Err(s3_error!(AccessDenied)),
+            Self::BucketMetadata | Self::ReplicationDiff => return Err(s3_error!(AccessDenied)),
             Self::RecoveryRecord => AdminAction::SetTierAction,
         };
         let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
@@ -109,7 +130,7 @@ impl Purpose {
             cred,
             info.is_owner && cred.session_token.is_empty() && !cred.is_service_account(),
             vec![Action::AdminAction(action)],
-            AdminResourceScope::bucket(bucket),
+            AdminResourceScope::bucket_object(bucket, key),
         )
         .await
     }
@@ -122,8 +143,17 @@ impl Purpose {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Source {
     Iam(Vec<String>),
-    BucketMetadata { buckets: Vec<(String, Uuid)> },
-    RecoveryRecord { observation: [u8; 32] },
+    BucketMetadata {
+        buckets: Vec<(String, Uuid)>,
+    },
+    RecoveryRecord {
+        observation: [u8; 32],
+    },
+    ReplicationDiff {
+        bucket: String,
+        prefix: String,
+        incarnation: Uuid,
+    },
 }
 
 impl Source {
@@ -132,11 +162,25 @@ impl Source {
             Self::Iam(_) => Purpose::Iam,
             Self::BucketMetadata { .. } => Purpose::BucketMetadata,
             Self::RecoveryRecord { .. } => Purpose::RecoveryRecord,
+            Self::ReplicationDiff { .. } => Purpose::ReplicationDiff,
         }
     }
 
     pub(super) fn validate(&self, purpose: Purpose) -> S3Result<()> {
         if self.purpose() != purpose {
+            return Err(unavailable());
+        }
+        if let Self::ReplicationDiff {
+            bucket,
+            prefix,
+            incarnation,
+        } = self
+            && (incarnation.is_nil()
+                || check_valid_bucket_name_strict(bucket).is_err()
+                || BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
+                || prefix.len() > 1024
+                || prefix.contains('\0'))
+        {
             return Err(unavailable());
         }
         if let Self::BucketMetadata { buckets } = self {
@@ -155,7 +199,46 @@ impl Source {
         Ok(())
     }
 
+    pub(super) async fn authorize_payload(&self, req: &AdminRequest, bytes: &[u8]) -> S3Result<()> {
+        let Self::ReplicationDiff { bucket, prefix, .. } = self else {
+            return Ok(());
+        };
+        #[derive(Deserialize)]
+        struct Contents {
+            entries: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            object: String,
+        }
+        let report: Contents = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
+        for entry in report.entries {
+            if !entry.object.starts_with(prefix) {
+                return Err(unavailable());
+            }
+            Purpose::ReplicationDiff.authorize_key(req, bucket, &entry.object).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn authorize_buckets(&self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
+        if let Self::ReplicationDiff {
+            bucket,
+            prefix,
+            incarnation,
+        } = self
+        {
+            self.validate(Purpose::ReplicationDiff)?;
+            Purpose::ReplicationDiff.authorize_key(req, bucket, prefix).await?;
+            if store
+                .find_live_bucket_incarnation_id_from_disk(bucket)
+                .await
+                .map_err(|_| not_found())?
+                != Some(*incarnation)
+            {
+                return Err(not_found());
+            }
+        }
         if let Self::BucketMetadata { buckets } = self {
             self.validate(Purpose::BucketMetadata)?;
             for (bucket, expected) in buckets {
@@ -185,6 +268,15 @@ mod tests {
         let id = Uuid::new_v4();
         for (source, purpose, media) in [
             (Source::Iam(vec!["users.json".into()]), Purpose::Iam, "application/zip"),
+            (
+                Source::ReplicationDiff {
+                    bucket: "photos".to_string(),
+                    prefix: "a +%2F/".to_string(),
+                    incarnation: Uuid::new_v4(),
+                },
+                Purpose::ReplicationDiff,
+                "application/json",
+            ),
             (
                 Source::BucketMetadata {
                     buckets: vec![("photos".into(), Uuid::new_v4())],
