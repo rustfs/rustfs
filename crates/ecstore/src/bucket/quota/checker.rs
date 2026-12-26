@@ -111,6 +111,16 @@ impl BucketQuotaSnapshot {
         crate::bucket::metadata_sys::quota_matches_receipt(store, bucket, self, marker).await
     }
 
+    /// Project a write using the accounted ledger (including pending growth)
+    /// before falling back to scanner data from the same bucket incarnation.
+    /// This does not reserve space, initialize a ledger, or migrate a quota.
+    ///
+    /// # Errors
+    /// Returns the same identity and configuration errors as [Self::read].
+    pub async fn read_for_check(store: Arc<crate::store::ECStore>, bucket: &str) -> Result<Self, StorageError> {
+        Self::read_projection(store, bucket, Some(LedgerView::Accounted)).await
+    }
+
     /// Read measurements and reservations separately without initializing a
     /// ledger or migrating the bucket's reservation protocol.
     ///
@@ -157,11 +167,15 @@ impl BucketQuotaSnapshot {
                 snapshot.used_bytes = Some(bytes);
                 sample_time = time;
             }
-            if (view == LedgerView::Stats || snapshot.used_bytes.is_none())
+            if (view != LedgerView::Settled || snapshot.used_bytes.is_none())
                 && let Some(ledger) =
                     read_durable_usage(store, bucket, bucket_incarnation, quota_revision, &snapshot.config, view).await
             {
-                snapshot.used_bytes = snapshot.used_bytes.or(ledger.used_bytes);
+                snapshot.used_bytes = if view == LedgerView::Accounted {
+                    ledger.used_bytes.or(snapshot.used_bytes)
+                } else {
+                    snapshot.used_bytes.or(ledger.used_bytes)
+                };
                 snapshot.reserved_bytes = ledger.reserved_bytes;
             }
         }
@@ -1160,6 +1174,11 @@ mod tests {
             .await
             .expect("read durable quota before the first scanner snapshot");
         assert_eq!(full.used_bytes, Some(0));
+        let check = BucketQuotaSnapshot::read_for_check(store.clone(), &bucket)
+            .await
+            .expect("accounted usage");
+        assert_eq!(check.used_bytes, accounted);
+        assert_eq!(check.bucket_incarnation, full.bucket_incarnation);
         let config = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, false)
             .await
             .expect("read configuration without sampling usage");
@@ -1227,6 +1246,10 @@ mod tests {
         let bucket = format!("quota-migrate-{}", Uuid::new_v4().simple());
         create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
 
+        let snapshot = BucketQuotaSnapshot::read_for_check(store.clone(), &bucket)
+            .await
+            .expect("legacy preflight");
+        assert!(snapshot.config.needs_reservation_protocol_migration());
         let outcome = checker
             .migrate_reservation_protocol(&bucket)
             .await

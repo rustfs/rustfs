@@ -205,7 +205,7 @@ pub(super) fn quota_read_actions_for_bucket(bucket: &str) -> Vec<Action> {
     }
 }
 
-fn validate_quota_bucket_name(bucket: &str) -> S3Result<()> {
+pub(super) fn validate_quota_bucket_name(bucket: &str) -> S3Result<()> {
     if bucket.is_empty() {
         return Err(s3_error!(InvalidRequest, "bucket name is required"));
     }
@@ -900,7 +900,7 @@ async fn read_quota_v5(req: AdminRequest, params: Params<'_, '_>, view: QuotaVie
     Ok(AdminResponse::new(StatusCode::OK, Body::from(json)))
 }
 
-fn quota_read_error_v5(error: StorageError) -> S3Error {
+pub(super) fn quota_read_error_v5(error: StorageError) -> S3Error {
     match error {
         StorageError::BucketNotFound(_) => s3_error!(NoSuchBucket, "bucket not found"),
         _ => s3_error!(ServiceUnavailable, "bucket quota unavailable"),
