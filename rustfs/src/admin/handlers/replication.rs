@@ -14,7 +14,7 @@
 
 mod metadata_repair;
 
-use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_scope};
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_scope};
 use crate::admin::handlers::site_replication::site_replication_peer_deployment_id_for_endpoint;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
@@ -700,10 +700,6 @@ pub fn register_replication_route(r: &mut S3Router<AdminOperation>) -> std::io::
     Ok(())
 }
 
-fn validate_replication_admin_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<Credentials>> {
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)])
-}
-
 fn validate_replication_admin_request_with_bucket<'a>(
     req: &'a AdminRequest,
     action: AdminAction,
@@ -785,28 +781,27 @@ pub struct GetReplicationMetricsHandler {}
 #[async_trait::async_trait]
 impl Operation for GetReplicationMetricsHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_replication_admin_request(&req, AdminAction::GetReplicationMetricsAction).await?;
-
         let queries = extract_query_params(req.uri());
-
-        let Some(bucket) = queries.get("bucket") else {
+        validate_replication_admin_request_with_bucket(
+            &req,
+            AdminAction::GetReplicationMetricsAction,
+            queries.get("bucket").map(String::as_str).unwrap_or(""),
+        )
+        .await?;
+        let Some(bucket) = queries.get("bucket").filter(|bucket| !bucket.is_empty()).cloned() else {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
         };
-
-        if bucket.is_empty() {
-            return Err(s3_error!(InvalidRequest, "bucket is required"));
-        }
 
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
 
         store
-            .get_bucket_info(bucket, &BucketOptions::default())
+            .get_bucket_info(&bucket, &BucketOptions::default())
             .await
             .map_err(ApiError::from)?;
 
-        if let Err(err) = get_replication_config(bucket).await {
+        if let Err(err) = get_replication_config(&bucket).await {
             if err == StorageError::ConfigNotFound {
                 info!("replication configuration not found for bucket '{}'", bucket);
                 return Err(S3Error::with_message(
@@ -818,7 +813,7 @@ impl Operation for GetReplicationMetricsHandler {
             return Err(ApiError::from(err).into());
         }
 
-        let bucket_stats = cluster_replication_stats(bucket, app_context_from_envelope(req.envelope())).await;
+        let bucket_stats = cluster_replication_stats(&bucket, app_context_from_envelope(req.envelope())).await;
 
         // Same minio-go `replication.Metrics` wire shape as
         // `?replication-metrics` — the internal snake_case stats are the peer
@@ -1364,9 +1359,13 @@ pub struct ReplicationDiffHandler {}
 #[async_trait::async_trait]
 impl Operation for ReplicationDiffHandler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let cred = validate_replication_admin_request(&req, AdminAction::ReplicationDiff).await?;
-
         let queries = extract_query_params(req.uri());
+        let cred = validate_replication_admin_request_with_bucket(
+            &req,
+            AdminAction::ReplicationDiff,
+            queries.get("bucket").map(String::as_str).unwrap_or(""),
+        )
+        .await?;
         let Some(bucket) = queries.get("bucket").filter(|b| !b.is_empty()).cloned() else {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
         };
@@ -1794,8 +1793,8 @@ impl Operation for ReplicationMrfHandler {
         } else {
             AdminAction::ReplicationDiff
         };
-        validate_replication_admin_request(&req, action).await?;
-
+        validate_replication_admin_request_with_bucket(&req, action, queries.get("bucket").map(String::as_str).unwrap_or(""))
+            .await?;
         let Some(bucket) = queries.get("bucket").filter(|b| !b.is_empty()).cloned() else {
             return Err(s3_error!(InvalidRequest, "bucket is required"));
         };
@@ -4556,7 +4555,12 @@ mod target_repair_tests {
                         "Version": "2012-10-17",
                         "Statement": [{
                             "Effect": "Allow",
-                            "Action": ["admin:GetBucketTarget", "admin:SetBucketTarget"],
+                            "Action": [
+                                "admin:GetBucketTarget",
+                                "admin:SetBucketTarget",
+                                "admin:ReplicationDiff",
+                                "admin:GetReplicationMetrics"
+                            ],
                             "Resource": ["arn:aws:s3:::allowed-bucket"]
                         }]
                     }"#,
@@ -4567,6 +4571,25 @@ mod target_repair_tests {
                     r#"{
                         "Version": "2012-10-17",
                         "Statement": [{"Effect": "Allow", "Action": ["admin:GetBucketTarget"]}]
+                    }"#,
+                ),
+                (
+                    "replication-denied",
+                    "target-secret-1234",
+                    r#"{
+                        "Version": "2012-10-17",
+                        "Statement": [
+                            {
+                                "Effect": "Allow",
+                                "Action": ["admin:ReplicationDiff", "admin:GetReplicationMetrics"],
+                                "Resource": ["*"]
+                            },
+                            {
+                                "Effect": "Deny",
+                                "Action": ["admin:ReplicationDiff", "admin:GetReplicationMetrics"],
+                                "Resource": ["arn:aws:s3:::victim-bucket", "arn:aws:s3:::victim-bucket/*"]
+                            }
+                        ]
                     }"#,
                 ),
             ] {
@@ -4664,6 +4687,77 @@ mod target_repair_tests {
                 .await
                 .expect("unscoped GetBucketTarget must still succeed without bucket query");
             assert_eq!(unscoped_resp.into_parts().0, StatusCode::OK);
+
+            // Replication diff, metrics, and MRF endpoints enforce the same
+            // bucket scope, including an explicit Deny on the victim ARN.
+            for uri in [
+                "/rustfs/admin/v3/replicationmetrics?bucket=forbidden-bucket",
+                "/rustfs/admin/v3/replication/diff?bucket=forbidden-bucket",
+            ] {
+                let result = if uri.contains("/replication/diff") {
+                    ReplicationDiffHandler {}
+                        .call(
+                            TestRequest::new(Method::POST, uri)
+                                .credentials("target-scoped", "target-secret-1234", None)
+                                .build(),
+                            Params::new(),
+                        )
+                        .await
+                } else {
+                    GetReplicationMetricsHandler {}
+                        .call(
+                            TestRequest::new(Method::GET, uri)
+                                .credentials("target-scoped", "target-secret-1234", None)
+                                .build(),
+                            Params::new(),
+                        )
+                        .await
+                };
+                let err = result.expect_err("out-of-scope replication request must be denied");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{uri}");
+            }
+            let allowed_metrics = GetReplicationMetricsHandler {}
+                .call(
+                    TestRequest::new(Method::GET, "/rustfs/admin/v3/replicationmetrics?bucket=allowed-bucket")
+                        .credentials("target-scoped", "target-secret-1234", None)
+                        .build(),
+                    Params::new(),
+                )
+                .await;
+            if let Err(err) = allowed_metrics {
+                assert_ne!(err.code(), &S3ErrorCode::AccessDenied, "allowed-bucket metrics must clear authorization");
+            }
+            let allowed_diff = ReplicationDiffHandler {}
+                .call(
+                    TestRequest::new(Method::POST, "/rustfs/admin/v3/replication/diff?bucket=allowed-bucket")
+                        .credentials("target-scoped", "target-secret-1234", None)
+                        .build(),
+                    Params::new(),
+                )
+                .await;
+            if let Err(err) = allowed_diff {
+                assert_ne!(err.code(), &S3ErrorCode::AccessDenied, "allowed-bucket diff must clear authorization");
+            }
+            let denied_diff = ReplicationDiffHandler {}
+                .call(
+                    TestRequest::new(Method::POST, "/rustfs/admin/v3/replication/diff?bucket=victim-bucket")
+                        .credentials("replication-denied", "target-secret-1234", None)
+                        .build(),
+                    Params::new(),
+                )
+                .await
+                .expect_err("Deny on the victim bucket ARN must block replication diff");
+            assert_eq!(denied_diff.code(), &S3ErrorCode::AccessDenied);
+            let denied_mrf = ReplicationMrfHandler {}
+                .call(
+                    TestRequest::new(Method::GET, "/rustfs/admin/v3/replication/mrf?bucket=victim-bucket")
+                        .credentials("replication-denied", "target-secret-1234", None)
+                        .build(),
+                    Params::new(),
+                )
+                .await
+                .expect_err("Deny on the victim bucket ARN must block replication MRF");
+            assert_eq!(denied_mrf.code(), &S3ErrorCode::AccessDenied);
 
             if let Some(previous) = previous {
                 publish_test_app_context(previous);
