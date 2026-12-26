@@ -70,14 +70,14 @@ const CLIENT_ID: &str = "rustfs-e2e-oidc-client";
 const EXTRA_AUDIENCE: &str = "trusted-extra-audience";
 const KEY_ID: &str = "e2e-es256-key-1";
 
-struct Es256Signer {
+pub(crate) struct Es256Signer {
     kid: String,
     pkcs8_der: Vec<u8>,
-    jwk: Value,
+    pub(crate) jwk: Value,
 }
 
 impl Es256Signer {
-    fn generate(kid: &str) -> Result<Self, BoxError> {
+    pub(crate) fn generate(kid: &str) -> Result<Self, BoxError> {
         let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let pub_raw = key_pair.public_key_raw();
         if pub_raw.len() != 65 || pub_raw[0] != 0x04 {
@@ -101,7 +101,7 @@ impl Es256Signer {
         })
     }
 
-    fn sign_jwt(&self, claims: &Value) -> Result<String, BoxError> {
+    pub(crate) fn sign_jwt(&self, claims: &Value) -> Result<String, BoxError> {
         let header = json!({
             "alg": "ES256",
             "typ": "JWT",
