@@ -245,7 +245,9 @@ impl Operation for GetSiteRepairStatusV5Handler {
             selected(&state, id)?;
         }
         let result = if state.enabled() {
-            let ledger = read_site_replication_repair_state().await?;
+            let mut ledger = read_site_replication_repair_state().await?;
+            let scoped = super::repair_v5::owned_ledger(&req, context.object_store().id).await?;
+            ledger.operations.extend(scoped.operations);
             repair_status(true, latest(&ledger, site.as_deref())?, site.as_deref())?
         } else {
             repair_status(false, None, None)?
@@ -255,7 +257,22 @@ impl Operation for GetSiteRepairStatusV5Handler {
     }
 }
 
-fn render_operation(operation: &SiteReplicationRepairOperation) -> S3Result<Value> {
+pub(super) fn site_rows(operation: &SiteReplicationRepairOperation, preview: bool) -> S3Result<Vec<Value>> {
+    operation
+        .sites
+        .keys()
+        .map(|id| {
+            let totals = Totals::read(operation, Some(id))?;
+            Ok(json!({
+                "site":format!("replicationSites/{id}"),"planned":totals.planned.to_string(),
+                "completed":totals.succeeded.to_string(),"failed":totals.failed.to_string(),
+                "state":if preview {"VALIDATED"}else{totals.state(&operation.status,true)}
+            }))
+        })
+        .collect()
+}
+
+pub(super) fn render_operation(operation: &SiteReplicationRepairOperation) -> S3Result<Value> {
     let totals = Totals::read(operation, None)?;
     let state = totals.state(&operation.status, false);
     let mut result = json!({
@@ -270,9 +287,17 @@ fn render_operation(operation: &SiteReplicationRepairOperation) -> S3Result<Valu
         result["metadata"]["updateTime"] = json!(timestamp(updated)?);
     }
     if state == "FAILED" {
-        result["error"] = json!({"code":13,"message":"The site repair failed.","details":[]});
+        let details = if operation.binding.is_some() {
+            site_rows(operation, false)?
+        } else {
+            Vec::new()
+        };
+        result["error"] = json!({"code":13,"message":"The site repair failed.","details":details});
     } else if result["done"] == true {
         result["response"] = json!({"completed":totals.succeeded.to_string(),"failed":totals.failed.to_string()});
+        if operation.binding.is_some() {
+            result["response"]["sites"] = json!(site_rows(operation, false)?);
+        }
         if totals.failed > 0 {
             result["response"]["failures"] = json!([Totals::failure()]);
         }
@@ -288,7 +313,12 @@ pub(in crate::admin::handlers) async fn repair_operation(req: &AdminRequest, nam
     if !valid_operation_id(id) {
         return Err(s3_error!(NoSuchKey));
     }
-    let ledger = read_site_replication_repair_state().await?;
+    let scoped = super::repair_v5::owned_ledger(req, context.object_store().id).await?;
+    let ledger = if scoped.operations.contains_key(id) {
+        scoped
+    } else {
+        read_site_replication_repair_state().await?
+    };
     let repair = ledger
         .operations
         .get(id)

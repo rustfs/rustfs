@@ -112,6 +112,7 @@ mod reads_v5;
 mod removal;
 #[cfg(test)]
 mod removal_tests;
+pub(super) mod repair_v5;
 pub(super) mod resync_v5;
 pub(super) mod rotation_v5;
 mod update_v5;

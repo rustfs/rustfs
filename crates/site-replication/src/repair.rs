@@ -18,6 +18,8 @@ use rustfs_s3_types::s3_error;
 
 pub const SITE_REPLICATION_REPAIR_STATE_PATH: &str = "config/site-replication/repair-state.json";
 
+// A pre-v5 process rewriting its own history must not discard caller bindings.
+pub const SITE_REPLICATION_SCOPED_REPAIR_PATH: &str = "config/site-replication/repair-v5-state.json";
 pub const SITE_REPLICATION_REPAIR_EXECUTION_LOCK_PATH: &str = "config/site-replication/repair-execution.lock";
 
 pub const SITE_REPLICATION_REPAIR_OPERATION_LIMIT: usize = 32;
@@ -41,6 +43,8 @@ pub struct SiteReplicationRepairState {
 #[serde(rename_all = "camelCase")]
 pub struct SiteReplicationRepairOperation {
     pub operation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<SiteRepairBinding>,
     pub preflight_token: String,
     pub plan_token: String,
     pub status: String,
@@ -101,6 +105,37 @@ pub struct SiteReplicationRepairRequest {
 pub enum SiteReplicationRepairMode {
     DryRun,
     Execute,
+}
+
+/// Attribution lives in the same durable record as the task checkpoints.
+/// Never persist the caller credential or the request's bucket inventory.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SiteRepairBinding {
+    pub deployment: Uuid,
+    pub owner: [u8; 32],
+    pub request_id: Uuid,
+    pub digest: [u8; 32],
+    pub bucket_scoped: bool,
+}
+
+impl SiteRepairBinding {
+    pub fn operation_id(&self) -> Uuid {
+        let namespace = Uuid::new_v5(&self.deployment, &self.owner);
+        Uuid::new_v5(&namespace, self.request_id.as_bytes())
+    }
+}
+
+pub struct SiteRepairSelection {
+    pub binding: SiteRepairBinding,
+    pub sites: BTreeSet<String>,
+    pub buckets: Option<BTreeSet<String>>,
+}
+
+pub struct ScopedRepairAdmission {
+    pub selection: SiteRepairSelection,
+    /// Recheck the live caller after waiting for the shared execution lock.
+    pub authorize: BoxFuture<'static, S3Result<()>>,
 }
 
 pub struct SiteReplicationRepairExecutionRequest {
@@ -170,12 +205,13 @@ fn parse_repair_state_result(raw: Result<Option<Vec<u8>>, String>) -> S3Result<S
 
 fn save_site_replication_repair_state_to_tx<'a>(
     tx: &'a dyn ConfigObjectWriteTx,
+    path: &'static str,
     state: &'a SiteReplicationRepairState,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         let data = serde_json::to_vec(state)
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize repair state failed: {e}")))?;
-        tx.save_no_lock(SITE_REPLICATION_REPAIR_STATE_PATH, data)
+        tx.save_no_lock(path, data)
             .await
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("save repair state failed: {e}")))
     })
@@ -193,16 +229,29 @@ fn map_repair_lock_error(err: ConfigLockError) -> S3Error {
 pub fn read_site_replication_repair_state(
     host: &'static dyn SiteReplicationHost,
 ) -> BoxFuture<'static, S3Result<SiteReplicationRepairState>> {
+    read_repair_ledger(host, SITE_REPLICATION_REPAIR_STATE_PATH)
+}
+
+pub fn read_scoped_repair_state(
+    host: &'static dyn SiteReplicationHost,
+) -> BoxFuture<'static, S3Result<SiteReplicationRepairState>> {
+    read_repair_ledger(host, SITE_REPLICATION_SCOPED_REPAIR_PATH)
+}
+
+fn read_repair_ledger(
+    host: &'static dyn SiteReplicationHost,
+    path: &'static str,
+) -> BoxFuture<'static, S3Result<SiteReplicationRepairState>> {
     Box::pin(async move {
         let op: ConfigReadLockOp = Box::new(move |tx| {
             async move {
-                let state = parse_repair_state_result(tx.read_no_lock(SITE_REPLICATION_REPAIR_STATE_PATH).await)?;
+                let state = parse_repair_state_result(tx.read_no_lock(path).await)?;
                 Ok(Box::new(state) as BoxedAny)
             }
             .boxed()
         });
         let boxed = host
-            .with_config_read_lock(SITE_REPLICATION_REPAIR_STATE_PATH.to_string(), op)
+            .with_config_read_lock(path.to_string(), op)
             .await
             .map_err(map_repair_lock_error)??;
         boxed
@@ -220,18 +269,30 @@ where
     T: Send + 'static,
     F: FnOnce(&mut SiteReplicationRepairState) -> S3Result<T> + Send + 'static,
 {
+    update_repair_ledger(host, SITE_REPLICATION_REPAIR_STATE_PATH, update)
+}
+
+fn update_repair_ledger<T, F>(
+    host: &'static dyn SiteReplicationHost,
+    path: &'static str,
+    update: F,
+) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationRepairState) -> S3Result<T> + Send + 'static,
+{
     Box::pin(async move {
         let op: ConfigWriteLockOp = Box::new(move |tx| {
             async move {
-                let mut state = parse_repair_state_result(tx.read_no_lock(SITE_REPLICATION_REPAIR_STATE_PATH).await)?;
+                let mut state = parse_repair_state_result(tx.read_no_lock(path).await)?;
                 let result = update(&mut state)?;
-                save_site_replication_repair_state_to_tx(tx.as_ref(), &state).await?;
+                save_site_replication_repair_state_to_tx(tx.as_ref(), path, &state).await?;
                 Ok(Box::new(result) as BoxedAny)
             }
             .boxed()
         });
         let boxed = host
-            .with_config_write_lock(SITE_REPLICATION_REPAIR_STATE_PATH.to_string(), op)
+            .with_config_write_lock(path.to_string(), op)
             .await
             .map_err(map_repair_lock_error)??;
         boxed
@@ -428,6 +489,16 @@ pub fn site_replication_repair_sites(
     plan: &SiteReplicationBootstrapPlan,
     signing_key: &[u8],
 ) -> S3Result<BTreeMap<String, SiteReplicationRepairSiteStatus>> {
+    repair_sites_for(state, local_peer, plan, signing_key, None)
+}
+
+fn repair_sites_for(
+    state: &SiteReplicationState,
+    local_peer: &PeerInfo,
+    plan: &SiteReplicationBootstrapPlan,
+    signing_key: &[u8],
+    selected: Option<&BTreeSet<String>>,
+) -> S3Result<BTreeMap<String, SiteReplicationRepairSiteStatus>> {
     let mut planned = BTreeMap::new();
     let mut family_paths = BTreeMap::<String, BTreeSet<String>>::new();
     for (_, task) in site_replication_repair_tasks(plan) {
@@ -441,7 +512,9 @@ pub fn site_replication_repair_sites(
 
     let mut sites = BTreeMap::new();
     for peer in state.peers.values().filter(|peer| {
-        peer.deployment_id != local_peer.deployment_id && !same_identity_endpoint(&peer.endpoint, &local_peer.endpoint)
+        peer.deployment_id != local_peer.deployment_id
+            && !same_identity_endpoint(&peer.endpoint, &local_peer.endpoint)
+            && selected.is_none_or(|ids| ids.contains(&peer.deployment_id))
     }) {
         let mut families = planned.clone();
         for (_, task) in site_replication_repair_tasks(plan) {
@@ -475,6 +548,54 @@ pub fn site_replication_repair_sites(
         );
     }
     Ok(sites)
+}
+
+/// Resolve a selected bucket directly. A bucket repair never loads IAM
+/// credentials or creates checkpoints for any unselected bucket or site.
+pub async fn selected_site_repair_plan(
+    host: &'static dyn SiteReplicationHost,
+    state: &SiteReplicationState,
+    local: &PeerInfo,
+    selection: &SiteRepairSelection,
+    signing_key: &[u8],
+) -> S3Result<(SiteReplicationBootstrapPlan, BTreeMap<String, SiteReplicationRepairSiteStatus>)> {
+    if !state.enabled()
+        || state.removal_pending()
+        || state.pending_rotation.is_some()
+        || pending_endpoint_refresh(state).is_some()
+        || state.service_account_access_key.is_empty()
+        || selection.binding.deployment.to_string() != local.deployment_id
+        || !state.peers.contains_key(&local.deployment_id)
+        || selection.binding.bucket_scoped != selection.buckets.is_some()
+        || selection.sites.is_empty()
+        || selection.buckets.as_ref().is_some_and(BTreeSet::is_empty)
+    {
+        return Err(s3_error!(InvalidRequest, "invalid site repair scope or unavailable topology"));
+    }
+    for id in &selection.sites {
+        let peer = state.peers.get(id).ok_or_else(|| s3_error!(NoSuchResource))?;
+        if *id == local.deployment_id || peer.deployment_id != *id || same_identity_endpoint(&peer.endpoint, &local.endpoint) {
+            return Err(s3_error!(InvalidArgument));
+        }
+    }
+    let plan = if let Some(names) = &selection.buckets {
+        let mut info = build_sr_peer_state_info(state, local);
+        for name in names {
+            let bucket = crate::hooks::site_replication_bucket_info(host, name)
+                .await?
+                .ok_or_else(|| s3_error!(NoSuchBucket))?;
+            info.buckets.insert(name.clone(), bucket);
+        }
+        site_replication_bootstrap_plan(&info, &SiteReplicationIamCredentials::default())?
+    } else {
+        let info = build_sr_info(host, state, local).await?;
+        build_site_replication_bootstrap_plan(host, &info).await?
+    };
+    let sites = repair_sites_for(state, local, &plan, signing_key, Some(&selection.sites))?;
+    if sites.len() != selection.sites.len() {
+        return Err(s3_error!(InvalidRequest));
+    }
+    Ok((plan, sites))
 }
 
 pub fn update_site_replication_repair_task(
@@ -668,9 +789,15 @@ pub fn persist_site_replication_repair_operation<'a>(
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         let operation = operation.clone();
-        update_site_replication_repair_state(host, move |state| {
+        let path = if operation.binding.is_some() {
+            SITE_REPLICATION_SCOPED_REPAIR_PATH
+        } else {
+            SITE_REPLICATION_REPAIR_STATE_PATH
+        };
+        update_repair_ledger(host, path, move |state| {
             if let Some(existing) = state.operations.get(&operation.operation_id)
-                && !constant_time_eq(&existing.preflight_token, &operation.preflight_token)
+                && (existing.binding != operation.binding
+                    || !constant_time_eq(&existing.preflight_token, &operation.preflight_token))
             {
                 return Err(S3Error::with_message(
                     S3ErrorCode::ClientTokenConflict,
@@ -694,6 +821,11 @@ pub fn persist_site_replication_repair_task<'a>(
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         persist_site_replication_repair_operation(host, operation).await?;
+        if operation.binding.as_ref().is_some_and(|binding| binding.bucket_scoped) {
+            // Retry entries may coalesce many buckets into one peer-level
+            // snapshot. A scoped repair cannot settle or expand that queue.
+            return Ok(());
+        }
 
         let family_status = operation
             .sites
@@ -738,6 +870,9 @@ pub fn admit_site_replication_repair_operation(
     candidate: SiteReplicationRepairOperation,
 ) -> S3Result<SiteReplicationRepairOperation> {
     if let Some(existing) = repair_state.operations.get(&operation_id) {
+        if existing.binding != candidate.binding {
+            return Err(s3_error!(ClientTokenConflict, "repair request identity changed"));
+        }
         if !constant_time_eq(&existing.preflight_token, supplied_token) {
             return Err(S3Error::with_message(
                 S3ErrorCode::ClientTokenConflict,
@@ -762,6 +897,15 @@ pub fn admit_site_replication_repair_operation(
             "another site replication repair is active".to_string(),
         ));
     }
+    if candidate.binding.is_some() {
+        let now = OffsetDateTime::now_utc();
+        repair_state
+            .operations
+            .retain(|_, op| op.binding.is_none() || op.completed_at.is_none_or(|end| now - end < time::Duration::days(30)));
+        if repair_state.operations.values().filter(|op| op.binding.is_some()).count() >= SITE_REPLICATION_REPAIR_OPERATION_LIMIT {
+            return Err(s3_error!(ServiceUnavailable, "the scoped repair ledger is full"));
+        }
+    }
     repair_state.operations.insert(operation_id, candidate.clone());
     prune_site_replication_repair_operations(&mut repair_state.operations);
     Ok(candidate)
@@ -771,6 +915,14 @@ pub fn execute_site_replication_repair(
     host: &'static dyn SiteReplicationHost,
     request: SiteReplicationRepairExecutionRequest,
 ) -> BoxFuture<'static, S3Result<(StatusCode, HeaderMap, rustfs_s3_types::Body)>> {
+    execute_site_repair_selection(host, request, None)
+}
+
+pub fn execute_site_repair_selection(
+    host: &'static dyn SiteReplicationHost,
+    request: SiteReplicationRepairExecutionRequest,
+    selection: Option<ScopedRepairAdmission>,
+) -> BoxFuture<'static, S3Result<(StatusCode, HeaderMap, rustfs_s3_types::Body)>> {
     Box::pin(async move {
         if !host.is_storage_ready() {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
@@ -779,7 +931,7 @@ pub fn execute_site_replication_repair(
             async move {
                 let write_op: ConfigWriteLockOp = Box::new(move |_write_tx| {
                     async move {
-                        let resp = execute_site_replication_repair_locked(host, request).await?;
+                        let resp = execute_selected_repair_locked(host, request, selection).await?;
                         Ok(Box::new(resp) as BoxedAny)
                     }
                     .boxed()
@@ -812,18 +964,81 @@ pub fn execute_site_replication_repair_locked(
     host: &'static dyn SiteReplicationHost,
     request: SiteReplicationRepairExecutionRequest,
 ) -> BoxFuture<'static, S3Result<(StatusCode, HeaderMap, rustfs_s3_types::Body)>> {
+    execute_selected_repair_locked(host, request, None)
+}
+
+// A durable checkpoint can still have pending siblings. Only the final
+// summary may advertise a terminal v5 result to concurrent readers.
+fn checkpoint_progress(operation: &mut SiteReplicationRepairOperation) {
+    if operation.binding.is_some() {
+        operation.updated_at = Some(OffsetDateTime::now_utc());
+    } else {
+        summarize_site_replication_repair_operation(operation);
+    }
+}
+
+fn execute_selected_repair_locked(
+    host: &'static dyn SiteReplicationHost,
+    mut request: SiteReplicationRepairExecutionRequest,
+    selection: Option<ScopedRepairAdmission>,
+) -> BoxFuture<'static, S3Result<(StatusCode, HeaderMap, rustfs_s3_types::Body)>> {
     Box::pin(async move {
         let state = load_site_replication_state(host).await?;
         if state.pending_remove_v2.is_some() || !state.enabled() || state.service_account_access_key.is_empty() {
             return Err(s3_error!(InvalidRequest, "site replication is not configured"));
         }
-        let info = build_sr_info(host, &state, &request.local_peer).await?;
-        let plan = build_site_replication_bootstrap_plan(host, &info).await?;
+        let (path, other) = if selection.is_some() {
+            (SITE_REPLICATION_SCOPED_REPAIR_PATH, SITE_REPLICATION_REPAIR_STATE_PATH)
+        } else {
+            (SITE_REPLICATION_REPAIR_STATE_PATH, SITE_REPLICATION_SCOPED_REPAIR_PATH)
+        };
+        // The two ledgers still share the execution lock and operation namespace.
+        let other_state = read_repair_ledger(host, other).await?;
+        if other_state.operations.contains_key(&request.operation_id)
+            || other_state.operations.values().any(|op| op.status == "running")
+        {
+            return Err(s3_error!(ClientTokenConflict, "a repair in another scope conflicts with this request"));
+        }
+        let repair_state = read_repair_ledger(host, path).await?;
+        let (selection, authorize) = match selection {
+            Some(admission) => (Some(admission.selection), Some(admission.authorize)),
+            None => (None, None),
+        };
+        let binding = selection.as_ref().map(|scope| scope.binding.clone());
+        if let Some(existing) = repair_state.operations.get(&request.operation_id) {
+            if existing.binding != binding {
+                return Err(s3_error!(ClientTokenConflict, "repair request identity changed"));
+            }
+            if binding.is_some() && existing.status == "success" {
+                return json_response(StatusCode::OK, &site_replication_repair_operation_response(existing));
+            }
+        }
+        let (plan, sites) = if let Some(scope) = &selection {
+            if scope.binding.operation_id().to_string() != request.operation_id {
+                return Err(s3_error!(InvalidArgument));
+            }
+            request.local_peer = state
+                .peers
+                .get(&scope.binding.deployment.to_string())
+                .ok_or_else(|| s3_error!(InvalidRequest))?
+                .clone();
+            selected_site_repair_plan(host, &state, &request.local_peer, scope, request.signing_key.as_bytes()).await?
+        } else {
+            let info = build_sr_info(host, &state, &request.local_peer).await?;
+            let plan = build_site_replication_bootstrap_plan(host, &info).await?;
+            let sites = site_replication_repair_sites(&state, &request.local_peer, &plan, request.signing_key.as_bytes())?;
+            (plan, sites)
+        };
         let plan_token = site_replication_repair_plan_token(&state, &plan)?;
         let preflight_token = site_replication_repair_preflight_token(&state, &plan, request.signing_key.as_bytes())?;
-        let sites = site_replication_repair_sites(&state, &request.local_peer, &plan, request.signing_key.as_bytes())?;
-
-        let repair_state = read_site_replication_repair_state(host).await?;
+        if binding.is_some() {
+            // v5 binds the request identity and resolves its own preflight
+            // under the same execution lock. Retrying never widens the plan.
+            request.preflight_token = repair_state
+                .operations
+                .get(&request.operation_id)
+                .map_or_else(|| preflight_token.clone(), |existing| existing.preflight_token.clone());
+        }
         if let Some(existing) = repair_state.operations.get(&request.operation_id) {
             if !constant_time_eq(&existing.preflight_token, &request.preflight_token) {
                 return Err(S3Error::with_message(
@@ -847,9 +1062,20 @@ pub fn execute_site_replication_repair_locked(
             ));
         }
 
+        let scoped = binding.is_some();
+        let mut attempted = repair_state
+            .operations
+            .get(&request.operation_id)
+            .is_some_and(|op| op.status != "failed");
+        // Resolve prerequisites before creating a potentially unresumable claim.
+        let service_account_secret_key = site_replicator_service_account_secret(host, &state.service_account_access_key).await?;
+        if let Some(check) = authorize {
+            check.await?;
+        }
         let now = OffsetDateTime::now_utc();
         let candidate = SiteReplicationRepairOperation {
             operation_id: request.operation_id.clone(),
+            binding,
             preflight_token,
             plan_token,
             status: "running".to_string(),
@@ -860,7 +1086,7 @@ pub fn execute_site_replication_repair_locked(
         };
         let supplied_token = request.preflight_token;
         let operation_id = request.operation_id;
-        let mut operation = update_site_replication_repair_state(host, move |repair_state| {
+        let mut operation = update_repair_ledger(host, path, move |repair_state| {
             admit_site_replication_repair_operation(repair_state, operation_id, &supplied_token, candidate)
         })
         .await?;
@@ -868,7 +1094,6 @@ pub fn execute_site_replication_repair_locked(
             return json_response(StatusCode::OK, &site_replication_repair_operation_response(&operation));
         }
 
-        let service_account_secret_key = site_replicator_service_account_secret(host, &state.service_account_access_key).await?;
         prepare_site_replication_repair_retry(&mut operation);
         operation.status = "running".to_string();
         operation.completed_at = None;
@@ -883,7 +1108,7 @@ pub fn execute_site_replication_repair_locked(
             if operation
                 .sites
                 .get(&peer.deployment_id)
-                .is_some_and(|site| site.families.values().all(|family| family.succeeded == family.planned))
+                .is_none_or(|site| site.families.values().all(|family| family.succeeded == family.planned))
             {
                 continue;
             }
@@ -904,7 +1129,7 @@ pub fn execute_site_replication_repair_locked(
                             *family_index,
                             Err(&error),
                         )?;
-                        summarize_site_replication_repair_operation(&mut operation);
+                        checkpoint_progress(&mut operation);
                         persist_site_replication_repair_task(host, &operation, peer, task.family(), task.path()).await?;
                     }
                     continue;
@@ -915,6 +1140,7 @@ pub fn execute_site_replication_repair_locked(
                 if !site_replication_repair_task_pending(&operation, &peer.deployment_id, task.family(), *family_index)? {
                     continue;
                 }
+                attempted = true;
                 let result = task
                     .send_if_current(host, peer, &transport, &state.service_account_access_key, &service_account_secret_key)
                     .await;
@@ -929,13 +1155,140 @@ pub fn execute_site_replication_repair_locked(
                         None => Ok(()),
                     },
                 )?;
-                summarize_site_replication_repair_operation(&mut operation);
+                checkpoint_progress(&mut operation);
                 persist_site_replication_repair_task(host, &operation, peer, task.family(), task.path()).await?;
             }
         }
 
         summarize_site_replication_repair_operation(&mut operation);
+        if scoped && operation.status == "partial" {
+            // The ordinary retry queue owns unfiltered failures. A bucket-only
+            // request that never reached a peer has no such side effect.
+            if !attempted && operation.binding.as_ref().is_some_and(|binding| binding.bucket_scoped) {
+                operation.status = "failed".to_owned();
+            }
+            operation.completed_at = operation.updated_at;
+        }
         persist_site_replication_repair_operation(host, &operation).await?;
         json_response(StatusCode::OK, &site_replication_repair_operation_response(&operation))
     })
+}
+
+#[cfg(test)]
+mod scoped_tests {
+    use super::*;
+
+    fn receipt() -> SiteReplicationRepairOperation {
+        let binding = SiteRepairBinding {
+            deployment: Uuid::new_v4(),
+            owner: [1; 32],
+            request_id: Uuid::new_v4(),
+            digest: [2; 32],
+            bucket_scoped: true,
+        };
+        SiteReplicationRepairOperation {
+            operation_id: binding.operation_id().to_string(),
+            binding: Some(binding),
+            preflight_token: "approval".into(),
+            plan_token: "plan".into(),
+            status: "success".into(),
+            completed_at: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scoped_checkpoints_exclude_unselected_peers_and_bucket_only_plans_omit_iam() {
+        let mut state = SiteReplicationState::default();
+        for id in ["local", "east", "west"] {
+            state.peers.insert(
+                id.to_owned(),
+                PeerInfo {
+                    deployment_id: id.to_owned(),
+                    endpoint: format!("https://{id}.example.com"),
+                    ..Default::default()
+                },
+            );
+        }
+        let local = &state.peers["local"];
+        let mut info = build_sr_peer_state_info(&state, local);
+        info.buckets.insert(
+            "photos".into(),
+            SRBucketInfo {
+                bucket: "photos".into(),
+                created_at: Some(OffsetDateTime::UNIX_EPOCH),
+                ..Default::default()
+            },
+        );
+        let plan = site_replication_bootstrap_plan(&info, &SiteReplicationIamCredentials::default()).unwrap();
+        assert!(plan.iam_items.is_empty());
+        assert_eq!(plan.bucket_make_ops.len(), 1);
+        assert!(plan.bucket_make_ops[0].contains("createdAt="));
+        let sites = repair_sites_for(&state, local, &plan, b"test-signing-key", Some(&BTreeSet::from(["east".into()]))).unwrap();
+        assert_eq!(sites.len(), 1);
+        let families = &sites["east"].families;
+        assert!(!families.contains_key(SITE_REPLICATION_REPAIR_IAM_FAMILY));
+        assert_eq!(families[SITE_REPLICATION_REPAIR_BUCKET_FAMILY].planned, 1);
+        assert_eq!(families[SITE_REPLICATION_REPAIR_REPLICATION_FAMILY].planned, 1);
+        assert_eq!(
+            site_replication_repair_sites(&state, local, &plan, b"test-signing-key")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn scoped_repair_cannot_be_resumed_as_a_legacy_or_changed_request() {
+        let operation = receipt();
+        let id = operation.operation_id.clone();
+        let mut state = SiteReplicationRepairState {
+            operations: BTreeMap::from([(id.clone(), operation.clone())]),
+        };
+        let before = serde_json::to_vec(&state).unwrap();
+        let mut changed = operation.clone();
+        changed.binding.as_mut().unwrap().digest = [3; 32];
+        let mut legacy = operation.clone();
+        legacy.binding = None;
+        assert!(serde_json::to_value(&legacy).unwrap().get("binding").is_none());
+        for invalid in [changed, legacy] {
+            let result = admit_site_replication_repair_operation(&mut state, id.clone(), "approval", invalid);
+            assert_eq!(result.unwrap_err().code(), &S3ErrorCode::ClientTokenConflict);
+        }
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        let restored: SiteReplicationRepairState = serde_json::from_slice(&before).unwrap();
+        assert_eq!(restored.operations[&id].binding, operation.binding);
+    }
+
+    #[test]
+    fn scoped_checkpoint_is_not_a_terminal_result_until_the_last_peer() {
+        let mut op = receipt();
+        op.status = "running".into();
+        op.completed_at = None;
+        checkpoint_progress(&mut op);
+        assert_eq!(op.status, "running");
+        assert!(op.completed_at.is_none());
+        assert!(op.updated_at.is_some());
+        summarize_site_replication_repair_operation(&mut op);
+        assert_eq!(op.status, "success");
+    }
+
+    #[test]
+    fn scoped_repair_history_preserves_unexpired_receipts_and_reclaims_expired_slots() {
+        let mut state = SiteReplicationRepairState::default();
+        for _ in 0..SITE_REPLICATION_REPAIR_OPERATION_LIMIT {
+            let op = receipt();
+            state.operations.insert(op.operation_id.clone(), op);
+        }
+        let next = receipt();
+        let id = next.operation_id.clone();
+        let err = admit_site_replication_repair_operation(&mut state, id.clone(), "approval", next.clone()).unwrap_err();
+        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        let oldest = state.operations.keys().next().unwrap().clone();
+        state.operations.get_mut(&oldest).unwrap().completed_at = Some(OffsetDateTime::UNIX_EPOCH);
+        admit_site_replication_repair_operation(&mut state, id.clone(), "approval", next).unwrap();
+        assert_eq!(state.operations.len(), SITE_REPLICATION_REPAIR_OPERATION_LIMIT);
+        assert!(state.operations.contains_key(&id));
+        assert!(!state.operations.contains_key(&oldest));
+    }
 }

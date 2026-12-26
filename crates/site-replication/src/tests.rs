@@ -2892,6 +2892,7 @@ fn test_site_replication_repair_partial_retry_skips_completed_tasks_and_survives
     let (second_index, second_task) = &tasks[1];
     let now = OffsetDateTime::UNIX_EPOCH;
     let mut operation = SiteReplicationRepairOperation {
+        binding: None,
         operation_id: Uuid::new_v4().to_string(),
         preflight_token: site_replication_repair_preflight_token(&state, &plan, b"test-signing-key").expect("preflight token"),
         plan_token: site_replication_repair_plan_token(&state, &plan).expect("plan token"),
