@@ -5,6 +5,7 @@
 //! These routes do not change the MinIO batch-job compatibility endpoints.
 
 use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::handlers::recovery_identity;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::object_store_from_envelope;
@@ -97,6 +98,10 @@ impl Operation for Handler {
         }
         let store = object_store_from_envelope(req.envelope())
             .ok_or_else(|| admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"))?;
+        let deployment = store.id;
+        if matches!(self.0, Route::Create | Route::Status | Route::Control) {
+            recovery_identity::check(req.headers(), req.uri().query(), deployment)?;
+        }
         let bucket = params
             .get("bucket")
             .ok_or_else(|| admin_s3_error(S3ErrorCode::InvalidArgument, "bucket is required"))?;
@@ -131,7 +136,7 @@ impl Operation for Handler {
                 let request: service::JobRequest = serde_json::from_slice(&body)
                     .map_err(|_| admin_s3_error(S3ErrorCode::InvalidArgument, "invalid integrity job request"))?;
                 let job = service::create_job(store, bucket, request).await.map_err(map_error)?;
-                owned_json_response(StatusCode::CREATED, &job)
+                owned_json_response(StatusCode::CREATED, &job).map(|response| recovery_identity::attach(response, deployment))
             }
             Route::Status | Route::Control => {
                 let id = params
@@ -153,7 +158,7 @@ impl Operation for Handler {
                     }
                     .map_err(map_error)?
                 };
-                owned_json_response(StatusCode::OK, &job)
+                owned_json_response(StatusCode::OK, &job).map(|response| recovery_identity::attach(response, deployment))
             }
             Route::Readiness => owned_json_response(StatusCode::OK, &service::readiness()),
         }

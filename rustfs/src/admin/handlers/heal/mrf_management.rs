@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::*;
+use crate::admin::handlers::recovery_identity;
 use crate::storage::rpc::node_service::mrf::{self, MrfOperation, MrfReply};
 use futures::future::BoxFuture;
 use futures_util::{StreamExt, stream};
@@ -47,9 +48,16 @@ struct Route {
 }
 
 impl Route {
+    fn prepare_v4(req: &AdminRequest) -> S3Result<Self> {
+        let route = Self::prepare(req)?;
+        recovery_identity::check(req.headers(), req.uri().query(), route.context.object_store().id)?;
+        Ok(route)
+    }
+
     fn prepare(req: &AdminRequest) -> S3Result<Self> {
         let context = app_context_from_envelope(req.envelope())
             .ok_or_else(|| admin_error(S3ErrorCode::ServiceUnavailable, "MRF topology unavailable"))?;
+        recovery_identity::require_active(req, &context)?;
         let endpoints = context
             .endpoints()
             .handle()
@@ -196,7 +204,10 @@ fn response(route: &Route, started: u64, nodes: Vec<NodeObservation>, next_curso
     };
     let body = serde_json::to_vec(&observation)
         .map_err(|_| admin_error(S3ErrorCode::InternalError, "MRF observation encoding failed"))?;
-    Ok(json_response(StatusCode::OK, body))
+    Ok(recovery_identity::attach(
+        json_response(StatusCode::OK, body),
+        route.context.object_store().id,
+    ))
 }
 
 fn unparked_cluster_mrf_pending(nodes: &[NodeObservation]) -> usize {
@@ -250,6 +261,7 @@ pub(in crate::admin::handlers) async fn collect_heal_summary(req: &AdminRequest)
     let route = Route::prepare(req)?;
     // The unpaged summary has one shared deadline for the entire topology.
     let nodes = observe_summaries(&route, 0, route.nodes.len(), tokio::time::Instant::now() + QUERY_TIMEOUT).await;
+    recovery_identity::require_active(req, &route.context)?;
     measured_pending(&nodes)
 }
 
@@ -259,7 +271,7 @@ impl Operation for SummaryHandler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
         let started = mrf::now_ms();
-        let route = Route::prepare(&req)?;
+        let route = Route::prepare_v4(&req)?;
         let (index, _, limit) = parse_query(req.uri(), &route, CursorKind::Summary)?;
         let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
         let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
@@ -401,7 +413,7 @@ impl Operation for ListHandler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
         let started = mrf::now_ms();
-        let route = Route::prepare(&req)?;
+        let route = Route::prepare_v4(&req)?;
         let kind = list_kind(req.uri());
         let (mut index, mut after, limit) = parse_query(req.uri(), &route, kind)?;
         let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
@@ -583,7 +595,7 @@ impl Operation for GetHandler {
         validate_heal_admin_request(&req).await?;
         let id = parse_id(&params, "id")?;
         let operation = detail_operation(req.uri(), id)?;
-        let route = Route::prepare(&req)?;
+        let route = Route::prepare_v4(&req)?;
         let target = route.target(params.get("node_id").unwrap_or_default())?;
         let started = mrf::now_ms();
         let node = route.observe(target, operation, QUERY_TIMEOUT).await;
@@ -621,7 +633,7 @@ impl Operation for ActionHandler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         let actor = authenticate_heal_admin_request(&req).await?;
         let guarded = guarded_action_query(req.uri())?;
-        let route = Route::prepare(&req)?;
+        let route = Route::prepare_v4(&req)?;
         let bytes = req
             .take_body()
             .store_all_limited(rustfs_protos::MRF_LIFECYCLE_MAX_COMMAND_BYTES)
@@ -655,6 +667,7 @@ impl Operation for ActionHandler {
             }
         };
         let target = route.target(&node_id)?;
+        recovery_identity::require_active(&req, &route.context)?;
         let started = mrf::now_ms();
         let node = route.observe(target, operation, Duration::from_secs(30)).await;
         response(&route, started, vec![node], None)
@@ -1310,7 +1323,22 @@ mod tests {
                 status: "on".into(),
                 ..Default::default()
             }));
-            publish_test_app_context(context);
+            publish_test_app_context(context.clone());
+
+            // A second embedded app can have its own IAM and server slot even
+            // while recovery workers still belong to the first one.
+            let slot = crate::storage::authorization::tests::fixture::server_context(context.object_store());
+            let embedded = slot.installed_app_context().unwrap();
+            let request = TestRequest::new(Method::GET, ROOT).extension(slot).build();
+            assert_eq!(
+                recovery_identity::require_active(&request, &embedded).unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+            assert_eq!(
+                recovery_identity::require_active(&request, &context).unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+            recovery_identity::require_active(&TestRequest::new(Method::GET, ROOT).build(), &context).unwrap();
 
             let handlers: [(Method, &str, &dyn Operation); 8] = [
                 (Method::GET, "", &SummaryHandler),

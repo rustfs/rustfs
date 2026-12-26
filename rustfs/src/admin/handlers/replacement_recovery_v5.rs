@@ -7,6 +7,7 @@ use super::heal::{ReplacementRecoveryClusterStatus, collect_replacement_recovery
 use super::pagination_v5::parse_query;
 use super::pool_inventory_v5::inventory;
 use super::pools_v5::pool_id;
+use super::recovery_identity;
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::app_context_from_envelope;
@@ -19,7 +20,6 @@ use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Result, s3_error};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -199,6 +199,7 @@ impl Operation for GetReplacementRecoveryV5Handler {
         )
         .await?;
         let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        recovery_identity::require_active(&req, &app)?;
         let store = app.object_store();
         let generation = store.topology_generation();
         let counts: Vec<_> = store.pools.iter().map(|p| p.set_count).collect();
@@ -209,9 +210,8 @@ impl Operation for GetReplacementRecoveryV5Handler {
         };
         let scope = Scope::resolve(pool.as_deref(), set, &names, &counts)?;
         let (_, cluster) = collect_replacement_recovery_status(&app).await?;
-        if generation != app.object_store().topology_generation()
-            || !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &app))
-        {
+        recovery_identity::require_active(&req, &app)?;
+        if generation != app.object_store().topology_generation() {
             return Err(s3_error!(ServiceUnavailable));
         }
         owned_json_response(StatusCode::OK, &replacement_recovery(&cluster, &scope, &counts))

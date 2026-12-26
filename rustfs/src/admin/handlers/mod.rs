@@ -98,6 +98,7 @@ pub mod profile_admin;
 pub mod quota;
 pub mod realtime;
 pub mod rebalance;
+mod recovery_identity;
 mod replacement_recovery_v5;
 pub mod replication;
 pub(crate) mod runtime_v5;
