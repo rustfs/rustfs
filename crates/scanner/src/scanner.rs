@@ -5696,7 +5696,6 @@ pub async fn read_scanner_observed_data_usage<S: ScannerObjectIO>(store: Arc<S>)
     }
 }
 
-pub use cycle_state::read_scanner_status_fence;
 pub use cycle_state::{
     SCANNER_RECOVERY_INTENT_ACTION_USAGE_FULL_REBUILD, ScannerCycleRecoveryMarker, ScannerCycleRecoveryStatus,
     ScannerRecoveryIntentAcceptResult, ScannerRecoveryIntentConflict, ScannerRecoveryIntentRecord, ScannerRecoveryIntentRequest,
@@ -5704,6 +5703,7 @@ pub use cycle_state::{
     reset_scanner_cycle_recovery, reset_scanner_usage_state_for_full_rebuild, run_scanner_usage_recovery_intent,
     scanner_cycle_recovery_status, scanner_recovery_actor_sha256,
 };
+pub use cycle_state::{ScannerResetGuard, read_scanner_status_fence, scanner_reset_revision, validate_scanner_usage_reset};
 pub(crate) use cycle_state::{
     current_scanner_leader_epoch, decode_persisted_scanner_cycle_fence, load_scanner_cycle_state_for_startup,
 };

@@ -5,6 +5,8 @@
 //! the observed window before submitting a conditional native transition.
 
 mod config;
+mod reload;
+pub(super) use reload::{attach_recovery, get, list_ids, visible};
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +19,7 @@ use super::pools_v5::pool_id;
 use super::upload_v5::{request_id, request_id_reused};
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
+use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, object_store_from_envelope};
 use crate::admin::utils::owned_json_response;
 use crate::pool_reload::{self, EnterMaintenanceRequest, PoolReloadError, WindowCondition, WindowRequest, WindowResult};
 use crate::storage::helper::spawn_detached_mutation_owner;
@@ -34,6 +36,7 @@ use std::sync::Arc;
 
 const BODY_LIMIT: usize = 256 * 1024;
 
+pub(super) struct ReloadPoolsV5Handler;
 pub(super) struct CheckPoolConfigV5Handler;
 pub(super) struct PreflightPoolReloadV5Handler;
 pub(super) struct EnterPoolMaintenanceV5Handler;
@@ -123,13 +126,15 @@ impl Context {
         Ok(())
     }
 
-    async fn inventory(&self) -> S3Result<Inventory> {
+    async fn inventory(&self, req: &AdminRequest) -> S3Result<Inventory> {
         let snapshot = inventory(&self.app, false).await?;
-        self.ensure_current(&snapshot)?;
+        self.ensure_current(req, &snapshot)?;
         Ok(snapshot)
     }
-    fn ensure_current(&self, snapshot: &Inventory) -> S3Result<()> {
-        if !Arc::ptr_eq(&self.store, &self.app.object_store()) || snapshot.generation != self.store.topology_generation() {
+    fn ensure_current(&self, req: &AdminRequest, snapshot: &Inventory) -> S3Result<()> {
+        if !object_store_from_envelope(req.envelope()).is_some_and(|store| Arc::ptr_eq(&self.store, &store))
+            || snapshot.generation != self.store.topology_generation()
+        {
             return Err(etag_mismatch());
         }
         Ok(())
@@ -204,7 +209,7 @@ impl Change {
     }
 
     async fn apply(self, req: &AdminRequest, ctx: &Context, key: Option<WindowRequest>) -> S3Result<WindowResult> {
-        let inventory = ctx.inventory().await?;
+        let inventory = ctx.inventory(req).await?;
         let record = pool_reload::read_maintenance_snapshot(ctx.store.clone())
             .await
             .map_err(|_| unavailable())?;
@@ -296,5 +301,14 @@ impl Operation for PreflightPoolReloadV5Handler {
         let ctx = Context::new(&req).await?;
         let input: config::Preflight = read_limited_json_body(&mut req, BODY_LIMIT).await?;
         config::preflight(&req, ctx, input).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for ReloadPoolsV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        Context::new(&req).await?;
+        let input: reload::Submit = read_limited_json_body(&mut req, 512 * 1024).await?;
+        reload::submit(req, input).await
     }
 }

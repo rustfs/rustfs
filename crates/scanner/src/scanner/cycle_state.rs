@@ -23,6 +23,9 @@ use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
 use tokio::io::AsyncReadExt as _;
 
+mod reset;
+pub use reset::{ScannerResetGuard, scanner_reset_revision, validate_scanner_usage_reset};
+
 const SCANNER_CYCLE_RECOVERY_SCHEMA_VERSION: u16 = 1;
 const MAX_SCANNER_CYCLE_STATE_BYTES: u64 = 1024 * 1024;
 
@@ -2059,12 +2062,33 @@ pub(super) async fn reset_scanner_cycle_recovery_for_intent(
     result
 }
 
+async fn acquire_reset_lock(storeapi: &Arc<ECStore>, lock_timeout: Duration) -> Result<NamespaceLockGuard, ScannerError> {
+    let lock = storeapi
+        .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
+        .await
+        .map_err(|err| ScannerError::Other(format!("failed to acquire scanner leader lock: {err}")))?;
+    lock.get_write_lock_quiet(lock_timeout)
+        .await
+        .map_err(|err| ScannerError::Other(format!("scanner leader lock is busy: {err}")))
+}
+
 async fn reset_scanner_cycle_recovery_for_intent_locked(
     ctx: CancellationToken,
     storeapi: Arc<ECStore>,
     expected_cleanup_revision: Option<DataUsageCacheRevision>,
-    mut observation: Option<&mut Option<u64>>,
+    observation: Option<&mut Option<u64>>,
     lock_timeout: Duration,
+) -> Result<(), ScannerError> {
+    let guard = acquire_reset_lock(&storeapi, lock_timeout).await?;
+    reset_cycle_under_lock(ctx, storeapi, expected_cleanup_revision, observation, guard).await
+}
+
+async fn reset_cycle_under_lock(
+    ctx: CancellationToken,
+    storeapi: Arc<ECStore>,
+    expected_cleanup_revision: Option<DataUsageCacheRevision>,
+    mut observation: Option<&mut Option<u64>>,
+    guard: NamespaceLockGuard,
 ) -> Result<(), ScannerError> {
     #[cfg(test)]
     let resume_only = expected_cleanup_revision.is_some();
@@ -2079,14 +2103,6 @@ async fn reset_scanner_cycle_recovery_for_intent_locked(
             set_scanner_cycle_recovery_status(status);
         }
     };
-    let lock = storeapi
-        .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
-        .await
-        .map_err(|err| ScannerError::Other(format!("failed to acquire scanner leader lock: {err}")))?;
-    let guard = lock
-        .get_write_lock_quiet(lock_timeout)
-        .await
-        .map_err(|err| ScannerError::Other(format!("scanner leader lock is busy: {err}")))?;
     let owns_reset = || !guard.is_lock_lost() && !ctx.is_cancelled();
 
     if guard.is_lock_lost() {
@@ -3381,21 +3397,21 @@ async fn reset_scanner_usage_state_for_full_rebuild_locked(
     ctx: CancellationToken,
     storeapi: Arc<ECStore>,
 ) -> Result<ScannerUsageStateResetResult, ScannerError> {
-    let lock = storeapi
-        .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
-        .await
-        .map_err(|err| ScannerError::Other(format!("failed to acquire scanner leader lock: {err}")))?;
-    let guard = lock
-        .get_write_lock_quiet(super::SCANNER_RESET_LEADER_LOCK_TIMEOUT)
-        .await
-        .map_err(|err| ScannerError::Other(format!("scanner leader lock is busy: {err}")))?;
-    if guard.is_lock_lost() {
-        return Err(ScannerError::Other("scanner leader lock was lost before usage reset".to_string()));
-    }
-    if ctx.is_cancelled() {
-        return Err(ScannerError::Other("scanner usage reset was cancelled".to_string()));
-    }
+    let guard = acquire_reset_lock(&storeapi, super::SCANNER_RESET_LEADER_LOCK_TIMEOUT).await?;
+    reset_usage_under_lock(ctx, storeapi, guard).await
+}
 
+struct UsageResetPlan {
+    reset_epoch: u64,
+    cycle_revision: DataUsageCacheRevision,
+    slots: Vec<ScannerUsageStateResetSlot>,
+    reusable_bootstrap_epoch: Option<u64>,
+    leader_epoch: u64,
+    rebuilt_cycle: CurrentCycle,
+    cycle_data: Vec<u8>,
+}
+
+async fn prepare_usage_reset(storeapi: Arc<ECStore>) -> Result<UsageResetPlan, ScannerError> {
     let Some(reset_epoch) = scanner_publication_epoch(storeapi.clone()).await else {
         return Err(ScannerError::Other("scanner usage reset is blocked by data movement".to_string()));
     };
@@ -3443,6 +3459,39 @@ async fn reset_scanner_usage_state_for_full_rebuild_locked(
     };
     let cycle_data = encode_scanner_cycle_state(&rebuilt_cycle, leader_epoch)
         .map_err(|err| ScannerError::Other(format!("failed to encode scanner cycle state for usage reset: {err}")))?;
+
+    Ok(UsageResetPlan {
+        reset_epoch,
+        cycle_revision,
+        slots,
+        reusable_bootstrap_epoch,
+        leader_epoch,
+        rebuilt_cycle,
+        cycle_data,
+    })
+}
+
+async fn reset_usage_under_lock(
+    ctx: CancellationToken,
+    storeapi: Arc<ECStore>,
+    guard: NamespaceLockGuard,
+) -> Result<ScannerUsageStateResetResult, ScannerError> {
+    if guard.is_lock_lost() {
+        return Err(ScannerError::Other("scanner leader lock was lost before usage reset".to_string()));
+    }
+    if ctx.is_cancelled() {
+        return Err(ScannerError::Other("scanner usage reset was cancelled".to_string()));
+    }
+
+    let UsageResetPlan {
+        reset_epoch,
+        cycle_revision,
+        slots,
+        reusable_bootstrap_epoch,
+        leader_epoch,
+        rebuilt_cycle,
+        cycle_data,
+    } = prepare_usage_reset(storeapi.clone()).await?;
 
     if guard.is_lock_lost() {
         return Err(ScannerError::Other(

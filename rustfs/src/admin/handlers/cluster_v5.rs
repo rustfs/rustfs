@@ -70,8 +70,15 @@ fn no_query(req: &AdminRequest) -> S3Result<()> {
 }
 
 pub(super) async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppContext>> {
+    authorize_with_credentials(req, action).await.map(|(context, _)| context)
+}
+
+pub(super) async fn authorize_with_credentials(
+    req: &AdminRequest,
+    action: AdminAction,
+) -> S3Result<(Arc<AppContext>, rustfs_credentials::Credentials)> {
     let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-    authorize_admin_envelope_with_context_and_scope(
+    let credential = authorize_admin_envelope_with_context_and_scope(
         req.envelope(),
         vec![Action::AdminAction(action)],
         AdminResourceScope::bucket_object("", ""),
@@ -80,7 +87,7 @@ pub(super) async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Resu
     if !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &context)) {
         return Err(s3_error!(ServiceUnavailable));
     }
-    Ok(context)
+    Ok((context, credential))
 }
 
 fn identity_hash(domain: &str, deployment: Uuid, key: &str) -> String {
@@ -110,6 +117,16 @@ fn node_ref(deployment: Uuid, endpoint: &str, generation: u64, boot: Option<Syst
 
 /// Use the same node identity as GetCluster without sampling remote storage.
 pub(super) fn local_node_name(context: &AppContext) -> S3Result<String> {
+    Ok(local_node_reference(context)?.name)
+}
+
+pub(super) fn local_node_generation(context: &AppContext) -> S3Result<(String, String)> {
+    let reference = local_node_reference(context)?;
+    let etag = reference.etag.ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    Ok((reference.name, etag))
+}
+
+fn local_node_reference(context: &AppContext) -> S3Result<ResourceRef> {
     let store = context.object_store();
     let generation = store.topology_generation();
     let endpoints = store.instance_endpoints().ok_or_else(|| s3_error!(ServiceUnavailable))?;
@@ -119,7 +136,7 @@ pub(super) fn local_node_name(context: &AppContext) -> S3Result<String> {
     if store.id.is_nil() || node.node_id.is_empty() || local.next().is_some() || generation != store.topology_generation() {
         return Err(s3_error!(ServiceUnavailable));
     }
-    Ok(node_ref(store.id, &node.node_id, generation, None).name)
+    Ok(node_ref(store.id, &node.node_id, generation, context.boot_time().get()))
 }
 
 #[derive(Serialize)]

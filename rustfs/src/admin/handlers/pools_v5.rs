@@ -169,7 +169,7 @@ async fn operations(
     };
     out["decommissionStatus"] = json!({"state":state});
     if enabled(req, "GetPoolMaintenance") {
-        match maintenance(app, &inventory.names).await {
+        match maintenance(req, app, &inventory.names).await {
             Ok(window) => {
                 out["maintenanceStatus"] = json!({"state":"AVAILABLE","etag":window["etag"]});
                 out["maintenance"] = window;
@@ -258,7 +258,7 @@ impl Operation for PoolRead {
                     .ok_or_else(|| s3_error!(NoSuchResource))?;
                 snapshot.pools[index].take()
             }
-            Self::GetPoolMaintenance => maintenance(&app, &inventory(&app, false).await?.names).await?,
+            Self::GetPoolMaintenance => maintenance(&req, &app, &inventory(&app, false).await?.names).await?,
             Self::ListDecommissions => {
                 let (page, pool) = decommission_query(raw)?;
                 let mut snapshot = inventory(&app, true).await?;

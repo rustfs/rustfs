@@ -31,8 +31,10 @@
 //!    `pending_commit` convergence if any peer fails mid-commit — or abort
 //!    cleanly via a durable inactive tombstone record.
 
+mod operations;
 mod validation;
 mod windows;
+pub(crate) use operations::{Approval, Recovery, ReloadReceipt, apply_reload, read_reloads};
 pub(crate) use validation::{PoolSpec, PoolValidation, validate_pool_config};
 pub(crate) use windows::{WindowCondition, WindowRequest, WindowResult, replay_window};
 
@@ -3646,7 +3648,7 @@ pub(crate) fn preflight_pool_reload(
         let _ = validate_caller_config_file_path(&runtime, req.config_file_path.as_deref())?;
         let store = resolve_store(&runtime)?;
         reconcile_maintenance_state_from_store(&runtime, &store).await;
-        preflight_pool_reload_inner(&runtime, &store, req, true).await
+        preflight_pool_reload_inner(&runtime, &store, req, true, None).await
     })
 }
 
@@ -3655,6 +3657,7 @@ fn preflight_pool_reload_inner<'a>(
     store: &'a Arc<ECStore>,
     req: PoolPreflightRequest,
     require_maintenance: bool,
+    expected: Option<[u8; 32]>,
 ) -> BoxFuture<'a, Result<PoolPreflightReport, PoolReloadError>> {
     Box::pin(async move {
         let evaluated = evaluate_pool_config_internal(
@@ -3669,7 +3672,14 @@ fn preflight_pool_reload_inner<'a>(
             true,
         )
         .await;
-        run_preflight(runtime, store, req, require_maintenance, evaluated).await
+        let digest = expected.and_then(|_| validation::lock_candidate(store, &evaluated, None));
+        let report = run_preflight(runtime, store, req, require_maintenance, evaluated).await?;
+        if expected.is_some()
+            && (validation::bound_candidate(digest, &report) != expected || validation::count_offline(&report) > 0)
+        {
+            return Err(PoolReloadError::Conflict("pool preflight no longer matches".into()));
+        }
+        Ok(report)
     })
 }
 
@@ -4724,6 +4734,7 @@ fn resume_pending_reload_commit<'a>(
     initial_store: &'a Arc<ECStore>,
     maintenance_state: PoolMaintenanceState,
     pending: PendingReloadCommit,
+    operation: Option<WindowRequest>,
     actor: &'a str,
 ) -> BoxFuture<'a, Result<PoolHotReloadResponse, PoolReloadError>> {
     Box::pin(async move {
@@ -4903,6 +4914,7 @@ fn resume_pending_reload_commit<'a>(
             peer_results,
             None,
             completed_at,
+            operation,
             actor,
         )
         .await
@@ -4929,6 +4941,7 @@ fn finalize_commit_convergence<'a>(
     peer_results: Vec<PeerReloadResult>,
     preflight: Option<PoolPreflightReport>,
     completed_at: String,
+    operation: Option<WindowRequest>,
     actor: &'a str,
 ) -> BoxFuture<'a, Result<PoolHotReloadResponse, PoolReloadError>> {
     Box::pin(async move {
@@ -5006,7 +5019,9 @@ fn finalize_commit_convergence<'a>(
             // a transient storage error cannot make the coordinator forget unacked peers.
             *runtime.maintenance.write() = degraded_state.clone();
             sync_local_sidecar_lock(runtime, true);
-            let persist_err = windows::save(new_store, &degraded_state, None, None).await.err();
+            let persist_err = windows::save_reload(new_store, &degraded_state, None, operation.map(operations::Event::Advance))
+                .await
+                .err();
             let _ = sync_maintenance_to_peers(target_endpoints, &degraded_state).await;
             if let Some(err) = persist_err {
                 warn!(
@@ -5090,7 +5105,7 @@ fn finalize_commit_convergence<'a>(
         };
         // Persist durable inactive tombstone FIRST and propagate storage errors before
         // clearing local maintenance state, releasing the sidecar lock, or lowering the write fence.
-        windows::save(new_store, &inactive_state, None, None).await?;
+        windows::save_reload(new_store, &inactive_state, None, operation.map(operations::Event::Advance)).await?;
         *runtime.maintenance.write() = inactive_state.clone();
         *runtime.config_file_lock.lock() = None;
         set_cutover_write_fence(runtime, false);
@@ -5156,19 +5171,68 @@ fn execute_hot_reload_orchestrated<'a>(
     require_maintenance: bool,
     actor: &'a str,
 ) -> BoxFuture<'a, Result<PoolHotReloadResponse, PoolReloadError>> {
+    let request = PoolReloadRequest {
+        mode: mode_override,
+        volumes,
+        volumes_spec,
+        config_file_path,
+        require_maintenance: Some(require_maintenance),
+    };
+    Box::pin(operations::orchestrate(runtime.clone(), request, actor.to_owned(), None))
+}
+
+fn execute_locked_reload<'a>(
+    runtime: &'a Arc<PoolReloadRuntime>,
+    request: PoolReloadRequest,
+    actor: &'a str,
+    attempt: &'a operations::Attempt,
+) -> BoxFuture<'a, Result<PoolHotReloadResponse, PoolReloadError>> {
     Box::pin(async move {
+        let PoolReloadRequest {
+            mode: mode_override,
+            volumes,
+            volumes_spec,
+            config_file_path,
+            require_maintenance,
+        } = request;
+        let require_maintenance = require_maintenance.unwrap_or(true);
+        let approval = attempt.approval.as_ref();
+        let operation = approval.map(|proof| proof.request);
+
         let _ = validate_caller_config_file_path(runtime, config_file_path.as_deref())?;
         let _orchestration_guard = OrchestrationGuard::try_acquire(runtime)?;
 
         let store = resolve_store(runtime)?;
         reconcile_maintenance_state_from_store(runtime, &store).await;
-        let maintenance_state = runtime.maintenance.read().clone();
+        let mut maintenance_state = runtime.maintenance.read().clone();
+
+        attempt.verify(&store, &maintenance_state).await?;
+        if let Some(approval) = approval {
+            // Older active records use the physical revision as their identity.
+            // Preserve it when publishing this window's first cutover intent.
+            maintenance_state.window_id.get_or_insert(approval.revision);
+        }
 
         // If a prior commit partially succeeded and recorded `pending_commit`, resume
         // convergence idempotently instead of failing mode checks or treating the
         // coordinator's already-switched topology as a `Noop` (`@overtrue` #1).
-        if let Some(pending) = maintenance_state.pending_commit.clone() {
-            return resume_pending_reload_commit(runtime, &store, maintenance_state, pending, actor).await;
+        if let Some(mut pending) = maintenance_state.pending_commit.clone() {
+            if approval.is_some() {
+                // Admission precedes fence propagation. A crash between those
+                // writes leaves a valid receipt but no proof that every live
+                // writer has stopped accepting conflicting generations.
+                set_cutover_write_fence(runtime, true);
+                let current = resolve_active_endpoints(&store);
+                let replies = sync_maintenance_to_peers(&current, &maintenance_state).await;
+                if !operations::all_writers_fenced(&current, &replies) {
+                    return Err(PoolReloadError::Internal("pending cutover fence not confirmed".into()));
+                }
+                attempt.check_lock()?;
+                // All files were already verified before admission. Never
+                // overwrite a subsequently replaced file during recovery.
+                pending.persist_config = false;
+            }
+            return resume_pending_reload_commit(runtime, &store, maintenance_state, pending, operation, actor).await;
         }
 
         // Idempotent retry on lost HTTP response: if a prior hot-reload already
@@ -5233,7 +5297,8 @@ fn execute_hot_reload_orchestrated<'a>(
         // and this coordinator already booted into the staged target topology (different
         // from `locked_volumes`), drive any lagging peers to converge to the same unique
         // target topology via `resume_pending_reload_commit` instead of failing as a local Noop.
-        if maintenance_state.active
+        if approval.is_none()
+            && maintenance_state.active
             && !maintenance_state.locked_volumes.is_empty()
             && let Ok(cand) = resolve_candidate_config(
                 runtime,
@@ -5263,7 +5328,7 @@ fn execute_hot_reload_orchestrated<'a>(
                     persist_config: !cand.source.starts_with("config_file"),
                     expected_topologies,
                 };
-                return resume_pending_reload_commit(runtime, &store, maintenance_state, synthetic_pending, actor).await;
+                return resume_pending_reload_commit(runtime, &store, maintenance_state, synthetic_pending, None, actor).await;
             }
         }
 
@@ -5284,8 +5349,10 @@ fn execute_hot_reload_orchestrated<'a>(
                 config_file_path: config_file_path.clone(),
             },
             require_maintenance,
+            approval.map(|proof| proof.fingerprint),
         )
         .await?;
+        attempt.check_lock()?;
 
         if !preflight.ready || (require_maintenance && !preflight.ready_for_hot_reload) {
             return Err(PoolReloadError::PreconditionFailed(format!(
@@ -5323,7 +5390,13 @@ fn execute_hot_reload_orchestrated<'a>(
                 next_state.locked_pools.clear();
                 next_state.last_error = None;
 
-                windows::save(&store, &next_state, Some(maintenance_state.epoch), None).await?;
+                windows::save_reload(
+                    &store,
+                    &next_state,
+                    Some(maintenance_state.epoch),
+                    approval.map(|proof| proof.admit(&current_endpoints)),
+                )
+                .await?;
                 *runtime.maintenance.write() = next_state.clone();
                 *runtime.config_file_lock.lock() = None;
                 let _ = sync_maintenance_to_peers(&current_endpoints, &next_state).await;
@@ -5416,13 +5489,19 @@ fn execute_hot_reload_orchestrated<'a>(
         // PHASE 1: Atomically persist (for direct submit) and re-read-verify the real
         // startup config file on EVERY participating node BEFORE touching `pool.bin`
         // or switching live traffic. Abort and roll back config files on any failure.
-        prepare_and_verify_local_config_file(runtime, &candidate_volumes, persist_config, &expected_topologies)
-            .await
-            .map_err(|err| {
-                PoolReloadError::PreconditionFailed(format!(
-                    "local startup configuration persistence/verification failed before cutover: {err}"
-                ))
-            })?;
+        let verified_sha =
+            prepare_and_verify_local_config_file(runtime, &candidate_volumes, persist_config, &expected_topologies)
+                .await
+                .map_err(|err| {
+                    PoolReloadError::PreconditionFailed(format!(
+                        "local startup configuration persistence/verification failed before cutover: {err}"
+                    ))
+                })?;
+
+        let check_staged = approval.is_some() && used_config_file;
+        if check_staged && (verified_sha.is_none() || verified_sha != preflight.config_check.config_sha256) {
+            return Err(PoolReloadError::Conflict("staged pool configuration changed".into()));
+        }
 
         if !remote_peers.is_empty() {
             let prepare_payload = serde_json::to_string(&PeerPrepareConfigRequest {
@@ -5447,7 +5526,16 @@ fn execute_hot_reload_orchestrated<'a>(
             let mut prepare_errors = Vec::new();
             for res in prepare_results {
                 match res {
-                    Ok((host, _)) => {
+                    Ok((host, digest)) => {
+                        if check_staged
+                            && !(digest.is_some()
+                                && preflight
+                                    .nodes
+                                    .iter()
+                                    .any(|node| !node.is_local && node.endpoint == host && node.config_sha256 == digest))
+                        {
+                            prepare_errors.push(format!("{host}: staged pool configuration changed"));
+                        }
                         prepared_hosts.insert(host);
                     }
                     Err((host, err)) => {
@@ -5498,7 +5586,18 @@ fn execute_hot_reload_orchestrated<'a>(
         intent_state.pending_commit = Some(intent_record);
         *runtime.maintenance.write() = intent_state.clone();
         set_cutover_write_fence(runtime, true);
-        if let Err(err) = windows::save(&store, &intent_state, Some(maintenance_state.epoch), None).await {
+        let admission = async {
+            attempt.check_lock()?;
+            windows::save_reload(
+                &store,
+                &intent_state,
+                Some(maintenance_state.epoch),
+                approval.map(|proof| proof.admit(&target_endpoints)),
+            )
+            .await
+        }
+        .await;
+        if let Err(err) = admission {
             set_cutover_write_fence(runtime, false);
             rollback_local_config_file(runtime).await;
             rollback_peers_config_files(remote_peers).await;
@@ -5506,15 +5605,23 @@ fn execute_hot_reload_orchestrated<'a>(
             return Err(err);
         }
         let sync_results = sync_maintenance_to_peers(&current_endpoints, &intent_state).await;
+        let all_fenced = approval.is_none() || operations::all_writers_fenced(&current_endpoints, &sync_results);
         let failed_fence_peers: Vec<String> = sync_results
             .into_iter()
             .filter_map(|(host, res)| res.err().map(|e| format!("{host}: {e}")))
             .collect();
-        if !failed_fence_peers.is_empty() {
+        if !all_fenced || !failed_fence_peers.is_empty() {
             let mut rollback_state = maintenance_state.clone();
             rollback_state.epoch = commit_epoch.saturating_add(1);
             rollback_state.pending_commit = None;
-            let _ = windows::save(&store, &rollback_state, Some(commit_epoch), None).await;
+            let rollback =
+                windows::save_reload(&store, &rollback_state, Some(commit_epoch), operation.map(operations::Event::Advance))
+                    .await;
+            if operation.is_some() {
+                // Keep the durable plan and its fence if abort could not be
+                // recorded. Never advertise a conflicting release.
+                rollback?;
+            }
             *runtime.maintenance.write() = rollback_state.clone();
             set_cutover_write_fence(runtime, false);
             let _ = sync_maintenance_to_peers(&current_endpoints, &rollback_state).await;
@@ -5526,6 +5633,7 @@ fn execute_hot_reload_orchestrated<'a>(
             )));
         }
 
+        attempt.check_lock()?;
         let make_commit_payload = |target_gen: u64| {
             serde_json::to_string(&PeerCommitRequest {
                 mode: reload_mode,
@@ -5652,6 +5760,7 @@ fn execute_hot_reload_orchestrated<'a>(
             peer_results,
             Some(preflight),
             completed_at,
+            operation,
             actor,
         )
         .await
@@ -5998,6 +6107,9 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
                     let current = runtime.maintenance.read();
                     req.state.epoch >= current.epoch
                 };
+                if req.state.pending_commit.is_some() && (!should_apply || test_fault_enabled("fail_pending_fence")) {
+                    return err_resp("pending cutover fence not installed".into());
+                }
                 if should_apply {
                     let active = req.state.active;
                     let has_pending_commit = req.state.pending_commit.is_some();
@@ -7286,6 +7398,58 @@ RUSTFS_REGION="us-west-2"
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn reload_rejects_a_busy_or_revoked_coordinator_without_leaking_admission() {
+        use crate::storage_api::pool_reload::WriteCommitGuard;
+        use rustfs_lock::{FastObjectLockManager, GlobalLockManager, NamespaceLock, NamespaceLockWrapper, ObjectKey};
+
+        let (_disks, _config, slot, runtime, store) = setup_isolated_pool_reload_fixture().await;
+        let before = std::fs::read(&runtime.configured_config_path).unwrap();
+        let generation = store.topology_generation();
+        let timeout = Duration::from_secs(5);
+
+        // Local decommission takes these in order. The reload coordinator
+        // must fail fast without waiting for the cutover gate it holds.
+        let owner = OrchestrationGuard::try_acquire(&runtime).unwrap();
+        let gate = runtime.reload_gate.lock().await;
+        let reload = execute_hot_reload_orchestrated(&runtime, None, None, None, None, false, "test");
+        let rejected = tokio::time::timeout(timeout, reload)
+            .await
+            .expect("contended reload deadlocked");
+        assert!(matches!(rejected, Err(PoolReloadError::Conflict(_))));
+        assert!(OrchestrationGuard::try_acquire(&runtime).is_err());
+        drop(gate);
+        drop(owner);
+
+        // Revoke a real grant on a private manager so no unrelated fixture
+        // or process can lose a lease.
+        let manager = Arc::new(FastObjectLockManager::new());
+        let namespace = NamespaceLock::with_local_manager("reload".into(), Arc::new(GlobalLockManager::Enabled(manager.clone())));
+        let key = ObjectKey::new("test", format!("{POOL_MAINTENANCE_CONFIG_FILE}:reload"));
+        let lock = NamespaceLockWrapper::new(namespace, key.clone(), "coordinator".into());
+        let attempt = operations::Attempt {
+            lock: WriteCommitGuard::acquire(&lock, timeout).await.unwrap(),
+            approval: None,
+        };
+        attempt.check_lock().unwrap();
+        assert_eq!(manager.force_unlock(&key), 1);
+        let request = PoolReloadRequest {
+            require_maintenance: Some(false),
+            ..Default::default()
+        };
+        let rejected = execute_locked_reload(&runtime, request, "test", &attempt).await;
+        assert!(matches!(rejected, Err(PoolReloadError::Conflict(_))));
+        assert!(OrchestrationGuard::try_acquire(&runtime).is_ok());
+        assert!(runtime.reload_gate.try_lock().is_ok());
+        assert!(!runtime.cutover_write_fence.load(Ordering::Acquire));
+        assert!(runtime.staged_config_rollback.lock().is_none());
+        assert!(read_maintenance_snapshot(store.clone()).await.unwrap().is_none());
+        assert_eq!(store.topology_generation(), generation);
+        assert_eq!(std::fs::read(&runtime.configured_config_path).unwrap(), before);
+        unregister_runtime(&slot);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn partial_peer_commit_failure_persists_pending_commit_and_converges_on_retry() {
         let _fault_guard = ResetPersistFaultGuard;
         let (_disk_dirs, _cfg_dir, slot, runtime, store) = setup_isolated_pool_reload_fixture().await;
@@ -7346,6 +7510,7 @@ RUSTFS_REGION="us-west-2"
             ],
             None,
             now_rfc3339(),
+            None,
             "unit-test",
         )
         .await
@@ -7424,6 +7589,7 @@ RUSTFS_REGION="us-west-2"
             ],
             None,
             now_rfc3339(),
+            None,
             "unit-test",
         )
         .await
@@ -7816,7 +7982,7 @@ RUSTFS_REGION="us-west-2"
                     persist_config: true,
                     expected_topologies,
                 };
-                let resumed = resume_pending_reload_commit(&runtime, &reloaded_store, resume_state, pending, "unit-test")
+                let resumed = resume_pending_reload_commit(&runtime, &reloaded_store, resume_state, pending, None, "unit-test")
                     .await
                     .expect("resume_pending_reload_commit for surviving pool1 4x8 must succeed with locked W=8");
                 assert_eq!(resumed.active_pools.len(), 1);

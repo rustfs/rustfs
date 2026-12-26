@@ -99,6 +99,8 @@ const REMOVE_SERVICE_ACCOUNT: AdminActionRef = AdminActionRef::new("RemoveServic
 const REMOVE_USER_FROM_GROUP: AdminActionRef = AdminActionRef::new("RemoveUserFromGroupAdminAction");
 const RUN_TABLE_MAINTENANCE: AdminActionRef = AdminActionRef::new("RunTableMaintenanceAction");
 const SERVER_INFO: AdminActionRef = AdminActionRef::new("ServerInfoAdminAction");
+const SERVICE_RESTART: AdminActionRef = AdminActionRef::new("ServiceRestartAdminAction");
+const SERVICE_STOP: AdminActionRef = AdminActionRef::new("ServiceStopAdminAction");
 const SERVER_UPDATE: AdminActionRef = AdminActionRef::new("ServerUpdateAdminAction");
 const SET_BUCKET_QUOTA: AdminActionRef = AdminActionRef::new("SetBucketQuotaAdminAction");
 const SET_BUCKET_TARGET: AdminActionRef = AdminActionRef::new("SetBucketTargetAction");
@@ -266,6 +268,26 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         HttpMethod::Post,
         "/rustfs/admin/v5/pools:preflightReload",
         DECOMMISSION,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/pools:reload", DECOMMISSION, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/nodes/{node}:restart",
+        SERVICE_RESTART,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:stop", SERVICE_STOP, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/scanner:resetCycle",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/scanner:resetUsage",
+        CONFIG_UPDATE,
         RouteRiskLevel::High,
     ),
     admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL, RouteRiskLevel::High),
@@ -3737,6 +3759,11 @@ mod tests {
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:enterMaintenance", DECOMMISSION);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:exitMaintenance", DECOMMISSION);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:preflightReload", DECOMMISSION);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:reload", DECOMMISSION);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:restart", SERVICE_RESTART);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:stop", SERVICE_STOP);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/scanner:resetCycle", CONFIG_UPDATE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/scanner:resetUsage", CONFIG_UPDATE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL);
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/healJobs/{job}", HEAL);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/healJobs/{job}:cancel", HEAL);

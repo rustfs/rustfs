@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{AdminClient, AdminClientError, Finding, Progress, invalid_resource, valid_generation};
+use super::{AdminClient, AdminClientError, Finding, Progress, invalid_resource, uuid_v4, valid_digest_etag};
 use crate::client::{HealOpts, HealScanMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,19 +29,8 @@ pub struct Receipt {
     pub warnings: Vec<String>,
 }
 
-fn uuid_v4(value: &str) -> bool {
-    valid_generation(value) && value.as_bytes()[14] == b'4' && matches!(value.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
-}
-
 fn job_name(value: &str) -> bool {
     value.strip_prefix("healJobs/").is_some_and(uuid_v4)
-}
-
-fn job_etag(value: &str) -> bool {
-    value
-        .strip_prefix('"')
-        .and_then(|tag| tag.strip_suffix('"'))
-        .is_some_and(|tag| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn valid_target(bucket: Option<&str>, prefix: Option<&str>) -> bool {
@@ -63,7 +52,7 @@ fn invalid_input() -> AdminClientError {
 impl HealJob {
     fn checked(self) -> Result<Self, AdminClientError> {
         if !job_name(&self.name)
-            || !job_etag(&self.etag)
+            || !valid_digest_etag(&self.etag)
             || self.progress.state.is_empty()
             || !valid_target(self.bucket.as_deref(), self.prefix.as_deref())
             || self
@@ -168,7 +157,7 @@ impl AdminClient {
         etag: &str,
         request_id: Option<&str>,
     ) -> Result<Receipt, AdminClientError> {
-        if !job_name(name) || !job_etag(etag) || request_id.is_some_and(|id| !uuid_v4(id)) {
+        if !job_name(name) || !valid_digest_etag(etag) || request_id.is_some_and(|id| !uuid_v4(id)) {
             return Err(invalid_input());
         }
         let mut input = json!({"etag":etag});

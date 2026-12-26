@@ -21,9 +21,11 @@
 //! enable actions. A missing counter is distinct from an observed zero.
 
 mod heal;
+mod scanner_reset;
 
 use super::{AdminClient, AdminClientError, DEFAULT_ADMIN_API_PREFIX};
 pub use heal::{HealJob, Receipt};
+pub use scanner_reset::{ScannerResetOperation, ScannerResetOutcome};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::HashSet;
 use time::OffsetDateTime;
@@ -186,6 +188,17 @@ fn valid_generation(id: &str) -> bool {
             8 | 13 | 18 | 23 => byte == b'-',
             _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
         })
+}
+
+fn uuid_v4(value: &str) -> bool {
+    valid_generation(value) && value.as_bytes()[14] == b'4' && matches!(value.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+}
+
+fn valid_digest_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .is_some_and(|tag| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {

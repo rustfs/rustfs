@@ -205,6 +205,8 @@ pub(super) async fn authorize(
             | ops::post_v5_heal_jobs_by_job_cancel::NAME
             | ops::post_v5_iam_exports::NAME
             | ops::post_v5_legacy_replica_metadata_repair::NAME
+            | ops::post_v5_nodes_by_node_restart::NAME
+            | ops::post_v5_nodes_by_node_stop::NAME
             | ops::post_v5_object_transfers::NAME
             | ops::post_v5_object_zip_downloads::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
@@ -212,10 +214,13 @@ pub(super) async fn authorize(
             | ops::post_v5_pools_enter_maintenance::NAME
             | ops::post_v5_pools_exit_maintenance::NAME
             | ops::post_v5_pools_preflight_reload::NAME
+            | ops::post_v5_pools_reload::NAME
             | ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::NAME
             | ops::post_v5_recovery_records_by_record_export::NAME
             | ops::post_v5_recovery_records_by_record_retry_transition::NAME
             | ops::post_v5_replication_diffs::NAME
+            | ops::post_v5_scanner_reset_cycle::NAME
+            | ops::post_v5_scanner_reset_usage::NAME
             | ops::post_v5_site_replication_add_sites::NAME
             | ops::post_v5_site_replication_edit_state::NAME
             | ops::post_v5_site_replication_remove_sites::NAME
@@ -583,6 +588,12 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
         ops::post_v5_legacy_replica_metadata_repair::NAME => Some((ops::post_v5_legacy_replica_metadata_repair::AUTH, None)),
+        ops::post_v5_nodes_by_node_restart::NAME => {
+            Some((ops::post_v5_nodes_by_node_restart::AUTH, Some(AdminAction::ServiceRestartAdminAction)))
+        }
+        ops::post_v5_nodes_by_node_stop::NAME => {
+            Some((ops::post_v5_nodes_by_node_stop::AUTH, Some(AdminAction::ServiceStopAdminAction)))
+        }
         ops::post_v5_object_transfers::NAME => Some((ops::post_v5_object_transfers::AUTH, None)),
         ops::post_v5_object_zip_downloads::NAME => Some((ops::post_v5_object_zip_downloads::AUTH, None)),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
@@ -598,6 +609,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_pools_preflight_reload::NAME => {
             Some((ops::post_v5_pools_preflight_reload::AUTH, Some(AdminAction::DecommissionAdminAction)))
         }
+        ops::post_v5_pools_reload::NAME => Some((ops::post_v5_pools_reload::AUTH, Some(AdminAction::DecommissionAdminAction))),
         ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::NAME => Some((
             ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::AUTH,
             Some(AdminAction::SetTierAction),
@@ -610,6 +622,12 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::SetTierAction),
         )),
         ops::post_v5_replication_diffs::NAME => Some((ops::post_v5_replication_diffs::AUTH, None)),
+        ops::post_v5_scanner_reset_cycle::NAME => {
+            Some((ops::post_v5_scanner_reset_cycle::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
+        ops::post_v5_scanner_reset_usage::NAME => {
+            Some((ops::post_v5_scanner_reset_usage::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
         ops::post_v5_site_replication_add_sites::NAME => {
             Some((ops::post_v5_site_replication_add_sites::AUTH, Some(AdminAction::SiteReplicationAddAction)))
         }

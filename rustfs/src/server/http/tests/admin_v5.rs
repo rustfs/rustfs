@@ -990,6 +990,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "EnterPoolMaintenance",
             "ExitPoolMaintenance",
             "PreflightPoolReload",
+            "ReloadPools",
+            "ResetScannerCycle",
+            "ResetScannerUsage",
             "CreateHealJob",
             "GetHealJob",
             "CancelHealJob",
@@ -1127,13 +1130,19 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         for method in expected_methods {
             assert!(methods.iter().any(|m| m == method), "missing {method}");
         }
+        let node_methods = ["RestartNode", "StopNode"];
+        for method in node_methods {
+            assert_eq!(methods.iter().any(|m| m == method), cfg!(unix));
+        }
         let engine_methods = ["GetKvOverview", "VerifyKvEntryRead"];
         for method in engine_methods {
             assert_eq!(methods.iter().any(|m| m == method), cfg!(feature = "bucket-engines"));
         }
         assert_eq!(
             methods.len(),
-            expected_methods.len() + engine_methods.len() * usize::from(cfg!(feature = "bucket-engines"))
+            expected_methods.len()
+                + engine_methods.len() * usize::from(cfg!(feature = "bucket-engines"))
+                + node_methods.len() * usize::from(cfg!(unix))
         );
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "GetSiteReplication", "views": ["BASIC", "HEALTH"]

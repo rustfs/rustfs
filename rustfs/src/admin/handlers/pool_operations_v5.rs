@@ -15,11 +15,12 @@
 //! Read projections shared by the authorized operations view and singleton routes.
 
 use super::operation_cancel_v5::rebalance_operation_name;
+use crate::admin::operation::AdminRequest;
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::rebalance::{
     RebalStatus, RebalanceMeta, RebalanceStats, RebalanceStopPropagationRecord, decode_rebalance_stop_propagation_record,
 };
-use crate::pool_reload::{PoolMaintenanceState, read_maintenance_snapshot};
+use crate::pool_reload::{PoolMaintenanceState, read_reloads};
 use rustfs_s3_types::{S3Result, s3_error};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,13 +31,19 @@ use uuid::Uuid;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) async fn maintenance(app: &AppContext, names: &[String]) -> S3Result<Value> {
+pub(super) async fn maintenance(req: &AdminRequest, app: &AppContext, names: &[String]) -> S3Result<Value> {
     let store = app.object_store();
-    let record = timeout(STATUS_TIMEOUT, read_maintenance_snapshot(store.clone()))
+    let record = timeout(STATUS_TIMEOUT, read_reloads(store.clone()))
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))?
         .map_err(|_| s3_error!(ServiceUnavailable))?;
-    Ok(maintenance_view(store.id, names, record.as_ref()))
+    let mut view = maintenance_view(store.id, names, record.as_ref().map(|snap| &snap.window));
+    if let Some(receipt) = record.and_then(|snap| snap.receipts.into_iter().find(|row| row.pending.is_some())) {
+        // A pending cutover is resumed by its own protocol, even across a mixed-version handoff.
+        view["controlProtocol"] = json!("V5");
+        super::pool_actions_v5::attach_recovery(req, &mut view, receipt).await;
+    }
+    Ok(view)
 }
 
 pub(super) fn maintenance_view(deployment: Uuid, names: &[String], record: Option<&(PoolMaintenanceState, Uuid)>) -> Value {
@@ -69,6 +76,11 @@ pub(super) fn maintenance_view(deployment: Uuid, names: &[String], record: Optio
         id.update(deployment.as_bytes());
         id.update(state.window_id.as_ref().unwrap_or(generation).as_bytes());
         result["maintenanceId"] = json!(faster_hex::hex_string(&id.finalize()));
+        result["controlProtocol"] = json!(if state.window_id.is_some() && state.pending_commit.is_none() {
+            "V5"
+        } else {
+            "V3"
+        });
         if let Some(mode) = state.mode {
             result["mode"] = json!(mode.as_str().to_ascii_uppercase());
         }
@@ -314,11 +326,13 @@ mod tests {
         let inactive = maintenance_view(deployment, &names(), None);
         assert_eq!(inactive["active"], false);
         assert_eq!(inactive["pools"], json!([]));
+        assert!(inactive.get("controlProtocol").is_none());
         let window = maintenance_view(deployment, &names(), Some(&record));
         assert_eq!(window["active"], true);
         assert_eq!(window["pools"], json!(names()));
         assert_eq!(window["mode"], "EXPAND");
         assert_eq!(window["pendingCommit"], false);
+        assert_eq!(window["controlProtocol"], "V3");
         assert!(window.get("owner").is_none());
         assert!(!window.to_string().contains("private"));
         assert_ne!(window["etag"], inactive["etag"]);
@@ -327,6 +341,8 @@ mod tests {
         assert_ne!(window["etag"], maintenance_view(deployment, &names(), Some(&record))["etag"]);
 
         record.0.entered_by = Some("user***2345".into());
+        record.0.window_id = Some(Uuid::new_v4());
+        assert_eq!(maintenance_view(deployment, &names(), Some(&record))["controlProtocol"], "V5");
         record.0.pending_commit = Some(PendingReloadCommit {
             mode: record.0.mode.expect("active mode"),
             target_generation: 2,
@@ -339,6 +355,7 @@ mod tests {
         let pending = maintenance_view(deployment, &names(), Some(&record));
         assert_eq!(pending["owner"], "user***2345");
         assert_eq!(pending["pendingCommit"], true);
+        assert_eq!(pending["controlProtocol"], "V3");
         assert!(!pending.to_string().contains("private"));
         assert!(pending.get("operation").is_none() && pending.get("planId").is_none());
     }

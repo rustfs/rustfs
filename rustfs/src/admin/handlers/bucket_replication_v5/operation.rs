@@ -19,8 +19,9 @@ use crate::admin::handlers::{
     bucket_meta_v5 as imports,
     ilm_transition::reconcile_v5 as transitions,
     object_deletion_v5 as deletions, object_transfer_v5 as transfers, on_demand_migration as migrations,
-    quota_migration_v5 as quotas,
+    pool_actions_v5 as reloads, quota_migration_v5 as quotas,
     replication::legacy_repair as legacy,
+    scanner::reset_v5 as resets,
     site_replication::network_v5 as networks,
     site_replication::rotation_v5 as rotations,
     site_replication::{add_v5 as additions, removal_v5 as removals, repair_v5 as site_repairs},
@@ -72,6 +73,7 @@ enum Family {
     Provision,
     TransitionState,
     Transaction,
+    PoolReload,
     SiteRemove,
     LegacyRepair,
     SiteRepair,
@@ -79,6 +81,7 @@ enum Family {
     Retry,
     Rotation,
     Replication,
+    ScannerReset,
     Backfill,
     Network,
     Tier,
@@ -94,6 +97,8 @@ impl Family {
             Self::TransitionState => Some("transitionState"),
             Self::Transaction => Some("transitionTransactions"),
             Self::Retry => Some("recoveryRecords"),
+            Self::PoolReload => Some("storage"),
+            Self::ScannerReset => Some("scanner"),
             Self::Tier => Some("tiers"),
             _ => None,
         }
@@ -340,6 +345,12 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = tier::get_change(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
+        if let Some(operation) = reloads::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
+        if let Some(operation) = resets::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = quotas::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
@@ -469,6 +480,8 @@ impl Operation for ListOperationsV5Handler {
                     | "siteReplication"
                     | "bucketMetadataImports"
                     | "legacyReplicaMetadata"
+                    | "storage"
+                    | "scanner"
                     | "tiers"
                     | "transitionState"
                     | "transitionTransactions"
@@ -524,6 +537,7 @@ impl Operation for ListOperationsV5Handler {
             Family::Provision,
             Family::TransitionState,
             Family::Transaction,
+            Family::PoolReload,
             Family::SiteRemove,
             Family::LegacyRepair,
             Family::SiteRepair,
@@ -531,6 +545,7 @@ impl Operation for ListOperationsV5Handler {
             Family::Retry,
             Family::Rotation,
             Family::Replication,
+            Family::ScannerReset,
             Family::Backfill,
             Family::Network,
             Family::Tier,
@@ -564,6 +579,8 @@ impl Operation for ListOperationsV5Handler {
                     Family::Retry => transitions::recovery::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Rotation => rotations::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Tier => tier::list_change_ids(store.clone(), &owner, start, continuation).await,
+                    Family::PoolReload => reloads::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::ScannerReset => resets::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Quota => quotas::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Network => networks::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Transfer => transfers::list_ids(store.clone(), &owner, start, continuation).await,
@@ -592,6 +609,8 @@ impl Operation for ListOperationsV5Handler {
                         Family::Retry => transitions::recovery::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Rotation => rotations::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Tier => tier::visible_change(&req, &store, id, Some(admitted_by)).await,
+                        Family::PoolReload => reloads::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::ScannerReset => resets::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Quota => quotas::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Network => networks::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Transfer => transfers::visible(&req, &store, id, Some(admitted_by)).await,

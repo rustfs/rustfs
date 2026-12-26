@@ -232,7 +232,7 @@ proptest! {
         let extended = format!("{NAME}{suffix}");
         prop_assert!(!job_name(&extended));
         let tag = format!("\"{}\"", "F".repeat(size));
-        prop_assert_eq!(job_etag(&tag),size == 64);
+        prop_assert_eq!(valid_digest_etag(&tag),size == 64);
         prop_assert!(!uuid_v4(&suffix) || suffix.len()==36);
     }
 }
