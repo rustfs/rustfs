@@ -558,14 +558,10 @@ impl Recorder {
         // An ordinary object directory is cheaper to reopen. Only a reader
         // which can actually resume or a closed directory can be checkpointed.
         let sealed = work.names.ready();
-        let aggregate = if work.compacted && !work.gap {
-            work.names.through().map(|through| Aggregate {
-                through: through.to_owned(),
-                value: work.compacted_total.clone(),
-            })
-        } else {
-            None
-        };
+        let aggregate = work.counted_through().map(|through| Aggregate {
+            through: through.to_owned(),
+            value: work.compacted_total.clone(),
+        });
         let snapshot = if self.valid_names
             && self.physical.as_ref().is_some_and(|source| source.endpoint == self.endpoint)
             && (sealed || self.anchor.is_some())
