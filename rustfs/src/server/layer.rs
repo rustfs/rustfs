@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::health::HealthResponseParts;
+use super::http::ListenerRoute;
 use super::runtime_sources;
 use crate::admin::console::is_console_path;
 use crate::app::object_traffic_health::ObjectTrafficHealth;
@@ -339,6 +340,52 @@ impl ListenerBoundaryLayer {
         }
     }
 
+    fn metric_route<B>(&self, request: &HttpRequest<B>, permitted: bool, v5: bool) -> &'static ListenerRoute {
+        static WRONG_LISTENER: ListenerRoute = ListenerRoute::new("wrong_listener");
+        static V5: ListenerRoute = ListenerRoute::new("admin_v5");
+        static LEGACY: ListenerRoute = ListenerRoute::new("admin_legacy");
+        static LIVE: ListenerRoute = ListenerRoute::new("live");
+        static READY: ListenerRoute = ListenerRoute::new("ready");
+        static CONSOLE: ListenerRoute = ListenerRoute::new("console");
+        static DATA: ListenerRoute = ListenerRoute::new("data");
+
+        if !permitted {
+            return &WRONG_LISTENER;
+        }
+        if v5 {
+            return &V5;
+        }
+        let path = request.uri().path();
+        if has_path_prefix(path, ADMIN_PREFIX)
+            || has_path_prefix(path, MINIO_ADMIN_PREFIX)
+            || (request.method() == Method::GET && matches!(path, PROFILE_CPU_PATH | PROFILE_MEMORY_PATH))
+        {
+            return &LEGACY;
+        }
+        if self.role == ListenerRole::Management {
+            if let Some(probe) = management_probe(path) {
+                if matches!(*request.method(), Method::GET | Method::HEAD)
+                    && is_health_bucket_request(request.method(), request.uri(), request.headers())
+                {
+                    return &WRONG_LISTENER;
+                }
+                return match probe {
+                    ManagementProbe::Live | ManagementProbe::Legacy(HealthProbe::Liveness) => &LIVE,
+                    ManagementProbe::Ready | ManagementProbe::Legacy(_) => &READY,
+                    ManagementProbe::DataOnly => &WRONG_LISTENER,
+                };
+            }
+            return &CONSOLE;
+        }
+        match resolve_public_health_probe(request.method(), path) {
+            Some(probe) if !is_health_bucket_request(request.method(), request.uri(), request.headers()) => match probe {
+                HealthProbe::Liveness => &LIVE,
+                _ => &READY,
+            },
+            _ => &DATA,
+        }
+    }
+
     fn permits<B>(&self, request: &HttpRequest<B>) -> bool {
         let path = request.uri().path();
         let v5 = crate::admin::route_table::is_admin_v5_path(path);
@@ -408,6 +455,31 @@ pub(crate) struct ListenerBoundaryService<S> {
 
 type BoundaryBody = tower_http::body::UnsyncBoxBody<Bytes, tower::BoxError>;
 
+pin_project! {
+    pub(crate) struct ListenerBoundaryFuture<F> {
+        #[pin]
+        inner: F,
+        role: ListenerRole,
+        route: &'static ListenerRoute,
+        start: Instant,
+    }
+}
+
+impl<F, E> Future for ListenerBoundaryFuture<F>
+where
+    F: Future<Output = Result<Response<BoundaryBody>, E>>,
+{
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let result = std::task::ready!(this.inner.poll(cx));
+        this.route
+            .observe(*this.role, result.as_ref().ok().map(Response::status), this.start.elapsed());
+        Poll::Ready(result)
+    }
+}
+
 fn boundary_body(bytes: Bytes) -> BoundaryBody {
     use http_body_util::{BodyExt as _, Full};
     BoundaryBody::new(Full::new(bytes).map_err(|never| -> tower::BoxError { match never {} }))
@@ -420,7 +492,7 @@ where
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = Either<S::Future, BoxFuture<'static, Result<Self::Response, S::Error>>>;
+    type Future = ListenerBoundaryFuture<Either<S::Future, BoxFuture<'static, Result<Self::Response, S::Error>>>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -430,10 +502,19 @@ where
         let v5 = crate::admin::route_table::is_admin_v5_path(request.uri().path());
         let head = request.method() == Method::HEAD;
         let permitted = self.boundary.permits(&request);
+        let route = self.boundary.metric_route(&request, permitted, v5);
+        let role = self.boundary.role;
+        let start = Instant::now();
+        let observe = |inner: Either<S::Future, BoxFuture<'static, Result<Self::Response, S::Error>>>| ListenerBoundaryFuture {
+            inner,
+            role,
+            route,
+            start,
+        };
         let token = request.headers().contains_key("x-auth-token") || request.headers().contains_key("x-storage-token");
         if !permitted || (v5 && token) {
             let http1 = request.version() < http::Version::HTTP_2;
-            return Either::Right(Box::pin(async move {
+            return observe(Either::Right(Box::pin(async move {
                 let mut response = Response::new(BoundaryBody::default());
                 *response.status_mut() = StatusCode::NOT_FOUND;
                 if v5 {
@@ -450,13 +531,13 @@ where
                         .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
                 }
                 Ok(response)
-            }));
+            })));
         }
         let future = self.inner.call(request);
         if !v5 {
-            return Either::Left(future);
+            return observe(Either::Left(future));
         }
-        Either::Right(Box::pin(async move {
+        observe(Either::Right(Box::pin(async move {
             let mut response = future.await?;
             let status = response.status();
             if !status.is_success()
@@ -468,7 +549,7 @@ where
                 crate::admin::handlers::admin_v5::write_error(&mut response, status, head, boundary_body);
             }
             Ok(response)
-        }))
+        })))
     }
 }
 
@@ -2662,6 +2743,38 @@ pub(in crate::server) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temp_env::{async_with_vars, with_var};
     use tracing_subscriber::{Registry, fmt::MakeWriter, layer::SubscriberExt};
+
+    #[test]
+    #[serial]
+    fn listener_metrics_distinguish_health_admin_and_data_routes() {
+        let data = ListenerBoundaryLayer::new(ListenerRole::Data, Some(false), false);
+        let compat = ListenerBoundaryLayer::new(ListenerRole::Data, Some(true), false);
+        let admin = ListenerBoundaryLayer::new(ListenerRole::Management, Some(false), false);
+        let ui = ListenerBoundaryLayer::new(ListenerRole::Management, Some(false), true);
+        for (layer, path, expected) in [
+            (data, "/health", "live"),
+            (admin, "/health/ready", "ready"),
+            (data, "/bucket/object?value=private", "data"),
+            (data, "/rustfs/admin/v3/info", "wrong_listener"),
+            (compat, "/rustfs/admin/v3/info", "admin_legacy"),
+            (compat, "/rustfs/admin/v5/apiCapabilities", "wrong_listener"),
+            (admin, "/rustfs/admin/media/v5/report", "admin_v5"),
+            (admin, "/minio/admin/v3/info", "admin_legacy"),
+            (admin, "/bucket/object", "wrong_listener"),
+            (ui, "/rustfs/console/index.html", "console"),
+        ] {
+            let request = Request::builder().uri(path).body(()).unwrap();
+            let v5 = crate::admin::route_table::is_admin_v5_path(request.uri().path());
+            assert_eq!(layer.metric_route(&request, layer.permits(&request), v5).label(), expected, "{path}");
+        }
+        let signed = Request::builder()
+            .uri("/health/ready")
+            .header("authorization", "AWS4-HMAC-SHA256 example")
+            .body(())
+            .unwrap();
+        assert_eq!(data.metric_route(&signed, true, false).label(), "data");
+        assert_eq!(admin.metric_route(&signed, true, false).label(), "wrong_listener");
+    }
 
     #[test]
     fn listener_boundary_keeps_admin_and_s3_roles_independent_of_hosts() {

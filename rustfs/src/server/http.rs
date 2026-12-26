@@ -363,6 +363,54 @@ struct HttpStatusClassMetrics {
     response_body_size: metrics::Histogram,
 }
 
+impl ListenerRole {
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::Data => "s3",
+            Self::Management => "management",
+        }
+    }
+}
+
+/// One bounded set of handles per listener and route, never per URL or connection.
+pub(super) struct ListenerRoute {
+    name: &'static str,
+    handles: [std::sync::OnceLock<ListenerRouteMetrics>; 2],
+}
+
+struct ListenerRouteMetrics {
+    responses: [metrics::Counter; HTTP_STATUS_CLASS_LABELS.len()],
+    duration: metrics::Histogram,
+}
+
+impl ListenerRoute {
+    #[cfg(test)]
+    pub(super) fn label(&self) -> &'static str {
+        self.name
+    }
+
+    pub(super) const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            handles: [const { std::sync::OnceLock::new() }; 2],
+        }
+    }
+
+    pub(super) fn observe(&self, role: ListenerRole, status: Option<http::StatusCode>, elapsed: Duration) {
+        let handles = self.handles[role as usize].get_or_init(|| {
+            let listener = role.metric_label();
+            ListenerRouteMetrics {
+                responses: HTTP_STATUS_CLASS_LABELS.map(|class| {
+                    counter!("rustfs_listener_requests_total", "listener" => listener, "route" => self.name, LABEL_HTTP_STATUS_CLASS => class)
+                }),
+                duration: histogram!("rustfs_listener_request_duration_seconds", "listener" => listener, "route" => self.name),
+            }
+        });
+        handles.responses[status.map_or(HTTP_STATUS_UNKNOWN_INDEX, status_class_index)].increment(1);
+        handles.duration.record(elapsed.as_secs_f64());
+    }
+}
+
 impl HttpStatusClassMetrics {
     fn new(status_class: &'static str) -> Self {
         Self {
@@ -728,7 +776,8 @@ fn record_response_body_stream_duration(stream_duration: Duration) {
     RESP_BODY_STREAM_DURATION_HISTOGRAM.record(stream_duration.as_secs_f64());
 }
 
-fn log_tls_handshake_failure(peer_addr: &str, kind: TlsHandshakeFailureKind, err: &dyn std::fmt::Display) {
+fn record_tls_handshake_failure(role: ListenerRole, peer_addr: &str, kind: TlsHandshakeFailureKind, err: &dyn std::fmt::Display) {
+    counter!("rustfs_tls_handshake_failures", "failure_type" => kind.as_str(), "listener" => role.metric_label()).increment(1);
     match kind {
         TlsHandshakeFailureKind::UnexpectedEof => {
             debug!(
@@ -3884,16 +3933,14 @@ fn process_connection(
                     Err(TlsAcceptFailure::Timeout) => {
                         let kind = TlsHandshakeFailureKind::Timeout;
                         let err = format!("TLS handshake did not complete within {}s", tls_handshake_timeout.as_secs());
-                        log_tls_handshake_failure(&peer_addr, kind, &err);
-                        counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
+                        record_tls_handshake_failure(listener_settings.role, &peer_addr, kind, &err);
 
                         return;
                     }
                     Err(TlsAcceptFailure::Handshake(err)) => {
                         let err_str = err.to_string();
                         let kind = TlsHandshakeFailureKind::classify(&err_str);
-                        log_tls_handshake_failure(&peer_addr, kind, &err);
-                        counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
+                        record_tls_handshake_failure(listener_settings.role, &peer_addr, kind, &err);
                         trace!(
                             peer_addr = %peer_addr,
                             error_type = %std::any::type_name_of_val(&err),
@@ -9869,6 +9916,42 @@ mod tests {
         assert!(s3_config.sig_v4_allowed_services.iter().any(|service| service == "s3"));
         assert!(s3_config.sig_v4_allowed_services.iter().any(|service| service == "sts"));
         assert!(s3_config.sig_v4_allowed_services.iter().any(|service| service == "s3tables"));
+    }
+
+    #[test]
+    fn listener_metrics_keep_roles_and_response_classes_separate() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let route = ListenerRoute::new("ready");
+        with_local_recorder(&recorder, || {
+            route.observe(ListenerRole::Management, Some(StatusCode::SERVICE_UNAVAILABLE), Duration::from_millis(5));
+            route.observe(ListenerRole::Data, Some(StatusCode::OK), Duration::from_millis(2));
+            record_tls_handshake_failure(ListenerRole::Management, "local", TlsHandshakeFailureKind::Timeout, &"timeout");
+        });
+        let rows = snapshotter.snapshot().into_vec();
+        for (listener, status, seconds) in [("s3", "2xx", 0.002), ("management", "5xx", 0.005)] {
+            assert_metric_counter(
+                &rows,
+                "rustfs_listener_requests_total",
+                &[("listener", listener), ("route", "ready"), ("status_class", status)],
+                1,
+            );
+            assert_metric_histogram(
+                &rows,
+                "rustfs_listener_request_duration_seconds",
+                &[("listener", listener), ("route", "ready")],
+                &[seconds],
+            );
+        }
+        assert_metric_counter(
+            &rows,
+            "rustfs_tls_handshake_failures",
+            &[
+                ("listener", "management"),
+                ("failure_type", TlsHandshakeFailureKind::Timeout.as_str()),
+            ],
+            1,
+        );
     }
 
     #[test]
