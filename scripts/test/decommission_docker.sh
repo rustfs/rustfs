@@ -67,7 +67,7 @@ wait_healthy() {
     while (( elapsed < HEALTH_TIMEOUT_SECONDS )); do
         local status
         status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${container_id}")"
-        if [[ "${status}" == "healthy" || "${status}" == "running" ]]; then
+        if [[ "${status}" == "healthy" ]]; then
             echo "container is ${status}"
             return
         fi

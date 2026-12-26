@@ -19,6 +19,17 @@ services:
       - "no-new-privileges:true"
     image: rustfs/rustfs:latest
     container_name: rustfs-server
+    # An explicit TLS path requires certificates. Keep an empty development mount on HTTP.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -z "$${RUSTFS_TLS_PATH:-}" ]; then
+          files=$$(ls -A /opt/tls)
+          if [ -n "$$files" ]; then export RUSTFS_TLS_PATH=/opt/tls; fi
+        fi
+        exec /etc/rustfs/entrypoint.sh "$$@"
+      - --
     build:
       context: .
       dockerfile: Dockerfile.source
@@ -33,21 +44,24 @@ services:
       - RUSTFS_VOLUMES=/data/rustfs{0..3} # Define 4 storage volumes
       - RUSTFS_ADDRESS=0.0.0.0:9000
       - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
-      - RUSTFS_CONSOLE_ENABLE=true
+      - RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE:-true}
+      - RUSTFS_TLS_PATH
+      - RUSTFS_HEALTHCHECK_HOST
+      - RUSTFS_HEALTHCHECK_CA
       - RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS=*
       # SECURITY: these defaults are public and well-known.
       # Override via env vars before exposing the listener beyond localhost.
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfsadmin}
       - RUSTFS_OBS_LOGGER_LEVEL=info
-      - RUSTFS_TLS_PATH=/opt/tls
       - RUSTFS_OBS_ENDPOINT=http://otel-collector:4318
       - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES:-rustfs.cluster.id=rustfs-dev}
     volumes:
       - ./deploy/data/pro:/data
       - ./deploy/logs:/app/logs
-      # TLS configuration directory.
-      # Place at least:
+      # A populated mount enables TLS. Set RUSTFS_HEALTHCHECK_HOST to a server
+      # SAN and RUSTFS_HEALTHCHECK_CA to override the mounted ca.crt.
+      # Mount the following files:
       # - /opt/tls/ca.crt
       # - /opt/tls/rustfs_cert.pem
       # - /opt/tls/rustfs_key.pem
@@ -58,34 +72,34 @@ services:
     networks:
       - rustfs-network
     restart: unless-stopped
-    healthcheck:
-      # Default behavior:
-      # - HTTP when RUSTFS_TLS_PATH is unset
-      # - HTTPS when RUSTFS_TLS_PATH is set
-      # - loopback TLS uses `-k` unless strict host+CA values are provided
-      #
-      # Strict TLS example:
-      # - set RUSTFS_HEALTHCHECK_HOST to a SAN-covered hostname
-      # - optionally set RUSTFS_HEALTHCHECK_CA (defaults to /opt/tls/ca.crt when present)
+    healthcheck: &rustfs-readiness
       test:
-        [
-          "CMD",
-          "sh", "-ec",
-          "host=\"$${RUSTFS_HEALTHCHECK_HOST:-127.0.0.1}\"; scheme=\"http\"; set -- -fsS; \
-          if [ -n \"$${RUSTFS_TLS_PATH:-}\" ]; then \
-            scheme=\"https\"; \
-            ca_path=\"$${RUSTFS_HEALTHCHECK_CA:-}\"; \
-            if [ -z \"$${ca_path}\" ] && [ -f /opt/tls/ca.crt ]; then ca_path=/opt/tls/ca.crt; fi; \
-            case \"$${host}\" in 127.0.0.1|localhost) strict_host=false ;; *) strict_host=true ;; esac; \
-            if [ \"$${strict_host}\" = true ] && [ -n \"$${ca_path}\" ]; then \
-              set -- \"$${@}\" --cacert \"$${ca_path}\" --resolve \"$${host}:9000:127.0.0.1\" --resolve \"$${host}:9001:127.0.0.1\"; \
-            else \
-              set -- \"$${@}\" -k; \
-            fi; \
-          fi; \
-          curl \"$${@}\" \"$${scheme}://$${host}:9000/health\" && \
-          curl \"$${@}\" \"$${scheme}://$${host}:9001/rustfs/console/health\""
-        ]
+        - CMD
+        - sh
+        - -ec
+        - |
+          host=$${RUSTFS_HEALTHCHECK_HOST:-127.0.0.1}
+          tls=$${RUSTFS_TLS_PATH:-}
+          if [ -z "$$tls" ] && [ -d /opt/tls ]; then
+            files=$$(ls -A /opt/tls)
+            if [ -n "$$files" ]; then tls=/opt/tls; fi
+          fi
+          scheme=http
+          set --
+          if [ -n "$$tls" ]; then
+            scheme=https
+            ca=$${RUSTFS_HEALTHCHECK_CA:-$$tls/ca.crt}
+            if [ -n "$${RUSTFS_HEALTHCHECK_CA:-}" ] || [ -f "$$ca" ]; then set -- --cacert "$$ca"; fi
+          fi
+          reply=$$(curl --disable --noproxy '*' -sS --connect-timeout 3 --max-time 5 \
+            -H 'Cache-Control: no-cache, no-store' -w '\n%{http_code}\n%{header_json}' \
+            "$$@" --connect-to "::127.0.0.1:9000" "$$scheme://$$host:9000/health/ready")
+          printf '%s\n' "$$reply" | jq -se '
+            length == 3 and .[1] == 200 and .[0].status == "ok" and .[0].ready == true and
+            (.[2]["content-type"][0] | split(";")[0] | ascii_downcase) == "application/json" and
+            (.[2].age // ["0"]) == ["0"] and
+            (.[2].date[0] | strptime("%a, %d %b %Y %H:%M:%S GMT") | mktime | now - . | fabs) <= 10
+          ' >/dev/null
       interval: 30s
       timeout: 10s
       retries: 3
@@ -113,7 +127,10 @@ services:
       - RUSTFS_VOLUMES=/data/rustfs{0..3}
       - RUSTFS_ADDRESS=0.0.0.0:9000
       - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
-      - RUSTFS_CONSOLE_ENABLE=true
+      - RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE:-true}
+      - RUSTFS_TLS_PATH
+      - RUSTFS_HEALTHCHECK_HOST
+      - RUSTFS_HEALTHCHECK_CA
       - RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS=*
       - RUSTFS_ACCESS_KEY=devadmin
       - RUSTFS_SECRET_KEY=devadmin
@@ -126,30 +143,7 @@ services:
     networks:
       - rustfs-network
     restart: unless-stopped
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "sh", "-ec",
-          "host=\"$${RUSTFS_HEALTHCHECK_HOST:-127.0.0.1}\"; scheme=\"http\"; set -- -fsS; \
-          if [ -n \"$${RUSTFS_TLS_PATH:-}\" ]; then \
-            scheme=\"https\"; \
-            ca_path=\"$${RUSTFS_HEALTHCHECK_CA:-}\"; \
-            if [ -z \"$${ca_path}\" ] && [ -f /opt/tls/ca.crt ]; then ca_path=/opt/tls/ca.crt; fi; \
-            case \"$${host}\" in 127.0.0.1|localhost) strict_host=false ;; *) strict_host=true ;; esac; \
-            if [ \"$${strict_host}\" = true ] && [ -n \"$${ca_path}\" ]; then \
-              set -- \"$${@}\" --cacert \"$${ca_path}\" --resolve \"$${host}:9000:127.0.0.1\" --resolve \"$${host}:9001:127.0.0.1\"; \
-            else \
-              set -- \"$${@}\" -k; \
-            fi; \
-          fi; \
-          curl \"$${@}\" \"$${scheme}://$${host}:9000/health\" && \
-          curl \"$${@}\" \"$${scheme}://$${host}:9001/rustfs/console/health\""
-        ]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
+    healthcheck: *rustfs-readiness
     profiles:
       - dev
 
@@ -315,7 +309,8 @@ services:
     profiles:
       - proxy
     depends_on:
-      - rustfs
+      rustfs:
+        condition: service_healthy
 
 networks:
   rustfs-network:

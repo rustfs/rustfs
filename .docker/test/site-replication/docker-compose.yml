@@ -43,10 +43,23 @@ services:
     networks:
       - rustfs-site-replication
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
+    healthcheck: &site-readiness
+      test:
+        - CMD
+        - sh
+        - -ec
+        - |
+          reply=$$(curl --disable --noproxy '*' -sS --connect-timeout 3 --max-time 5 \
+            -H 'Cache-Control: no-cache, no-store' -w '\n%{http_code}\n%{header_json}' \
+            http://127.0.0.1:9000/health/ready)
+          printf '%s\n' "$$reply" | jq -se '
+            length == 3 and .[1] == 200 and .[0].status == "ok" and .[0].ready == true and
+            (.[2]["content-type"][0] | split(";")[0] | ascii_downcase) == "application/json" and
+            (.[2].age // ["0"]) == ["0"] and
+            (.[2].date[0] | strptime("%a, %d %b %Y %H:%M:%S GMT") | mktime | now - . | fabs) <= 10
+          ' >/dev/null
       interval: 10s
-      timeout: 5s
+      timeout: 10s
       retries: 30
       start_period: 20s
     depends_on:
@@ -83,12 +96,7 @@ services:
     networks:
       - rustfs-site-replication
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
-      interval: 10s
-      timeout: 5s
-      retries: 30
-      start_period: 20s
+    healthcheck: *site-readiness
     depends_on:
       site-replication-volume-permission-helper:
         condition: service_completed_successfully
@@ -123,12 +131,7 @@ services:
     networks:
       - rustfs-site-replication
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
-      interval: 10s
-      timeout: 5s
-      retries: 30
-      start_period: 20s
+    healthcheck: *site-readiness
     depends_on:
       site-replication-volume-permission-helper:
         condition: service_completed_successfully

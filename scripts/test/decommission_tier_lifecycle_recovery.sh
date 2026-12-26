@@ -200,7 +200,7 @@ wait_container_ready() {
     while (( elapsed < WAIT_TIMEOUT_SECONDS )); do
         local status
         status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container_id")"
-        if [[ "$status" == "healthy" || "$status" == "running" ]]; then
+        if [[ "$status" == "healthy" || ( "$service" == "$TIER_SERVICE_NAME" && "$status" == "running" ) ]]; then
             echo "$service is $status"
             return
         fi
