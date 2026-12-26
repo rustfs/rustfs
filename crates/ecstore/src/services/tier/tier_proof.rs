@@ -21,6 +21,7 @@ use std::{
 use futures::FutureExt;
 use http::StatusCode;
 use rustfs_s3_client::admin_handler_utils::AdminError;
+use rustfs_utils::http::metadata_compat;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep_until};
 use tracing::warn;
@@ -41,6 +42,8 @@ use crate::{
 };
 
 const CONTROL_PREFIX: &str = "tier/controls/";
+const CONTROL_PAGE_SIZE: i32 = 128;
+const CONFIG_REVISION: &str = "tier-proof-config-revision";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CONTROL_RETENTION_NANOS: i64 = 20 * 60 * 1_000_000_000;
 const EVENT_TIER_PROOF_STATUS_RETENTION: &str = "tier_proof_status_retention";
@@ -153,6 +156,10 @@ impl TierProofStatus {
 #[serde(deny_unknown_fields)]
 pub(super) struct ProofControl {
     intent: TierMutationIntent,
+    // Stored atomically in object metadata. Existing nodes strictly decode
+    // this JSON and may drop the metadata when they update a control.
+    #[serde(skip)]
+    pub(super) config_revision: Option<[u8; 32]>,
     pub(super) state: ProofState,
     seq: u64,
     idle_ms: u64,
@@ -161,10 +168,36 @@ pub(super) struct ProofControl {
     cleanup_confirmed_at_unix_nanos: Option<i64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CleanupTarget<'a> {
+    pub tier: &'a str,
+    pub etag: &'a str,
+    pub revision: [u8; 32],
+    pub backend: [u8; 32],
+}
+
+fn config_revision(metadata: &HashMap<String, String>) -> Option<[u8; 32]> {
+    let encoded = metadata_compat::get_consistent_str(metadata, CONFIG_REVISION)?;
+    if encoded.len() != 64
+        || ![
+            metadata_compat::RUSTFS_INTERNAL_PREFIX,
+            metadata_compat::MINIO_INTERNAL_PREFIX,
+        ]
+        .into_iter()
+        .all(|prefix| metadata.keys().any(|key| key.strip_prefix(prefix) == Some(CONFIG_REVISION)))
+    {
+        return None;
+    }
+    let mut revision = [0; 32];
+    faster_hex::hex_decode(encoded.as_bytes(), &mut revision).ok()?;
+    Some(revision)
+}
+
 impl ProofControl {
     pub(super) fn new(intent: &TierMutationIntent) -> Self {
         Self {
             intent: intent.clone(),
+            config_revision: None,
             state: ProofState::Scanning,
             seq: 0,
             idle_ms: 0,
@@ -181,12 +214,59 @@ impl ProofControl {
         self.intent.affected_targets.iter().any(|target| target.tier_name == tier)
     }
 
-    pub(super) fn failed_target(&self, tier: &str) -> Option<(&str, [u8; 32])> {
+    pub(super) fn failed_target<'a>(&'a self, tier: &'a str) -> Option<CleanupTarget<'a>> {
         if !matches!(self.status_state(), ProofState::Aborted | ProofState::TimedOut) {
             return None;
         }
         let target = self.intent.affected_targets.iter().find(|target| target.tier_name == tier)?;
-        Some((self.intent.old_config_etag.as_deref()?, target.old_backend_identity?))
+        Some(CleanupTarget {
+            tier,
+            etag: self.intent.old_config_etag.as_deref()?,
+            revision: self.config_revision?,
+            backend: target.old_backend_identity?,
+        })
+    }
+
+    /// Only a complete, unambiguous page can identify a retry. UUID ordering
+    /// is not a chronology, and a partial page cannot establish uniqueness.
+    pub(super) async fn find_cleanup<S>(api: Arc<S>, target: CleanupTarget<'_>) -> Option<TierProofStatus>
+    where
+        S: EcstoreObjectIO + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
+    {
+        let list = api
+            .clone()
+            .list_objects_v2(RUSTFS_META_BUCKET, CONTROL_PREFIX, None, None, CONTROL_PAGE_SIZE, false, None, false)
+            .await
+            .ok()?;
+        if list.is_truncated
+            || list.next_continuation_token.is_some()
+            || !list.prefixes.is_empty()
+            || list.objects.len() > CONTROL_PAGE_SIZE as usize
+        {
+            return None;
+        }
+        let mut selected = None;
+        for object in list.objects {
+            let id = Uuid::parse_str(object.name.strip_prefix(CONTROL_PREFIX)?.strip_suffix(".json")?).ok()?;
+            if object.name != Self::path(id) {
+                return None;
+            }
+            let (record, _) = Self::read(api.clone(), id).await.ok()??;
+            if !record.has_tier(target.tier) {
+                continue;
+            }
+            let state = record.status_state();
+            if state.active() {
+                return None;
+            }
+            if matches!(state, ProofState::Aborted | ProofState::TimedOut) && record.failed_target(target.tier)? == target {
+                if selected.is_some() {
+                    return None;
+                }
+                selected = Some(record.status(target.tier));
+            }
+        }
+        selected
     }
 
     pub(super) fn status_state(&self) -> ProofState {
@@ -236,7 +316,8 @@ impl ProofControl {
                 Err(Error::ConfigNotFound) => return Ok(None),
                 Err(error) => return Err(error),
             };
-        let record: Self = serde_json::from_slice(&data).map_err(|err| Error::other(err.to_string()))?;
+        let mut record: Self = serde_json::from_slice(&data).map_err(|err| Error::other(err.to_string()))?;
+        record.config_revision = config_revision(&info.user_defined);
         record.intent.validate().map_err(|err| Error::other(err.to_string()))?;
         if record.intent.mutation_id != id
             || record.finished_at.is_some() == record.state.active()
@@ -269,12 +350,17 @@ impl ProofControl {
                 ..Default::default()
             }
         };
+        let mut user_defined = HashMap::new();
+        if let Some(revision) = self.config_revision {
+            metadata_compat::insert_str(&mut user_defined, CONFIG_REVISION, faster_hex::hex_string(&revision));
+        }
         save_config_with_opts_quiet(
             api,
             &Self::path(self.intent.mutation_id),
             serde_json::to_vec(self).map_err(|err| Error::other(err.to_string()))?,
             &ObjectOptions {
                 max_parity: true,
+                user_defined,
                 write_completion: WriteCompletion::TailDrained,
                 http_preconditions: Some(http_preconditions),
                 ..Default::default()
@@ -480,10 +566,9 @@ where
         + EcstoreObjectOperations
         + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
 {
-    const PAGE_SIZE: i32 = 128;
     let list = api
         .clone()
-        .list_objects_v2(RUSTFS_META_BUCKET, CONTROL_PREFIX, marker, None, PAGE_SIZE, false, None, false)
+        .list_objects_v2(RUSTFS_META_BUCKET, CONTROL_PREFIX, marker, None, CONTROL_PAGE_SIZE, false, None, false)
         .await?;
     for object in list.objects {
         let Some(id) = object
@@ -546,6 +631,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn tier_cleanup_requires_both_valid_config_revision_aliases(
+            encoded in proptest::prop_oneof!["[0-9a-f]{64}", "[0-9a-f]{63,65}", ".{0,96}"]
+        ) {
+            let mut metadata = HashMap::new();
+            metadata_compat::insert_str(&mut metadata, CONFIG_REVISION, encoded.clone());
+            let expected = encoded.len() == 64 && encoded.bytes().all(|b| b.is_ascii_hexdigit());
+            proptest::prop_assert_eq!(config_revision(&metadata).is_some(), expected);
+            let canonical = metadata_compat::internal_key_rustfs(CONFIG_REVISION);
+            metadata.remove(&canonical);
+            proptest::prop_assert!(config_revision(&metadata).is_none());
+            metadata.insert(canonical, if encoded == "0".repeat(64) { "1".repeat(64) } else { "0".repeat(64) });
+            proptest::prop_assert!(config_revision(&metadata).is_none());
+        }
+    }
 
     fn progress() -> TierProofProgress {
         TierProofProgress {
