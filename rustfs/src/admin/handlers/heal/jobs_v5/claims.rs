@@ -166,6 +166,14 @@ impl Claim {
         }
     }
 
+    pub(super) fn confirm_cancellation(&mut self, state: State) -> S3Result<()> {
+        if !self.key.cancel || state != State::Cancelled {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        self.state = Disposition::Accepted;
+        Ok(())
+    }
+
     fn validate(&self, key: Key) -> S3Result<()> {
         if self.version != 1
             || self.key != key
@@ -298,6 +306,21 @@ mod tests {
         assert!(!view.to_string().contains(&existing.to_string()));
         assert!(view.get("requestId").is_none());
         assert!(view.get("clientToken").is_none());
+    }
+
+    #[test]
+    fn cancellation_replay_requires_the_original_job_to_have_stopped_by_cancellation() {
+        let key = Key::derive(Uuid::new_v4(), CANCEL, [1; 32], Uuid::new_v4());
+        let mut claim = Claim::new(key, [1; 32], [2; 32], None);
+        for state in [State::Succeeded, State::Failed, State::Partial, State::Running] {
+            let error = claim.confirm_cancellation(state).expect_err("cancellation did not win");
+            assert_eq!(error.code().as_str(), "PreconditionFailed");
+            assert!(claim.state == Disposition::Pending);
+        }
+        claim
+            .confirm_cancellation(State::Cancelled)
+            .expect("authoritative cancellation");
+        assert!(claim.state == Disposition::Accepted);
     }
 
     #[test]

@@ -343,7 +343,7 @@ impl Operation for CancelHealJobV5Handler {
             }
             let job = Job::read(&access.store, id).await?;
             job.verify(&body.etag)?;
-            let state = State::from_report(&access.status(&job, false).await?)?;
+            let mut state = State::from_report(&access.status(&job, false).await?)?;
             if !matches!(state, State::Running | State::Cancelled) {
                 return Err(s3_error!(PreconditionFailed));
             }
@@ -362,13 +362,12 @@ impl Operation for CancelHealJobV5Handler {
                 let id = Uuid::new_v4().to_string();
                 let command = Envelope::cancel(id.clone(), new_heal_control_metadata(&route)?, job.path(), job.token.to_string())
                     .map_err(|_| unavailable())?;
-                let response =
-                    submit_cluster_heal_channel_command(access.app.clone(), route, command, &id, job.token.to_string()).await?;
-                if !response.success && State::from_report(&access.status(&job, false).await?)? != State::Cancelled {
-                    return Err(s3_error!(PreconditionFailed));
-                }
+                submit_cluster_heal_channel_command(access.app.clone(), route, command, &id, job.token.to_string()).await?;
+                // The legacy coordinator also acknowledges cleanup of an already finished task.
+                // Only the original job's terminal report can confirm that cancellation won.
+                state = State::from_report(&access.status(&job, false).await?)?;
             }
-            claim.state = Disposition::Accepted;
+            claim.confirm_cancellation(state)?;
             claim.save(&access.store, &guard, Some(revision)).await?;
             Ok(())
         })
