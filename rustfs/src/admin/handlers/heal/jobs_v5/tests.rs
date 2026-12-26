@@ -51,6 +51,44 @@ fn heal_forms_preserve_root_bucket_and_literal_prefix_semantics() {
 }
 
 #[test]
+fn heal_selectors_cannot_silently_widen_the_requested_scope() {
+    for raw in [
+        r#"{"pool":null}"#,
+        r#"{"set":null}"#,
+        r#"{"pool":null,"set":null}"#,
+        r#"{"pool":0,"set":null}"#,
+        r#"{"pool":null,"set":0}"#,
+        r#"{"pool":-1,"set":0}"#,
+        r#"{"pool":0,"set":1.0}"#,
+        r#"{"pool":"0","set":0}"#,
+        r#"{"pool":0,"set":0,"p\u006fol":1}"#,
+        r#"{"scanMode":"01"}"#,
+        r#"{"scanMode":"+2"}"#,
+        r#"{"scanMode":null}"#,
+        r#"{"scanMode":1.0}"#,
+    ] {
+        assert!(input(&format!(r#"{{"options":{raw}}}"#)).is_none(), "accepted {raw}");
+    }
+    for (raw, expected) in [
+        (json!(1), HealScanMode::Normal),
+        (json!("1"), HealScanMode::Normal),
+        (json!("normal"), HealScanMode::Normal),
+        (json!("Normal"), HealScanMode::Normal),
+        (json!(2), HealScanMode::Deep),
+        (json!("2"), HealScanMode::Deep),
+        (json!("deep"), HealScanMode::Deep),
+        (json!("Deep"), HealScanMode::Deep),
+    ] {
+        let src = json!({"options":{"pool":0,"set":0,"scanMode":raw}});
+        let options = input(&src.to_string()).expect("canonical selectors").hs;
+        assert_eq!((options.pool, options.set, options.scan_mode), (Some(0), Some(0), expected));
+    }
+    for old in [r#"{"pool":null,"set":null}"#, r#"{"scanMode":"01"}"#] {
+        assert!(serde_json::from_str::<HealOpts>(old).is_ok());
+    }
+}
+
+#[test]
 fn heal_jobs_reject_legacy_controls_bad_selectors_and_unknown_fields() {
     for src in [
         r#"{"prefix":"path"}"#,
@@ -121,6 +159,12 @@ proptest! {
             prop_assert!(!prefix.is_empty() && prefix.len() <= 1024 && !prefix.contains('\0'));
             prop_assert_eq!(valid.obj_prefix,prefix);
         }
+    }
+
+    #[test]
+    fn heal_scan_mode_string_matches_the_contract(mode in ".{0,24}") {
+        let body=json!({"options":{"scanMode":mode}}).to_string();
+        prop_assert_eq!(input(&body).is_some(), matches!(mode.as_str(), "1"|"2"|"normal"|"Normal"|"deep"|"Deep"));
     }
 
     #[test]

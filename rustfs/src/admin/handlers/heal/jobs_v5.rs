@@ -18,7 +18,7 @@ use super::{
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag},
-    bucket_settings_v5::{named_fields, present_value},
+    bucket_settings_v5::present_value,
     operation_claims_v5::credential_digest,
     pagination_v5::{PageScope, invalid_page_token, page_size, parse_query},
     upload_v5::{canonical_id, request_id, request_id_reused},
@@ -79,10 +79,45 @@ struct Create {
     bucket: Option<String>,
     #[serde(default, deserialize_with = "present_value")]
     prefix: Option<String>,
-    #[serde(default, deserialize_with = "named_fields")]
+    #[serde(default, deserialize_with = "heal_options")]
     options: HealOpts,
     #[serde(default)]
     force_start: bool,
+}
+
+// Legacy HealOpts accepts explicit null selectors and arbitrary numeric
+// strings. Do not let a supplied selector silently become a cluster scan.
+fn heal_options<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<HealOpts, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct Options;
+
+    impl<'de> Visitor<'de> for Options {
+        type Value = HealOpts;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("named heal options")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<HealOpts, M::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((name, value)) = map.next_entry::<String, Value>()? {
+                if value.is_null() || fields.contains_key(&name) {
+                    return Err(M::Error::custom("null or duplicate heal option"));
+                }
+                if name == "scanMode"
+                    && let Some(mode) = value.as_str()
+                    && !matches!(mode, "normal" | "Normal" | "deep" | "Deep" | "1" | "2")
+                {
+                    return Err(M::Error::custom("invalid heal scan mode"));
+                }
+                fields.insert(name, value);
+            }
+            HealOpts::deserialize(Value::Object(fields)).map_err(M::Error::custom)
+        }
+    }
+
+    decoder.deserialize_map(Options)
 }
 
 impl Create {
