@@ -411,6 +411,7 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         circular_root: false,
         resume_frontier: None,
         revisit_maintenance: false,
+        maintenance_policies: Default::default(),
         resume_failed_paths: Vec::new(),
         coverage_gap: false,
         raw_enumeration_progress: Vec::new(),
@@ -5250,6 +5251,7 @@ async fn resumed_scan_clears_orphan_failed_object_debt_after_grace_without_24h_d
         None,
         None,
         None,
+        Default::default(),
     )
     .await
     .expect_err("fresh orphan must keep cycle 1 partial") else {
@@ -5319,6 +5321,7 @@ async fn resumed_scan_clears_orphan_failed_object_debt_after_grace_without_24h_d
         None,
         None,
         None,
+        Default::default(),
     )
     .await
     .expect_err("budgeted turn 2a must stop partially with resume frontier") else {
@@ -5355,6 +5358,7 @@ async fn resumed_scan_clears_orphan_failed_object_debt_after_grace_without_24h_d
         None,
         None,
         None,
+        Default::default(),
     )
     .await
     .expect("resumed turn 2b must clear aged orphan debt and certify cleanly");
@@ -5454,6 +5458,7 @@ async fn cross_disk_resumed_scan_clears_orphan_failed_object_debt_across_set_dis
         None,
         None,
         None,
+        Default::default(),
     )
     .await
     .expect_err("fresh orphan on disk 0 must keep cycle 1 partial") else {
@@ -5542,6 +5547,7 @@ async fn cross_disk_resumed_scan_clears_orphan_failed_object_debt_across_set_dis
         None,
         None,
         None,
+        Default::default(),
     )
     .await
     .expect_err("budgeted turn 2a on disk 1 must stop partially with resume frontier") else {
@@ -5577,6 +5583,7 @@ async fn cross_disk_resumed_scan_clears_orphan_failed_object_debt_across_set_dis
         None,
         None,
         None,
+        Default::default(),
     )
     .await
     .expect("resumed disk 1 turn 2b must clear Disk 0's cross-disk failed_objects key and certify");

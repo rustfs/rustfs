@@ -303,6 +303,29 @@ impl ScannerReplicationConfig {
                 .is_some_and(|config| EcstoreReplicationConfigurationExt::has_active_rules(config, prefix, recursive))
     }
 
+    pub(crate) fn maintenance_policy(&self) -> crate::data_usage_define::MaintenancePolicy {
+        use crate::data_usage_define::MaintenancePolicy;
+        let Some(config) = self.0.config.as_ref().filter(|_| self.has_active_rules("", true)) else {
+            return MaintenancePolicy::Inactive;
+        };
+        let arns = EcstoreReplicationConfigurationExt::configured_target_arns(config);
+        let mut policy = config.clone();
+        policy.rules.retain(|rule| rule.status != "Disabled");
+        let Ok(xml) = rustfs_gateway_types::persistence::serialize_replication(&policy) else {
+            return MaintenancePolicy::Unavailable;
+        };
+        let mut targets = self
+            .0
+            .remotes
+            .iter()
+            .flat_map(|remotes| &remotes.targets)
+            .filter(|target| arns.contains(&target.arn))
+            .map(|target| (target.arn.as_str(), target.reset_id.as_str(), target.reset_before_date))
+            .collect::<Vec<_>>();
+        targets.sort_unstable();
+        MaintenancePolicy::read(false, Some(rmp_serde::to_vec(&(xml, targets))))
+    }
+
     pub(crate) fn has_site_replication_targets(&self) -> bool {
         self.0
             .remotes
@@ -702,6 +725,51 @@ impl ScannerStorage for EcstoreStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_replication_policy_tracks_resync_configuration_not_target_health() {
+        use crate::data_usage_define::MaintenancePolicy;
+        use rustfs_ecstore::api::bucket::target::BucketTarget;
+        use rustfs_gateway_types::persistence::{
+            PersistedReplicationConfiguration, PersistedReplicationDestination, PersistedReplicationRule,
+        };
+
+        let arn = "arn:rustfs:replication:us-east-1:test:replica";
+        let config = PersistedReplicationConfiguration {
+            role: arn.to_string(),
+            rules: vec![PersistedReplicationRule {
+                status: "Enabled".into(),
+                destination: PersistedReplicationDestination {
+                    bucket: arn.into(),
+                    ..Default::default()
+                },
+                delete_marker_replication: None,
+                delete_replication: None,
+                existing_object_replication: None,
+                filter: None,
+                id: Some("test".into()),
+                prefix: None,
+                priority: Some(1),
+                source_selection_criteria: None,
+            }],
+        };
+        let mut target = BucketTarget {
+            arn: arn.into(),
+            reset_id: "resync".into(),
+            ..Default::default()
+        };
+        let policy = |target| {
+            ScannerReplicationConfig::new(Some(config.clone()), Some(EcstoreBucketTargets { targets: vec![target] }))
+                .maintenance_policy()
+        };
+        let original = policy(target.clone());
+        assert!(matches!(original, MaintenancePolicy::Active(_)));
+        target.online = true;
+        target.last_online = Some(time::OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(policy(target.clone()), original, "target health does not trigger a rewind");
+        target.reset_before_date = Some(time::OffsetDateTime::UNIX_EPOCH);
+        assert_ne!(policy(target), original, "changing the resync cutoff changes the policy");
+    }
 
     #[derive(Debug, Default)]
     struct FakeScannerStorage;

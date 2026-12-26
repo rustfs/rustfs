@@ -193,7 +193,12 @@ async fn durable_maintenance_rewind_does_not_replace_unrelated_directory_work() 
     let [earlier, later] = DirectoryCheckpoint::storage_fixture(&cache.info, 4, [1, 3]).await;
     let [different_manifest, _] = DirectoryCheckpoint::storage_fixture(&cache.info, 5, [1, 3]).await;
     let mut rewound = earlier;
-    rewound.maintenance_revisited = true;
+    rewound
+        .maintenance_revisit
+        .record(crate::data_usage_define::MaintenancePolicies {
+            lifecycle: crate::data_usage_define::MaintenancePolicy::Active(crate::DataUsageScanPlanDigest([10; 32])),
+            ..Default::default()
+        });
     let on_path_and_source = |mut receipt: DirectoryCheckpoint, parent: &str, endpoint: &str| {
         receipt.parent = parent.to_owned();
         receipt.endpoint = endpoint.to_owned();
@@ -213,7 +218,7 @@ async fn durable_maintenance_rewind_does_not_replace_unrelated_directory_work() 
     cache.info.scan_directory_work = vec![rewound.clone(), sibling.clone()];
     assert!(!cache.durable_scan_progress().advanced_from(&before), "cannot discard another replica");
     let mut wrong_listing = different_manifest;
-    wrong_listing.maintenance_revisited = true;
+    wrong_listing.maintenance_revisit = rewound.maintenance_revisit;
     cache.info.scan_directory_work = vec![wrong_listing, peer, sibling];
     assert!(!cache.durable_scan_progress().advanced_from(&before), "cannot change the sealed listing");
 

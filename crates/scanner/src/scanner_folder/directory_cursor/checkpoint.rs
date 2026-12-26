@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime};
 
 use super::{DirectoryScope, DirectoryStamp, DirectoryWork, FolderScanMode, native_io, pages::NamePage};
 use crate::data_usage_define::{
-    DataUsageCacheInfo, DataUsageCacheSource, DataUsageEntry, DataUsageScanIdentity, DataUsageScanProgress,
+    DataUsageCacheInfo, DataUsageCacheSource, DataUsageEntry, DataUsageScanIdentity, DataUsageScanProgress, MaintenanceRevisit,
 };
 use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Deserialize, Serialize};
@@ -135,7 +135,7 @@ pub struct DirectoryCheckpoint {
     #[serde(default)]
     pub(super) measured_at: Option<u64>,
     #[serde(default)]
-    pub(super) maintenance_revisited: bool,
+    pub(super) maintenance_revisit: MaintenanceRevisit,
     /// Versions two and three count (pivot, end] followed by [start, pivot].
     /// Version three records that a second coverage reanchor was used.
     #[serde(default)]
@@ -144,7 +144,7 @@ pub struct DirectoryCheckpoint {
 
 impl Serialize for DirectoryCheckpoint {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.measured_at.is_none() && !self.maintenance_revisited && self.pivot.is_none() {
+        if self.measured_at.is_none() && self.maintenance_revisit.is_empty() && self.pivot.is_none() {
             // Enumeration-only receipts retain the compact version-one bytes
             // so optional diagnostics do not enlarge each name-budget quantum.
             let mut state = serializer.serialize_struct("DirectoryCheckpoint", 13)?;
@@ -165,7 +165,11 @@ impl Serialize for DirectoryCheckpoint {
         }
         // Version-one readers accept named fields and ignore additive
         // fields. Keep the existing coverage checksum unchanged.
-        let additive = [self.measured_at.is_some(), self.maintenance_revisited, self.pivot.is_some()];
+        let additive = [
+            self.measured_at.is_some(),
+            !self.maintenance_revisit.is_empty(),
+            self.pivot.is_some(),
+        ];
         let mut map = serializer.serialize_map(Some(13 + additive.into_iter().filter(|present| *present).count()))?;
         map.serialize_entry("version", &self.version)?;
         map.serialize_entry("parent", &self.parent)?;
@@ -183,8 +187,8 @@ impl Serialize for DirectoryCheckpoint {
         if let Some(measured_at) = self.measured_at {
             map.serialize_entry("measured_at", &measured_at)?;
         }
-        if self.maintenance_revisited {
-            map.serialize_entry("maintenance_revisited", &true)?;
+        if !self.maintenance_revisit.is_empty() {
+            map.serialize_entry("maintenance_revisit", &self.maintenance_revisit)?;
         }
         if let Some(pivot) = &self.pivot {
             map.serialize_entry("pivot", pivot)?;
@@ -200,7 +204,7 @@ pub(crate) struct DirectoryReadProgress {
     pub(crate) parent: String,
     pub(crate) physical: Physical,
     position: (u64, bool),
-    maintenance_manifest: Option<[u8; 32]>,
+    maintenance: Option<([u8; 32], u64)>,
 }
 impl DirectoryReadProgress {
     pub(crate) fn same_source(&self, other: &Self) -> bool {
@@ -210,10 +214,11 @@ impl DirectoryReadProgress {
         self.same_source(older) && self.position >= older.position
     }
     pub(crate) fn restarted_maintenance(&self, previous: &DirectoryProgress) -> bool {
-        !previous.maintenance_revisited
-            && self.parent == previous.parent
+        self.parent == previous.parent
             && self.physical == previous.physical
-            && self.maintenance_manifest == Some(previous.manifest)
+            && self
+                .maintenance
+                .is_some_and(|(manifest, rewinds)| manifest == previous.manifest && rewinds > previous.maintenance_rewinds)
     }
 }
 
@@ -224,7 +229,7 @@ pub(crate) struct DirectoryProgress {
     manifest: [u8; 32],
     through: String,
     pivot: Option<String>,
-    maintenance_revisited: bool,
+    maintenance_rewinds: u64,
 }
 impl DirectoryProgress {
     pub(crate) fn same_source(&self, previous: &Self) -> bool {
@@ -238,7 +243,7 @@ impl DirectoryProgress {
         self.same_source(previous) && (position(self), &self.through) >= (position(previous), &previous.through)
     }
     pub(crate) fn retains_scheduling_position(&self, previous: &Self) -> bool {
-        (!previous.maintenance_revisited || self.maintenance_revisited) && self.extends(previous)
+        self.maintenance_rewinds >= previous.maintenance_rewinds && self.extends(previous)
     }
     pub(crate) fn covers(&self, path: &str) -> bool {
         compacted_child_covers(&self.parent, self.pivot.as_deref(), &self.through, path)
@@ -314,7 +319,7 @@ impl DirectoryCheckpoint {
         fresh.pivot = Some(pivot);
         fresh.aggregate = None;
         fresh.measured_at = None;
-        fresh.maintenance_revisited = false;
+        fresh.maintenance_revisit = MaintenanceRevisit::default();
         fresh.digest = fresh.checksum(manifest)?;
         Some(fresh)
     }
@@ -401,7 +406,8 @@ impl DirectoryCheckpoint {
             parent: self.parent.clone(),
             physical: physical.clone(),
             position: (self.entries_read, self.sealed),
-            maintenance_manifest: (self.sealed && self.maintenance_revisited).then_some(manifest),
+            maintenance: (self.sealed && self.maintenance_revisit.rewinds() > 0)
+                .then_some((manifest, self.maintenance_revisit.rewinds())),
         });
         let compacted = self
             .aggregate
@@ -416,7 +422,7 @@ impl DirectoryCheckpoint {
             manifest,
             through: through.to_owned(),
             pivot: self.pivot.clone(),
-            maintenance_revisited: self.maintenance_revisited,
+            maintenance_rewinds: self.maintenance_revisit.rewinds(),
         }
     }
     pub(crate) fn progress(&self, info: &DataUsageCacheInfo) -> Option<DirectoryProgress> {
@@ -555,7 +561,7 @@ impl Recorder {
                 endpoint: self.endpoint.clone(),
                 digest: [0; 32],
                 measured_at: work.measured_at,
-                maintenance_revisited: work.maintenance_revisited,
+                maintenance_revisit: work.maintenance_revisit,
             };
             checkpoint.checksum(checkpoint.manifest()).map(|digest| {
                 checkpoint.digest = digest;

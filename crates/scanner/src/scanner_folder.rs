@@ -24,8 +24,9 @@ use crate::ReplTargetSizeSummary;
 use crate::data_usage_define::{
     DATA_USAGE_SCAN_CHECKPOINT_VERSION, DataUsageCache, DataUsageCacheInfo, DataUsageCacheSource, DataUsageEntry, DataUsageHash,
     DataUsageHashMap, DataUsageRawEnumerationCursor, DataUsageScanCheckpoint, DataUsageScanCheckpointReason,
-    MAX_DATA_USAGE_CACHE_DEPTH, PendingScannerHeal, PendingScannerHealKind, ScannerSizeSummaryExt, SizeReconciliationEntry,
-    SizeSummary, hash_path, scan_frontier_covers_path,
+    MAX_DATA_USAGE_CACHE_DEPTH, MaintenancePolicies, MaintenancePolicy, MaintenanceRevisit, MaintenanceUnavailable,
+    PendingScannerHeal, PendingScannerHealKind, ScannerSizeSummaryExt, SizeReconciliationEntry, SizeSummary, hash_path,
+    scan_frontier_covers_path,
 };
 use crate::error::ScannerError;
 use crate::raw_page_index::{RawEnumerationPageIndex, RawEnumerationPageWriter};
@@ -632,9 +633,71 @@ fn has_active_maintenance_rules(info: &DataUsageCacheInfo, prefix: &str) -> bool
             .is_some_and(|config| config.has_active_rules(prefix, true))
 }
 
+fn lifecycle_maintenance_encoding(mut policy: BucketLifecycleConfiguration) -> std::io::Result<Vec<u8>> {
+    use rustfs_gateway_types::persistence::{PersistenceCodecError, serialize_lifecycle};
+
+    policy.expiry_updated_at = None;
+    policy.rules.retain(|rule| rule.status != "Disabled");
+    match serialize_lifecycle(&policy) {
+        Ok(xml) => return Ok(xml),
+        Err(PersistenceCodecError::InvalidLifecycleTimestamp) => {}
+        Err(error) => return Err(std::io::Error::other(error)),
+    }
+
+    // Keep legacy timestamp spelling, offsets and precision in the fingerprint
+    // without changing the wire codec or losing each date's position in its rule.
+    let dates = policy
+        .rules
+        .iter_mut()
+        .map(|rule| {
+            let expiration = rule.expiration.as_mut().and_then(|action| action.date.take());
+            let transitions = rule
+                .transitions
+                .iter_mut()
+                .flatten()
+                .map(|action| action.date.take())
+                .collect::<Vec<_>>();
+            (expiration, transitions)
+        })
+        .collect::<Vec<_>>();
+    let xml = serialize_lifecycle(&policy).map_err(std::io::Error::other)?;
+    rmp_serde::to_vec(&(xml, dates)).map_err(std::io::Error::other)
+}
+
+fn maintenance_policies(info: &DataUsageCacheInfo, unavailable: MaintenanceUnavailable) -> MaintenancePolicies {
+    let lifecycle = info
+        .lifecycle
+        .as_ref()
+        .filter(|config| config.has_active_rules(""))
+        .map(|config| lifecycle_maintenance_encoding((**config).clone()));
+    let hourly = info
+        .hourly_lifecycle
+        .as_ref()
+        .filter(|config| config.has_active_rules(""))
+        .map(|config| {
+            let rules = config
+                .rules
+                .iter()
+                .filter(|rule| rule.status == rustfs_lifecycle::HourlyLifecycleStatus::Enabled)
+                .collect::<Vec<_>>();
+            rmp_serde::to_vec(&(config.version, rules))
+        });
+    MaintenancePolicies {
+        lifecycle: MaintenancePolicy::read(unavailable.lifecycle, lifecycle),
+        hourly: MaintenancePolicy::read(unavailable.hourly, hourly),
+        replication: if unavailable.replication {
+            MaintenancePolicy::Unavailable
+        } else {
+            info.replication
+                .as_ref()
+                .map_or(MaintenancePolicy::Inactive, |config| config.maintenance_policy())
+        },
+    }
+}
+
 fn clear_sweep_position(info: &mut DataUsageCacheInfo) {
     info.scan_mutation_origin = None;
-    info.scan_maintenance_revisited = false;
+    info.scan_maintenance_revisit = MaintenanceRevisit::default();
     info.scan_resume_after = None;
     info.scan_checkpoint = None;
     info.scan_raw_enumeration_cursor = None;
@@ -976,6 +1039,7 @@ pub struct FolderScanner {
     resume_frontier: Option<String>,
     /// This turn restarts the linked coverage of its source for active maintenance rules.
     revisit_maintenance: bool,
+    maintenance_policies: MaintenancePolicies,
     resume_failed_paths: Vec<String>,
     coverage_gap: bool,
     raw_enumeration_progress: Vec<RawEnumerationProgress>,
@@ -1338,20 +1402,40 @@ impl FolderScanner {
         has_active_maintenance_rules(&self.old_cache.info, &prefix)
     }
 
-    fn owes_maintenance_revisit(&self, folder_name: &str) -> bool {
-        self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(folder_name)
+    fn maintenance_policies_for_folder(&self, folder_name: &str) -> MaintenancePolicies {
+        let (_, prefix) = path2_bucket_object_with_base_path(&self.root, folder_name);
+        let info = &self.old_cache.info;
+        MaintenancePolicies {
+            lifecycle: self
+                .maintenance_policies
+                .lifecycle
+                .for_prefix(info.lifecycle.as_ref().is_some_and(|config| config.has_active_rules(&prefix))),
+            hourly: self.maintenance_policies.hourly.for_prefix(
+                info.hourly_lifecycle
+                    .as_ref()
+                    .is_some_and(|config| config.has_active_rules(&prefix)),
+            ),
+            replication: self.maintenance_policies.replication.for_prefix(
+                info.replication
+                    .as_ref()
+                    .is_some_and(|config| config.has_active_rules(&prefix, true)),
+            ),
+        }
     }
 
     fn linked_maintenance_revisit_pending(&self) -> bool {
-        !self.new_cache.info.scan_maintenance_revisited
-            && is_mixed_sweep(&self.new_cache.info)
-            && has_active_maintenance_rules(&self.old_cache.info, "")
+        is_mixed_sweep(&self.new_cache.info)
+            && self
+                .new_cache
+                .info
+                .scan_maintenance_revisit
+                .needs_revisit(self.maintenance_policies)
     }
 
     fn start_linked_maintenance_revisit(&mut self) {
-        if self.linked_maintenance_revisit_pending() {
+        if is_mixed_sweep(&self.new_cache.info) && self.new_cache.info.scan_maintenance_revisit.record(self.maintenance_policies)
+        {
             self.revisit_maintenance = true;
-            self.new_cache.info.scan_maintenance_revisited = true;
             self.coverage_frontier = None;
         }
     }
@@ -3429,7 +3513,9 @@ impl FolderScanner {
             // A saved prefix tree must actually contain the contributions
             // the parked queue has consumed. A failed cache save can leave
             // this process's classified names ahead of its durable values.
-            if (into.compacted && self.owes_maintenance_revisit(&folder.name) && work.start_maintenance_revisit())
+            if (into.compacted
+                && self.is_mixed_coverage()
+                && work.start_maintenance_revisit(self.maintenance_policies_for_folder(&folder.name)))
                 || (!into.compacted
                     && !work
                         .linked
@@ -3675,6 +3761,7 @@ pub(crate) async fn scan_data_folder_scoped(
         prefix_scan_scope,
         checkpoint_tx,
         local_stop,
+        MaintenanceUnavailable::default(),
     )
     .await
 }
@@ -3693,6 +3780,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
     prefix_scan_scope: Option<ScannerBucketPrefixScanScope>,
     checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
     local_stop: Option<Arc<crate::scanner_io::ScannerLocalStop>>,
+    maintenance_unavailable: MaintenanceUnavailable,
 ) -> Result<DataUsageCache, ScannerError> {
     use crate::data_usage_define::DATA_USAGE_ROOT;
 
@@ -3811,6 +3899,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
     }
     let prefix_scan_scope = prefix_scan_scope.filter(|_| cache.info.size_reconciliation.is_empty());
     let initial_checkpoint_at = sleeper.runtime().now_instant();
+    let maintenance_policies = maintenance_policies(&cache.info, maintenance_unavailable);
     let mut scanner = FolderScanner {
         root: base_path,
         old_cache: cache,
@@ -3855,6 +3944,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         circular_root,
         resume_frontier,
         revisit_maintenance: false,
+        maintenance_policies,
         resume_failed_paths,
         coverage_gap: false,
         raw_enumeration_progress: Vec::new(),
@@ -4365,6 +4455,7 @@ mod size_reconciliation_reconcile_tests {
             circular_root: false,
             resume_frontier: None,
             revisit_maintenance: false,
+            maintenance_policies: Default::default(),
             resume_failed_paths: Vec::new(),
             coverage_gap: false,
             raw_enumeration_progress: Vec::new(),

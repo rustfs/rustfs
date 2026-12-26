@@ -706,7 +706,7 @@ pub(crate) struct DataUsageDurableProgress {
     compacted: Vec<crate::scanner_folder::DirectoryProgress>,
     listings: Vec<crate::scanner_folder::DirectoryReadProgress>,
     active_source: Option<String>,
-    maintenance_revisited: HashSet<String>,
+    maintenance_rewinds: HashMap<String, u64>,
 }
 
 fn directory_progress_for<'a, T>(
@@ -774,14 +774,12 @@ impl DataUsageDurableProgress {
         // An intentional rewind installs a new scheduling baseline. Accept
         // that transition only on its physical source and with saved work;
         // coverage proofs and display ordering still use the actual positions.
-        if active
-            .is_some_and(|source| previous.maintenance_revisited.contains(source) && !self.maintenance_revisited.contains(source))
-        {
+        let rewinds_on = |receipt: &Self, source: &str| receipt.maintenance_rewinds.get(source).copied().unwrap_or_default();
+        if active.is_some_and(|source| rewinds_on(self, source) < rewinds_on(previous, source)) {
             return false;
         }
         let linked_rewound = active.is_some_and(|source| {
-            self.maintenance_revisited.contains(source)
-                && !previous.maintenance_revisited.contains(source)
+            rewinds_on(self, source) > rewinds_on(previous, source)
                 && previous.source_frontier(active).is_some()
                 && (self.frontier.is_some()
                     || !self.raw.is_empty()
@@ -917,6 +915,114 @@ impl DataUsageCacheSource {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(transparent)]
 pub struct DataUsageScanPlanDigest(pub [u8; 32]);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum MaintenancePolicy {
+    #[default]
+    Inactive,
+    Unavailable,
+    Active(DataUsageScanPlanDigest),
+}
+
+impl MaintenancePolicy {
+    pub(crate) fn read<E>(unavailable: bool, config: Option<Result<Vec<u8>, E>>) -> Self {
+        match (unavailable, config) {
+            (true, _) | (_, Some(Err(_))) => Self::Unavailable,
+            (false, None) => Self::Inactive,
+            (false, Some(Ok(bytes))) => Self::Active(DataUsageScanPlanDigest(Sha256::digest(bytes).into())),
+        }
+    }
+
+    pub(crate) fn for_prefix(self, applies: bool) -> Self {
+        match self {
+            Self::Active(_) if !applies => Self::Inactive,
+            state => state,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MaintenancePolicies {
+    pub(crate) lifecycle: MaintenancePolicy,
+    pub(crate) hourly: MaintenancePolicy,
+    pub(crate) replication: MaintenancePolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum MaintenanceRecovery {
+    #[default]
+    Ready,
+    AwaitingRead,
+    Used,
+}
+
+impl MaintenanceRecovery {
+    fn observe(&mut self, last: &mut MaintenancePolicy, current: MaintenancePolicy) -> bool {
+        if current == MaintenancePolicy::Unavailable {
+            if *self == Self::Ready {
+                *self = Self::AwaitingRead;
+            }
+            return false;
+        }
+
+        let active = matches!(current, MaintenancePolicy::Active(_));
+        let changed = active && current != *last;
+        let same_policy_recovery = active && !changed && *self == Self::AwaitingRead;
+        if *self == Self::AwaitingRead {
+            *self = if same_policy_recovery { Self::Used } else { Self::Ready };
+        }
+        *last = current;
+        changed || same_policy_recovery
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MaintenanceUnavailable {
+    pub(crate) lifecycle: bool,
+    pub(crate) hourly: bool,
+    pub(crate) replication: bool,
+}
+
+/// Policy state and rewind order associated with a saved mixed-sweep position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceRevisit {
+    policies: MaintenancePolicies,
+    rewinds: u64,
+    #[serde(default)]
+    recovery: [MaintenanceRecovery; 3],
+}
+
+impl MaintenanceRevisit {
+    pub(crate) fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
+    pub(crate) fn needs_revisit(mut self, current: MaintenancePolicies) -> bool {
+        self.record(current)
+    }
+
+    pub(crate) fn record(&mut self, current: MaintenancePolicies) -> bool {
+        // An unavailable rule leaves unchecked coverage, but only one
+        // recovery of the same policy can restart this position per sweep.
+        let policies = [
+            (&mut self.policies.lifecycle, current.lifecycle),
+            (&mut self.policies.hourly, current.hourly),
+            (&mut self.policies.replication, current.replication),
+        ];
+        let mut rewind = false;
+        for ((last, observed), recovery) in policies.into_iter().zip(&mut self.recovery) {
+            rewind |= recovery.observe(last, observed);
+        }
+        if rewind {
+            self.rewinds = self.rewinds.saturating_add(1);
+        }
+        rewind
+    }
+
+    pub(crate) fn rewinds(self) -> u64 {
+        self.rewinds
+    }
+}
 
 impl DataUsageScanPlanDigest {
     pub(crate) fn unverified_after_mutation(self) -> Self {
@@ -1271,7 +1377,7 @@ pub struct DataUsageCacheInfo {
     /// maintenance rules after this sweep became mixed. A dormant source and a
     /// compacted directory keep their own marker next to their own position.
     #[serde(default)]
-    pub scan_maintenance_revisited: bool,
+    pub scan_maintenance_revisit: MaintenanceRevisit,
 }
 
 impl Serialize for DataUsageCacheInfo {
@@ -1294,7 +1400,7 @@ impl Serialize for DataUsageCacheInfo {
             + usize::from(self.scan_coverage_receipt.is_some())
             + usize::from(self.scan_coverage_measured_at.is_some())
             + usize::from(self.scan_mutation_origin.is_some())
-            + usize::from(self.scan_maintenance_revisited)
+            + usize::from(!self.scan_maintenance_revisit.is_empty())
             + usize::from(self.scan_coverage_digest.is_some())
             + usize::from(self.tier_registry_generation.is_some())
             + usize::from(!self.size_reconciliation.is_empty())
@@ -1405,8 +1511,8 @@ impl Serialize for DataUsageCacheInfo {
         if let Some(origin) = self.scan_mutation_origin {
             state.serialize_entry("scan_mutation_origin", &origin)?;
         }
-        if self.scan_maintenance_revisited {
-            state.serialize_entry("scan_maintenance_revisited", &true)?;
+        if !self.scan_maintenance_revisit.is_empty() {
+            state.serialize_entry("scan_maintenance_revisit", &self.scan_maintenance_revisit)?;
         }
         if !self.orphan_erasure_objects.is_empty() {
             state.serialize_entry("orphan_erasure_objects", &self.orphan_erasure_objects)?;
@@ -1563,19 +1669,21 @@ impl DataUsageCache {
             compacted.sort_unstable_by(|left, right| left.parent.cmp(&right.parent));
         }
         let mut dormant = HashMap::new();
-        let mut maintenance_revisited = HashSet::new();
+        let mut maintenance_rewinds = HashMap::new();
         for (source, tree) in &self.info.scan_source_trees {
             if let Some(last) = tree.frontier(&self.info) {
                 dormant.insert(source.clone(), last.to_owned());
-                if tree.maintenance_revisited() {
-                    maintenance_revisited.insert(source.clone());
+                let rewinds = tree.maintenance_revisit().rewinds();
+                if rewinds > 0 {
+                    maintenance_rewinds.insert(source.clone(), rewinds);
                 }
             }
         }
-        if self.info.scan_maintenance_revisited
+        let rewinds = self.info.scan_maintenance_revisit.rewinds();
+        if rewinds > 0
             && let Some(source) = &self.info.scan_directory_source
         {
-            maintenance_revisited.insert(source.clone());
+            maintenance_rewinds.insert(source.clone(), rewinds);
         }
         DataUsageDurableProgress {
             bucket: self.info.name.clone(),
@@ -1585,7 +1693,7 @@ impl DataUsageCache {
             frontier: self.validated_scan_frontier().map(str::to_owned),
             dormant,
             active_source: self.info.scan_directory_source.clone(),
-            maintenance_revisited,
+            maintenance_rewinds,
             listings,
             compacted,
             raw: self
@@ -1829,7 +1937,7 @@ impl DataUsageCache {
                 requested_plan: checkpoint_plan_digest,
             });
             self.info.scan_mutation_origin = None;
-            self.info.scan_maintenance_revisited = false;
+            self.info.scan_maintenance_revisit = MaintenanceRevisit::default();
             self.info.scan_resume_after = None;
             self.info.scan_checkpoint = None;
             self.info.scan_raw_enumeration_cursor = None;

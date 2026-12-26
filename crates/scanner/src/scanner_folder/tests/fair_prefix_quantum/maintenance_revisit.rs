@@ -83,6 +83,184 @@ async fn maintenance_rewind_counts_as_durable_progress_once() {
     }
 }
 
+#[tokio::test]
+#[serial]
+async fn maintenance_revisit_rewinds_for_a_second_policy_in_the_same_sweep() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    for compact in [false, true] {
+        let root = temp.path().join(compact.to_string());
+        let walk = async {
+            let mut cache = seed_flat_bucket(&root, 40).await;
+            let initial = keep_everything_rule();
+            cache.info.lifecycle = Some(initial.clone());
+            let config = ScannerCycleBudgetConfig {
+                max_objects: Some(6),
+                ..Default::default()
+            };
+            cache = scan_one_restart_round(&root, cache, config).await.outcome;
+            cache.info.scan_progress.as_mut().expect("active sweep").requested_plan = crate::DataUsageScanPlanDigest([90; 32]);
+            cache = scan_one_restart_round(&root, cache, config).await.outcome;
+            cache = scan_one_restart_round(&root, cache, config).await.outcome;
+            assert_eq!(rule_evaluations("object-0000"), 2, "the first mixed pass evaluated the early prefix once");
+            let before = cache.durable_scan_progress();
+
+            let mut changed = (*initial).clone();
+            let mut rule = changed.rules[0].clone();
+            rule.id = Some("new-early-prefix".into());
+            rule.filter.as_mut().expect("fixture filter").prefix = Some("object-0000".into());
+            changed.rules.push(rule);
+            cache.info.lifecycle = Some(Arc::new(changed));
+            cache = scan_one_restart_round(
+                &root,
+                cache,
+                ScannerCycleBudgetConfig {
+                    max_objects: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .outcome;
+            assert_eq!(
+                rule_evaluations("object-0000"),
+                3,
+                "the new policy must evaluate the early prefix in this sweep"
+            );
+            let after = cache.durable_scan_progress();
+            assert!(after.advanced_from(&before), "the second rewind can be saved");
+            assert!(!before.advanced_from(&after), "a pre-rewind position cannot replace the new pass");
+
+            for turn in 0..12 {
+                cache.info.scan_progress.as_mut().expect("active sweep").requested_plan =
+                    crate::DataUsageScanPlanDigest([100 + turn; 32]);
+                cache = scan_one_restart_round(&root, cache, config).await.outcome;
+                if cache.completed_bucket_observation().is_some() {
+                    assert_eq!(rule_evaluations("object-0000"), 3, "unchanged rules must not rewind again");
+                    return;
+                }
+            }
+            panic!("compact={compact}: the second revisit did not finish");
+        };
+        let walk = RULE_EVALUATIONS.scope(Default::default(), walk);
+        if compact {
+            TEST_FORCE_COMPACTION_WIDTH.scope(16, walk).await;
+        } else {
+            walk.await;
+        }
+    }
+}
+
+#[test]
+fn maintenance_lifecycle_fingerprint_preserves_legacy_dates() {
+    use rustfs_gateway_types::persistence::parse_lifecycle_legacy_dates;
+
+    let fingerprint = |expiry: &str, transition: &str| {
+        let xml = format!(
+            "<LifecycleConfiguration><Rule><ID>expiry</ID><Status>Enabled</Status>             <Expiration><Date>{expiry}</Date></Expiration>             <Transition><Date>{transition}</Date><StorageClass>WARM</StorageClass></Transition>             </Rule></LifecycleConfiguration>"
+        );
+        let cache = DataUsageCacheInfo {
+            lifecycle: Some(Arc::new(parse_lifecycle_legacy_dates(xml.as_bytes()).expect("read stored rules"))),
+            ..Default::default()
+        };
+        let digest = maintenance_policies(&cache, Default::default()).lifecycle;
+        assert!(
+            matches!(digest, MaintenancePolicy::Active(_)),
+            "fingerprint legacy dates: {expiry}, {transition}"
+        );
+        digest
+    };
+
+    let utc = "2099-01-01t00:00:00.123456Z";
+    let offset = "2099-01-01t00:00:00.123456+09:00";
+    assert_ne!(fingerprint(utc, utc), fingerprint(offset, utc));
+    assert_ne!(fingerprint(utc, utc), fingerprint(utc, offset));
+    assert_ne!(fingerprint(utc, offset), fingerprint(offset, utc));
+    assert_ne!(fingerprint(utc, utc), fingerprint("2099-01-01t00:00:00.123457Z", utc));
+}
+
+#[tokio::test]
+#[serial]
+async fn maintenance_revisit_bounds_recovery_rewinds_across_restarts() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    let unavailable = MaintenanceUnavailable {
+        lifecycle: true,
+        ..Default::default()
+    };
+    for compact in [false, true] {
+        let root = temp.path().join(compact.to_string());
+        let walk = async {
+            let mut cache = seed_flat_bucket(&root, 40).await;
+            let policy = keep_everything_rule();
+            cache.info.lifecycle = Some(policy.clone());
+            cache = scan_one_restart_round(&root, cache, config).await.outcome;
+            cache.info.scan_progress.as_mut().expect("active sweep").requested_plan = crate::DataUsageScanPlanDigest([90; 32]);
+            cache = scan_one_restart_round(&root, cache, config).await.outcome;
+
+            let before = cache.durable_scan_progress();
+            cache.info.lifecycle = None;
+            cache = scan_one_replica_round_with_policy_reads(&root, None, cache, config, unavailable)
+                .await
+                .outcome;
+            assert!(
+                cache.durable_scan_progress().advanced_from(&before),
+                "a failed policy read does not rewind or stop accounting"
+            );
+            assert_eq!(rule_evaluations("object-0000"), 2);
+
+            cache.info.lifecycle = Some(policy.clone());
+            cache = scan_one_restart_round(&root, cache, config).await.outcome;
+            assert_eq!(rule_evaluations("object-0000"), 3, "the first recovery revisits unchecked coverage");
+
+            cache.info.lifecycle = None;
+            cache = scan_one_replica_round_with_policy_reads(&root, None, cache, config, unavailable)
+                .await
+                .outcome;
+            cache.info.lifecycle = Some(policy.clone());
+            cache = scan_one_restart_round(&root, cache, config).await.outcome;
+            assert_eq!(
+                rule_evaluations("object-0000"),
+                3,
+                "another recovery of the same policy cannot rewind the sweep"
+            );
+
+            let mut changed = (*policy).clone();
+            changed.rules[0].id = Some("new-policy".into());
+            let changed = Arc::new(changed);
+            cache.info.lifecycle = Some(changed.clone());
+            cache = scan_one_restart_round(&root, cache, config).await.outcome;
+            assert_eq!(rule_evaluations("object-0000"), 4, "actual policy changes still get a revisit");
+
+            for turn in 0..12 {
+                let reads = if turn % 2 == 0 {
+                    cache.info.lifecycle = None;
+                    unavailable
+                } else {
+                    cache.info.lifecycle = Some(changed.clone());
+                    MaintenanceUnavailable::default()
+                };
+                cache = scan_one_replica_round_with_policy_reads(&root, None, cache, config, reads)
+                    .await
+                    .outcome;
+                if let Some(observation) = cache.completed_bucket_observation() {
+                    assert_eq!(observation.entry.objects, 40);
+                    assert_eq!(rule_evaluations("object-0000"), 4, "repeated failures must not restart the new pass");
+                    return;
+                }
+            }
+            panic!("compact={compact}: repeated policy read failures kept the mixed sweep open");
+        };
+        let walk = RULE_EVALUATIONS.scope(Default::default(), walk);
+        if compact {
+            TEST_FORCE_COMPACTION_WIDTH.scope(16, walk).await;
+        } else {
+            walk.await;
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial]
@@ -200,7 +378,7 @@ async fn mixed_sweep_revisits_active_maintenance_rules_once() {
                 };
                 cache = DataUsageCache::unmarshal(&partial.marshal_msg().expect("persist partial")).expect("reload partial");
                 assert_eq!(
-                    cache.info.scan_maintenance_revisited,
+                    !cache.info.scan_maintenance_revisit.is_empty(),
                     turn > 0 && cache.has_scan_position(),
                     "{case}: turn {turn}"
                 );
@@ -407,14 +585,22 @@ async fn maintenance_revisit_is_owed_by_each_replica() {
                 3,
                 "compact={compact}: the first replica owes its own pass"
             );
+            cache = scan_one_replica_round(&b, Some(&a), cache, config).await.outcome;
+            assert_eq!(rule_evaluations("object-0000"), 4, "each replica has applied the first policy");
+
+            let mut updated = (*keep_everything_rule()).clone();
+            updated.rules[0].id = Some("updated-policy".into());
+            cache.info.lifecycle = Some(Arc::new(updated));
+            cache = scan_one_replica_round(&a, Some(&b), cache, config).await.outcome;
+            assert_eq!(rule_evaluations("object-0000"), 5, "the first replica must revisit under the new policy");
             for _ in 0..14 {
                 cache = scan_one_replica_round(&b, Some(&a), cache, config).await.outcome;
                 if let Some(observation) = cache.completed_bucket_observation() {
                     assert_eq!((observation.entry.objects, observation.entry.size), (40, 50), "compact={compact}");
                     assert_eq!(
                         rule_evaluations("object-0000"),
-                        4,
-                        "compact={compact}: each replica applies the rules once more"
+                        6,
+                        "compact={compact}: each replica applies the new rules once more"
                     );
                     return;
                 }

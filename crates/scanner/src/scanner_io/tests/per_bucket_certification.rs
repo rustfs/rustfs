@@ -766,6 +766,7 @@ async fn single_disk_and_unanimous_erasure_orphan_parts_certify_healthy_objects_
             None,
             None,
             None,
+            Default::default(),
         )
         .await
         .expect_err("single-drive missing xl.meta with surviving peer replicas must return PartialCache");
