@@ -1044,6 +1044,7 @@ impl<T> S3Router<T> {
         if methods.iter().any(|method| method == "GetOperation") {
             disabled.push("SaveBucketReplicationRule".into());
             disabled.push("CreateIamExport".into());
+            disabled.push("BatchModifyGroupMembers".into());
         }
         if !cfg!(feature = "bucket-engines") {
             disabled.push("GetKvOverview".into());

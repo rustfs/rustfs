@@ -18,8 +18,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 const RECORD_VERSION: u8 = 1;
-const MAX_RECORD_BYTES: usize = 4096;
-const TERMINAL_RETENTION: Duration = Duration::days(30);
+pub(super) const MAX_RECORD_BYTES: usize = 4096;
+pub(super) const TERMINAL_RETENTION: Duration = Duration::days(30);
 
 pub(super) fn caller_digest(req: &AdminRequest) -> S3Result<[u8; 32]> {
     let cred = req
@@ -154,7 +154,7 @@ async fn write_claim(store: Arc<ECStore>, record: &ClaimRecord, preconditions: H
     write_operation_record(store, &claim_path(record.request), record, preconditions).await
 }
 
-async fn write_operation_record(
+pub(super) async fn write_operation_record(
     store: Arc<ECStore>,
     path: &str,
     record: &impl Serialize,
@@ -199,6 +199,7 @@ impl CancelRequestKey {
 pub(super) enum CancelTarget {
     Rebalance(Uuid),
     KmsRekey(Uuid),
+    GroupBatch(Uuid),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -496,7 +497,15 @@ pub(super) async fn list_replication_operation_ids(
     after: Option<Uuid>,
     continuation: Option<String>,
 ) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let prefix = owner_prefix(caller_digest);
+    list_operation_ids(store, owner_prefix(caller_digest), after, continuation).await
+}
+
+pub(super) async fn list_operation_ids(
+    store: Arc<ECStore>,
+    prefix: String,
+    after: Option<Uuid>,
+    continuation: Option<String>,
+) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
     let start_after = after.map(|id| format!("{prefix}{id}.json"));
     let page = store
         .list_objects_v2(RUSTFS_META_BUCKET, &prefix, continuation.clone(), None, 64, false, start_after, false)

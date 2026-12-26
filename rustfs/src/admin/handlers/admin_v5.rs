@@ -21,7 +21,10 @@ use super::{
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
-    groups_v5::{CreateGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler},
+    groups_v5::{
+        CreateGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler,
+        batch::BatchModifyGroupMembersV5Handler,
+    },
     health_report_v5::GetHealthReportV5Handler,
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     inspection_v5::InspectObjectV5Handler,
@@ -171,6 +174,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/groups", AdminOperation(&ListGroupsV5Handler))?;
     router.insert(Method::POST, "/rustfs/admin/v5/groups", AdminOperation(&CreateGroupV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/groups:batchModifyMembers",
+        AdminOperation(&BatchModifyGroupMembersV5Handler),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/groups/{group}", AdminOperation(&GetGroupV5Handler))?;
     router.insert(
         Method::POST,
@@ -654,6 +662,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetIdentityProvider",
         "ListGroups",
         "CreateGroup",
+        "BatchModifyGroupMembers",
         "AddGroupMembers",
         "RemoveGroupMembers",
         "EnableGroup",
@@ -716,7 +725,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         .filter(|name| !matches!(*name, "GetKvOverview" | "VerifyKvEntryRead") || cfg!(feature = "bucket-engines"))
         .filter(|name| *name != "GetClusterSnapshot" || supports_section)
         .filter(|name| {
-            !matches!(*name, "SaveBucketReplicationRule" | "CreateIamExport")
+            !matches!(*name, "SaveBucketReplicationRule" | "CreateIamExport" | "BatchModifyGroupMembers")
                 || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
@@ -921,6 +930,17 @@ mod tests {
         assert!(!methods.contains(&"GetOperation"));
         assert!(!methods.contains(&"ListOperationResults"));
         assert!(!methods.contains(&"SaveBucketReplicationRule"));
+    }
+
+    #[test]
+    fn group_batches_require_operation_reads_but_not_the_other_way_around() {
+        let no_read = local_methods(&["GetOperation".to_owned()]);
+        assert!(!no_read.contains(&"BatchModifyGroupMembers"));
+        assert!(no_read.contains(&"AddGroupMembers"));
+        let no_batch = local_methods(&["BatchModifyGroupMembers".to_owned()]);
+        assert!(no_batch.contains(&"GetOperation"));
+        assert!(!no_batch.contains(&"BatchModifyGroupMembers"));
+        assert!(!cluster_methods(&[]).contains(&"BatchModifyGroupMembers"));
     }
 
     #[test]

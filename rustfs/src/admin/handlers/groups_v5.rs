@@ -28,6 +28,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub(super) mod batch;
+
 pub(super) struct ListGroupsV5Handler;
 pub(super) struct CreateGroupV5Handler;
 pub(super) struct GetGroupV5Handler;
@@ -42,7 +44,7 @@ pub(super) enum GroupMutationV5Handler {
 pub(super) fn is_group_write(method: &str) -> bool {
     matches!(
         method,
-        "CreateGroup" | "AddGroupMembers" | "RemoveGroupMembers" | "EnableGroup" | "DisableGroup"
+        "CreateGroup" | "BatchModifyGroupMembers" | "AddGroupMembers" | "RemoveGroupMembers" | "EnableGroup" | "DisableGroup"
     )
 }
 

@@ -3,6 +3,7 @@
 
 use super::admin_v5::{read_json_body, single_node_deployment};
 use super::bucket_settings_v5::{authenticate_settings_request, present_value};
+use super::groups_v5::batch;
 use super::operation_claims_v5::{
     CancelAdmission, CancelRequestKey, CancelTarget, caller_digest, finish_cancel_claim, lookup_cancel_claim, start_cancel_claim,
 };
@@ -35,11 +36,14 @@ struct CancelRequest {
     request_id: Option<Uuid>,
 }
 
-fn uuid_v4(id: Uuid) -> bool {
+pub(super) fn uuid_v4(id: Uuid) -> bool {
     id.get_variant() == Variant::RFC4122 && id.get_version() == Some(Version::Random)
 }
 
 pub(super) fn parse_target(name: &str) -> Option<CancelTarget> {
+    if let Some(id) = batch::operation_id(name) {
+        return Some(CancelTarget::GroupBatch(id));
+    }
     let (raw, make_target): (_, fn(Uuid) -> CancelTarget) = if let Some(raw) = name.strip_prefix("rebalance-") {
         (raw, CancelTarget::Rebalance)
     } else {
@@ -55,10 +59,11 @@ fn not_found() -> S3Error {
 
 const KMS_REKEY_ACTION: Action = Action::KmsAction(KmsAction::RekeyAction);
 
-fn cancel_action(target: CancelTarget) -> Action {
+async fn authorize_target(req: &AdminRequest, store: &Arc<ECStore>, target: CancelTarget) -> S3Result<()> {
     match target {
-        CancelTarget::Rebalance(_) => Action::AdminAction(AdminAction::RebalanceAdminAction),
-        CancelTarget::KmsRekey(_) => KMS_REKEY_ACTION,
+        CancelTarget::Rebalance(_) => authorize(req, Action::AdminAction(AdminAction::RebalanceAdminAction)).await,
+        CancelTarget::KmsRekey(_) => authorize(req, KMS_REKEY_ACTION).await,
+        CancelTarget::GroupBatch(id) => batch::get(req, store, id).await.map(|_| ()),
     }
 }
 
@@ -89,7 +94,7 @@ async fn reauthorize(
     if caller_digest(req)? != original_caller {
         return Err(s3_error!(AccessDenied));
     }
-    authorize(req, cancel_action(target)).await?;
+    authorize_target(req, store, target).await?;
     if app_context_from_envelope(req.envelope()).is_none_or(|current| !Arc::ptr_eq(&current, app)) {
         return Err(s3_error!(ServiceUnavailable));
     }
@@ -141,10 +146,11 @@ pub(super) async fn read_managed_operation(
     name: &str,
     target: CancelTarget,
 ) -> S3Result<Value> {
-    authorize(req, cancel_action(target)).await?;
     let name = format!("operations/{name}");
     let (resource, view, state, cancelable) = match target {
+        CancelTarget::GroupBatch(id) => return batch::get(req, store, id).await?.render(),
         CancelTarget::Rebalance(_) => {
+            authorize_target(req, store, target).await?;
             let app = app_context_from_envelope(req.envelope())
                 .filter(|app| Arc::ptr_eq(&app.object_store(), store))
                 .ok_or_else(|| s3_error!(ServiceUnavailable))?;
@@ -163,6 +169,7 @@ pub(super) async fn read_managed_operation(
             ("rebalance", view, state, cancelable)
         }
         CancelTarget::KmsRekey(id) => {
+            authorize_target(req, store, target).await?;
             let snapshot = kms_rekey::status(store, Some(&id.to_string())).ok_or_else(not_found)?;
             let (state, view) = kms_status(&snapshot);
             (KMS_REKEY_STATUS, view, state, snapshot.state == kms_rekey::RekeyJobState::Running)
@@ -187,8 +194,9 @@ fn managed_operation(name: &str, resource: &str, view: Value, state: &str, cance
     operation
 }
 
-async fn ensure_target(store: &ECStore, target: CancelTarget) -> S3Result<()> {
+async fn ensure_target(req: &AdminRequest, store: &Arc<ECStore>, target: CancelTarget) -> S3Result<()> {
     let exists = match target {
+        CancelTarget::GroupBatch(id) => return batch::get(req, store, id).await.map(|_| ()),
         CancelTarget::Rebalance(id) => store
             .current_rebalance_id()
             .await
@@ -198,8 +206,15 @@ async fn ensure_target(store: &ECStore, target: CancelTarget) -> S3Result<()> {
     exists.then_some(()).ok_or_else(not_found)
 }
 
-async fn dispatch(app: &AppContext, store: &Arc<ECStore>, target: CancelTarget, resume: bool) -> S3Result<()> {
+async fn dispatch(
+    req: &AdminRequest,
+    app: &AppContext,
+    store: &Arc<ECStore>,
+    target: CancelTarget,
+    resume: bool,
+) -> S3Result<()> {
     let id = match target {
+        CancelTarget::GroupBatch(id) => return batch::cancel(req, store, id).await,
         CancelTarget::Rebalance(id) => id.to_string(),
         CancelTarget::KmsRekey(id) => {
             return kms_rekey::cancel(store, Some(&id.to_string()))
@@ -211,7 +226,7 @@ async fn dispatch(app: &AppContext, store: &Arc<ECStore>, target: CancelTarget, 
     if notification.is_none() && !single_node_deployment(store) {
         return Err(s3_error!(ServiceUnavailable));
     }
-    ensure_target(store, target).await?;
+    ensure_target(req, store, target).await?;
     let should_propagate = store
         .cancel_rebalance_admission_for_id(&id)
         .await
@@ -263,7 +278,7 @@ async fn dispatch(app: &AppContext, store: &Arc<ECStore>, target: CancelTarget, 
         .map_err(|_| s3_error!(ServiceUnavailable))
 }
 
-fn claim_error(error: StorageError) -> S3Error {
+pub(super) fn claim_error(error: StorageError) -> S3Error {
     if matches!(error, StorageError::PreconditionFailed) {
         let mut conflict = S3Error::new(S3ErrorCode::Custom("RequestIdReused".into()));
         conflict.set_status_code(StatusCode::CONFLICT);
@@ -280,7 +295,7 @@ impl Operation for CancelOperationV5Handler {
             .filter(|app| Arc::ptr_eq(&app.object_store(), &store))
             .ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let target = params.get("operation").and_then(parse_target).ok_or_else(not_found)?;
-        authorize(&req, cancel_action(target)).await?;
+        authorize_target(&req, &store, target).await?;
         if req.uri().query().is_some_and(|query| !query.is_empty()) {
             return Err(s3_error!(InvalidRequest));
         }
@@ -307,7 +322,7 @@ impl Operation for CancelOperationV5Handler {
                 let admission = match existing {
                     Some(admission) => admission,
                     None => {
-                        ensure_target(&store, target).await?;
+                        ensure_target(&req, &store, target).await?;
                         if attempt.is_lock_lost() {
                             return Err(s3_error!(ServiceUnavailable));
                         }
@@ -323,7 +338,7 @@ impl Operation for CancelOperationV5Handler {
                 if attempt.is_lock_lost() {
                     return Err(s3_error!(ServiceUnavailable));
                 }
-                dispatch(&app, &store, target, resume).await?;
+                dispatch(&req, &app, &store, target, resume).await?;
                 finish_cancel_claim(store, request, target, revision)
                     .await
                     .map_err(claim_error)
@@ -331,9 +346,9 @@ impl Operation for CancelOperationV5Handler {
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))??;
         } else {
-            ensure_target(&store, target).await?;
+            ensure_target(&req, &store, target).await?;
             reauthorize(&mut req, &app, &store, caller, target).await?;
-            dispatch(&app, &store, target, false).await?;
+            dispatch(&req, &app, &store, target, false).await?;
         }
         owned_json_response(StatusCode::OK, &serde_json::json!({}))
     }
@@ -386,6 +401,8 @@ mod tests {
             let id = Uuid::new_v4();
             prop_assert_eq!(parse_target(&format!("rebalance-{id}")), Some(CancelTarget::Rebalance(id)));
             prop_assert_eq!(parse_target(&format!("kms-rekey-{id}")), Some(CancelTarget::KmsRekey(id)));
+            prop_assert_eq!(parse_target(&format!("batch-modify-group-members-{id}")), Some(CancelTarget::GroupBatch(id)));
+            prop_assert_eq!(parse_target(&format!("batch-modify-group-members-{id}{suffix}")), None);
             prop_assert_eq!(parse_target(&format!("rebalance-{id}{suffix}")), None);
             prop_assert_eq!(parse_target(&format!("kms-rekey-{id}{suffix}")), None);
         }

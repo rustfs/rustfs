@@ -6,6 +6,8 @@ use super::{
     authenticate_settings_request, authorize_bucket_setting_read, json, owned_json_response, s3_error, valid_bucket,
 };
 use crate::admin::handlers::artifact_v5::read_export_operation;
+use crate::admin::handlers::groups_v5::batch;
+use crate::admin::handlers::iam_directory_v5::authorize;
 use crate::admin::handlers::operation_cancel_v5::{parse_target, read_managed_operation};
 use crate::admin::handlers::operation_claims_v5::{
     OperationReceipt, SitePropagation, SitePropagationOutcome, caller_digest, list_replication_operation_ids,
@@ -14,6 +16,7 @@ use crate::admin::handlers::operation_claims_v5::{
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use crate::admin::storage_api::runtime::ECStore;
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleRequest;
+use rustfs_policy::policy::action::AdminAction;
 use rustfs_s3_types::S3ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,12 +43,16 @@ struct ListQuery {
 struct ListCursor {
     after: Uuid,
     admitted_by: OffsetDateTime,
+    #[serde(default)]
+    groups: bool,
 }
 
 #[derive(Deserialize, Serialize)]
 struct ResultsCursor {
     offset: usize,
     issued_at: OffsetDateTime,
+    #[serde(default)]
+    upper: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -57,7 +64,7 @@ struct ResultsQuery {
 }
 
 fn filter_state(expression: &str) -> S3Result<String> {
-    parse_state_filter(expression, &["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED"])
+    parse_state_filter(expression, &["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"])
 }
 
 fn parse_state_filter(expression: &str, states: &[&str]) -> S3Result<String> {
@@ -258,46 +265,75 @@ impl Operation for ListOperationResultsV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let store = authenticate_settings_request(&mut req).await?;
         let not_found = || s3_error!(NoSuchKey, "operation not found");
-        let id = params.get("operation").and_then(operation_id).ok_or_else(not_found)?;
+        let name = params.get("operation").ok_or_else(not_found)?;
         let caller = caller_digest(&req)?;
+        let query: ResultsQuery = parse_query(req.uri().query())?;
+        let size = page_size(query.page_size.as_deref())?;
+        if let Some(id) = batch::operation_id(name) {
+            let receipt = batch::get(&req, &store, id).await?;
+            authorize(&req, AdminAction::GetGroupAdminAction).await?;
+            let state = query
+                .filter
+                .as_deref()
+                .map(|expression| parse_state_filter(expression, &["SUCCEEDED", "FAILED", "UNCONFIRMED", "CANCELLED"]))
+                .transpose()?;
+            let scope = PageScope::new(&req, "ListOperationResults", &(batch::owner(&req).await?, name, &state))?;
+            return result_page(query, scope, size, Some(receipt.completed()), |upper| {
+                Ok(receipt.results(upper, state.as_deref()))
+            });
+        }
+        let id = operation_id(name).ok_or_else(not_found)?;
         let request = ReplicationRuleRequest {
             id,
             caller_digest: caller,
         };
         let (bucket, receipt) = read_operation(store, &mut req, request, None).await?.ok_or_else(not_found)?;
-        let query: ResultsQuery = parse_query(req.uri().query())?;
         let state = query
             .filter
             .as_deref()
             .map(|expression| parse_state_filter(expression, &["SUCCEEDED", "FAILED", "UNCONFIRMED"]))
             .transpose()?;
-        let size = page_size(query.page_size.as_deref())?;
         let scope = PageScope::new(&req, "ListOperationResults", &(caller, id, &state))?;
-        let now = OffsetDateTime::now_utc();
-        let cursor = scope
-            .decode::<ResultsCursor>(query.page_token.as_deref())?
-            .unwrap_or(ResultsCursor {
-                offset: 0,
-                issued_at: now,
-            });
-        if now - cursor.issued_at >= Duration::minutes(15) {
-            return Err(invalid_page_token());
-        }
-        let rows = operation_results(&bucket, id, &receipt, state.as_deref())?;
-        if cursor.offset != 0 && cursor.offset >= rows.len() {
-            return Err(invalid_page_token());
-        }
-        let next_offset = cursor.offset + size;
-        let more = next_offset < rows.len();
-        let mut response = json!({"results": rows.into_iter().skip(cursor.offset).take(size).collect::<Vec<_>>()});
-        if more {
-            response["nextPageToken"] = json!(scope.encode(&ResultsCursor {
-                offset: next_offset,
-                issued_at: cursor.issued_at
-            })?);
-        }
-        owned_json_response(StatusCode::OK, &response)
+        result_page(query, scope, size, None, |_| operation_results(&bucket, id, &receipt, state.as_deref()))
     }
+}
+
+fn result_page(
+    query: ResultsQuery,
+    scope: PageScope,
+    size: usize,
+    completed: Option<usize>,
+    collect: impl FnOnce(usize) -> S3Result<Vec<Value>>,
+) -> S3Result<AdminResponse> {
+    let now = OffsetDateTime::now_utc();
+    let cursor = scope
+        .decode::<ResultsCursor>(query.page_token.as_deref())?
+        .unwrap_or(ResultsCursor {
+            offset: 0,
+            issued_at: now,
+            upper: completed,
+        });
+    if now - cursor.issued_at >= Duration::minutes(15) {
+        return Err(invalid_page_token());
+    }
+    if cursor.upper.is_some() != completed.is_some() || cursor.upper > completed {
+        return Err(invalid_page_token());
+    }
+    let rows = collect(cursor.upper.unwrap_or_default())?;
+    if cursor.offset != 0 && cursor.offset >= rows.len() {
+        return Err(invalid_page_token());
+    }
+    let next_offset = cursor.offset + size;
+    let more = next_offset < rows.len();
+    let mut response = json!({"results": rows.into_iter().skip(cursor.offset).take(size).collect::<Vec<_>>()});
+    if more {
+        response["nextPageToken"] = json!(scope.encode(&ResultsCursor {
+            offset: next_offset,
+            issued_at: cursor.issued_at,
+            upper: cursor.upper,
+        })?);
+    }
+    owned_json_response(StatusCode::OK, &response)
 }
 
 #[async_trait::async_trait]
@@ -305,57 +341,97 @@ impl Operation for ListOperationsV5Handler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         let store = authenticate_settings_request(&mut req).await?;
         let query: ListQuery = parse_query(req.uri().query())?;
-        let target = query.target.as_deref().map(target_bucket).transpose()?;
+        let groups_only = query.target.as_deref() == Some("groups");
+        let bucket = query
+            .target
+            .as_deref()
+            .filter(|_| !groups_only)
+            .map(target_bucket)
+            .transpose()?;
         let state = query.filter.as_deref().map(filter_state).transpose()?;
         let size = page_size(query.page_size.as_deref())?;
         let caller_digest = caller_digest(&req)?;
-        let scope = PageScope::new(&req, "ListOperations", &(caller_digest, target, &state))?;
+        let scope = if groups_only {
+            PageScope::new(&req, "ListOperations", &(caller_digest, "groups", &state, "batch"))?
+        } else {
+            PageScope::new(&req, "ListOperations", &(caller_digest, bucket, &state))?
+        };
         let cursor = scope.decode::<ListCursor>(query.page_token.as_deref())?;
         let now = OffsetDateTime::now_utc();
-        let (start, admitted_by) = cursor.map_or((None, now), |cursor| (Some(cursor.after), cursor.admitted_by));
+        let admitted_by = cursor.as_ref().map_or(now, |cursor| cursor.admitted_by);
         if now - admitted_by >= Duration::minutes(15) {
             return Err(invalid_page_token());
         }
 
+        // The batch prefix precedes save-replication-rule in operation-name order.
+        // Only emit a continuation when there is another authorized, matching receipt.
         let mut operations = Vec::with_capacity(size);
-        let mut after = start;
-        let mut continuation = None;
-        let more = 'pages: loop {
-            let (ids, next) = list_replication_operation_ids(store.clone(), &caller_digest, start, continuation)
-                .await
-                .map_err(|_| s3_error!(ServiceUnavailable))?;
-            for id in ids {
-                let request = ReplicationRuleRequest { id, caller_digest };
-                let (bucket, receipt) = match read_operation(store.clone(), &mut req, request, target).await {
-                    Ok(Some(operation)) => operation,
-                    Ok(None) => continue,
+        let mut last = None;
+        let mut more = false;
+        'kinds: for groups in [true, false] {
+            if (groups && (bucket.is_some() || cursor.as_ref().is_some_and(|c| !c.groups))) || (!groups && groups_only) {
+                continue;
+            }
+            let owner = if groups {
+                match batch::owner(&req).await {
+                    Ok(caller) => caller,
                     Err(error) if error.code() == &S3ErrorCode::AccessDenied => continue,
                     Err(error) => return Err(error),
-                };
-                if receipt.admitted_at > admitted_by {
-                    continue;
                 }
-                let operation = render_operation(&bucket, id, receipt)?;
-                if state.as_deref().is_some_and(|state| operation["metadata"]["state"] != state) {
-                    continue;
+            } else {
+                caller_digest
+            };
+            let start = cursor.as_ref().filter(|c| c.groups == groups).map(|c| c.after);
+            let mut continuation = None;
+            loop {
+                let (ids, next) = if groups {
+                    batch::list_ids(store.clone(), &owner, start, continuation).await
+                } else {
+                    list_replication_operation_ids(store.clone(), &owner, start, continuation).await
                 }
-                // Only another visible match warrants a token. Resume after the
-                // last item returned, so permissions are checked again next time.
-                if operations.len() == size {
-                    break 'pages true;
+                .map_err(|_| s3_error!(ServiceUnavailable))?;
+                for id in ids {
+                    let operation = if groups {
+                        match batch::get(&req, &store, id).await {
+                            Ok(receipt) if receipt.created <= admitted_by => receipt.render()?,
+                            Ok(_) => continue,
+                            Err(error) if matches!(error.code(), S3ErrorCode::AccessDenied | S3ErrorCode::NoSuchKey) => continue,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        let request = ReplicationRuleRequest { id, caller_digest };
+                        match read_operation(store.clone(), &mut req, request, bucket).await {
+                            Ok(Some((name, receipt))) if receipt.admitted_at <= admitted_by => {
+                                render_operation(&name, id, receipt)?
+                            }
+                            Ok(_) => continue,
+                            Err(error) if error.code() == &S3ErrorCode::AccessDenied => continue,
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    if state.as_deref().is_some_and(|state| operation["metadata"]["state"] != state) {
+                        continue;
+                    }
+                    if operations.len() == size {
+                        more = true;
+                        break 'kinds;
+                    }
+                    operations.push(operation);
+                    last = Some(ListCursor {
+                        after: id,
+                        admitted_by,
+                        groups,
+                    });
                 }
-                operations.push(operation);
-                after = Some(id);
+                if next.is_none() {
+                    break;
+                }
+                continuation = next;
             }
-            if next.is_none() {
-                break false;
-            }
-            continuation = next;
-        };
+        }
         let mut result = json!({"operations": operations});
-        if more {
-            let after = after.ok_or_else(|| s3_error!(ServiceUnavailable))?;
-            result["nextPageToken"] = json!(scope.encode(&ListCursor { after, admitted_by })?);
+        if let Some(last) = last.filter(|_| more) {
+            result["nextPageToken"] = json!(scope.encode(&last)?);
         }
         owned_json_response(StatusCode::OK, &result)
     }
@@ -658,6 +734,7 @@ mod tests {
             let expired = scope
                 .encode(&ListCursor {
                     after: id,
+                    groups: false,
                     admitted_by: OffsetDateTime::now_utc() - Duration::minutes(16),
                 })
                 .unwrap();
@@ -749,7 +826,7 @@ mod tests {
         #[test]
         fn list_operation_filter_only_accepts_known_states(state in any::<String>()) {
             let expression = format!("state = {}", serde_json::to_string(&state).unwrap());
-            prop_assert_eq!(filter_state(&expression).is_ok(), matches!(state.as_str(), "PENDING" | "RUNNING" | "SUCCEEDED" | "PARTIAL" | "FAILED"));
+            prop_assert_eq!(filter_state(&expression).is_ok(), matches!(state.as_str(), "PENDING" | "RUNNING" | "SUCCEEDED" | "PARTIAL" | "FAILED" | "CANCELLED"));
         }
 
         #[test]

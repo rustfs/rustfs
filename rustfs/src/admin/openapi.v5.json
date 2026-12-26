@@ -98,9 +98,9 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List receipts owned by the caller after checking read permission on each original resource. Initially supports replication rule saves. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List receipts owned by the caller after checking read permission on each original resource. Supports group membership batches and replication rule saves. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
-          {"name": "target", "in": "query", "schema": {"type": "string", "pattern": "^buckets/[^/]+/replication$"}},
+          {"name": "target", "in": "query", "schema": {"type": "string", "pattern": "^(groups|buckets/[^/]+/replication)$"}},
           {"name": "filter", "in": "query", "description": "A single state equality, such as state = \"SUCCEEDED\".", "schema": {"type": "string"}},
           {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
           {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
@@ -117,9 +117,9 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read a replication rule save or IAM export receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
+        "description": "Read a group membership batch, replication rule save or IAM export receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(save-replication-rule|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|save-replication-rule|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
         ],
         "responses": {
           "200": {
@@ -133,9 +133,9 @@
     "/operations/{operation}:cancel": {
       "post": {
         "operationId": "CancelOperation",
-        "description": "Request cancellation of the identified generation. Rebalance requires admin:Rebalance, and a KMS rekey sweep requires kms:Rekey. Success acknowledges the request. Poll the operation for its outcome.",
+        "description": "Request cancellation of the identified generation. Group membership batches require the original caller and applicable membership permissions. Only unstarted changes are cancelled. Rebalance requires admin:Rebalance, and a KMS rekey sweep requires kms:Rekey. Success acknowledges the request. Poll the operation for its outcome.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(rebalance|kms-rekey)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|rebalance|kms-rekey)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
         ],
         "requestBody": {
           "content": {
@@ -167,10 +167,10 @@
     "/operations/{operation}/results": {
       "get": {
         "operationId": "ListOperationResults",
-        "description": "Page through the recorded results of a replication rule save. Requires ownership and current read permission on the original bucket. Results appear when the receipt reaches a terminal state. Tokens expire after 15 minutes.",
+        "description": "Page through recorded results of a replication rule save or a group membership batch. Requires ownership and current read permission on the original resource. Group results are limited to those completed at the first page. Tokens expire after 15 minutes.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^save-replication-rule-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
-          {"name": "filter", "in": "query", "description": "A single equality on state. Supported states are SUCCEEDED, FAILED, and UNCONFIRMED.", "schema": {"type": "string"}},
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|save-replication-rule)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
+          {"name": "filter", "in": "query", "description": "A single equality on state. Supported states are SUCCEEDED, FAILED, UNCONFIRMED and, for group batches, CANCELLED.", "schema": {"type": "string"}},
           {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
           {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
         ],
@@ -366,6 +366,22 @@
             "description": "The newly created group name and status. No policy or membership details.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Group"}}}
           },
+          "409": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/groups:batchModifyMembers": {
+      "post": {
+        "operationId": "BatchModifyGroupMembers",
+        "description": "Apply one conditional delta per group on a single node without site replication. The worker checks admin:AddUserToGroup for additions and admin:RemoveUserFromGroup for removals at execution. A group is changed atomically without changing its status. Reuse the request ID only to retrieve the same operation. Different input under that ID returns 409.",
+        "requestBody": {
+          "required": true,
+          "description": "The signed JSON body is limited to 1 MiB. Duplicate group names or invalid deltas reject the entire batch before admission.",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BatchModifyGroupMembersRequest"}}}
+        },
+        "responses": {
+          "200": {"description": "A durable operation. Inspect metadata.failedRequests by the zero-based input index. When done, at least one success returns an empty response, otherwise error is set.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}},
           "409": {"$ref": "#/components/responses/Error"},
           "default": {"$ref": "#/components/responses/Error"}
         }
@@ -2410,6 +2426,28 @@
         "required": ["etag"],
         "properties": {"etag": {"$ref": "#/components/schemas/Etag"}}
       },
+      "BatchModifyGroupMembersRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["requests", "requestId"],
+        "properties": {
+          "requestId": {"type": "string", "format": "uuid", "description": "UUIDv4, scoped to the deployment, caller and method."},
+          "requests": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"$ref": "#/components/schemas/GroupDelta"}}
+        }
+      },
+      "GroupDelta": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "etag"],
+        "description": "Specify 1 to 100 distinct user references across both arrays. A user may appear only once. The group and user IDs are each limited to 255 UTF-8 bytes.",
+        "anyOf": [{"required": ["add"], "properties": {"add": {"minItems": 1}}}, {"required": ["remove"], "properties": {"remove": {"minItems": 1}}}],
+        "properties": {
+          "name": {"type": "string", "pattern": "^groups/[^/]+$"},
+          "etag": {"$ref": "#/components/schemas/Etag"},
+          "add": {"type": "array", "uniqueItems": true, "maxItems": 100, "items": {"type": "string", "pattern": "^users/[^/]+$"}},
+          "remove": {"type": "array", "uniqueItems": true, "maxItems": 100, "items": {"type": "string", "pattern": "^users/[^/]+$"}}
+        }
+      },
       "GroupMembersRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -3447,7 +3485,7 @@
           "sequence": {"type": "string", "pattern": "^[1-9][0-9]*$"},
           "inputIndex": {"type": "integer", "minimum": 0},
           "target": {"type": "string"},
-          "state": {"type": "string", "enum": ["SUCCEEDED", "FAILED", "UNCONFIRMED"]},
+          "state": {"type": "string", "enum": ["SUCCEEDED", "FAILED", "UNCONFIRMED", "CANCELLED"]},
           "retryable": {"type": "boolean"},
           "error": {"$ref": "#/components/schemas/RpcStatus"},
           "updateTime": {"type": "string", "format": "date-time"}
@@ -3464,7 +3502,8 @@
             {"$ref": "#/components/schemas/SavedReplicationRule"},
             {"$ref": "#/components/schemas/Rebalance"},
             {"$ref": "#/components/schemas/RekeyStatus"},
-            {"$ref": "#/components/schemas/Artifact"}
+            {"$ref": "#/components/schemas/Artifact"},
+            {"type": "object", "additionalProperties": false}
           ]},
           "error": {"$ref": "#/components/schemas/RpcStatus"}
         },
@@ -3481,7 +3520,10 @@
           "createTime": {"type": "string", "format": "date-time"},
           "updateTime": {"type": "string", "format": "date-time"},
           "resultsAvailable": {"type": "boolean"},
-          "cancelable": {"type": "boolean"}
+          "cancelable": {"type": "boolean"},
+          "totalCount": {"type": "integer", "minimum": 1, "maximum": 100},
+          "succeededCount": {"type": "integer", "minimum": 0, "maximum": 100},
+          "failedRequests": {"type": "object", "description": "Zero-based input indices. An absent index does not imply success until the operation is done.", "additionalProperties": {"$ref": "#/components/schemas/RpcStatus"}}
         }
       },
       "RpcStatus": {

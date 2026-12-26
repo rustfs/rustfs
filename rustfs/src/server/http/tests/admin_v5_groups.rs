@@ -9,8 +9,9 @@ const GROUPS: &str = "/rustfs/admin/v5/groups";
 const TEAM: &str = "/rustfs/admin/v5/groups/team-alpha";
 const READER: &str = "info-no-policy";
 const LISTER: &str = "info-unrelated";
-const GROUP_WRITES: [&str; 5] = [
+const GROUP_WRITES: [&str; 6] = [
     "CreateGroup",
+    "BatchModifyGroupMembers",
     "AddGroupMembers",
     "RemoveGroupMembers",
     "EnableGroup",
@@ -338,5 +339,85 @@ fn admin_v5_groups_read_only_the_serving_iam_index() {
             assert_eq!(group["members"], json!(["users/info-allowed"]));
         })
         .await;
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_group_batch_replays_the_receipt_and_checks_both_directions() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-group-batch", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:AddUserToGroup"}]});
+        iam.set_policy(LISTER, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.policy_db_set(LISTER, UserType::Reg, false, LISTER).await.unwrap();
+        iam.add_users_to_group("team-alpha", vec!["info-allowed".to_owned()])
+            .await
+            .unwrap();
+        iam.set_group_status("team-alpha", false).await.unwrap();
+        iam.add_users_to_group("team-beta", Vec::new()).await.unwrap();
+        let config = config::Config::new("127.0.0.1:9001", Vec::new());
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let read = |key: &str, path: &str, query: &str| {
+            let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+            answer(edge.clone(), signed(path, query, "localhost:9001", key, secret, Signed::Header))
+        };
+        let submit = |key: &str, body: &Value| {
+            answer(
+                edge.clone(),
+                group_write(key, "/rustfs/admin/v5/groups:batchModifyMembers", "", Bytes::from(body.to_string())),
+            )
+        };
+        let original = v5_json(read(ROOT, TEAM, "").await, StatusCode::OK);
+        let id = uuid::Uuid::new_v4();
+        let delta = json!({"name":"groups/team-alpha","etag":original["etag"],"add":["users/quota-allowed"],"remove":["users/info-allowed"]});
+        let mut batch = json!({"requestId":id,"requests":[delta,delta]});
+        v5_json(submit(ROOT, &batch).await, StatusCode::BAD_REQUEST);
+        batch["requests"][1]["name"] = json!("groups/team-beta");
+        // The second group uses the first group's etag. Its failure cannot undo the first.
+        v5_json(submit(LISTER, &batch).await, StatusCode::FORBIDDEN);
+        assert_eq!(v5_json(read(ROOT, TEAM, "").await, StatusCode::OK), original);
+        let (first, concurrent) = tokio::join!(submit(ROOT, &batch), submit(ROOT, &batch));
+        let operation = v5_json(first, StatusCode::OK);
+        assert_eq!(v5_json(concurrent, StatusCode::OK)["name"], operation["name"]);
+        let name = format!("operations/batch-modify-group-members-{id}");
+        assert_eq!(operation["name"], name);
+        let path = format!("/rustfs/admin/v5/{name}");
+        v5_json(read(LISTER, &path, "").await, StatusCode::NOT_FOUND);
+        let final_op = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let op = v5_json(read(ROOT, &path, "").await, StatusCode::OK);
+                if op["done"] == true {
+                    break op;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("batch completion");
+        assert_eq!(final_op["metadata"]["state"], "PARTIAL");
+        assert_eq!(final_op["metadata"]["succeededCount"], 1);
+        assert_eq!(final_op["metadata"]["failedRequests"]["1"]["code"], 10);
+        assert_eq!(final_op["response"], json!({}));
+        let committed = v5_json(read(ROOT, TEAM, "").await, StatusCode::OK);
+        assert_eq!(committed["members"], json!(["users/quota-allowed"]));
+        assert_eq!(committed["status"], "DISABLED");
+        assert!(iam.get_group_description("team-beta").await.unwrap().members.is_empty());
+        let results = format!("{path}/results");
+        let page = v5_json(read(ROOT, &results, "pageSize=1").await, StatusCode::OK);
+        assert_eq!(page["results"][0]["inputIndex"], 0);
+        let next = format!("pageToken={}", page["nextPageToken"].as_str().unwrap());
+        let page = v5_json(read(ROOT, &results, &next).await, StatusCode::OK);
+        assert_eq!(page["results"][0]["inputIndex"], 1);
+        assert_eq!(page["results"][0]["state"], "FAILED");
+        let visible = v5_json(read(ROOT, "/rustfs/admin/v5/operations", "target=groups").await, StatusCode::OK);
+        assert_eq!(visible["operations"], json!([final_op]));
+        assert_eq!(v5_json(submit(ROOT, &batch).await, StatusCode::OK), final_op);
+        batch["requests"][0]["etag"] = committed["etag"].clone();
+        let conflict = v5_json(submit(ROOT, &batch).await, StatusCode::CONFLICT);
+        assert_eq!(conflict["error"]["details"][0]["reason"], "REQUEST_ID_REUSED");
+        assert_eq!(v5_json(read(ROOT, TEAM, "").await, StatusCode::OK), committed);
     });
 }
