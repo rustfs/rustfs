@@ -5,6 +5,7 @@ use super::*;
 use crate::storage::rpc::node_service::mrf::{self, MrfOperation, MrfReply};
 use futures::future::BoxFuture;
 use futures_util::{StreamExt, stream};
+use rustfs_heal::heal::mrf_queue::management::MrfLifecycleSummary;
 use uuid::Uuid;
 
 const ROOT: &str = "/v4/heal/mrf/cluster";
@@ -150,23 +151,29 @@ struct Observation {
     next_cursor: Option<String>,
 }
 
+fn add_pending(current: u64, summary: &MrfLifecycleSummary) -> Option<u64> {
+    // Durable responsibilities and best-effort intents occupy separate queues.
+    current
+        .checked_add(u64::try_from(summary.active_responsibility_count).ok()?)?
+        .checked_add(u64::try_from(summary.best_effort_queue_depth).ok()?)
+}
+
 fn summarize_cluster_mrf(nodes: &[NodeObservation]) -> Option<(usize, u64, u64, u64)> {
     let mut saw_summary = false;
-    let mut pending = 0usize;
+    let mut pending = 0u64;
     let mut recreate_failed_loops = 0u64;
     let mut scanner_heal_executed = 0u64;
     let mut read_repair_executed = 0u64;
     for node in nodes {
         if let Some(MrfReply::Summary { summary }) = &node.reply {
             saw_summary = true;
-            pending = pending
-                .saturating_add(summary.active_responsibility_count)
-                .saturating_add(summary.best_effort_queue_depth);
+            pending = add_pending(pending, summary).unwrap_or(u64::MAX);
             recreate_failed_loops = recreate_failed_loops.saturating_add(summary.recreate_failed_loops);
             scanner_heal_executed = scanner_heal_executed.saturating_add(summary.scanner_heal_executed);
             read_repair_executed = read_repair_executed.saturating_add(summary.read_repair_executed);
         }
     }
+    let pending = usize::try_from(pending).unwrap_or(usize::MAX);
     saw_summary.then_some((pending, recreate_failed_loops, scanner_heal_executed, read_repair_executed))
 }
 
@@ -204,6 +211,48 @@ fn unparked_cluster_mrf_pending(nodes: &[NodeObservation]) -> usize {
     unparked
 }
 
+async fn observe_summaries(route: &Route, index: usize, limit: usize, deadline: tokio::time::Instant) -> Vec<NodeObservation> {
+    stream::iter(route.nodes.iter().skip(index).take(limit).cloned().map(|node| async move {
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if budget.is_zero() {
+            return NodeObservation {
+                node_id: node.id,
+                host: node.host,
+                state: "budget_exceeded".into(),
+                reply: None,
+            };
+        }
+        route.observe(&node, MrfOperation::Summary {}, budget).await
+    }))
+    .buffered(4)
+    .collect()
+    .await
+}
+
+fn measured_pending(nodes: &[NodeObservation]) -> S3Result<(u64, Vec<String>)> {
+    let mut pending = None;
+    let mut unreachable = Vec::new();
+    for node in nodes {
+        if let Some(MrfReply::Summary { summary }) = &node.reply
+            && node.state == "ok"
+            && summary.checkpoint_readable
+        {
+            let count = add_pending(pending.unwrap_or(0), summary).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            pending = Some(count);
+        } else {
+            unreachable.push(node.node_id.clone());
+        }
+    }
+    Ok((pending.ok_or_else(|| s3_error!(ServiceUnavailable))?, unreachable))
+}
+
+pub(in crate::admin::handlers) async fn collect_heal_summary(req: &AdminRequest) -> S3Result<(u64, Vec<String>)> {
+    let route = Route::prepare(req)?;
+    // The unpaged summary has one shared deadline for the entire topology.
+    let nodes = observe_summaries(&route, 0, route.nodes.len(), tokio::time::Instant::now() + QUERY_TIMEOUT).await;
+    measured_pending(&nodes)
+}
+
 struct SummaryHandler;
 #[async_trait::async_trait]
 impl Operation for SummaryHandler {
@@ -215,30 +264,7 @@ impl Operation for SummaryHandler {
         let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
         let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
         let mut nodes = loop {
-            let observed: Vec<_> = stream::iter(route.nodes.iter().skip(index).take(limit).cloned().map(|node| {
-                let route = &route;
-                async move {
-                    if tokio::time::Instant::now() >= deadline {
-                        return NodeObservation {
-                            node_id: node.id,
-                            host: node.host,
-                            state: "budget_exceeded".into(),
-                            reply: None,
-                        };
-                    }
-                    route
-                        .observe(
-                            &node,
-                            MrfOperation::Summary {},
-                            deadline.saturating_duration_since(tokio::time::Instant::now()),
-                        )
-                        .await
-                }
-            }))
-            .buffered(4)
-            .collect()
-            .await;
-
+            let observed = observe_summaries(&route, index, limit, deadline).await;
             let all_ok = !observed.is_empty() && observed.iter().all(|node| node.state == "ok");
             if index != 0
                 || !all_ok
@@ -640,7 +666,7 @@ mod tests {
     use super::*;
     use crate::admin::operation::test_support::TestRequest;
     use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
-    use rustfs_heal::heal::mrf_queue::management::{MrfLifecycleSummary, MrfResponsibilityObservation};
+    use rustfs_heal::heal::mrf_queue::management::MrfResponsibilityObservation;
     use rustfs_heal::heal::mrf_queue::{MrfLegacyResponsibility, MrfLegacyResponsibilitySnapshot};
     use rustfs_iam::store::{
         Store as _, UserType,
@@ -809,6 +835,14 @@ mod tests {
                     })
                     .collect(),
             };
+            let expired = observe_summaries(&route, 0, route.nodes.len(), tokio::time::Instant::now()).await;
+            assert_eq!(expired.len(), 65);
+            assert!(
+                expired
+                    .iter()
+                    .all(|node| node.state == "budget_exceeded" && node.reply.is_none())
+            );
+            assert_eq!(expired[64].node_id, route.nodes[64].id);
             let uri: Uri = ROOT.parse().expect("summary URI");
             assert_eq!(parse_query(&uri, &route, CursorKind::Summary).unwrap(), (0, None, 32));
             for (index, count, next_index) in [(0, 32, Some(32)), (32, 32, Some(64)), (64, 1, None)] {
@@ -1388,5 +1422,65 @@ mod tests {
             },
         ];
         assert_eq!(summarize_cluster_mrf(&nodes), Some((4, 1, 12, 7)));
+        assert_eq!(measured_pending(&nodes).expect("readable nodes"), (4, vec![]));
+    }
+
+    #[test]
+    fn heal_summary_distinguishes_missing_and_unreadable_reports_from_measured_zero() {
+        let mut nodes = Vec::new();
+        for state in [
+            "timed_out",
+            "unsupported",
+            "invalid_peer_response",
+            "budget_exceeded",
+            "unavailable",
+            "error",
+        ] {
+            let mut node = node_observation(nodes.len(), state);
+            node.node_id = mrf::node_id(&node.host);
+            if state == "error" {
+                node.reply = Some(MrfReply::Summary {
+                    summary: MrfLifecycleSummary {
+                        checkpoint_readable: false,
+                        active_responsibility_count: 11,
+                        ..summary()
+                    },
+                });
+            }
+            nodes.push(node);
+        }
+        for missing in [&[][..], nodes.as_slice()] {
+            let err = measured_pending(missing).expect_err("no valid reports");
+            assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        }
+        let ids: Vec<_> = nodes.iter().map(|node| mrf::node_id(&node.host)).collect();
+        let mut ready = node_observation(nodes.len(), "ok");
+        ready.reply = Some(MrfReply::Summary { summary: summary() });
+        nodes.push(ready);
+        assert_eq!(measured_pending(&nodes).expect("partial, known zero"), (0, ids));
+        assert_eq!(summarize_cluster_mrf(&nodes), Some((11, 0, 0, 0)), "v4 retains the cached count");
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn heal_summary_rejects_overflow_within_one_report_and_across_reports() {
+        let report = |index, active, depth| NodeObservation {
+            reply: Some(MrfReply::Summary {
+                summary: MrfLifecycleSummary {
+                    active_responsibility_count: active,
+                    best_effort_queue_depth: depth,
+                    ..summary()
+                },
+            }),
+            ..node_observation(index, "ok")
+        };
+        assert_eq!(measured_pending(&[report(0, usize::MAX, 0)]).expect("maximum").0, u64::MAX);
+        for nodes in [
+            vec![report(0, usize::MAX, 1)],
+            vec![report(0, usize::MAX, 0), report(1, 0, 1)],
+        ] {
+            assert_eq!(measured_pending(&nodes).expect_err("overflow").code(), &S3ErrorCode::ServiceUnavailable);
+            assert_eq!(summarize_cluster_mrf(&nodes), Some((usize::MAX, 0, 0, 0)));
+        }
     }
 }
