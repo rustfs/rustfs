@@ -1,10 +1,12 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Inspect the named site resync without invoking the legacy recovery path.
+//! Read a named run without invoking the legacy recovery path. The write
+//! handlers use this same manifest, revision and pagination contract.
 
 use super::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query, valid_id};
 use super::site_replication::read_site_resync_status;
+pub(super) use super::site_replication::resync_v5::{CancelSiteResyncV5Handler, CreateSiteResyncV5Handler};
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{
@@ -32,7 +34,7 @@ struct Query {
     page_token: Option<String>,
 }
 
-fn resource_id(raw: &str) -> S3Result<&str> {
+pub(super) fn resource_id(raw: &str) -> S3Result<&str> {
     if !valid_id(raw)
         || raw.len() > 255
         || !raw
@@ -161,6 +163,17 @@ fn page(peer: &str, status: &SRResyncOpStatus, manifest: &str, offset: usize, si
         "buckets": buckets,
     });
     Ok((response, (end < status.buckets.len()).then_some(end)))
+}
+
+pub(super) fn first_page(
+    deployment: Uuid,
+    peer: &str,
+    status: &mut SRResyncOpStatus,
+) -> S3Result<(String, Value, Option<usize>)> {
+    sort_manifest(status)?;
+    let manifest = manifest_id(deployment, peer, status)?;
+    let (response, next) = page(peer, status, &manifest, 0, page_size(None)?)?;
+    Ok((manifest, response, next))
 }
 
 #[async_trait::async_trait]

@@ -112,6 +112,7 @@ mod reads_v5;
 mod removal;
 #[cfg(test)]
 mod removal_tests;
+pub(super) mod resync_v5;
 pub(super) use health_v5::{GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler};
 pub(super) use network_v5::TestSiteNetworkV5Handler;
 pub(super) use reads_v5::{
