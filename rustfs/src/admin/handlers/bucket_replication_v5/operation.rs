@@ -16,8 +16,9 @@ use crate::admin::handlers::operation_claims_v5::{
 };
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use crate::admin::handlers::{
-    object_deletion_v5 as deletions, object_transfer_v5 as transfers, on_demand_migration as migrations,
-    quota_migration_v5 as quotas, site_replication::network_v5 as networks,
+    bucket_meta_v5 as imports, object_deletion_v5 as deletions, object_transfer_v5 as transfers,
+    on_demand_migration as migrations, quota_migration_v5 as quotas, replication::legacy_repair as legacy,
+    site_replication::network_v5 as networks, site_replication::rotation_v5 as rotations, tier,
 };
 use crate::admin::storage_api::runtime::ECStore;
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleRequest;
@@ -57,14 +58,31 @@ struct ListCursor {
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 enum Family {
     Groups,
+    Import,
     Quota,
     Deletion,
     Transfer,
     Provision,
+    LegacyRepair,
     Resume,
+    Rotation,
     Replication,
     Backfill,
     Network,
+    Tier,
+}
+
+impl Family {
+    fn standalone_target(self) -> Option<&'static str> {
+        match self {
+            Self::Import => Some("bucketMetadataImports"),
+            Self::Quota => Some("buckets"),
+            Self::LegacyRepair => Some("legacyReplicaMetadata"),
+            Self::Network | Self::Rotation => Some("siteReplication"),
+            Self::Tier => Some("tiers"),
+            _ => None,
+        }
+    }
 }
 
 impl ListCursor {
@@ -278,6 +296,18 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = read_export_operation(&mut req, store.clone(), name).await? {
             return Ok(operation);
         }
+        if let Some(operation) = imports::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
+        if let Some(operation) = legacy::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
+        if let Some(operation) = rotations::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
+        if let Some(operation) = tier::get_change(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = quotas::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
@@ -400,11 +430,12 @@ impl Operation for ListOperationsV5Handler {
         let store = authenticate_settings_request(&mut req).await?;
         let query: ListQuery = parse_query(req.uri().query())?;
         let groups_only = query.target.as_deref() == Some("groups");
-        let standalone = match query.target.as_deref() {
-            Some("buckets") => Some(Family::Quota),
-            Some("siteReplication") => Some(Family::Network),
-            _ => None,
-        };
+        let standalone = query.target.as_deref().filter(|target| {
+            matches!(
+                *target,
+                "buckets" | "siteReplication" | "bucketMetadataImports" | "legacyReplicaMetadata" | "tiers"
+            )
+        });
         let bucket = query
             .target
             .as_deref()
@@ -446,20 +477,24 @@ impl Operation for ListOperationsV5Handler {
         let mut more = false;
         'kinds: for family in [
             Family::Groups,
+            Family::Import,
             Family::Quota,
             Family::Deletion,
             Family::Transfer,
             Family::Provision,
+            Family::LegacyRepair,
             Family::Resume,
+            Family::Rotation,
             Family::Replication,
             Family::Backfill,
             Family::Network,
+            Family::Tier,
         ] {
             let groups = family == Family::Groups;
             if (replication_only && family != Family::Replication)
                 || (backfill_only && family != Family::Backfill)
-                || (bucket.is_some() && matches!(family, Family::Groups | Family::Quota | Family::Network))
-                || standalone.is_some_and(|target| target != family)
+                || (bucket.is_some() && (groups || family.standalone_target().is_some()))
+                || standalone.is_some() && standalone != family.standalone_target()
                 || (groups_only && !groups)
                 || cursor.as_ref().is_some_and(|c| c.family() > family)
             {
@@ -474,6 +509,10 @@ impl Operation for ListOperationsV5Handler {
                 let (ids, next) = match family {
                     Family::Groups => batch::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Deletion => deletions::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Import => imports::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::LegacyRepair => legacy::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Rotation => rotations::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Tier => tier::list_change_ids(store.clone(), &owner, start, continuation).await,
                     Family::Quota => quotas::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Network => networks::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Transfer => transfers::list_ids(store.clone(), &owner, start, continuation).await,
@@ -492,6 +531,10 @@ impl Operation for ListOperationsV5Handler {
                             Err(error) => Err(error),
                         },
                         Family::Deletion => deletions::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Import => imports::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::LegacyRepair => legacy::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Rotation => rotations::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Tier => tier::visible_change(&req, &store, id, Some(admitted_by)).await,
                         Family::Quota => quotas::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Network => networks::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Transfer => transfers::visible(&req, &store, id, Some(admitted_by)).await,

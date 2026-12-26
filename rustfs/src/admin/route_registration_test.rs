@@ -205,6 +205,29 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/legacyReplicaMetadata"),
         admin_route(Method::POST, "/v5/siteReplication:testNetwork"),
         admin_route(Method::POST, "/v5/buckets/{bucket}:recover"),
+        admin_route(Method::POST, "/v5/bucketMetadataExports"),
+        admin_route(Method::POST, "/v5/bucketMetadataImports"),
+        admin_route(Method::POST, "/v5/replicationDiffs"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}:repairReplicaMetadata"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}:repairReplicaTags"),
+        admin_route(Method::POST, "/v5/legacyReplicaMetadata:repair"),
+        admin_route(Method::POST, "/v5/siteResyncs"),
+        admin_route(Method::POST, "/v5/siteResyncs/{resync}:cancel"),
+        admin_route(Method::PATCH, "/v5/siteReplication"),
+        admin_route(Method::POST, "/v5/siteReplication:editState"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/replicationTargets"),
+        admin_route(Method::PATCH, "/v5/buckets/{bucket}/replicationTargets/{target}"),
+        admin_route(Method::POST, "/v5/siteReplication:rotateServiceAccount"),
+        admin_route(Method::PATCH, "/v5/replicationSites/{site}"),
+        admin_route(Method::POST, "/v5/tiers"),
+        admin_route(Method::PATCH, "/v5/tiers/{tier}"),
+        admin_route(Method::DELETE, "/v5/tiers/{tier}"),
+        admin_route(Method::POST, "/v5/tiers:clear"),
+        admin_route(Method::POST, "/v5/tiers/{tier}:retryCleanup"),
+        admin_route(Method::POST, "/v5/tiers/{tier}/mutations/{mutation}:cancel"),
+        admin_route(Method::POST, "/v5/recoveryRecords/{record}:export"),
+        admin_route(Method::POST, "/v5/transitionJobs"),
+        admin_route(Method::POST, "/v5/transitionJobs/{job}:cancel"),
         admin_route_sample(
             Method::POST,
             "/v5/bucketSetups/{setup}:resume",
@@ -1226,11 +1249,6 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
                     assert_eq!(body["required"].as_bool().unwrap_or(false), name != "CancelOperation", "{name}");
                 }
             }
-            let media = if name == "DownloadArtifact" {
-                "application/zip"
-            } else {
-                "application/json"
-            };
             let responses = operation["responses"].as_object().unwrap();
             let status = match name {
                 "SaveBucketReplicationRule" | "StartBucketBackfill" => "202",
@@ -1239,7 +1257,15 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
             assert!(responses.contains_key(status), "{name} must declare HTTP {status}");
             for (code, response) in responses {
                 if code.starts_with('2') {
-                    check_media(name, response, media);
+                    if name == "DownloadArtifact" {
+                        let content = response["content"].as_object().expect("artifact media");
+                        assert_eq!(content.len(), 2);
+                        for media in ["application/zip", "application/json"] {
+                            assert!(content[media]["schema"].is_object(), "{name}: {media}");
+                        }
+                    } else {
+                        check_media(name, response, "application/json");
+                    }
                 }
             }
             assert_eq!(responses["default"]["$ref"], "#/components/responses/Error", "{name}");

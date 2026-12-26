@@ -20,12 +20,42 @@
     "/uploads": {
       "post": {
         "operationId": "CreateUpload",
-        "description": "Reserve a short-lived upload for the caller and target. Reuse a request ID only for the same binding.",
-        "parameters": [{"name": "requestId", "in": "query", "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadBinding"}}}},
+        "description": "Reserve an encrypted 15-minute upload for the caller. IAM_IMPORT uses target iamImports and admin:ImportIAM. BUCKET_METADATA_IMPORT uses target bucketMetadataImports and admin:ImportBucketMetadata. Reusing a request ID with another binding is a conflict.",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadBinding"
+              }
+            }
+          }
+        },
         "responses": {
-          "200": {"description": "Reserved upload", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Upload"}}}},
-          "default": {"$ref": "#/components/responses/Error"}
+          "200": {
+            "description": "Reserved upload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -33,30 +63,125 @@
       "get": {
         "operationId": "GetUpload",
         "description": "Read the state of an unexpired upload. Requires ownership and permission for its purpose.",
-        "parameters": [{"name": "upload", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "parameters": [
+          {
+            "name": "upload",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:bucket-metadata-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
         "responses": {
-          "200": {"description": "Upload state", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Upload"}}}},
-          "default": {"$ref": "#/components/responses/Error"}
+          "200": {
+            "description": "Upload state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       },
       "delete": {
         "operationId": "DeleteUpload",
         "description": "Discard an unused upload if its ETag matches. Reusing the request ID with a different upload or ETag is a conflict.",
-        "parameters": [{"name": "upload", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}, {"name": "etag", "in": "query", "required": true, "schema": {"type": "string"}}, {"name": "requestId", "in": "query", "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "parameters": [
+          {
+            "name": "upload",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:bucket-metadata-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          },
+          {
+            "name": "etag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
         "responses": {
-          "200": {"description": "Upload discarded", "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}},
-          "default": {"$ref": "#/components/responses/Error"}
+          "200": {
+            "description": "Upload discarded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       },
       "put": {
         "operationId": "WriteUpload",
         "description": "Write one upload body. Ownership and purpose permission are rechecked before commit. A length or SHA-256 mismatch invalidates the upload.",
-        "parameters": [{"name": "upload", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
-        "servers": [{"url": "/rustfs/admin/media/v5"}],
-        "requestBody": {"required": true, "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+        "parameters": [
+          {
+            "name": "upload",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:bucket-metadata-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "servers": [
+          {
+            "url": "/rustfs/admin/media/v5"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
         "responses": {
-          "200": {"description": "Verified upload", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadReceipt"}}}},
-          "default": {"$ref": "#/components/responses/Error"}
+          "200": {
+            "description": "Verified upload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadReceipt"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -76,10 +201,31 @@
       "get": {
         "operationId": "GetArtifact",
         "description": "Read the description of an unexpired archive owned by the caller. Requires permission to export its source.",
-        "parameters": [{"name": "artifact", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "parameters": [
+          {
+            "name": "artifact",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
         "responses": {
-          "200": {"description": "Archive description", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Artifact"}}}},
-          "default": {"$ref": "#/components/responses/Error"}
+          "200": {
+            "description": "Archive description",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Artifact"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -87,46 +233,129 @@
       "get": {
         "operationId": "DownloadArtifact",
         "description": "Download an unexpired archive with a newly signed request from its owner. Requires current permission to export its source.",
-        "servers": [{"url": "/rustfs/admin/media/v5/artifacts"}],
-        "parameters": [{"name": "artifact", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+        "servers": [
+          {
+            "url": "/rustfs/admin/media/v5/artifacts"
+          }
+        ],
+        "parameters": [
+          {
+            "name": "artifact",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
         "responses": {
-          "200": {"description": "IAM ZIP attachment", "content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}},
-          "default": {"$ref": "#/components/responses/Error"}
+          "200": {
+            "description": "Uncached export bytes. A replication-diff artifact is an application/json ReplicationDiffReport.",
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests and backfill starts. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations and legacy metadata repairs. Read export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
-          {"name": "target", "in": "query", "schema": {"type": "string", "pattern": "^(groups|buckets|siteReplication|buckets/[^/]+(/replication|/backfill)?)$"}},
-          {"name": "filter", "in": "query", "description": "A single state equality, such as state = \"SUCCEEDED\".", "schema": {"type": "string"}},
-          {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
-          {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
+          {
+            "name": "target",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^(groups|buckets|siteReplication|tiers|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
+            }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "description": "A single state equality, such as state = \"SUCCEEDED\".",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "A page of visible operations.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OperationList"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationList"
+                }
+              }
+            }
           },
-          "default": {"$ref": "#/components/responses/Error"}
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read a group membership batch, object deletion or transfer, bucket provisioning, backfill start, replication rule save, quota migration, site network test or IAM export receipt owned by the caller, or the named site repair, rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
+        "description": "Read an authorized operation by its returned name. Bucket imports, exports, repairs, tier changes and site service account rotations require the original scope and credential. A missing, expired or replaced receipt returns 404.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"}}
+          {
+            "name": "operation",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+            }
+          }
         ],
         "responses": {
           "200": {
             "description": "The operation and its current state.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
-          "default": {"$ref": "#/components/responses/Error"}
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -1007,6 +1236,66 @@
                 "$ref": "#/components/responses/Error"
               }
             }
+          },
+          "post": {
+            "operationId": "CreateTier",
+            "description": "Probe the destination before adding a named tier. Validation never publishes the configuration. A duplicate name returns TIER_ALREADY_EXISTS. Requires admin:SetTier.",
+            "parameters": [
+              {
+                "name": "tierId",
+                "in": "query",
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[^/]+$"
+                }
+              },
+              {
+                "name": "validateOnly",
+                "in": "query",
+                "required": false,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              {
+                "name": "requestId",
+                "in": "query",
+                "required": false,
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                }
+              }
+            ],
+            "requestBody": {
+              "required": true,
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/CreateTierRequest"
+                  }
+                }
+              }
+            },
+            "responses": {
+              "200": {
+                "description": "The committed tier or a validated preview without a write etag.",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/Tier"
+                    }
+                  }
+                }
+              },
+              "409": {
+                "$ref": "#/components/responses/Error"
+              },
+              "default": {
+                "$ref": "#/components/responses/Error"
+              }
+            }
           }
         },
       "/tiers/{tier}/deletionCheck": {
@@ -1402,6 +1691,67 @@
               "$ref": "#/components/responses/Error"
             }
           }
+        },
+        "post": {
+          "operationId": "CreateReplicationTarget",
+          "description": "Register an ordinary remote S3 target after checking source and destination versioning and rejecting a loop. An explicit management origin must prove the same deployment as the S3 endpoint. Requires admin:SetBucketTarget on the source bucket and a signed JSON object up to 128 KiB. validateOnly probes the remote without saving the target or reserving a requestId. A preview ARN and etag do not commit a change. An explicit requestId deduplicates the same write by caller and deployment. Credentials, session tokens and TLS material are not returned.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            },
+            {
+              "name": "validateOnly",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "boolean"
+              }
+            },
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationTargetWrite"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Validated or saved replication target.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/BucketReplicationTarget"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
         }
       },
       "/buckets/{bucket}/replicationTargets/{target}": {
@@ -1409,17 +1759,131 @@
           "operationId": "DeleteReplicationTarget",
           "description": "Remove one unused replication target with admin:SetBucketTarget on the source bucket. Checks the target etag and all rule references under the same metadata transaction, including disabled rules and legacy Role.",
           "parameters": [
-            {"name": "bucket", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}},
-            {"name": "target", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}},
-            {"name": "etag", "in": "query", "required": true, "schema": {"type": "string"}}
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            },
+            {
+              "name": "target",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            },
+            {
+              "name": "etag",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
           ],
           "responses": {
             "200": {
               "description": "Target removed.",
-              "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": false
+                  }
+                }
+              }
             },
-            "409": {"$ref": "#/components/responses/Error"},
-            "default": {"$ref": "#/components/responses/Error"}
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        },
+        "patch": {
+          "operationId": "UpdateReplicationTarget",
+          "description": "Update the named ordinary target with its current etag. Existing rules, including disabled rules, keep their ARN. Omitted fields retain their previous values. When changing a remote origin or TLS trust settings, supply replacement credentials as well. Requires admin:SetBucketTarget on the source bucket and a signed JSON object up to 128 KiB. validateOnly probes the remote without saving the target or reserving a requestId. A preview ARN and etag do not commit a change. An explicit requestId deduplicates the same write by caller and deployment. Credentials, session tokens and TLS material are not returned.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            },
+            {
+              "name": "target",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            },
+            {
+              "name": "updateMask",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^(source|credentials|options)(,(source|credentials|options))*$",
+                "description": "Name each supplied top-level field exactly once."
+              }
+            },
+            {
+              "name": "validateOnly",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "boolean"
+              }
+            },
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateReplicationTargetRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Validated or saved replication target.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/BucketReplicationTarget"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
           }
         }
       },
@@ -1861,6 +2325,59 @@
               "$ref": "#/components/responses/Error"
             }
           }
+        },
+        "patch": {
+          "operationId": "UpdateSiteReplication",
+          "description": "Requires admin:SiteReplicationAdd. Change only expiration replication across the site set. propagationStatus AVAILABLE confirms peer delivery. UNAVAILABLE with reason PEER_EDIT_PENDING means the local commit includes durable delivery work that has not yet been confirmed. The topology etag includes management registration revisions. Without admin:SiteReplicationInfo the response has an empty sites array and sitesStatus PERMISSION_DENIED. Reuse requestId to recover the original result without another edit.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateSiteReplicationRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The local commit, projected using current read permissions.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SiteReplication"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          },
+          "parameters": [
+            {
+              "name": "updateMask",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "const": "replicateIlmExpiry"
+              }
+            },
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                "format": "uuid"
+              }
+            }
+          ]
         }
       },
       "/siteReplication/status": {
@@ -4055,6 +4572,952 @@
         }
       }
     },
+    "/bucketMetadataExports": {
+      "post": {
+        "operationId": "CreateBucketMetadataExport",
+        "description": "Checks admin:ExportBucketMetadata for each selected bucket. The signed JSON body is limited to 128 KiB. The completed operation returns an encrypted, caller-owned ZIP artifact valid for 15 minutes. Its download checks current authorization and the original bucket instances again. Target secrets and session tokens are redacted. Replay the same ordered selection to retrieve the original artifact without extending its lifetime.",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBucketMetadataExportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Completed operation with an Artifact response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/bucketMetadataImports": {
+      "post": {
+        "operationId": "CreateBucketMetadataImport",
+        "description": "Checks admin:ImportBucketMetadata for each destination bucket. Send at most 16 KiB of signed JSON referencing a caller-owned BUCKET_METADATA_IMPORT upload. Validate before applying. A preview has no stored operation and does not consume the upload. Its planId binds the caller, upload bytes, bucket instances and current configurations. Apply consumes the upload and writes only the selected configuration files. Up to 1000 ordinary buckets, 1 MiB expanded per member and 100 MiB expanded in total. Restore target secrets separately. Imported targets do not inherit repair endpoint registrations. Creation of missing buckets requires inactive site replication. Replay the same requestId after interruption to obtain the original report. Unconfirmed writes are not retried.",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBucketMetadataImportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview or completed import with an ImportReport response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted import. Poll the returned operation name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/replicationDiffs": {
+      "post": {
+        "operationId": "CreateReplicationDiff",
+        "description": "Requires admin:ReplicationDiff. A signed request up to 16 KiB scans at most 10000 versions in a configured bucket. The caller-owned encrypted application/json artifact expires after 15 minutes. Its ReplicationDiffReport includes pending and failed versions and records truncation even for an empty result. Use a narrower prefix after a truncated scan. Publication and download both check the original bucket incarnation. Replaying the same selection and request ID does not refresh the artifact.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateReplicationDiffRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Completed operation with an Artifact response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ]
+      }
+    },
+    "/buckets/{bucket}:repairReplicaMetadata": {
+      "post": {
+        "operationId": "RepairReplicaMetadata",
+        "description": "Repair a specific replica with the original audit records. The nested evidence retains its v3 serialized field names and receipt rules. Requires admin:RepairReplicationMetadata followed by s3:ReplicateTags for tag evidence or s3:ReplicateObject for CRC32 evidence on the exact destination key and version. Signed JSON up to 64 KiB. The request ID is scoped to this operation and principal. A replay always rechecks access. Never retry an unconfirmed write automatically.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepairReplicaMetadataRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed repair",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ]
+      }
+    },
+    "/buckets/{bucket}:repairReplicaTags": {
+      "post": {
+        "operationId": "RepairReplicaTags",
+        "description": "Fill missing tags on a replica version. Checks s3:ReplicateTags against the requested tag set and exact destination. Rechecks the tag revision under lock and retains the original tag clock. A different stored tag set is never overwritten. Signed JSON up to 64 KiB. The request ID is scoped to this operation and principal. A replay always rechecks access. Never retry an unconfirmed write automatically.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepairReplicaTagsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed repair",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ]
+      }
+    },
+    "/legacyReplicaMetadata:repair": {
+      "post": {
+        "operationId": "RepairLegacyReplicaMetadata",
+        "description": "Requires admin:RepairReplicationMetadata. A signed body up to 64 KiB selects the caller-bound preview without overriding the bucket, prefix or target. A validation reruns the read-only check and returns a transient operation whose completed count is the number of confirmed candidates. Applying rechecks the exact source generation, version, tag revision, target selection and live replica report before each missing-tag repair. A batch has at most 10000 candidates. Reusing the request ID returns the stored operation without resending uncertain writes. Use a new preview to reassess any failures.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepairLegacyReplicaMetadataRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Validated or completed operation with a MigrationReport response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "202": {
+            "description": "Accepted. Query the operation by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/siteResyncs": {
+      "post": {
+        "operationId": "CreateSiteResync",
+        "description": "Requires admin:SiteReplicationResync on a single-node deployment. Use the same optional requestId to recover a previous response without starting more work. Admits one active resync per remote deployment. Only targets named by the site replication rules are eligible.",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSiteResyncRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The original run and first page of results. Continue via GetSiteResync.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteResync"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteResyncs/{resync}:cancel": {
+      "post": {
+        "operationId": "CancelSiteResync",
+        "description": "Requires admin:SiteReplicationResync on a single-node deployment. Use the same optional requestId to recover a previous response without starting more work. Stops only the named active resync at its current etag. Read the run again if its generation, manifest or phase changes.",
+        "parameters": [
+          {
+            "name": "resync",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[-A-Za-z0-9_.]+$",
+              "maxLength": 255
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelSiteResyncRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The original run and first page of results. Continue via GetSiteResync.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteResync"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication:editState": {
+      "post": {
+        "operationId": "EditSiteReplicationState",
+        "description": "Requires admin:SiteReplicationOperation. Correct expiration flags for existing local peer records only. Does not admit or remove peers, change addresses or schedule peer writes. A pending shared edit blocks this repair. The topology etag includes management registration revisions. Without admin:SiteReplicationInfo the response has an empty sites array and sitesStatus PERMISSION_DENIED. Reuse requestId to recover the original result without another edit.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditSiteReplicationStateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The local commit, projected using current read permissions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteReplication"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication:rotateServiceAccount": {
+      "post": {
+        "operationId": "RotateSiteServiceAccount",
+        "description": "Requires admin:SiteReplicationOperation. Supported only on a single-node deployment. Submit a signed JSON object of at most 16 KiB with the current siteReplication etag. Incomplete peer sets are rejected before the service account changes. A pending rotation keeps its original credentials across restarts and completes only after each peer confirms the handoff. Retry with the same requestId and arguments to read the original operation. The service keeps up to 256 unexpired receipts for 30 days and rejects new rotations if full. The operation is not cancelable.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateSiteServiceAccountRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Caller-owned operation. A running rotation has no response. Successful handoff returns SiteStatus with state ROTATED and no credentials or peer inventory.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/replicationSites/{site}": {
+      "patch": {
+        "operationId": "UpdateReplicationSite",
+        "description": "Requires admin:SiteReplicationAdd. Single-node deployments only. Use the member etag, an exact comma-separated top-level field mask without duplicates, and a signed JSON object of at most 16 KiB. Establish changed origins first through the existing management registration on every site. This method confirms management and S3 deployment identity again before applying the member edit. Submit S3 moves separately from renames or options. A pending move is resumed by the existing endpoint-refresh journal. Reuse requestId and the original arguments to read a committed result without another edit.",
+        "parameters": [
+          {
+            "name": "site",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9._-]{1,255}$"
+            }
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:displayName|s3Endpoint|adminEndpoint|options)(?:,(?:displayName|s3Endpoint|adminEndpoint|options)){0,3}$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateReplicationSiteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One updated site. An unavailable propagationStatus indicates that the local change was recorded but delivery is still pending.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationSite"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/tiers/{tier}": {
+      "patch": {
+        "operationId": "UpdateTier",
+        "description": "Refresh a tier against the exact configuration revision. Supplied source values must identify the existing destination. Omitting credentials preserves them. Requires admin:SetTier.",
+        "parameters": [
+          {
+            "name": "tier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "credentials",
+                "source",
+                "credentials,source",
+                "source,credentials"
+              ]
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTierRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The committed tier without credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tier"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "DeleteTier",
+        "description": "Remove a tier after rechecking the revision and references. A tier still in use returns TIER_IN_USE. Requires admin:SetTier.",
+        "parameters": [
+          {
+            "name": "tier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "etag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[a-f0-9]{64}\"$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tier-change operation with an empty result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The original operation is still pending. Read its operation name to check the result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/tiers:clear": {
+      "post": {
+        "operationId": "ClearTiers",
+        "description": "Check every selected revision and reference, then remove only the confirmed tiers in one configuration update. Requires admin:SetTier.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClearTiersRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tier-change operation with a migration report.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The original operation is still pending. Read its operation name to check the result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/tiers/{tier}:retryCleanup": {
+      "post": {
+        "operationId": "RetryTierCleanup",
+        "description": "Rescan cleanup for a failed mutation only on its original backend and configuration. The original mutation remains terminal. Requires admin:SetTier.",
+        "parameters": [
+          {
+            "name": "tier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryTierCleanupRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The cleanup scan was accepted. The response identifies the original tier mutation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The original operation is still pending. Read its operation name to check the result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/tiers/{tier}/mutations/{mutation}:cancel": {
+      "post": {
+        "operationId": "CancelTierMutation",
+        "description": "Cancel the named scanning mutation only while its observed phase remains current. Requires admin:SetTier.",
+        "parameters": [
+          {
+            "name": "tier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "mutation",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelTierMutationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The new phase for the same mutation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TierMutation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/recoveryRecords/{record}:export": {
+      "post": {
+        "operationId": "ExportRecoveryRecord",
+        "description": "Recheck a caller-bound observation and export the associated recovery evidence as a private JSON artifact. Requires admin:SetTier.",
+        "parameters": [
+          {
+            "name": "record",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExportRecoveryRecordRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The operation identifies an artifact available to the original caller.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/transitionJobs": {
+      "post": {
+        "operationId": "CreateTransitionJob",
+        "description": "Requires admin:SetTier. Accepts up to 16 KiB of signed JSON. Starts a durable asynchronous scan for up to 10,000 objects. Legacy enqueue-only submissions have no durable resource. The same caller and requestId identify one job and the same input and bucket generation are required for a replay. An active scan on that bucket conflicts. An interrupted admission is not resubmitted.",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTransitionJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Replay of an existing terminal job.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransitionJob"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Job accepted. Read its name to observe progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransitionJob"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/transitionJobs/{job}:cancel": {
+      "post": {
+        "operationId": "CancelTransitionJob",
+        "description": "Requires admin:SetTier. Accepts up to 16 KiB of signed JSON. The current running job lease and decision state must still match the supplied etag. Ordinary scan progress does not invalidate it. Cancellation is cooperative. An accepted requestId can be replayed to read current progress without stopping another job.",
+        "parameters": [
+          {
+            "name": "job",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelTransitionJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cancellation recorded or a previous cancellation replayed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransitionJob"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/buckets/{bucket}/objectDeletions": {
       "post": {
         "operationId": "CreateObjectDeletion",
@@ -4452,38 +5915,168 @@
       "UploadBinding": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["purpose", "target", "sizeBytes", "sha256"],
+        "required": [
+          "purpose",
+          "target",
+          "sizeBytes",
+          "sha256"
+        ],
         "properties": {
-          "purpose": {"type": "string", "enum": ["IAM_IMPORT"]},
-          "target": {"type": "string", "enum": ["iamImports"]},
-          "sizeBytes": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "Byte length, at most 10485760."},
-          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-        }
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "IAM_IMPORT",
+              "BUCKET_METADATA_IMPORT"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "iamImports",
+              "bucketMetadataImports"
+            ]
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$",
+            "description": "Decimal byte length. At most 104857600 for bucket metadata and 10485760 otherwise."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "purpose": {
+                "const": "IAM_IMPORT"
+              },
+              "target": {
+                "const": "iamImports"
+              }
+            }
+          },
+          {
+            "properties": {
+              "purpose": {
+                "const": "BUCKET_METADATA_IMPORT"
+              },
+              "target": {
+                "const": "bucketMetadataImports"
+              }
+            }
+          }
+        ]
       },
       "Upload": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "purpose", "target", "sizeBytes", "sha256", "state", "expireTime", "etag"],
+        "required": [
+          "name",
+          "purpose",
+          "target",
+          "sizeBytes",
+          "sha256",
+          "state",
+          "expireTime",
+          "etag"
+        ],
         "properties": {
-          "name": {"type": "string"},
-          "purpose": {"type": "string", "enum": ["IAM_IMPORT"]},
-          "target": {"type": "string", "enum": ["iamImports"]},
-          "sizeBytes": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "Byte length, at most 10485760."},
-          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-          "state": {"type": "string", "enum": ["PENDING", "READY", "INVALID", "CONSUMED"]},
-          "expireTime": {"type": "string", "format": "date-time"},
-          "etag": {"type": "string"}
-        }
+          "name": {
+            "type": "string"
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "IAM_IMPORT",
+              "BUCKET_METADATA_IMPORT"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "iamImports",
+              "bucketMetadataImports"
+            ]
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$",
+            "description": "Decimal byte length. At most 104857600 for bucket metadata and 10485760 otherwise."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "READY",
+              "INVALID",
+              "CONSUMED"
+            ]
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "etag": {
+            "type": "string"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "purpose": {
+                "const": "IAM_IMPORT"
+              },
+              "target": {
+                "const": "iamImports"
+              }
+            }
+          },
+          {
+            "properties": {
+              "purpose": {
+                "const": "BUCKET_METADATA_IMPORT"
+              },
+              "target": {
+                "const": "bucketMetadataImports"
+              }
+            }
+          }
+        ]
       },
       "UploadReceipt": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "sizeBytes", "sha256", "state"],
+        "required": [
+          "name",
+          "sizeBytes",
+          "sha256",
+          "state"
+        ],
         "properties": {
-          "name": {"type": "string"},
-          "sizeBytes": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "Byte length, at most 10485760."},
-          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-          "state": {"type": "string", "enum": ["READY"]}
+          "name": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$",
+            "description": "Decimal byte length. At most 104857600 for bucket metadata and 10485760 otherwise."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "READY"
+            ]
+          }
         }
       },
       "CreateIamExportRequest": {
@@ -4498,13 +6091,38 @@
       "Artifact": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "mediaType", "sizeBytes", "sha256", "expireTime"],
+        "required": [
+          "name",
+          "mediaType",
+          "sizeBytes",
+          "sha256",
+          "expireTime"
+        ],
         "properties": {
-          "name": {"type": "string", "pattern": "^artifacts/[^/]+$"},
-          "mediaType": {"type": "string", "const": "application/zip"},
-          "sizeBytes": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "ZIP byte length, at most 10485760."},
-          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-          "expireTime": {"type": "string", "format": "date-time"}
+          "name": {
+            "type": "string",
+            "pattern": "^artifacts/[^/]+$"
+          },
+          "mediaType": {
+            "type": "string",
+            "enum": [
+              "application/zip",
+              "application/json"
+            ]
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$",
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for replication diffs and 10485760 otherwise."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time"
+          }
         }
       },
       "ApiCapabilities": {
@@ -5596,6 +7214,11 @@
               },
               "provider": {
                 "type": "string"
+              },
+              "etag": {
+                "type": "string",
+                "pattern": "^\"[a-f0-9]{64}\"$",
+                "description": "Configuration revision for conditional writes, omitted for an unversioned legacy source."
               }
             },
             "required": [
@@ -5636,17 +7259,44 @@
           "TierListEntry": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "provider"],
+            "required": [
+              "name",
+              "provider"
+            ],
             "properties": {
-              "name": {"type": "string"},
-              "provider": {"type": "string"},
-              "endpoint": {"type": "string"},
-              "bucket": {"type": "string"},
-              "prefix": {"type": "string"},
-              "region": {"type": "string"},
-              "inventory": {"$ref": "#/components/schemas/TierCounters"},
-              "transitionsLast24h": {"$ref": "#/components/schemas/TierCounters"},
-              "transitionsUpdatedAt": {"type": "string", "format": "date-time"}
+              "name": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "endpoint": {
+                "type": "string"
+              },
+              "bucket": {
+                "type": "string"
+              },
+              "prefix": {
+                "type": "string"
+              },
+              "region": {
+                "type": "string"
+              },
+              "inventory": {
+                "$ref": "#/components/schemas/TierCounters"
+              },
+              "transitionsLast24h": {
+                "$ref": "#/components/schemas/TierCounters"
+              },
+              "transitionsUpdatedAt": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "etag": {
+                "type": "string",
+                "pattern": "^\"[a-f0-9]{64}\"$",
+                "description": "Configuration revision for conditional writes, omitted for an unversioned legacy source."
+              }
             }
           },
           "TierCounters": {
@@ -5980,29 +7630,110 @@
       },
       "Operation": {
         "type": "object",
-        "required": ["name", "done", "metadata"],
+        "required": [
+          "name",
+          "done",
+          "metadata"
+        ],
         "properties": {
-          "name": {"type": "string", "pattern": "^operations/[^/]+$"},
-          "done": {"type": "boolean"},
-          "metadata": {"$ref": "#/components/schemas/OperationMetadata"},
-          "response": {"oneOf": [
-            {"$ref": "#/components/schemas/BucketSetup"},
-            {"$ref": "#/components/schemas/SavedReplicationRule"},
-            {"$ref": "#/components/schemas/DeletionResult"},
-            {"$ref": "#/components/schemas/TransferResult"},
-            {"$ref": "#/components/schemas/BucketBackfill"},
-            {"$ref": "#/components/schemas/MigrationReport"},
-            {"$ref": "#/components/schemas/NetworkReport"},
-            {"$ref": "#/components/schemas/Rebalance"},
-            {"$ref": "#/components/schemas/RekeyStatus"},
-            {"$ref": "#/components/schemas/Artifact"},
-            {"type": "object", "additionalProperties": false}
-          ]},
-          "error": {"$ref": "#/components/schemas/RpcStatus"}
+          "name": {
+            "type": "string",
+            "pattern": "^operations/[^/]+$"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/OperationMetadata"
+          },
+          "response": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BucketSetup"
+              },
+              {
+                "$ref": "#/components/schemas/SavedReplicationRule"
+              },
+              {
+                "$ref": "#/components/schemas/DeletionResult"
+              },
+              {
+                "$ref": "#/components/schemas/TransferResult"
+              },
+              {
+                "$ref": "#/components/schemas/BucketBackfill"
+              },
+              {
+                "$ref": "#/components/schemas/MigrationReport"
+              },
+              {
+                "$ref": "#/components/schemas/NetworkReport"
+              },
+              {
+                "$ref": "#/components/schemas/Rebalance"
+              },
+              {
+                "$ref": "#/components/schemas/RekeyStatus"
+              },
+              {
+                "$ref": "#/components/schemas/Artifact"
+              },
+              {
+                "$ref": "#/components/schemas/TierMutation"
+              },
+              {
+                "$ref": "#/components/schemas/ImportReport"
+              },
+              {
+                "$ref": "#/components/schemas/SiteStatus"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false
+              }
+            ]
+          },
+          "error": {
+            "$ref": "#/components/schemas/RpcStatus"
+          }
         },
-        "if": {"properties": {"done": {"const": true}}},
-        "then": {"oneOf": [{"required": ["response"]}, {"required": ["error"]}]},
-        "else": {"not": {"anyOf": [{"required": ["response"]}, {"required": ["error"]}]}}
+        "if": {
+          "properties": {
+            "done": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "oneOf": [
+            {
+              "required": [
+                "response"
+              ]
+            },
+            {
+              "required": [
+                "error"
+              ]
+            }
+          ]
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "response"
+                ]
+              },
+              {
+                "required": [
+                  "error"
+                ]
+              }
+            ]
+          }
+        }
       },
       "OperationMetadata": {
         "type": "object",
@@ -6835,6 +8566,12 @@
             },
             "health": {
               "$ref": "#/components/schemas/SiteStatus"
+            },
+            "sitesStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "propagationStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
             }
           }
         },
@@ -6842,9 +8579,6 @@
           "type": "object",
           "required": [
             "name",
-            "displayName",
-            "s3Endpoint",
-            "state",
             "etag"
           ],
           "properties": {
@@ -6868,8 +8602,15 @@
             },
             "etag": {
               "$ref": "#/components/schemas/Etag"
+            },
+            "detailsStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "propagationStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
             }
-          }
+          },
+          "description": "Topology reads include the current site details. options.pendingS3Endpoint identifies a verified S3 address awaiting promotion. A write without admin:SiteReplicationInfo returns only the site name, etag, submitted public values, propagationStatus and detailsStatus PERMISSION_DENIED."
         },
         "SiteQueue": {
           "type": "object",
@@ -9335,6 +11076,1152 @@
             }
           }
         }
+      },
+      "CreateBucketMetadataExportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "buckets"
+        ],
+        "properties": {
+          "buckets": {
+            "type": "array",
+            "uniqueItems": true,
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 63,
+              "pattern": "^[a-z0-9][a-z0-9.-]+[a-z0-9]$"
+            },
+            "description": "Explicit ordinary bucket names in archive order."
+          }
+        }
+      },
+      "CreateBucketMetadataImportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "upload",
+          "validateOnly"
+        ],
+        "properties": {
+          "upload": {
+            "type": "string",
+            "pattern": "^uploads/bucket-metadata-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "validateOnly": {
+            "type": "boolean"
+          },
+          "planId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "if": {
+          "properties": {
+            "validateOnly": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "not": {
+            "required": [
+              "planId"
+            ]
+          }
+        },
+        "else": {
+          "required": [
+            "planId"
+          ]
+        }
+      },
+      "ImportReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "applied",
+          "skipped",
+          "failed"
+        ],
+        "properties": {
+          "applied": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "skipped": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "unconfirmed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          },
+          "artifact": {
+            "type": "string"
+          },
+          "planId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      },
+      "CreateReplicationDiffRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 1
+          },
+          "prefix": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Literal key prefix of at most 1024 UTF-8 bytes."
+          }
+        },
+        "required": [
+          "bucket"
+        ]
+      },
+      "ReplicationDiffEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, passed literally once. Preserve slashes, spaces, plus signs and percent signs without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sizeBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "deleteMarker": {
+            "type": "boolean"
+          },
+          "replicationStatus": {
+            "enum": [
+              "PENDING",
+              "FAILED"
+            ]
+          },
+          "lastModified": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "object",
+          "sizeBytes",
+          "deleteMarker",
+          "replicationStatus"
+        ]
+      },
+      "ReplicationDiffReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 1
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "scannedVersions": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "entries": {
+            "type": "array",
+            "maxItems": 10000,
+            "items": {
+              "$ref": "#/components/schemas/ReplicationDiffEntry"
+            }
+          }
+        },
+        "required": [
+          "bucket",
+          "prefix",
+          "scannedVersions",
+          "truncated",
+          "entries"
+        ]
+      },
+      "Receipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "accepted"
+        ]
+      },
+      "ReplicaVersionEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 1
+          },
+          "bucket_incarnation_id": {
+            "type": "string",
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            }
+          },
+          "version_id": {
+            "type": "string",
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            }
+          },
+          "data_dir": {
+            "type": "string",
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            }
+          },
+          "etag": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "object_mtime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "user_metadata": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            }
+          }
+        },
+        "required": [
+          "bucket",
+          "bucket_incarnation_id",
+          "version_id",
+          "data_dir",
+          "etag",
+          "object_mtime",
+          "user_metadata",
+          "tags"
+        ]
+      },
+      "ReplicaRepairEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, passed literally once. Preserve slashes, spaces, plus signs and percent signs without URL encoding."
+          },
+          "source_release": {
+            "const": "1.0.0-beta.11"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ReplicaVersionEvidence"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ReplicaVersionEvidence"
+          },
+          "body_size": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          },
+          "body_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "source_target_receipt_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[!-~]+$"
+          },
+          "target_receipt_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[!-~]+$"
+          },
+          "target_last_category_write_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[!-~]+$"
+          },
+          "repair": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "tags"
+                  },
+                  "source_tag_request_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "^[!-~]+$"
+                  },
+                  "source_tagging_timestamp": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "source_tag_request_id",
+                  "source_tagging_timestamp"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "crc32"
+                  },
+                  "value": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "target_receipt": {
+                    "enum": [
+                      "single_put_without_protocol_checksum",
+                      "single_put_with_matching_protocol_crc32"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "value",
+                  "target_receipt"
+                ]
+              }
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "source_release",
+          "source",
+          "target",
+          "body_size",
+          "body_sha256",
+          "source_target_receipt_id",
+          "target_receipt_id",
+          "target_last_category_write_id",
+          "repair"
+        ]
+      },
+      "RepairReplicaMetadataRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, passed literally once. Preserve slashes, spaces, plus signs and percent signs without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            }
+          },
+          "expectedDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Lowercase SHA-256 of the full object bytes from the historical evidence. Must equal metadata.body_sha256."
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/ReplicaRepairEvidence"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Nonblank audit reason without control characters, up to 512 UTF-8 bytes."
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "object",
+          "versionId",
+          "expectedDigest",
+          "metadata",
+          "reason"
+        ]
+      },
+      "RepairReplicaTagsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, passed literally once. Preserve slashes, spaces, plus signs and percent signs without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            }
+          },
+          "expectedDigest": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[!#-~]+$",
+            "description": "The selected replica version’s S3 entity tag without the surrounding double quotes. A multipart suffix is part of the entity tag."
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            },
+            "minItems": 1
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "object",
+          "versionId",
+          "expectedDigest",
+          "tags"
+        ]
+      },
+      "RepairLegacyReplicaMetadataRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384,
+            "description": "Opaque plan issued to this caller by GetLegacyReplicaMetadata."
+          },
+          "etag": {
+            "type": "string",
+            "description": "The quoted etag returned with this plan."
+          },
+          "validateOnly": {
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "planId",
+          "etag",
+          "validateOnly"
+        ]
+      },
+      "CreateSiteResyncRequest": {
+        "type": "object",
+        "required": [
+          "site"
+        ],
+        "properties": {
+          "site": {
+            "type": "string",
+            "pattern": "^(replicationSites/)?[-A-Za-z0-9_.]{1,255}$",
+            "description": "A remote deployment ID or replicationSites name."
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(buckets/)?[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$",
+              "description": "An existing ordinary S3 bucket, as a bare name or buckets resource name."
+            },
+            "uniqueItems": true,
+            "minItems": 1,
+            "description": "Optional subset. Omit to include all ordinary buckets. An empty selection is invalid."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CancelSiteResyncRequest": {
+        "type": "object",
+        "required": [
+          "etag"
+        ],
+        "properties": {
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateSiteReplicationRequest": {
+        "type": "object",
+        "required": [
+          "name",
+          "etag",
+          "replicateIlmExpiry"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "siteReplication"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "replicateIlmExpiry": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "EditSiteReplicationStateRequest": {
+        "type": "object",
+        "required": [
+          "etag",
+          "changes",
+          "reason"
+        ],
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "changes": {
+            "type": "object",
+            "required": [
+              "peers"
+            ],
+            "properties": {
+              "peers": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "replicateIlmExpiry"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^replicationSites/[-A-Za-z0-9_.]{1,255}$"
+                    },
+                    "replicateIlmExpiry": {
+                      "type": "boolean"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "description": "Existing peer flags to repair locally. Each peer must appear exactly once."
+              }
+            },
+            "additionalProperties": false
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "A nonblank single-line reason, at most 512 UTF-8 bytes."
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateReplicationTargetRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "provider",
+              "endpoint",
+              "bucket"
+            ],
+            "properties": {
+              "provider": {
+                "const": "S3"
+              },
+              "endpoint": {
+                "type": "string",
+                "format": "uri"
+              },
+              "bucket": {
+                "type": "string"
+              },
+              "region": {
+                "type": "string"
+              }
+            }
+          },
+          "credentials": {
+            "type": "object",
+            "writeOnly": true,
+            "additionalProperties": false,
+            "required": [
+              "accessKey",
+              "secretKey"
+            ],
+            "properties": {
+              "accessKey": {
+                "type": "string"
+              },
+              "secretKey": {
+                "type": "string"
+              },
+              "sessionToken": {
+                "type": "string"
+              },
+              "expiration": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          },
+          "options": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "replicationSync": {
+                "type": "boolean"
+              },
+              "bandwidthLimit": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "disableProxy": {
+                "type": "boolean"
+              },
+              "skipTlsVerify": {
+                "type": "boolean"
+              },
+              "caCertPem": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "adminEndpoint": {
+                "type": "string",
+                "description": "Optional HTTP(S) origin for replica metadata repair. Empty clears the binding."
+              }
+            },
+            "minProperties": 1
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/replicationTargets/[^/]+$"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        },
+        "required": [
+          "name",
+          "etag"
+        ],
+        "minProperties": 3
+      },
+      "RotateSiteServiceAccountRequest": {
+        "type": "object",
+        "required": [
+          "etag",
+          "sites"
+        ],
+        "properties": {
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "sites": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(?:replicationSites/)?(?!\\.{1,2}$)[A-Za-z0-9._-]{1,255}$"
+            },
+            "uniqueItems": true,
+            "minItems": 1,
+            "description": "List every remote site by deployment ID or canonical replicationSites name. The local site is optional. Partial selections and duplicate aliases are rejected because the credential is shared by the entire topology."
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateReplicationSiteRequest": {
+        "type": "object",
+        "required": [
+          "name",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^replicationSites/(?!\\.{1,2}$)[A-Za-z0-9._-]{1,255}$"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "displayName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "A unique, nonblank site name of at most 255 UTF-8 bytes."
+          },
+          "adminEndpoint": {
+            "type": "string",
+            "format": "uri",
+            "description": "Verified HTTP or HTTPS origin with no user information, path, query or fragment."
+          },
+          "s3Endpoint": {
+            "type": "string",
+            "format": "uri",
+            "description": "Verified HTTP or HTTPS origin with no user information, path, query or fragment."
+          },
+          "options": {
+            "type": "object",
+            "properties": {
+              "sync": {
+                "type": "string",
+                "enum": [
+                  "ENABLED",
+                  "DISABLED"
+                ]
+              },
+              "replicateIlmExpiry": {
+                "type": "boolean"
+              },
+              "bandwidthSet": {
+                "type": "boolean"
+              },
+              "bandwidthLimitPerBucket": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,19})$"
+              }
+            },
+            "additionalProperties": false,
+            "minProperties": 1,
+            "dependentRequired": {
+              "bandwidthSet": [
+                "bandwidthLimitPerBucket"
+              ],
+              "bandwidthLimitPerBucket": [
+                "bandwidthSet"
+              ]
+            },
+            "description": "Specify only changed fields. Set the bandwidth and its unsigned decimal limit together. Clearing bandwidth requires a limit of zero."
+          }
+        },
+        "additionalProperties": false,
+        "minProperties": 3
+      },
+      "TierSource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "bucket"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "s3",
+              "rustfs",
+              "minio",
+              "wasabi",
+              "azure",
+              "aliyun",
+              "gcs",
+              "r2",
+              "tencent",
+              "huaweicloud"
+            ]
+          },
+          "bucket": {
+            "type": "string",
+            "minLength": 1
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          },
+          "options": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "storageClass": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "TierCredentials": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "accessKey": {
+            "type": "string",
+            "minLength": 1
+          },
+          "secretKey": {
+            "type": "string",
+            "minLength": 1
+          },
+          "creds": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "writeOnly": true,
+        "oneOf": [
+          {
+            "required": [
+              "accessKey",
+              "secretKey"
+            ],
+            "not": {
+              "required": [
+                "creds"
+              ]
+            }
+          },
+          {
+            "required": [
+              "creds"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "accessKey"
+                  ]
+                },
+                {
+                  "required": [
+                    "secretKey"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "Tier": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "source",
+          "credentialsConfigured",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^tiers/[^/]+$"
+          },
+          "source": {
+            "$ref": "#/components/schemas/TierSource"
+          },
+          "credentialsConfigured": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "VALIDATED"
+            ]
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[a-f0-9]{64}\"$"
+          }
+        }
+      },
+      "CreateTierRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "credentials"
+        ],
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/TierSource"
+          },
+          "credentials": {
+            "$ref": "#/components/schemas/TierCredentials"
+          }
+        }
+      },
+      "UpdateTierRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^tiers/[^/]+$"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[a-f0-9]{64}\"$"
+          },
+          "source": {
+            "$ref": "#/components/schemas/TierSource"
+          },
+          "credentials": {
+            "$ref": "#/components/schemas/TierCredentials"
+          }
+        }
+      },
+      "ClearTiersRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tiers",
+          "confirm"
+        ],
+        "properties": {
+          "tiers": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "etag"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^tiers/[^/]+$"
+                },
+                "etag": {
+                  "type": "string",
+                  "pattern": "^\"[a-f0-9]{64}\"$"
+                }
+              }
+            }
+          },
+          "confirm": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "RetryTierCleanupRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "mutationId",
+          "etag"
+        ],
+        "properties": {
+          "mutationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[a-f0-9]{64}\"$"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "CancelTierMutationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag"
+        ],
+        "properties": {
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[a-f0-9]{64}\"$"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "ExportRecoveryRecordRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "observationReceipt"
+        ],
+        "properties": {
+          "observationReceipt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "CreateTransitionJobRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63
+          },
+          "prefix": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Exact object prefix up to 1,024 UTF-8 bytes. No prefix selects the whole bucket."
+          },
+          "tier": {
+            "type": "string",
+            "minLength": 1,
+            "description": "An existing transition tier name. No tier includes all applicable lifecycle rules."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "ASYNC"
+            ]
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false,
+            "description": "Scan and count eligible versions without submitting transitions."
+          }
+        },
+        "required": [
+          "bucket",
+          "mode"
+        ]
+      },
+      "CancelTransitionJobRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "etag"
+        ]
       },
       "CreateObjectDeletionRequest": {
         "oneOf": [

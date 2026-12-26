@@ -27,6 +27,7 @@ pub mod batch_job;
 mod bucket_delete_v5;
 mod bucket_lifecycle_v5;
 pub mod bucket_meta;
+mod bucket_meta_v5;
 mod bucket_modes_v5;
 mod bucket_notifications_v5;
 mod bucket_provision_v5;

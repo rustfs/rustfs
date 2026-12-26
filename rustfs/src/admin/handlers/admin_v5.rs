@@ -8,10 +8,11 @@ use super::{
     account::{GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
-    artifact_v5::{CreateIamExport, DownloadArtifact, GetArtifact},
+    artifact_v5::{CreateBucketMetadataExportV5Handler, CreateIamExport, DownloadArtifact, GetArtifact},
     background_heal_v5::GetBackgroundHealV5Handler,
     bucket_delete_v5::DeleteBucketV5Handler,
     bucket_lifecycle_v5::{GetBucketLifecycleV5Handler, RemoveBucketLifecycleRuleV5Handler, SaveBucketLifecycleRuleV5Handler},
+    bucket_meta_v5::CreateBucketMetadataImportV5Handler,
     bucket_modes_v5::{
         GetBucketDurabilityV5Handler, GetBucketEtagConfigV5Handler, ResetBucketDurabilityV5Handler,
         ResetBucketEtagConfigV5Handler, UpdateBucketDurabilityV5Handler, UpdateBucketEtagConfigV5Handler,
@@ -22,9 +23,9 @@ use super::{
     bucket_provision_v5::{ProvisionBucketV5Handler, ResumeBucketProvisioningV5Handler},
     bucket_recovery_v5::RecoverOrphanedBucketV5Handler,
     bucket_replication_v5::{
-        DeleteReplicationTargetV5Handler, GetBucketReplicationV5Handler, GetOperationV5Handler, ListOperationResultsV5Handler,
-        ListOperationsV5Handler, ListReplicationTargetsV5Handler, RemoveBucketReplicationRuleV5Handler,
-        SaveBucketReplicationRuleV5Handler,
+        CreateReplicationTargetV5Handler, DeleteReplicationTargetV5Handler, GetBucketReplicationV5Handler, GetOperationV5Handler,
+        ListOperationResultsV5Handler, ListOperationsV5Handler, ListReplicationTargetsV5Handler,
+        RemoveBucketReplicationRuleV5Handler, SaveBucketReplicationRuleV5Handler, UpdateReplicationTargetV5Handler,
     },
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
@@ -40,8 +41,8 @@ use super::{
     hourly_v5::{GetHourlyLifecycleV5Handler, UpdateHourlyLifecycleV5Handler},
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     ilm_transition::{
-        GetRecoveryRecordV5Handler, GetTransitionJobV5Handler, GetTransitionStateV5Handler, GetTransitionTransactionV5Handler,
-        ListRecoveryRecordsV5Handler,
+        CancelTransitionJobV5Handler, CreateTransitionJobV5Handler, ExportRecoveryRecordV5Handler, GetRecoveryRecordV5Handler,
+        GetTransitionJobV5Handler, GetTransitionStateV5Handler, GetTransitionTransactionV5Handler, ListRecoveryRecordsV5Handler,
     },
     inspection_v5::InspectObjectV5Handler,
     integrity_v5::{
@@ -70,21 +71,29 @@ use super::{
     quota_check_v5::CheckBucketQuotaV5Handler,
     quota_migration_v5::MigrateQuotaProtocolV5Handler,
     replacement_recovery_v5::GetReplacementRecoveryV5Handler,
-    replication::{GetLegacyReplicaMetadataV5Handler, GetReplicationMetricsV5Handler, ListReplicationFailuresV5Handler},
+    replication::{
+        CreateReplicationDiffV5Handler, GetLegacyReplicaMetadataV5Handler, GetReplicationMetricsV5Handler,
+        ListReplicationFailuresV5Handler, RepairLegacyReplicaMetadataV5Handler, RepairReplicaMetadataV5Handler,
+        RepairReplicaTagsV5Handler,
+    },
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
+    site_replication::member_v5::UpdateReplicationSiteV5Handler,
+    site_replication::rotation_v5::RotateSiteServiceAccountV5Handler,
     site_replication::{
-        GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler, GetSiteReplicationMetadataV5Handler,
-        GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler, TestSiteNetworkV5Handler,
+        EditSiteReplicationStateV5Handler, GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler,
+        GetSiteReplicationMetadataV5Handler, GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler,
+        TestSiteNetworkV5Handler, UpdateSiteReplicationV5Handler,
     },
-    site_resync_v5::GetSiteResyncV5Handler,
+    site_resync_v5::{CancelSiteResyncV5Handler, CreateSiteResyncV5Handler, GetSiteResyncV5Handler},
     storage_units::GetStorageUnitsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     temporary_accounts_v5::GetTemporaryAccountV5Handler,
     tier::{
+        CancelTierMutationV5Handler, ClearTiersV5Handler, CreateTierV5Handler, DeleteTierV5Handler,
         GetLatestTierMutationV5Handler, GetTierDeletionCheckV5Handler, GetTierMutationV5Handler, GetTierStatsV5Handler,
-        VerifyTierV5Handler,
+        RetryTierCleanupV5Handler, UpdateTierV5Handler, VerifyTierV5Handler,
     },
     tier_lists_v5::ListTiersV5Handler,
     tls_certificate::GetTlsCertificateV5Handler,
@@ -331,6 +340,101 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/buckets/{bucket}:recover",
         AdminOperation(&RecoverOrphanedBucketV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/bucketMetadataExports",
+        AdminOperation(&CreateBucketMetadataExportV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/bucketMetadataImports",
+        AdminOperation(&CreateBucketMetadataImportV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/replicationDiffs",
+        AdminOperation(&CreateReplicationDiffV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}:repairReplicaMetadata",
+        AdminOperation(&RepairReplicaMetadataV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}:repairReplicaTags",
+        AdminOperation(&RepairReplicaTagsV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/legacyReplicaMetadata:repair",
+        AdminOperation(&RepairLegacyReplicaMetadataV5Handler),
+    )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/siteResyncs", AdminOperation(&CreateSiteResyncV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/siteResyncs/{resync}:cancel",
+        AdminOperation(&CancelSiteResyncV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/siteReplication",
+        AdminOperation(&UpdateSiteReplicationV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/siteReplication:editState",
+        AdminOperation(&EditSiteReplicationStateV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets",
+        AdminOperation(&CreateReplicationTargetV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets/{target}",
+        AdminOperation(&UpdateReplicationTargetV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/siteReplication:rotateServiceAccount",
+        AdminOperation(&RotateSiteServiceAccountV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/replicationSites/{site}",
+        AdminOperation(&UpdateReplicationSiteV5Handler),
+    )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/tiers", AdminOperation(&CreateTierV5Handler))?;
+    router.insert(Method::PATCH, "/rustfs/admin/v5/tiers/{tier}", AdminOperation(&UpdateTierV5Handler))?;
+    router.insert(Method::DELETE, "/rustfs/admin/v5/tiers/{tier}", AdminOperation(&DeleteTierV5Handler))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/tiers:clear", AdminOperation(&ClearTiersV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/tiers/{tier}:retryCleanup",
+        AdminOperation(&RetryTierCleanupV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/tiers/{tier}/mutations/{mutation}:cancel",
+        AdminOperation(&CancelTierMutationV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/recoveryRecords/{record}:export",
+        AdminOperation(&ExportRecoveryRecordV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/transitionJobs",
+        AdminOperation(&CreateTransitionJobV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/transitionJobs/{job}:cancel",
+        AdminOperation(&CancelTransitionJobV5Handler),
     )?;
     router.insert(
         Method::POST,
@@ -826,6 +930,14 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "TierAlreadyExists" {
+        let body = error_details(status, "ALREADY_EXISTS", "TIER_ALREADY_EXISTS", "The tier already exists.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "TierInUse" {
+        let body = error_details(status, "FAILED_PRECONDITION", "TIER_IN_USE", "The tier is still in use.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "GroupAlreadyExists" {
         let body = error_details(status, "ALREADY_EXISTS", "GROUP_ALREADY_EXISTS", "The group already exists.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -1132,6 +1244,29 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetLegacyReplicaMetadata",
         "TestSiteNetwork",
         "RecoverOrphanedBucket",
+        "CreateBucketMetadataExport",
+        "CreateBucketMetadataImport",
+        "CreateReplicationDiff",
+        "RepairReplicaMetadata",
+        "RepairReplicaTags",
+        "RepairLegacyReplicaMetadata",
+        "CreateSiteResync",
+        "CancelSiteResync",
+        "UpdateSiteReplication",
+        "EditSiteReplicationState",
+        "CreateReplicationTarget",
+        "UpdateReplicationTarget",
+        "RotateSiteServiceAccount",
+        "UpdateReplicationSite",
+        "CreateTier",
+        "UpdateTier",
+        "DeleteTier",
+        "ClearTiers",
+        "RetryTierCleanup",
+        "CancelTierMutation",
+        "ExportRecoveryRecord",
+        "CreateTransitionJob",
+        "CancelTransitionJob",
         "CheckVectorKeys",
         "QueryVectorsByKey",
     ];
@@ -1154,6 +1289,15 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "StartBucketBackfill"
                     | "MigrateQuotaProtocol"
                     | "TestSiteNetwork"
+                    | "CreateBucketMetadataExport"
+                    | "CreateBucketMetadataImport"
+                    | "CreateReplicationDiff"
+                    | "RepairLegacyReplicaMetadata"
+                    | "RotateSiteServiceAccount"
+                    | "DeleteTier"
+                    | "ClearTiers"
+                    | "RetryTierCleanup"
+                    | "ExportRecoveryRecord"
                     | "ResumeBucketProvisioning"
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })

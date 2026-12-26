@@ -69,6 +69,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+mod jobs_v5;
+pub(super) use jobs_v5::{CancelTransitionJobV5Handler, CreateTransitionJobV5Handler};
 mod reads_v5;
 mod recovery_v5;
 pub(super) use reads_v5::{
