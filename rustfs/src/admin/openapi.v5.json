@@ -98,9 +98,9 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves and backfill starts. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests and backfill starts. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
-          {"name": "target", "in": "query", "schema": {"type": "string", "pattern": "^(groups|buckets/[^/]+(/replication|/backfill)?)$"}},
+          {"name": "target", "in": "query", "schema": {"type": "string", "pattern": "^(groups|buckets|siteReplication|buckets/[^/]+(/replication|/backfill)?)$"}},
           {"name": "filter", "in": "query", "description": "A single state equality, such as state = \"SUCCEEDED\".", "schema": {"type": "string"}},
           {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
           {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
@@ -117,9 +117,9 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read a group membership batch, object deletion or transfer, bucket provisioning, backfill start, replication rule save or IAM export receipt owned by the caller, or the named site repair, rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
+        "description": "Read a group membership batch, object deletion or transfer, bucket provisioning, backfill start, replication rule save, quota migration, site network test or IAM export receipt owned by the caller, or the named site repair, rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"}}
         ],
         "responses": {
           "200": {
@@ -3194,6 +3194,867 @@
         }
       }
     },
+    "/buckets/{bucket}/quota:check": {
+      "post": {
+        "operationId": "CheckBucketQuota",
+        "description": "Project a signed JSON request of at most 16 KiB against accounted usage, including outstanding reservations when available. Does not migrate a quota or reserve space. Requires s3:GetBucketQuota on an ordinary bucket or admin:SetBucketQuota on a vector bucket. An unmeasured legacy quota returns UNAVAILABLE.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckBucketQuotaRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Estimated admission and remaining capacity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaCheck"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets:migrateQuotaProtocol": {
+      "post": {
+        "operationId": "MigrateQuotaProtocol",
+        "description": "Requires cluster-wide admin:SetBucketQuota and checks the permission again for each bucket. Accepts signed JSON up to 128 KiB. Only snapshot quotas are migrated to protocol 2. Existing v1 and v2 quotas stay unchanged. A pending migration requires cluster support for sharded reservations and cross-pool fencing. Preview names start with operations/validate-quota-protocol- and cannot be retrieved. A real operation uses operations/migrate-quota-protocol- followed by the request UUID or a generated UUID. Replay the same ordered selection and requestId to resume after interruption. Metadata.buckets gives ordered bucket and outcome pairs. Outcomes are WOULD_MIGRATE (preview), PENDING, MIGRATED, ALREADY_DURABLE, NO_QUOTA, NOT_FOUND, UNSUPPORTED_BUCKET, UNSUPPORTED_PROTOCOL, ACCESS_DENIED, QUOTA_CHANGED, UNAVAILABLE or COMMIT_UNCONFIRMED. The terminal response is a MigrationReport. Completed includes unchanged buckets. Failures identify the original buckets[i] field.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MigrateQuotaProtocolRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Completed preview or persisted migration report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Admitted migration, retrievable with GetOperation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/integrityJobs": {
+      "post": {
+        "operationId": "CreateIntegrityJob",
+        "description": "Create a paused AUDIT job for 1 to 64 payload versions. A truncated selection is rejected as a whole. Existing migrations retain their explicit source and target. This method never invents a migration destination. Requires admin:StartBatchJob on the bucket and a signed JSON body up to 16 KiB. A signed x-rustfs-expected-deployment-id is honored when present. A completed retry with the same requestId and input reads the same job without repeating the mutation.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateIntegrityJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The durable job and its checkpoint etag.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrityJob"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/integrityJobs/{job}:pause": {
+      "post": {
+        "operationId": "PauseIntegrityJob",
+        "description": "Request a pause of the matching revision and wait for the checkpoint. Requires admin:StartBatchJob on the bucket and a signed JSON body up to 16 KiB. A signed x-rustfs-expected-deployment-id is honored when present. A completed retry with the same requestId and input reads the same job without repeating the mutation.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "job",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              }
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ControlIntegrityJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The durable job and its checkpoint etag.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrityJob"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/integrityJobs/{job}:resume": {
+      "post": {
+        "operationId": "ResumeIntegrityJob",
+        "description": "Start or resume the captured audit or migration from the matching checkpoint. Requires admin:StartBatchJob on the bucket and a signed JSON body up to 16 KiB. A signed x-rustfs-expected-deployment-id is honored when present. A completed retry with the same requestId and input reads the same job without repeating the mutation.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "job",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              }
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ControlIntegrityJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The durable job and its checkpoint etag.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrityJob"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/integrityJobs/{job}:cancel": {
+      "post": {
+        "operationId": "CancelIntegrityJob",
+        "description": "Cancel the matching audit or migration without removing evidence or completed outputs. Requires admin:StartBatchJob on the bucket and a signed JSON body up to 16 KiB. A signed x-rustfs-expected-deployment-id is honored when present. A completed retry with the same requestId and input reads the same job without repeating the mutation.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "job",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              }
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ControlIntegrityJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The durable job and its checkpoint etag.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrityJob"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/tierStats": {
+      "get": {
+        "operationId": "GetTierStats",
+        "description": "Read one scanner snapshot ordered by tier name. The optional tier filter is case-insensitive. The prefix in each entry identifies the tier. A missing sample is not a measured zero. Requires admin:ListTier.",
+        "parameters": [
+          {
+            "name": "tier",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The requested tier information.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TierStats"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/tiers/{tier}:verify": {
+      "post": {
+        "operationId": "VerifyTier",
+        "description": "Check connectivity to the configured tier. The response omits configuration and private driver diagnostics. Requires admin:ListTier.",
+        "parameters": [
+          {
+            "name": "tier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The requested tier information.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TierVerification"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/tiers/{tier}/latestMutation": {
+      "get": {
+        "operationId": "GetLatestTierMutation",
+        "description": "Recover the active reference check for a tier. Use the returned mutation name to read its retained terminal status after the active check finishes. Requires admin:ListTier.",
+        "parameters": [
+          {
+            "name": "tier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The requested tier information.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TierMutation"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/tiers/{tier}/mutations/{mutation}": {
+      "get": {
+        "operationId": "GetTierMutation",
+        "description": "Read the named reference check only if it affects this tier. Idle time and local scan counters do not change the phase revision. Requires admin:ListTier.",
+        "parameters": [
+          {
+            "name": "tier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "mutation",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The requested tier information.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TierMutation"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/transitionJobs/{job}": {
+      "get": {
+        "operationId": "GetTransitionJob",
+        "description": "Read a manual transition without updating its lease. Progress does not change the cancellation revision. Requires admin:SetTier.",
+        "parameters": [
+          {
+            "name": "job",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The authorized transition or recovery view.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransitionJob"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/transitionTransactions/{transaction}": {
+      "get": {
+        "operationId": "GetTransitionTransaction",
+        "description": "Inspect the exact recovery evidence and return a caller-bound observation valid for 15 minutes. Requires admin:ListTier.",
+        "parameters": [
+          {
+            "name": "transaction",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The authorized transition or recovery view.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransitionTransaction"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/transitionState": {
+      "get": {
+        "operationId": "GetTransitionState",
+        "description": "Check reconciliation readiness, optionally for one bucket. Include bucket, object and versionId together to inspect a historical version. Use the literal null for an unversioned object. Only an exact inspection can yield a plan. Requires admin:ListTier.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "object",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "versionId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The authorized transition or recovery view.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransitionState"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/recoveryRecords": {
+      "get": {
+        "operationId": "ListRecoveryRecords",
+        "description": "List recovery control summaries across the three protocols. Continue while nextPageToken is present, including after an empty filtered page. Requires admin:ListTier.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "One state equality, such as state=\"CORRUPT\"."
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16384
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The authorized transition or recovery view.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListRecoveryRecordsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/recoveryRecords/{record}": {
+      "get": {
+        "operationId": "GetRecoveryRecord",
+        "description": "Read a control summary. A verified export observation is bound to the caller for 15 minutes. Requires admin:ListTier.",
+        "parameters": [
+          {
+            "name": "record",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The authorized transition or recovery view.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryRecord"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/replicationMetrics": {
+      "get": {
+        "operationId": "GetReplicationMetrics",
+        "description": "Read current queued bytes and failures over the preceding hour for the authorized replication sources. Requires admin:GetReplicationMetrics. An incomplete cluster sample returns an error.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Source bucket ID or buckets/{bucket}."
+            }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "An exact replication target ARN or buckets/{bucket}/replicationTargets/{arn}. A qualified target must agree with bucket."
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read current queued bytes and failures over the preceding hour for the authorized replication sources. Requires admin:GetReplicationMetrics. An incomplete cluster sample returns an error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationMetrics"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/replicationFailures": {
+      "get": {
+        "operationId": "ListReplicationFailures",
+        "description": "List the durable missed-replication backlog under admin:ReplicationDiff, with one entry per distinct operation and target. Reuse the same selector and principal for subsequent pages. Restart from page one if the visible backlog or bucket generation changes.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Source bucket ID or buckets/{bucket}."
+            }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Only target = \"<target>\" is supported. An exact replication target ARN or buckets/{bucket}/replicationTargets/{arn}. A qualified target must agree with bucket."
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List the durable missed-replication backlog under admin:ReplicationDiff, with one entry per distinct operation and target. Reuse the same selector and principal for subsequent pages. Restart from page one if the visible backlog or bucket generation changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListReplicationFailuresResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/legacyReplicaMetadata": {
+      "get": {
+        "operationId": "GetLegacyReplicaMetadata",
+        "description": "Preview verified legacy tag repair candidates for named versions without changing the source or target. Requires admin:ReplicationDiff. Narrow the prefix if the scan exceeds 10000 versions. Unconfirmed target reads do not produce a successful empty report.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Source bucket ID or buckets/{bucket}."
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Literal key prefix, decoded once, up to 1024 UTF-8 bytes."
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Preview verified legacy tag repair candidates for named versions without changing the source or target. Requires admin:ReplicationDiff. Narrow the prefix if the scan exceeds 10000 versions. Unconfirmed target reads do not produce a successful empty report.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LegacyReplicaMetadata"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication:testNetwork": {
+      "post": {
+        "operationId": "TestSiteNetwork",
+        "description": "Requires admin:SiteReplicationOperation. Measures mean signed peer-state round-trip latency on the configured management transport, with one active measurement per deployment. No bandwidth is inferred. Reuse the optional requestId for the same sites and duration to read the original operation without repeating probes. The operation is not cancelable.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestSiteNetworkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The caller-owned measurement operation. A completed operation contains a NetworkReport or a redacted error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}:recover": {
+      "post": {
+        "operationId": "RecoverOrphanedBucket",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "description": "Requires admin:RecoverOrphanedBucket on this bucket. Accepts signed JSON up to 16 KiB. Requires inactive site replication, all physical volumes absent and a matching non-nil incarnation under the namespace lock. Retrying with the original requestId returns the same retirement or resumes interrupted cleanup. A requestId cannot be rebound to another bucket or incarnation.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverOrphanedBucketRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The original retired bucket generation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveredBucket"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/buckets/{bucket}/objectDeletions": {
       "post": {
         "operationId": "CreateObjectDeletion",
@@ -5131,6 +5992,7 @@
             {"$ref": "#/components/schemas/TransferResult"},
             {"$ref": "#/components/schemas/BucketBackfill"},
             {"$ref": "#/components/schemas/MigrationReport"},
+            {"$ref": "#/components/schemas/NetworkReport"},
             {"$ref": "#/components/schemas/Rebalance"},
             {"$ref": "#/components/schemas/RekeyStatus"},
             {"$ref": "#/components/schemas/Artifact"},
@@ -7832,6 +8694,645 @@
           },
           "planId": {
             "type": "string"
+          }
+        }
+      },
+      "CheckBucketQuotaRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operationSize"
+        ],
+        "properties": {
+          "operationSize": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "An unsigned decimal byte count up to 18446744073709551615."
+          }
+        }
+      },
+      "QuotaCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "allowed"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "boolean",
+            "description": "A projection only. The write still needs an actual reservation when the quota uses a durable ledger."
+          },
+          "availableBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Projected bytes remaining after this operation, floored at zero. Omitted when usage is unknown or the bucket is unlimited."
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "USAGE_UNKNOWN",
+              "QUOTA_EXCEEDED"
+            ],
+            "description": "An unmeasured durable quota defers the decision to admission unless the request alone exceeds the limit."
+          }
+        }
+      },
+      "MigrateQuotaProtocolRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "buckets",
+          "targetProtocol",
+          "validateOnly"
+        ],
+        "properties": {
+          "buckets": {
+            "type": "array",
+            "uniqueItems": true,
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 63,
+              "pattern": "^[a-z0-9][a-z0-9.-]+[a-z0-9]$"
+            },
+            "description": "Explicit, valid S3 bucket names in report order. No wildcard or implicit cluster sweep."
+          },
+          "targetProtocol": {
+            "type": "integer",
+            "const": 2
+          },
+          "validateOnly": {
+            "type": "boolean",
+            "description": "Preview the selection without committing a quota, creating a bucket identity, or persisting an operation."
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "CreateIntegrityJobRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "const": "AUDIT"
+          },
+          "prefix": {
+            "type": "string",
+            "pattern": "^[^\\x00]*$",
+            "maxLength": 1024,
+            "description": "At most 1024 UTF-8 bytes. Omit for the whole bucket, or combine a nonempty exact key with versionId."
+          },
+          "versionId": {
+            "anyOf": [
+              {
+                "const": "null"
+              },
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                }
+              }
+            ],
+            "description": "An exact canonical nonzero UUID or the literal null version. Requires prefix to contain the entire object key."
+          }
+        },
+        "if": {
+          "required": [
+            "versionId"
+          ]
+        },
+        "then": {
+          "required": [
+            "prefix"
+          ],
+          "properties": {
+            "prefix": {
+              "minLength": 1,
+              "pattern": "[^/]$"
+            }
+          }
+        }
+      },
+      "ControlIntegrityJobRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag"
+        ],
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "TierStats": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "entries"
+        ],
+        "properties": {
+          "name": {
+            "const": "tierStats"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageEntry"
+            }
+          },
+          "sampleTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "TierVerification": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "valid",
+          "issues"
+        ],
+        "properties": {
+          "valid": {
+            "type": "boolean"
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          }
+        }
+      },
+      "TierMutation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "progress",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^tiers/[^/]+/mutations/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          },
+          "progress": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "SCANNING",
+                  "CANCELLING",
+                  "TIMING_OUT",
+                  "COMMITTING",
+                  "ABORTING",
+                  "CANCEL_CLEANUP_PENDING",
+                  "TIMEOUT_CLEANUP_PENDING",
+                  "CANCELLED",
+                  "TIMED_OUT",
+                  "COMMITTED",
+                  "ABORTED"
+                ]
+              }
+            }
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[a-f0-9]{64}\"$"
+          }
+        }
+      },
+      "TransitionProgress": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "RUNNING",
+              "CANCELLING",
+              "CANCELLED",
+              "SUCCEEDED",
+              "PARTIAL",
+              "FAILED",
+              "UNKNOWN"
+            ]
+          },
+          "completed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "total": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "lastError": {
+            "$ref": "#/components/schemas/Finding"
+          },
+          "updateTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "TransitionJob": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^transitionJobs/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          },
+          "bucket": {
+            "type": "string",
+            "minLength": 1
+          },
+          "progress": {
+            "$ref": "#/components/schemas/TransitionProgress"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "bucket",
+          "progress",
+          "etag"
+        ]
+      },
+      "TransitionTransaction": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^transitionTransactions/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "UPLOAD_STARTED",
+              "UPLOAD_OUTCOME_UNKNOWN",
+              "ABORTED_NO_REMOTE",
+              "UPLOADED",
+              "LOCAL_COMMIT_STARTED",
+              "COMMITTED",
+              "CLEANUP_PENDING"
+            ]
+          },
+          "observationReceipt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state",
+          "observationReceipt",
+          "etag"
+        ]
+      },
+      "TransitionState": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": [
+              "transitionState"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "FLEET_NOT_READY",
+              "SELECTION_REQUIRED",
+              "READY_TO_MIGRATE",
+              "MIGRATED",
+              "RETAINED_AMBIGUOUS",
+              "CORRUPT",
+              "BACKEND_UNAVAILABLE"
+            ]
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state",
+          "etag"
+        ]
+      },
+      "RecoveryRecord": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^recoveryRecords/[0-9a-f]{64}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "RETRYING",
+              "RETAINED_AMBIGUOUS",
+              "CORRUPT",
+              "OPERATOR_REQUIRED",
+              "ABANDONED",
+              "TERMINAL"
+            ]
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "observationReceipt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          },
+          "sourceGenerationSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state",
+          "revision"
+        ]
+      },
+      "ListRecoveryRecordsResponse": {
+        "type": "object",
+        "properties": {
+          "recoveryRecords": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecoveryRecord"
+            }
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "recoveryRecords"
+        ]
+      },
+      "ReplicationMetrics": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "sampleTime"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "replicationMetrics"
+          },
+          "sampleTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "pendingBytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Live source queue bytes at sampling time. Omitted for an individual target because queue depth is per bucket."
+          },
+          "failedCount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Replication failures observed during the preceding rolling hour."
+          }
+        }
+      },
+      "ReplicationFailure": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "bucket",
+          "target",
+          "reason"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^replicationFailures/[0-9a-f]{64}$"
+          },
+          "bucket": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+$"
+          },
+          "target": {
+            "type": "string",
+            "description": "Qualified replication target name. Empty for legacy failures with no recorded target."
+          },
+          "reason": {
+            "type": "string",
+            "description": "PENDING_RETRY or UNATTRIBUTED_RETRY. The ledger does not provide the original error."
+          },
+          "eventTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ListReplicationFailuresResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "replicationFailures"
+        ],
+        "properties": {
+          "replicationFailures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplicationFailure"
+            }
+          },
+          "nextPageToken": {
+            "type": "string"
+          }
+        }
+      },
+      "LegacyReplicaMetadata": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "planId",
+          "etag",
+          "count"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "legacyReplicaMetadata"
+          },
+          "planId": {
+            "type": "string",
+            "description": "Opaque read-only preview bound to the caller, deployment, bucket, prefix and exact selection."
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "count": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Number of verified source version and target pairs eligible for tag repair."
+          }
+        }
+      },
+      "TestSiteNetworkRequest": {
+        "type": "object",
+        "required": [
+          "sites",
+          "duration"
+        ],
+        "properties": {
+          "sites": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(replicationSites/)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            "uniqueItems": true,
+            "minItems": 1,
+            "maxItems": 4,
+            "description": "Distinct remote deployment UUIDs or canonical replicationSites names. The local deployment is not a peer."
+          },
+          "duration": {
+            "type": "string",
+            "pattern": "^(0\\.[1-9][0-9]{0,8}|[1-4](\\.[0-9]{1,9})?|5(\\.0{1,9})?)s$",
+            "description": "Round-trip measurement budget, between 0.100s and 5s inclusive."
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
+      },
+      "NetworkReport": {
+        "type": "object",
+        "required": [
+          "samples"
+        ],
+        "properties": {
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NetworkSample"
+            },
+            "minItems": 1,
+            "maxItems": 4
+          }
+        },
+        "additionalProperties": false
+      },
+      "NetworkSample": {
+        "type": "object",
+        "required": [
+          "site",
+          "latency"
+        ],
+        "properties": {
+          "site": {
+            "type": "string",
+            "pattern": "^replicationSites/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "latency": {
+            "type": "string",
+            "pattern": "^[0-5]\\.[0-9]{9}s$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "RecoverOrphanedBucketRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedIncarnationId"
+        ],
+        "properties": {
+          "expectedIncarnationId": {
+            "type": "string",
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            }
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "RecoveredBucket": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "retiredIncarnationId"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "pattern": "^[^/]+$"
+          },
+          "retiredIncarnationId": {
+            "type": "string",
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            }
           }
         }
       },

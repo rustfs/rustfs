@@ -20,6 +20,7 @@ use super::{
         GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
     },
     bucket_provision_v5::{ProvisionBucketV5Handler, ResumeBucketProvisioningV5Handler},
+    bucket_recovery_v5::RecoverOrphanedBucketV5Handler,
     bucket_replication_v5::{
         DeleteReplicationTargetV5Handler, GetBucketReplicationV5Handler, GetOperationV5Handler, ListOperationResultsV5Handler,
         ListOperationsV5Handler, ListReplicationTargetsV5Handler, RemoveBucketReplicationRuleV5Handler,
@@ -38,8 +39,15 @@ use super::{
     health_report_v5::GetHealthReportV5Handler,
     hourly_v5::{GetHourlyLifecycleV5Handler, UpdateHourlyLifecycleV5Handler},
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
+    ilm_transition::{
+        GetRecoveryRecordV5Handler, GetTransitionJobV5Handler, GetTransitionStateV5Handler, GetTransitionTransactionV5Handler,
+        ListRecoveryRecordsV5Handler,
+    },
     inspection_v5::InspectObjectV5Handler,
-    integrity_v5::{GetBucketIntegrityInventoryV5Handler, GetIntegrityJobV5Handler, GetIntegrityReadinessV5Handler},
+    integrity_v5::{
+        CancelIntegrityJobV5Handler, CreateIntegrityJobV5Handler, GetBucketIntegrityInventoryV5Handler, GetIntegrityJobV5Handler,
+        GetIntegrityReadinessV5Handler, PauseIntegrityJobV5Handler, ResumeIntegrityJobV5Handler,
+    },
     kms_v5::{GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsStatusV5Handler, GetKmsV5Handler},
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -59,19 +67,25 @@ use super::{
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pools_v5::PoolRead,
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
+    quota_check_v5::CheckBucketQuotaV5Handler,
+    quota_migration_v5::MigrateQuotaProtocolV5Handler,
     replacement_recovery_v5::GetReplacementRecoveryV5Handler,
+    replication::{GetLegacyReplicaMetadataV5Handler, GetReplicationMetricsV5Handler, ListReplicationFailuresV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
     site_replication::{
         GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler, GetSiteReplicationMetadataV5Handler,
-        GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler,
+        GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler, TestSiteNetworkV5Handler,
     },
     site_resync_v5::GetSiteResyncV5Handler,
     storage_units::GetStorageUnitsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     temporary_accounts_v5::GetTemporaryAccountV5Handler,
-    tier::GetTierDeletionCheckV5Handler,
+    tier::{
+        GetLatestTierMutationV5Handler, GetTierDeletionCheckV5Handler, GetTierMutationV5Handler, GetTierStatsV5Handler,
+        VerifyTierV5Handler,
+    },
     tier_lists_v5::ListTiersV5Handler,
     tls_certificate::GetTlsCertificateV5Handler,
     upload_v5::{CreateUpload, DeleteUpload, GetUpload, WriteUpload},
@@ -225,6 +239,98 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/siteReplication/removalCapabilities",
         AdminOperation(&GetSiteRemovalCapabilitiesV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/quota:check",
+        AdminOperation(&CheckBucketQuotaV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets:migrateQuotaProtocol",
+        AdminOperation(&MigrateQuotaProtocolV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs",
+        AdminOperation(&CreateIntegrityJobV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}:pause",
+        AdminOperation(&PauseIntegrityJobV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}:resume",
+        AdminOperation(&ResumeIntegrityJobV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}:cancel",
+        AdminOperation(&CancelIntegrityJobV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/tierStats", AdminOperation(&GetTierStatsV5Handler))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/tiers/{tier}:verify", AdminOperation(&VerifyTierV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/tiers/{tier}/latestMutation",
+        AdminOperation(&GetLatestTierMutationV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/tiers/{tier}/mutations/{mutation}",
+        AdminOperation(&GetTierMutationV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/transitionJobs/{job}",
+        AdminOperation(&GetTransitionJobV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/transitionTransactions/{transaction}",
+        AdminOperation(&GetTransitionTransactionV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/transitionState",
+        AdminOperation(&GetTransitionStateV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/recoveryRecords",
+        AdminOperation(&ListRecoveryRecordsV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/recoveryRecords/{record}",
+        AdminOperation(&GetRecoveryRecordV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/replicationMetrics",
+        AdminOperation(&GetReplicationMetricsV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/replicationFailures",
+        AdminOperation(&ListReplicationFailuresV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/legacyReplicaMetadata",
+        AdminOperation(&GetLegacyReplicaMetadataV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/siteReplication:testNetwork",
+        AdminOperation(&TestSiteNetworkV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}:recover",
+        AdminOperation(&RecoverOrphanedBucketV5Handler),
     )?;
     router.insert(
         Method::POST,
@@ -1006,6 +1112,26 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetSiteReplicationMetadata",
         "GetSiteRepairStatus",
         "GetSiteRemovalCapabilities",
+        "CheckBucketQuota",
+        "MigrateQuotaProtocol",
+        "CreateIntegrityJob",
+        "PauseIntegrityJob",
+        "ResumeIntegrityJob",
+        "CancelIntegrityJob",
+        "GetTierStats",
+        "VerifyTier",
+        "GetLatestTierMutation",
+        "GetTierMutation",
+        "GetTransitionJob",
+        "GetTransitionTransaction",
+        "GetTransitionState",
+        "ListRecoveryRecords",
+        "GetRecoveryRecord",
+        "GetReplicationMetrics",
+        "ListReplicationFailures",
+        "GetLegacyReplicaMetadata",
+        "TestSiteNetwork",
+        "RecoverOrphanedBucket",
         "CheckVectorKeys",
         "QueryVectorsByKey",
     ];
@@ -1026,6 +1152,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "CreateObjectDeletion"
                     | "CreateObjectTransfer"
                     | "StartBucketBackfill"
+                    | "MigrateQuotaProtocol"
+                    | "TestSiteNetwork"
                     | "ResumeBucketProvisioning"
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })
