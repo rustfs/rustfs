@@ -1,0 +1,321 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Admin heals share the v3 coordinator and its durable execution history.
+//! Only the admission binding is new. Neither polling nor replay starts a scan.
+
+mod claims;
+mod report;
+#[cfg(test)]
+mod tests;
+
+use super::{
+    HealInitParams, HealOpts, HealScanMode, HealTaskStatusPayload, PreparedHealControlRoute, build_heal_channel_request,
+    encode_heal_control_path, heal_channel_response_status, new_heal_control_metadata, prepare_heal_control_route,
+    require_cluster_heal_control_capability, route_cluster_heal_control, submit_cluster_heal_channel_command,
+    validate_heal_request_mode, validate_heal_selector, validate_heal_start_options, validate_heal_target,
+};
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::handlers::{
+    admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag},
+    bucket_settings_v5::{named_fields, present_value},
+    operation_claims_v5::credential_digest,
+    pagination_v5::{PageScope, invalid_page_token, page_size, parse_query},
+    upload_v5::{canonical_id, request_id, request_id_reused},
+};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, object_store_from_envelope};
+use crate::admin::utils::owned_json_response;
+use crate::storage::storage_api::{ECStore, ecstore_object::WriteCommitGuard, with_config_object_write_lock};
+use claims::{Claim, Disposition, Job, Key};
+use http::StatusCode;
+use matchit::Params;
+use report::{Page, State};
+use rustfs_heal_contracts::heal_channel::{HealAdmissionDropReason, HealAdmissionResult};
+use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_protos::heal_control::{Envelope, Outcome};
+use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub(in crate::admin::handlers) struct CreateHealJobV5Handler;
+pub(in crate::admin::handlers) struct GetHealJobV5Handler;
+pub(in crate::admin::handlers) struct CancelHealJobV5Handler;
+
+const MAX_BODY: usize = 16 * 1024;
+const CREATE: &str = "CreateHealJob";
+const GET: &str = "GetHealJob";
+const CANCEL: &str = "CancelHealJob";
+
+fn unavailable() -> S3Error {
+    s3_error!(ServiceUnavailable)
+}
+
+fn digest(data: &impl Serialize) -> S3Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(data).map_err(|_| unavailable())?).into())
+}
+
+fn job_id(params: Params<'_, '_>) -> S3Result<Uuid> {
+    params
+        .get("job")
+        .and_then(canonical_id)
+        .ok_or_else(|| s3_error!(InvalidArgument))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateQuery {
+    request_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Create {
+    #[serde(default, deserialize_with = "present_value")]
+    bucket: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    prefix: Option<String>,
+    #[serde(default, deserialize_with = "named_fields")]
+    options: HealOpts,
+    #[serde(default)]
+    force_start: bool,
+}
+
+impl Create {
+    fn normalize(self) -> S3Result<HealInitParams> {
+        if self.bucket.as_ref().is_some_and(String::is_empty)
+            || self
+                .prefix
+                .as_deref()
+                .is_some_and(|prefix| prefix.is_empty() || prefix.len() > 1024 || prefix.contains('\0'))
+            || self.options.no_lock
+            || self.options.scan_mode == HealScanMode::Unknown
+            || self.options.pool.is_some() != self.options.set.is_some()
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let mut input = HealInitParams {
+            bucket: self.bucket.unwrap_or_default(),
+            obj_prefix: self.prefix.unwrap_or_default(),
+            hs: self.options,
+            force_start: self.force_start,
+            ..Default::default()
+        };
+        validate_heal_target(&input.bucket, &input.obj_prefix)?;
+        if input.obj_prefix.is_empty() {
+            // A root or bucket target is always a traversal, just as on the coordinator.
+            input.hs.recursive = true;
+        }
+        validate_heal_request_mode(&input)?;
+        validate_heal_start_options(&input.hs)?;
+        Ok(input)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Cancel {
+    etag: String,
+    #[serde(default, deserialize_with = "present_value")]
+    request_id: Option<String>,
+}
+
+struct Access {
+    app: Arc<AppContext>,
+    store: Arc<ECStore>,
+    caller: [u8; 32],
+}
+
+impl Access {
+    async fn authorize(req: &AdminRequest, method: &'static str) -> S3Result<Self> {
+        if req.method()
+            != if method == GET {
+                http::Method::GET
+            } else {
+                http::Method::POST
+            }
+        {
+            return Err(s3_error!(MethodNotAllowed));
+        }
+        let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+        let cred = authorize_admin_envelope_with_context_and_scope(
+            req.envelope(),
+            vec![Action::AdminAction(AdminAction::HealAdminAction)],
+            AdminResourceScope::bucket_object("", ""),
+        )
+        .await?;
+        if store.id.is_nil()
+            || !Arc::ptr_eq(&store, &app.object_store())
+            || !deployment_methods(req, &store).await.contains(&method)
+        {
+            return Err(unavailable());
+        }
+        Ok(Self {
+            app,
+            store,
+            caller: credential_digest(&cred),
+        })
+    }
+
+    async fn recheck(&self, req: &AdminRequest, method: &'static str, guard: &WriteCommitGuard) -> S3Result<()> {
+        let current = Self::authorize(req, method).await?;
+        if guard.is_lock_lost()
+            || current.caller != self.caller
+            || !Arc::ptr_eq(&current.app, &self.app)
+            || !Arc::ptr_eq(&current.store, &self.store)
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    async fn status(&self, job: &Job, items: bool) -> S3Result<HealTaskStatusPayload> {
+        let route = job.route(&self.app)?;
+        let id = Uuid::new_v4().to_string();
+        let command = Envelope::query(
+            id.clone(),
+            new_heal_control_metadata(&route)?,
+            job.path(),
+            job.token.to_string(),
+            (!items).then_some(u64::MAX),
+        )
+        .map_err(|_| unavailable())?;
+        let response = submit_cluster_heal_channel_command(self.app.clone(), route, command, &id, job.token.to_string()).await?;
+        if !response.success || response.data.is_none() {
+            return Err(unavailable());
+        }
+        let payload = heal_channel_response_status(&response).map_err(|_| unavailable())?;
+        if payload.summary == "notFound" {
+            return Err(s3_error!(NoSuchKey));
+        }
+        Ok(payload)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for CreateHealJobV5Handler {
+    async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let access = Access::authorize(&req, CREATE).await?;
+        let query: CreateQuery = parse_query(req.uri().query())?;
+        let input = read_json_body_with_validated_query::<Create>(&mut req, MAX_BODY)
+            .await?
+            .normalize()?;
+        let key = Key::new(&access, CREATE, request_id(query.request_id.as_deref())?);
+        let binding = digest(&input)?;
+        let result = with_config_object_write_lock(access.store.clone(), key.lock(), move |guard| async move {
+            access.recheck(&req, CREATE, &guard).await?;
+            if let Some((claim, _)) = key.read(&access.store).await? {
+                claim.check(access.caller, binding)?;
+                let job = claim.job()?;
+                if claim.state == Disposition::Pending {
+                    // A lost admission response can only be reconciled by observing
+                    // this exact token. Never issue a second force-start.
+                    access.status(job, false).await.map_err(|_| unavailable())?;
+                }
+                return job.accepted();
+            }
+
+            let route = prepare_heal_control_route(&access.app)?;
+            validate_heal_selector(&route.endpoints, input.hs.pool, input.hs.set).map_err(|_| s3_error!(InvalidArgument))?;
+            require_cluster_heal_control_capability(&access.app, &route).await?;
+            let job = Job::new(key, &input, route.coordinator_epoch);
+            let mut start = build_heal_channel_request(&input);
+            start.id = job.token.to_string();
+            let id = start.id.clone();
+            let mut claim = Claim::new(key, access.caller, binding, Some(job));
+            let revision = claim.save(&access.store, &guard, None).await?;
+            access.recheck(&req, CREATE, &guard).await?;
+            let command = Envelope::start(start, new_heal_control_metadata(&route)?).map_err(|_| unavailable())?;
+            let Outcome::Start { task_id, admission } =
+                route_cluster_heal_control(&access.app, &route, command, &id, true).await?
+            else {
+                return Err(unavailable());
+            };
+            claim.admit(admission.into_heal_admission_result(), &task_id)?;
+            claim.save(&access.store, &guard, Some(revision)).await?;
+            claim.job()?.accepted()
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        owned_json_response(StatusCode::OK, &result)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for GetHealJobV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let access = Access::authorize(&req, GET).await?;
+        if !req.body_is_known_empty() {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let page: Page = parse_query(req.uri().query())?;
+        let id = job_id(params)?;
+        let job = Job::read(&access.store, id).await?;
+        let scope = PageScope::new(&req, GET, &job.etag()?)?;
+        let window = page.open(&scope)?;
+        let payload = access.status(&job, window.needs_items()).await?;
+        let result = window.render(&job, &payload, &scope)?;
+        owned_json_response(StatusCode::OK, &result)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for CancelHealJobV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let access = Access::authorize(&req, CANCEL).await?;
+        let id = job_id(params)?;
+        let body: Cancel = read_limited_json_body(&mut req, MAX_BODY).await?;
+        if !valid_etag(&body.etag) {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let key = Key::new(&access, CANCEL, request_id(body.request_id.as_deref())?);
+        let binding = digest(&(id, &body.etag))?;
+        with_config_object_write_lock(access.store.clone(), key.lock(), move |guard| async move {
+            access.recheck(&req, CANCEL, &guard).await?;
+            let existing = key.read(&access.store).await?;
+            if let Some((record, _)) = &existing {
+                record.check(access.caller, binding)?;
+                if record.state == Disposition::Accepted {
+                    return Ok(());
+                }
+            }
+            let job = Job::read(&access.store, id).await?;
+            job.verify(&body.etag)?;
+            let state = State::from_report(&access.status(&job, false).await?)?;
+            if !matches!(state, State::Running | State::Cancelled) {
+                return Err(s3_error!(PreconditionFailed));
+            }
+            let (mut claim, revision) = match existing {
+                Some(pair) if state == State::Cancelled => pair,
+                Some(_) => return Err(unavailable()),
+                None => {
+                    let claim = Claim::new(key, access.caller, binding, None);
+                    let revision = claim.save(&access.store, &guard, None).await?;
+                    (claim, revision)
+                }
+            };
+            if state == State::Running {
+                access.recheck(&req, CANCEL, &guard).await?;
+                let route = job.route(&access.app)?;
+                let id = Uuid::new_v4().to_string();
+                let command = Envelope::cancel(id.clone(), new_heal_control_metadata(&route)?, job.path(), job.token.to_string())
+                    .map_err(|_| unavailable())?;
+                let response =
+                    submit_cluster_heal_channel_command(access.app.clone(), route, command, &id, job.token.to_string()).await?;
+                if !response.success && State::from_report(&access.status(&job, false).await?)? != State::Cancelled {
+                    return Err(s3_error!(PreconditionFailed));
+                }
+            }
+            claim.state = Disposition::Accepted;
+            claim.save(&access.store, &guard, Some(revision)).await?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        owned_json_response(StatusCode::OK, &json!({"accepted":true,"state":"CANCELLED"}))
+    }
+}

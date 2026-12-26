@@ -68,6 +68,10 @@ pub struct HealChannelProcessor {
 #[derive(Serialize)]
 struct HealTaskStatusPayload<'a> {
     summary: &'a str,
+    // The legacy summary uses "stopped" for cancellation, timeout and failure.
+    // Preserve the typed decision across the coordinator hop, never its error text.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cancelled: bool,
     items: &'a [HealResultItem],
     truncated: bool,
     /// Cursor for incremental consumption (HS-06): sequence of the next item
@@ -95,23 +99,21 @@ fn u64_is_zero(value: &u64) -> bool {
 fn encode_heal_task_status_payload(
     summary: &str,
     mut items: Vec<HealResultItem>,
-    progress: Option<&HealProgress>,
-    mut truncated: bool,
-    sequence: (u64, u64),
-    outcome: Option<&super::outcome::HealTaskOutcome>,
-    settings: Option<&HealOpts>,
+    context: &HealStatusResponseContext<'_>,
 ) -> Result<(Vec<u8>, bool)> {
+    let mut truncated = context.truncated;
     loop {
         let data = serde_json::to_vec(&HealTaskStatusPayload {
             summary,
+            cancelled: context.cancelled,
             items: &items,
             truncated,
-            next_seq: sequence.0,
-            min_seq: sequence.1,
-            progress,
-            outcome,
-            outcome_status: (outcome.is_none() && matches!(summary, "finished" | "stopped")).then_some("unavailable"),
-            settings,
+            next_seq: context.sequence.0,
+            min_seq: context.sequence.1,
+            progress: context.progress,
+            outcome: context.outcome,
+            outcome_status: (context.outcome.is_none() && matches!(summary, "finished" | "stopped")).then_some("unavailable"),
+            settings: context.settings,
         })
         .map_err(|e| Error::Serialization(format!("failed to serialize heal task status: {e}")))?;
         if data.len() <= MAX_HEAL_STATUS_PAYLOAD_SIZE {
@@ -127,6 +129,7 @@ fn encode_heal_task_status_payload(
 
 #[derive(Default)]
 struct HealStatusResponseContext<'a> {
+    cancelled: bool,
     progress: Option<&'a HealProgress>,
     detail: Option<String>,
     truncated: bool,
@@ -138,21 +141,14 @@ struct HealStatusResponseContext<'a> {
 fn encode_heal_status_response(
     summary: &str,
     items: Vec<HealResultItem>,
-    context: HealStatusResponseContext<'_>,
+    mut context: HealStatusResponseContext<'_>,
 ) -> Result<(Vec<u8>, Option<String>)> {
+    let detail = context.detail.take();
     let (summary, detail) = match context.outcome {
-        Some(outcome) => outcome.legacy_status(summary, context.detail),
-        None => (summary, context.detail),
+        Some(outcome) => outcome.legacy_status(summary, detail),
+        None => (summary, detail),
     };
-    let (data, truncated) = encode_heal_task_status_payload(
-        summary,
-        items,
-        context.progress,
-        context.truncated,
-        context.sequence,
-        context.outcome,
-        context.settings,
-    )?;
+    let (data, truncated) = encode_heal_task_status_payload(summary, items, &context)?;
     Ok((data, super::outcome::heal_status_detail(detail, truncated)))
 }
 
@@ -569,6 +565,9 @@ impl HealChannelProcessor {
     }
 
     fn query_report_response(client_token: String, report: Result<HealTaskReport>) -> Result<HealChannelResponse> {
+        let cancelled = report
+            .as_ref()
+            .is_ok_and(|report| matches!(report.status, HealTaskStatus::Cancelled));
         let outcome = report.as_ref().ok().and_then(|report| report.outcome.clone());
         let settings = report
             .as_ref()
@@ -709,6 +708,7 @@ impl HealChannelProcessor {
             &summary,
             items,
             HealStatusResponseContext {
+                cancelled,
                 progress: progress.as_ref(),
                 detail,
                 truncated,
@@ -1039,6 +1039,35 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("known status JSON");
         assert!(payload.get("outcomeStatus").is_none());
         assert_eq!(payload["outcome"]["execution"]["state"], "completed");
+    }
+
+    #[test]
+    fn coordinator_distinguishes_cancellation_from_a_failure_with_the_same_message() {
+        for (status, cancelled) in [
+            (HealTaskStatus::Cancelled, true),
+            (HealTaskStatus::Timeout, false),
+            (
+                HealTaskStatus::Failed {
+                    error: "heal task cancelled".into(),
+                },
+                false,
+            ),
+        ] {
+            let report = HealTaskReport {
+                status,
+                options: None,
+                outcome: None,
+                result_items: Vec::new(),
+                result_items_truncated: false,
+                progress: None,
+                next_seq: 0,
+                min_seq: 0,
+            };
+            let response = HealChannelProcessor::query_report_response("task".into(), Ok(report)).expect("encode typed status");
+            let payload: serde_json::Value = serde_json::from_slice(&response.data.expect("task payload")).expect("status JSON");
+            assert_eq!(payload["summary"], "stopped");
+            assert_eq!(payload.get("cancelled").is_some(), cancelled);
+        }
     }
 
     #[test]
