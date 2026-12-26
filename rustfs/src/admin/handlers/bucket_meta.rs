@@ -35,7 +35,10 @@ use crate::error::ApiError;
 use crate::storage::storage_api::lock_bucket_targets_metadata;
 use crate::{
     admin::{
-        auth::authorize_admin_envelope,
+        auth::{
+            AdminResourceScope, authenticate_envelope_credentials_with_context,
+            authorize_authenticated_admin_envelope_with_context_and_scope,
+        },
         router::{AdminOperation, S3Router},
     },
     server::ADMIN_PREFIX,
@@ -63,7 +66,7 @@ use rustfs_s3_types::{Body, S3Result, s3_error};
 use rustfs_utils::path::{SLASH_SEPARATOR, path_join_buf};
 use serde_urlencoded::from_bytes;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::{Cursor, Read as _, Write as _},
 };
 use time::OffsetDateTime;
@@ -389,11 +392,19 @@ impl Operation for ExportBucketMetadata {
             }
         };
 
-        if req.credentials().is_none() {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
-        }
-
-        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ExportBucketMetadataAction)]).await?;
+        };
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
+        let actions = vec![Action::AdminAction(AdminAction::ExportBucketMetadataAction)];
+        authorize_authenticated_admin_envelope_with_context_and_scope(
+            req.envelope(),
+            &cred,
+            owner,
+            actions.clone(),
+            AdminResourceScope::bucket(&query.bucket),
+        )
+        .await?;
 
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(s3_error!(InternalError, "object store is not initialized"));
@@ -424,6 +435,16 @@ impl Operation for ExportBucketMetadata {
         for bucket in buckets {
             if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
                 continue;
+            }
+            if query.bucket.is_empty() {
+                authorize_authenticated_admin_envelope_with_context_and_scope(
+                    req.envelope(),
+                    &cred,
+                    owner,
+                    actions.clone(),
+                    AdminResourceScope::bucket(&bucket.name),
+                )
+                .await?;
             }
             for &conf in BUCKET_METADATA_CONFIG_FILES {
                 let conf_path = path_join_buf(&[bucket.name.as_str(), conf]);
@@ -518,11 +539,10 @@ pub struct ImportBucketMetadata {}
 #[async_trait::async_trait]
 impl Operation for ImportBucketMetadata {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        if req.credentials().is_none() {
+        let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "authentication required"));
-        }
-
-        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ImportBucketMetadataAction)]).await?;
+        };
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
 
         validate_import_bucket_metadata_query(req.uri())?;
 
@@ -552,6 +572,23 @@ impl Operation for ImportBucketMetadata {
         })
         .await
         .map_err(|e| s3_error!(InternalError, "bucket metadata import decompression task failed: {e}"))??;
+
+        let targets: BTreeSet<&str> = file_contents
+            .iter()
+            .filter_map(|(file_path, _)| file_path.split(SLASH_SEPARATOR).next())
+            .filter(|bucket| !bucket.is_empty())
+            .collect();
+        let actions = vec![Action::AdminAction(AdminAction::ImportBucketMetadataAction)];
+        for bucket in targets.iter().copied().chain(targets.is_empty().then_some("")) {
+            authorize_authenticated_admin_envelope_with_context_and_scope(
+                req.envelope(),
+                &cred,
+                owner,
+                actions.clone(),
+                AdminResourceScope::bucket(bucket),
+            )
+            .await?;
+        }
 
         let durable_quota_import = imported_quota_requires_fleet_proof(&file_contents)?;
         let quota_fleet_proof = if durable_quota_import {
@@ -2715,41 +2752,37 @@ mod shared_gate_tests {
         &block[..end]
     }
 
-    fn assert_shared_gate_wiring(block: &str, item: &str, actions: &[&str], binds_credentials: bool) {
-        assert_eq!(
-            block.matches("authorize_admin_envelope(").count(),
-            1,
-            "{item} must use exactly one shared gate"
-        );
-        assert_eq!(
-            block.matches("Action::AdminAction(").count(),
-            actions.len(),
-            "{item} must preserve its exact action-vector length"
-        );
-        for action in actions {
-            assert!(block.contains(&format!("AdminAction::{action}")), "{item} must authorize with {action}");
-        }
-        assert_eq!(
-            block.contains("let cred = authorize_admin_envelope("),
-            binds_credentials,
-            "{item} credential binding must match its payload-processing contract"
-        );
-    }
-
     #[test]
-    fn bucket_metadata_handlers_use_the_shared_admin_gate_with_their_actions() {
+    fn bucket_metadata_handlers_scope_their_actions_to_the_imported_bucket() {
         let production = include_str!("bucket_meta.rs")
             .split("\n#[cfg(test)]\n")
             .next()
             .expect("production source must precede tests");
 
-        for (handler, action) in [
-            ("ExportBucketMetadata", "ExportBucketMetadataAction"),
-            ("ImportBucketMetadata", "ImportBucketMetadataAction"),
-        ] {
-            let block = source_block(production, &format!("impl Operation for {handler}"));
-            assert_shared_gate_wiring(block, handler, &[action], false);
-        }
+        let export = source_block(production, "impl Operation for ExportBucketMetadata");
+        assert_eq!(export.matches("authenticate_envelope_credentials_with_context(").count(), 1);
+        assert_eq!(
+            export
+                .matches("authorize_authenticated_admin_envelope_with_context_and_scope(")
+                .count(),
+            2
+        );
+        assert_eq!(export.matches("Action::AdminAction(").count(), 1);
+        assert!(export.contains("AdminAction::ExportBucketMetadataAction"));
+        assert!(export.contains("AdminResourceScope::bucket(&query.bucket)"));
+        assert!(export.contains("AdminResourceScope::bucket(&bucket.name)"));
+
+        let import = source_block(production, "impl Operation for ImportBucketMetadata");
+        assert_eq!(import.matches("authenticate_envelope_credentials_with_context(").count(), 1);
+        assert_eq!(
+            import
+                .matches("authorize_authenticated_admin_envelope_with_context_and_scope(")
+                .count(),
+            1
+        );
+        assert_eq!(import.matches("Action::AdminAction(").count(), 1);
+        assert!(import.contains("AdminAction::ImportBucketMetadataAction"));
+        assert!(import.contains("AdminResourceScope::bucket(bucket)"));
 
         assert!(!production.contains("check_key_valid(get_session_token"));
     }
