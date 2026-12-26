@@ -294,8 +294,10 @@ extraContainers: []
 serviceAccount:
   # Specifies whether a service account should be created
   create: true
-  # Automatically mount a ServiceAccount's API credentials?
-  automount: true
+  # Automatically mount a ServiceAccount's API credentials? RustFS does not call
+  # the Kubernetes API, so a token only expands the impact of an in-container
+  # compromise. Set true only if a sidecar needs the mounted token.
+  automount: false
   # Annotations to add to the service account
   annotations: {}
   # The name of the service account to use.
@@ -319,6 +321,8 @@ podSecurityContext:
   fsGroup: 10001
   runAsUser: 10001
   runAsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
 
 containerSecurityContext:
   capabilities:
@@ -430,6 +434,14 @@ gatewayApi:
   existingGateway:
     name: ""
     namespace: ""
+  labels: {} # Extra labels for every Gateway API resource the chart renders (Gateway, HTTPRoutes, TLSRoute).
+  annotations: {} # Extra annotations for every Gateway API resource the chart renders.
+  route: # Console HTTPRoute; overrides the shared labels/annotations above.
+    labels: {}
+    annotations: {}
+  endpointRoute: # S3 endpoint HTTPRoute (rendered when endpointHostname is set); overrides the shared values above.
+    labels: {}
+    annotations: {}
 
 # Native TLS identity managed by an external certificate controller.
 # Public TLS and an mTLS backend use separate listeners or an ingress terminator.

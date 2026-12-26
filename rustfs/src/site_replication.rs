@@ -364,6 +364,25 @@ impl SiteReplicationHost for RustfsSiteReplicationHost {
         })
     }
 
+    fn local_endpoint_hosts(&self) -> Vec<String> {
+        let Some(endpoints) = current_endpoints_handle() else {
+            return Vec::new();
+        };
+        let mut hosts = Vec::new();
+        for endpoint in endpoints
+            .as_ref()
+            .iter()
+            .flat_map(|pool| pool.endpoints.as_ref().iter())
+            .filter(|endpoint| endpoint.is_local)
+        {
+            let host_port = endpoint.host_port();
+            if !host_port.is_empty() && !hosts.contains(&host_port) {
+                hosts.push(host_port);
+            }
+        }
+        hosts
+    }
+
     fn local_endpoint_is_https(&self) -> bool {
         let endpoints = current_endpoints_handle();
         endpoints_local_is_https(endpoints.as_ref())
@@ -1180,12 +1199,32 @@ where
     rustfs_site_replication::update_site_replication_state_when_changed(&HOST, update)
 }
 
-pub(crate) fn request_endpoint(uri: &Uri, headers: &HeaderMap) -> String {
-    rustfs_site_replication::request_endpoint(&HOST, uri, headers)
+fn trusted_proxy_origin(
+    client_info: Option<&rustfs_trusted_proxies::ClientInfo>,
+) -> rustfs_site_replication::TrustedProxyOrigin<'_> {
+    match client_info {
+        Some(info) if info.is_from_trusted_proxy => rustfs_site_replication::TrustedProxyOrigin {
+            scheme: info.trusted_forwarded_proto(),
+            host: info.trusted_forwarded_host(),
+        },
+        _ => rustfs_site_replication::TrustedProxyOrigin::default(),
+    }
 }
 
-pub(crate) fn site_replication_local_endpoint(uri: &Uri, headers: &HeaderMap) -> String {
-    rustfs_site_replication::site_replication_local_endpoint(&HOST, uri, headers)
+pub(crate) fn request_endpoint(
+    uri: &Uri,
+    headers: &HeaderMap,
+    client_info: Option<&rustfs_trusted_proxies::ClientInfo>,
+) -> String {
+    rustfs_site_replication::request_endpoint(&HOST, uri, headers, trusted_proxy_origin(client_info))
+}
+
+pub(crate) fn site_replication_local_endpoint(
+    uri: &Uri,
+    headers: &HeaderMap,
+    client_info: Option<&rustfs_trusted_proxies::ClientInfo>,
+) -> String {
+    rustfs_site_replication::site_replication_local_endpoint(&HOST, uri, headers, trusted_proxy_origin(client_info))
 }
 
 pub(crate) fn local_peer_at_endpoint(endpoint: String, state: &SiteReplicationState) -> PeerInfo {

@@ -169,6 +169,14 @@ impl TryFrom<&str> for Endpoint {
     }
 }
 
+impl std::str::FromStr for Endpoint {
+    type Err = Error;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl Endpoint {
     /// returns type of endpoint.
     pub fn get_type(&self) -> EndpointType {

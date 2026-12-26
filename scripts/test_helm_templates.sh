@@ -134,6 +134,43 @@ if grep -q 'name: rustfs-endpoint-route' <<<"$gateway_default"; then
   exit 1
 fi
 
+gateway_metadata=$(render_chart \
+  --set gatewayApi.enabled=true \
+  --set gatewayApi.gatewayClass=contour \
+  --set gatewayApi.endpointHostname=s3.example.com \
+  --set gatewayApi.listeners.tls.enabled=true \
+  --set commonLabels.team=storage \
+  --set gatewayApi.labels.tier=edge \
+  --set gatewayApi.labels.auth=shared \
+  --set gatewayApi.annotations.note=shared \
+  --set gatewayApi.route.labels.auth=console \
+  --set gatewayApi.route.annotations.note=console \
+  --set gatewayApi.endpointRoute.labels.auth=s3 \
+  --set gatewayApi.endpointRoute.annotations.extra=s3)
+yq eval -e 'select(.kind == "HTTPRoute" and .metadata.name == "rustfs-route") |
+  .metadata.labels."app.kubernetes.io/name" == "rustfs" and
+  .metadata.labels.team == "storage" and
+  .metadata.labels.tier == "edge" and
+  .metadata.labels.auth == "console" and
+  .metadata.annotations."projectcontour.io/upstream-hash-policy" == "cookie" and
+  .metadata.annotations.note == "console"' - <<<"$gateway_metadata" >/dev/null
+yq eval -e 'select(.kind == "HTTPRoute" and .metadata.name == "rustfs-endpoint-route") |
+  .metadata.labels.team == "storage" and
+  .metadata.labels.tier == "edge" and
+  .metadata.labels.auth == "s3" and
+  .metadata.annotations.note == "shared" and
+  .metadata.annotations.extra == "s3" and
+  (.metadata.annotations | has("projectcontour.io/upstream-hash-policy") | not)' - <<<"$gateway_metadata" >/dev/null
+for resource in "HTTPRoute rustfs-redirect" "Gateway rustfs-gateway" "TLSRoute rustfs-tlsroute"; do
+  RESOURCE_KIND="${resource% *}" RESOURCE_NAME="${resource#* }" \
+    yq eval -e 'select(.kind == strenv(RESOURCE_KIND) and .metadata.name == strenv(RESOURCE_NAME)) |
+      .metadata.labels."app.kubernetes.io/name" == "rustfs" and
+      .metadata.labels.team == "storage" and
+      .metadata.labels.tier == "edge" and
+      .metadata.labels.auth == "shared" and
+      .metadata.annotations.note == "shared"' - <<<"$gateway_metadata" >/dev/null
+done
+
 gateway_no_redirect=$(render_chart --set gatewayApi.enabled=true --set gatewayApi.endpointHostname=s3.example.com --set gatewayApi.httpToHttpsRedirect=false)
 if grep -q 'type: RequestRedirect' <<<"$gateway_no_redirect"; then
   echo "Disabling HTTPS redirects must suppress the redirect route" >&2
@@ -1129,3 +1166,12 @@ if [[ "$default_containers" != "rustfs" || "$default_service_ports" != "endpoint
   echo "Without extraContainers/extraPorts the pod must keep only rustfs and rustfs-svc only endpoint/console" >&2
   exit 1
 fi
+
+# Pod Security Standards restricted requires RuntimeDefault seccomp on the pod.
+for renderer in render_standalone_deployment render_distributed_statefulset; do
+  security_context_output=$("$renderer")
+  if [[ "$(yq eval '.spec.template.spec.securityContext.seccompProfile.type' - <<<"$security_context_output")" != "RuntimeDefault" ]]; then
+    echo "$renderer must set podSecurityContext.seccompProfile.type=RuntimeDefault" >&2
+    exit 1
+  fi
+done

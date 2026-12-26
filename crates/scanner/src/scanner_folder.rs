@@ -2969,7 +2969,7 @@ impl FolderScanner {
                     continue;
                 }
 
-                entry_type = native_io::EntryFileType::from_os(metadata.file_type());
+                entry_type = metadata.file_type();
                 entry_metadata_len = Some(metadata.len());
                 if is_storage_format_entry {
                     found_object_metadata = true;
