@@ -3574,14 +3574,18 @@ async fn preflight_fanout_test_handler(State(state): State<PreflightFanoutTestSt
     (StatusCode::OK, "{}".to_string())
 }
 
-#[tokio::test]
+#[test]
 #[serial]
-async fn test_add_preflight_probes_sites_concurrently() {
-    temp_env::async_with_vars(
-        [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
-        add_preflight_probes_sites_concurrently_inner(),
-    )
-    .await;
+fn test_add_preflight_probes_sites_concurrently() {
+    crate::app::gating_test_env::run_large_stack_test("site-add-preflight-fanout", || async {
+        // Even unregistered peers require a successful lookup in the local endpoint registry.
+        let _context = crate::app::gating_test_env::shared_gating_ambient().await;
+        temp_env::async_with_vars(
+            [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+            add_preflight_probes_sites_concurrently_inner(),
+        )
+        .await;
+    });
 }
 
 async fn add_preflight_probes_sites_concurrently_inner() {
