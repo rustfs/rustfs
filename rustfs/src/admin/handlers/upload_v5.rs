@@ -3,7 +3,7 @@
 
 //! Admission and byte staging for short-lived, caller-owned administrative uploads.
 
-use super::admin_v5::{UPLOAD_STATE_CHANGED, read_json_body_with_validated_query};
+use super::admin_v5::{UPLOAD_STATE_CHANGED, deployment_methods, read_json_body_with_validated_query};
 use super::bucket_settings_v5::{authenticate_settings_request, settings_etag_mismatch};
 use super::operation_claims_v5::caller_digest;
 use super::pagination_v5::parse_query;
@@ -21,7 +21,7 @@ use crate::storage::storage_api::{
 };
 use http::{StatusCode, header};
 use matchit::Params;
-use rustfs_config::MAX_IAM_IMPORT_SIZE;
+use rustfs_config::{MAX_BUCKET_METADATA_IMPORT_SIZE, MAX_IAM_IMPORT_SIZE};
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::http::metadata_compat::{get_str_ref, insert_str};
@@ -36,7 +36,7 @@ const MAX_RECORD: usize = 2048;
 const MAX_CREATE_BODY: usize = 16 * 1024;
 const UPLOAD_METADATA: &str = "admin-v5-upload";
 const UPLOAD_LIFETIME: Duration = Duration::minutes(15);
-const IMPORT: Action = Action::AdminAction(AdminAction::ImportIAMAction);
+const BUCKET_UPLOAD_PREFIX: &str = "bucket-metadata-";
 
 pub(super) struct CreateUpload;
 pub(super) struct GetUpload;
@@ -47,6 +47,37 @@ pub(super) struct DeleteUpload;
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum Purpose {
     IamImport,
+    BucketMetadataImport,
+}
+
+impl Purpose {
+    fn target(self) -> &'static str {
+        match self {
+            Self::IamImport => "iamImports",
+            Self::BucketMetadataImport => "bucketMetadataImports",
+        }
+    }
+
+    fn action(self) -> Action {
+        Action::AdminAction(match self {
+            Self::IamImport => AdminAction::ImportIAMAction,
+            Self::BucketMetadataImport => AdminAction::ImportBucketMetadataAction,
+        })
+    }
+
+    fn limit(self) -> usize {
+        match self {
+            Self::IamImport => MAX_IAM_IMPORT_SIZE,
+            Self::BucketMetadataImport => MAX_BUCKET_METADATA_IMPORT_SIZE,
+        }
+    }
+
+    fn name(self, id: Uuid) -> String {
+        match self {
+            Self::IamImport => format!("uploads/{id}"),
+            Self::BucketMetadataImport => format!("uploads/{BUCKET_UPLOAD_PREFIX}{id}"),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -60,9 +91,9 @@ struct Binding {
 
 impl Binding {
     fn size(&self) -> S3Result<usize> {
-        let invalid = || s3_error!(InvalidArgument, "invalid IAM upload purpose, target, size, or digest");
+        let invalid = || s3_error!(InvalidArgument, "invalid upload purpose, target, size, or digest");
         let size = self.size_bytes.parse::<usize>().map_err(|_| invalid())?;
-        if self.target != "iamImports"
+        if self.target != self.purpose.target()
             || size == 0
             || self.size_bytes != size.to_string()
             || self.sha256.len() != 64
@@ -73,8 +104,8 @@ impl Binding {
         {
             return Err(invalid());
         }
-        if size > MAX_IAM_IMPORT_SIZE {
-            return Err(s3_error!(EntityTooLarge, "IAM upload exceeds the size limit"));
+        if size > self.purpose.limit() {
+            return Err(s3_error!(EntityTooLarge, "upload exceeds the size limit"));
         }
         Ok(size)
     }
@@ -123,7 +154,7 @@ impl Upload {
     fn view(&self, id: Uuid) -> S3Result<Value> {
         let expires = self.expires.format(&Rfc3339).map_err(|_| unavailable())?;
         Ok(json!({
-            "name": format!("uploads/{id}"), "purpose": self.binding.purpose,
+            "name": self.binding.purpose.name(id), "purpose": self.binding.purpose,
             "target": self.binding.target, "sizeBytes": self.binding.size_bytes, "sha256": self.binding.sha256,
             "state": self.state, "expireTime": expires, "etag": self.etag(),
         }))
@@ -178,8 +209,13 @@ async fn read_create_request(req: &mut AdminRequest) -> S3Result<(Option<Uuid>, 
     Ok((id, binding))
 }
 
-fn upload_id(params: &Params<'_, '_>) -> S3Result<Uuid> {
-    params.get("upload").and_then(canonical_id).ok_or_else(not_found)
+fn upload_id(params: &Params<'_, '_>) -> S3Result<(Purpose, Uuid)> {
+    let raw = params.get("upload").ok_or_else(not_found)?;
+    let (purpose, raw) = match raw.strip_prefix(BUCKET_UPLOAD_PREFIX) {
+        Some(id) => (Purpose::BucketMetadataImport, id),
+        None => (Purpose::IamImport, raw),
+    };
+    Ok((purpose, canonical_id(raw).ok_or_else(not_found)?))
 }
 
 fn no_query(req: &AdminRequest) -> S3Result<()> {
@@ -217,18 +253,23 @@ struct StoredUpload {
 struct Caller {
     store: Arc<ECStore>,
     prefix: String,
+    purpose: Purpose,
 }
 
 impl Caller {
-    async fn authenticate(req: &mut AdminRequest) -> S3Result<Self> {
+    async fn authenticate(req: &mut AdminRequest, purpose: Purpose) -> S3Result<Self> {
         let store = authenticate_settings_request(req).await?;
+        Self::authorize(req, store, purpose).await
+    }
+
+    async fn authorize(req: &AdminRequest, store: Arc<ECStore>, purpose: Purpose) -> S3Result<Self> {
         let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
         let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
         authorize_authenticated_admin_envelope_with_context_and_scope(
             req.envelope(),
             cred,
             info.is_owner && cred.session_token.is_empty() && !cred.is_service_account(),
-            vec![IMPORT],
+            vec![purpose.action()],
             AdminResourceScope::bucket_object("", ""),
         )
         .await?;
@@ -236,11 +277,12 @@ impl Caller {
         Ok(Self {
             store,
             prefix: format!("admin-v5/media/uploads/{owner}"),
+            purpose,
         })
     }
 
     async fn reauthorize(&self, req: &mut AdminRequest) -> S3Result<()> {
-        let current = Self::authenticate(req).await?;
+        let current = Self::authenticate(req, self.purpose).await?;
         if !Arc::ptr_eq(&self.store, &current.store) || self.prefix != current.prefix {
             return Err(s3_error!(AccessDenied));
         }
@@ -323,7 +365,7 @@ impl Caller {
     async fn active_upload(&self, id: Uuid) -> S3Result<StoredUpload> {
         self.load_upload(id)
             .await?
-            .filter(|current| current.upload.active())
+            .filter(|current| current.upload.binding.purpose == self.purpose && current.upload.active())
             .ok_or_else(not_found)
     }
 
@@ -365,8 +407,16 @@ fn new_record_options(previous: Option<String>) -> StorageObjectOptions {
 #[async_trait::async_trait]
 impl Operation for CreateUpload {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let caller = Caller::authenticate(&mut req).await?;
+        let store = authenticate_settings_request(&mut req).await?;
         let (request, binding) = read_create_request(&mut req).await?;
+        let caller = Caller::authorize(&req, store, binding.purpose).await?;
+        if binding.purpose == Purpose::BucketMetadataImport
+            && !deployment_methods(&req, &caller.store)
+                .await
+                .contains(&"CreateBucketMetadataImport")
+        {
+            return Err(unavailable());
+        }
         let id = request.unwrap_or_else(Uuid::new_v4);
         caller.encryption_key(&req)?;
         with_config_object_write_lock(caller.store.clone(), caller.lock(), move |guard| async move {
@@ -395,9 +445,9 @@ impl Operation for CreateUpload {
 #[async_trait::async_trait]
 impl Operation for GetUpload {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let caller = Caller::authenticate(&mut req).await?;
+        let (purpose, id) = upload_id(&params)?;
+        let caller = Caller::authenticate(&mut req, purpose).await?;
         no_query(&req)?;
-        let id = upload_id(&params)?;
         let StoredUpload { upload, .. } = caller.active_upload(id).await?;
         caller.reauthorize(&mut req).await?;
         owned_json_response(StatusCode::OK, &upload.view(id)?)
@@ -407,9 +457,9 @@ impl Operation for GetUpload {
 #[async_trait::async_trait]
 impl Operation for WriteUpload {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let caller = Caller::authenticate(&mut req).await?;
+        let (purpose, id) = upload_id(&params)?;
+        let caller = Caller::authenticate(&mut req, purpose).await?;
         no_query(&req)?;
-        let id = upload_id(&params)?;
         let StoredUpload { upload, .. } = caller.active_upload(id).await?;
         if upload.state != State::Pending {
             return Err(conflict());
@@ -457,7 +507,7 @@ impl Operation for WriteUpload {
                     owned_json_response(
                         StatusCode::OK,
                         &json!({
-                            "name": format!("uploads/{id}"), "sizeBytes": current.binding.size_bytes,
+                            "name": current.binding.purpose.name(id), "sizeBytes": current.binding.size_bytes,
                             "sha256": current.binding.sha256, "state": current.state,
                         }),
                     )
@@ -477,8 +527,8 @@ impl Operation for WriteUpload {
 #[async_trait::async_trait]
 impl Operation for DeleteUpload {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let caller = Caller::authenticate(&mut req).await?;
-        let id = upload_id(&params)?;
+        let (purpose, id) = upload_id(&params)?;
+        let caller = Caller::authenticate(&mut req, purpose).await?;
         let query: DeleteQuery = parse_query(req.uri().query())?;
         let request = request_id(query.request_id.as_deref())?;
         with_config_object_write_lock(caller.store.clone(), caller.lock(), move |guard| async move {
@@ -500,7 +550,11 @@ impl Operation for DeleteUpload {
             let StoredUpload {
                 mut upload,
                 storage_etag,
-            } = caller.load_upload(id).await?.ok_or_else(not_found)?;
+            } = caller
+                .load_upload(id)
+                .await?
+                .filter(|stored| stored.upload.binding.purpose == purpose)
+                .ok_or_else(not_found)?;
             if upload.state == State::Deleted && replay && upload.deleted_from.as_ref() == Some(&claim.etag) {
                 return owned_json_response(StatusCode::OK, &json!({}));
             }
@@ -573,6 +627,32 @@ mod tests {
         assert!(read_create_request(&mut request("?unknown=value")).await.is_err());
     }
 
+    #[test]
+    fn bucket_metadata_upload_uses_a_distinct_permission_name_target_and_limit() {
+        let id = Uuid::new_v4();
+        let input = json!({
+            "purpose":"BUCKET_METADATA_IMPORT","target":"bucketMetadataImports",
+            "sizeBytes":MAX_BUCKET_METADATA_IMPORT_SIZE.to_string(),"sha256":"a".repeat(64)
+        });
+        let mut binding: Binding = serde_json::from_value(input).expect("metadata upload");
+        assert_eq!(binding.size().expect("metadata size"), MAX_BUCKET_METADATA_IMPORT_SIZE);
+        assert_eq!(binding.purpose.action(), Action::AdminAction(AdminAction::ImportBucketMetadataAction));
+        assert_eq!(binding.purpose.name(id), format!("uploads/bucket-metadata-{id}"));
+        binding.size_bytes = (MAX_BUCKET_METADATA_IMPORT_SIZE + 1).to_string();
+        assert!(binding.size().is_err());
+        binding.size_bytes = "1".into();
+        binding.target = "iamImports".into();
+        assert!(binding.size().is_err());
+        binding.purpose = Purpose::IamImport;
+        assert_eq!(binding.purpose.name(id), format!("uploads/{id}"));
+        assert_eq!(binding.purpose.action(), Action::AdminAction(AdminAction::ImportIAMAction));
+        binding.size_bytes = (MAX_IAM_IMPORT_SIZE + 1).to_string();
+        assert!(binding.size().is_err());
+        binding.size_bytes = "1".into();
+        binding.target = "bucketMetadataImports".into();
+        assert!(binding.size().is_err());
+    }
+
     #[tokio::test]
     async fn upload_conflicts_keep_their_error_reasons() {
         use super::super::admin_v5::{handler_error, response};
@@ -599,6 +679,7 @@ mod tests {
         let (dirs, store) = isolated_store_over_temp_disks().await;
         let mut caller = Caller {
             store,
+            purpose: Purpose::IamImport,
             prefix: "admin-v5/media/uploads/storage-fixture".to_owned(),
         };
         let id = Uuid::new_v4();
@@ -625,7 +706,14 @@ mod tests {
         let prefix = caller.prefix.clone();
         drop(caller);
         let store = open_store_over_temp_disks(&dirs).await;
-        caller = Caller { store, prefix };
+        caller = Caller {
+            store,
+            prefix,
+            purpose: Purpose::IamImport,
+        };
+        caller.purpose = Purpose::BucketMetadataImport;
+        assert!(caller.active_upload(id).await.is_err(), "an IAM upload cannot be read as bucket metadata");
+        caller.purpose = Purpose::IamImport;
         let ready = caller.active_upload(id).await.unwrap();
         assert!(ready.upload.state == State::Ready);
         assert_eq!(ready.upload.etag(), upload.etag());
