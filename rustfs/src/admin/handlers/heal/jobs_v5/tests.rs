@@ -51,6 +51,44 @@ fn heal_forms_preserve_root_bucket_and_literal_prefix_semantics() {
 }
 
 #[test]
+fn heal_selectors_cannot_silently_widen_the_requested_scope() {
+    for raw in [
+        r#"{"pool":null}"#,
+        r#"{"set":null}"#,
+        r#"{"pool":null,"set":null}"#,
+        r#"{"pool":0,"set":null}"#,
+        r#"{"pool":null,"set":0}"#,
+        r#"{"pool":-1,"set":0}"#,
+        r#"{"pool":0,"set":1.0}"#,
+        r#"{"pool":"0","set":0}"#,
+        r#"{"pool":0,"set":0,"p\u006fol":1}"#,
+        r#"{"scanMode":"01"}"#,
+        r#"{"scanMode":"+2"}"#,
+        r#"{"scanMode":null}"#,
+        r#"{"scanMode":1.0}"#,
+    ] {
+        assert!(input(&format!(r#"{{"options":{raw}}}"#)).is_none(), "accepted {raw}");
+    }
+    for (raw, expected) in [
+        (json!(1), HealScanMode::Normal),
+        (json!("1"), HealScanMode::Normal),
+        (json!("normal"), HealScanMode::Normal),
+        (json!("Normal"), HealScanMode::Normal),
+        (json!(2), HealScanMode::Deep),
+        (json!("2"), HealScanMode::Deep),
+        (json!("deep"), HealScanMode::Deep),
+        (json!("Deep"), HealScanMode::Deep),
+    ] {
+        let src = json!({"options":{"pool":0,"set":0,"scanMode":raw}});
+        let options = input(&src.to_string()).expect("canonical selectors").hs;
+        assert_eq!((options.pool, options.set, options.scan_mode), (Some(0), Some(0), expected));
+    }
+    for old in [r#"{"pool":null,"set":null}"#, r#"{"scanMode":"01"}"#] {
+        assert!(serde_json::from_str::<HealOpts>(old).is_ok());
+    }
+}
+
+#[test]
 fn heal_jobs_reject_legacy_controls_bad_selectors_and_unknown_fields() {
     for src in [
         r#"{"prefix":"path"}"#,
@@ -124,6 +162,12 @@ proptest! {
     }
 
     #[test]
+    fn heal_scan_mode_string_matches_the_contract(mode in ".{0,24}") {
+        let body=json!({"options":{"scanMode":mode}}).to_string();
+        prop_assert_eq!(input(&body).is_some(), matches!(mode.as_str(), "1"|"2"|"normal"|"Normal"|"deep"|"Deep"));
+    }
+
+    #[test]
     fn malformed_heal_controls_never_accept_a_legacy_client_token(raw in ".{0,224}") {
         let body=json!({"clientToken":raw,"options":{"recursive":true}}).to_string();
         prop_assert!(input(&body).is_none());
@@ -132,4 +176,29 @@ proptest! {
             prop_assert_eq!(id.to_string(),raw);
         }
     }
+}
+
+#[test]
+fn stale_path_token_needs_exact_confirmation_before_reporting_a_missing_job() {
+    use rustfs_s3_types::S3ErrorCode;
+    let mut response = HealChannelResponse {
+        request_id: Uuid::new_v4().to_string(),
+        success: false,
+        data: None,
+        error: Some(INVALID_HEAL_CLIENT_TOKEN.into()),
+    };
+    assert!(token_mismatch(&response));
+    for message in [INVALID_HEAL_CLIENT_TOKEN, "peer unavailable", "notFound", "AccessDenied"] {
+        response.error = Some(message.into());
+        assert_eq!(token_mismatch(&response), message == INVALID_HEAL_CLIENT_TOKEN);
+        assert_eq!(
+            status_payload(&response).expect_err("not confirmed").code(),
+            &S3ErrorCode::ServiceUnavailable
+        );
+    }
+    response.error = None;
+    response.success = true;
+    response.data = Some(br#"{"summary":"notFound"}"#.to_vec());
+    assert!(!token_mismatch(&response));
+    assert_eq!(status_payload(&response).expect_err("confirmed expired").code(), &S3ErrorCode::NoSuchKey);
 }

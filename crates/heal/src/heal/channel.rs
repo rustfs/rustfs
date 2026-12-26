@@ -38,6 +38,9 @@ const EVENT_HEAL_CHANNEL_REQUEST: &str = "heal_channel_request";
 const EVENT_HEAL_CHANNEL_RESPONSE: &str = "heal_channel_response";
 const MAX_HEAL_STATUS_PAYLOAD_SIZE: usize = 8 * 1024 * 1024;
 
+/// Legacy path-scoped lookup could not match a token while this path has an owner.
+pub const INVALID_HEAL_CLIENT_TOKEN: &str = "invalid heal client token";
+
 fn admission_response(request_id: String, admission: HealAdmissionResult) -> HealChannelResponse {
     let (success, error) = match admission {
         HealAdmissionResult::Accepted | HealAdmissionResult::Merged => (true, None),
@@ -690,7 +693,7 @@ impl HealChannelProcessor {
                     request_id: client_token,
                     success: false,
                     data: None,
-                    error: Some("invalid heal client token".to_string()),
+                    error: Some(INVALID_HEAL_CLIENT_TOKEN.to_string()),
                 });
             }
             Err(err) => {

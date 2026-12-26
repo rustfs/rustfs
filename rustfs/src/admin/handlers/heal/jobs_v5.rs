@@ -18,7 +18,7 @@ use super::{
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag},
-    bucket_settings_v5::{named_fields, present_value},
+    bucket_settings_v5::present_value,
     operation_claims_v5::credential_digest,
     pagination_v5::{PageScope, invalid_page_token, page_size, parse_query},
     upload_v5::{canonical_id, request_id, request_id_reused},
@@ -31,7 +31,8 @@ use claims::{Claim, Disposition, Job, Key};
 use http::StatusCode;
 use matchit::Params;
 use report::{Page, State};
-use rustfs_heal_contracts::heal_channel::{HealAdmissionDropReason, HealAdmissionResult};
+use rustfs_heal::heal::channel::INVALID_HEAL_CLIENT_TOKEN;
+use rustfs_heal_contracts::heal_channel::{HealAdmissionDropReason, HealAdmissionResult, HealChannelResponse};
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_protos::heal_control::{Envelope, Outcome};
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
@@ -78,10 +79,45 @@ struct Create {
     bucket: Option<String>,
     #[serde(default, deserialize_with = "present_value")]
     prefix: Option<String>,
-    #[serde(default, deserialize_with = "named_fields")]
+    #[serde(default, deserialize_with = "heal_options")]
     options: HealOpts,
     #[serde(default)]
     force_start: bool,
+}
+
+// Legacy HealOpts accepts explicit null selectors and arbitrary numeric
+// strings. Do not let a supplied selector silently become a cluster scan.
+fn heal_options<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<HealOpts, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct Options;
+
+    impl<'de> Visitor<'de> for Options {
+        type Value = HealOpts;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("named heal options")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<HealOpts, M::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((name, value)) = map.next_entry::<String, Value>()? {
+                if value.is_null() || fields.contains_key(&name) {
+                    return Err(M::Error::custom("null or duplicate heal option"));
+                }
+                if name == "scanMode"
+                    && let Some(mode) = value.as_str()
+                    && !matches!(mode, "normal" | "Normal" | "deep" | "Deep" | "1" | "2")
+                {
+                    return Err(M::Error::custom("invalid heal scan mode"));
+                }
+                fields.insert(name, value);
+            }
+            HealOpts::deserialize(Value::Object(fields)).map_err(M::Error::custom)
+        }
+    }
+
+    decoder.deserialize_map(Options)
 }
 
 impl Create {
@@ -174,26 +210,46 @@ impl Access {
     }
 
     async fn status(&self, job: &Job, items: bool) -> S3Result<HealTaskStatusPayload> {
+        let response = self.query(job, job.path(), items).await?;
+        if !job.bucket.is_empty() && token_mismatch(&response) {
+            // v3 reports a mismatched token when the old report expires while
+            // another job still owns this path. Confirm absence by the original
+            // ID on the same coordinator. Never expose a result for another path.
+            let confirmation = self.query(job, String::new(), false).await?;
+            status_payload(&confirmation)?;
+            return Err(unavailable());
+        }
+        status_payload(&response)
+    }
+
+    async fn query(&self, job: &Job, path: String, items: bool) -> S3Result<HealChannelResponse> {
         let route = job.route(&self.app)?;
         let id = Uuid::new_v4().to_string();
         let command = Envelope::query(
             id.clone(),
             new_heal_control_metadata(&route)?,
-            job.path(),
+            path,
             job.token.to_string(),
             (!items).then_some(u64::MAX),
         )
         .map_err(|_| unavailable())?;
-        let response = submit_cluster_heal_channel_command(self.app.clone(), route, command, &id, job.token.to_string()).await?;
-        if !response.success || response.data.is_none() {
-            return Err(unavailable());
-        }
-        let payload = heal_channel_response_status(&response).map_err(|_| unavailable())?;
-        if payload.summary == "notFound" {
-            return Err(s3_error!(NoSuchKey));
-        }
-        Ok(payload)
+        submit_cluster_heal_channel_command(self.app.clone(), route, command, &id, job.token.to_string()).await
     }
+}
+
+fn token_mismatch(response: &HealChannelResponse) -> bool {
+    !response.success && response.data.is_none() && response.error.as_deref() == Some(INVALID_HEAL_CLIENT_TOKEN)
+}
+
+fn status_payload(response: &HealChannelResponse) -> S3Result<HealTaskStatusPayload> {
+    if !response.success || response.data.is_none() {
+        return Err(unavailable());
+    }
+    let payload = heal_channel_response_status(response).map_err(|_| unavailable())?;
+    if payload.summary == "notFound" {
+        return Err(s3_error!(NoSuchKey));
+    }
+    Ok(payload)
 }
 
 #[async_trait::async_trait]

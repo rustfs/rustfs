@@ -1180,6 +1180,53 @@ async fn root_recovery_path_cancel_covers_durable_only_non_root_record() {
 }
 
 #[tokio::test]
+async fn expired_admin_token_is_missing_by_id_even_while_the_path_is_active_again() {
+    let (_temp, disk) = recovery_disk().await;
+    let manager = recovery_manager(vec![disk.clone()]);
+    let target = HealType::Bucket {
+        bucket: "same-bucket".into(),
+    };
+    let previous = admin_request(target.clone());
+    manager.root_recovery.persist(&previous).await.expect("initial admission");
+    let expired = SystemTime::now() - KEEP_HEAL_TASK_STATUS_DURATION - Duration::from_secs(1);
+    let completed = completed_admin_status(&target, expired);
+    assert!(
+        manager
+            .publish_admin_terminal(&previous.id, &target, previous.source, &completed)
+            .await
+            .expect("expired terminal")
+    );
+    drop(manager);
+
+    let manager = Arc::new(recovery_manager(vec![disk]));
+    manager.replay_root_heals().await.expect("recover terminal history");
+    let next = manager
+        .submit_heal_request_with_receipt(admin_request(target))
+        .await
+        .expect("replacement admission");
+    assert!(next.result.is_admitted());
+    assert_ne!(previous.id, next.task_id);
+    let processor = crate::HealChannelProcessor::new(manager.clone());
+    let by_path = processor
+        .execute_query_request_since("same-bucket".into(), previous.id.clone(), Some(u64::MAX))
+        .await
+        .expect("path query");
+    assert!(!by_path.success);
+    assert_eq!(by_path.error.as_deref(), Some(crate::heal::channel::INVALID_HEAL_CLIENT_TOKEN));
+    let by_id = processor
+        .execute_query_request_since(String::new(), previous.id, Some(u64::MAX))
+        .await
+        .expect("exact query");
+    assert!(by_id.success);
+    let payload: serde_json::Value = serde_json::from_slice(by_id.data.as_deref().expect("missing status")).expect("status");
+    assert_eq!(payload["summary"], "notFound");
+    assert_eq!(
+        manager.get_task_status(&next.task_id).await.expect("replacement"),
+        HealTaskStatus::Pending
+    );
+}
+
+#[tokio::test]
 async fn delayed_exact_heal_cancellation_after_restart_never_stops_the_next_run() {
     let (_temp, disk) = recovery_disk().await;
     let manager = recovery_manager(vec![disk.clone()]);
