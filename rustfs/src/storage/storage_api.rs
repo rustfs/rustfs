@@ -202,6 +202,18 @@ pub(crate) mod access_consumer {
 }
 
 #[cfg(test)]
+pub(crate) mod auth_test {
+    pub(crate) use super::super::authorization::tests::fixture::request;
+    pub(crate) use super::super::authorization::{
+        AuthorizationRequest, authorization_conditions, authorize_bucket_request, authorize_object_request, request_authz_facts,
+    };
+    pub(crate) use super::super::request_markers::{PostObjectPolicyHeaders, PostObjectRequestMarker};
+    pub(crate) use super::contract::bucket::{BucketOperations, MakeBucketOptions};
+    pub(crate) use super::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG;
+    pub(crate) use super::runtime_sources_consumer::ServerContextSlot;
+}
+
+#[cfg(test)]
 pub(crate) mod owned_parity_consumer {
     pub(crate) use super::super::access_owned::bucket_core::{authorize_create_bucket, authorize_delete_bucket};
     pub(crate) use super::super::access_owned::object_meta::{

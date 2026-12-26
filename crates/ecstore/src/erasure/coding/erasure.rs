@@ -484,7 +484,7 @@ impl LegacyReedSolomonEncoder {
                 .is_some_and(|bytes| bytes <= LEGACY_REED_SOLOMON_CACHE_MAX_LOGICAL_SHARD_BYTES_PER_WORKSPACE)
     }
 
-    fn encode(&self, mut shards: SmallVec<[&mut [u8]; 16]>) -> io::Result<()> {
+    fn encode(&self, mut shards: SmallVec<&mut [u8], 16>) -> io::Result<()> {
         if shards.is_empty() {
             return Ok(());
         }
@@ -690,7 +690,7 @@ impl LegacyReedSolomonEncoder {
         let needed_bytes = missing_data_count.checked_mul(check_len).ok_or(io::ErrorKind::OutOfMemory)?;
         reconstructed_buf.ensure_len(needed_bytes)?;
         let reconstructed_mut = reconstructed_buf.as_mut_slice();
-        let mut missing_slot: SmallVec<[Option<usize>; 16]> = SmallVec::with_capacity(self.data_shards);
+        let mut missing_slot: SmallVec<Option<usize>, 16> = SmallVec::with_capacity(self.data_shards);
         let mut next_slot = 0usize;
         for (index, &active) in active_mask.iter().take(self.data_shards).enumerate() {
             if active {
@@ -719,7 +719,7 @@ impl LegacyReedSolomonEncoder {
         }
 
         let reconstructed_slice = reconstructed_buf.as_slice();
-        let mut data_refs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(self.data_shards);
+        let mut data_refs: SmallVec<&[u8], 16> = SmallVec::with_capacity(self.data_shards);
         for (index, slot_idx) in missing_slot.into_iter().enumerate() {
             if let Some(slot) = slot_idx {
                 let start = slot * check_len;
@@ -847,7 +847,7 @@ impl ReedSolomonEncoder {
     }
 
     /// Encode data shards with parity.
-    pub fn encode(&self, mut shards: SmallVec<[&mut [u8]; 16]>) -> io::Result<()> {
+    pub fn encode(&self, mut shards: SmallVec<&mut [u8], 16>) -> io::Result<()> {
         if shards.is_empty() {
             return Ok(());
         }
@@ -911,7 +911,7 @@ impl ReedSolomonEncoder {
                 let scratch_len = shard_len.checked_mul(self.parity_shards).ok_or(io::ErrorKind::OutOfMemory)?;
                 let mut scratch = BackgroundBuffer::new(Some(memory));
                 scratch.ensure_len(scratch_len)?;
-                let mut buffers: SmallVec<[&mut [u8]; 16]> = scratch.as_mut_slice().chunks_mut(shard_len).collect();
+                let mut buffers: SmallVec<&mut [u8], 16> = scratch.as_mut_slice().chunks_mut(shard_len).collect();
                 rs.verify_with_buffer(shards, &mut buffers)
             } else {
                 rs.verify(shards)
@@ -932,11 +932,11 @@ impl ReedSolomonEncoder {
             let source_count = parity.len() - missing_count;
             let scratch_len = shard_len.checked_mul(source_count).ok_or(io::ErrorKind::OutOfMemory)?;
             let mut scratch = vec![0; scratch_len];
-            let mut rebuilt: SmallVec<[S; 16]> = (0..missing_count).map(|_| S::from(vec![0; shard_len])).collect();
+            let mut rebuilt: SmallVec<S, 16> = (0..missing_count).map(|_| S::from(vec![0; shard_len])).collect();
 
             let mut source_outputs = scratch.chunks_exact_mut(shard_len);
             let mut missing_outputs = rebuilt.iter_mut().map(ShardBytes::as_mut_slice);
-            let mut outputs: SmallVec<[&mut [u8]; 16]> = SmallVec::with_capacity(parity.len());
+            let mut outputs: SmallVec<&mut [u8], 16> = SmallVec::with_capacity(parity.len());
             for slot in parity.iter() {
                 let output = if slot.is_some() {
                     source_outputs.next()
@@ -1029,7 +1029,7 @@ fn encode_parity_shards<S: ShardBytes, F>(
     encode: F,
 ) -> io::Result<()>
 where
-    F: FnOnce(SmallVec<[&mut [u8]; 16]>) -> io::Result<()>,
+    F: FnOnce(SmallVec<&mut [u8], 16>) -> io::Result<()>,
 {
     let expected_shards = data_shards + parity_shards;
     if shards.len() != expected_shards {
@@ -1067,7 +1067,7 @@ where
         return Ok(());
     }
 
-    let mut shard_refs: SmallVec<[&mut [u8]; 16]> = SmallVec::new();
+    let mut shard_refs: SmallVec<&mut [u8], 16> = SmallVec::new();
     for (index, shard) in shards.iter_mut().enumerate() {
         let shard = shard
             .as_mut()
@@ -1098,7 +1098,7 @@ fn verify_rebuilt_parity<S: ShardBytes>(
         .and_then(Option::as_ref)
         .map(ShardBytes::len)
         .ok_or_else(|| io::Error::other("missing data shard after reconstruction"))?;
-    let mut inputs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(data.len());
+    let mut inputs: SmallVec<&[u8], 16> = SmallVec::with_capacity(data.len());
     for slot in data {
         let shard = slot
             .as_ref()
@@ -1496,7 +1496,7 @@ impl Erasure {
         data_buffer.resize(need_total_size, 0u8);
 
         {
-            let data_slices: SmallVec<[&mut [u8]; 16]> = data_buffer.as_mut_slice().chunks_exact_mut(per_shard_size).collect();
+            let data_slices: SmallVec<&mut [u8], 16> = data_buffer.as_mut_slice().chunks_exact_mut(per_shard_size).collect();
 
             if self.parity_shards > 0 {
                 if self.uses_legacy {
@@ -1658,7 +1658,7 @@ impl Erasure {
             return Ok(true);
         }
 
-        let mut shard_refs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(expected_shards);
+        let mut shard_refs: SmallVec<&[u8], 16> = SmallVec::with_capacity(expected_shards);
         let mut shard_len = None;
         for (index, shard) in shards.iter().enumerate() {
             let shard = shard
@@ -1721,7 +1721,7 @@ impl Erasure {
         max_candidates: usize,
     ) -> io::Result<Vec<usize>> {
         let found = {
-            let slice_refs: SmallVec<[Option<&[u8]>; 16]> = shards.iter().map(|slot| slot.as_ref().map(AsRef::as_ref)).collect();
+            let slice_refs: SmallVec<Option<&[u8]>, 16> = shards.iter().map(|slot| slot.as_ref().map(AsRef::as_ref)).collect();
             let mut stats = LocalizationStats::default();
             let result = self.find_corrupt_shards_and_reconstruct_with_budget(&slice_refs, shard_len, max_candidates, &mut stats);
             #[cfg(test)]
@@ -1761,8 +1761,8 @@ impl Erasure {
             ));
         }
 
-        let mut present: SmallVec<[usize; 16]> = SmallVec::with_capacity(expected_shards);
-        let mut active_mask: SmallVec<[bool; 16]> = SmallVec::with_capacity(expected_shards);
+        let mut present: SmallVec<usize, 16> = SmallVec::with_capacity(expected_shards);
+        let mut active_mask: SmallVec<bool, 16> = SmallVec::with_capacity(expected_shards);
         for (index, slot) in shards.iter().enumerate() {
             if let Some(slice) = slot {
                 if slice.len() != shard_len {
@@ -1798,7 +1798,7 @@ impl Erasure {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent read source shards"));
         }
 
-        let mut probe_windows: SmallVec<[(usize, usize); MAX_LOCALIZE_PROBE_WINDOWS]> = SmallVec::new();
+        let mut probe_windows: SmallVec<(usize, usize), MAX_LOCALIZE_PROBE_WINDOWS> = SmallVec::new();
         let initial_window = localization_probe_window(initial_mismatch, shard_len, self.uses_legacy);
         if initial_window.1 < shard_len {
             probe_windows.push(initial_window);
@@ -1812,7 +1812,7 @@ impl Erasure {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent read source shards"));
             }
 
-            let mut matched: Option<SmallVec<[usize; 4]>> = None;
+            let mut matched: Option<SmallVec<usize, 4>> = None;
             let mut ambiguous = false;
 
             {
@@ -1853,7 +1853,7 @@ impl Erasure {
                         if matched.is_some() {
                             return Ok(true);
                         }
-                        matched = Some(SmallVec::from_slice(candidate));
+                        matched = Some(SmallVec::from(candidate));
                     }
                     Ok(false)
                 };
@@ -1946,7 +1946,7 @@ impl Erasure {
 
         let geometry = (k, m);
         if active_mask.iter().take(k).all(|&active| active) {
-            let mut data_refs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(k);
+            let mut data_refs: SmallVec<&[u8], 16> = SmallVec::with_capacity(k);
             for slot in shards.iter().take(k) {
                 let slice = slot.ok_or_else(|| io::Error::other("missing active data shard slice"))?;
                 data_refs.push(&slice[offset..offset + check_len]);
@@ -2010,7 +2010,7 @@ impl Erasure {
                         }
                         idx
                     } else {
-                        let mut outputs: SmallVec<[&mut [u8]; 16]> = buf.chunks_exact_mut(check_len).collect();
+                        let mut outputs: SmallVec<&mut [u8], 16> = buf.chunks_exact_mut(check_len).collect();
                         rs.encode_sep(&data_refs, &mut outputs)
                             .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
                         k
@@ -2074,7 +2074,7 @@ impl Erasure {
                     dst.copy_from_slice(&slice[offset..offset + check_len]);
                 }
             }
-            let mut slots: SmallVec<[(&mut [u8], bool); 16]> = scratch.reconstruct_buf.as_mut_slice()[..total_buf_len]
+            let mut slots: SmallVec<(&mut [u8], bool), 16> = scratch.reconstruct_buf.as_mut_slice()[..total_buf_len]
                 .chunks_exact_mut(check_len)
                 .zip(active_mask.iter().copied())
                 .collect();
@@ -2082,12 +2082,12 @@ impl Erasure {
                 .map_err(|_| io::Error::other("Reed-Solomon reconstruct failed"))?;
             drop(slots);
 
-            let data_refs: SmallVec<[&[u8]; 16]> = scratch.reconstruct_buf.as_slice()[..(k * check_len)]
+            let data_refs: SmallVec<&[u8], 16> = scratch.reconstruct_buf.as_slice()[..(k * check_len)]
                 .chunks_exact(check_len)
                 .collect();
             let parity_len = check_len.checked_mul(m).ok_or(io::ErrorKind::OutOfMemory)?;
             scratch.parity_buf.ensure_len(parity_len)?;
-            let mut outputs: SmallVec<[&mut [u8]; 16]> = scratch.parity_buf.as_mut_slice()[..parity_len]
+            let mut outputs: SmallVec<&mut [u8], 16> = scratch.parity_buf.as_mut_slice()[..parity_len]
                 .chunks_exact_mut(check_len)
                 .collect();
             rs.encode_sep(&data_refs, &mut outputs)
