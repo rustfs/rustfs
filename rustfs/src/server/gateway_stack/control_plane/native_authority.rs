@@ -77,6 +77,7 @@ pub(super) async fn authorize(
             | ops::get_v5_expiry_status::NAME
             | ops::get_v5_groups::NAME
             | ops::get_v5_groups_by_group::NAME
+            | ops::get_v5_heal_summary::NAME
             | ops::get_v5_health_report::NAME
             | ops::get_v5_identity_providers::NAME
             | ops::get_v5_identity_providers_by_provider::NAME
@@ -87,6 +88,7 @@ pub(super) async fn authorize(
             | ops::get_v5_kms_status::NAME
             | ops::get_v5_module_switches::NAME
             | ops::get_v5_notification_targets::NAME
+            | ops::get_v5_object_data_cache::NAME
             | ops::get_v5_operations::NAME
             | ops::get_v5_operations_by_operation::NAME
             | ops::get_v5_operations_by_operation_results::NAME
@@ -95,8 +97,10 @@ pub(super) async fn authorize(
             | ops::get_v5_pool_maintenance::NAME
             | ops::get_v5_pools::NAME
             | ops::get_v5_pools_by_pool::NAME
+            | ops::get_v5_profiling_status::NAME
             | ops::get_v5_rebalance::NAME
             | ops::get_v5_release_info::NAME
+            | ops::get_v5_replacement_recovery::NAME
             | ops::get_v5_runtime_capabilities::NAME
             | ops::get_v5_scanner::NAME
             | ops::get_v5_service_accounts::NAME
@@ -108,6 +112,7 @@ pub(super) async fn authorize(
             | ops::get_v5_tiers::NAME
             | ops::get_v5_tiers_by_tier_deletion_check::NAME
             | ops::get_v5_tls_certificate::NAME
+            | ops::get_v5_tls_diagnostics::NAME
             | ops::get_v5_uploads_by_upload::NAME
             | ops::get_v5_usage_recovery_intents_by_intent::NAME
             | ops::get_v5_users::NAME
@@ -323,6 +328,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_expiry_status::NAME => Some((ops::get_v5_expiry_status::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_groups::NAME => Some((ops::get_v5_groups::AUTH, Some(AdminAction::ListGroupsAdminAction))),
         ops::get_v5_groups_by_group::NAME => Some((ops::get_v5_groups_by_group::AUTH, Some(AdminAction::GetGroupAdminAction))),
+        ops::get_v5_heal_summary::NAME => Some((ops::get_v5_heal_summary::AUTH, Some(AdminAction::HealAdminAction))),
         ops::get_v5_health_report::NAME => Some((ops::get_v5_health_report::AUTH, Some(AdminAction::HealthInfoAdminAction))),
         ops::get_v5_identity_providers::NAME => {
             Some((ops::get_v5_identity_providers::AUTH, Some(AdminAction::ServerInfoAdminAction)))
@@ -339,6 +345,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_notification_targets::NAME => {
             Some((ops::get_v5_notification_targets::AUTH, Some(AdminAction::GetBucketTargetAction)))
         }
+        ops::get_v5_object_data_cache::NAME => {
+            Some((ops::get_v5_object_data_cache::AUTH, Some(AdminAction::ServerInfoAdminAction)))
+        }
         ops::get_v5_operations::NAME => Some((ops::get_v5_operations::AUTH, None)),
         ops::get_v5_operations_by_operation::NAME => Some((ops::get_v5_operations_by_operation::AUTH, None)),
         ops::get_v5_operations_by_operation_results::NAME => Some((ops::get_v5_operations_by_operation_results::AUTH, None)),
@@ -349,8 +358,12 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_pool_maintenance::NAME => Some((ops::get_v5_pool_maintenance::AUTH, None)),
         ops::get_v5_pools::NAME => Some((ops::get_v5_pools::AUTH, None)),
         ops::get_v5_pools_by_pool::NAME => Some((ops::get_v5_pools_by_pool::AUTH, None)),
+        ops::get_v5_profiling_status::NAME => Some((ops::get_v5_profiling_status::AUTH, Some(AdminAction::ProfilingAdminAction))),
         ops::get_v5_rebalance::NAME => Some((ops::get_v5_rebalance::AUTH, Some(AdminAction::RebalanceAdminAction))),
         ops::get_v5_release_info::NAME => Some((ops::get_v5_release_info::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_replacement_recovery::NAME => {
+            Some((ops::get_v5_replacement_recovery::AUTH, Some(AdminAction::HealAdminAction)))
+        }
         ops::get_v5_runtime_capabilities::NAME => {
             Some((ops::get_v5_runtime_capabilities::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
@@ -377,6 +390,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_tls_certificate::NAME => {
             Some((ops::get_v5_tls_certificate::AUTH, Some(AdminAction::TLSCertificateStatusAdminAction)))
         }
+        ops::get_v5_tls_diagnostics::NAME => Some((ops::get_v5_tls_diagnostics::AUTH, Some(AdminAction::ProfilingAdminAction))),
         ops::get_v5_uploads_by_upload::NAME => Some((ops::get_v5_uploads_by_upload::AUTH, Some(AdminAction::ImportIAMAction))),
         ops::get_v5_usage_recovery_intents_by_intent::NAME => Some((
             ops::get_v5_usage_recovery_intents_by_intent::AUTH,
@@ -1047,22 +1061,33 @@ mod tests {
     fn v5_service_reads_validate_scope_before_dispatching_independent_sections() {
         use ops::{
             get_v5_background_heal as background, get_v5_cluster as cluster, get_v5_cluster_snapshot as snapshot,
-            get_v5_data_usage as usage, get_v5_expiry_status as expiry, get_v5_health_report as health,
-            get_v5_operations as operations, get_v5_operations_by_operation as operation,
-            get_v5_operations_by_operation_results as operation_results, get_v5_scanner as scanner,
-            get_v5_site_resyncs_by_resync as resync, get_v5_storage as storage,
+            get_v5_data_usage as usage, get_v5_expiry_status as expiry, get_v5_heal_summary as summary,
+            get_v5_health_report as health, get_v5_object_data_cache as cache, get_v5_operations as operations,
+            get_v5_operations_by_operation as operation, get_v5_operations_by_operation_results as operation_results,
+            get_v5_profiling_status as profiling, get_v5_replacement_recovery as recovery, get_v5_scanner as scanner,
+            get_v5_site_resyncs_by_resync as resync, get_v5_storage as storage, get_v5_tls_diagnostics as tls,
             get_v5_usage_recovery_intents_by_intent as intent,
             post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys,
             post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key as vector_query,
         };
         let bucket = BucketName::new("other-bucket").unwrap();
         assert_eq!(background::AUTH.actions(), &["admin:Heal"]);
+        assert_eq!(summary::AUTH.actions(), &["admin:Heal"]);
+        assert_eq!(cache::AUTH.actions(), &["admin:ServerInfo"]);
+        assert_eq!(profiling::AUTH.actions(), &["admin:Profiling"]);
+        assert_eq!(recovery::AUTH.actions(), &["admin:Heal"]);
+        assert_eq!(tls::AUTH.actions(), &["admin:Profiling"]);
         assert_eq!(scanner::AUTH.actions(), &["admin:ServerInfo"]);
         assert_eq!(expiry::AUTH.actions(), &["admin:ServerInfo"]);
         assert_eq!(intent::AUTH.actions(), &["admin:ConfigUpdate"]);
         assert_eq!(resync::AUTH.actions(), &["admin:SiteReplicationResync"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (summary::NAME, summary::AUTH, Some(AdminAction::HealAdminAction)),
+            (cache::NAME, cache::AUTH, Some(AdminAction::ServerInfoAdminAction)),
+            (profiling::NAME, profiling::AUTH, Some(AdminAction::ProfilingAdminAction)),
+            (recovery::NAME, recovery::AUTH, Some(AdminAction::HealAdminAction)),
+            (tls::NAME, tls::AUTH, Some(AdminAction::ProfilingAdminAction)),
             (scanner::NAME, scanner::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (expiry::NAME, expiry::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (intent::NAME, intent::AUTH, Some(AdminAction::ConfigUpdateAdminAction)),
