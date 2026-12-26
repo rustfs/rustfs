@@ -282,6 +282,22 @@ impl SiteReplicationRepairTask<'_> {
         Ok(URL_SAFE_NO_PAD.encode_to_string(digest.finalize()))
     }
 
+    // A repair can span several registration changes. Keep the batch pinned
+    // to its original revision and let the checkpoint drive the next attempt.
+    pub(crate) async fn send_if_current(
+        &self,
+        host: &'static dyn SiteReplicationHost,
+        peer: &PeerInfo,
+        transport: &PeerTransport,
+        access_key: &str,
+        secret_key: &str,
+    ) -> S3Result<()> {
+        if !send_retry_task_if_peer_current(host, peer, self, transport, access_key, secret_key).await? {
+            return Err(s3_error!(PreconditionFailed, "site replication peer changed during repair"));
+        }
+        Ok(())
+    }
+
     pub fn send<'a>(
         &'a self,
         host: &'static dyn SiteReplicationHost,
@@ -891,7 +907,7 @@ pub fn execute_site_replication_repair_locked(
                     continue;
                 }
                 let result = task
-                    .send(host, &transport, &state.service_account_access_key, &service_account_secret_key)
+                    .send_if_current(host, peer, &transport, &state.service_account_access_key, &service_account_secret_key)
                     .await;
                 let error = result.err().map(|err| err.to_string());
                 update_site_replication_repair_task(

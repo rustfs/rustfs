@@ -4340,6 +4340,47 @@ async fn retry_send(peer: &PeerInfo, transport: &PeerTransport) -> S3Result<bool
 
 #[tokio::test]
 #[serial]
+async fn repair_stops_at_a_changed_registration_and_resumes_on_the_new_transport() {
+    let (old, reached_old, old_server) = spawn_reached_probe_peer().await;
+    let (new, reached_new, new_server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    let task = SiteReplicationRepairTask::BucketMake(
+        "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=make-bucket",
+    );
+    let id = task.id().expect("repair task ID");
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let previous = RETRY_CONFIG
+            .scope(retry_config(&peer, &old, 1), PeerTransport::for_runtime_peer(&TEST_HOST, &peer))
+            .await
+            .expect("initial registration");
+        RETRY_CONFIG
+            .scope(retry_config(&peer, &new, 2), async {
+                let error = task
+                    .send_if_current(&TEST_HOST, &peer, &previous, "test-access", "test-secret")
+                    .await
+                    .expect_err("a stale repair must not send to either endpoint");
+                assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+                assert!(!reached_old.load(Ordering::SeqCst));
+                assert!(!reached_new.load(Ordering::SeqCst));
+                let current = PeerTransport::for_runtime_peer(&TEST_HOST, &peer)
+                    .await
+                    .expect("new registration");
+                task.send_if_current(&TEST_HOST, &peer, &current, "test-access", "test-secret")
+                    .await
+                    .expect("resume the original task");
+                assert_eq!(task.id().expect("resumed task ID"), id);
+                assert!(!reached_old.load(Ordering::SeqCst));
+                assert!(reached_new.load(Ordering::SeqCst));
+            })
+            .await;
+    })
+    .await;
+    old_server.abort();
+    new_server.abort();
+}
+
+#[tokio::test]
+#[serial]
 async fn retry_transport_stops_on_new_registration_even_with_unchanged_origins() {
     let (endpoint, reached, server) = spawn_reached_probe_peer().await;
     let peer = retry_peer();
