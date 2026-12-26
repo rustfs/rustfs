@@ -23,6 +23,7 @@ use super::dlo;
 use super::metadata_update::MetadataUpdate;
 use super::object;
 use super::slo;
+use super::sse;
 use super::tempurl;
 use super::{SwiftError, SwiftRoute, SwiftRouter};
 use axum::http::{Method, Request, Response, StatusCode};
@@ -49,7 +50,18 @@ fn trusted_client_ip<B>(req: &Request<B>) -> Option<IpAddr> {
         .get::<ClientInfo>()
         .map(|info| info.real_ip)
         .or_else(|| req.extensions().get::<SocketAddr>().map(SocketAddr::ip))
+        .map(|ip| ip.to_canonical())
         .filter(|ip| !ip.is_unspecified())
+}
+
+fn trusted_secure_transport<B>(req: &Request<B>) -> bool {
+    match req.extensions().get::<ClientInfo>() {
+        Some(info) => info
+            .forwarded_proto
+            .as_deref()
+            .is_some_and(|proto| proto.eq_ignore_ascii_case("https")),
+        None => req.version() == axum::http::Version::HTTP_3,
+    }
 }
 
 fn container_acl_patch(
@@ -234,11 +246,17 @@ where
             // This is consistent with how S3 auth handler retrieves Keystone credentials
             let credentials = KEYSTONE_CREDENTIALS.try_with(|creds| creds.clone()).ok().flatten();
 
+            let kms_facts = std::sync::Arc::new(sse::SwiftKmsRequestFacts::from_headers(
+                req.headers(),
+                trusted_client_ip(&req),
+                trusted_secure_transport(&req),
+            ));
+
             // Convert Request<B> to Request<SwiftRequestBody> for Swift handler
             let req_body = req.map(|b| UnsyncBoxBody::new(http_body_util::BodyExt::map_err(b, StdError::from)));
 
             // Handle Swift operations with full request
-            let response_future = handle_swift_request(req_body, route, credentials);
+            let response_future = sse::scope_request_facts(kms_facts, handle_swift_request(req_body, route, credentials));
             return Box::pin(async move {
                 let response = match response_future.await {
                     Ok(response) => response,
@@ -1828,6 +1846,55 @@ mod tests {
             .insert(ClientInfo::direct("0.0.0.0:0".parse::<SocketAddr>().expect("unspecified fallback")));
 
         assert_eq!(trusted_client_ip(&request), None);
+
+        let mut mapped_unspecified = Request::new(());
+        mapped_unspecified
+            .extensions_mut()
+            .insert("[::ffff:0.0.0.0]:0".parse::<SocketAddr>().expect("mapped unspecified"));
+        assert_eq!(trusted_client_ip(&mapped_unspecified), None);
+    }
+
+    #[test]
+    fn ghsa_43v2_trusted_secure_transport_ignores_unverified_forwarded_proto_header() {
+        use super::trusted_secure_transport;
+
+        let spoofed = Request::builder()
+            .header("x-forwarded-proto", "https")
+            .body(())
+            .expect("request");
+        assert!(!trusted_secure_transport(&spoofed));
+
+        let mut direct_plaintext = Request::builder()
+            .header("x-forwarded-proto", "https")
+            .body(())
+            .expect("request");
+        direct_plaintext
+            .extensions_mut()
+            .insert(ClientInfo::direct("198.51.100.9:50000".parse().expect("peer")));
+        assert!(!trusted_secure_transport(&direct_plaintext));
+
+        let mut verified_tls = Request::new(());
+        let mut tls_info = ClientInfo::direct("198.51.100.9:50000".parse().expect("peer"));
+        tls_info.forwarded_proto = Some("https".to_string());
+        verified_tls.extensions_mut().insert(tls_info);
+        assert!(trusted_secure_transport(&verified_tls));
+
+        let mut proxy_plaintext_over_h3 = Request::builder()
+            .version(axum::http::Version::HTTP_3)
+            .body(())
+            .expect("request");
+        proxy_plaintext_over_h3
+            .extensions_mut()
+            .insert(ClientInfo::from_trusted_proxy(
+                "198.51.100.9".parse().expect("client"),
+                None,
+                Some("http".to_string()),
+                "10.0.0.1".parse().expect("proxy"),
+                1,
+                rustfs_trusted_proxies::ValidationMode::Lenient,
+                Vec::new(),
+            ));
+        assert!(!trusted_secure_transport(&proxy_plaintext_over_h3));
     }
 
     // ---- the service edge: request and response body types ----
