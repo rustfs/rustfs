@@ -105,6 +105,86 @@ pub struct BackgroundHealCoverage {
     pub reasons: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct HealSummary {
+    #[serde(deserialize_with = "count")]
+    pub pending: u64,
+    #[serde(default)]
+    pub unreachable: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplacementRecovery {
+    pub progress: Progress,
+    pub generation: Option<String>,
+}
+
+/// Counts measure individual replacement tasks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub state: String,
+    #[serde(default, deserialize_with = "optional_count")]
+    pub completed: Option<u64>,
+    #[serde(default, deserialize_with = "optional_count")]
+    pub total: Option<u64>,
+    pub last_error: Option<Finding>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub update_time: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Finding {
+    pub field: String,
+    pub reason: String,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ObjectDataCache {
+    pub node: String,
+    #[serde(default, deserialize_with = "optional_count")]
+    pub entries: Option<u64>,
+    #[serde(default, deserialize_with = "optional_count")]
+    pub bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProfilingStatus {
+    pub state: String,
+    pub profile: Option<ResourceRef>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResourceRef {
+    pub name: String,
+    pub etag: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TlsDiagnostics {
+    pub state: String,
+    pub findings: Vec<Finding>,
+}
+
+fn stable_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_etag(value: &str) -> bool {
+    let tag = value.strip_prefix('"').and_then(|tag| tag.strip_suffix('"'));
+    tag.is_some_and(|tag| !tag.is_empty() && !tag.contains('"'))
+}
+
+fn valid_generation(id: &str) -> bool {
+    id.len() == 36
+        && id != "00000000-0000-0000-0000-000000000000"
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
 fn count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let value = String::deserialize(deserializer)?;
     value
@@ -133,10 +213,16 @@ fn invalid_resource() -> AdminClientError {
 
 impl AdminClient {
     async fn read_v5<T: de::DeserializeOwned>(&self, name: &str) -> Result<T, AdminClientError> {
+        self.read_v5_query(name, &[]).await
+    }
+
+    async fn read_v5_query<T: de::DeserializeOwned>(&self, name: &str, query: &[(&str, String)]) -> Result<T, AdminClientError> {
         if !self.api_prefix.trim_end_matches('/').ends_with(DEFAULT_ADMIN_API_PREFIX) {
             return Err(AdminClientError::InvalidEndpoint("v5 requires the RustFS admin API prefix".into()));
         }
-        let resource: Resource<T> = self.get_json(&format!("/v5/{name}")).await?;
+        let url = self.url_for(&format!("/v5/{name}"), query)?;
+        let request = self.sign_and_build(http::Method::GET, url, Vec::new(), None).await?;
+        let resource: Resource<T> = self.execute(request).await?;
         if resource.name != name {
             return Err(invalid_resource());
         }
@@ -161,8 +247,7 @@ impl AdminClient {
     /// Read the scanner observation without requesting a new cycle.
     pub async fn get_scanner_v5(&self) -> Result<Scanner, AdminClientError> {
         let scanner: Scanner = self.read_v5("scanner").await?;
-        let tag = scanner.etag.strip_prefix('"').and_then(|tag| tag.strip_suffix('"'));
-        if !tag.is_some_and(|tag| !tag.is_empty() && !tag.contains('"')) {
+        if !valid_etag(&scanner.etag) {
             return Err(invalid_resource());
         }
         Ok(scanner)
@@ -175,7 +260,7 @@ impl AdminClient {
 
     /// Look up an existing usage recovery intent, including one accepted by v3.
     pub async fn get_usage_recovery_intent_v5(&self, intent: &str) -> Result<RecoveryIntent, AdminClientError> {
-        if intent.len() != 64 || !intent.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        if !stable_id(intent) {
             return Err(AdminClientError::InvalidEndpoint(
                 "expected a lowercase hexadecimal usage recovery intent ID".into(),
             ));
@@ -186,6 +271,64 @@ impl AdminClient {
     /// Inspect background healing without starting, resuming, or stopping a job.
     pub async fn get_background_heal_v5(&self) -> Result<BackgroundHeal, AdminClientError> {
         self.read_v5("backgroundHeal").await
+    }
+
+    /// Read the observed backlog and any opaque IDs missing from the report.
+    pub async fn get_heal_summary_v5(&self) -> Result<HealSummary, AdminClientError> {
+        let summary: HealSummary = self.read_v5("healSummary").await?;
+        if summary.unreachable.iter().any(|id| !stable_id(id)) {
+            return Err(invalid_resource());
+        }
+        Ok(summary)
+    }
+
+    /// Read replacement tasks for a stable `pools/{id}` name and/or a zero-based set.
+    /// Without a pool, the set filter applies across all matching pools.
+    pub async fn get_replacement_recovery_v5(
+        &self,
+        pool: Option<&str>,
+        set: Option<usize>,
+    ) -> Result<ReplacementRecovery, AdminClientError> {
+        let mut query = Vec::new();
+        if let Some(pool) = pool {
+            if !pool.strip_prefix("pools/").is_some_and(stable_id) {
+                return Err(AdminClientError::InvalidEndpoint("expected a stable pools/{id} resource name".into()));
+            }
+            query.push(("pool", pool.to_string()));
+        }
+        if let Some(set) = set {
+            query.push(("set", set.to_string()));
+        }
+        let recovery: ReplacementRecovery = self.read_v5_query("replacementRecovery", &query).await?;
+        if recovery.generation.as_deref().is_some_and(|id| !valid_generation(id)) {
+            return Err(invalid_resource());
+        }
+        Ok(recovery)
+    }
+
+    /// Read the serving node's cache measurements, if available.
+    pub async fn get_object_data_cache_v5(&self) -> Result<ObjectDataCache, AdminClientError> {
+        let cache: ObjectDataCache = self.read_v5("objectDataCache").await?;
+        if !cache.node.strip_prefix("nodes/").is_some_and(stable_id) {
+            return Err(invalid_resource());
+        }
+        Ok(cache)
+    }
+
+    /// Inspect profiling support without starting or fetching a profile.
+    pub async fn get_profiling_status_v5(&self) -> Result<ProfilingStatus, AdminClientError> {
+        let status: ProfilingStatus = self.read_v5("profilingStatus").await?;
+        if let Some(profile) = &status.profile
+            && (profile.name.is_empty() || profile.etag.as_deref().is_some_and(|tag| !valid_etag(tag)))
+        {
+            return Err(invalid_resource());
+        }
+        Ok(status)
+    }
+
+    /// Read native listener state and outbound TLS findings.
+    pub async fn get_tls_diagnostics_v5(&self) -> Result<TlsDiagnostics, AdminClientError> {
+        self.read_v5("tlsDiagnostics").await
     }
 }
 
@@ -204,11 +347,16 @@ mod tests {
     }
 
     fn assert_signed_get(server: &TestServer, resource: &str) {
+        assert_signed_query(server, resource, "");
+    }
+
+    fn assert_signed_query(server: &TestServer, resource: &str, query: &str) {
         assert_eq!(server.request_count(), 1);
         let request = server.recorded();
         assert_eq!(request.method, "GET");
         assert_eq!(request.path, format!("/proxy/rustfs/admin/v5/{resource}"));
-        assert!(request.query.is_empty() && request.body.is_empty());
+        assert_eq!(request.query, query);
+        assert!(request.body.is_empty());
         assert!(
             request
                 .header("authorization")
@@ -254,6 +402,205 @@ mod tests {
         assert_eq!(heal.healed_items, Some(42));
         assert!(!heal.partial);
         assert_signed_get(&server, "backgroundHeal");
+    }
+
+    #[tokio::test]
+    async fn diagnostic_reads_use_the_signed_management_route_and_server_goldens() {
+        let server = TestServer::spawn(include_str!("../../../../contracts/golden/v5/heal_summary_empty.json"), 200).await;
+        let heal = client(&server).get_heal_summary_v5().await.expect("empty heal backlog");
+        assert_eq!(heal.pending, 0);
+        assert!(heal.unreachable.is_empty());
+        assert_signed_get(&server, "healSummary");
+
+        let server = TestServer::spawn(include_str!("../../../../contracts/golden/v5/object_cache_empty.json"), 200).await;
+        let cache = client(&server).get_object_data_cache_v5().await.expect("empty cache");
+        assert_eq!(cache.node, format!("nodes/{:064x}", 1));
+        assert_eq!((cache.entries, cache.bytes), (Some(0), None));
+        assert_signed_get(&server, "objectDataCache");
+
+        let server = TestServer::spawn(include_str!("../../../../contracts/golden/v5/profiling_unsupported.json"), 200).await;
+        let profiling = client(&server).get_profiling_status_v5().await.expect("profiling status");
+        assert_eq!(profiling.state, "NOT_SUPPORTED");
+        assert!(profiling.profile.is_none());
+        assert_signed_get(&server, "profilingStatus");
+
+        let server = TestServer::spawn(include_str!("../../../../contracts/golden/v5/tls_diagnostics.json"), 200).await;
+        let tls = client(&server).get_tls_diagnostics_v5().await.expect("TLS diagnostics");
+        assert_eq!(tls.state, "TLS");
+        assert_eq!(tls.findings.len(), 2);
+        assert_eq!(tls.findings[0].field, "outbound");
+        assert_eq!(tls.findings[1].reason, "MTLS_IDENTITY_CONFIGURED");
+        assert_signed_get(&server, "tlsDiagnostics");
+    }
+
+    #[tokio::test]
+    async fn replacement_recovery_signs_only_the_selected_pool_and_set() {
+        let id = "af".repeat(32);
+        let pool = format!("pools/{id}");
+        for (name, set, query) in [
+            (None, None, String::new()),
+            (Some(pool.as_str()), None, format!("pool=pools%2F{id}")),
+            (None, Some(0), "set=0".to_string()),
+            (Some(pool.as_str()), Some(12), format!("pool=pools%2F{id}&set=12")),
+        ] {
+            let server =
+                TestServer::spawn(include_str!("../../../../contracts/golden/v5/replacement_recovery_completed.json"), 200).await;
+            let recovery = client(&server)
+                .get_replacement_recovery_v5(name, set)
+                .await
+                .expect("completed replacement");
+            assert_eq!(recovery.generation.as_deref(), Some("00000000-0000-0000-0000-000000000001"));
+            assert_eq!(recovery.progress.state, "COMPLETED");
+            assert_eq!((recovery.progress.completed, recovery.progress.total), (Some(1), Some(1)));
+            assert!(recovery.progress.update_time.is_some());
+            assert_signed_query(&server, "replacementRecovery", &query);
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_recovery_rejects_unstable_or_ambiguous_pool_names_before_sending() {
+        let server = TestServer::spawn("{}", 200).await;
+        let sdk = client(&server);
+        let id = "a".repeat(64);
+        for pool in [
+            String::new(),
+            "0".to_string(),
+            id.clone(),
+            format!("nodes/{id}"),
+            format!("pools%2F{id}"),
+            format!("pools/{}", "a".repeat(63)),
+            format!("pools/{}", "A".repeat(64)),
+            format!("pools/{id}a"),
+            format!("pools/{id}/../other"),
+            format!("pools/{id}&set=4"),
+        ] {
+            assert!(matches!(
+                sdk.get_replacement_recovery_v5(Some(&pool), Some(0)).await,
+                Err(AdminClientError::InvalidEndpoint(_))
+            ));
+        }
+        assert!(matches!(
+            sdk.with_api_prefix("/minio/admin")
+                .get_replacement_recovery_v5(None, Some(0))
+                .await,
+            Err(AdminClientError::InvalidEndpoint(_))
+        ));
+        assert_eq!(server.request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn diagnostic_reads_preserve_unknown_states_reasons_and_omitted_measurements() {
+        let server = TestServer::spawn(
+            r#"{"name":"replacementRecovery","progress":{"state":"FUTURE","lastError":{"field":"progress","reason":"NEW_REASON"}}}"#,
+            200,
+        ).await;
+        let recovery = client(&server)
+            .get_replacement_recovery_v5(None, None)
+            .await
+            .expect("future recovery");
+        assert_eq!(recovery.progress.state, "FUTURE");
+        assert_eq!((recovery.progress.completed, recovery.progress.total), (None, None));
+        assert_eq!(recovery.progress.last_error.expect("finding").reason, "NEW_REASON");
+        assert!(recovery.generation.is_none());
+
+        let server = TestServer::spawn(
+            r#"{"name":"objectDataCache","node":"nodes/0000000000000000000000000000000000000000000000000000000000000001"}"#,
+            200,
+        )
+        .await;
+        let cache = client(&server).get_object_data_cache_v5().await.expect("inactive cache");
+        assert_eq!((cache.entries, cache.bytes), (None, None));
+
+        let server = TestServer::spawn(
+            r#"{"name":"profilingStatus","state":"FUTURE","profile":{"name":"profiles/current","etag":"\"opaque\""},"extra":true}"#,
+            200,
+        ).await;
+        let status = client(&server)
+            .get_profiling_status_v5()
+            .await
+            .expect("future profiling state");
+        assert_eq!(status.state, "FUTURE");
+        assert_eq!(status.profile.expect("profile reference").name, "profiles/current");
+
+        let server = TestServer::spawn(
+            r#"{"name":"tlsDiagnostics","state":"FUTURE","findings":[{"field":"outbound","reason":"NEW_REASON","message":"detail"}]}"#,
+            200,
+        ).await;
+        let tls = client(&server).get_tls_diagnostics_v5().await.expect("future TLS state");
+        assert_eq!(tls.state, "FUTURE");
+        assert_eq!(tls.findings[0].reason, "NEW_REASON");
+        assert_eq!(tls.findings[0].message.as_deref(), Some("detail"));
+    }
+
+    async fn read_diagnostic(sdk: &AdminClient, name: &str) -> Result<(), AdminClientError> {
+        match name {
+            "replacementRecovery" => sdk.get_replacement_recovery_v5(None, Some(0)).await.map(drop),
+            "healSummary" => sdk.get_heal_summary_v5().await.map(drop),
+            "objectDataCache" => sdk.get_object_data_cache_v5().await.map(drop),
+            "profilingStatus" => sdk.get_profiling_status_v5().await.map(drop),
+            "tlsDiagnostics" => sdk.get_tls_diagnostics_v5().await.map(drop),
+            _ => panic!("unexpected diagnostic route {name}"),
+        }
+    }
+
+    fn assert_diagnostic_request(server: &TestServer, name: &str) {
+        assert_signed_query(server, name, if name == "replacementRecovery" { "set=0" } else { "" });
+    }
+
+    #[tokio::test]
+    async fn diagnostic_reads_reject_wrong_resources_and_malformed_observations() {
+        for (name, response) in [
+            (
+                "replacementRecovery",
+                r#"{"name":"replacementRecovery?set=0","progress":{"state":"IDLE"}}"#,
+            ),
+            (
+                "replacementRecovery",
+                r#"{"name":"replacementRecovery","progress":{"state":"RUNNING","total":1}}"#,
+            ),
+            (
+                "replacementRecovery",
+                r#"{"name":"replacementRecovery","progress":{"state":"RUNNING"},"generation":"invalid"}"#,
+            ),
+            ("healSummary", r#"{"name":"healSummary","pending":"0","unreachable":["private.example"]}"#),
+            ("healSummary", r#"{"name":"healSummary","pending":"01"}"#),
+            ("objectDataCache", r#"{"name":"objectDataCache","node":"nodes/invalid","entries":"1"}"#),
+            ("profilingStatus", r#"{"name":"profilingStatus","state":"FUTURE","profile":{"name":""}}"#),
+            (
+                "profilingStatus",
+                r#"{"name":"profilingStatus","state":"FUTURE","profile":{"name":"profiles/current","etag":"weak"}}"#,
+            ),
+            ("tlsDiagnostics", r#"{"name":"tlsDiagnostics","state":"UNKNOWN"}"#),
+        ] {
+            let server = TestServer::spawn(response, 200).await;
+            assert!(
+                matches!(read_diagnostic(&client(&server), name).await, Err(AdminClientError::Decode { .. })),
+                "{name}"
+            );
+            assert_diagnostic_request(&server, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_diagnostic_reads_never_follow_redirects_probe_or_fall_back() {
+        for name in [
+            "replacementRecovery",
+            "healSummary",
+            "objectDataCache",
+            "profilingStatus",
+            "tlsDiagnostics",
+        ] {
+            for status in [307, 401, 403, 404, 501, 503] {
+                let server =
+                    TestServer::spawn_with_headers("{}", status, "Location: /rustfs/admin/v4/heal/replacement-recovery\r\n")
+                        .await;
+                assert!(matches!(
+                    read_diagnostic(&client(&server), name).await,
+                    Err(AdminClientError::HttpStatus { status: actual, .. }) if actual == status
+                ));
+                assert_diagnostic_request(&server, name);
+            }
+        }
     }
 
     #[tokio::test]
@@ -345,6 +692,18 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn diagnostic_ids_reject_noncanonical_bytes(id in "[0-9a-f]{64}", offset in 0usize..64, index in 0usize..36) {
+            prop_assert!(stable_id(&id));
+            let mut generation = format!("{}-{}-{}-{}-{}", &id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..32]);
+            prop_assert_eq!(valid_generation(&generation), !id[..32].bytes().all(|b| b == b'0'));
+            generation.replace_range(index..=index, "g");
+            prop_assert!(!valid_generation(&generation));
+            let mut malformed = id;
+            malformed.replace_range(offset..=offset, "/");
+            prop_assert!(!stable_id(&malformed));
+        }
+
         #[test]
         fn decimal_counters_only_accept_exact_u64_strings(value in prop_oneof![any::<u64>().prop_map(|v| v.to_string()), ".{0,32}"]) {
             let decoded = serde_json::from_value::<ExpiryStatus>(json!({"pending":value}));
