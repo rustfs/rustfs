@@ -91,13 +91,13 @@ pub(crate) struct LastAttempt {
     pub(crate) duration_seconds: f64,
 }
 
-struct DurableCycle {
-    epoch: u64,
-    cycle: u64,
-    last_success_at: Option<Timestamp>,
+pub(crate) struct DurableCycle {
+    pub(crate) epoch: u64,
+    pub(crate) cycle: u64,
+    pub(crate) last_success_at: Option<Timestamp>,
 }
 
-fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Option<DurableCycle>) -> Summary {
+pub(crate) fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Option<DurableCycle>) -> Summary {
     let fence = durable.as_ref().map(|record| (record.epoch, record.cycle));
     let covered = total > 0 && total == samples.len();
     let active_count = samples.iter().filter(|(_, node)| node.active).count();
@@ -143,6 +143,14 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
     };
     let last_attempt = latest
         .filter(|a| covered && !tied && fence.is_some_and(|head| (a.epoch, a.cycle) <= head))
+        .or_else(|| {
+            // A timed-out follower probe must not hide the fenced leader's
+            // verified previous attempt while the leader is actively scanning.
+            (state == State::Scanning)
+                .then(|| fenced_leader.and_then(|(_, node)| node.last_attempt.as_ref()))
+                .flatten()
+                .filter(|a| fence.is_some_and(|head| (a.epoch, a.cycle) <= head))
+        })
         .map(|a: &ScannerAttemptSample| LastAttempt {
             epoch: a.epoch,
             cycle: a.cycle,
@@ -390,6 +398,30 @@ mod tests {
         assert_eq!(with_fence(4, &[node("follower", Default::default())]).state, State::Unknown);
         assert_eq!(with_fence(1, &[node("local", Default::default())]).state, State::Unknown);
         assert_eq!(with_fence(0, &[]).state, State::Unknown);
+    }
+
+    #[test]
+    fn cluster_scanner_keeps_fenced_leader_attempt_when_a_follower_probe_times_out() {
+        let previous = ScannerAttemptSample {
+            result: "success".into(),
+            partial_reason: None,
+            ..partial(9, 39)
+        };
+        let scan_leader = ScannerNodeSample {
+            last_attempt: Some(previous),
+            ..leader(40)
+        };
+        let samples = [node("scan-leader", scan_leader)];
+        let summary = summarize(2, &samples, durable(9, 40));
+        assert_eq!(summary.state, State::Scanning);
+        assert_eq!((summary.nodes_responded, summary.nodes_total), (1, 2));
+        let attempt = summary
+            .last_attempt
+            .expect("the fenced leader's verified previous attempt survives a missing follower");
+        assert_eq!((attempt.epoch, attempt.cycle, attempt.result.as_str()), (9, 39, "success"));
+        // The leader's own attempt is required; an unrelated follower attempt is not substituted.
+        let leader_without_attempt = summarize(2, &[node("scan-leader", leader(40))], durable(9, 40));
+        assert!(leader_without_attempt.last_attempt.is_none());
     }
 
     #[test]

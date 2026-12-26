@@ -462,8 +462,10 @@ impl ScannerProgressScope {
 #[derive(Debug, Serialize)]
 struct ScannerConfigResponse {
     speed: ScannerRuntimeConfigValue<String>,
-    delay_seconds: ScannerRuntimeConfigValue<f64>,
+    /// Dimensionless sleep multiplier applied to elapsed operation time.
+    delay: ScannerRuntimeConfigValue<f64>,
     max_wait_seconds: ScannerRuntimeConfigValue<f64>,
+    start_delay_seconds: ScannerRuntimeConfigValue<Option<u64>>,
     cycle_interval_seconds: ScannerRuntimeConfigValue<u64>,
     max_concurrent_set_scans: ScannerRuntimeConfigValue<usize>,
     max_concurrent_disk_scans: ScannerRuntimeConfigValue<usize>,
@@ -471,6 +473,7 @@ struct ScannerConfigResponse {
     disk_io_budget_iops: ScannerRuntimeConfigValue<String>,
     disk_io_budget_bytes_per_sec: ScannerRuntimeConfigValue<String>,
     can_update: bool,
+    /// Cluster environment-managed settings, named by their JSON response fields.
     env_managed_config: Vec<String>,
     config_coverage_complete: bool,
 }
@@ -902,12 +905,30 @@ fn set_scanner_config_entries(config: &mut ServerConfig, entries: &[ScannerConfi
     }
 }
 
+/// Serialized response field for an environment-managed scanner config key.
+fn scanner_config_response_field(key: &str) -> &str {
+    match key {
+        SCANNER_MAX_WAIT => "max_wait_seconds",
+        SCANNER_CYCLE => "cycle_interval_seconds",
+        SCANNER_START_DELAY => "start_delay_seconds",
+        other => other,
+    }
+}
+
 fn scanner_config_response(can_update: bool, summary: &cluster_scanner::Summary) -> ScannerConfigResponse {
     let status = rustfs_scanner::scanner_runtime_config_status();
+    let mut env_managed_config: Vec<String> = summary
+        .env_managed_config
+        .iter()
+        .map(|key| scanner_config_response_field(key).to_owned())
+        .collect();
+    env_managed_config.sort_unstable();
+    env_managed_config.dedup();
     ScannerConfigResponse {
         speed: status.speed,
-        delay_seconds: status.delay,
+        delay: status.delay,
         max_wait_seconds: status.max_wait_seconds,
+        start_delay_seconds: status.start_delay_seconds,
         cycle_interval_seconds: status.cycle_interval_seconds,
         max_concurrent_set_scans: status.max_concurrent_set_scans,
         max_concurrent_disk_scans: status.max_concurrent_disk_scans,
@@ -915,7 +936,7 @@ fn scanner_config_response(can_update: bool, summary: &cluster_scanner::Summary)
         disk_io_budget_iops: status.disk_io_budget_iops,
         disk_io_budget_bytes_per_sec: status.disk_io_budget_bytes_per_sec,
         can_update,
-        env_managed_config: summary.env_managed_config.clone(),
+        env_managed_config,
         config_coverage_complete: summary.config_coverage_complete,
     }
 }
@@ -2578,6 +2599,45 @@ mod tests {
     }
 
     #[test]
+    fn scanner_progress_active_post_success_scan_survives_missing_follower_probe() {
+        use rustfs_madmin::metrics::{ScannerAttemptSample, ScannerNodeSample};
+
+        let sample = ScannerNodeSample {
+            active: true,
+            leader: true,
+            epoch: Some(9),
+            cycle: 7,
+            started_at: Some(jiff::Timestamp::constant(1_700_000_000, 0)),
+            objects_scanned: 0,
+            last_attempt: Some(ScannerAttemptSample {
+                epoch: 9,
+                cycle: 6,
+                result: "success".to_owned(),
+                partial_reason: None,
+                duration_seconds: 1.0,
+            }),
+            ..Default::default()
+        };
+        let summary = cluster_scanner::summarize(
+            2,
+            &[("node-a".to_owned(), sample)],
+            Some(cluster_scanner::DurableCycle {
+                epoch: 9,
+                cycle: 7,
+                last_success_at: Some(jiff::Timestamp::constant(10, 0)),
+            }),
+        );
+        assert_eq!(summary.state, cluster_scanner::State::Scanning);
+        assert_eq!((summary.nodes_responded, summary.nodes_total), (1, 2));
+        assert_eq!(summary.last_attempt.as_ref().expect("leader prior attempt").cycle, 6);
+        let scope = ScannerProgressScope::from_summary(&summary);
+        let window = scope.window.expect("scanning window with prior success");
+        assert_eq!(window.resumed_after_ms, None);
+        assert!(!window.contains(9, 6, 12_000));
+        assert!(window.contains(9, 7, 12_000));
+    }
+
+    #[test]
     fn scanner_progress_idle_partial_cycle_keeps_unfinished_buckets_remaining() {
         let sampled_at = jiff::Timestamp::constant(1_700_000_100, 0);
         let mut idle = progress_summary(cluster_scanner::State::Idle, None, sampled_at);
@@ -3043,14 +3103,39 @@ mod tests {
     #[test]
     fn scanner_config_response_serializes_effective_values_and_update_capability() {
         let mut summary = scanning_summary(30, 10);
-        summary.env_managed_config.push(SCANNER_DELAY.to_owned());
-        let json = serde_json::to_value(scanner_config_response(false, &summary)).expect("config response json");
-        assert_eq!(json["env_managed_config"], serde_json::json!([SCANNER_DELAY]));
+        summary.env_managed_config = vec![
+            SCANNER_DELAY.to_owned(),
+            SCANNER_SPEED.to_owned(),
+            SCANNER_MAX_WAIT.to_owned(),
+            SCANNER_CYCLE.to_owned(),
+            SCANNER_START_DELAY.to_owned(),
+            SCANNER_WALKERS_PER_DISK.to_owned(),
+        ];
+        let mut response = scanner_config_response(false, &summary);
+        response.delay = ScannerRuntimeConfigValue {
+            value: 2.0,
+            source: ScannerRuntimeConfigSource::Default,
+        };
+        let json = serde_json::to_value(response).expect("config response json");
+        assert_eq!(
+            json["env_managed_config"],
+            serde_json::json!([
+                "cycle_interval_seconds",
+                "delay",
+                "max_wait_seconds",
+                "speed",
+                "start_delay_seconds",
+                "walkers_per_disk"
+            ])
+        );
         assert_eq!(json["config_coverage_complete"], true);
         assert_eq!(json["can_update"], false);
+        assert_eq!(json["delay"]["value"], 2.0, "delay is a dimensionless sleep multiplier");
+        assert!(json.get("delay_seconds").is_none());
         assert!(json["speed"]["value"].is_string());
         assert!(json["speed"]["source"].is_string());
         assert!(json["cycle_interval_seconds"]["value"].is_u64());
+        assert!(json["start_delay_seconds"]["source"].is_string());
         assert!(json["walkers_per_disk"]["value"].is_u64());
         assert!(json["disk_io_budget_iops"]["value"].is_string());
     }
