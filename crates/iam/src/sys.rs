@@ -7726,7 +7726,12 @@ mod tests {
         assert_eq!(stored.expect("local identity").sts_generation, local.sts_generation);
 
         args.secret_key = "next-fixture-secret".into();
-        peer.create_user_at(name, &args, newer).await.expect("rotate peer");
+        let probe = IamSys::<StsTestMockStore>::load_user_notification_probe(0, false, false);
+        crate::LOAD_USER_NOTIFICATION_PROBE
+            .scope(Arc::clone(&probe), peer.create_user_at(name, &args, newer))
+            .await
+            .expect("rotate peer");
+        assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!peer.check_key(&session.access_key).await.expect("old session").1);
         assert!(peer.replicate_parent_session(&session, stamp).await.is_err());
         assert!(!peer.check_key(&session.access_key).await.expect("delayed delivery").1);
