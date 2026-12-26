@@ -1539,13 +1539,34 @@ pub fn actionable_site_replication_retry_events(
     state: &SiteReplicationState,
     now: OffsetDateTime,
 ) -> Vec<SiteReplicationRetryEvent> {
-    state
+    // A make replays the full bucket plan. Its configure must not run first
+    // when only that row was promoted, or if the make fails again this tick.
+    let replayable = state
         .retry_queue
         .iter()
-        .filter(|event| classify_site_replication_retry_event(event).is_some())
         .filter(|event| retry_peer_is_registered(state, event))
-        .filter(|event| site_replication_retry_backoff_elapsed(event, now))
-        .cloned()
+        .filter_map(|event| Some((event, classify_site_replication_retry_event(event)?)))
+        .collect::<Vec<_>>();
+    let pending_makes = replayable
+        .iter()
+        .filter_map(|(event, action)| match action {
+            RetryDrainAction::BucketOpReplay { operation, bucket }
+                if operation == SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING =>
+            {
+                Some((event.peer_deployment_id.as_str(), bucket.as_str()))
+            }
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    replayable
+        .iter()
+        .filter(|(event, _)| site_replication_retry_backoff_elapsed(event, now))
+        .filter(|(event, action)| {
+            !matches!(action, RetryDrainAction::BucketOpReplay { operation, bucket }
+                if operation == SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION
+                    && pending_makes.contains(&(event.peer_deployment_id.as_str(), bucket.as_str())))
+        })
+        .map(|(event, _)| (*event).clone())
         .collect()
 }
 

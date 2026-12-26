@@ -1812,6 +1812,47 @@ fn test_actionable_site_replication_retry_events_filters() {
     assert_eq!(actionable[0].path, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH);
 }
 
+#[test]
+fn retry_configuration_waits_for_the_same_peer_and_bucket_make() {
+    let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
+    let mut state = SiteReplicationState::default();
+    for id in ["east", "west"] {
+        state
+            .peers
+            .insert(id.to_owned(), peer(id, &format!("https://{id}.example.com")));
+    }
+    let make = "/rustfs/admin/v3/site-replication/peer/bucket-ops?operation=make-with-versioning&bucket=photos";
+    let configure = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=configure-replication";
+    let other = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos-2&operation=configure-replication";
+    state.retry_queue = vec![
+        drain_event("east", configure, 1, None),
+        drain_event("west", configure, 1, None),
+        drain_event("east", other, 1, None),
+        drain_event("east", make, 2, Some(now)),
+    ];
+    let selected = |events: Vec<SiteReplicationRetryEvent>| {
+        events
+            .into_iter()
+            .map(|event| (event.peer_deployment_id, event.path))
+            .collect::<Vec<_>>()
+    };
+    let mut expected = vec![
+        ("west".to_owned(), configure.to_owned()),
+        ("east".to_owned(), other.to_owned()),
+    ];
+    assert_eq!(selected(lightweight_retry_drain_partition(&state, now).0), expected);
+    assert_eq!(selected(actionable_site_replication_retry_events(&state, now)), expected);
+
+    // Promotion does not guarantee that the make will succeed this tick.
+    state.retry_queue[3].updated_at = None;
+    expected.push(("east".to_owned(), make.to_owned()));
+    assert_eq!(selected(actionable_site_replication_retry_events(&state, now)), expected);
+    state.retry_queue.pop();
+    expected.pop();
+    expected.insert(0, ("east".to_owned(), configure.to_owned()));
+    assert_eq!(selected(lightweight_retry_drain_partition(&state, now).0), expected);
+}
+
 /// The deferred subset is the probe's territory: replayable events held back
 /// only by backoff, at least one base interval after their last failure. A
 /// recovered peer's bucket-op stuck behind a 2400s+ backoff (the round-four
