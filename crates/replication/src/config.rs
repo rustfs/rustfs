@@ -820,6 +820,9 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
         let role_arn = effective_role_target_arn(self);
 
         for rule in &self.rules {
+            if rule.status == Status::DISABLED.as_str() {
+                continue;
+            }
             if rule.destination.bucket.trim() == arn || rule_target_arn(role_arn, rule) == arn {
                 if !has_arn {
                     has_arn = true;
@@ -1475,6 +1478,29 @@ mod tests {
         assert_eq!(arns.len(), 1, "only the ENABLED target should be returned for ExistingObject ops");
         assert!(arns.contains(&"arn:target:enabled".to_string()));
         assert!(!arns.contains(&"arn:target:disabled".to_string()));
+    }
+
+    #[test]
+    fn has_existing_object_replication_ignores_disabled_rules() {
+        let mut disabled = replication_rule("rule-disabled", "arn:target:disabled");
+        disabled.status = Status::DISABLED.to_string();
+        let config = structure_config(vec![disabled]);
+        assert_eq!(config.has_existing_object_replication("arn:target:disabled"), (false, false));
+
+        let config = structure_config(vec![
+            replication_rule_existing_object_disabled("rule-disabled-eor", "arn:target:disabled-eor"),
+            replication_rule("rule-enabled", "arn:target:enabled"),
+        ]);
+        assert_eq!(config.has_existing_object_replication("arn:target:disabled-eor"), (true, false));
+        assert_eq!(config.has_existing_object_replication("arn:target:enabled"), (true, true));
+
+        let mut disabled = replication_rule("rule-legacy-disabled", "arn:target:legacy-disabled");
+        disabled.status = Status::DISABLED.to_string();
+        let config = PersistedReplicationConfiguration {
+            role: "arn:legacy:role".to_string(),
+            rules: vec![disabled],
+        };
+        assert_eq!(config.has_existing_object_replication("arn:legacy:role"), (false, false));
     }
 
     // Heal operations intentionally bypass ExistingObjectReplicationStatus — healing a past

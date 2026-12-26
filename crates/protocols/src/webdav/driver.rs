@@ -1690,6 +1690,18 @@ fn aggregate_session_capacity(view: &SessionCapacityView) -> Option<(u64, Option
     view.cluster_usable.map(|(used, total)| (used, Some(total)))
 }
 
+/// True when `dst` is `src` itself or nested under it in the same bucket.
+/// RFC 4918 9.9.2 forbids this move, and a paginated rename would otherwise
+/// re-list and rewrite the destination keys it just created.
+fn rename_targets_own_descendant(src_bucket: &str, src_key: &str, dst_bucket: &str, dst_key: &str) -> bool {
+    if src_bucket != dst_bucket {
+        return false;
+    }
+    let src = src_key.trim_end_matches('/');
+    let dst = dst_key.trim_end_matches('/');
+    dst == src || dst.starts_with(&format!("{src}/"))
+}
+
 impl<S> DavFileSystem for WebDavDriver<S>
 where
     S: S3StorageBackend + Debug + Clone + Send + Sync + 'static,
@@ -2184,6 +2196,9 @@ where
 
             let src_key = src_key.ok_or(FsError::Forbidden)?;
             let dst_key = dst_key.ok_or(FsError::Forbidden)?;
+            if rename_targets_own_descendant(&src_bucket, &src_key, &dst_bucket, &dst_key) {
+                return Err(FsError::Forbidden);
+            }
             let credentials = self.credentials();
             let resolved_src = self.resolve_path(&src_bucket, &src_key).await?;
             let (src_prefix, include_src_marker) = match resolved_src {
@@ -2399,7 +2414,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{WebDavDriver, WebDavFile, aggregate_session_capacity, copy_content_length};
+    use super::{WebDavDriver, WebDavFile, aggregate_session_capacity, copy_content_length, rename_targets_own_descendant};
     use crate::common::client::s3::{BucketCapacity, MultipartRequest, SessionCapacityView, StorageBackend as S3StorageBackend};
     use crate::common::dummy_storage::{DummyBackend, DummyError};
     use crate::common::gateway::{S3Action, with_test_auth_override, with_test_iam_unavailable};
@@ -3968,6 +3983,38 @@ mod tests {
         let state = storage.state.lock().expect("recording storage lock poisoned");
         assert!(state.objects.contains_key(&("bucket".to_string(), "secret.txt".to_string())));
         assert!(state.deleted_buckets.is_empty(), "bucket must survive a failed child delete");
+    }
+
+    #[test]
+    fn rename_descendant_predicate_covers_same_key_nested_and_sibling_paths() {
+        assert!(rename_targets_own_descendant("bucket", "dir", "bucket", "dir"));
+        assert!(rename_targets_own_descendant("bucket", "dir", "bucket", "dir/sub"));
+        assert!(rename_targets_own_descendant("bucket", "dir/", "bucket", "dir/sub/"));
+        assert!(rename_targets_own_descendant("bucket", "dir/file.txt", "bucket", "dir/file.txt/nested"));
+        assert!(!rename_targets_own_descendant("bucket", "dir", "bucket", "dir2"));
+        assert!(!rename_targets_own_descendant("bucket", "dir", "bucket", "other/dir/sub"));
+        assert!(!rename_targets_own_descendant("bucket", "dir", "other-bucket", "dir/sub"));
+    }
+
+    #[tokio::test]
+    async fn move_into_own_descendant_is_rejected_without_mutation() {
+        let (driver, storage) = recording_driver(&[("bucket", "dir/file.txt", b"content")], &[]);
+        for (from, to) in [
+            ("/bucket/dir", "/bucket/dir/sub"),
+            ("/bucket/dir", "/bucket/dir"),
+            ("/bucket/dir/file.txt", "/bucket/dir/file.txt/nested"),
+        ] {
+            let from = DavPath::new(from).expect("source path should parse");
+            let to = DavPath::new(to).expect("destination path should parse");
+            let err = with_test_auth_override(|_, _, _| true, driver.rename(&from, &to))
+                .await
+                .expect_err("moving into own descendant must be forbidden");
+            assert_eq!(err, FsError::Forbidden);
+        }
+        let state = storage.state.lock().expect("recording storage lock poisoned");
+        assert!(state.put_keys.is_empty());
+        assert!(state.delete_keys.is_empty());
+        assert_eq!(state.objects.len(), 1);
     }
 
     #[tokio::test]

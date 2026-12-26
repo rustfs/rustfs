@@ -7135,7 +7135,11 @@ impl SetDisks {
                     // lock still protects any head read for a conditional completion.
                     let head = match conditional_local_head {
                         Some(head) => head,
-                        None => self.single_pool_put_predecessor(bucket, object, opts, None).boxed().await?,
+                        None => {
+                            let predecessor = self.single_pool_put_predecessor(bucket, object, opts, None).boxed().await;
+                            self.recover_empty_single_drive_put_head(bucket, object, opts, predecessor, &disks)
+                                .await?
+                        }
                     };
                     // Only Create may have named a historical UUID. A legacy upload
                     // can also lack the generation marker, so check that exact slot.
