@@ -275,6 +275,30 @@ fn snapshot_bucket_scan_progress(
     (progress, initial_scan)
 }
 
+fn is_keystone_claims(claims: &HashMap<String, serde_json::Value>) -> bool {
+    claims.get("auth_source").and_then(|value| value.as_str()) == Some("keystone")
+        || claims.contains_key("keystone_user_id")
+        || claims.contains_key("keystone_username")
+}
+
+/// A derived credential acts as the root account in AccountInfo only when its
+/// parent matches the action's admin access key through both `parent_user` and
+/// the signed `parent` claim. OIDC and Keystone identities never promote.
+fn effective_account_info_owner(owner: bool, cred: &Credentials, admin_access_key: &str) -> bool {
+    if owner {
+        return true;
+    }
+    let Some(claims) = cred.claims.as_ref() else {
+        return false;
+    };
+    if rustfs_iam::sys::is_rustfs_oidc_claims(claims) || is_keystone_claims(claims) {
+        return false;
+    }
+    let signed_parent = claims.get("parent").and_then(|value| value.as_str());
+    crate::auth::constant_time_eq(&cred.parent_user, admin_access_key)
+        && signed_parent.is_some_and(|parent| crate::auth::constant_time_eq(parent, admin_access_key))
+}
+
 fn apply_snapshot_view_to_account_info(account_info: &mut rustfs_madmin::AccountInfo, view: AdminUsageSnapshot) {
     let AdminUsageSnapshot {
         usage,
@@ -385,9 +409,7 @@ impl Operation for AccountInfoHandler {
                 "action credentials are not initialized".to_string(),
             ));
         };
-        let effective_owner = owner
-            || (!rustfs_iam::sys::is_rustfs_oidc_claims(claims)
-                && crate::auth::constant_time_eq(&cred.parent_user, &admin_cred.access_key));
+        let effective_owner = effective_account_info_owner(owner, &cred, &admin_cred.access_key);
 
         let cred_clone = cred.clone();
         let remote_addr = req.policy_source_addr();
@@ -615,6 +637,79 @@ mod tests {
         for key in ["username", "email", "display_name", "picture"] {
             assert!(!legacy_shape.as_object().unwrap().contains_key(key), "{key} must be omitted");
         }
+    }
+
+    #[test]
+    fn account_info_owner_requires_signed_root_parent_and_excludes_keystone() {
+        use serde_json::Value;
+
+        let admin_key = "root-access-key";
+        let claims = |pairs: &[(&str, Value)]| {
+            Some(
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), value.clone()))
+                    .collect::<HashMap<String, Value>>(),
+            )
+        };
+        let parent = Value::String(admin_key.to_string());
+        let sts = Credentials {
+            access_key: "sts-session".to_string(),
+            parent_user: admin_key.to_string(),
+            claims: claims(&[("parent", parent.clone())]),
+            ..Default::default()
+        };
+        assert!(effective_account_info_owner(false, &sts, admin_key));
+
+        let no_parent_claim = Credentials {
+            parent_user: admin_key.to_string(),
+            claims: claims(&[]),
+            ..Default::default()
+        };
+        assert!(!effective_account_info_owner(false, &no_parent_claim, admin_key));
+
+        let mismatched_parent_claim = Credentials {
+            parent_user: admin_key.to_string(),
+            claims: claims(&[("parent", Value::String("other-parent".to_string()))]),
+            ..Default::default()
+        };
+        assert!(!effective_account_info_owner(false, &mismatched_parent_claim, admin_key));
+
+        let keystone_colliding_username = Credentials {
+            access_key: "keystone:uid".to_string(),
+            parent_user: admin_key.to_string(),
+            claims: claims(&[
+                ("parent", parent.clone()),
+                ("auth_source", Value::String("keystone".to_string())),
+            ]),
+            ..Default::default()
+        };
+        assert!(
+            !effective_account_info_owner(false, &keystone_colliding_username, admin_key),
+            "Keystone credentials must never be promoted to the root account"
+        );
+        let keystone_claim_only = Credentials {
+            parent_user: admin_key.to_string(),
+            claims: claims(&[
+                ("parent", parent.clone()),
+                ("keystone_username", Value::String(admin_key.to_string())),
+            ]),
+            ..Default::default()
+        };
+        assert!(!effective_account_info_owner(false, &keystone_claim_only, admin_key));
+
+        let oidc = Credentials {
+            parent_user: admin_key.to_string(),
+            claims: claims(&[
+                ("parent", parent),
+                ("iss", Value::String("rustfs-oidc".to_string())),
+                ("oidc_provider", Value::String("provider".to_string())),
+                ("sub", Value::String("subject".to_string())),
+            ]),
+            ..Default::default()
+        };
+        assert!(!effective_account_info_owner(false, &oidc, admin_key));
+        assert!(effective_account_info_owner(true, &Credentials::default(), admin_key));
     }
 
     #[test]
