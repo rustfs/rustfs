@@ -348,13 +348,17 @@ impl DefaultObjectUsecase {
         input: CopyObjectWriteInput,
     ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
         self.execute_copy_object_body(envelope, input)
+            .map(|result| result.map(|(output, _)| output))
+            .boxed()
     }
+
+    /// The internal transfer caller also needs proof of the generation actually published.
     #[inline(never)]
-    fn execute_copy_object_body(
+    pub(crate) fn execute_copy_object_body(
         &self,
         mut envelope: RequestEnvelope,
         mut input: CopyObjectWriteInput,
-    ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
+    ) -> futures::future::BoxFuture<'_, S3Result<(CopyObjectWriteOutput, Option<Uuid>)>> {
         async move {
         reject_presigned_put_max_content_length_for_other_operation(
             envelope.headers(),
@@ -746,6 +750,12 @@ impl DefaultObjectUsecase {
         .await?;
 
         let mut src_info = gr.object_info;
+        // Check the exact opened generation, even for a same-content rewrite.
+        if envelope.transfer_source_revision.is_some_and(|expected| {
+            src_info.deletion_revision(current_source_incarnation_id) != Some(expected)
+        }) {
+            return Err(s3_error!(PreconditionFailed));
+        }
 
         // Capture the version actually read from the source before src_info is mutated/consumed
         // below. This is the exact source version copied (issue #4976): the response must echo it
@@ -1152,6 +1162,7 @@ impl DefaultObjectUsecase {
                 _ => {}
             }
         }
+        let committed_body = oi.logical_body_revision();
         let output = CopyObjectWriteOutput {
             bucket_key_enabled: rustfs_sse::stored_bucket_key_enabled(&oi.user_defined),
             e_tag: oi.etag,
@@ -1182,7 +1193,7 @@ impl DefaultObjectUsecase {
         }
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
-        result
+        result.map(|output| (output, committed_body))
         }
         .boxed()
     }
