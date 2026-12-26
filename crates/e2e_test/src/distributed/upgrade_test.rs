@@ -105,7 +105,7 @@ fn iam_rw_policy(bucket: &str) -> String {
 }
 
 async fn create_iam_user(dist: &DistCluster, user: &str, secret: &str, policy_name: &str, bucket: &str) -> TestResult {
-    let url = &dist.cluster.nodes[0].url;
+    let url = &dist.cluster.nodes[0].admin_url();
     let access = &dist.cluster.access_key;
     let admin_secret = &dist.cluster.secret_key;
     admin_create_user_via(AdminTransport::Signed, url, access, admin_secret, user, secret).await?;
@@ -514,7 +514,7 @@ async fn compare_degraded_legacy_list_parts(
 
     // With only one of four nodes offline (three disks answering), a fresh 0-part
     // upload has enough answers to rule out any acknowledged or readable part (#10678).
-    dist.cluster.start_node_from_binary(2, previous).await?;
+    dist.cluster.start_node_from_previous_binary(2, previous).await?;
     wait_for_upgrade_write_readiness(
         &[clients[0].clone(), clients[1].clone(), clients[2].clone()],
         &seed.history_bucket,
@@ -548,7 +548,7 @@ async fn compare_degraded_legacy_list_parts(
         .send()
         .await?;
 
-    dist.cluster.start_node_from_binary(3, previous).await?;
+    dist.cluster.start_node_from_previous_binary(3, previous).await?;
     wait_for_upgrade_write_readiness(&clients, &seed.history_bucket, "mixed-list-restored", CREDENTIAL_TIMEOUT).await?;
     for (path, before) in original_files {
         assert_eq!(

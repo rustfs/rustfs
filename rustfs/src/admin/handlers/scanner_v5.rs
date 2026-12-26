@@ -63,15 +63,17 @@ fn scanner_status(deployment: Uuid, enabled: bool, report: &ScannerMetricsReport
     } else {
         "IDLE"
     };
-    // Exclude collection time. Bind the observed cycle and the durable reset
-    // slots as legacy recovery can rewrite them without changing live metrics.
+    // The durable fence includes cycle.bin and its leader generation. Local
+    // completion counts and start times can differ across peers. Without a
+    // cycle the metrics collector even substitutes the process start time.
+    // Only an unfenced, read-only view needs local progress as a fallback.
     let mut revision = serde_json::to_vec(&(
         "rustfs.admin.v5.scanner",
         deployment,
         state,
         report.current_cycle,
-        report.current_started,
-        report.cycles_completed,
+        (fence.is_none() && report.current_cycle_active).then_some(report.current_started),
+        fence.is_none().then_some(report.cycles_completed),
     ))
     .map_err(|_| s3_error!(InternalError))?;
     if let Some(fence) = fence {
@@ -209,6 +211,41 @@ mod tests {
         let next = scanner_status(deployment, true, &report, None).unwrap();
         assert_eq!(next["cycleId"], u64::MAX.to_string());
         assert_ne!(next["etag"], first["etag"]);
+    }
+
+    #[test]
+    fn scanner_reset_revision_is_portable_across_nodes_and_restarts() {
+        let deployment = Uuid::from_u128(1);
+        let etag = |report: &ScannerMetricsReport, enabled, fence| {
+            scanner_status(deployment, enabled, report, fence).unwrap()["etag"].clone()
+        };
+        let fence = Some([1; 32]);
+        let first = ScannerMetricsReport {
+            collected_at: "2026-01-03T00:00:00Z".parse().unwrap(),
+            current_started: "2026-01-01T00:00:00Z".parse().unwrap(),
+            ..Default::default()
+        };
+        let mut peer = first.clone();
+        peer.current_started = "2026-01-02T00:00:00Z".parse().unwrap();
+        for enabled in [false, true] {
+            assert_eq!(etag(&first, enabled, fence), etag(&peer, enabled, fence));
+            assert_eq!(etag(&first, enabled, None), etag(&peer, enabled, None));
+        }
+
+        // Only the worker may have seen the previous completion. Both nodes
+        // now observe the same committed cycle and idle state.
+        peer.cycles_completed = 7;
+        assert_eq!(etag(&first, true, fence), etag(&peer, true, fence));
+        let idle = etag(&peer, true, fence);
+        peer.current_cycle_active = true;
+        let running = etag(&peer, true, fence);
+        assert_ne!(running, idle);
+        peer.current_started = peer.collected_at;
+        assert_eq!(running, etag(&peer, true, fence));
+        assert_ne!(running, etag(&peer, true, Some([2; 32])));
+        assert_ne!(running, etag(&peer, true, None));
+        peer.current_cycle += 1;
+        assert_ne!(running, etag(&peer, true, fence));
     }
 
     #[test]

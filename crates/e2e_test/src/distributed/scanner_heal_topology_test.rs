@@ -681,7 +681,7 @@ async fn scanner_heal_topology_decommission_kill_after_responsibility_persisted_
 
     run.movement_barrier
         .arm_movement("decommission_start", ".rustfs.sys", "pool.bin", STAGE_AFTER_RESPONSIBILITY_PERSISTED)?;
-    let leader_url = run.dist.cluster.nodes[SEED_POOL].url.clone();
+    let leader_url = run.dist.cluster.nodes[SEED_POOL].admin_url();
     let access_key = run.dist.cluster.access_key.clone();
     let secret_key = run.dist.cluster.secret_key.clone();
     let start_request = tokio::spawn(async move {

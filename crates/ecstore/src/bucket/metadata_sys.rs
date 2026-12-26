@@ -4087,10 +4087,9 @@ pub(crate) fn bump_local_meta_mutation_gen() {
 /// Bumps `LOCAL_META_MUTATION_GEN` for mutations in `RUSTFS_META_BUCKET` except
 /// known non-authority scanner, data-usage, and shutdown-marker paths.
 ///
-/// The classifier is fail-closed: only exact 1-, 2-, or 3-segment paths naming
-/// `unclean-shutdown`, root scanner summary/usage files under `buckets/`, or
-/// per-bucket `.usage-cache.bin[.bkp]` files (with at most one optional trailing
-/// `/<uuid>` data-dir/transaction cleanup segment) skip the generation bump.
+/// Only exact paths for `unclean-shutdown`, scanner summaries, usage caches,
+/// bucket scan progress and scanner replay records skip the generation bump.
+/// These paths may have one trailing `/<uuid>` for transaction cleanup.
 /// All bucket authority files (`.metadata.bin`, `.bucket-incarnation`), bucket
 /// metadata directories (including names ending in `.usage-cache.bin`), and any
 /// other `.rustfs.sys` paths bump `LOCAL_META_MUTATION_GEN`.
@@ -4114,6 +4113,13 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
     };
     if normalized == crate::disk::UNCLEAN_SHUTDOWN_MARKER_PATH {
         return true;
+    }
+    if let Some(owner) = normalized
+        .strip_prefix(rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX)
+        .and_then(|path| path.strip_prefix('/'))
+        .and_then(|file| file.strip_suffix(".json"))
+    {
+        return rustfs_utils::crypto::is_sha256_checksum(owner);
     }
     let Some(rest) = normalized
         .strip_prefix(crate::disk::BUCKET_META_PREFIX)
@@ -4140,6 +4146,9 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
                         | ".compression.json"
                         | ".background-heal.json"
                 )
+        }
+        Some((bucket, rustfs_data_usage::BUCKET_SCAN_PROGRESS_OBJECT_NAME)) => {
+            !crate::store::utils::is_reserved_or_invalid_bucket(bucket, false)
         }
         Some((bucket, name)) => {
             !bucket.is_empty()
@@ -11707,8 +11716,20 @@ mod tests {
         );
 
         let tx_uuid = Uuid::new_v4();
+        let progress = rustfs_data_usage::bucket_scan_progress_path(bucket);
+        let replay = format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "a".repeat(64));
+        for path in [&progress, &replay] {
+            crate::config::com::save_config(ecstore.clone(), path, b"sample".to_vec())
+                .await
+                .expect("write scanner bookkeeping");
+            assert_eq!(sys.summary_generation(&ecstore), Some(gen_before));
+        }
         for inert_path in [
             "unclean-shutdown".to_string(),
+            progress.clone(),
+            format!("{progress}/{tx_uuid}"),
+            replay.clone(),
+            format!("{replay}/{tx_uuid}"),
             "buckets/.usage-cache.bin".to_string(),
             "buckets/.usage-cache.bin.bkp".to_string(),
             format!("buckets/.usage-cache.bin/{tx_uuid}"),
@@ -11776,6 +11797,16 @@ mod tests {
         // Negative controls: authority paths and suffix-bearing bucket names MUST bump LOCAL_META_MUTATION_GEN.
         for authority_path in [
             format!("buckets/{bucket}/.metadata.bin"),
+            "buckets/.usage-progress.json".to_string(),
+            "buckets/tenant.usage-progress.json".to_string(),
+            "buckets/.rustfs.sys/.usage-progress.json".to_string(),
+            format!("buckets/{bucket}/nested/.usage-progress.json"),
+            format!("{progress}.bkp"),
+            format!("{progress}/.metadata.bin"),
+            format!("{replay}/.bucket-incarnation"),
+            format!("{replay}.bkp"),
+            format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "A".repeat(64)),
+            format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "a".repeat(63)),
             format!("buckets/{bucket}/.bucket-incarnation"),
             format!("buckets/{bucket}/.metadata.bin/{tx_uuid}"),
             "buckets/tenant.usage-cache.bin".to_string(),

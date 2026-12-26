@@ -57,6 +57,8 @@ pub const DATA_USAGE_OBSERVED_OBJECT_NAME: &str = ".usage.observed.json";
 /// Completed bucket measurements between full namespace snapshots. Older
 /// leaders keep reading the unchanged authoritative object during rollout.
 pub const DATA_USAGE_CERTIFIED_BUCKETS_OBJECT_NAME: &str = ".usage.buckets.json";
+/// Per-producer scanner replay records are stored as `<prefix>/<owner digest>.json`.
+pub const DURABLE_DIRTY_USAGE_REPLAY_PREFIX: &str = "scanner/durable-dirty-producer-replay";
 
 /// Usage snapshot written by scanner implementations predating distributed
 /// leadership fencing. It is read only when neither authoritative snapshot

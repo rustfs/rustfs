@@ -29,7 +29,8 @@ DEVICE_CASES = {
 NODE_ENV = {
     RECEIPT_ENV, LAUNCHER_ENV, ARTIFACT_ENV,
     "RUSTFS_VOLUMES", "RUSTFS_ADDRESS", "RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY",
-    "RUSTFS_CONSOLE_ENABLE", "RUSTFS_STORAGE_CLASS_STANDARD", "RUSTFS_TABLE_CATALOG_BACKING",
+    "RUSTFS_CONSOLE_ENABLE", "RUSTFS_CONSOLE_ADDRESS", "RUSTFS_ADMIN_LEGACY_ON_S3",
+    "RUSTFS_STORAGE_CLASS_STANDARD", "RUSTFS_TABLE_CATALOG_BACKING",
     "RUSTFS_RPC_SECRET", "RUSTFS_CATALOG_WORKER_SOCKET", "RUSTFS_CATALOG_WORKER_NODE_ID",
     "RUSTFS_CATALOG_WORKER_NONCE",
 }
@@ -186,6 +187,23 @@ def private_receipt(receipt_path):
     return receipt
 
 
+def validate_listeners(env):
+    # A launcher provenance probe runs the worker test without configuring a node.
+    if not any(key in env for key in (
+        "RUSTFS_ADDRESS", "RUSTFS_CONSOLE_ADDRESS", "RUSTFS_ADMIN_LEGACY_ON_S3",
+        "RUSTFS_CATALOG_WORKER_SOCKET", "RUSTFS_CATALOG_WORKER_NODE_ID", "RUSTFS_CATALOG_WORKER_NONCE",
+    )):
+        return
+    ports = set()
+    for key in ("RUSTFS_ADDRESS", "RUSTFS_CONSOLE_ADDRESS"):
+        address = re.fullmatch(r"(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})", env.get(key, ""))
+        if not address or int(address[1]) > 65535:
+            raise ValueError("Catalog worker listeners require explicit loopback addresses")
+        ports.add(int(address[1]))
+    if len(ports) != 2 or env.get("RUSTFS_ADMIN_LEGACY_ON_S3") != "false":
+        raise ValueError("Catalog worker listeners require separate ports and disabled legacy administration")
+
+
 def launch(receipt_path, extra):
     if extra:
         raise ValueError("Catalog worker launcher accepts configuration through its environment only")
@@ -193,6 +211,7 @@ def launch(receipt_path, extra):
     unexpected = sorted(key for key in worker_env if (key.startswith("RUSTFS_") and key not in NODE_ENV) or key.startswith(("MINIO_", "OTEL_")))
     if unexpected:
         raise ValueError("Unexpected inherited Catalog worker settings: " + ", ".join(unexpected))
+    validate_listeners(worker_env)
     receipt = private_receipt(receipt_path)
     manifest = Path(receipt["build_manifest_path"])
     if provenance.file_hash(manifest) != receipt["build_manifest_sha256"]:

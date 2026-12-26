@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::common::{RustFSTestClusterEnvironment, init_logging, local_http_client, signed_request};
+use crate::common::{RustFSTestClusterEnvironment, RustFSTestEnvironment, init_logging, local_http_client, signed_request};
 use crate::fault_proxy::{Direction, FaultMode, FaultProxy};
 use aws_sdk_s3::primitives::ByteStream;
 use http::{Method, StatusCode};
@@ -181,6 +181,46 @@ async fn test_single_admin_timeout_does_not_immediately_mark_peer_offline() -> R
     Ok(())
 }
 
+#[tokio::test]
+async fn concurrent_s3_fixtures_keep_independent_listeners_across_restart() -> TestResult {
+    let mut first = RustFSTestEnvironment::new().await?;
+    let mut second = RustFSTestEnvironment::new().await?;
+    tokio::try_join!(
+        first.start_rustfs_server_without_cleanup(vec![]),
+        second.start_rustfs_server_without_cleanup(vec![]),
+    )?;
+    let first_management = first.management_url()?;
+    let second_management = second.management_url()?;
+    let addresses = [&first.url, &second.url, &first_management, &second_management];
+    assert_eq!(addresses.into_iter().collect::<std::collections::HashSet<_>>().len(), 4);
+    for env in [&first, &second] {
+        let data = env.address.parse::<std::net::SocketAddr>()?;
+        let management = env.admin_address().parse::<std::net::SocketAddr>()?;
+        assert!(data.port().abs_diff(management.port()) > 1);
+    }
+    let other = second.create_s3_client();
+    first.restart_server_preserving_data(vec![], &[]).await?;
+    assert_eq!(first.management_url()?, first_management);
+    assert_eq!(second.management_url()?, second_management);
+    other.list_buckets().send().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_management_bind_releases_the_data_listener_for_retry() -> TestResult {
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management = env.management_url()?;
+    let occupied = std::net::TcpListener::bind(env.admin_address())?;
+    assert!(env.start_rustfs_server_without_cleanup(vec![]).await.is_err());
+    assert!(env.process.is_none());
+    let released = std::net::TcpListener::bind(&env.address)?;
+    drop((occupied, released));
+    env.start_rustfs_server_without_cleanup(vec![]).await?;
+    assert_eq!(env.management_url()?, management);
+    env.create_s3_client().list_buckets().send().await?;
+    Ok(())
+}
+
 async fn assert_node_health(cluster: &RustFSTestClusterEnvironment) -> TestResult {
     let client = local_http_client();
     for node in &cluster.nodes {
@@ -249,7 +289,6 @@ async fn lose_listener_reply(cluster: &RustFSTestClusterEnvironment, target: &st
 async fn management_s3_and_peer_rpc_timeouts_are_isolated() -> TestResult {
     init_logging();
     let mut cluster = RustFSTestClusterEnvironment::new(4).await?;
-    cluster.enable_management_listeners().await?;
     cluster.set_env("RUSTFS_ADMIN_PEER_PROBE_TIMEOUT_SECS", "2");
     let rpc = cluster.start_rpc_proxy_for_node(1).await?;
     cluster.start().await?;

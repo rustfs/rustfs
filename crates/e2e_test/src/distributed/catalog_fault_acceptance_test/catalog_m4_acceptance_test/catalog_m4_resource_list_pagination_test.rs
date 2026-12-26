@@ -232,9 +232,10 @@ pub(super) async fn page(cluster: &CatalogCluster, node: usize, client: &Client,
 pub(super) async fn set_policy(cluster: &CatalogCluster, account: &Account, statements: Value) -> TestResult {
     let policy = format!("resource-list-{}", Uuid::new_v4().simple());
     let root = &cluster.cluster;
+    let admin = root.nodes[0].admin_url();
     admin_add_canned_policy_via(
         AdminTransport::Signed,
-        &root.nodes[0].url,
+        &admin,
         &root.access_key,
         &root.secret_key,
         &policy,
@@ -243,7 +244,7 @@ pub(super) async fn set_policy(cluster: &CatalogCluster, account: &Account, stat
     .await?;
     admin_attach_user_policy_via(
         AdminTransport::Signed,
-        &root.nodes[0].url,
+        &admin,
         &root.access_key,
         &root.secret_key,
         &policy,
