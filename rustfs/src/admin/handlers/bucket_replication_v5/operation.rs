@@ -790,6 +790,7 @@ mod tests {
                 .encode(&ListCursor {
                     after: id,
                     groups: false,
+                    setup: None,
                     admitted_by: OffsetDateTime::now_utc() - Duration::minutes(16),
                 })
                 .unwrap();
