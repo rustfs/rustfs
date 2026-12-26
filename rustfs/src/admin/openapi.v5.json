@@ -7182,6 +7182,7 @@
             "properties": {
               "tierName": { "type": "string" },
               "proofComplete": { "type": "boolean" },
+              "cleanupMutation": { "$ref": "#/components/schemas/TierMutation" },
               "scanStatus": { "enum": ["complete", "stopped_after_blocker", "incomplete"] },
               "reasons": {
                 "type": "array",
@@ -7741,6 +7742,7 @@
         "properties": {
           "target": {"type": "string"},
           "state": {"type": "string", "enum": ["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "UNKNOWN"]},
+          "runId": {"type": "string", "format": "uuid", "description": "The backfill run started by this operation."},
           "createTime": {"type": "string", "format": "date-time"},
           "updateTime": {"type": "string", "format": "date-time"},
           "resultsAvailable": {"type": "boolean"},
