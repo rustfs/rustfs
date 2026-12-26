@@ -15,7 +15,7 @@
 use crate::admin::auth::{AdminRequestOrigin, authenticate_envelope_credentials_with_context, validate_admin_request};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
-use crate::admin::runtime_sources::app_context_from_envelope;
+use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
 use crate::admin::storage_api::bucket::is_reserved_or_invalid_bucket;
 use crate::admin::storage_api::bucket::utils::is_valid_object_prefix;
 use crate::admin::storage_api::error::StorageError;
@@ -400,14 +400,17 @@ pub enum BackgroundHealCoverageReason {
 }
 
 #[derive(Debug)]
-struct ClusterHealStatusSnapshot {
-    info: BackgroundHealInfo,
-    state: HealRuntimeState,
-    operations: rustfs_heal::HealOperationsSnapshot,
-    progress: Option<BackgroundHealProgress>,
-    completed_healed_objects: u64,
-    complete: bool,
-    coverage: BackgroundHealCoverage,
+pub(super) struct ClusterHealStatusSnapshot {
+    pub(super) info: BackgroundHealInfo,
+    pub(super) state: HealRuntimeState,
+    pub(super) operations: rustfs_heal::HealOperationsSnapshot,
+    pub(super) progress: Option<BackgroundHealProgress>,
+    pub(super) completed_healed_objects: u64,
+    pub(super) complete: bool,
+    pub(super) coverage: BackgroundHealCoverage,
+    pub(super) all_initialized: bool,
+    pub(super) completed_counts_known: bool,
+    pub(super) scan_mode_known: bool,
 }
 
 fn add_priority_counts(total: &mut rustfs_heal::HealPriorityCounts, next: rustfs_heal::HealPriorityCounts) {
@@ -460,11 +463,23 @@ fn aggregate_cluster_heal_status(snapshots: Vec<NodeHealStatusSnapshot>) -> Clus
     let mut completed_healed_objects = 0u64;
     let mut any_services_enabled = false;
     let mut any_initialized = false;
+    let mut all_initialized = true;
+    let mut completed_counts_known = true;
+    let mut scan_mode_known = false;
 
     for snapshot in snapshots {
         let snapshot_info = snapshot.info();
         any_services_enabled |= snapshot.services_enabled;
         any_initialized |= snapshot.initialized;
+        all_initialized &= snapshot.initialized;
+        completed_counts_known &= snapshot.reports_completed_healed_objects()
+            && completed_healed_objects
+                .checked_add(snapshot.completed_healed_objects)
+                .is_some();
+        // A missing scanner record also defaults to Normal, without a bitrot window.
+        scan_mode_known |= snapshot_info.current_scan_mode == HealScanMode::Deep
+            || (snapshot_info.current_scan_mode == HealScanMode::Normal
+                && (snapshot_info.bitrot_start_time.is_some() || snapshot_info.bitrot_start_cycle != 0));
         info.bitrot_start_cycle = info.bitrot_start_cycle.max(snapshot_info.bitrot_start_cycle);
         info.bitrot_start_time = info.bitrot_start_time.max(snapshot_info.bitrot_start_time);
         if snapshot_info.current_scan_mode == HealScanMode::Deep
@@ -497,6 +512,9 @@ fn aggregate_cluster_heal_status(snapshots: Vec<NodeHealStatusSnapshot>) -> Clus
         operations,
         progress,
         completed_healed_objects,
+        all_initialized,
+        completed_counts_known,
+        scan_mode_known,
         complete: true,
         coverage: BackgroundHealCoverage {
             expected: responded,
@@ -534,7 +552,7 @@ fn peer_topology_complete(
         && available_all_slots == expected_peers
 }
 
-fn merge_peer_heal_statuses(
+pub(super) fn merge_peer_heal_statuses(
     mut snapshots: Vec<NodeHealStatusSnapshot>,
     peer_statuses: Vec<Result<Option<NodeHealStatusSnapshot>, String>>,
     expected_nodes: usize,
@@ -618,6 +636,21 @@ where
             Err(_) => Err(format!("peer {host}: heal status timed out")),
         }
     })
+}
+
+pub(super) async fn collect_background_heal_status(context: &AppContext) -> S3Result<ClusterHealStatusSnapshot> {
+    let store = context.object_store();
+    let Some(endpoints) = context.endpoints().handle() else {
+        return Err(cluster_heal_status_unavailable("endpoint_topology_unavailable"));
+    };
+    let expected_nodes = endpoints.get_nodes().len();
+    if expected_nodes == 0 {
+        return Err(cluster_heal_status_unavailable("endpoint_topology_empty"));
+    }
+    let notification_system = context.notification_system().handle();
+
+    let local_info = read_background_heal_info(store).await;
+    read_cluster_heal_status(local_info, notification_system.as_deref(), expected_nodes).await
 }
 
 fn read_cluster_heal_status<'a>(
@@ -1979,18 +2012,7 @@ impl Operation for BackgroundHealStatusHandler {
             );
             return Err(s3_error!(InternalError, "server not initialized"));
         };
-        let store = context.object_store();
-        let Some(endpoints) = context.endpoints().handle() else {
-            return Err(cluster_heal_status_unavailable("endpoint_topology_unavailable"));
-        };
-        let expected_nodes = endpoints.get_nodes().len();
-        if expected_nodes == 0 {
-            return Err(cluster_heal_status_unavailable("endpoint_topology_empty"));
-        }
-        let notification_system = context.notification_system().handle();
-
-        let local_info = read_background_heal_info(store).await;
-        let cluster_status = read_cluster_heal_status(local_info, notification_system.as_deref(), expected_nodes).await?;
+        let cluster_status = collect_background_heal_status(&context).await?;
         let body = encode_background_heal_status(
             &cluster_status.info,
             cluster_status.state,
