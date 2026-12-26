@@ -3690,7 +3690,7 @@ async fn add_preflight_probes_sites_concurrently_inner() {
     // which is what caps k unreachable sites at one timeout, not k.
     let infos = tokio::time::timeout(
         SITE_REPLICATION_PEER_REQUEST_TIMEOUT / 2,
-        add_preflight_infos(&sites, &current_state, &local_peer),
+        add_preflight_infos(&sites, &current_state, &local_peer, None),
     )
     .await
     .expect("preflight probes must fan out concurrently, not serially")

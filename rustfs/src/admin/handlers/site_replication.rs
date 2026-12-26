@@ -105,6 +105,7 @@ use uuid::Uuid;
 // paths keep resolving while this file keeps only the HTTP handlers.
 pub(crate) use crate::site_replication::*;
 
+pub(super) mod add_v5;
 mod admin_endpoint;
 mod health_v5;
 pub(super) mod network_v5;
@@ -1286,9 +1287,23 @@ fn local_add_preflight_info<'a>(
     )
 }
 
-fn remote_add_preflight_info(site: &PeerSite) -> BoxFuture<'_, S3Result<SiteReplicationAddPreflightInfo>> {
+async fn add_management_connection(
+    site: &PeerSite,
+    admission: Option<&add_v5::Admission>,
+    probe_data: bool,
+) -> S3Result<(PeerConnection, Option<Uuid>)> {
+    match admission {
+        Some(add) => add.connection(site, probe_data).await,
+        None => admin_endpoint::site_add_management_connection(site).await,
+    }
+}
+
+fn remote_add_preflight_info<'a>(
+    site: &'a PeerSite,
+    admission: Option<&'a add_v5::Admission>,
+) -> BoxFuture<'a, S3Result<SiteReplicationAddPreflightInfo>> {
     Box::pin(async move {
-        let (connection, registered_deployment) = admin_endpoint::site_add_management_connection(site).await?;
+        let (connection, registered_deployment) = add_management_connection(site, admission, true).await?;
         let client = site_replication_client_for(&connection).await?;
         let info_body = PeerAdminRequest::get(&connection, "/rustfs/admin/v3/site-replication/metainfo", &site.access_key)
             .with_client(&client)
@@ -1344,13 +1359,14 @@ fn add_preflight_infos<'a>(
     sites: &'a [PeerSite],
     current_state: &'a SiteReplicationState,
     local_peer: &'a PeerInfo,
+    admission: Option<&'a add_v5::Admission>,
 ) -> BoxFuture<'a, S3Result<Vec<SiteReplicationAddPreflightInfo>>> {
     async move {
         futures::future::join_all(sites.iter().map(|site| async move {
             if same_identity_endpoint(&site.endpoint, &local_peer.endpoint) {
                 local_add_preflight_info(current_state, local_peer, site).await
             } else {
-                remote_add_preflight_info(site).await
+                remote_add_preflight_info(site, admission).await
             }
         }))
         .await
@@ -3632,7 +3648,11 @@ fn endpoint_refresh_capability_supported(peer: &PeerInfo, status: StatusCode, bo
     peer_capability_response_supported(peer, status, body)
 }
 
-fn require_add_peer_tls_capability<'a>(sites: &'a [PeerSite], local_peer: &'a PeerInfo) -> BoxFuture<'a, S3Result<()>> {
+fn require_add_peer_tls_capability<'a>(
+    sites: &'a [PeerSite],
+    local_peer: &'a PeerInfo,
+    admission: Option<&'a add_v5::Admission>,
+) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         if !add_peer_tls_capability_required(sites) {
             return Ok(());
@@ -3643,7 +3663,7 @@ fn require_add_peer_tls_capability<'a>(sites: &'a [PeerSite], local_peer: &'a Pe
             .filter(|site| !same_identity_endpoint(&site.endpoint, &local_peer.endpoint))
             .collect::<Vec<_>>();
         let probes = futures::future::join_all(remote_sites.iter().map(|site| async move {
-            let (connection, _) = admin_endpoint::site_add_management_connection(site).await?;
+            let (connection, _) = add_management_connection(site, admission, false).await?;
             let client = site_replication_client_for(&connection).await?;
             PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, &site.access_key)
                 .with_client(&client)
@@ -7630,6 +7650,7 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         pending_rotation: _,
         rotation_receipts: _,
         ordinary_removals: _,
+        additions: _,
         pending_remove: _,
         pending_remove_v2: _,
         remove_v2_receipts: _,
@@ -7711,13 +7732,47 @@ impl Operation for SiteReplicationAddHandler {
         };
         let require_registered = local_registration.is_some();
         let local_endpoint = local_registration.map_or(local_endpoint, |binding| binding.data_origin().to_owned());
-        let mut sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
+        let sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
         let admin_access_key = cred.access_key.clone();
-        let admission_store = current_object_store_handle()
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
-        let list_store = admission_store.clone();
-        let lifecycle_store = admission_store.clone();
-        let (state, edit_generation, local_peer, service_account_secret_key, mut initial_sync_errors, _add_guard) =
+        let initial_sync_errors = execute_site_add(
+            sites,
+            admin_access_key,
+            local_endpoint,
+            require_registered,
+            replicate_ilm_expiry,
+            lifecycle_guard,
+            None,
+        )
+        .await?;
+        owned_json_response(
+            StatusCode::OK,
+            &ReplicateAddStatus {
+                success: true,
+                status: SITE_REPL_ADD_SUCCESS.to_string(),
+                initial_sync_error_message: initial_sync_errors.render(),
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
+            },
+        )
+    }
+}
+
+// Both protocols use the same bucket barrier, two-phase join and bootstrap.
+// V5 additionally pins the registered transports and journals its progress.
+async fn execute_site_add(
+    mut sites: Vec<PeerSite>,
+    admin_access_key: String,
+    local_endpoint: String,
+    require_registered: bool,
+    replicate_ilm_expiry: bool,
+    lifecycle_guard: SiteReplicationLifecycleGuard,
+    admission: Option<std::sync::Arc<add_v5::Admission>>,
+) -> S3Result<SiteReplicationErrorSummary> {
+    let admission_store =
+        current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
+    let list_store = admission_store.clone();
+    let lifecycle_store = admission_store.clone();
+    let (state, edit_generation, local_peer, service_account_secret_key, mut initial_sync_errors, _add_guard) =
             with_config_object_write_lock(lifecycle_store, SITE_REMOVE_V2_ADMISSION_LOCK.to_string(), move |_guard| async move {
             with_site_replication_bucket_mutation_admission_lock(admission_store, move || async move {
                 // The writer starts before the local bucket snapshot and stays
@@ -7735,10 +7790,10 @@ impl Operation for SiteReplicationAddHandler {
                 }
                 let local_peer = local_peer_for_add(local_endpoint, &current_state, &mut sites);
                 validate_add_sites(&current_state, &sites, &local_peer)?;
-                let preflight_infos = add_preflight_infos(&sites, &current_state, &local_peer).await?;
+                let preflight_infos = add_preflight_infos(&sites, &current_state, &local_peer, admission.as_deref()).await?;
                 validate_add_preflight_topology(&preflight_infos, &local_peer)?;
                 let expected_updated_at = current_state.updated_at;
-                require_add_peer_tls_capability(&sites, &local_peer).await?;
+                require_add_peer_tls_capability(&sites, &local_peer, admission.as_deref()).await?;
                 if require_registered {
                     let registrations = admin_endpoint::registered_peers().await?;
                     if preflight_infos.iter().any(|site| {
@@ -7755,8 +7810,14 @@ impl Operation for SiteReplicationAddHandler {
                 let latest_state = load_site_replication_state().await?;
                 ensure_edit_precondition(&latest_state, expected_updated_at, None, "add preflight")?;
                 let current_state = latest_state;
+                if let Some(add) = &admission {
+                    add.begin(expected_updated_at, &preflight_infos).await?;
+                }
                 let (service_account_access_key, service_account_secret_key) =
                     ensure_site_replicator_service_account(&admin_access_key, false).await?;
+                if let Some(add) = &admission {
+                    add.service_account_ready().await?;
+                }
                 let expected_buckets: HashSet<String> =
                     preflight_infos.iter().flat_map(|info| info.buckets.keys().cloned()).collect();
                 let bootstrap_buckets: HashSet<String> = preflight_infos
@@ -7816,10 +7877,18 @@ impl Operation for SiteReplicationAddHandler {
                         let mut peer_join_req = join_req.clone();
                         peer_join_req.defer_initial_sync = defer_initial_sync;
                         peer_join_req.request.svc_acct_parent = site.access_key.clone();
-                        let (connection, registered_deployment) = admin_endpoint::site_add_management_connection(site).await?;
+                        let (connection, registered_deployment) = add_management_connection(site, admission.as_deref(), false).await?;
                         if let Some(deployment_id) = registered_deployment {
                             admin_endpoint::require_same_deployment(deployment_id, &preflight.deployment_id)?;
                         }
+                        let pinned_path;
+                        let path = if admission.is_some() {
+                            let expected = registered_deployment.ok_or_else(|| s3_error!(PreconditionFailed))?;
+                            pinned_path = format!("{path}&expectedDeploymentId={expected}");
+                            &pinned_path
+                        } else {
+                            path
+                        };
                         let body = PeerAdminRequest::put(&connection, path, &site.access_key)
                             .send(&site.secret_key, &peer_join_req)
                             .await?;
@@ -7835,6 +7904,9 @@ impl Operation for SiteReplicationAddHandler {
                         })?;
                         if let Some(deployment_id) = registered_deployment {
                             admin_endpoint::require_same_deployment(deployment_id, &join_response.peer.deployment_id)?;
+                        }
+                        if let Some(add) = &admission {
+                            add.acknowledge(&join_response, defer_initial_sync).await?;
                         }
                         if join_response.initial_sync_deferred {
                             if defer_initial_sync {
@@ -7894,7 +7966,7 @@ impl Operation for SiteReplicationAddHandler {
                     })
                     .collect::<HashSet<_>>();
                 ensure_add_bucket_set_matches_preflight(&expected_buckets, &present)?;
-                let (state, edit_generation) = update_site_replication_topology(move |state| {
+                let commit = move |state: &mut SiteReplicationState| {
                     if state.updated_at != expected_updated_at || pending_endpoint_refresh(state).is_some() || state.pending_remove_v2.is_some() {
                         return Err(s3_error!(
                             InvalidRequest,
@@ -7902,10 +7974,16 @@ impl Operation for SiteReplicationAddHandler {
                         ));
                     }
                     adopt_add_commit_state(state, next_state);
-                    let edit_generation = next_peer_edit_generation(state);
-                    Ok((state.clone(), edit_generation))
-                })
-                .await?;
+                    Ok(next_peer_edit_generation(state))
+                };
+                let (state, edit_generation) = if let Some(add) = admission {
+                    add.commit(commit).await?
+                } else {
+                    update_site_replication_topology(move |state| {
+                        let edit_generation = commit(state)?;
+                        Ok((state.clone(), edit_generation))
+                    }).await?
+                };
                 Ok((
                     state,
                     edit_generation,
@@ -7918,57 +7996,44 @@ impl Operation for SiteReplicationAddHandler {
             .await
             }).await.map_err(|err| S3Error::from(ApiError::from(err)))??;
 
-        // The finalize fan-out delivers peer-edit payloads, so it carries the
-        // generation allocated in the commit above: the receiving site orders
-        // it against any edit that follows instead of applying whichever
-        // delivery happens to arrive last. It runs outside the transaction —
-        // holding the state-object lock across peer traffic would block every
-        // node of this site, including this add's own retry bookkeeping.
-        let local_deployment_id = current_deployment_id();
-        let finalize_edit_path = peer_edit_path_with_fence(local_deployment_id.as_deref(), edit_generation);
-        for target in state.peers.values() {
-            if target.deployment_id == local_peer.deployment_id || same_identity_endpoint(&target.endpoint, &local_peer.endpoint)
-            {
+    // The finalize fan-out delivers peer-edit payloads, so it carries the
+    // generation allocated in the commit above: the receiving site orders
+    // it against any edit that follows instead of applying whichever
+    // delivery happens to arrive last. It runs outside the transaction —
+    // holding the state-object lock across peer traffic would block every
+    // node of this site, including this add's own retry bookkeeping.
+    let local_deployment_id = current_deployment_id();
+    let finalize_edit_path = peer_edit_path_with_fence(local_deployment_id.as_deref(), edit_generation);
+    for target in state.peers.values() {
+        if target.deployment_id == local_peer.deployment_id || same_identity_endpoint(&target.endpoint, &local_peer.endpoint) {
+            continue;
+        }
+        let transport = match PeerTransport::for_runtime_peer(target).await {
+            Ok(transport) => transport,
+            Err(err) => {
+                initial_sync_errors.push(format!("{}: finalize peer sync state failed: {err}", target.endpoint));
                 continue;
             }
-            let transport = match PeerTransport::for_runtime_peer(target).await {
-                Ok(transport) => transport,
-                Err(err) => {
-                    initial_sync_errors.push(format!("{}: finalize peer sync state failed: {err}", target.endpoint));
-                    continue;
-                }
-            };
-            for peer in state.peers.values() {
-                if let Err(err) =
-                    PeerAdminRequest::put(&transport.connection, &finalize_edit_path, &state.service_account_access_key)
-                        .with_client(&transport.client)
-                        .send(&service_account_secret_key, peer)
-                        .await
-                {
-                    initial_sync_errors
-                        .push(format!("{}: finalize sync state for {} failed: {err}", target.endpoint, peer.endpoint));
-                }
+        };
+        for peer in state.peers.values() {
+            if let Err(err) = PeerAdminRequest::put(&transport.connection, &finalize_edit_path, &state.service_account_access_key)
+                .with_client(&transport.client)
+                .send(&service_account_secret_key, peer)
+                .await
+            {
+                initial_sync_errors.push(format!("{}: finalize sync state for {} failed: {err}", target.endpoint, peer.endpoint));
             }
         }
-
-        initial_sync_errors.extend(bootstrap_existing_metadata_after_add(&state, &local_peer, &service_account_secret_key).await);
-
-        // Fix 1: back-fill pre-existing buckets so objects created before `replicate add`
-        // are not silently left out of replication. Per-bucket failures are surfaced in the add
-        // response below (BUG2) rather than swallowed; they do not abort the overall add.
-        initial_sync_errors.extend(backfill_existing_buckets_after_add(&state, &local_peer, None).await);
-
-        owned_json_response(
-            StatusCode::OK,
-            &ReplicateAddStatus {
-                success: true,
-                status: SITE_REPL_ADD_SUCCESS.to_string(),
-                initial_sync_error_message: initial_sync_errors.render(),
-                api_version: Some(SITE_REPL_API_VERSION.to_string()),
-                ..Default::default()
-            },
-        )
     }
+
+    initial_sync_errors.extend(bootstrap_existing_metadata_after_add(&state, &local_peer, &service_account_secret_key).await);
+
+    // Fix 1: back-fill pre-existing buckets so objects created before `replicate add`
+    // are not silently left out of replication. Per-bucket failures are surfaced in the add
+    // response below (BUG2) rather than swallowed; they do not abort the overall add.
+    initial_sync_errors.extend(backfill_existing_buckets_after_add(&state, &local_peer, None).await);
+
+    Ok(initial_sync_errors)
 }
 
 pub struct SiteReplicationRemoveHandler {}
@@ -8398,6 +8463,7 @@ impl Operation for SRPeerJoinHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
         let bootstrap_token = site_replication_bootstrap_token(req.uri());
+        add_v5::verify_join_destination(req.uri().query().unwrap_or_default(), current_deployment_id().as_deref())?;
         let query = query_pairs(req.uri());
         let initial_sync_only = query.get("initial-sync").is_some_and(|value| value == "true");
         let require_registered = query.get("require-registered-admin").is_some_and(|value| value == "true");

@@ -48,6 +48,9 @@ pub struct SiteReplicationState {
     /// the bounded v2 protocol receipts shared with peer participants.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ordinary_removals: BTreeMap<String, OrdinaryRemovalReceipt>,
+    /// Kept even on an unconfigured site when a remote join may have applied.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub additions: BTreeMap<String, SiteAdditionReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_remove: Option<PendingRemove>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +195,27 @@ pub struct PendingEndpointRefresh {
     pub acked_deployment_ids: BTreeSet<String>,
 }
 
+/// No join credentials or private transport material enter this ledger.
+/// The public topology snapshot and its commit flag change in one state write.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteAdditionReceipt {
+    pub deployment: Uuid,
+    pub owner: [u8; 32],
+    pub request_id: Uuid,
+    pub digest: [u8; 32],
+    pub process: Uuid,
+    pub admitted_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<OffsetDateTime>,
+    pub service_account_ready: bool,
+    pub joined: u32,
+    pub synchronized: u32,
+    pub remote_count: u32,
+    pub topology_committed: bool,
+    pub succeeded: bool,
+    pub response: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteRotationReceipt {
     pub deployment: Uuid,
@@ -273,6 +297,27 @@ pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationStat
             || (receipt.completed_at.is_some() && state.pending_rotation.as_ref().is_some_and(|pending| pending.id == *id))
         {
             return Err(s3_error!(InternalError, "invalid persisted rotation receipt"));
+        }
+    }
+    requests.clear();
+    for (id, receipt) in &state.additions {
+        if !Uuid::try_parse(id).is_ok_and(|value| !value.is_nil() && value.to_string() == *id)
+            || receipt.deployment.is_nil()
+            || receipt.process.is_nil()
+            || receipt.request_id.is_nil()
+            || !requests.insert((receipt.deployment, receipt.owner, receipt.request_id))
+            || receipt.completed_at.is_some_and(|finished| finished < receipt.admitted_at)
+            || receipt.remote_count == 0
+            || receipt.joined > receipt.remote_count
+            || receipt.synchronized > receipt.joined
+            || (receipt.joined > 0 && !receipt.service_account_ready)
+            || (receipt.topology_committed && receipt.joined != receipt.remote_count)
+            || (receipt.succeeded
+                && (!receipt.topology_committed
+                    || receipt.synchronized != receipt.remote_count
+                    || receipt.completed_at.is_none()))
+        {
+            return Err(s3_error!(InternalError, "invalid persisted site addition receipt"));
         }
     }
     for (id, receipt) in &state.remove_v2_receipts {
@@ -552,6 +597,7 @@ fn persist_state_with_origins(
             && state.pending_rotation.is_none()
             && !state.removal_pending()
             && state.rotation_receipts.is_empty()
+            && state.additions.is_empty()
             && state.remove_v2_receipts.is_empty()
             && state.removal_v2_fence.is_none()
         {

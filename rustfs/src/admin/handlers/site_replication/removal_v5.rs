@@ -221,7 +221,7 @@ async fn authorize(req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<[u8; 32
     Ok(credential_digest(&cred))
 }
 
-fn project(mut response: Value, read: bool) -> Value {
+pub(super) fn project(mut response: Value, read: bool) -> Value {
     if !read {
         response["sites"] = json!([]);
         response["sitesStatus"] = json!({"state":"PERMISSION_DENIED"});
@@ -232,7 +232,7 @@ fn project(mut response: Value, read: bool) -> Value {
     response
 }
 
-async fn can_read(req: &AdminRequest) -> S3Result<bool> {
+pub(super) async fn can_read(req: &AdminRequest) -> S3Result<bool> {
     match validate_site_replication_admin_request(req, AdminAction::SiteReplicationInfoAction).await {
         Ok(_) => Ok(true),
         Err(error) if error.code() == &S3ErrorCode::AccessDenied => Ok(false),
