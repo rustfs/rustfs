@@ -4700,6 +4700,12 @@ fn running_decommission_generation(pool: &PoolStatus) -> OffsetDateTime {
         .unwrap_or(pool.last_update)
 }
 
+fn decommission_promotion_identity(pool: &PoolStatus) -> Option<(bool, OffsetDateTime)> {
+    let info = pool.decommission.as_ref()?;
+    (is_decommission_active(info.complete, info.failed, info.canceled) && (info.queued || info.start_time.is_some()))
+        .then(|| (info.queued, running_decommission_generation(pool)))
+}
+
 fn pool_decommission_movement_snapshot(
     info: Option<&PoolDecommissionInfo>,
 ) -> (bool, bool, bool, bool, bool, Option<OffsetDateTime>) {
@@ -18439,9 +18445,20 @@ impl ECStore {
                 self.get_decommission_all_pool_capacity_infos_with_owned_usage().await?
             };
             let target_fence_proof = crate::services::notification_sys::acquire_decommission_target_fence_fleet_proof();
+            // A queued worker may outlive cancellation, clear, and reuse of its slot.
+            // Do not add metadata buckets to a clear tombstone or a successor's queue.
+            let cancelers = self.decommission_cancelers.read().await;
+            if owner.token().is_cancelled() || !decommission_canceler_is_owned_by(&cancelers, idx, owner) {
+                return Err(Error::OperationCanceled);
+            }
             let mut pool_meta = self.pool_meta.write().await;
-            if pool_meta.pools.get(idx).is_none() {
+            drop(cancelers);
+            let Some(current) = pool_meta.pools.get(idx) else {
                 return Err(Error::other("failed to start decommission: target pool was not found"));
+            };
+            let identity = decommission_promotion_identity(current).ok_or(Error::OperationCanceled)?;
+            if snapshot.pools.get(idx).and_then(decommission_promotion_identity) != Some(identity) {
+                return Err(Error::OperationCanceled);
             }
             let capacity_recovery_needed = active_decommission_source_indices(&pool_meta).into_iter().any(|source_idx| {
                 pool_meta
@@ -18604,14 +18621,14 @@ impl ECStore {
     #[cfg(test)]
     pub(crate) async fn promote_queued_decommission_for_test(&self, idx: usize) -> Result<()> {
         let owner = DecommissionCanceler::new(CancellationToken::new());
-        self.promote_queued_decommission(idx, &owner).await?;
-        let mut cancelers = self.decommission_cancelers.write().await;
-        if let Some(slot) = cancelers.get_mut(idx)
-            && let Some(previous) = slot.replace(owner)
-        {
+        if let Some(previous) = self.decommission_cancelers.write().await[idx].replace(owner.clone()) {
             previous.release();
         }
-        Ok(())
+        let result = self.promote_queued_decommission(idx, &owner).await;
+        if result.is_err() {
+            self.release_decommission_canceler_slot(idx, &owner).await;
+        }
+        result.map(|_| ())
     }
 
     async fn record_decommission_terminal_reload_failure(&self, idx: usize, stage: &str, err: Error) -> Result<()> {
@@ -46599,6 +46616,64 @@ mod pools_tests {
         let owner = DecommissionCanceler::new(CancellationToken::new());
         store.decommission_cancelers.write().await[0] = Some(owner.clone());
         (directories, store, owner)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pool_meta_version_env)]
+    async fn test_decommission_promotion_after_queued_clear_preserves_the_empty_tombstone() {
+        let (_directories, store, owner) = pending_convergence_fixture().await;
+        store
+            .decommission_cancel(0)
+            .await
+            .expect("cancel the second source while it waits");
+        store.clear_decommission(0).await.expect("clear the cancelled source");
+        let cleared = store.admin_pool_meta_read_snapshot().await.expect("read the cleared source");
+        let tombstone = cleared.pools[0].decommission.as_ref().expect("scanner tombstone");
+        assert!(!tombstone.has_decommission_state());
+
+        // The supervisor still has the original worker and can reach it after
+        // the preceding source completes. No transaction should be started.
+        let result = store.promote_queued_decommission(0, &owner).await;
+        assert!(matches!(result, Err(Error::OperationCanceled)));
+        assert!(store.pool_meta_writes_ready().await);
+        let after = store
+            .admin_pool_meta_read_snapshot()
+            .await
+            .expect("metadata remains readable");
+        let before = serde_json::to_value(&cleared.pools[0]).expect("cleared record");
+        assert_eq!(serde_json::to_value(&after.pools[0]).expect("persisted record"), before);
+        assert_eq!(
+            serde_json::to_value(&store.pool_meta.read().await.pools[0]).expect("runtime record"),
+            before
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pool_meta_version_env)]
+    async fn test_decommission_promotion_requires_the_current_owner_and_durable_queue_generation() {
+        let (_directories, store, old_owner) = pending_convergence_fixture().await;
+        let replacement = DecommissionCanceler::new(CancellationToken::new());
+        store.decommission_cancelers.write().await[0] = Some(replacement.clone());
+        let queued = store.pool_meta.read().await.pools[0].clone();
+        assert!(matches!(
+            store.promote_queued_decommission(0, &old_owner).await,
+            Err(Error::OperationCanceled)
+        ));
+        assert!(replacement.is_active());
+
+        store.pool_meta.write().await.pools[0].last_update += time::Duration::seconds(1);
+        assert!(matches!(
+            store.promote_queued_decommission(0, &replacement).await,
+            Err(Error::OperationCanceled)
+        ));
+        let persisted = store.admin_pool_meta_read_snapshot().await.expect("queue remains readable");
+        assert_eq!(persisted.pools[0].last_update, queued.last_update);
+        assert!(persisted.pools[0].decommission.as_ref().expect("queued source").queued);
+        store.pool_meta.write().await.pools[0] = queued;
+        store
+            .promote_queued_decommission(0, &replacement)
+            .await
+            .expect("current owner may promote");
     }
 
     #[test]
