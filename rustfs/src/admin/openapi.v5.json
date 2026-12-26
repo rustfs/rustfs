@@ -117,9 +117,9 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read a group membership batch, object deletion or transfer, bucket provisioning, backfill start, replication rule save or IAM export receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
+        "description": "Read a group membership batch, object deletion or transfer, bucket provisioning, backfill start, replication rule save or IAM export receipt owned by the caller, or the named site repair, rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"}}
         ],
         "responses": {
           "200": {
@@ -2576,6 +2576,624 @@
         }
       }
     },
+    "/buckets/{bucket}/durability": {
+      "get": {
+        "operationId": "GetBucketDurability",
+        "description": "Read the effective setting and whether an override is stored. Requires admin:ConfigUpdate on this bucket.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effective setting and revision for this bucket instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketDurability"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "UpdateBucketDurability",
+        "description": "Change only the durability mode. Erasure coding is unchanged. Requires admin:ConfigUpdate on this bucket. Supply a signed JSON body up to 16 KiB and the current resource etag. An optional UUIDv4 requestId recovers the original result for the same caller and input.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "mode"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effective setting and revision for this bucket instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketDurability"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBucketDurabilityRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/durability:reset": {
+      "post": {
+        "operationId": "ResetBucketDurability",
+        "description": "Remove the override and inherit the process policy. Requires admin:ConfigUpdate on this bucket. Supply a signed JSON body up to 16 KiB and the current resource etag. An optional UUIDv4 requestId recovers the original result for the same caller and input.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effective setting and revision for this bucket instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketDurability"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetBucketDurabilityRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/etagConfig": {
+      "get": {
+        "operationId": "GetBucketEtagConfig",
+        "description": "Read the effective setting and whether an override is stored. Requires admin:ConfigUpdate on this bucket.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effective setting and revision for this bucket instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketEtagConfig"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "UpdateBucketEtagConfig",
+        "description": "Select an ETag algorithm for subsequent writes. Existing objects are unchanged. Requires admin:ConfigUpdate on this bucket. Supply a signed JSON body up to 16 KiB and the current resource etag. An optional UUIDv4 requestId recovers the original result for the same caller and input.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "mode"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effective setting and revision for this bucket instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketEtagConfig"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBucketEtagConfigRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/etagConfig:reset": {
+      "post": {
+        "operationId": "ResetBucketEtagConfig",
+        "description": "Remove the override and restore MD5 for new writes. Requires admin:ConfigUpdate on this bucket. Supply a signed JSON body up to 16 KiB and the current resource etag. An optional UUIDv4 requestId recovers the original result for the same caller and input.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effective setting and revision for this bucket instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketEtagConfig"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetBucketEtagConfigRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/integrityReadiness": {
+      "get": {
+        "operationId": "GetIntegrityReadiness",
+        "description": "Read integrity admission blockers with admin:ServerInfo. Local write enablement does not verify the fleet.",
+        "responses": {
+          "200": {
+            "description": "Current admission state and each unmet requirement.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrityReadiness"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/integrityInventory": {
+      "get": {
+        "operationId": "GetBucketIntegrityInventory",
+        "description": "Sample the first page of at most 100 versions under the requested prefix with admin:InspectData. A truncated page never represents the full scope.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "description": "Literal object key prefix of at most 1024 UTF-8 bytes. Omit for the whole bucket."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sample scope and missing commitments when all observations succeeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrityInventory"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/integrityJobs/{job}": {
+      "get": {
+        "operationId": "GetIntegrityJob",
+        "description": "Read one durable checkpoint under the current bucket incarnation with admin:DescribeBatchJob. This neither starts nor resumes a job. A signed x-rustfs-expected-deployment-id is honored when present.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "job",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job state, progress and a deployment-bound checkpoint etag without object details.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrityJob"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/hourlyLifecycle": {
+      "get": {
+        "operationId": "GetHourlyLifecycle",
+        "description": "Requires s3:GetLifecycleConfiguration. The etag is the hourly revision shown by GetBucketLifecycle. Standard lifecycle rules are independent.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current hourly expiration rules, including an empty list when unconfigured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HourlyLifecycleResource"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "UpdateHourlyLifecycle",
+        "description": "Requires s3:PutLifecycleConfiguration. Replace only hourly expiration rules. An empty array clears them. The signed JSON body and stored configuration are each limited to 256 KiB. Supply the current hourly etag and the exact resource name. A UUIDv4 requestId recovers the original result for the same caller, bucket instance and input.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "const": "rules"
+            },
+            "required": true
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Committed hourly rules and their new revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HourlyLifecycleResource"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HourlyLifecycleResource"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/usage": {
+      "get": {
+        "operationId": "GetBucketUsage",
+        "description": "Requires admin:DataUsageInfo or s3:ListBucket for this bucket. Read the scanner snapshot, with leading and trailing slashes trimmed as for prefix usage. The optional maxEntries bound includes the selected prefix total.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 1024,
+              "description": "At most 1024 UTF-8 bytes."
+            },
+            "required": false
+          },
+          {
+            "name": "maxEntries",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000,
+              "default": 1000
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded prefix snapshot for this bucket.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketUsage"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication/metadata": {
+      "get": {
+        "operationId": "GetSiteReplicationMetadata",
+        "description": "Read the peer topology revision on the selected site or, by default, this site. Requires admin:SiteReplicationInfo. No bucket or IAM inventory is returned.",
+        "parameters": [
+          {
+            "name": "site",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Exact resource ID or name."
+            },
+            "description": "Exact deployment ID or replicationSites/{id}. Display names are not selectors."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read the peer topology revision on the selected site or, by default, this site. Requires admin:SiteReplicationInfo. No bucket or IAM inventory is returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteMetadata"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication/repairStatus": {
+      "get": {
+        "operationId": "GetSiteRepairStatus",
+        "description": "Read the active or most recently updated repair in the local ledger, optionally restricted to the selected deployment. The operation reference identifies the entire repair. This read and the named repair operation require admin:SiteReplicationOperation.",
+        "parameters": [
+          {
+            "name": "site",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Exact resource ID or name."
+            },
+            "description": "Exact deployment ID or replicationSites/{id}. Display names are not selectors."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read the active or most recently updated repair in the local ledger, optionally restricted to the selected deployment. The operation reference identifies the entire repair. This read and the named repair operation require admin:SiteReplicationOperation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteRepairStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication/removalCapabilities": {
+      "get": {
+        "operationId": "GetSiteRemovalCapabilities",
+        "description": "Check durable cleanup support at this site and every peer. Missing registrations, unreachable sites and incompatible peers prevent confirmation. Requires admin:SiteReplicationRemove.",
+        "responses": {
+          "200": {
+            "description": "Check durable cleanup support at this site and every peer. Missing registrations, unreachable sites and incompatible peers prevent confirmation. Requires admin:SiteReplicationRemove.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemovalCapabilities"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/buckets/{bucket}/objectDeletions": {
       "post": {
         "operationId": "CreateObjectDeletion",
@@ -4512,6 +5130,7 @@
             {"$ref": "#/components/schemas/DeletionResult"},
             {"$ref": "#/components/schemas/TransferResult"},
             {"$ref": "#/components/schemas/BucketBackfill"},
+            {"$ref": "#/components/schemas/MigrationReport"},
             {"$ref": "#/components/schemas/Rebalance"},
             {"$ref": "#/components/schemas/RekeyStatus"},
             {"$ref": "#/components/schemas/Artifact"},
@@ -6036,7 +6655,7 @@
         "type": "object",
         "required": ["prefix"],
         "properties": {
-          "prefix": {"type": "string", "description": "The visible bucket name."},
+          "prefix": {"type": "string", "description": "The visible bucket name or the selected path within a bucket."},
           "sizeBytes": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
           "objects": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
         }
@@ -6689,6 +7308,531 @@
         "properties": {
           "object": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding." },
           "versionId": { "type": "string", "minLength": 1, "description": "Omit for the current version, or supply a version UUID or the literal string null." }
+        }
+      },
+      "BucketDurability": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "mode",
+          "inherited",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/durability$"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "strict",
+              "file-sync",
+              "relaxed",
+              "none",
+              "legacy-off"
+            ],
+            "description": "Effective durability at the serving node. The legacy drive-sync switch can force legacy-off and mask a configured override. This value cannot be written."
+          },
+          "inherited": {
+            "type": "boolean",
+            "description": "True when no explicit override is stored."
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        }
+      },
+      "UpdateBucketDurabilityRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag",
+          "mode"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/durability$"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "strict",
+              "file-sync",
+              "relaxed",
+              "none"
+            ]
+          }
+        }
+      },
+      "ResetBucketDurabilityRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag"
+        ],
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "BucketEtagConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "mode",
+          "inherited",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/etagConfig$"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "md5",
+              "xxh3"
+            ],
+            "description": "Algorithm for new object writes that do not supply Content-MD5. Existing object ETags and active multipart uploads retain their original settings."
+          },
+          "inherited": {
+            "type": "boolean",
+            "description": "True when no explicit override is stored."
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        }
+      },
+      "UpdateBucketEtagConfigRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag",
+          "mode"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/etagConfig$"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "md5",
+              "xxh3"
+            ]
+          }
+        }
+      },
+      "ResetBucketEtagConfigRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag"
+        ],
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "IntegrityReadiness": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "ready",
+          "blockers"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "integrityReadiness"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          }
+        }
+      },
+      "IntegrityInventory": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/integrityInventory$"
+          },
+          "sampleTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "missingCount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Sampled payload versions with no valid independent commitment. Delete markers are excluded. Omitted if any observation was unavailable."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "BUCKET",
+              "PREFIX",
+              "BUCKET_FIRST_100_VERSIONS",
+              "PREFIX_FIRST_100_VERSIONS"
+            ]
+          }
+        }
+      },
+      "IntegrityJobProgress": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "completed",
+          "total"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "PAUSED",
+              "RUNNING",
+              "PAUSE_REQUESTED",
+              "CANCEL_REQUESTED",
+              "CANCELLED",
+              "COMPLETED",
+              "FAILED"
+            ]
+          },
+          "completed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Versions with a terminal result. This includes unresolved findings but excludes pending, prepared and retryable unavailable versions."
+          },
+          "total": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "lastError": {
+            "$ref": "#/components/schemas/Finding"
+          }
+        }
+      },
+      "IntegrityJob": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "mode",
+          "progress",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/integrityJobs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "AUDIT",
+              "MIGRATE"
+            ]
+          },
+          "progress": {
+            "$ref": "#/components/schemas/IntegrityJobProgress"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        }
+      },
+      "LifecycleRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "enabled",
+          "expireHours"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Unique in this policy. At most 255 UTF-8 bytes without quotes, backslashes or control characters."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "expireHours": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "prefix": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "At most 1024 UTF-8 bytes."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "key",
+                "value"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "value": {
+                  "type": "string",
+                  "maxLength": 256
+                }
+              }
+            },
+            "maxItems": 10,
+            "description": "Each key may appear only once."
+          },
+          "objectSizeGreaterThan": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,15})$",
+            "description": "Decimal bytes, at most 9007199254740991. Both bounds are exclusive."
+          },
+          "objectSizeLessThan": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,15})$",
+            "description": "Decimal bytes, at most 9007199254740991. Both bounds are exclusive."
+          }
+        },
+        "description": "One hourly expiration rule. Prefix, tag and size filters apply together. Hourly transitions and tiers are unsupported."
+      },
+      "HourlyLifecycleResource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag",
+          "rules"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/hourlyLifecycle$"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LifecycleRule"
+            },
+            "maxItems": 1000
+          }
+        }
+      },
+      "BucketUsage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "entries",
+          "truncated"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/usage$"
+          },
+          "sampleTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Most recent reporting scanner timestamp, in UTC, when available."
+          },
+          "entries": {
+            "type": "array",
+            "maxItems": 10000,
+            "items": {
+              "$ref": "#/components/schemas/UsageEntry"
+            },
+            "description": "The selected prefix total followed by first-level subprefixes, largest first. No entries means that no set reported the selected prefix. Unknown counters are omitted."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True if the limit omitted entries, if scanner coverage is incomplete, or if the tree was compacted."
+          }
+        }
+      },
+      "SiteMetadata": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "revision"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "siteReplication/metadata"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "sampleTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SiteRepairProgress": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "DISABLED",
+              "IDLE",
+              "PENDING",
+              "RUNNING",
+              "SUCCEEDED",
+              "PARTIAL",
+              "FAILED",
+              "UNKNOWN"
+            ]
+          },
+          "completed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Successfully repaired tasks for the selected scope."
+          },
+          "total": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "lastError": {
+            "$ref": "#/components/schemas/Finding"
+          },
+          "updateTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SiteRepairStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "progress"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "siteReplication/repairStatus"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/SiteRepairProgress"
+          },
+          "operation": {
+            "type": "string",
+            "pattern": "^operations/repair-site-replication-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "RemovalCapabilities": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "supported"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "siteReplication/removalCapabilities"
+          },
+          "supported": {
+            "type": "boolean"
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          }
+        }
+      },
+      "MigrationReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "completed",
+          "failed"
+        ],
+        "properties": {
+          "completed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          },
+          "artifact": {
+            "type": "string"
+          },
+          "planId": {
+            "type": "string"
+          }
         }
       },
       "CreateObjectDeletionRequest": {
