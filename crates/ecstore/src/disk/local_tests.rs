@@ -16335,7 +16335,7 @@ async fn listing_metadata_batch_publishes_before_the_next_read_completes() {
     let (resume_tx, resume_rx) = std::sync::mpsc::channel();
     let worker = tokio::task::spawn_blocking(move || {
         let mut started_tx = Some(started_tx);
-        stream_listing_metadata_batch(&["first".to_string(), "second".to_string()], tx, |name| {
+        stream_listing_metadata_batch(&["first".to_string(), "second".to_string()], tx, true, |name| {
             if name == "second" {
                 started_tx
                     .take()
@@ -16378,7 +16378,7 @@ fn listing_metadata_batch_stops_on_boundaries_and_cancellation() {
             rx.close();
         }
         let mut reads = 0;
-        stream_listing_metadata_batch(&["first".to_string(), "second".to_string()], tx, |_| {
+        stream_listing_metadata_batch(&["first".to_string(), "second".to_string()], tx, true, |_| {
             reads += 1;
             if boundary == "error" {
                 ListingMetadataItem::Failed(ReadAllError::Disk(DiskError::FileNotFound))
@@ -17870,8 +17870,8 @@ async fn scan_dir_read_ahead_streams_exactly_what_one_batch_at_a_time_streams() 
 }
 
 /// A walk never holds more than [`LISTING_READ_AHEAD_BATCHES`] batches read
-/// ahead, however deep the tree: a directory suspended while the walk descends
-/// into a child keeps none. Every level starts with a subdirectory, so the
+/// ahead, including the active batches of suspended directories.
+/// Every level starts with a subdirectory, so the
 /// walk descends into it right after reading ahead the objects that follow.
 #[tokio::test]
 async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
@@ -17921,19 +17921,25 @@ async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
         "{most_held} batches read ahead at once over {DEPTH} levels, bound is {LISTING_READ_AHEAD_BATCHES}"
     );
     let most_suspended = LISTING_SUSPENDED_BATCHES_MOST_HELD.with(std::cell::Cell::get);
-    assert!(
-        most_suspended > 0 && most_suspended <= MAX_SUSPENDED_LISTING_BATCHES,
-        "{most_suspended} metadata batches were live over suspended {} ancestors, bound is {MAX_SUSPENDED_LISTING_BATCHES}",
-        DEPTH - 1
-    );
+    assert_eq!(most_suspended, 1, "only one suspended batch may survive across the tree");
 
     LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
     LISTING_SUSPENDED_BATCHES_MOST_HELD.with(|most| most.set(0));
-    let background_listed = crate::disk::with_background_disk_io(
-        tokio_util::sync::CancellationToken::new(),
-        scan_entries_with(&disk, bucket, None, 0, true),
-    )
-    .await;
+    use crate::disk::io_admission::{DiskIoAdmission, DiskIoContext, with_disk_io_context};
+    let admission = DiskIoAdmission::new(bucket);
+    let context = DiskIoContext {
+        class: DiskIoClass::Background,
+        admission: Some(admission.clone()),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        admission_deadline: None,
+        permit: None,
+        resource_unit: None,
+    };
+    let background = with_disk_io_context(context, scan_entries_with(&disk, bucket, None, 0, true));
+    let background_listed = tokio::time::timeout(Duration::from_secs(10), background)
+        .await
+        .expect("background descent must release the parent permit");
+    assert!(admission.background_admissions_for_tests() > 0);
     let mut background_objects: Vec<String> = background_listed
         .into_iter()
         .map(|(name, _)| name)
@@ -30561,6 +30567,7 @@ fn plain_dir_prefetch_lists_a_tiny_plain_directory_and_its_children() {
     let prefetch = PlainDirPrefetch {
         max_entries: 8,
         max_children: 4,
+        ..PlainDirPrefetch::RECURSIVE
     };
     let (progress_tx, progress_rx) = tokio::sync::watch::channel(());
     let listing = probe
@@ -30632,6 +30639,7 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
     let prefetch = PlainDirPrefetch {
         max_entries: 8,
         max_children: 2,
+        ..PlainDirPrefetch::RECURSIVE
     };
     let listing = probe.list("files/f2", &plain, prefetch, || false, None).expect("listing");
     assert!(listing.is_complete());
@@ -30641,6 +30649,7 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
     let prefetch = PlainDirPrefetch {
         max_entries: 2,
         max_children: 4,
+        ..PlainDirPrefetch::RECURSIVE
     };
     let listing = probe.list("files/f2", &plain, prefetch, || false, None).expect("listing");
     assert!(!listing.is_complete());
@@ -30668,10 +30677,32 @@ fn plain_dir_prefetch_reports_an_unlistable_directory_as_none() {
 }
 
 #[test]
+fn listing_batch_yields_before_background_descent() {
+    let prefetch = PlainDirPrefetch::for_recursive_walk(false);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let names = ["empty".to_owned(), "parent".to_owned(), "sibling".to_owned()];
+    let mut visited = Vec::new();
+    stream_listing_metadata_batch(&names, tx, prefetch.read_past_plain_dirs, |name| {
+        visited.push(name.to_owned());
+        ListingMetadataItem::PlainDirectory(PrefetchedPlainDir {
+            entries: if name == "empty" {
+                Vec::new()
+            } else {
+                vec!["child/".to_owned()]
+            },
+            complete: true,
+            children: Vec::new(),
+        })
+    });
+    assert_eq!(visited, ["empty", "parent"]);
+    assert_eq!(rx.len(), 2);
+}
+
+#[test]
 fn listing_batch_reads_past_plain_directories_and_stops_on_failure() {
     let names = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    stream_listing_metadata_batch(&names, tx, |name| {
+    stream_listing_metadata_batch(&names, tx, true, |name| {
         if name == "c" {
             ListingMetadataItem::Failed(ReadAllError::Disk(DiskError::FileNotFound))
         } else {
@@ -30823,7 +30854,7 @@ async fn walk_dir_reuses_prefetched_children_without_desynchronizing_batches() {
     .expect("walk_dir should succeed");
     drop(writer);
 
-    let mut listed: Vec<(String, Vec<u8>)> = MetacacheReader::new(reader)
+    let listed: Vec<(String, Vec<u8>)> = MetacacheReader::new(reader)
         .read_all()
         .await
         .expect("read walk output")
@@ -30831,8 +30862,6 @@ async fn walk_dir_reuses_prefetched_children_without_desynchronizing_batches() {
         .filter(|entry| !entry.metadata.is_empty())
         .map(|entry| (entry.name, entry.metadata))
         .collect();
-    listed.sort_by(|left, right| left.0.cmp(&right.0));
-
     assert_eq!(
         listed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
         expected_objects,
