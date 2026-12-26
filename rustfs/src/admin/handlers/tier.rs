@@ -847,12 +847,21 @@ impl Operation for GetTierDeletionCheckV5Handler {
             return Err(s3_error!(InvalidArgument));
         }
         let tier = resolve_tier_name(req.uri(), &params)?;
-        let report = TierConfigMgr::deletion_check(&app.tier_config().handle(), app.object_store(), &tier).await;
+        let store = app.object_store();
+        let report = TierConfigMgr::deletion_check_with_cleanup(&app.tier_config().handle(), store.clone(), &tier).await;
         if !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &app)) {
             return Err(s3_error!(ServiceUnavailable));
         }
-        let report = report.map_err(|error| tier_admin_custom_error_response(&error))?;
-        tier_diagnostic_response(StatusCode::OK, &report)
+        let (report, proof) = report.map_err(|error| tier_admin_custom_error_response(&error))?;
+        #[derive(serde::Serialize)]
+        struct DeletionCheck<T> {
+            #[serde(flatten)]
+            report: T,
+            #[serde(rename = "cleanupMutation", skip_serializing_if = "Option::is_none")]
+            cleanup: Option<serde_json::Value>,
+        }
+        let cleanup = proof.map(|proof| reads_v5::mutation(store.id, &tier, proof.mutation_id(), proof.phase()));
+        tier_diagnostic_response(StatusCode::OK, &DeletionCheck { report, cleanup })
     }
 }
 

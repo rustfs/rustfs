@@ -45,7 +45,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 pub use super::tier_proof::TierProofStatus;
-use super::tier_proof::{ProofControl, ProofState, TierProofProgress};
+use super::tier_proof::{CleanupTarget, ProofControl, ProofState, TierProofProgress};
 use crate::error::{Error, Result, StorageError, stable_io_error};
 use crate::services::tier::{
     tier_admin::TierCreds,
@@ -2558,11 +2558,14 @@ type TierProofRun = (Option<Arc<TierProofProgress>>, std::result::Result<(), Adm
 fn supervise_tier_reference_proof<'a, S: TierReferenceProofStore>(
     api: Arc<S>,
     intent: &'a TierMutationIntent,
+    config_revision: Option<[u8; 32]>,
     force: bool,
     owner: &'a TierMutationOwnership,
 ) -> futures::future::BoxFuture<'a, TierProofRun> {
     async move {
-        if let Err(error) = ProofControl::new(intent).save(api.clone(), None).await {
+        let mut control = ProofControl::new(intent);
+        control.config_revision = config_revision;
+        if let Err(error) = control.save(api.clone(), None).await {
             return (None, Err(AdminError::msg(&error.to_string())));
         }
         let progress = TierProofProgress::start(intent);
@@ -4034,6 +4037,7 @@ impl TierMutationOwnership {
 struct TierConfigLocks {
     config: rustfs_lock::NamespaceLockGuard,
     ownership: TierMutationOwnership,
+    revision: Option<[u8; 32]>,
 }
 
 async fn acquire_tier_mutation_ownership<S>(api: &S, timeout: Duration) -> Result<TierMutationOwnership>
@@ -4657,11 +4661,11 @@ impl TierConfigMgr {
                 )));
             }
             Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
-            let (candidate, version) = load_matching_tier_config(api.clone(), expected).await?;
+            let initial = load_matching_tier_config(api.clone(), expected).await?;
             drop(initial_config_lock);
             drop(initial_ownership);
 
-            let prepared = Self::prevalidate_candidate_owned(candidate, version, mutation).await?;
+            let prepared = Self::prevalidate_candidate_owned(initial.config, initial.etag, mutation).await?;
 
             let ownership = acquire_tier_mutation_ownership(api.as_ref(), get_lock_acquire_timeout())
                 .await
@@ -4674,8 +4678,8 @@ impl TierConfigMgr {
             }
             Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
             let update = Self::admin_update_lock(handle).await;
-            let (candidate, version) = load_matching_tier_config(api.clone(), expected).await?;
-            if version != prepared.version {
+            let current = load_matching_tier_config(api.clone(), expected).await?;
+            if current.etag != prepared.version {
                 return Err(TierConfigUpdateError::Load(io::Error::other(
                     "tier configuration changed while the remote backend mutation was being validated",
                 )));
@@ -4683,13 +4687,14 @@ impl TierConfigMgr {
             Self::update_candidate_owned(
                 handle,
                 api,
-                candidate,
-                version,
+                current.config,
+                current.etag,
                 TierCandidateMutation::Prevalidated(Box::new(prepared)),
                 update,
                 Some(TierConfigLocks {
                     config: config_lock,
                     ownership,
+                    revision: current.revision,
                 }),
             )
             .await
@@ -5125,9 +5130,9 @@ impl TierConfigMgr {
         tokio::spawn(async move {
             let update_task = async move {
                 match AssertUnwindSafe(async move {
-                    let (mut config_lock, ownership) = match locks {
-                        Some(locks) => (Some(locks.config), Some(locks.ownership)),
-                        None => (None, None),
+                    let (mut config_lock, ownership, config_revision) = match locks {
+                        Some(locks) => (Some(locks.config), Some(locks.ownership), locks.revision),
+                        None => (None, None, None),
                     };
                     let coordinated_config_update = config_lock.is_some();
                     let mut update = Some(update);
@@ -5373,7 +5378,7 @@ impl TierConfigMgr {
                             Err(tier_validation_timeout("Lost tier mutation ownership before reference proof")),
                         ),
                         (Some(intent), Some(owner)) if owner.is_current() && intent.kind != TierMutationIntentKind::Add => {
-                            supervise_tier_reference_proof(api.clone(), intent, mutation_force, owner).await
+                            supervise_tier_reference_proof(api.clone(), intent, config_revision, mutation_force, owner).await
                         }
                         _ => (None, ensure_no_authoritative_tier_object_references(api.clone(), &affected_targets, mutation_force).await),
                     };
@@ -7201,6 +7206,38 @@ impl TierConfigMgr {
         Self::deletion_check_with(handle, api, tier_name, Instant::now() + TIER_DELETION_CHECK_TIMEOUT).await
     }
 
+    /// Attach an optional cleanup proof without extending the diagnostic deadline.
+    /// Only the v5 diagnostic needs a stable mutation identity.
+    pub async fn deletion_check_with_cleanup(
+        handle: &Arc<RwLock<Self>>,
+        api: Arc<ECStore>,
+        tier_name: &str,
+    ) -> std::result::Result<(TierDeletionCheck, Option<TierProofStatus>), AdminError> {
+        let deadline = Instant::now() + TIER_DELETION_CHECK_TIMEOUT;
+        let check = Self::deletion_check_with(handle, api.clone(), tier_name, deadline).await?;
+        if !check
+            .reasons
+            .iter()
+            .any(|reason| reason.kind == TierDeletionReasonKind::CleanupPending)
+        {
+            return Ok((check, None));
+        }
+        let proof = timeout_at(deadline, async {
+            let loaded = load_tier_config_for_recovery(api.clone()).await.ok()?;
+            let target = loaded.cleanup_target(tier_name)?;
+            let status = ProofControl::find_cleanup(api.clone(), target).await?;
+            // A concurrent rewrite, even with identical credentials and destination,
+            // invalidates the hint. Retry performs its own check under a tier lease.
+            load_matching_tier_config(api, Some(target.revision)).await.ok()?;
+            let manager = handle.read().await;
+            (tier_backend_identity(manager.tiers.get(tier_name)?).ok()? == target.backend).then_some(status)
+        })
+        .await
+        .ok()
+        .flatten();
+        Ok((check, proof))
+    }
+
     async fn deletion_check_with<S>(
         handle: &Arc<RwLock<Self>>,
         api: Arc<S>,
@@ -7315,14 +7352,14 @@ impl TierConfigMgr {
             .await
             .map_err(|err| TierConfigUpdateError::Load(io::Error::other(err)))?
             .ok_or(TierConfigUpdateError::StaleRevision)?;
-        let (etag, identity) = record.failed_target(tier_name).ok_or(TierConfigUpdateError::StaleRevision)?;
-        let _lease = Self::acquire_operation_lease_for_backend_identity(&api.tier_config_mgr(), tier_name, identity)
+        let target = record.failed_target(tier_name).ok_or(TierConfigUpdateError::StaleRevision)?;
+        let _lease = Self::acquire_operation_lease_for_backend_identity(&api.tier_config_mgr(), tier_name, target.backend)
             .await
             .map_err(TierConfigUpdateError::Mutation)?;
-        if !tier_config_etag_matches(api.clone(), etag)
+        let loaded = load_tier_config_for_recovery(api.clone())
             .await
-            .map_err(TierConfigUpdateError::Load)?
-        {
+            .map_err(TierConfigUpdateError::Load)?;
+        if loaded.cleanup_target(tier_name) != Some(target) {
             return Err(TierConfigUpdateError::StaleRevision);
         }
         let report = retry_tier_free_version_cleanup(api, tier_name)
@@ -8081,6 +8118,17 @@ struct LoadedTierConfigForRecovery {
     persisted_digest: Option<TierMutationDigest>,
 }
 
+impl LoadedTierConfigForRecovery {
+    fn cleanup_target<'a>(&'a self, tier: &'a str) -> Option<CleanupTarget<'a>> {
+        Some(CleanupTarget {
+            tier,
+            etag: self.etag.as_deref()?,
+            revision: self.revision?,
+            backend: tier_backend_identity(self.config.tiers.get(tier)?).ok()?,
+        })
+    }
+}
+
 // The persisted ETag alone can repeat after deletion and re-creation. Tie
 // conditional admin writes to the same write observed by the list request.
 fn tier_write_revision(etag: &str, time: OffsetDateTime) -> [u8; 32] {
@@ -8095,14 +8143,14 @@ fn tier_write_revision(etag: &str, time: OffsetDateTime) -> [u8; 32] {
 async fn load_matching_tier_config<S: EcstoreObjectIO>(
     api: Arc<S>,
     expected: Option<[u8; 32]>,
-) -> std::result::Result<(TierConfigMgr, Option<String>), TierConfigUpdateError> {
+) -> std::result::Result<LoadedTierConfigForRecovery, TierConfigUpdateError> {
     let loaded = load_tier_config_for_recovery(api)
         .await
         .map_err(TierConfigUpdateError::Load)?;
     if expected.is_some() && loaded.revision != expected {
         return Err(TierConfigUpdateError::StaleRevision);
     }
-    Ok((loaded.config, loaded.etag))
+    Ok(loaded)
 }
 
 fn loaded_tier_config_matches_candidate_digest(
