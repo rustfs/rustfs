@@ -78,7 +78,7 @@ impl JobRequest {
     }
 }
 
-fn validate_key(key: &str) -> Result<()> {
+pub(super) fn validate_key(key: &str) -> Result<()> {
     if key.is_empty() || key.len() > 1024 || key.ends_with('/') || key.contains('\0') {
         return Err(IntegrityError::Invalid("invalid object key"));
     }

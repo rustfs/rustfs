@@ -1,7 +1,13 @@
 // Copyright 2024 RustFS Team
 // Licensed under the Apache License, Version 2.0.
 
-//! Read-only projections of integrity admission, bounded inventory and durable checkpoints.
+//! Integrity admission, bounded inventory and durable job checkpoints.
+
+mod changes;
+
+pub(super) use changes::{
+    CancelIntegrityJobV5Handler, CreateIntegrityJobV5Handler, PauseIntegrityJobV5Handler, ResumeIntegrityJobV5Handler,
+};
 
 use super::integrity::map_error;
 use super::pagination_v5::parse_query;
@@ -27,6 +33,14 @@ pub(super) struct GetIntegrityReadinessV5Handler;
 pub(super) struct GetBucketIntegrityInventoryV5Handler;
 pub(super) struct GetIntegrityJobV5Handler;
 
+fn validate_bucket(bucket: &str) -> S3Result<()> {
+    check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+    if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket) {
+        return Err(s3_error!(NoSuchBucket));
+    }
+    Ok(())
+}
+
 async fn authorize_read(req: &AdminRequest, action: AdminAction, bucket: Option<&str>) -> S3Result<Arc<AppContext>> {
     if req.method() != Method::GET {
         return Err(s3_error!(MethodNotAllowed));
@@ -35,10 +49,7 @@ async fn authorize_read(req: &AdminRequest, action: AdminAction, bucket: Option<
         return Err(s3_error!(InvalidArgument));
     }
     let scope = if let Some(bucket) = bucket {
-        check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
-        if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket) {
-            return Err(s3_error!(NoSuchBucket));
-        }
+        validate_bucket(bucket)?;
         AdminResourceScope::bucket(bucket)
     } else {
         AdminResourceScope::bucket_object("", "")
@@ -117,6 +128,20 @@ fn job_id(raw: &str) -> S3Result<Uuid> {
         .ok_or_else(|| s3_error!(InvalidArgument))
 }
 
+fn job_etag(deployment: Uuid, job: &service::Job) -> S3Result<String> {
+    let revision = serde_json::to_vec(&(
+        "rustfs.admin.v5.integrityJob",
+        deployment,
+        &job.bucket,
+        job.bucket_incarnation,
+        job.id,
+        job.revision,
+    ))
+    .map_err(|_| s3_error!(InternalError))?;
+    let digest = faster_hex::hex_string(&Sha256::digest(revision));
+    Ok(format!("\"{digest}\""))
+}
+
 fn job_view(deployment: Uuid, bucket: &str, id: Uuid, job: &service::Job) -> S3Result<Value> {
     use service::{ItemState, JobMode, JobState};
     if job.bucket != bucket || job.id != id {
@@ -152,21 +177,11 @@ fn job_view(deployment: Uuid, bucket: &str, id: Uuid, job: &service::Job) -> S3R
     } else if unverified {
         progress["lastError"] = json!({"field":"results","reason":"INTEGRITY_ITEM_NOT_VERIFIED"});
     }
-    let revision = serde_json::to_vec(&(
-        "rustfs.admin.v5.integrityJob",
-        deployment,
-        bucket,
-        job.bucket_incarnation,
-        id,
-        job.revision,
-    ))
-    .map_err(|_| s3_error!(InternalError))?;
-    let digest = faster_hex::hex_string(&Sha256::digest(revision));
     Ok(json!({
         "name":format!("buckets/{bucket}/integrityJobs/{id}"),
         "mode":mode,
         "progress":progress,
-        "etag":format!("\"{digest}\""),
+        "etag":job_etag(deployment, job)?,
     }))
 }
 

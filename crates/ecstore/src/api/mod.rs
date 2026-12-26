@@ -671,8 +671,9 @@ pub mod notification {
 
 pub mod integrity {
     pub use crate::services::integrity::{
-        IntegrityError, InventoryItem, InventoryPage, ItemRequest, ItemResult, ItemState, Job, JobMode, JobRequest, JobState,
-        Protection, Readiness, control_job, create_job, get_job, inventory, readiness, resume_job,
+        AuditPlan, IntegrityError, InventoryItem, InventoryPage, ItemRequest, ItemResult, ItemState, Job, JobControl, JobMode,
+        JobRequest, JobState, Protection, Readiness, control_if_current, control_job, create_job, get_job, inventory, plan_audit,
+        readiness, resume_job,
     };
 }
 

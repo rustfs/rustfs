@@ -573,3 +573,121 @@ fn job_request_validation_and_protection_classification_cover_all_negative_branc
     assert_eq!(model::unsupported(&invalid_decl), Some("invalid_protection_declaration"));
     assert_eq!(model::protection(&invalid_decl), Protection::InvalidDeclaration);
 }
+
+#[tokio::test]
+#[serial_test::serial(shard_integrity_rollout)]
+async fn a_selected_audit_never_follows_a_replaced_null_version_or_accepts_a_stale_control() {
+    let (_dirs, store, bucket) = fixture().await;
+    for key in ["source", "source-also"] {
+        store
+            .put_object(&bucket, key, &mut PutObjReader::from_vec(vec![1; 512]), &ObjectOptions::default())
+            .await
+            .expect("write a source object");
+    }
+    let prefix = plan_audit(store.clone(), &bucket, "source", None, Uuid::new_v4())
+        .await
+        .expect("select both versions");
+    assert_eq!(prefix.snapshot().request.items.len(), 2);
+    let id = Uuid::new_v4();
+    let exact = plan_audit(store.clone(), &bucket, "source", Some("null"), id)
+        .await
+        .expect("select one null version");
+    assert_eq!(exact.snapshot().request.items.len(), 1);
+    assert!(exact.snapshot().results[0].source_fingerprint.is_some());
+    let paused = exact.publish(&store).await.expect("publish paused audit");
+    assert_eq!(paused.id, id);
+    let changed = control_job(store.clone(), &bucket, id, false).await.expect("legacy pause");
+    assert!(changed.revision > paused.revision);
+    for action in [JobControl::Pause, JobControl::Cancel, JobControl::Resume] {
+        assert!(matches!(
+            control_if_current(store.clone(), &paused, action).await,
+            Err(IntegrityError::Conflict)
+        ));
+    }
+    let mut wrong_incarnation = changed.clone();
+    wrong_incarnation.bucket_incarnation = Uuid::new_v4();
+    assert!(matches!(
+        control_if_current(store.clone(), &wrong_incarnation, JobControl::Cancel).await,
+        Err(IntegrityError::Conflict)
+    ));
+    assert_eq!(
+        get_job(store.clone(), &bucket, id).await.expect("no stale write").revision,
+        changed.revision
+    );
+    store
+        .put_object(&bucket, "source", &mut PutObjReader::from_vec(vec![2; 512]), &ObjectOptions::default())
+        .await
+        .expect("replace the observed null version");
+    control_if_current(store.clone(), &changed, JobControl::Resume)
+        .await
+        .expect("resume selected audit");
+    let done = finish(store, &bucket, id).await;
+    assert_eq!(done.state, JobState::Complete);
+    assert_eq!(done.results[0].state, ItemState::Stale);
+}
+
+#[tokio::test]
+#[serial_test::serial(shard_integrity_rollout)]
+async fn conditional_pause_acknowledges_an_orphaned_worker_before_returning() {
+    let (_dirs, store, bucket) = fixture().await;
+    let created = create_job(store.clone(), &bucket, request(JobMode::Audit, "A".repeat(43) + "="))
+        .await
+        .expect("create");
+    let (mut interrupted, etag) = load(&store, &bucket, created.id).await.expect("read interrupted job");
+    interrupted.state = JobState::Running;
+    interrupted.revision += 1;
+    save(&store, &interrupted, Some(&etag), None)
+        .await
+        .expect("simulate a lost process");
+    let paused = control_if_current(store.clone(), &interrupted, JobControl::Pause)
+        .await
+        .expect("confirmed pause");
+    assert_eq!(paused.state, JobState::Paused);
+    let cancelled = control_if_current(store.clone(), &paused, JobControl::Cancel)
+        .await
+        .expect("cancel paused job");
+    let latest = get_job(store, &bucket, created.id).await.expect("evidence not deleted");
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(latest.revision, cancelled.revision);
+    assert_eq!(latest.results.len(), 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(shard_integrity_rollout)]
+async fn audit_rejects_a_truncated_selection_instead_of_publishing_the_first_page() {
+    let (_dirs, store, bucket) = fixture().await;
+    let id = Uuid::new_v4();
+    for n in 0..=model::MAX_ITEMS {
+        store
+            .put_object(
+                &bucket,
+                &format!("sample/{n:02}"),
+                &mut PutObjReader::from_vec(vec![0]),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("sample");
+    }
+    assert!(matches!(
+        plan_audit(store.clone(), &bucket, "sample/", None, id).await,
+        Err(IntegrityError::Invalid(_))
+    ));
+    assert!(matches!(get_job(store, &bucket, id).await, Err(IntegrityError::NotFound)));
+}
+
+#[tokio::test]
+#[serial_test::serial(shard_integrity_rollout)]
+async fn simultaneous_controls_of_one_revision_only_commit_once() {
+    let (_dirs, store, bucket) = fixture().await;
+    let created = create_job(store.clone(), &bucket, request(JobMode::Audit, "A".repeat(43) + "="))
+        .await
+        .expect("create");
+    let (left, right) = tokio::join!(
+        control_if_current(store.clone(), &created, JobControl::Pause),
+        control_if_current(store.clone(), &created, JobControl::Cancel)
+    );
+    assert_ne!(left.is_ok(), right.is_ok());
+    let current = get_job(store, &bucket, created.id).await.expect("load committed checkpoint");
+    assert_eq!(current.revision, created.revision + 1);
+    assert_eq!(current.state, left.or(right).expect("one successful control").state);
+}

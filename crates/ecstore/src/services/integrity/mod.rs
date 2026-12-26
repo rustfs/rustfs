@@ -3,13 +3,15 @@
 
 //! Explicit, bounded integrity operations. This service does not participate in ordinary GET or Heal.
 //! Lock order: cluster worker lock, bucket incarnation fence, object commit lock.
-//! Control requests use checkpoint CAS without taking the worker lock; a worker that loses CAS stops.
+//! A control publishes its intent by CAS before waiting for the worker lock. A worker that loses CAS stops.
 
+mod checked;
 mod model;
 mod runner;
 #[cfg(test)]
 mod tests;
 
+pub use checked::{AuditPlan, JobControl, control_if_current, plan_audit};
 pub use model::{
     InventoryItem, InventoryPage, ItemRequest, ItemResult, ItemState, Job, JobMode, JobRequest, JobState, Protection, Readiness,
     readiness,
@@ -216,7 +218,12 @@ async fn save(
 
 /// Pause/cancel acknowledge intent. An in-flight conditional publication is allowed to drain.
 pub async fn control_job(api: Arc<ECStore>, bucket: &str, id: Uuid, cancel: bool) -> Result<Job> {
-    let (mut job, etag) = load(&api, bucket, id).await?;
+    control_current(&api, bucket, id, cancel, None).await
+}
+
+async fn control_current(api: &Arc<ECStore>, bucket: &str, id: Uuid, cancel: bool, expected: Option<&Job>) -> Result<Job> {
+    let (mut job, etag) = load(api, bucket, id).await?;
+    checked::require_checkpoint(&job, expected)?;
     match job.state {
         JobState::Complete | JobState::Cancelled | JobState::CancelRequested => return Ok(job),
         JobState::Paused | JobState::Failed => job.state = if cancel { JobState::Cancelled } else { JobState::Paused },
@@ -229,19 +236,25 @@ pub async fn control_job(api: Arc<ECStore>, bucket: &str, id: Uuid, cancel: bool
         }
     }
     job.revision = job.revision.checked_add(1).ok_or(IntegrityError::Conflict)?;
-    save(&api, &job, Some(&etag), None).await?;
+    save(api, &job, Some(&etag), None).await?;
     Ok(job)
+}
+
+async fn worker_lock(api: &Arc<ECStore>, timeout: Duration) -> Result<rustfs_lock::NamespaceLockGuard> {
+    let lock = api.new_ns_lock(RUSTFS_META_BUCKET, "integrity-jobs/worker.lock").await?;
+    lock.get_write_lock_quiet(timeout).await.map_err(|_| IntegrityError::Busy)
 }
 
 /// Resume is explicit after restart. The distributed lock excludes another worker, including another node.
 pub async fn resume_job(api: Arc<ECStore>, bucket: &str, id: Uuid) -> Result<Job> {
+    resume_current(api, bucket, id, None).await
+}
+
+async fn resume_current(api: Arc<ECStore>, bucket: &str, id: Uuid, expected: Option<&Job>) -> Result<Job> {
     check_bucket(bucket)?;
-    let lock = api.new_ns_lock(RUSTFS_META_BUCKET, "integrity-jobs/worker.lock").await?;
-    let guard = lock
-        .get_write_lock_quiet(Duration::from_secs(1))
-        .await
-        .map_err(|_| IntegrityError::Busy)?;
+    let guard = worker_lock(&api, Duration::from_secs(1)).await?;
     let (mut job, etag) = load(&api, bucket, id).await?;
+    checked::require_checkpoint(&job, expected)?;
     if matches!(job.state, JobState::Complete | JobState::Cancelled) {
         return Ok(job);
     }
