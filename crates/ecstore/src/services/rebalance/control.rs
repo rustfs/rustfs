@@ -330,7 +330,7 @@ fn merge_and_save_rebalance_meta_no_lock<'a, S>(
     opts: ObjectOptions,
     activation_fence: Option<Activation<'a>>,
     expected_id: Option<&'a str>,
-) -> BoxFuture<'a, Result<()>>
+) -> BoxFuture<'a, Result<RebalanceMeta>>
 where
     S: EcstoreObjectIO,
 {
@@ -404,7 +404,7 @@ where
         }
         // With an activation fence, a successful save is the commit point. Lease
         // loss after this point cannot make the durable activation uncommitted.
-        Ok(())
+        Ok(merged)
     })
 }
 
@@ -656,6 +656,7 @@ impl ECStore {
         Box::pin(async move {
             self.save_rebalance_meta_with_merge_for_id(pool, local_snapshot, stage, None)
                 .await
+                .map(drop)
         })
     }
 
@@ -672,6 +673,7 @@ impl ECStore {
         Box::pin(async move {
             self.save_rebalance_meta_with_merge_for_id(pool, local_snapshot, stage, Some(expected_id))
                 .await
+                .map(drop)
         })
     }
 
@@ -713,6 +715,7 @@ impl ECStore {
                 Some(expected_id),
             )
             .await
+            .map(drop)
         })
     }
 
@@ -722,7 +725,7 @@ impl ECStore {
         local_snapshot: &'a RebalanceMeta,
         stage: &'a str,
         expected_id: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<()>>
+    ) -> BoxFuture<'a, Result<RebalanceMeta>>
     where
         S: EcstoreObjectIO + StorageNamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
     {
@@ -742,11 +745,11 @@ impl ECStore {
             };
             opts.add_owned_write_lock(Arc::clone(&guard), crate::disk::RUSTFS_META_BUCKET, REBAL_META_NAME);
 
-            merge_and_save_rebalance_meta_no_lock(pool, local_snapshot, stage, opts, None, expected_id).await?;
+            let merged = merge_and_save_rebalance_meta_no_lock(pool, local_snapshot, stage, opts, None, expected_id).await?;
             if guard.is_lock_lost() {
                 return Err(Error::other("rebalance metadata lock lost during metadata commit"));
             }
-            Ok(())
+            Ok(merged)
         })
     }
 
@@ -806,6 +809,7 @@ impl ECStore {
                 None,
             )
             .await
+            .map(drop)
         })
     }
 
@@ -1799,15 +1803,16 @@ impl ECStore {
     }
 
     pub fn stop_rebalance_for_id<'a>(self: &'a Arc<Self>, expected_id: Option<&'a str>) -> BoxFuture<'a, Result<()>> {
-        self.stop_rebalance_local(expected_id, None)
+        Box::pin(async move { self.stop_rebalance_local(expected_id, None).await.map(drop) })
     }
 
-    /// Commit the exact local stop and pending peer acknowledgements together.
+    /// Return the merged run that committed the local stop and peer receipt.
+    /// The worker can publish another checkpoint as soon as the gates reopen.
     pub fn stop_rebalance_pending_peers<'a>(
         self: &'a Arc<Self>,
         expected_id: &'a str,
         started: OffsetDateTime,
-    ) -> BoxFuture<'a, Result<()>> {
+    ) -> BoxFuture<'a, Result<Option<RebalanceMeta>>> {
         self.stop_rebalance_local(Some(expected_id), Some(started))
     }
 
@@ -1815,7 +1820,7 @@ impl ECStore {
         self: &'a Arc<Self>,
         expected_id: Option<&'a str>,
         propagation_started: Option<OffsetDateTime>,
-    ) -> BoxFuture<'a, Result<()>> {
+    ) -> BoxFuture<'a, Result<Option<RebalanceMeta>>> {
         let span = tracing::info_span!("stop_rebalance_for_id", ?expected_id);
         Box::pin(
             async move {
@@ -1858,23 +1863,27 @@ impl ECStore {
                 if let Some(meta_to_save) = meta_to_save {
                     let pool = clone_first_arc(self.pools.as_slice(), "stop_rebalance: no pools available")?;
                     let save_result = resolve_rebalance_meta_save_result(
-                        self.save_rebalance_meta_for_id_with_merge(
+                        self.save_rebalance_meta_with_merge_for_id(
                             pool,
                             &meta_to_save,
                             "stop_rebalance",
-                            meta_to_save.id.as_str(),
+                            Some(meta_to_save.id.as_str()),
                         )
                         .await,
                         "stop_rebalance",
                     );
-                    if let Err(err) = save_result {
-                        *self.rebalance_meta.write().await = previous_meta;
-                        return Err(err);
-                    }
+                    let committed = match save_result {
+                        Ok(committed) => committed,
+                        Err(err) => {
+                            *self.rebalance_meta.write().await = previous_meta;
+                            return Err(err);
+                        }
+                    };
                     self.ctx.advance_data_movement_operation_epoch();
+                    return Ok(Some(committed));
                 }
 
-                Ok(())
+                Ok(None)
             }
             .instrument(span),
         )
@@ -2588,6 +2597,47 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn rebalance_stop_returns_a_concurrent_terminal_checkpoint_instead_of_local_intent() {
+        let id = Uuid::new_v4().to_string();
+        let mut run = RebalanceMeta {
+            id: id.clone(),
+            pool_stats: vec![RebalanceStats::default(), RebalanceStats::default()],
+            ..Default::default()
+        };
+        run.pool_stats[0].participating = true;
+        run.pool_stats[0].info.status = RebalStatus::Started;
+        let (_dirs, store, peer) =
+            crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(Some(run.clone())).await;
+        let reader = run.activation_gate.read().await;
+        assert!(store.cancel_rebalance_admission_for_id(&id).await.unwrap());
+        let probe = RebalanceStopWaitProbe::install(&id);
+        let mut stopping = store.stop_rebalance_pending_peers(&id, OffsetDateTime::now_utc());
+        tokio::select! {
+            () = probe.wait_until_attempted() => {}
+            _ = &mut stopping => panic!("the stop bypassed the active reader"),
+        }
+
+        // The peer reaches a terminal failure while the local stop drains.
+        // No pending receipt may be invented for a pool that already failed.
+        run.pool_stats[0].info.status = RebalStatus::Failed;
+        run.pool_stats[0].info.end_time = Some(OffsetDateTime::now_utc());
+        run.pool_stats[0].bytes = 73;
+        peer.save_rebalance_meta_for_id_with_merge(peer.pools[0].clone(), &run, "final peer checkpoint", &id)
+            .await
+            .expect("commit the terminal peer checkpoint");
+        drop(reader);
+        let committed = stopping.await.expect("complete the stop").expect("return the committed run");
+        let durable = RebalanceMeta::read_admin_snapshot(&peer).await.unwrap().unwrap();
+        for observed in [committed, durable] {
+            assert_eq!(observed.id, id);
+            assert_eq!(observed.pool_stats[0].bytes, 73);
+            assert_eq!(observed.pool_stats[0].info.status, RebalStatus::Failed);
+            assert!(observed.stop_propagation_snapshot().unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn rebalance_stop_waits_for_durable_peer_and_reload_confirmations() {
         let generation = Uuid::new_v4().to_string();
         let id = generation.as_str();
@@ -2611,8 +2661,18 @@ mod tests {
             }))
             .await;
         assert!(store.cancel_rebalance_admission_for_id(id).await.unwrap());
-        store.stop_rebalance_pending_peers(id, started).await.unwrap();
+        let committed = store
+            .stop_rebalance_pending_peers(id, started)
+            .await
+            .expect("commit the local stop")
+            .expect("return the committed generation");
         let pending = RebalanceMeta::read_admin_snapshot(&store).await.unwrap().unwrap();
+        assert_eq!(committed.id, pending.id);
+        assert_eq!(committed.stopped_at, pending.stopped_at);
+        assert_eq!(
+            committed.stop_propagation_snapshot().unwrap(),
+            pending.stop_propagation_snapshot().unwrap()
+        );
         assert_eq!(pending.pool_stats[0].info.status, RebalStatus::Stopped);
         let receipt = pending.stop_propagation_snapshot().unwrap().unwrap();
         assert_eq!(receipt.stop_attempt_at, Some(started));
@@ -2668,11 +2728,21 @@ mod tests {
         assert_eq!(confirmed.stop_propagation_snapshot().unwrap(), Some(update.clone()));
         assert_eq!(confirmed.stopped_at, pending.stopped_at);
 
-        // The peer still caches an earlier pending receipt. Only the durable
-        // record under the activation fence decides whether rollover is safe.
+        // The peer still caches an earlier pending receipt. A late stop must
+        // return the merged confirmation, not the stale local proposal.
+        let delayed = peer
+            .stop_rebalance_pending_peers(id, OffsetDateTime::now_utc())
+            .await
+            .expect("merge the delayed cancellation")
+            .expect("return the committed confirmation");
+        assert_eq!(delayed.stop_propagation_snapshot().unwrap(), Some(update.clone()));
+        assert!(delayed.has_terminal_topology());
+
+        // Only the durable record under the activation fence decides whether rollover is safe.
         next_noop(&peer);
         let successor = peer.init_rebalance_start(Vec::new()).await.unwrap();
         assert_ne!(successor, id);
+        assert!(store.stop_rebalance_pending_peers(id, started).await.is_err());
         assert!(store.record_rebalance_stop_propagation(id, update).await.is_err());
         assert_eq!(RebalanceMeta::read_admin_snapshot(&peer).await.unwrap().unwrap().id, successor);
     }

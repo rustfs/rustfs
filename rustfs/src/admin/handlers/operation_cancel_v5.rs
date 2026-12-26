@@ -235,15 +235,16 @@ async fn dispatch(
         }
         return Ok(());
     };
-    if should_propagate {
-        // Publish STOPPING with the local stop, before any peer can observe
-        // terminal metadata or an RPC acknowledgement can be lost.
+    let current = if should_propagate {
+        // Use the receipt merged under the write lock. A draining worker can
+        // advance the read fence as soon as the committed stop releases it.
         store
             .stop_rebalance_pending_peers(&id, OffsetDateTime::now_utc())
             .await
-            .map_err(|_| s3_error!(ServiceUnavailable))?;
-    }
-    let current = super::rebalance::start_v5::snapshot(store, true).await?;
+            .map_err(|_| s3_error!(ServiceUnavailable))?
+    } else {
+        super::rebalance::start_v5::snapshot(store, true).await?
+    };
     let Some(mut record) = stop_confirmation(current, &id, resume)? else {
         return Ok(());
     };
@@ -265,8 +266,11 @@ async fn dispatch(
 }
 
 fn stop_confirmation(current: Option<RebalanceMeta>, id: &str, resume: bool) -> S3Result<Option<RebalanceStopPropagationRecord>> {
-    // The second read can observe a replacement. Its receipt is never ours.
+    // A recovery read can observe a replacement. Its receipt is never ours.
     let current = current.filter(|run| run.id == id).ok_or_else(not_found)?;
+    if current.pool_stats.is_empty() {
+        return Err(s3_error!(ServiceUnavailable));
+    }
     if !current.pool_stats.iter().any(|pool| pool.info.status == RebalStatus::Stopped) {
         return Ok(None);
     }
@@ -377,6 +381,8 @@ mod tests {
             id: "successor".to_owned(),
             ..Default::default()
         };
+        let err = stop_confirmation(Some(run.clone()), "successor", false).expect_err("an empty run has no durable stop");
+        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
         let mut pool = crate::admin::storage_api::rebalance::RebalanceStats::default();
         pool.info.status = RebalStatus::Stopped;
         run.pool_stats.push(pool);
