@@ -58,15 +58,19 @@ use rustfs_sse::{
     contains_managed_encryption_metadata, sse_decryption,
 };
 use rustfs_test_utils::TestECStoreEnv;
+use rustfs_trusted_proxies::{ClientInfo, ValidationMode};
 use serde_json::json;
+use std::net::SocketAddr;
 use tokio::io::AsyncReadExt;
 use tower::ServiceExt;
 
 mod ecstore_test_compat;
 use ecstore_test_compat::{
     BUCKET_SSECONFIG, EncryptionResolutionError, EncryptionResolutionErrorKind, ObjectEncryptionResolver, ReadEncryptionMaterial,
-    ReadEncryptionMode, ReadEncryptionRequest, bootstrap_ctx, update_bucket_config,
+    ReadEncryptionMode, ReadEncryptionRequest, bootstrap_ctx, invalidate_data_usage_snapshot_cache, store_data_usage_in_backend,
+    update_bucket_config,
 };
+use rustfs_data_usage::{BucketUsageInfo, DataUsageInfo};
 
 const TEST_KMS_KEY_ID: &str = "swift-kms-test-key";
 
@@ -183,6 +187,18 @@ async fn send_swift_http(
     body_bytes: Vec<u8>,
     creds: Option<Credentials>,
 ) -> (StatusCode, Vec<u8>) {
+    send_swift_http_with_transport(method, uri, headers, body_bytes, creds, None, None).await
+}
+
+async fn send_swift_http_with_transport(
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body_bytes: Vec<u8>,
+    creds: Option<Credentials>,
+    peer_addr: Option<SocketAddr>,
+    client_info: Option<ClientInfo>,
+) -> (StatusCode, Vec<u8>) {
     let fallback = tower::service_fn(|_req: Request<TestHttpBody>| async {
         Ok::<_, std::convert::Infallible>(
             Response::builder()
@@ -198,7 +214,13 @@ async fn send_swift_http(
     }
     let body: TestHttpBody =
         UnsyncBoxBody::new(Full::new(Bytes::from(body_bytes)).map_err(|never: std::convert::Infallible| match never {}));
-    let req = builder.body(body).expect("build Swift HTTP request");
+    let mut req = builder.body(body).expect("build Swift HTTP request");
+    if let Some(peer) = peer_addr {
+        req.extensions_mut().insert(peer);
+    }
+    if let Some(info) = client_info {
+        req.extensions_mut().insert(info);
+    }
     let resp = KEYSTONE_CREDENTIALS
         .scope(creds, async move { service.oneshot(req).await.expect("SwiftService call") })
         .await;
@@ -953,5 +975,300 @@ async fn run_swift_default_bucket_sse_and_pre_unwrap_kms_decrypt_authz() {
         .expect("head live object after rejected SSE-KMS versioned TempURL PUT");
     assert_eq!(live_kms.size, 2, "rejected versioned TempURL PUT must leave the live object intact");
 
+    ghsa_43v2_swift_service_enforces_kms_key_policy_conditions(&env, &iam, &resolver, project_id, &account, &mapper, tempurl_key)
+        .await;
+
     kms_manager.stop().await.expect("stop static KMS");
+}
+
+async fn ghsa_43v2_swift_service_enforces_kms_key_policy_conditions(
+    env: &TestECStoreEnv,
+    iam: &rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>,
+    resolver: &CountingSseObjectEncryptionResolver,
+    project_id: &str,
+    account: &str,
+    mapper: &ContainerMapper,
+    tempurl_key: &str,
+) {
+    iam.create_user(
+        "swift-kms-conditional",
+        &AddOrUpdateUserReq {
+            secret_key: "swift-test-secret-key".to_string(),
+            policy: None,
+            status: AccountStatus::Enabled,
+        },
+    )
+    .await
+    .expect("create conditional KMS user");
+
+    let conditional_policy_bytes = serde_json::to_vec(&json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+                "Resource": [format!("arn:aws:kms:::key/{TEST_KMS_KEY_ID}")]
+            },
+            {
+                "Effect": "Deny",
+                "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+                "Resource": [format!("arn:aws:kms:::key/{TEST_KMS_KEY_ID}")],
+                "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+            },
+            {
+                "Effect": "Deny",
+                "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+                "Resource": [format!("arn:aws:kms:::key/{TEST_KMS_KEY_ID}")],
+                "Condition": {"NotIpAddress": {"aws:SourceIp": "10.24.0.0/16"}}
+            }
+        ]
+    }))
+    .expect("serialize conditional KMS policy");
+    iam.set_policy(
+        "swift-kms-conditional-policy",
+        Policy::parse_config(&conditional_policy_bytes).expect("parse conditional KMS policy"),
+    )
+    .await
+    .expect("store conditional KMS policy");
+    iam.policy_db_set("swift-kms-conditional", UserType::Reg, false, "swift-kms-conditional-policy")
+        .await
+        .expect("bind conditional KMS policy");
+
+    let creds_cond = keystone_credentials(project_id, "swift-kms-conditional");
+    let cond_bucket = mapper.swift_to_s3_bucket("cond-sse-kms", project_id);
+    env.make_bucket(&cond_bucket, false).await;
+    set_bucket_default_sse_kms(&cond_bucket, TEST_KMS_KEY_ID).await;
+
+    let mut usage = DataUsageInfo {
+        last_update: Some(SystemTime::now()),
+        usage_snapshot_complete: true,
+        buckets_count: 1,
+        ..Default::default()
+    };
+    usage.buckets_usage.insert(cond_bucket.clone(), BucketUsageInfo::default());
+    usage.bucket_sizes.insert(cond_bucket.clone(), 0);
+    usage.calculate_totals();
+    store_data_usage_in_backend(usage, env.ecstore.clone())
+        .await
+        .expect("seed data usage snapshot");
+    invalidate_data_usage_snapshot_cache().await;
+
+    let allowed_peer: SocketAddr = "10.24.1.5:51000".parse().expect("allowed peer");
+    let offnet_peer: SocketAddr = "198.51.100.9:51000".parse().expect("off-network peer");
+    let verified_tls_allowed = ClientInfo::from_trusted_proxy(
+        allowed_peer.ip(),
+        None,
+        Some("https".to_string()),
+        "10.0.0.1".parse().expect("trusted proxy"),
+        1,
+        ValidationMode::Lenient,
+        Vec::new(),
+    );
+    let mut verified_tls_offnet = ClientInfo::direct(offnet_peer);
+    verified_tls_offnet.forwarded_proto = Some("https".to_string());
+
+    let obj_uri = format!("/v1/{account}/cond-sse-kms/confidential.txt");
+    let payload = b"ghsa-43v2-conditional-kms-payload".to_vec();
+    let len_str = payload.len().to_string();
+
+    // 1. Plaintext HTTP with spoofed X-Forwarded-Proto: https and X-Forwarded-For: 10.24.1.5
+    //    must be denied by `Bool aws:SecureTransport = false`.
+    let (status, _) = send_swift_http_with_transport(
+        Method::PUT,
+        &obj_uri,
+        &[
+            ("content-length", &len_str),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-for", "10.24.1.5"),
+        ],
+        payload.clone(),
+        Some(creds_cond.clone()),
+        Some(allowed_peer),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "plaintext Swift PUT must not bypass SecureTransport=false Deny"
+    );
+
+    // 2. Verified TLS from off-network peer with spoofed X-Forwarded-For: 10.24.1.5
+    //    must be denied by `NotIpAddress aws:SourceIp`.
+    let (status, _) = send_swift_http_with_transport(
+        Method::PUT,
+        &obj_uri,
+        &[("content-length", &len_str), ("x-forwarded-for", "10.24.1.5")],
+        payload.clone(),
+        Some(creds_cond.clone()),
+        Some(offnet_peer),
+        Some(verified_tls_offnet.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "off-network Swift PUT must not spoof X-Forwarded-For past NotIpAddress Deny"
+    );
+
+    // 3. Verified TLS from allowed CIDR succeeds on PUT and GET.
+    let (status, _) = send_swift_http_with_transport(
+        Method::PUT,
+        &obj_uri,
+        &[("content-length", &len_str)],
+        payload.clone(),
+        Some(creds_cond.clone()),
+        Some(allowed_peer),
+        Some(verified_tls_allowed.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "verified TLS + allowed CIDR Swift PUT must succeed");
+
+    // 4. Plaintext and off-network GETs (signed AND TempURL) fail closed with 403 BEFORE DEK unwrap.
+    let unwraps_before = resolver.managed_unwrap_calls();
+    let (status, _) = send_swift_http_with_transport(
+        Method::GET,
+        &obj_uri,
+        &[("x-forwarded-proto", "https"), ("x-forwarded-for", "10.24.1.5")],
+        Vec::new(),
+        Some(creds_cond.clone()),
+        Some(allowed_peer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "plaintext Swift GET must hit SecureTransport=false Deny");
+
+    let (status, _) = send_swift_http_with_transport(
+        Method::GET,
+        &obj_uri,
+        &[("x-forwarded-for", "10.24.1.5")],
+        Vec::new(),
+        Some(creds_cond.clone()),
+        Some(offnet_peer),
+        Some(verified_tls_offnet.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "off-network Swift GET must hit NotIpAddress Deny");
+
+    let expires = SystemTime::now().duration_since(UNIX_EPOCH).expect("epoch").as_secs() + 300;
+    let tempurl_get_sig = TempURL::new(tempurl_key.to_string())
+        .generate_signature("GET", expires, &obj_uri)
+        .expect("TempURL GET sig");
+    let tempurl_get_uri = format!("{obj_uri}?temp_url_sig={tempurl_get_sig}&temp_url_expires={expires}");
+    let (status, _) = send_swift_http_with_transport(
+        Method::GET,
+        &tempurl_get_uri,
+        &[("x-forwarded-proto", "https"), ("x-forwarded-for", "10.24.1.5")],
+        Vec::new(),
+        None,
+        Some(offnet_peer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "TempURL GET on SSE-KMS object must fail closed with 403");
+    assert_eq!(
+        resolver.managed_unwrap_calls(),
+        unwraps_before,
+        "denied Swift/TempURL GETs must fail strictly before ECStore DEK unwrap"
+    );
+
+    let (status, body) = send_swift_http_with_transport(
+        Method::GET,
+        &obj_uri,
+        &[],
+        Vec::new(),
+        Some(creds_cond.clone()),
+        Some(allowed_peer),
+        Some(verified_tls_allowed.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, payload);
+
+    // 5. Lazy streaming SLO and DLO GETs over SSE-KMS segments retain verified KMS facts
+    //    when response body streams are polled after SwiftService::call returns.
+    let seg_uri = format!("/v1/{account}/cond-sse-kms/segs/01");
+    let seg_bytes = b"kms-streamed-segment".to_vec();
+    let (status, _) = send_swift_http_with_transport(
+        Method::PUT,
+        &seg_uri,
+        &[("content-length", &seg_bytes.len().to_string())],
+        seg_bytes.clone(),
+        Some(creds_cond.clone()),
+        Some(allowed_peer),
+        Some(verified_tls_allowed.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let seg_head = head_object(account, "cond-sse-kms", "segs/01", &creds_cond)
+        .await
+        .expect("HEAD KMS segment");
+    let seg_etag = seg_head.etag.as_deref().unwrap_or_default().trim_matches('"');
+
+    let slo_manifest = serde_json::to_vec(&json!({
+        "segments": [{
+            "path": "/cond-sse-kms/segs/01",
+            "size_bytes": seg_bytes.len(),
+            "etag": seg_etag
+        }]
+    }))
+    .expect("SLO JSON");
+    let slo_put_uri = format!("/v1/{account}/cond-sse-kms/streamed.slo?multipart-manifest=put");
+    let (status, _) = send_swift_http_with_transport(
+        Method::PUT,
+        &slo_put_uri,
+        &[("content-length", &slo_manifest.len().to_string())],
+        slo_manifest,
+        Some(creds_cond.clone()),
+        Some(allowed_peer),
+        Some(verified_tls_allowed.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let slo_get_uri = format!("/v1/{account}/cond-sse-kms/streamed.slo");
+    let (status, slo_out) = send_swift_http_with_transport(
+        Method::GET,
+        &slo_get_uri,
+        &[],
+        Vec::new(),
+        Some(creds_cond.clone()),
+        Some(allowed_peer),
+        Some(verified_tls_allowed.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        slo_out, seg_bytes,
+        "SLO stream must preserve verified KMS request facts across lazy segment reads"
+    );
+
+    let dlo_uri = format!("/v1/{account}/cond-sse-kms/streamed.dlo");
+    let (status, _) = send_swift_http_with_transport(
+        Method::PUT,
+        &dlo_uri,
+        &[("content-length", "0"), ("x-object-manifest", "cond-sse-kms/segs/")],
+        Vec::new(),
+        Some(creds_cond.clone()),
+        Some(allowed_peer),
+        Some(verified_tls_allowed.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, dlo_out) = send_swift_http_with_transport(
+        Method::GET,
+        &dlo_uri,
+        &[],
+        Vec::new(),
+        Some(creds_cond),
+        Some(allowed_peer),
+        Some(verified_tls_allowed),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        dlo_out, seg_bytes,
+        "DLO stream must preserve verified KMS request facts across lazy segment reads"
+    );
 }

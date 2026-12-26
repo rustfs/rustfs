@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 
+use super::Quantifier;
 use super::func::InnerFunc;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -26,19 +27,49 @@ pub type NumberFunc = InnerFunc<NumberFuncValue>;
 pub struct NumberFuncValue(i64);
 
 impl NumberFunc {
+    #[cfg(test)]
     pub fn evaluate(&self, op: impl Fn(&i64, &i64) -> bool, absent: bool, values: &HashMap<String, Vec<String>>) -> bool {
+        self.evaluate_with_quantifier(Quantifier::None, op, absent, false, values)
+    }
+
+    pub(crate) fn evaluate_with_quantifier(
+        &self,
+        quantifier: Quantifier,
+        op: impl Fn(&i64, &i64) -> bool,
+        if_exists: bool,
+        negated: bool,
+        values: &HashMap<String, Vec<String>>,
+    ) -> bool {
         for inner in self.0.iter() {
-            let v = match values.get(inner.key.name().as_str()).and_then(|x| x.first()) {
-                Some(x) => x,
-                None if absent => continue,
-                None => return false,
+            let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
+                let holds = if if_exists {
+                    true
+                } else {
+                    match quantifier {
+                        Quantifier::ForAllValues => true,
+                        Quantifier::ForAnyValue => false,
+                        Quantifier::None => negated,
+                    }
+                };
+                if !holds {
+                    return false;
+                }
+                continue;
             };
 
-            let Ok(rv) = v.parse::<i64>() else {
-                return false;
+            let predicate = |value: &String| value.parse::<i64>().is_ok_and(|rv| op(&rv, &inner.values.0));
+            let holds = match quantifier {
+                Quantifier::ForAllValues => rvalues.iter().all(predicate),
+                Quantifier::ForAnyValue => rvalues.iter().any(predicate),
+                Quantifier::None => {
+                    if negated {
+                        rvalues.iter().all(predicate)
+                    } else {
+                        rvalues.iter().any(predicate)
+                    }
+                }
             };
-
-            if !op(&rv, &inner.values.0) {
+            if !holds {
                 return false;
             }
         }
