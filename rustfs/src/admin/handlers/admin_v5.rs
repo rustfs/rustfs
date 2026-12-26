@@ -10,6 +10,7 @@ use super::{
     account_usage_v5::GetAccountUsageV5Handler,
     artifact_v5::{CreateIamExport, DownloadArtifact, GetArtifact},
     background_heal_v5::GetBackgroundHealV5Handler,
+    bucket_delete_v5::DeleteBucketV5Handler,
     bucket_lifecycle_v5::{GetBucketLifecycleV5Handler, RemoveBucketLifecycleRuleV5Handler, SaveBucketLifecycleRuleV5Handler},
     bucket_notifications_v5::{
         GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
@@ -38,7 +39,9 @@ use super::{
     mfa::BeginMfaChallengeV5Handler,
     module_switch::GetModuleSwitchesV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
+    object_tags_v5::ModifyObjectTagsV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
+    object_zip_download::CreateObjectZipDownloadV5Handler,
     on_demand_migration::{BucketMigrationRead, CancelBucketBackfillV5Handler},
     operation_cancel_v5::{CancelOperationV5Handler, GetKmsRekeyStatusV5Handler},
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
@@ -92,6 +95,21 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetOperationV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/operations", AdminOperation(&ListOperationsV5Handler))?;
+    router.insert(
+        Method::DELETE,
+        "/rustfs/admin/v5/buckets/{bucket}",
+        AdminOperation(&DeleteBucketV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/objects:modifyTags",
+        AdminOperation(&ModifyObjectTagsV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/objectZipDownloads",
+        AdminOperation(&CreateObjectZipDownloadV5Handler),
+    )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/buckets:provision",
@@ -558,6 +576,10 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::CONFLICT && error.code() == &S3ErrorCode::BucketNotEmpty {
+        let body = error_details(status, "FAILED_PRECONDITION", "BUCKET_NOT_EMPTY", "The bucket is not empty.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code() == &S3ErrorCode::BucketAlreadyExists {
         let body = error_details(status, "ALREADY_EXISTS", "BUCKET_ALREADY_EXISTS", "The bucket already exists.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -782,6 +804,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListBucketSummaries",
         "ProvisionBucket",
         "ResumeBucketProvisioning",
+        "DeleteBucket",
         "ListObjectEntries",
         "GetBucketSettings",
         "UpdateBucketSettings",
@@ -805,6 +828,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetTierDeletionCheck",
         "SearchObjectVersions",
         "InspectObject",
+        "ModifyObjectTags",
+        "CreateObjectZipDownload",
         "CheckVectorKeys",
         "QueryVectorsByKey",
     ];

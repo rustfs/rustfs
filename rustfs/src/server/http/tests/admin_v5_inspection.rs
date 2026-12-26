@@ -109,10 +109,27 @@ fn admin_v5_inspection_uses_the_literal_key_and_each_versions_permissions() {
         for field in ["legalHold", "retention"] {
             assert_eq!(owner[field]["state"], "NOT_CONFIGURED");
         }
-        for row in [owner, older] {
-            assert_eq!(row["tags"], json!({"state":"AVAILABLE","canEdit":false}));
-            assert!(row["tags"].get("etag").is_none());
-        }
+        assert_eq!(older["tags"], json!({"state":"AVAILABLE","canEdit":false}));
+        assert_eq!(owner["tags"]["state"], "AVAILABLE");
+        assert_eq!(owner["tags"]["canEdit"], true);
+        let etag = owner["tags"]["etag"].as_str().unwrap();
+        assert_ne!(owner["revision"], etag);
+        let change_tags = |user, body: Value| {
+            let path = "/rustfs/admin/v5/buckets/admin-v5-inspect/objects:modifyTags";
+            answer(edge.clone(), signed_json(path, user, &serde_json::to_vec(&body).unwrap()))
+        };
+        let change = json!({"object":KEY,"etag":etag,"upsert":[{"key":"color","value":"red"}]});
+        v5_json(change_tags(CURRENT, change.clone()).await, StatusCode::FORBIDDEN);
+        let changed = v5_json(change_tags(ROOT, change.clone()).await, StatusCode::OK);
+        assert_eq!(changed["tags"], json!([{"key":"color","value":"red"}]));
+        assert_ne!(changed["etag"], etag);
+        let stale = v5_json(change_tags(ROOT, change).await, StatusCode::CONFLICT);
+        assert_eq!(stale["error"]["details"][0]["reason"], "ETAG_MISMATCH");
+        let after = v5_json(post(ROOT, json!({"object":KEY})).await, StatusCode::OK);
+        assert_eq!(after["tagSet"], changed["tags"]);
+        assert_eq!(after["tags"]["etag"], changed["etag"]);
+        let historical = v5_json(post(HISTORY, json!({"object":KEY,"versionId":first_id})).await, StatusCode::OK);
+        assert_eq!(historical["tagSet"], older["tagSet"]);
     });
 }
 

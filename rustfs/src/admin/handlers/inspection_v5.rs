@@ -297,8 +297,10 @@ impl Operation for InspectObjectV5Handler {
                 let delete = versioned_tagging_action(S3Action::DeleteObjectTaggingAction, version);
                 let editable =
                     section_access(&auth, put).await == "AVAILABLE" || section_access(&auth, delete).await == "AVAILABLE";
-                result["tags"]["canEdit"] = json!(editable);
-                result["tags"]["etag"] = json!(super::object_tags_v5::tag_etag(bucket, key, revision));
+                if editable {
+                    result["tags"]["canEdit"] = json!(true);
+                    result["tags"]["etag"] = json!(super::object_tags_v5::tag_etag(bucket, key, revision));
+                }
             }
             let values: Vec<_> = decode_stored_tags(&info.user_tags)
                 .into_iter()
