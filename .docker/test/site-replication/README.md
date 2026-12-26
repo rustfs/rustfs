@@ -5,9 +5,9 @@
 This directory contains a local three-site RustFS site replication check. It is intended to verify the admin site-replication flow against real containers:
 
 - three independent RustFS sites start successfully
-- the MinIO-compatible `mc admin replicate add` command configures all three sites
+- `rc admin replicate add` registers both endpoints for each deployment and configures all three sites
 - a bucket and object written to site 1 are replicated to site 2 and site 3
-- `mc admin replicate status` can read the resulting site-replication state
+- `rc admin replicate status` can read the resulting site-replication state
 
 The compose file uses named volumes so the test does not require preparing host bind-mount directories.
 Because Docker named volumes usually share the same physical device in local desktop environments, this test compose defaults `RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true`. Keep that setting limited to local test and CI environments.
@@ -19,7 +19,7 @@ Because Docker named volumes usually share the same physical device in local des
 
 ## Ports
 
-Each container listens on 9000 for S3 and 9001 for management. The host publishes management on loopback by default. Set `RUSTFS_MANAGEMENT_HOST_IP` to an explicit private host address if a management client runs on another host. Recreate the containers with `docker compose up -d` after changing the mappings.
+Each container listens on 9000 for S3 and 9001 for management. The test sets `RUSTFS_ADMIN_LEGACY_ON_S3=false` to catch management requests sent to S3. The host publishes management on loopback by default. Set `RUSTFS_MANAGEMENT_HOST_IP` to an explicit private host address if a management client runs on another host. Recreate the containers with `docker compose up -d` after changing the mappings.
 
 Default host endpoints:
 
@@ -34,17 +34,20 @@ Default credentials are `rustfsadmin` / `rustfsadmin`. These are for local testi
 
 ## Run
 
-From the repository root:
+Set `RUSTFS_SITE_REPL_IMAGE` and `RUSTFS_SITE_REPL_RC_IMAGE` to a matching pair of RustFS and `rc` images that support registering separate S3 and management endpoints. The setup image needs `/bin/sh` and `rc alias set --admin-endpoint`. For the optional lifecycle check, the CLI must also support `rc admin replicate add --replicate-ilm-expiry`. Keep both variables exported for all Compose commands, including cleanup.
 
-```bash
-docker compose -f .docker/test/site-replication/docker-compose.yml up
-```
-
-To test a locally built image instead of Docker Hub `rustfs/rustfs:latest`, set `RUSTFS_SITE_REPL_IMAGE`:
+From the repository root, with a matching [CLI](https://github.com/rustfs/cli) checkout in `../cli`, build and select both local images:
 
 ```bash
 docker build -f Dockerfile.source -t rustfs-site-repl-local:latest .
-RUSTFS_SITE_REPL_IMAGE=rustfs-site-repl-local:latest \
+docker build -t rc-site-repl-local:latest ../cli
+export RUSTFS_SITE_REPL_IMAGE=rustfs-site-repl-local:latest
+export RUSTFS_SITE_REPL_RC_IMAGE=rc-site-repl-local:latest
+```
+
+Start the three sites:
+
+```bash
 docker compose -f .docker/test/site-replication/docker-compose.yml up
 ```
 
@@ -61,25 +64,19 @@ The compose stack performs these steps:
 
 1. `site-replication-volume-permission-helper` fixes ownership on all named volumes for the RustFS runtime user.
 2. `rustfs-site1`, `rustfs-site2`, and `rustfs-site3` start as separate RustFS sites.
-3. Each site exposes its S3 API and Console on a unique host port.
-4. Health checks wait for `/health/ready` on each RustFS container.
-5. `site-replication-setup` configures `mc` aliases for all three sites.
-6. The setup container waits until `mc admin info` succeeds for all sites.
-7. It runs:
-
-```bash
-mc admin replicate add site1 site2 site3
-```
-
-8. It creates the test bucket on site 1 and uploads `from-site1.txt`.
-9. It polls site 2 and site 3 until the replicated object is visible.
-10. It prints `mc admin replicate status site1`.
+3. Health checks wait for `/health/ready` on each S3 listener.
+4. The setup container configures each `rc` alias with both internal addresses, for example `http://rustfs-site1:9000` for S3 and `http://rustfs-site1:9001` for management.
+5. It lists buckets over S3 and checks `rc admin replicate info` over the management listener at each site.
+6. `rc admin replicate add site1 site2 site3` registers the addresses by deployment ID and joins the sites. Use the internal service names here so peers can reach each other.
+7. It creates the test bucket on site 1 and uploads `from-site1.txt` over S3.
+8. It polls site 2 and site 3 until the replicated object is visible.
+9. It prints `rc admin replicate status site1` over the management listener.
 
 The setup container exits with status `0` only after the object replication check passes.
 
 ## Object Flow Check
 
-After the compose setup succeeds, run the larger object flow check from the repository root:
+The larger object flow check requires `mc` on the host and a few GiB of free space for Docker volumes. After the Compose setup succeeds, run it from the repository root:
 
 ```bash
 .docker/test/site-replication/run-object-flow-check.sh
@@ -93,7 +90,7 @@ The script creates five local files and uploads them from different sites:
 - 75 MiB from site 1
 - 100 MiB from site 2
 
-For each uploaded object, the script waits for replication to the other two sites, downloads the object from those sites, and verifies both byte size and SHA-256 checksum. It uses a temporary `mc` config directory, so it does not overwrite existing host aliases.
+For each uploaded object, the script waits for replication to the other two sites, downloads the object from those sites, and verifies both byte size and SHA-256 checksum. It also creates and deletes an empty bucket and checks for `NoSuchBucket` at all three sites. It uses a temporary `mc` config directory, so it does not overwrite existing host aliases.
 
 The default bucket is `site-repl-flow-check`. Override it when needed:
 
@@ -145,25 +142,25 @@ Use this only when the test needs lifecycle expiry metadata included in site rep
 
 ## Manual Checks
 
-After the setup container succeeds, you can inspect the sites with `mc` from the host:
+After the setup container succeeds, you can inspect the sites with `rc` from the host:
 
 ```bash
-mc alias set site1 http://127.0.0.1:9000 rustfsadmin rustfsadmin
-mc alias set site2 http://127.0.0.1:9010 rustfsadmin rustfsadmin
-mc alias set site3 http://127.0.0.1:9020 rustfsadmin rustfsadmin
+rc alias set site1 http://127.0.0.1:9000 rustfsadmin rustfsadmin --admin-endpoint http://127.0.0.1:9001
+rc alias set site2 http://127.0.0.1:9010 rustfsadmin rustfsadmin --admin-endpoint http://127.0.0.1:9011
+rc alias set site3 http://127.0.0.1:9020 rustfsadmin rustfsadmin --admin-endpoint http://127.0.0.1:9021
 
-mc admin replicate info site1
-mc admin replicate status site1
-mc stat site2/site-repl-demo/from-site1.txt
-mc stat site3/site-repl-demo/from-site1.txt
+rc admin replicate info site1
+rc admin replicate status site1
+rc stat site2/site-repl-demo/from-site1.txt
+rc stat site3/site-repl-demo/from-site1.txt
 ```
 
 After larger object flow checks, replication should converge without a growing queue:
 
 ```bash
-mc admin replicate status site1
-mc admin replicate status site2
-mc admin replicate status site3
+rc admin replicate status site1
+rc admin replicate status site2
+rc admin replicate status site3
 ```
 
 Useful Docker commands:
