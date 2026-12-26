@@ -1108,6 +1108,7 @@ mod tests {
             assert_eq!(
                 advertised["features"],
                 json!([
+                    "BUCKET_QUOTA_REQUEST_ID",
                     "BUCKET_SETTINGS_CORS_WRITE",
                     "BUCKET_SETTINGS_ENCRYPTION_WRITE",
                     "BUCKET_SETTINGS_POLICY_WRITE",
@@ -1120,6 +1121,7 @@ mod tests {
             capabilities(true, &["GetCluster".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_CORS_WRITE",
                 "BUCKET_SETTINGS_ENCRYPTION_WRITE",
                 "BUCKET_SETTINGS_POLICY_WRITE",
@@ -1132,12 +1134,16 @@ mod tests {
     #[test]
     fn bucket_settings_write_discovery_requires_all_settings_methods() {
         for method in ["GetBucketSettings", "UpdateBucketSettings"] {
-            assert_eq!(capabilities(true, &[method.to_owned()])["features"], json!(["CLUSTER_SECTIONS"]));
+            assert_eq!(
+                capabilities(true, &[method.to_owned()])["features"],
+                json!(["CLUSTER_SECTIONS", "BUCKET_QUOTA_REQUEST_ID"])
+            );
         }
         assert_eq!(
             capabilities(true, &["ClearBucketSetting".to_owned()])["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
                 "BUCKET_SETTINGS_VERSIONING_WRITE"
             ])

@@ -1514,6 +1514,9 @@ mod tests {
         assert_eq!(quota_update_mask(Some("updateMask=limitBytes")).unwrap(), (false, None));
         let query = format!("requestId={id}&updateMask=reservationProtocol%2ClimitBytes");
         assert_eq!(quota_update_mask(Some(&query)).unwrap(), (true, Some(id)));
+        // The gateway signer rejects duplicate keys before the request reaches the handler.
+        let repeated = format!("updateMask=limitBytes&requestId={id}&requestId={id}");
+        assert!(quota_update_mask(Some(&repeated)).is_err());
         for body in [
             r#"{"etag":"q","requestId":null}"#,
             r#"{"etag":"q","requestId":1}"#,

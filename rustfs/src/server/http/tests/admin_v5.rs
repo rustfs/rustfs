@@ -884,10 +884,6 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             ("updateMask=limitBytes%2CreservationProtocol", update.clone()),
             ("updateMask=limitBytes&requestId=b5d62c73-f18d-19b9-8d4e-cc7eb4913ed6", update.clone()),
             ("updateMask=limitBytes&requestId=", update.clone()),
-            (
-                "updateMask=limitBytes&requestId=b5d62c73-f18d-49b9-8d4e-cc7eb4913ed6&requestId=b5d62c73-f18d-49b9-8d4e-cc7eb4913ed6",
-                update.clone(),
-            ),
             (mask, explicit_null),
         ] {
             v5_json(answer(edge.clone(), patch("quota-writer", query, request)).await, StatusCode::BAD_REQUEST);
