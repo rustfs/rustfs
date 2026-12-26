@@ -219,7 +219,10 @@ fn check_replacement_rearm(input: &[u8]) {
 
 fuzz_target!(|input: &[u8]| {
     #[cfg(feature = "core")]
-    check_replacement_rearm(input);
+    {
+        check_replacement_rearm(input);
+        rustfs_fuzz::fuzz_mrf_startup_replay_recovery(input);
+    }
     check_durable_receipts(input, MrfVerifiedRepairDisposition::AuthoritativelyAbsent, None);
     check_durable_receipts(
         input,
