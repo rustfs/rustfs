@@ -1112,12 +1112,12 @@ mod tests {
                 read.action = action;
                 assert_eq!(permission(&read).unwrap(), expected);
             }
-            read.action = if name == background::NAME {
+            read.action = if auth.actions().contains(&"admin:Heal") {
                 resync::AUTH.action
             } else {
                 "admin:Heal"
             };
-            assert!(permission(&read).is_err());
+            assert!(permission(&read).is_err(), "{name} must reject {}", read.action);
             read.action = auth.action;
             read.route_bucket = Some(&bucket);
             assert!(permission(&read).is_err());
