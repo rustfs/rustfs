@@ -47,8 +47,12 @@ fn valid_observation(observed: &str, current: &str, expires: i64, now: i64) -> S
     Ok(())
 }
 
-fn check_observation(req: &AdminRequest, method: &'static str, resource: &str, receipt: &str, tag: &str) -> S3Result<()> {
-    let (observed, expires): (String, i64) = PageScope::new(req, method, &resource)?
+fn observation_scope(req: &AdminRequest, record: &str) -> S3Result<PageScope> {
+    PageScope::new(req, "GetRecoveryRecord", &format!("recoveryRecords/{record}"))
+}
+
+fn check_observation(scope: &PageScope, receipt: &str, tag: &str) -> S3Result<()> {
+    let (observed, expires): (String, i64) = scope
         .decode(Some(receipt))
         .map_err(|_| etag_mismatch())?
         .ok_or_else(etag_mismatch)?;
@@ -56,7 +60,7 @@ fn check_observation(req: &AdminRequest, method: &'static str, resource: &str, r
 }
 
 async fn current_evidence(
-    req: &AdminRequest,
+    scope: &PageScope,
     store: Arc<ECStore>,
     record: &str,
     receipt: &str,
@@ -70,7 +74,7 @@ async fn current_evidence(
     }
     let name = format!("recoveryRecords/{record}");
     let tag = reads_v5::etag(deployment, &name, &current)?;
-    check_observation(req, "GetRecoveryRecord", &name, receipt, &tag)?;
+    check_observation(scope, receipt, &tag)?;
     Ok(current)
 }
 
@@ -83,8 +87,12 @@ impl Operation for ExportRecoveryRecordV5Handler {
         validate_recovery_sha256(record, "invalid recovery record")?;
         let input: Export = read_limited_json_body(&mut req, 16 * 1024).await?;
         let id = request_id(input.request_id.as_deref())?.unwrap_or_else(Uuid::new_v4);
-        let current = current_evidence(&req, store.clone(), record, &input.observation_receipt).await?;
-        export_recovery_record(&mut req, id, record, &input.observation_receipt, async move {
+        let scope = observation_scope(&req, record)?;
+        let receipt = input.observation_receipt.as_str();
+        export_recovery_record(&mut req, id, record, receipt, async move {
+            // A restart changes the fleet observation. Only a fresh export needs
+            // live evidence after the caller and the original receipt are checked.
+            let current = current_evidence(&scope, store.clone(), record, receipt).await?;
             let export = create_recovery_export(store, &current, &actor)
                 .await
                 .map_err(map_recovery_export_error)?;
