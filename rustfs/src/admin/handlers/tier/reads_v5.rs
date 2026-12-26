@@ -29,6 +29,9 @@ async fn authorize(req: &AdminRequest) -> S3Result<Arc<AppContext>> {
     let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
     let (caller, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
     authorize_list_tiers(req, &caller, owner).await?;
+    if !req.body_is_known_empty() {
+        return Err(s3_error!(InvalidArgument));
+    }
     Ok(app)
 }
 
