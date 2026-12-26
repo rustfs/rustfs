@@ -201,7 +201,7 @@ async fn fresh_circular_revalidation_cannot_reuse_a_changed_listing() {
         started_plan: plan,
         requested_plan: plan,
     };
-    let fresh = previous
+    let mut fresh = previous
         .restart_at_counted_child(&info, progress, None)
         .expect("a clean sweep may retain an unchanged listing");
     assert!(fresh.is_circular());
@@ -217,6 +217,13 @@ async fn fresh_circular_revalidation_cannot_reuse_a_changed_listing() {
             .listed_before_mutation("bucket", &fresh.scope, &changed, birth)
             .is_none(),
         "a directory already changed at entry must be listed again by the clean sweep"
+    );
+    fresh.birth = birth;
+    assert!(
+        fresh
+            .listed_before_mutation("bucket", &fresh.scope, &changed, birth)
+            .is_none(),
+        "recording the directory birth during the first turn cannot make an empty circular subtotal resumable after mutation"
     );
 }
 

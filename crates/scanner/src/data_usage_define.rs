@@ -1157,6 +1157,10 @@ pub struct DataUsageCacheInfo {
     pub scan_identity: Option<DataUsageScanIdentity>,
     #[serde(default)]
     pub scan_progress: Option<DataUsageScanProgress>,
+    /// Identifies one sweep across executor handoffs. Used to fence parked
+    /// in-memory work; absence in old checkpoints does not block cold resume.
+    #[serde(default)]
+    pub scan_sweep_id: Option<uuid::Uuid>,
     /// Original per-owner mutation witness for the complete sweep. Absent on
     /// legacy/global coverage plans; renewal never rewrites its start revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1249,6 +1253,7 @@ impl Serialize for DataUsageCacheInfo {
             + usize::from(!self.scan_source_trees.is_empty())
             + usize::from(self.scan_identity.is_some())
             + usize::from(self.scan_progress.is_some())
+            + usize::from(self.scan_sweep_id.is_some())
             + usize::from(self.scan_usage_watch.is_some())
             + usize::from(self.scan_coverage_receipt.is_some())
             + usize::from(self.scan_coverage_measured_at.is_some())
@@ -1302,6 +1307,9 @@ impl Serialize for DataUsageCacheInfo {
         }
         if let Some(progress) = self.scan_progress {
             state.serialize_entry("scan_progress", &progress)?;
+        }
+        if let Some(sweep_id) = self.scan_sweep_id {
+            state.serialize_entry("scan_sweep_id", &sweep_id)?;
         }
         if let Some(watch) = &self.scan_usage_watch {
             state.serialize_entry("scan_usage_watch", watch)?;
@@ -1772,6 +1780,7 @@ impl DataUsageCache {
                 started_plan: checkpoint_plan_digest,
                 requested_plan: checkpoint_plan_digest,
             });
+            self.info.scan_sweep_id = Some(uuid::Uuid::new_v4());
             self.info.scan_mutation_origin = None;
             self.info.scan_resume_after = None;
             self.info.scan_checkpoint = None;

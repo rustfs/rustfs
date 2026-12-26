@@ -88,6 +88,7 @@ pub(super) struct DirectoryScope {
     bucket: Arc<str>,
     source: DataUsageCacheSource,
     identity: DataUsageScanIdentity,
+    sweep_id: Option<uuid::Uuid>,
     progress: DataUsageScanProgress,
     mutation_origin: Option<DataUsageScanPlanDigest>,
     mode: FolderScanMode,
@@ -112,6 +113,7 @@ impl DirectoryScope {
             bucket: Arc::from(info.name.as_str()),
             source: info.source?,
             identity: info.scan_identity.filter(DataUsageScanIdentity::is_valid)?,
+            sweep_id: info.scan_sweep_id,
             progress: info.scan_progress?,
             mutation_origin: info.scan_mutation_origin,
             mode,
@@ -136,7 +138,7 @@ impl DirectoryScope {
         &self.endpoint
     }
     fn matches(&self, other: &Self) -> bool {
-        let same_sweep = self.progress.started_plan == other.progress.started_plan
+        let compatible_plan = self.progress.started_plan == other.progress.started_plan
             || (other.mutation_origin == Some(self.progress.started_plan)
                 && other.progress.started_plan == self.progress.started_plan.unverified_after_mutation());
         self.endpoint == other.endpoint
@@ -146,7 +148,8 @@ impl DirectoryScope {
             && self.identity == other.identity
             && self.mode == other.mode
             && self.prefix_scope == other.prefix_scope
-            && same_sweep
+            && self.sweep_id.is_some_and(|id| !id.is_nil() && Some(id) == other.sweep_id)
+            && compatible_plan
             && self.watch == other.watch
             && (self.progress == other.progress || other.progress.started_plan != other.progress.requested_plan)
             && (other.continuing || self.owner == other.owner)
@@ -505,23 +508,25 @@ impl ScannerDirectory {
         if let Some(scope) = &scope {
             reclaim_retired(scope, Path::new(path)).await;
         }
-        let parked = scope.as_ref().and_then(|current| {
-            let mut slots = PARKED.lock().unwrap_or_else(|p| p.into_inner());
-            let key = Path::new(path);
-            if slots
-                .get(key)
-                .is_some_and(|p| p.scope.disk.ptr_eq(&current.disk) && p.scope.owner > current.owner)
-            {
-                return None;
-            }
-            slots.remove(key)
-        });
+        let parked = scope
+            .as_ref()
+            .and_then(|current| {
+                let mut slots = PARKED.lock().unwrap_or_else(|p| p.into_inner());
+                let key = Path::new(path);
+                if slots
+                    .get(key)
+                    .is_some_and(|p| p.scope.disk.ptr_eq(&current.disk) && p.scope.owner > current.owner)
+                {
+                    return None;
+                }
+                slots.remove(key)
+            })
+            .filter(|entry| scope.as_ref().is_some_and(|current| entry.scope.matches(current)));
         let directory_replaced = parked.as_ref().zip(stamp.as_ref()).is_some_and(|(entry, current)| {
             !entry.stamp.same_instance(current)
                 || (entry.stamp != *current && matches!(entry.scope.mode, FolderScanMode::ErasureCandidate { .. }))
         });
-        let parked =
-            parked.filter(|entry| !directory_replaced && scope.as_ref().is_some_and(|current| entry.scope.matches(current)));
+        let parked = parked.filter(|_| !directory_replaced);
         let mut resumed = parked.is_some();
         let mut previous = saved
             .as_ref()

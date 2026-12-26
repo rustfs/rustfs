@@ -617,6 +617,7 @@ fn force_compact_limit_for_sweep(interrupted: bool) -> usize {
 }
 
 fn clear_sweep_position(info: &mut DataUsageCacheInfo) {
+    info.scan_sweep_id = None;
     info.scan_mutation_origin = None;
     info.scan_resume_after = None;
     info.scan_checkpoint = None;
@@ -3691,6 +3692,9 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
     // its persistent UUID, fencing replacements and clone-like device/inode IDs.
     if cache.info.scan_progress.is_some() && cache.info.scan_identity.is_some() {
         use crate::storage_api::owner::EcstoreDiskAPI;
+        if cache.info.scan_sweep_id.is_none_or(|id| id.is_nil()) {
+            cache.info.scan_sweep_id = Some(uuid::Uuid::new_v4());
+        }
         let endpoint = local_disk.endpoint().to_string();
         let source = match wait_for_scanner_io(&ctx, directory_cursor::physical_source(&local_disk, &cache.info)).await {
             Ok(source) => source?,

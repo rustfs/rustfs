@@ -119,6 +119,136 @@ async fn completing_a_sweep_retires_its_parked_work_on_the_previous_replica() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial]
+async fn parked_directory_cannot_cross_a_sweep_completed_in_another_process() {
+    const CHILD_ROOT: &str = "RUSTFS_TEST_PARKED_SWEEP_CHILD_ROOT";
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    let walk = async {
+        if let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) {
+            let first = tokio::fs::read(root.join("first.cache"))
+                .await
+                .expect("read first sweep checkpoint");
+            let cache = DataUsageCache::unmarshal(&first).expect("decode first sweep checkpoint");
+            let plan = cache.info.scan_progress.expect("first sweep plan").started_plan;
+            let a = root.join("a");
+            let b = root.join("b");
+            let finished = scan_one_replica_round(&b, Some(&a), cache, Default::default()).await;
+            assert!(finished.finished, "the second process must complete the first sweep");
+            let mut next = finished.outcome;
+            let identity = next.info.scan_identity.expect("bucket identity");
+            let source = next.info.source.expect("logical source");
+            // A different reuse plan requires a new walk without changing the traversal plan.
+            next.prepare_bucket_checkpoint_with_coverage(
+                "bucket",
+                2,
+                next.info.leader_epoch,
+                source,
+                crate::DataUsageScanPlanDigest([99; 32]),
+                plan,
+                identity,
+            );
+            assert!(!next.has_scan_position(), "the old sweep's positions were retired");
+            let second = scan_one_replica_round(&b, Some(&a), next, config).await;
+            assert!(!second.finished && second.outcome.has_scan_position());
+            tokio::fs::write(
+                root.join("second.cache"),
+                second.outcome.marshal_msg().expect("encode second sweep checkpoint"),
+            )
+            .await
+            .expect("pass the second sweep checkpoint to the first process");
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("fixture directory");
+        let root = temp.path();
+        let a = root.join("a");
+        let b = root.join("b");
+        let initial = seed_flat_bucket(&a, 40).await;
+        seed_flat_bucket(&b, 40).await;
+        let bucket = a.join("bucket");
+        if !directory_fixture_has_birth(&bucket) {
+            return;
+        }
+        set_directory_fixture_time(&bucket, 0);
+        let disk = open_fixture_disk(&a).await;
+        let peer = open_fixture_disk(&b).await;
+        let disks = vec![disk.clone(), peer];
+        let parent = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, config);
+        let Err(ScannerError::PartialCache(first)) = scan_data_folder(
+            budget.token(),
+            budget,
+            disks.clone(),
+            disk.clone(),
+            initial,
+            None,
+            HealScanMode::Normal,
+            SCANNER_SLEEPER.clone(),
+        )
+        .await
+        else {
+            panic!("the first process must park a partial sweep");
+        };
+        let bucket_path = bucket.to_str().expect("fixture path");
+        assert!(super::super::directory_cursor::is_parked(bucket_path));
+        tokio::fs::write(root.join("first.cache"), first.marshal_msg().expect("encode first sweep checkpoint"))
+            .await
+            .expect("pass the first sweep checkpoint to the second process");
+
+        let name = format!(
+            "{}::parked_directory_cannot_cross_a_sweep_completed_in_another_process",
+            module_path!().split_once("::").expect("crate-qualified module").1,
+        );
+        let mut child = tokio::process::Command::new(std::env::current_exe().expect("current libtest binary"));
+        child.arg("--exact").arg(name).env(CHILD_ROOT, root).kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(30), child.output())
+            .await
+            .expect("bounded child process")
+            .expect("launch second scanner process");
+        assert!(
+            output.status.success(),
+            "second scanner process: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            super::super::directory_cursor::is_parked(bucket_path),
+            "another process cannot retire this slot"
+        );
+
+        let bytes = tokio::fs::read(root.join("second.cache"))
+            .await
+            .expect("read second sweep checkpoint");
+        let second = DataUsageCache::unmarshal(&bytes).expect("decode second sweep checkpoint");
+        super::checkpoint_fixture::write_checkpoint_object(&a, "object-new", &[(Some(Uuid::from_u128(100)), 9)]).await;
+        set_directory_fixture_time(&bucket, 1);
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
+        let observed = match scan_data_folder(
+            budget.token(),
+            budget,
+            disks,
+            disk,
+            second,
+            None,
+            HealScanMode::Normal,
+            SCANNER_SLEEPER.clone(),
+        )
+        .await
+        {
+            Ok(cache) => cache,
+            Err(ScannerError::PartialCache(cache)) => *cache,
+            Err(error) => panic!("the second sweep must return an observation: {error}"),
+        };
+        let usage = observed.checked_flatten("bucket").expect("second sweep usage");
+        assert_eq!((usage.objects, usage.size), (41, 49), "the second sweep must read the new child");
+    };
+    super::super::TEST_FORCE_COMPACTION_WIDTH.scope(16, walk).await;
+}
+
 #[tokio::test(start_paused = true)]
 #[serial]
 async fn wide_directory_runtime_budget_reaches_eof() {
@@ -1994,6 +2124,8 @@ async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpo
     });
     mixed_cache.info.scan_usage_watch = Some(watch_1.clone());
     mixed_cache.info.scan_directory_work = vec![cp_1b.clone()];
+    let mixed_cache = DataUsageCache::unmarshal(&mixed_cache.marshal_msg().expect("encode handoff cache"))
+        .expect("decode handoff cache with its sweep identity");
     let scope_2 = DirectoryScope::new(&disk, &mixed_cache, FolderScanMode::Namespace, None).expect("scope 2");
     let parent_2 = CancellationToken::new();
     let budget_2 = ScannerCycleBudget::new_with_progress_tracking(&parent_2, ScannerCycleBudgetConfig::default());
