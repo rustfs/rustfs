@@ -243,18 +243,8 @@ async fn dispatch(
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
     }
-    let current = RebalanceMeta::read_admin_snapshot(store)
-        .await
-        .map_err(|_| s3_error!(ServiceUnavailable))?
-        .filter(|run| run.id == id)
-        .ok_or_else(not_found)?;
-    if !current.pool_stats.iter().any(|pool| pool.info.status == RebalStatus::Stopped) {
-        return Ok(());
-    }
-    let previous = current
-        .stop_propagation_snapshot()
-        .map_err(|_| s3_error!(ServiceUnavailable))?;
-    let Some(mut record) = pending_propagation(previous, resume) else {
+    let current = super::rebalance::start_v5::snapshot(store, true).await?;
+    let Some(mut record) = stop_confirmation(current, &id, resume)? else {
         return Ok(());
     };
     if needs_peer_stop(&record) {
@@ -272,6 +262,18 @@ async fn dispatch(
         .record_rebalance_stop_propagation(&id, record)
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))
+}
+
+fn stop_confirmation(current: Option<RebalanceMeta>, id: &str, resume: bool) -> S3Result<Option<RebalanceStopPropagationRecord>> {
+    // The second read can observe a replacement. Its receipt is never ours.
+    let current = current.filter(|run| run.id == id).ok_or_else(not_found)?;
+    if !current.pool_stats.iter().any(|pool| pool.info.status == RebalStatus::Stopped) {
+        return Ok(None);
+    }
+    let previous = current
+        .stop_propagation_snapshot()
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    Ok(pending_propagation(previous, resume))
 }
 
 fn needs_peer_stop(record: &RebalanceStopPropagationRecord) -> bool {
@@ -368,6 +370,21 @@ impl Operation for CancelOperationV5Handler {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn rebalance_stop_confirmation_rejects_a_successor_before_peer_dispatch() {
+        let mut run = RebalanceMeta {
+            id: "successor".to_owned(),
+            ..Default::default()
+        };
+        let mut pool = crate::admin::storage_api::rebalance::RebalanceStats::default();
+        pool.info.status = RebalStatus::Stopped;
+        run.pool_stats.push(pool);
+        for observed in [Some(run), None] {
+            let err = stop_confirmation(observed, "original", true).expect_err("another generation is not a retry");
+            assert_eq!(err.code(), &S3ErrorCode::NoSuchKey);
+        }
+    }
 
     #[test]
     fn rebalance_recovery_only_retries_unconfirmed_stop_phases() {

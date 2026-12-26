@@ -109,14 +109,21 @@ fn render(id: Uuid, mut view: Value, current: bool) -> S3Result<Value> {
     Ok(result)
 }
 
-async fn snapshot(store: &ECStore, after_start: bool) -> S3Result<Option<RebalanceMeta>> {
+pub(in crate::admin::handlers) async fn snapshot(store: &ECStore, after_control: bool) -> S3Result<Option<RebalanceMeta>> {
+    bounded_snapshot(after_control, || RebalanceMeta::read_admin_snapshot(store)).await
+}
+
+async fn bounded_snapshot<F>(after_control: bool, mut read: impl FnMut() -> F) -> S3Result<Option<RebalanceMeta>>
+where
+    F: std::future::Future<Output = Result<Option<RebalanceMeta>, StorageError>>,
+{
     timeout(READ_TIMEOUT, async {
-        match RebalanceMeta::read_admin_snapshot(store).await {
-            // A concurrent activation can advance the status fence during the read.
-            // Retry only that read within its original budget, never the mutation.
-            Err(StorageError::SlowDown) if after_start => {
+        match read().await {
+            // Activation and worker shutdown can advance the status fence
+            // during the read. Retry just that read within the original budget.
+            Err(StorageError::SlowDown) if after_control => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                RebalanceMeta::read_admin_snapshot(store).await
+                read().await
             }
             result => result,
         }

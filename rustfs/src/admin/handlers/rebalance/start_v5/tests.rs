@@ -6,6 +6,62 @@ use crate::admin::storage_api::rebalance::{RebalStatus, RebalanceStats};
 use proptest::prelude::*;
 use serde_json::json;
 
+#[tokio::test(start_paused = true)]
+async fn rebalance_confirmation_rechecks_only_a_transiently_busy_read() {
+    let mut reads = 0;
+    let result = bounded_snapshot(true, || {
+        reads += 1;
+        std::future::ready(if reads == 1 {
+            Err(StorageError::SlowDown)
+        } else {
+            Ok(Some(RebalanceMeta::default()))
+        })
+    })
+    .await
+    .unwrap();
+    assert!(result.is_some());
+    assert_eq!(reads, 2);
+
+    for (after_control, busy, expected) in [(true, true, 2), (true, false, 1), (false, true, 1)] {
+        let mut reads = 0;
+        let error = bounded_snapshot(after_control, || {
+            reads += 1;
+            std::future::ready(Err(if busy {
+                StorageError::SlowDown
+            } else {
+                StorageError::CorruptedFormat
+            }))
+        })
+        .await
+        .expect_err("unconfirmed snapshots are unavailable");
+        assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+        assert_eq!(reads, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebalance_confirmation_spends_one_deadline_across_both_reads() {
+    let start = tokio::time::Instant::now();
+    let mut reads = 0;
+    let error = bounded_snapshot(true, || {
+        reads += 1;
+        let first = reads == 1;
+        async move {
+            if first {
+                tokio::time::sleep(READ_TIMEOUT / 2).await;
+                return Err(StorageError::SlowDown);
+            }
+            tokio::time::sleep(READ_TIMEOUT / 2).await;
+            Ok(None)
+        }
+    })
+    .await
+    .expect_err("a second read gets only the remaining budget");
+    assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+    assert_eq!(reads, 2);
+    assert!((READ_TIMEOUT..READ_TIMEOUT + Duration::from_millis(50)).contains(&start.elapsed()));
+}
+
 #[test]
 fn concurrent_start_keeps_a_confirmed_conflict_unless_the_same_run_is_visible() {
     let rejected = || Err(s3_error!(OperationAborted));
