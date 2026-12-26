@@ -77,6 +77,12 @@ use time::format_description::well_known::Rfc3339;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+mod changes_v5;
+
+pub(super) use changes_v5::{
+    ResetBucketMigrationV5Handler, StartBucketBackfillV5Handler, UpdateBucketMigrationV5Handler, get, list_ids, visible,
+};
+
 const LOG_COMPONENT_ADMIN: &str = "admin";
 const LOG_SUBSYSTEM_ON_DEMAND_MIGRATION: &str = "bucket_on_demand_migration";
 const EVENT_ADMIN_ON_DEMAND_MIGRATION_CONFIG: &str = "admin_bucket_on_demand_migration_config";
@@ -1130,15 +1136,7 @@ impl Operation for BucketMigrationRead {
             })
             .transpose()?;
         let config_ref = config.as_ref().map(|(config, updated_at)| (config, *updated_at));
-        let configuration = || -> S3Result<_> {
-            Ok(json!({
-                "name": format!("buckets/{bucket}/migration"),
-                "bucketIncarnationId": row.bucket_incarnation_id,
-                "configured": config_ref.is_some(),
-                "config": config_ref.map(|(config, _)| public_migration_config(config)).transpose()?,
-                "updatedAt": config_ref.map(|(_, updated_at)| format_updated_at(updated_at)).transpose()?,
-            }))
-        };
+        let configuration = || changes_v5::current_configuration(row, config_ref.map(|(config, _)| config));
         if matches!(self, Self::Config) {
             return owned_json_response(StatusCode::OK, &configuration()?);
         }
@@ -1152,6 +1150,7 @@ impl Operation for BucketMigrationRead {
         } else {
             None
         };
+        let status_etag = changes_v5::status_etag(row, backfill.as_ref(), module_enabled());
         let backfill = backfill.as_ref().map(public_migration_backfill).transpose()?;
         if matches!(self, Self::Backfill) {
             let job = backfill.ok_or_else(|| s3_error!(NoSuchResource, "no backfill for the current migration configuration"))?;
@@ -1168,6 +1167,7 @@ impl Operation for BucketMigrationRead {
         let status = bucket_status(config_ref, runtime, module_enabled())?;
         let mut response = json!({
             "name": format!("buckets/{bucket}/migrationStatus"),
+            "etag":status_etag,
             "bucketIncarnationId": row.bucket_incarnation_id,
             "configured": status.configured,
             "enabled": status.enabled,
@@ -1388,7 +1388,7 @@ mod tests {
         assert_eq!(config_endpoint_host(&config).as_deref(), Some("bucket.s3.example"));
     }
 
-    fn fixture_job() -> BackfillCheckpoint {
+    pub(super) fn fixture_job() -> BackfillCheckpoint {
         let value: serde_json::Value = serde_json::from_str(BACKFILL_JOB_FIXTURE.trim()).expect("fixture parses");
         BackfillCheckpoint::from_json(value["job"].to_string().as_bytes()).expect("fixture job decodes")
     }
@@ -1614,7 +1614,22 @@ mod tests {
         };
         let router = bucket_router();
         let params = router.at("/photos").expect("route matches").params;
-        let handlers: [(&dyn Operation, Method, &'static str); 4] = [
+        let handlers: [(&dyn Operation, Method, &'static str); 7] = [
+            (
+                &UpdateBucketMigrationV5Handler,
+                Method::PATCH,
+                "/rustfs/admin/v5/buckets/photos/migration?updateMask=enabled",
+            ),
+            (
+                &ResetBucketMigrationV5Handler,
+                Method::POST,
+                "/rustfs/admin/v5/buckets/photos/migration:reset",
+            ),
+            (
+                &StartBucketBackfillV5Handler,
+                Method::POST,
+                "/rustfs/admin/v5/buckets/photos/backfill:start",
+            ),
             (
                 &SetBucketOnDemandMigrationHandler {},
                 Method::PUT,

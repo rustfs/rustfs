@@ -1645,6 +1645,7 @@ impl BucketMetadata {
             BUCKET_QUOTA_CONFIG_FILE => self.quota_config_updated_at,
             BUCKET_TAGGING_CONFIG => self.tagging_config_updated_at,
             BUCKET_ENGINE_CONFIG => self.engine_config_updated_at,
+            BUCKET_ON_DEMAND_MIGRATION_CONFIG => self.on_demand_migration_config_updated_at,
             _ => return self.update_config_at(config_file, data, updated),
         };
         if updated <= previous_revision {
@@ -3323,6 +3324,22 @@ mod test {
     }
 
     const ODM_JSON: &[u8] = br#"{"version":1,"enabled":true,"source":{"provider":"minio","endpoint":"https://legacy.example.com:9000","region":"auto","bucket":"legacy-bucket","credentials":{"access_key":"AK","secret_key":"SK"}}}"#;
+
+    #[test]
+    fn migration_revision_advances_on_same_value_clear_and_local_clock_rollback() {
+        let mut metadata = BucketMetadata::new("migration-clock");
+        let mut previous = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        metadata.on_demand_migration_config_updated_at = previous;
+        for data in [ODM_JSON, ODM_JSON, &[], &[], ODM_JSON] {
+            let revision = metadata
+                .update_config(BUCKET_ON_DEMAND_MIGRATION_CONFIG, data.to_vec())
+                .expect("write next migration revision");
+            assert!(revision > previous);
+            let decoded = BucketMetadata::unmarshal(&metadata.marshal_msg().expect("encode")).expect("reopen");
+            assert_eq!(decoded.on_demand_migration_config_updated_at, revision);
+            previous = revision;
+        }
+    }
 
     /// The metadata codec preserves application-owned bytes and timestamps.
     #[test]

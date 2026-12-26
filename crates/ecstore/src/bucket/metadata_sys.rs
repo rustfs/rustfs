@@ -2959,6 +2959,61 @@ impl BucketSettingsSnapshot {
         .await
     }
 
+    /// Commit a locally reserved migration revision. The caller holds the backfill
+    /// lease before taking the bucket lifecycle and metadata transaction locks.
+    ///
+    /// # Errors
+    /// Reject a changed bucket, configuration, source constraints or lost request
+    /// lock. An empty configuration clears the source, preserving its revision.
+    pub async fn replace_migration_config(
+        &self,
+        data: Vec<u8>,
+        revision: OffsetDateTime,
+        attempt: Option<&crate::object_api::WriteCommitGuard>,
+    ) -> Result<()> {
+        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let (_topology, sys, guard) = self.lock_for_replace(expected).await?;
+        let metadata_sys = sys.read().await.clone();
+        let bucket = &self.bucket;
+        let mut current = BucketMetadataSys::load_bucket_metadata_for_update(metadata_sys.object_store(), bucket, true)
+            .boxed()
+            .await?;
+        guard.ensure_valid(bucket)?;
+        if !current.bucket_incarnation_sidecar
+            || current.bucket_incarnation_id != guard.incarnation_id
+            || revision <= current.on_demand_migration_config_updated_at
+            || current.on_demand_migration_config_updated_at != expected.on_demand_migration_config_updated_at
+            || current.on_demand_migration_config_json != expected.on_demand_migration_config_json
+            || current.bucket_targets_config_json != expected.bucket_targets_config_json
+            || current.bucket_targets_config_updated_at != expected.bucket_targets_config_updated_at
+            || !Self::same_authorization_inputs(&current, expected)
+            || attempt.is_some_and(crate::object_api::WriteCommitGuard::is_lock_lost)
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        // The durable request claim reserves this exact local timestamp so a
+        // lost reply can be reconciled without reapplying the configuration.
+        current.update_config_at(super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG, data, revision)?;
+        let mut options = ObjectOptions {
+            max_parity: true,
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        options.add_namespace_lock_guard(&guard.lifecycle_guard);
+        options.add_namespace_lock_guard(&guard.transaction_guard);
+        if let Some(signal) = attempt.and_then(crate::object_api::WriteCommitGuard::lock_lost_signal) {
+            options.add_namespace_lock_lost_signal(signal);
+        }
+        metadata_sys.revoke_pending_bucket_creation(bucket).await;
+        current
+            .save_with_store_options(metadata_sys.object_store(), &options)
+            .boxed()
+            .await?;
+        guard.ensure_valid(bucket)?;
+        metadata_sys.set(bucket.to_owned(), Arc::new(current)).await;
+        Ok(())
+    }
+
     /// Replace or clear CORS only while the authorized settings snapshot is current.
     ///
     /// # Errors
@@ -10703,6 +10758,59 @@ mod tests {
             .expect("the blocked write should proceed once the lock is released")
             .expect("blocked writer should join");
         updated.expect("the write should succeed after acquiring the lock");
+    }
+
+    #[tokio::test]
+    async fn conditional_migration_commit_preserves_legacy_changes_and_rejects_competing_writers() {
+        use crate::bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
+        use crate::storage_api_contracts::bucket::BucketOperations as _;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let bucket = "migration-conditional";
+        init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        store
+            .make_bucket(bucket, &Default::default())
+            .await
+            .expect("create migration bucket");
+        let snapshot = || BucketSettingsSnapshot::read(store.clone(), bucket);
+        let initial = snapshot().await.expect("absent state");
+        let stamp = OffsetDateTime::now_utc();
+        let (a, b) = tokio::join!(
+            initial.replace_migration_config(ODM_JSON.to_vec(), stamp, None),
+            initial.replace_migration_config(ODM_JSON.to_vec(), stamp, None),
+        );
+        assert!(matches!(
+            (a, b),
+            (Ok(()), Err(Error::PreconditionFailed)) | (Err(Error::PreconditionFailed), Ok(()))
+        ));
+        let configured = snapshot().await.expect("read committed migration");
+        assert_eq!(configured.metadata().expect("row").on_demand_migration_config(), Some((ODM_JSON, stamp)));
+        for data in [ODM_JSON, &[], ODM_JSON] {
+            update_in(&store.ctx, bucket, BUCKET_ON_DEMAND_MIGRATION_CONFIG, data.to_vec())
+                .await
+                .expect("legacy change");
+        }
+        assert!(matches!(
+            configured
+                .replace_migration_config(Vec::new(), OffsetDateTime::now_utc(), None)
+                .await,
+            Err(Error::PreconditionFailed)
+        ));
+        let latest = snapshot().await.expect("read legacy winner");
+        assert_eq!(latest.metadata().expect("row").on_demand_migration_config_json, ODM_JSON);
+        let reset = OffsetDateTime::now_utc() + time::Duration::seconds(1);
+        latest
+            .replace_migration_config(Vec::new(), reset, None)
+            .await
+            .expect("clear current migration");
+        let cleared = snapshot().await.expect("read reset");
+        let row = cleared.metadata().expect("bucket preserved");
+        assert_eq!(row.on_demand_migration_config(), None);
+        assert_eq!(row.on_demand_migration_config_updated_at, reset);
+        assert!(matches!(
+            initial.replace_migration_config(ODM_JSON.to_vec(), reset, None).await,
+            Err(Error::PreconditionFailed)
+        ));
     }
 
     #[tokio::test]
