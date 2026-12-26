@@ -1615,6 +1615,7 @@ pub(crate) async fn replace_quota_if_current(
     bucket: &str,
     current: &super::quota::checker::BucketQuotaSnapshot,
     quota: &BucketQuota,
+    receipt: Option<(Uuid, &crate::object_api::WriteCommitGuard)>,
 ) -> Result<OffsetDateTime> {
     let sys = require_bucket_metadata_sys_in(&store.ctx)?;
     if !sys
@@ -1656,11 +1657,56 @@ pub(crate) async fn replace_quota_if_current(
         if let Some(proof) = &proof {
             validate_quota_fleet_proof(bucket, proof)?;
         }
-        Ok((serde_json::to_vec(quota).map_err(Error::other)?, ()))
+        let bytes = match receipt {
+            Some((marker, attempt)) => {
+                if marker.is_nil() || attempt.is_lock_lost() {
+                    return Err(Error::PreconditionFailed);
+                }
+                serde_json::to_vec(&MarkedQuota {
+                    quota,
+                    rustfs_quota_commit: marker,
+                })
+            }
+            None => serde_json::to_vec(quota),
+        };
+        Ok((bytes.map_err(Error::other)?, ()))
     })
     .boxed()
     .await?;
     Ok(updated)
+}
+
+// Readers decode the ordinary quota fields. Only a recovering writer needs
+// the random marker, which carries no request, principal or credential data.
+#[derive(serde::Serialize)]
+struct MarkedQuota<'a> {
+    #[serde(flatten)]
+    quota: &'a BucketQuota,
+    rustfs_quota_commit: Uuid,
+}
+
+#[derive(serde::Deserialize)]
+struct QuotaMarker {
+    rustfs_quota_commit: Option<Uuid>,
+}
+
+pub(crate) async fn quota_matches_receipt(
+    store: &Arc<ECStore>,
+    bucket: &str,
+    snapshot: &super::quota::checker::BucketQuotaSnapshot,
+    marker: Uuid,
+) -> Result<bool> {
+    let BucketMetadataAuthority::Authoritative(metadata) = read_scoped_authority(store, bucket, "bucket_quota_read").await?
+    else {
+        return Ok(false);
+    };
+    Ok(!marker.is_nil()
+        && metadata.bucket_incarnation_sidecar
+        && metadata.bucket_incarnation_id == snapshot.bucket_incarnation
+        && metadata.quota_config_updated_at == snapshot.quota_revision
+        && metadata.quota_config.as_ref() == Some(&snapshot.config)
+        && serde_json::from_slice::<QuotaMarker>(&metadata.quota_config_json)
+            .is_ok_and(|record| record.rustfs_quota_commit == Some(marker)))
 }
 
 pub fn update_bucket_targets_under_transaction_lock<'a>(
@@ -6828,7 +6874,35 @@ mod tests {
         assert!(current.metadata().unwrap().policy_config_json.is_empty());
     }
 
+    #[test]
+    fn quota_receipt_keeps_legacy_quota_and_reservation_wire_values() {
+        for quota in [
+            BucketQuota::new(None),
+            BucketQuota::new(Some(42)),
+            BucketQuota::new_sharded(u64::MAX),
+        ] {
+            let marker = Uuid::new_v4();
+            let bytes = serde_json::to_vec(&MarkedQuota {
+                quota: &quota,
+                rustfs_quota_commit: marker,
+            })
+            .unwrap();
+            assert_eq!(serde_json::from_slice::<BucketQuota>(&bytes).unwrap(), quota);
+            assert_eq!(serde_json::from_slice::<QuotaMarker>(&bytes).unwrap().rustfs_quota_commit, Some(marker));
+            let legacy = serde_json::to_vec(&quota).unwrap();
+            assert_eq!(serde_json::from_slice::<QuotaMarker>(&legacy).unwrap().rustfs_quota_commit, None);
+        }
+    }
+
     proptest::proptest! {
+        #[test]
+        fn arbitrary_quota_marker_cannot_become_another_commit(value in ".{0,96}") {
+            let encoded = serde_json::json!({"rustfs_quota_commit": value});
+            if let Ok(marker) = serde_json::from_value::<QuotaMarker>(encoded) {
+                proptest::prop_assert_eq!(marker.rustfs_quota_commit, Uuid::try_parse(&value).ok());
+            }
+        }
+
         #[test]
         fn versioning_status_edit_preserves_non_status_xml(extension in "[A-Za-z0-9]{1,40}") {
             let xml = format!(

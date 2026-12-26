@@ -917,6 +917,12 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     if enabled.contains(&"GetClusterSnapshot") {
         features.push("CLUSTER_SECTIONS");
     }
+    if ["GetBucketQuota", "UpdateBucketQuota", "ClearBucketQuota"]
+        .iter()
+        .all(|method| enabled.contains(method))
+    {
+        features.push("BUCKET_QUOTA_REQUEST_ID");
+    }
     let has_settings_write = enabled.contains(&"GetBucketSettings") && enabled.contains(&"UpdateBucketSettings");
     if has_settings_write && enabled.contains(&"ClearBucketSetting") {
         features.push("BUCKET_SETTINGS_CORS_WRITE");
@@ -1053,6 +1059,26 @@ mod tests {
         assert!(no_batch.contains(&"GetOperation"));
         assert!(!no_batch.contains(&"BatchModifyGroupMembers"));
         assert!(!cluster_methods(&[]).contains(&"BatchModifyGroupMembers"));
+    }
+
+    #[test]
+    fn quota_request_ids_require_both_mutations_and_the_configuration_read() {
+        let advertised = capabilities(true, &[]);
+        assert!(
+            advertised["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("BUCKET_QUOTA_REQUEST_ID"))
+        );
+        for method in ["GetBucketQuota", "UpdateBucketQuota", "ClearBucketQuota"] {
+            let degraded = capabilities(true, &[method.to_owned()]);
+            assert!(
+                !degraded["features"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("BUCKET_QUOTA_REQUEST_ID"))
+            );
+        }
     }
 
     #[test]

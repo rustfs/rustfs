@@ -79,7 +79,36 @@ impl BucketQuotaSnapshot {
         bucket: &str,
         quota: &BucketQuota,
     ) -> Result<OffsetDateTime, StorageError> {
-        crate::bucket::metadata_sys::replace_quota_if_current(store, bucket, self, quota).await
+        crate::bucket::metadata_sys::replace_quota_if_current(store, bucket, self, quota, None).await
+    }
+
+    /// Save the quota and its opaque write marker in the same metadata transaction.
+    ///
+    /// # Errors
+    /// Returns the same errors as [Self::replace_if_current] or a failed precondition
+    /// if the writer lost its request lock.
+    pub async fn replace_with_receipt(
+        &self,
+        store: &Arc<crate::store::ECStore>,
+        bucket: &str,
+        quota: &BucketQuota,
+        marker: uuid::Uuid,
+        attempt: &crate::object_api::WriteCommitGuard,
+    ) -> Result<OffsetDateTime, StorageError> {
+        crate::bucket::metadata_sys::replace_quota_if_current(store, bucket, self, quota, Some((marker, attempt))).await
+    }
+
+    /// Check an interrupted write against this exact revision, never by comparing limits alone.
+    ///
+    /// # Errors
+    /// Returns a storage error if the authoritative bucket metadata cannot be read.
+    pub async fn matches_receipt(
+        &self,
+        store: &Arc<crate::store::ECStore>,
+        bucket: &str,
+        marker: uuid::Uuid,
+    ) -> Result<bool, StorageError> {
+        crate::bucket::metadata_sys::quota_matches_receipt(store, bucket, self, marker).await
     }
 
     /// Read measurements and reservations separately without initializing a

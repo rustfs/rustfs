@@ -734,6 +734,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             capabilities["features"],
             json!([
                 "CLUSTER_SECTIONS",
+                "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_CORS_WRITE",
                 "BUCKET_SETTINGS_ENCRYPTION_WRITE",
                 "BUCKET_SETTINGS_POLICY_WRITE",
@@ -881,24 +882,57 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             ("", update.clone()),
             ("updateMask=reservationProtocol", update.clone()),
             ("updateMask=limitBytes%2CreservationProtocol", update.clone()),
-            ("updateMask=limitBytes&requestId=b5d62c73-f18d-49b9-8d4e-cc7eb4913ed6", update.clone()),
+            ("updateMask=limitBytes&requestId=b5d62c73-f18d-19b9-8d4e-cc7eb4913ed6", update.clone()),
+            ("updateMask=limitBytes&requestId=", update.clone()),
+            (
+                "updateMask=limitBytes&requestId=b5d62c73-f18d-49b9-8d4e-cc7eb4913ed6&requestId=b5d62c73-f18d-49b9-8d4e-cc7eb4913ed6",
+                update.clone(),
+            ),
             (mask, explicit_null),
         ] {
             v5_json(answer(edge.clone(), patch("quota-writer", query, request)).await, StatusCode::BAD_REQUEST);
         }
-        let saved = v5_json(answer(edge.clone(), patch("quota-writer", mask, update.clone())).await, StatusCode::OK);
+        let retry_mask = "updateMask=limitBytes&requestId=b5d62c73-f18d-49b9-8d4e-cc7eb4913ed6";
+        let saved = v5_json(
+            answer(edge.clone(), patch("quota-writer", retry_mask, update.clone())).await,
+            StatusCode::OK,
+        );
         assert_eq!(saved["limitBytes"], "9007199254740994");
         assert_eq!(saved["usageState"], "UNKNOWN");
         assert!(saved.get("usedBytes").is_none());
         assert!(matches!(saved["reloadState"].as_str(), Some("COMPLETE" | "INCOMPLETE" | "UNKNOWN")));
-        let stale = v5_json(answer(edge.clone(), patch("quota-writer", mask, update)).await, StatusCode::CONFLICT);
+        let mut different = update.clone();
+        different["limitBytes"] = json!("9007199254740995");
+        let conflict = v5_json(
+            answer(edge.clone(), patch("quota-writer", retry_mask, different)).await,
+            StatusCode::CONFLICT,
+        );
+        assert_eq!(conflict["error"]["details"][0]["reason"], "REQUEST_ID_REUSED");
+        v5_json(
+            answer(edge.clone(), patch(READER, retry_mask, update.clone())).await,
+            StatusCode::FORBIDDEN,
+        );
+        let stale = v5_json(
+            answer(edge.clone(), patch("quota-writer", mask, update.clone())).await,
+            StatusCode::CONFLICT,
+        );
         assert_eq!(stale["error"]["status"], "ABORTED");
         assert_eq!(stale["error"]["details"][0]["reason"], "ETAG_MISMATCH");
-        let clear_body = json!({"etag": saved["etag"]}).to_string();
-        let clear = signed_json("/rustfs/admin/v5/buckets/quota-test/quota:clear", "quota-writer", clear_body.as_bytes());
-        let cleared = v5_json(answer(edge.clone(), clear).await, StatusCode::OK);
+        let clear_body = json!({"etag": saved["etag"], "requestId": "b5d62c73-f18d-49b9-8d4e-cc7eb4913ed6"}).to_string();
+        let clear = || signed_json("/rustfs/admin/v5/buckets/quota-test/quota:clear", "quota-writer", clear_body.as_bytes());
+        let cleared = v5_json(answer(edge.clone(), clear()).await, StatusCode::OK);
         assert_eq!(cleared["mode"], "UNLIMITED");
         assert_eq!(cleared["reservationProtocol"], 1);
         assert!(cleared.get("limitBytes").is_none() && cleared.get("usedBytes").is_none());
+        // The same UUID addresses two distinct methods. Replaying an earlier
+        // success returns its receipt even after a later change to the bucket.
+        assert_eq!(
+            v5_json(answer(edge.clone(), patch("quota-writer", retry_mask, update)).await, StatusCode::OK),
+            saved
+        );
+        assert_eq!(v5_json(answer(edge.clone(), clear()).await, StatusCode::OK), cleared);
+        let current = v5_json(get("quota-writer", QUOTA, "view=CONFIG").await, StatusCode::OK);
+        assert_eq!(current["etag"], cleared["etag"]);
+        assert_eq!(current["mode"], "UNLIMITED");
     });
 }

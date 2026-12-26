@@ -201,10 +201,11 @@
       },
       "patch": {
         "operationId": "UpdateBucketQuota",
-        "description": "Set a positive hard limit using the current configuration etag. Requires admin:SetBucketQuota on the bucket. Vector buckets require explicit protocol 2. A stale etag returns ABORTED.",
+        "description": "Set a positive hard limit using the current configuration etag. Requires admin:SetBucketQuota on the bucket. Vector buckets require explicit protocol 2. A stale etag returns ABORTED. With BUCKET_QUOTA_REQUEST_ID, replay the same UUIDv4 and payload to recover the original receipt. Reuse with different parameters returns REQUEST_ID_REUSED.",
         "parameters": [
           { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
-          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["limitBytes", "limitBytes,reservationProtocol", "reservationProtocol,limitBytes"] } }
+          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["limitBytes", "limitBytes,reservationProtocol", "reservationProtocol,limitBytes"] } },
+          {"name": "requestId", "in": "query", "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
         ],
         "requestBody": {
           "required": true,
@@ -223,7 +224,7 @@
     "/buckets/{bucket}/quota:clear": {
       "post": {
         "operationId": "ClearBucketQuota",
-        "description": "Remove the hard limit using the current configuration etag and retain the reservation protocol. Requires admin:SetBucketQuota on the bucket. A stale etag returns ABORTED.",
+        "description": "Remove the hard limit using the current configuration etag and retain the reservation protocol. Requires admin:SetBucketQuota on the bucket. A stale etag returns ABORTED. With BUCKET_QUOTA_REQUEST_ID, replay the same UUIDv4 and payload to recover the original receipt. Reuse with different parameters returns REQUEST_ID_REUSED.",
         "parameters": [
           { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
         ],
@@ -2485,7 +2486,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -2530,7 +2531,8 @@
         "additionalProperties": false,
         "required": ["etag"],
         "properties": {
-          "etag": { "$ref": "#/components/schemas/Etag" }
+          "etag": { "$ref": "#/components/schemas/Etag" },
+          "requestId": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
         }
       },
       "BucketQuotaMutation": {
