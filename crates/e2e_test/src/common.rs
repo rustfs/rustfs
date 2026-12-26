@@ -805,7 +805,7 @@ impl RustFSTestEnvironment {
         Ok(format!("{scheme}://{address}"))
     }
 
-    fn admin_url(&self) -> String {
+    pub(crate) fn admin_url(&self) -> String {
         self.management_url().unwrap_or_else(|_| self.url.clone())
     }
 

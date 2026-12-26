@@ -77,6 +77,8 @@ use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep, timeout};
 
+pub(crate) mod site_endpoints;
+
 const X_AMZ_REPLICATION_STATUS: http::HeaderName = http::HeaderName::from_static("x-amz-replication-status");
 const X_AMZ_TAGGING: http::HeaderName = http::HeaderName::from_static("x-amz-tagging");
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
@@ -441,7 +443,7 @@ pub(crate) async fn set_replication_target_with_options(
     }
     let url = format!(
         "{}/rustfs/admin/v3/set-remote-target?bucket={}",
-        source_env.url,
+        source_env.admin_url(),
         urlencoding::encode(source_bucket)
     );
     let response = signed_request(
@@ -473,7 +475,7 @@ pub(crate) async fn send_set_replication_target_request(
 ) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
     let mut url = format!(
         "{}/rustfs/admin/v3/set-remote-target?bucket={}",
-        source_env.url,
+        source_env.admin_url(),
         urlencoding::encode(source_bucket)
     );
     if update {
@@ -696,11 +698,11 @@ async fn new_replication_source_env() -> Result<RustFSTestEnvironment, Box<dyn E
     // Reuse the shared harness's portable temp-dir/port setup. This previously built
     // a bespoke `/private/tmp/...` path, which only exists on macOS and is unwritable
     // on the Linux CI runner, so the HTTPS-target tests failed before starting RustFS.
-    RustFSTestEnvironment::new().await
+    RustFSTestEnvironment::new_with_management().await
 }
 
 async fn new_replication_https_target_env() -> Result<RustFSTestEnvironment, Box<dyn Error + Send + Sync>> {
-    let mut env = new_replication_source_env().await?;
+    let mut env = RustFSTestEnvironment::new().await?;
     let public_ip = local_ip().map_err(|err| std::io::Error::other(format!("resolve local IP failed: {err}")))?;
     let port = env
         .address
@@ -773,6 +775,7 @@ async fn start_https_rustfs_server(env: &mut RustFSTestEnvironment, tls_dir: &Pa
     let process = Command::new(&binary_path)
         .env("RUST_LOG", "rustfs=info,rustfs_notify=debug")
         .env("RUSTFS_TLS_PATH", tls_dir)
+        .env("RUSTFS_ADMIN_LEGACY_ON_S3", "true")
         .env("RUSTFS_CONSOLE_ENABLE", "false")
         .env("RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET", "true")
         .args([
@@ -923,7 +926,7 @@ async fn admin_add_canned_policy(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     admin_add_canned_policy_via(
         AdminTransport::Signed,
-        &env.url,
+        &env.admin_url(),
         &env.access_key,
         &env.secret_key,
         policy_name,
@@ -937,7 +940,15 @@ async fn admin_attach_policy_to_user(
     policy_name: &str,
     username: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    admin_attach_user_policy_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, policy_name, username).await
+    admin_attach_user_policy_via(
+        AdminTransport::Signed,
+        &env.admin_url(),
+        &env.access_key,
+        &env.secret_key,
+        policy_name,
+        username,
+    )
+    .await
 }
 
 async fn admin_update_group_members(
@@ -945,7 +956,7 @@ async fn admin_update_group_members(
     group_name: &str,
     members: &[&str],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/update-group-members", env.url);
+    let url = format!("{}/rustfs/admin/v3/update-group-members", env.admin_url());
     let body = serde_json::json!({
         "group": group_name,
         "members": members,
@@ -978,7 +989,9 @@ async fn admin_attach_policy_to_group(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let url = format!(
         "{}/rustfs/admin/v3/set-user-or-group-policy?policyName={}&userOrGroup={}&isGroup=true",
-        env.url, policy_name, group_name
+        env.admin_url(),
+        policy_name,
+        group_name
     );
     let response = signed_request(http::Method::PUT, &url, &env.access_key, &env.secret_key, Some(Vec::new()), None).await?;
 
@@ -1375,8 +1388,8 @@ async fn build_sse_replication_pair(
     source_kms: bool,
     target_kms: bool,
 ) -> Result<(RustFSTestEnvironment, RustFSTestEnvironment, String, String), Box<dyn Error + Send + Sync>> {
-    let mut source_env = RustFSTestEnvironment::new().await?;
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     let source_kms_key_dir = format!("{}/kms-keys", source_env.temp_dir);
     let target_kms_key_dir = format!("{}/kms-keys", target_env.temp_dir);
     if source_kms {
@@ -1513,7 +1526,7 @@ async fn wait_for_source_delete_marker_replication_failed(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let url = format!(
         "{}/rustfs/admin/v3/replication/diff?bucket={}&prefix={}",
-        env.url,
+        env.admin_url(),
         urlencoding::encode(bucket),
         urlencoding::encode(key)
     );
@@ -1599,7 +1612,7 @@ async fn remove_replication_target(
 ) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
     let url = format!(
         "{}/rustfs/admin/v3/remove-remote-target?bucket={}&arn={}",
-        env.url,
+        env.admin_url(),
         urlencoding::encode(bucket),
         urlencoding::encode(arn)
     );
@@ -1611,7 +1624,7 @@ async fn remove_replication_target_request(
     bucket: Option<&str>,
     arn: Option<&str>,
 ) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
-    let mut url = format!("{}/rustfs/admin/v3/remove-remote-target", env.url);
+    let mut url = format!("{}/rustfs/admin/v3/remove-remote-target", env.admin_url());
     let mut separator = '?';
 
     if let Some(bucket) = bucket {
@@ -1636,7 +1649,7 @@ async fn add_service_account(
     signer_secret_key: &str,
     req: &AddServiceAccountReq,
 ) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/add-service-account", env.url);
+    let url = format!("{}/rustfs/admin/v3/add-service-account", env.admin_url());
     let response = signed_request(
         http::Method::PUT,
         &url,
@@ -1679,7 +1692,7 @@ async fn add_service_account_with_session_token(
     session_token: &str,
     req: &AddServiceAccountReq,
 ) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/add-service-account", env.url);
+    let url = format!("{}/rustfs/admin/v3/add-service-account", env.admin_url());
     let response = signed_request_with_session_token(
         http::Method::PUT,
         &url,
@@ -1722,7 +1735,7 @@ async fn list_service_accounts(
     signer_secret_key: &str,
     user: Option<&str>,
 ) -> Result<ListServiceAccountsResp, Box<dyn Error + Send + Sync>> {
-    let mut url = format!("{}/rustfs/admin/v3/list-service-accounts", env.url);
+    let mut url = format!("{}/rustfs/admin/v3/list-service-accounts", env.admin_url());
     if let Some(user) = user {
         url.push_str("?user=");
         url.push_str(&urlencoding::encode(user));
@@ -1743,7 +1756,7 @@ async fn get_account_info(
     signer_access_key: &str,
     signer_secret_key: &str,
 ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/accountinfo", env.url);
+    let url = format!("{}/rustfs/admin/v3/accountinfo", env.admin_url());
     let response = signed_request(http::Method::GET, &url, signer_access_key, signer_secret_key, None, None).await?;
     if response.status() != StatusCode::OK {
         let status = response.status();
@@ -1843,7 +1856,7 @@ async fn list_replication_targets_request(
     env: &RustFSTestEnvironment,
     bucket: Option<&str>,
 ) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
-    let mut url = format!("{}/rustfs/admin/v3/list-remote-targets", env.url);
+    let mut url = format!("{}/rustfs/admin/v3/list-remote-targets", env.admin_url());
     if let Some(bucket) = bucket {
         url.push_str("?bucket=");
         url.push_str(&urlencoding::encode(bucket));
@@ -1893,11 +1906,11 @@ async fn wait_for_remote_target_health_check(
     Err(format!("replication target {arn} did not complete a successful health check in time").into())
 }
 
-async fn site_replication_add(
+async fn legacy_tls_site_replication_add(
     env: &RustFSTestEnvironment,
     sites: &[PeerSite],
 ) -> Result<ReplicateAddStatus, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/site-replication/add?replicateILMExpiry=false", env.url);
+    let url = format!("{}/rustfs/admin/v3/site-replication/add?replicateILMExpiry=false", env.admin_url());
     let response = signed_request(
         http::Method::PUT,
         &url,
@@ -1918,7 +1931,7 @@ async fn site_replication_add(
 }
 
 async fn site_replication_info(env: &RustFSTestEnvironment) -> Result<SiteReplicationInfo, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/site-replication/info", env.url);
+    let url = format!("{}/rustfs/admin/v3/site-replication/info", env.admin_url());
     let response = signed_request(http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
 
     if response.status() != StatusCode::OK {
@@ -1933,7 +1946,7 @@ async fn site_replication_info(env: &RustFSTestEnvironment) -> Result<SiteReplic
 async fn site_replication_rotate_svc_acct(
     env: &RustFSTestEnvironment,
 ) -> Result<ReplicateEditStatus, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/site-replication/rotate-svc-acct", env.url);
+    let url = format!("{}/rustfs/admin/v3/site-replication/rotate-svc-acct", env.admin_url());
     let response = signed_request(http::Method::POST, &url, &env.access_key, &env.secret_key, None, None).await?;
 
     if response.status() != StatusCode::OK {
@@ -1950,7 +1963,7 @@ async fn site_replication_resync_op(
     operation: &str,
     peer: &PeerInfo,
 ) -> Result<SRResyncOpStatus, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/site-replication/resync/op?operation={operation}", env.url);
+    let url = format!("{}/rustfs/admin/v3/site-replication/resync/op?operation={operation}", env.admin_url());
     let response = signed_request(
         http::Method::PUT,
         &url,
@@ -1976,9 +1989,9 @@ async fn site_replication_edit(
     peer: &PeerInfo,
 ) -> Result<ReplicateEditStatus, Box<dyn Error + Send + Sync>> {
     let url = if query.is_empty() {
-        format!("{}/rustfs/admin/v3/site-replication/edit", env.url)
+        format!("{}/rustfs/admin/v3/site-replication/edit", env.admin_url())
     } else {
-        format!("{}/rustfs/admin/v3/site-replication/edit?{query}", env.url)
+        format!("{}/rustfs/admin/v3/site-replication/edit?{query}", env.admin_url())
     };
     let response = signed_request(
         http::Method::PUT,
@@ -2001,9 +2014,9 @@ async fn site_replication_edit(
 
 async fn site_replication_status(env: &RustFSTestEnvironment, query: &str) -> Result<SRStatusInfo, Box<dyn Error + Send + Sync>> {
     let url = if query.is_empty() {
-        format!("{}/rustfs/admin/v3/site-replication/status", env.url)
+        format!("{}/rustfs/admin/v3/site-replication/status", env.admin_url())
     } else {
-        format!("{}/rustfs/admin/v3/site-replication/status?{query}", env.url)
+        format!("{}/rustfs/admin/v3/site-replication/status?{query}", env.admin_url())
     };
     let response = signed_request(http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
 
@@ -2279,7 +2292,7 @@ async fn site_replication_remove(
     env: &RustFSTestEnvironment,
     req: &SRRemoveReq,
 ) -> Result<ReplicateRemoveStatus, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/site-replication/remove", env.url);
+    let url = format!("{}/rustfs/admin/v3/site-replication/remove", env.admin_url());
     let response = signed_request(
         http::Method::PUT,
         &url,
@@ -2305,7 +2318,7 @@ async fn decommission_site_v2(
 ) -> Result<rustfs_madmin::SRRemoveV2Status, Box<dyn Error + Send + Sync>> {
     let response = signed_request(
         http::Method::PUT,
-        &format!("{}/rustfs/admin/v3/site-replication/remove-v2", env.url),
+        &format!("{}/rustfs/admin/v3/site-replication/remove-v2", env.admin_url()),
         &env.access_key,
         &env.secret_key,
         Some(serde_json::to_vec(request)?),
@@ -2322,33 +2335,14 @@ async fn decommission_site_v2(
 async fn test_site_decommission_dead_peer_recovers_pending_remove_and_bucket_delete() -> Result<(), Box<dyn Error + Send + Sync>>
 {
     init_logging();
-    let mut source = RustFSTestEnvironment::new().await?;
-    let mut target = RustFSTestEnvironment::new().await?;
+    let mut source = RustFSTestEnvironment::new_with_management().await?;
+    let mut target = RustFSTestEnvironment::new_with_management().await?;
     let mut env = replication_fast_env();
     env.extend_from_slice(FAST_SCANNER_ENV);
     env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source.start_rustfs_server_with_env(vec![], &env).await?;
     target.start_rustfs_server_without_cleanup_with_env(&env).await?;
-    let added = site_replication_add(
-        &source,
-        &[
-            PeerSite {
-                name: "survivor".to_string(),
-                endpoint: source.url.clone(),
-                access_key: source.access_key.clone(),
-                secret_key: source.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "retired".to_string(),
-                endpoint: target.url.clone(),
-                access_key: target.access_key.clone(),
-                secret_key: target.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let added = site_endpoints::join_single_nodes(&[("survivor", &source), ("retired", &target)]).await?;
     assert!(added.success, "{added:?}");
     let source_client = source.create_s3_client();
     let target_client = target.create_s3_client();
@@ -2426,9 +2420,9 @@ async fn test_site_decommission_dead_peer_recovers_pending_remove_and_bucket_del
 async fn test_site_decommission_preserves_two_live_sites_and_bidirectional_replication()
 -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
-    let mut a = RustFSTestEnvironment::new().await?;
-    let mut b = RustFSTestEnvironment::new().await?;
-    let mut c = RustFSTestEnvironment::new().await?;
+    let mut a = RustFSTestEnvironment::new_with_management().await?;
+    let mut b = RustFSTestEnvironment::new_with_management().await?;
+    let mut c = RustFSTestEnvironment::new_with_management().await?;
     let mut env = replication_fast_env();
     env.extend_from_slice(FAST_SCANNER_ENV);
     env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
@@ -2436,39 +2430,14 @@ async fn test_site_decommission_preserves_two_live_sites_and_bidirectional_repli
     b.start_rustfs_server_without_cleanup_with_env(&env).await?;
     c.start_rustfs_server_without_cleanup_with_env(&env).await?;
     let mut proxy_tasks = JoinSet::new();
-    let (c_proxy, _, allow_peer_removal, _, _) = start_replication_counting_proxy_with_tag_hold(
-        &c.url,
+    let (c_proxy, _, _) = start_replication_counting_proxy(&c.url, &mut proxy_tasks).await?;
+    let (c_management, _, allow_peer_removal, _, _) = start_replication_counting_proxy_with_tag_hold(
+        &c.management_url()?,
         &mut proxy_tasks,
         Some("/minio/admin/v3/site-replication/peer/remove-v2"),
     )
     .await?;
-    let added = site_replication_add(
-        &a,
-        &[
-            PeerSite {
-                name: "a".to_string(),
-                endpoint: a.url.clone(),
-                access_key: a.access_key.clone(),
-                secret_key: a.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "b".to_string(),
-                endpoint: b.url.clone(),
-                access_key: b.access_key.clone(),
-                secret_key: b.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "c".to_string(),
-                endpoint: c.url.clone(),
-                access_key: c.access_key.clone(),
-                secret_key: c.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let added = site_endpoints::join_single_nodes(&[("a", &a), ("b", &b), ("c", &c)]).await?;
     assert!(added.success, "{added:?}");
     let info = wait_for_site_replication_enabled(&a, 3).await?;
     let retired_id = info
@@ -2485,6 +2454,7 @@ async fn test_site_decommission_preserves_two_live_sites_and_bidirectional_repli
         .ok_or("site c is missing")?;
     let survivor_id = survivor.deployment_id.clone();
     survivor.endpoint = c_proxy;
+    site_endpoints::register_move(&[&a, &b, &c], &c, &survivor, c_management).await?;
     let edited = site_replication_edit(&a, "", &survivor).await?;
     assert!(edited.success, "{edited:?}");
     let ca = a.create_s3_client();
@@ -2606,7 +2576,7 @@ async fn site_replication_state_edit(
     env: &RustFSTestEnvironment,
     body: &rustfs_madmin::SRStateEditReq,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/site-replication/state/edit", env.url);
+    let url = format!("{}/rustfs/admin/v3/site-replication/state/edit", env.admin_url());
     let response = signed_request(
         http::Method::PUT,
         &url,
@@ -2791,12 +2761,12 @@ where
 async fn build_replication_pair(
     enable_target_versioning: bool,
 ) -> Result<(RustFSTestEnvironment, RustFSTestEnvironment, String), Box<dyn Error + Send + Sync>> {
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-check-src";
@@ -2987,12 +2957,12 @@ async fn test_replication_check_reloads_target_without_region_after_restart() ->
 async fn test_set_remote_target_rejects_unlocked_target_for_locked_source() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-target-lock-src";
@@ -3033,12 +3003,12 @@ async fn test_set_remote_target_rejects_unlocked_target_for_locked_source() -> R
 async fn test_replication_check_rejects_target_that_lost_object_lock() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-check-lock-src";
@@ -3098,12 +3068,12 @@ async fn test_replication_check_rejects_target_that_lost_object_lock() -> Result
 async fn test_set_remote_target_rejects_unversioned_source_bucket() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-check-unversioned-src";
@@ -3136,7 +3106,7 @@ async fn test_set_remote_target_rejects_unversioned_source_bucket() -> Result<()
 async fn test_replication_check_rejects_unversioned_source_bucket() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
@@ -3159,7 +3129,7 @@ async fn test_replication_check_rejects_unversioned_source_bucket() -> Result<()
 async fn test_replication_check_rejects_missing_replication_config() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
@@ -3182,7 +3152,7 @@ async fn test_replication_check_rejects_missing_replication_config() -> Result<(
 async fn test_replication_check_rejects_invalid_bucket() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
@@ -3200,7 +3170,7 @@ async fn test_replication_check_rejects_invalid_bucket() -> Result<(), Box<dyn E
 async fn test_set_remote_target_rejects_same_bucket_on_same_deployment() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
@@ -3219,7 +3189,11 @@ async fn test_set_remote_target_rejects_same_bucket_on_same_deployment() -> Resu
         "secure": false,
         "type": "replication"
     });
-    let url = format!("{}/rustfs/admin/v3/set-remote-target?bucket={}", env.url, urlencoding::encode(bucket));
+    let url = format!(
+        "{}/rustfs/admin/v3/set-remote-target?bucket={}",
+        env.admin_url(),
+        urlencoding::encode(bucket)
+    );
     let response = signed_request(
         http::Method::PUT,
         &url,
@@ -3243,12 +3217,12 @@ async fn test_set_remote_target_rejects_same_bucket_on_same_deployment() -> Resu
 async fn test_set_remote_target_rejects_unversioned_target_bucket() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-check-src";
@@ -3276,12 +3250,12 @@ async fn test_set_remote_target_rejects_unversioned_target_bucket() -> Result<()
 async fn test_set_remote_target_update_requires_arn() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-update-needs-arn-src";
@@ -3327,12 +3301,12 @@ async fn test_set_remote_target_update_requires_arn() -> Result<(), Box<dyn Erro
 async fn test_set_remote_target_update_rejects_missing_target() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-update-missing-target-src";
@@ -3383,7 +3357,7 @@ pub(crate) async fn send_set_replication_target_update_request(
 ) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
     let mut url = format!(
         "{}/rustfs/admin/v3/set-remote-target?bucket={}&update=true",
-        source_env.url,
+        source_env.admin_url(),
         urlencoding::encode(source_bucket)
     );
     for op in ops {
@@ -3415,12 +3389,12 @@ async fn fetch_single_target(
 async fn test_set_remote_target_partial_update_preserves_credentials() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-partial-update-src";
@@ -3500,7 +3474,7 @@ async fn test_set_remote_target_partial_update_preserves_credentials() -> Result
 async fn test_set_remote_target_rejects_invalid_target_url() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
@@ -3910,7 +3884,7 @@ async fn test_set_remote_target_allows_private_ca_https_target_with_ca_cert_pem(
 async fn test_list_remote_targets_rejects_empty_bucket() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
@@ -3929,7 +3903,7 @@ async fn test_list_remote_targets_rejects_empty_bucket() -> Result<(), Box<dyn E
 async fn test_list_remote_targets_rejects_invalid_bucket() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
@@ -3947,12 +3921,12 @@ async fn test_list_remote_targets_rejects_invalid_bucket() -> Result<(), Box<dyn
 async fn test_remove_remote_target_rejects_missing_target() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let bucket = "replication-remove-missing-target";
@@ -3987,7 +3961,7 @@ async fn test_remove_remote_target_rejects_missing_target() -> Result<(), Box<dy
 async fn test_remove_remote_target_rejects_missing_arn() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
@@ -4011,7 +3985,7 @@ async fn test_remove_remote_target_rejects_missing_arn() -> Result<(), Box<dyn E
 async fn test_remove_remote_target_rejects_invalid_bucket() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
@@ -4037,7 +4011,7 @@ async fn test_remove_remote_target_rejects_target_used_by_replication() -> Resul
     let (source_env, _target_env, source_bucket) = build_replication_pair(true).await?;
     let targets_url = format!(
         "{}/rustfs/admin/v3/list-remote-targets?bucket={}",
-        source_env.url,
+        source_env.admin_url(),
         urlencoding::encode(&source_bucket)
     );
     let targets_response = signed_request(
@@ -4073,12 +4047,12 @@ async fn test_remove_remote_target_rejects_target_used_by_replication() -> Resul
 async fn test_delete_bucket_replication_removes_remote_target() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-delete-config-src";
@@ -4122,12 +4096,12 @@ async fn test_delete_bucket_replication_removes_remote_target() -> Result<(), Bo
 async fn test_bucket_replication_replicates_put_object_issue_2539() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "issue-2539-src";
@@ -4163,14 +4137,14 @@ async fn test_bucket_replication_replicates_put_object_issue_2539() -> Result<()
 async fn test_bucket_replication_converges_delete_marker_and_version_purge() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let source_log = format!("{}/source.log", source_env.temp_dir);
     source_env.capture_log_path = Some(source_log.clone());
     let mut source_env_vars = replication_fast_env();
     source_env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-delete-state-src";
@@ -4328,12 +4302,12 @@ async fn test_bucket_replication_converges_delete_marker_and_version_purge() -> 
 async fn test_bucket_replication_replicates_directory_marker_in_versioned_bucket() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_env_vars = replication_fast_env();
     source_env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-dir-marker-src";
@@ -4485,12 +4459,12 @@ async fn test_bucket_replication_version_purge_of_non_inline_object_releases_sou
 async fn test_bucket_replication_forwards_single_part_object_checksums() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_env_vars = replication_fast_env();
     source_env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-checksum-src";
@@ -4593,12 +4567,12 @@ async fn test_bucket_replication_forwards_single_part_object_checksums() -> Test
 async fn test_bucket_replication_disabled_delete_marker_does_not_propagate() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_env_vars = replication_fast_env();
     source_env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-no-delete-marker-src";
@@ -4679,7 +4653,7 @@ async fn test_bucket_replication_disabled_delete_marker_does_not_propagate() -> 
 async fn test_bucket_replication_acceptance_matrix_local_dual_targets() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_env_vars = replication_fast_env();
     source_env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     // This matrix verifies request-time rule/admission behavior. Keep the
@@ -4690,11 +4664,11 @@ async fn test_bucket_replication_acceptance_matrix_local_dual_targets() -> TestR
     source_env_vars.push(("RUSTFS_SCANNER_START_DELAY_SECS", "300"));
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
 
-    let mut target_env_a = RustFSTestEnvironment::new().await?;
+    let mut target_env_a = RustFSTestEnvironment::new_with_management().await?;
     target_env_a
         .start_rustfs_server_without_cleanup_with_env(&source_env_vars)
         .await?;
-    let mut target_env_b = RustFSTestEnvironment::new().await?;
+    let mut target_env_b = RustFSTestEnvironment::new_with_management().await?;
     target_env_b
         .start_rustfs_server_without_cleanup_with_env(&source_env_vars)
         .await?;
@@ -5057,15 +5031,15 @@ async fn test_single_bucket_multipart_replication_fans_out_to_multiple_targets()
     const PART_SIZE: usize = 5 * 1024 * 1024;
     const PART_COUNT: usize = 3;
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env_a = RustFSTestEnvironment::new().await?;
+    let mut target_env_a = RustFSTestEnvironment::new_with_management().await?;
     target_env_a.start_rustfs_server_without_cleanup(vec![]).await?;
 
-    let mut target_env_b = RustFSTestEnvironment::new().await?;
+    let mut target_env_b = RustFSTestEnvironment::new_with_management().await?;
     target_env_b.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-multipart-fanout-src";
@@ -5437,7 +5411,7 @@ async fn test_ssec_replication_fails_closed_when_target_drops_passthrough_header
     target.create_bucket(target_bucket);
     target.drop_unlisted_replication_headers(true);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
@@ -5546,7 +5520,7 @@ async fn test_replication_check_flags_ssec_passthrough_dropping_target() -> Test
     target.create_bucket(target_bucket);
     target.drop_unlisted_replication_headers(true);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
@@ -5723,14 +5697,14 @@ async fn test_bucket_replication_sse_c_heals_after_target_outage() -> TestResult
 async fn test_bucket_replication_sse_c_existing_object_resync() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_process_env = replication_fast_env();
     source_process_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_process_env.extend_from_slice(FAST_SCANNER_ENV);
     source_process_env.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
     source_env.start_rustfs_server_with_env(vec![], &source_process_env).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(&[
             ("NO_PROXY", "127.0.0.1,localhost"),
@@ -6038,13 +6012,13 @@ async fn test_bucket_replication_sse_s3_multipart_reencrypts() -> TestResult {
 async fn test_bucket_replication_recovers_after_target_outage() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_env_vars = replication_fast_env();
     source_env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_env_vars.extend_from_slice(FAST_SCANNER_ENV);
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "repl-outage-recovery-src";
@@ -6118,7 +6092,7 @@ async fn test_bucket_replication_backlog_metrics_observe_outage_and_recovery() -
     init_logging();
 
     let collector = ReplicationBacklogMetricCollector::start().await?;
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let metric_root = collector.root_endpoint().to_string();
     let metric_endpoint = collector.endpoint.clone();
     let mut source_env_vars: Vec<(&str, &str)> = replication_fast_env().into_iter().collect();
@@ -6136,7 +6110,7 @@ async fn test_bucket_replication_backlog_metrics_observe_outage_and_recovery() -
     ]);
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "repl-backlog-metrics-src";
@@ -6250,13 +6224,13 @@ async fn test_bucket_replication_backlog_metrics_observe_outage_and_recovery() -
 async fn test_bucket_replication_replays_failed_entries_after_source_restart() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_env_vars = replication_fast_env();
     source_env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_env_vars.extend_from_slice(FAST_SCANNER_ENV);
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "repl-source-restart-src";
@@ -6340,8 +6314,8 @@ async fn test_bucket_replication_replays_failed_entries_after_source_restart() -
 #[tokio::test]
 async fn test_bucket_replication_restarts_accepted_deletes_with_scanner_disabled() -> TestResult {
     init_logging();
-    let mut source = RustFSTestEnvironment::new().await?;
-    let mut target = RustFSTestEnvironment::new().await?;
+    let mut source = RustFSTestEnvironment::new_with_management().await?;
+    let mut target = RustFSTestEnvironment::new_with_management().await?;
     let mut source_env = replication_fast_env();
     source_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_env.push(("RUSTFS_SCANNER_ENABLED", "false"));
@@ -6464,13 +6438,13 @@ async fn test_bucket_replication_restarts_accepted_deletes_with_scanner_disabled
 async fn test_bucket_replication_replayed_delete_marker_preserves_source_mtime_without_source_restart() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_env_vars = replication_fast_env();
     source_env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_env_vars.extend_from_slice(FAST_SCANNER_ENV);
     source_env.start_rustfs_server_with_env(vec![], &source_env_vars).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "repl-dm-mtime-src";
@@ -6533,12 +6507,12 @@ async fn test_bucket_replication_replayed_delete_marker_preserves_source_mtime_w
 async fn test_sequential_bucket_replication_succeeds_for_multiple_buckets() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_client = source_env.create_s3_client();
@@ -6576,12 +6550,12 @@ async fn test_sequential_bucket_replication_succeeds_for_multiple_buckets() -> R
 async fn test_replication_recovers_after_runtime_target_cache_is_cleared() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = "replication-refresh-src";
@@ -6619,10 +6593,12 @@ async fn test_replication_recovers_after_runtime_target_cache_is_cleared() -> Re
 async fn test_site_replication_allows_self_signed_https_with_skip_tls_verify_real_dual_node() -> TestResult {
     init_logging();
 
-    let mut source_env = new_replication_source_env().await?;
-    source_env
-        .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
-        .await?;
+    // The legacy join must validate the TLS settings in PeerSite itself.
+    // Pre-registering the peer would instead use the independent management CA.
+    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut legacy = LOOPBACK_REPLICATION_TARGET_ENV.to_vec();
+    legacy.push(("RUSTFS_ADMIN_LEGACY_ON_S3", "true"));
+    source_env.start_rustfs_server_with_env(vec![], &legacy).await?;
 
     let mut target_env = new_replication_https_target_env().await?;
     let tls_dir = std::path::PathBuf::from(&target_env.temp_dir).join("tls");
@@ -6653,7 +6629,7 @@ async fn test_site_replication_allows_self_signed_https_with_skip_tls_verify_rea
         ..Default::default()
     };
 
-    let add_error = site_replication_add(&source_env, &[source_site.clone(), target_site.clone()])
+    let add_error = legacy_tls_site_replication_add(&source_env, &[source_site.clone(), target_site.clone()])
         .await
         .expect_err("site replication add must reject an untrusted self-signed HTTPS peer");
     let add_error = add_error.to_string();
@@ -6661,7 +6637,7 @@ async fn test_site_replication_allows_self_signed_https_with_skip_tls_verify_rea
     let disabled = wait_for_site_replication_disabled(&source_env).await?;
     assert!(!disabled.enabled && disabled.sites.is_empty());
 
-    let add_status = site_replication_add(
+    let add_status = legacy_tls_site_replication_add(
         &source_env,
         &[
             source_site,
@@ -6697,10 +6673,12 @@ async fn test_site_replication_allows_self_signed_https_with_skip_tls_verify_rea
 async fn test_site_replication_allows_private_ca_https_with_ca_cert_pem_real_dual_node() -> TestResult {
     init_logging();
 
-    let mut source_env = new_replication_source_env().await?;
-    source_env
-        .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
-        .await?;
+    // The legacy join must validate the TLS settings in PeerSite itself.
+    // Pre-registering the peer would instead use the independent management CA.
+    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut legacy = LOOPBACK_REPLICATION_TARGET_ENV.to_vec();
+    legacy.push(("RUSTFS_ADMIN_LEGACY_ON_S3", "true"));
+    source_env.start_rustfs_server_with_env(vec![], &legacy).await?;
 
     let mut target_env = new_replication_https_target_env().await?;
     let tls_dir = std::path::PathBuf::from(&target_env.temp_dir).join("tls");
@@ -6731,7 +6709,7 @@ async fn test_site_replication_allows_private_ca_https_with_ca_cert_pem_real_dua
         ..Default::default()
     };
 
-    let add_error = site_replication_add(&source_env, &[source_site.clone(), target_site.clone()])
+    let add_error = legacy_tls_site_replication_add(&source_env, &[source_site.clone(), target_site.clone()])
         .await
         .expect_err("site replication add must reject a private CA HTTPS peer without caCertPem");
     let add_error = add_error.to_string();
@@ -6739,7 +6717,7 @@ async fn test_site_replication_allows_private_ca_https_with_ca_cert_pem_real_dua
     let disabled = wait_for_site_replication_disabled(&source_env).await?;
     assert!(!disabled.enabled && disabled.sites.is_empty());
 
-    let add_status = site_replication_add(
+    let add_status = legacy_tls_site_replication_add(
         &source_env,
         &[
             source_site,
@@ -6784,9 +6762,9 @@ async fn test_site_replication_resync_replicates_delete_marker() -> Result<(), B
         ("RUST_LOG", "error"),
     ];
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env.start_rustfs_server_with_env(vec![], &process_env).await?;
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_with_env(vec![], &process_env).await?;
 
     let bucket = "site-repl-resync-marker";
@@ -6798,26 +6776,7 @@ async fn test_site_replication_resync_replicates_delete_marker() -> Result<(), B
     source_client.create_bucket().bucket(bucket).send().await?;
     enable_bucket_versioning(&source_env, bucket).await?;
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
 
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -6898,9 +6857,9 @@ async fn test_site_replication_keeps_operator_bucket_target_to_peer() -> Result<
         ("RUST_LOG", "error"),
     ];
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env.start_rustfs_server_with_env(vec![], &process_env).await?;
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_with_env(vec![], &process_env).await?;
 
     let source_bucket = "site-repl-operator-src";
@@ -6943,26 +6902,7 @@ async fn test_site_replication_keeps_operator_bucket_target_to_peer() -> Result<
     })
     .await?;
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7103,11 +7043,11 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
         ("RUST_LOG", "error"),
     ];
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env.capture_log_path = Some(format!("{}/server.log", source_env.temp_dir));
     source_env.start_rustfs_server_with_env(vec![], &resync_process_env).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.capture_log_path = Some(format!("{}/server.log", target_env.temp_dir));
     target_env
         .start_rustfs_server_without_cleanup_with_env(&resync_process_env)
@@ -7124,26 +7064,7 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
     target_client.create_bucket().bucket(source_bucket).send().await?;
     enable_bucket_versioning(&target_env, source_bucket).await?;
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
 
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -7315,17 +7236,17 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
 async fn test_site_replication_edit_and_status_peer_state_real_three_node() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut relay_env = RustFSTestEnvironment::new().await?;
+    let mut relay_env = RustFSTestEnvironment::new_with_management().await?;
     relay_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
@@ -7353,32 +7274,11 @@ async fn test_site_replication_edit_and_status_peer_state_real_three_node() -> R
         .send()
         .await?;
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "relay-site".to_string(),
-                endpoint: relay_env.url.clone(),
-                access_key: relay_env.access_key.clone(),
-                secret_key: relay_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
+    let add_status = site_endpoints::join_single_nodes(&[
+        ("source-site", &source_env),
+        ("target-site", &target_env),
+        ("relay-site", &relay_env),
+    ])
     .await?;
     assert!(
         add_status.success && add_status.err_detail.is_empty() && add_status.initial_sync_error_message.is_empty(),
@@ -7401,11 +7301,23 @@ async fn test_site_replication_edit_and_status_peer_state_real_three_node() -> R
     }
 
     let old_target_address = target_env.address.clone();
-    let new_target_port = RustFSTestEnvironment::find_available_port().await?;
-    let new_target_address = format!("127.0.0.1:{new_target_port}");
-    let new_target_url = format!("http://{new_target_address}");
+    // Keep the new data origin reachable for the registration probe until
+    // the real server takes over the same address below.
+    let mut transition = JoinSet::new();
+    let (new_target_url, _, _) = start_replication_counting_proxy(&target_env.url, &mut transition).await?;
+    let new_target_address = new_target_url
+        .strip_prefix("http://")
+        .ok_or("expected HTTP proxy")?
+        .to_owned();
     remote_peer.sync_state = SyncStatus::Enable;
     remote_peer.endpoint = new_target_url.clone();
+    site_endpoints::register_move(
+        &[&source_env, &target_env, &relay_env],
+        &target_env,
+        &remote_peer,
+        target_env.management_url()?,
+    )
+    .await?;
     let edit_status = site_replication_edit(&source_env, "", &remote_peer).await?;
     assert!(edit_status.success, "unexpected site edit result: {:?}", edit_status);
 
@@ -7478,6 +7390,7 @@ async fn test_site_replication_edit_and_status_peer_state_real_three_node() -> R
 
     target_env.stop_server();
     let old_endpoint_listener = tokio::net::TcpListener::bind(&old_target_address).await?;
+    transition.shutdown().await;
     target_env.address = new_target_address;
     target_env.url = new_target_url.clone();
     target_env
@@ -7570,12 +7483,12 @@ async fn test_site_replication_edit_and_status_peer_state_real_three_node() -> R
 async fn test_site_replication_remove_all_real_dual_node() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
@@ -7588,26 +7501,7 @@ async fn test_site_replication_remove_all_real_dual_node() -> Result<(), Box<dyn
     let post_remove_key = "after-remove.txt";
     let racing_bucket = "site-repl-remove-racing-create";
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -7690,12 +7584,12 @@ async fn test_site_replication_rotate_svc_acct_completes_and_replication_survive
 -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
@@ -7704,26 +7598,7 @@ async fn test_site_replication_rotate_svc_acct_completes_and_replication_survive
     let target_client = target_env.create_s3_client();
     let bucket = "site-repl-rotate-svc-acct";
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {add_status:?}");
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -7795,36 +7670,17 @@ async fn test_site_replication_rotate_svc_acct_completes_and_replication_survive
 async fn test_site_replication_state_edit_fresh_and_stale_real_dual_node() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
 
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -7927,12 +7783,12 @@ async fn test_site_replication_state_edit_fresh_and_stale_real_dual_node() -> Re
 async fn test_site_replication_replicates_object_with_bucket_versioning_real_dual_node() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
@@ -7943,26 +7799,7 @@ async fn test_site_replication_replicates_object_with_bucket_versioning_real_dua
     let key = "hello.txt";
     let payload = b"site replication should replicate after enabling versioning".to_vec();
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -8017,10 +7854,10 @@ async fn test_site_replication_replays_bucket_created_during_peer_outage_real_du
         let mut site_env = replication_fast_env();
         site_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
 
-        let mut site_a_env = RustFSTestEnvironment::new().await?;
+        let mut site_a_env = RustFSTestEnvironment::new_with_management().await?;
         site_a_env.start_rustfs_server_with_env(vec![], &site_env).await?;
 
-        let mut site_b_env = RustFSTestEnvironment::new().await?;
+        let mut site_b_env = RustFSTestEnvironment::new_with_management().await?;
         site_b_env.start_rustfs_server_without_cleanup_with_env(&site_env).await?;
 
         let site_a_client = site_a_env.create_s3_client();
@@ -8029,25 +7866,7 @@ async fn test_site_replication_replays_bucket_created_during_peer_outage_real_du
         let key = "after-recovery.txt";
         let payload = b"site replication recovered the missed bucket".to_vec();
 
-        let add_status = site_replication_add(
-            &site_a_env,
-            &[
-                PeerSite {
-                    name: "outage-site-a".to_string(),
-                    endpoint: site_a_env.url.clone(),
-                    access_key: site_a_env.access_key.clone(),
-                    secret_key: site_a_env.secret_key.clone(),
-                    ..Default::default()
-                },
-                PeerSite {
-                    name: "outage-site-b".to_string(),
-                    endpoint: site_b_env.url.clone(),
-                    access_key: site_b_env.access_key.clone(),
-                    secret_key: site_b_env.secret_key.clone(),
-                    ..Default::default()
-                },
-            ],
-        )
+        let add_status = site_endpoints::join_single_nodes(&[("outage-site-a", &site_a_env), ("outage-site-b", &site_b_env)])
         .await?;
         assert!(add_status.success, "unexpected site add result: {add_status:?}");
         wait_for_site_replication_enabled(&site_a_env, 2).await?;
@@ -8110,12 +7929,12 @@ async fn test_site_replication_replays_bucket_created_during_peer_outage_real_du
 async fn test_site_replication_config_broadcast_keeps_reverse_direction_real_dual_node() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
@@ -8124,26 +7943,8 @@ async fn test_site_replication_config_broadcast_keeps_reverse_direction_real_dua
     let target_client = target_env.create_s3_client();
     let bucket = "site-repl-config-broadcast";
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "broadcast-source".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "broadcast-target".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status =
+        site_endpoints::join_single_nodes(&[("broadcast-source", &source_env), ("broadcast-target", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {add_status:?}");
     wait_for_site_replication_enabled(&source_env, 2).await?;
     wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -8252,10 +8053,10 @@ async fn test_site_replication_active_active_converges_without_loops_real_dual_n
         let mut site_env = replication_fast_env();
         site_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
 
-        let mut site_a_env = RustFSTestEnvironment::new().await?;
+        let mut site_a_env = RustFSTestEnvironment::new_with_management().await?;
         site_a_env.start_rustfs_server_with_env(vec![], &site_env).await?;
 
-        let mut site_b_env = RustFSTestEnvironment::new().await?;
+        let mut site_b_env = RustFSTestEnvironment::new_with_management().await?;
         site_b_env.start_rustfs_server_with_env(vec![], &site_env).await?;
 
         let mut proxy_tasks = JoinSet::new();
@@ -8268,26 +8069,8 @@ async fn test_site_replication_active_active_converges_without_loops_real_dual_n
         let site_b_client = site_b_env.create_s3_client();
         let bucket = "site-repl-active-active";
 
-        let add_status = site_replication_add(
-            &site_a_env,
-            &[
-                PeerSite {
-                    name: "active-site-a".to_string(),
-                    endpoint: site_a_env.url.clone(),
-                    access_key: site_a_env.access_key.clone(),
-                    secret_key: site_a_env.secret_key.clone(),
-                    ..Default::default()
-                },
-                PeerSite {
-                    name: "active-site-b".to_string(),
-                    endpoint: site_b_env.url.clone(),
-                    access_key: site_b_env.access_key.clone(),
-                    secret_key: site_b_env.secret_key.clone(),
-                    ..Default::default()
-                },
-            ],
-        )
-        .await?;
+        let add_status =
+            site_endpoints::join_single_nodes(&[("active-site-a", &site_a_env), ("active-site-b", &site_b_env)]).await?;
         assert!(add_status.success, "unexpected site add result: {add_status:?}");
 
         let site_info = wait_for_site_replication_enabled(&site_a_env, 2).await?;
@@ -8301,6 +8084,8 @@ async fn test_site_replication_active_active_converges_without_loops_real_dual_n
             .clone();
         site_a_peer.endpoint = site_a_proxy.clone();
         site_a_peer.sync_state = SyncStatus::Enable;
+        site_endpoints::register_move(&[&site_a_env, &site_b_env], &site_a_env, &site_a_peer, site_a_env.management_url()?)
+            .await?;
         let site_a_edit = site_replication_edit(&site_a_env, "", &site_a_peer).await?;
         assert!(site_a_edit.success, "unexpected site A endpoint edit: {site_a_edit:?}");
 
@@ -8312,6 +8097,8 @@ async fn test_site_replication_active_active_converges_without_loops_real_dual_n
             .clone();
         site_b_peer.endpoint = site_b_proxy.clone();
         site_b_peer.sync_state = SyncStatus::Enable;
+        site_endpoints::register_move(&[&site_a_env, &site_b_env], &site_b_env, &site_b_peer, site_b_env.management_url()?)
+            .await?;
         let site_b_edit = site_replication_edit(&site_a_env, "", &site_b_peer).await?;
         assert!(site_b_edit.success, "unexpected site B endpoint edit: {site_b_edit:?}");
 
@@ -8790,10 +8577,10 @@ async fn test_site_replication_tagging_during_initial_pending_window_converges()
         let mut site_env = replication_fast_env();
         site_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
 
-        let mut site_a_env = RustFSTestEnvironment::new().await?;
+        let mut site_a_env = RustFSTestEnvironment::new_with_management().await?;
         site_a_env.start_rustfs_server_with_env(vec![], &site_env).await?;
 
-        let mut site_b_env = RustFSTestEnvironment::new().await?;
+        let mut site_b_env = RustFSTestEnvironment::new_with_management().await?;
         site_b_env.start_rustfs_server_with_env(vec![], &site_env).await?;
 
         let site_a_client = site_a_env.create_s3_client();
@@ -8807,26 +8594,8 @@ async fn test_site_replication_tagging_during_initial_pending_window_converges()
             mut site_b_response_hold,
         ) = start_replication_counting_proxy_with_tag_hold(&site_b_env.url, &mut proxy_tasks, None).await?;
 
-        let add_status = site_replication_add(
-            &site_a_env,
-            &[
-                PeerSite {
-                    name: "pending-site-a".to_string(),
-                    endpoint: site_a_env.url.clone(),
-                    access_key: site_a_env.access_key.clone(),
-                    secret_key: site_a_env.secret_key.clone(),
-                    ..Default::default()
-                },
-                PeerSite {
-                    name: "pending-site-b".to_string(),
-                    endpoint: site_b_env.url.clone(),
-                    access_key: site_b_env.access_key.clone(),
-                    secret_key: site_b_env.secret_key.clone(),
-                    ..Default::default()
-                },
-            ],
-        )
-        .await?;
+        let add_status =
+            site_endpoints::join_single_nodes(&[("pending-site-a", &site_a_env), ("pending-site-b", &site_b_env)]).await?;
         assert!(add_status.success, "unexpected site add result: {add_status:?}");
 
         let site_info = wait_for_site_replication_enabled(&site_a_env, 2).await?;
@@ -8839,6 +8608,8 @@ async fn test_site_replication_tagging_during_initial_pending_window_converges()
             .clone();
         site_b_peer.endpoint = site_b_proxy.clone();
         site_b_peer.sync_state = SyncStatus::Enable;
+        site_endpoints::register_move(&[&site_a_env, &site_b_env], &site_b_env, &site_b_peer, site_b_env.management_url()?)
+            .await?;
         let edit = site_replication_edit(&site_a_env, "", &site_b_peer).await?;
         assert!(edit.success, "unexpected site B endpoint edit: {edit:?}");
         for env in [&site_a_env, &site_b_env] {
@@ -9054,10 +8825,10 @@ async fn test_site_replication_tagging_lww_converges_active_active_real_dual_nod
         site_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
         site_env.extend_from_slice(FAST_SCANNER_ENV);
 
-        let mut site_a_env = RustFSTestEnvironment::new().await?;
+        let mut site_a_env = RustFSTestEnvironment::new_with_management().await?;
         site_a_env.start_rustfs_server_with_env(vec![], &site_env).await?;
 
-        let mut site_b_env = RustFSTestEnvironment::new().await?;
+        let mut site_b_env = RustFSTestEnvironment::new_with_management().await?;
         site_b_env.start_rustfs_server_with_env(vec![], &site_env).await?;
 
         let mut proxy_tasks = JoinSet::new();
@@ -9071,26 +8842,7 @@ async fn test_site_replication_tagging_lww_converges_active_active_real_dual_nod
         let bucket = "site-repl-tag-lww";
         let key = "lww.txt";
 
-        let add_status = site_replication_add(
-            &site_a_env,
-            &[
-                PeerSite {
-                    name: "lww-site-a".to_string(),
-                    endpoint: site_a_env.url.clone(),
-                    access_key: site_a_env.access_key.clone(),
-                    secret_key: site_a_env.secret_key.clone(),
-                    ..Default::default()
-                },
-                PeerSite {
-                    name: "lww-site-b".to_string(),
-                    endpoint: site_b_env.url.clone(),
-                    access_key: site_b_env.access_key.clone(),
-                    secret_key: site_b_env.secret_key.clone(),
-                    ..Default::default()
-                },
-            ],
-        )
-        .await?;
+        let add_status = site_endpoints::join_single_nodes(&[("lww-site-a", &site_a_env), ("lww-site-b", &site_b_env)]).await?;
         assert!(add_status.success, "unexpected site add result: {add_status:?}");
 
         let site_info = wait_for_site_replication_enabled(&site_a_env, 2).await?;
@@ -9098,15 +8850,16 @@ async fn test_site_replication_tagging_lww_converges_active_active_real_dual_nod
 
         // Route both directions through the counting proxies so inbound
         // replication to B can be held (out-of-order delivery) and observed.
-        for (env_url, proxy_url, label) in [(&site_a_env.url, &site_a_proxy, "A"), (&site_b_env.url, &site_b_proxy, "B")] {
+        for (env, proxy_url, label) in [(&site_a_env, &site_a_proxy, "A"), (&site_b_env, &site_b_proxy, "B")] {
             let mut peer = site_info
                 .sites
                 .iter()
-                .find(|peer| peer.endpoint == *env_url)
+                .find(|peer| peer.endpoint == env.url)
                 .ok_or_else(|| format!("site {label} peer missing from replication info"))?
                 .clone();
             peer.endpoint = proxy_url.clone();
             peer.sync_state = SyncStatus::Enable;
+            site_endpoints::register_move(&[&site_a_env, &site_b_env], env, &peer, env.management_url()?).await?;
             let edit = site_replication_edit(&site_a_env, "", &peer).await?;
             assert!(edit.success, "unexpected site {label} endpoint edit: {edit:?}");
         }
@@ -9256,12 +9009,12 @@ async fn test_site_replication_tagging_lww_converges_active_active_real_dual_nod
 async fn test_site_replication_replicates_policy_backed_user_access_real_dual_node() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
@@ -9275,26 +9028,7 @@ async fn test_site_replication_replicates_policy_backed_user_access_real_dual_no
     let username = "site-repl-user";
     let secret_key = "site-repl-user-secret-key-123456";
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -9344,12 +9078,12 @@ async fn test_site_replication_replicates_group_policy_backed_access_real_dual_n
 {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
@@ -9364,26 +9098,7 @@ async fn test_site_replication_replicates_group_policy_backed_access_real_dual_n
     let username = "site-repl-group-user";
     let secret_key = "site-repl-group-user-secret-key-12";
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -9433,7 +9148,7 @@ async fn test_site_replication_replicates_group_policy_backed_access_real_dual_n
 async fn test_service_account_policy_from_accountinfo_round_trips_real_single_node() -> TestResult {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
@@ -9484,36 +9199,17 @@ async fn test_service_account_policy_from_accountinfo_round_trips_real_single_no
 async fn test_site_replication_replicates_multiple_service_accounts_real_dual_node() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -9584,36 +9280,17 @@ async fn test_site_replication_replicates_multiple_service_accounts_real_dual_no
 async fn test_site_replication_replicates_service_accounts_created_from_sts_session_real_dual_node() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let add_status = site_replication_add(
-        &source_env,
-        &[
-            PeerSite {
-                name: "source-site".to_string(),
-                endpoint: source_env.url.clone(),
-                access_key: source_env.access_key.clone(),
-                secret_key: source_env.secret_key.clone(),
-                ..Default::default()
-            },
-            PeerSite {
-                name: "target-site".to_string(),
-                endpoint: target_env.url.clone(),
-                access_key: target_env.access_key.clone(),
-                secret_key: target_env.secret_key.clone(),
-                ..Default::default()
-            },
-        ],
-    )
-    .await?;
+    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     assert!(add_status.success, "unexpected site add result: {:?}", add_status);
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
@@ -9724,7 +9401,7 @@ async fn test_bucket_resync_restart_revisits_objects_before_out_of_order_checkpo
     let target_bucket = "resync-checkpoint-dst";
     target.create_bucket(target_bucket);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut process_env = replication_fast_env();
     process_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     process_env.extend_from_slice(&[
@@ -9860,7 +9537,7 @@ async fn test_replication_put_and_create_multipart_carry_source_version_id_query
     let target_bucket = "versionid-query-dst";
     target.create_bucket(target_bucket);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_process_env = replication_fast_env();
     source_process_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_process_env.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
@@ -9970,13 +9647,13 @@ async fn test_replication_put_and_create_multipart_carry_source_version_id_query
 async fn test_scanner_never_cascades_inbound_replicas() -> TestResult {
     init_logging();
 
-    let mut env_a = RustFSTestEnvironment::new().await?;
+    let mut env_a = RustFSTestEnvironment::new_with_management().await?;
     let mut env_a_vars = replication_fast_env();
     env_a_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_a.start_rustfs_server_with_env(vec![], &env_a_vars).await?;
 
     // B becomes a replication source itself, driven by its scanner.
-    let mut env_b = RustFSTestEnvironment::new().await?;
+    let mut env_b = RustFSTestEnvironment::new_with_management().await?;
     let mut env_b_vars = replication_fast_env();
     env_b_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_b_vars.extend_from_slice(FAST_SCANNER_ENV);
@@ -10056,7 +9733,7 @@ async fn test_replication_check_flags_multipart_only_version_minting_target() ->
     // PutObject mirrors the source version id; CreateMultipartUpload does not.
     target.assign_own_multipart_version_ids(true);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
@@ -10128,7 +9805,7 @@ async fn test_replication_check_aborts_failed_multipart_probes() -> TestResult {
     let target_bucket = "multipart-cleanup-dst";
     target.create_bucket(target_bucket);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
@@ -10294,7 +9971,7 @@ async fn test_replication_check_flags_version_minting_target() -> TestResult {
     // NoSuchVersion to cleanup's second DELETE, which must count as clean.
     target.reject_unknown_version_deletes(true);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
@@ -10421,7 +10098,7 @@ async fn start_delayed_purge_fixture(
     let target = FakeS3Target::start().await?;
     target.create_bucket(target_bucket);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     source_env
         .start_rustfs_server_with_env(vec![], &delayed_purge_process_env())
         .await?;
@@ -10770,13 +10447,13 @@ async fn build_scanner_compensation_pair(
     source_bucket: &str,
     target_bucket: &str,
 ) -> Result<(RustFSTestEnvironment, RustFSTestEnvironment), Box<dyn Error + Send + Sync>> {
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_process_env = replication_fast_env();
     source_process_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_process_env.extend_from_slice(FAST_SCANNER_ENV);
     source_env.start_rustfs_server_with_env(vec![], &source_process_env).await?;
 
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     target_env.start_rustfs_server_without_cleanup(vec![]).await?;
 
     source_env
@@ -11049,7 +10726,7 @@ async fn start_read_proxy_lab(
     target.create_bucket(target_bucket);
     target.assign_own_version_ids(true);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut process_env = replication_fast_env();
     process_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     process_env.extend_from_slice(&[
@@ -11690,8 +11367,8 @@ async fn test_bucket_replication_sse_c_compressed_passthrough() -> TestResult {
     init_logging();
     const PART_SIZE: usize = 5 * 1024 * 1024;
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
-    let mut target_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
+    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
     let mut source_process_env = replication_fast_env();
     source_process_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_process_env.extend_from_slice(FAST_SCANNER_ENV);
@@ -11841,7 +11518,7 @@ async fn test_bucket_replication_sse_c_compressed_passthrough() -> TestResult {
 }
 
 async fn scanner_cycle(env: &RustFSTestEnvironment) -> Result<u64, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/scanner/status", env.url);
+    let url = format!("{}/rustfs/admin/v3/scanner/status", env.admin_url());
     let response = signed_request(http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
     let report: serde_json::Value = response.json().await?;
     report["metrics"]["current_cycle"]
@@ -11873,7 +11550,7 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     let current_bucket = "current-target-dst";
     current.create_bucket(current_bucket);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(FAST_SCANNER_ENV);
@@ -12241,7 +11918,7 @@ async fn source_delete_marker_unreplicated(
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let url = format!(
         "{}/rustfs/admin/v3/replication/diff?bucket={}&prefix={}",
-        env.url,
+        env.admin_url(),
         urlencoding::encode(bucket),
         urlencoding::encode(key)
     );
@@ -12278,7 +11955,7 @@ async fn replaced_target_fixture(source_bucket: &str) -> Result<ReplacedTargetFi
     let current = FakeS3Target::start().await?;
     current.create_bucket(REPLACED_TARGET_CURRENT_BUCKET);
 
-    let mut source_env = RustFSTestEnvironment::new().await?;
+    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(FAST_SCANNER_ENV);

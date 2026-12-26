@@ -249,8 +249,8 @@ impl DistCluster {
         let mut extra: Vec<(&str, &str)> = replication_fast_env();
         extra.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
         extra.extend_from_slice(FAST_DATA_USAGE_SCANNER_ENV);
-        let source = Self::start_with_env(DistLayout::FourNodeFourDisk, &extra).await?;
-        let target = Self::start_with_env(DistLayout::FourNodeFourDisk, &extra).await?;
+        let source = Self::start_with_management(DistLayout::FourNodeFourDisk, &extra).await?;
+        let target = Self::start_with_management(DistLayout::FourNodeFourDisk, &extra).await?;
         Ok((source, target))
     }
 
@@ -612,7 +612,7 @@ pub(crate) async fn set_remote_target(
     });
     let url = format!(
         "{}/rustfs/admin/v3/set-remote-target?bucket={}",
-        source.nodes[0].url,
+        source.nodes[0].admin_url(),
         urlencoding::encode(source_bucket)
     );
     let response = signed_request(

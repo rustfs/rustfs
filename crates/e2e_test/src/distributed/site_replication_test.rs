@@ -16,35 +16,14 @@ use super::harness::{
     DistCluster, TestResult, cluster_admin_ok, enable_versioning, put_object, unique_bucket, wait_for_replicated_bytes,
     wait_until,
 };
-use crate::common::{init_logging, signed_request};
+use crate::common::init_logging;
+use crate::replication_extension_test::site_endpoints::{self, Site};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{ObjectLockMode, ObjectLockRetention, ObjectLockRetentionMode, ReplicationStatus};
 use http::{Method, StatusCode};
-use rustfs_madmin::{PeerSite, ReplicateAddStatus, SiteReplicationInfo, SyncStatus};
+use rustfs_madmin::{PeerSite, SiteReplicationInfo, SyncStatus};
 use std::time::Duration;
-
-async fn site_replication_add(
-    cluster: &crate::common::RustFSTestClusterEnvironment,
-    sites: &[PeerSite],
-) -> TestResult<ReplicateAddStatus> {
-    let url = format!("{}/rustfs/admin/v3/site-replication/add?replicateILMExpiry=false", cluster.nodes[0].url);
-    let response = signed_request(
-        Method::PUT,
-        &url,
-        &cluster.access_key,
-        &cluster.secret_key,
-        Some(serde_json::to_vec(sites)?),
-        Some("application/json"),
-    )
-    .await?;
-    if response.status() != StatusCode::OK {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("site replication add failed: {status} {body}").into());
-    }
-    Ok(serde_json::from_slice(&response.bytes().await?)?)
-}
 
 async fn site_replication_info(cluster: &crate::common::RustFSTestClusterEnvironment) -> TestResult<SiteReplicationInfo> {
     let body = cluster_admin_ok(cluster, Method::GET, "/rustfs/admin/v3/site-replication/info", None).await?;
@@ -76,29 +55,7 @@ async fn four_node_site_replication_replicates_object_to_peer_site() -> TestResu
     enable_versioning(&client_a, &bucket).await?;
     enable_versioning(&client_b, &bucket).await?;
 
-    let sites = vec![
-        PeerSite {
-            name: "site-a".to_string(),
-            endpoint: site_a.cluster.nodes[0].url.clone(),
-            access_key: site_a.cluster.access_key.clone(),
-            secret_key: site_a.cluster.secret_key.clone(),
-            ..Default::default()
-        },
-        PeerSite {
-            name: "site-b".to_string(),
-            endpoint: site_b.cluster.nodes[0].url.clone(),
-            access_key: site_b.cluster.access_key.clone(),
-            secret_key: site_b.cluster.secret_key.clone(),
-            ..Default::default()
-        },
-    ];
-    let add_status = site_replication_add(&site_a.cluster, &sites).await?;
-    assert!(
-        add_status.success && add_status.err_detail.is_empty() && add_status.initial_sync_error_message.is_empty(),
-        "site replication add reported failure: {add_status:?}"
-    );
-    wait_for_site_replication_enabled(&site_a.cluster).await?;
-    wait_for_site_replication_enabled(&site_b.cluster).await?;
+    pair_sites(&site_a, &site_b).await?;
 
     let info_a = site_replication_info(&site_a.cluster).await?;
     let remote = info_a
@@ -138,7 +95,7 @@ async fn node_admin(
     body: Option<String>,
 ) -> TestResult<(StatusCode, String)> {
     crate::common::admin_request(
-        &cluster.nodes[node_idx].url,
+        &cluster.nodes[node_idx].admin_url(),
         method,
         path_and_query,
         body,
@@ -151,23 +108,17 @@ async fn node_admin(
 /// Pair two clusters through site A's first node and wait until both report
 /// the two-site topology as enabled.
 async fn pair_sites(site_a: &DistCluster, site_b: &DistCluster) -> TestResult {
-    let sites = vec![
-        PeerSite {
-            name: "site-a".to_string(),
-            endpoint: site_a.cluster.nodes[0].url.clone(),
-            access_key: site_a.cluster.access_key.clone(),
-            secret_key: site_a.cluster.secret_key.clone(),
+    let sites = [("site-a", site_a), ("site-b", site_b)].map(|(name, site)| Site {
+        data: PeerSite {
+            name: name.to_string(),
+            endpoint: site.cluster.nodes[0].url.clone(),
+            access_key: site.cluster.access_key.clone(),
+            secret_key: site.cluster.secret_key.clone(),
             ..Default::default()
         },
-        PeerSite {
-            name: "site-b".to_string(),
-            endpoint: site_b.cluster.nodes[0].url.clone(),
-            access_key: site_b.cluster.access_key.clone(),
-            secret_key: site_b.cluster.secret_key.clone(),
-            ..Default::default()
-        },
-    ];
-    let add_status = site_replication_add(&site_a.cluster, &sites).await?;
+        management: site.cluster.nodes[0].admin_url(),
+    });
+    let add_status = site_endpoints::join(&sites).await?;
     assert!(
         add_status.success && add_status.err_detail.is_empty() && add_status.initial_sync_error_message.is_empty(),
         "site replication add reported failure: {add_status:?}"

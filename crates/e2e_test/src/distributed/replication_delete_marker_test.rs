@@ -92,8 +92,8 @@ async fn four_node_bucket_replication_replicates_delete_marker_to_single_node_ta
     let mut extra: Vec<(&str, &str)> = replication_fast_env();
     extra.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     extra.extend_from_slice(FAST_DATA_USAGE_SCANNER_ENV);
-    let source = DistCluster::start_with_env(DistLayout::FourNodeFourDisk, &extra).await?;
-    let mut target = RustFSTestEnvironment::new().await?;
+    let source = DistCluster::start_with_management(DistLayout::FourNodeFourDisk, &extra).await?;
+    let mut target = RustFSTestEnvironment::new_with_management().await?;
     target.start_rustfs_server_without_cleanup(vec![]).await?;
 
     let source_bucket = unique_bucket("dm-src");
@@ -113,7 +113,7 @@ async fn four_node_bucket_replication_replicates_delete_marker_to_single_node_ta
     });
     let url = format!(
         "{}/rustfs/admin/v3/set-remote-target?bucket={}",
-        source.cluster.nodes[0].url,
+        source.cluster.nodes[0].admin_url(),
         urlencoding::encode(&source_bucket)
     );
     let response = signed_request(
