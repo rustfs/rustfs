@@ -1,6 +1,6 @@
 # S3 Tables Catalog Lifecycle
 
-**Use this when:** disabling an object-backed table catalog, cleaning up metadata left by deleted empty tables, diagnosing catalog registration reads, or recovering an interrupted table rename.
+**Use this when:** enabling or disabling an object-backed table catalog, cleaning up metadata left by deleted empty tables, diagnosing catalog registration reads, or recovering an interrupted table rename.
 **Source of truth:** `rustfs/src/admin/handlers/table_catalog/config.rs`, `crates/table-catalog/src/store/cleanup.rs`, and `crates/table-catalog/src/store/registration_cache.rs`.
 
 ## Disable A Table Catalog
@@ -10,6 +10,14 @@ Use `GET /iceberg/v1/buckets/{warehouse}` to inspect the table-bucket configurat
 Delete tables and namespaces through the catalog APIs before disabling. Active namespaces, retained catalog resources, active renames, and unfinished recovery operations block disablement. Do not manually delete internal metadata to bypass these checks. Review the bucket lifecycle configuration: disabling table protection allows existing object expiration rules to apply again.
 
 The server persists an inactive catalog entry before clearing the bucket marker. If marker publication fails, retry the same DELETE; object protection remains until publication succeeds. A subsequent PUT explicitly enables the bucket again, while stale requests cannot reactivate an inactive entry. Re-enable disabled catalogs before rolling back to a version that does not recognize inactive entries.
+
+## Enable A Table Catalog
+
+A signed `PUT /iceberg/v1/buckets/{warehouse}`, or creating a table bucket, turns a bucket into a table bucket. The server publishes the table marker and records the catalog entry as enabling, so from then on every write into the bucket is a table-bucket write. The catalog entry becomes active only after every server has confirmed, through a bucket metadata reload, that the ordinary writes it admitted before it saw the marker have finished.
+
+If a server does not confirm within the 5 s reload deadline, or, once `RUSTFS_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED` is set, an ordinary write runs past the object lock acquire timeout, `PUT /iceberg/v1/buckets/{warehouse}` returns `202 Accepted` with `enablement-pending: true`, and creating a table bucket succeeds with the bucket pending. The reserved catalog prefix is already protected, while reads and writes of other objects keep working. Namespace, table, view and import requests return `503 ServiceUnavailable`, and listing or loading them finds nothing, until enablement finishes. The server finishes enablement in the background as soon as the earlier writes have completed or failed and every server responds, retrying with backoff while a server is unreachable, and a restarted server resumes it. To cancel a pending enablement, disable the bucket without `cleanup=true`; cleanup, deleting the table bucket and an S3 `DeleteBucket` all refuse a pending enablement. The catalog entry becomes active only once every server has confirmed its reload and the table-bucket publication fence, taken exclusively, shows that no fenced ordinary write is left.
+
+By default, ordinary-bucket writes still take the table-bucket publication fence, as releases before the pending enablement did, so a server of either release can enable a table bucket safely; enablement then waits for those writes before it publishes the marker and fails with `503 ServiceUnavailable` when one runs past the object lock acquire timeout. Enablement still waits for every server to confirm its reload in either mode, so while a server is unreachable a newly enabled bucket stays pending until it returns. Set `RUSTFS_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED=true` on every server only after every serving server runs a release with pending enablement: ordinary-bucket writes then take only a node-local gate instead of a cluster-wide lock round. With the setting on, an older server enabling a table bucket would not wait for writes admitted by upgraded servers. Older servers reject an enabling catalog entry, so their requests for that bucket fail until enablement finishes. Before rolling back to such a release, turn the setting off on every server and finish or cancel every pending enablement: an older server cannot read, use or disable a bucket whose catalog entry is still enabling.
 
 ## Clean Up Deleted Empty Tables
 

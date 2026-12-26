@@ -925,6 +925,11 @@ impl ECStore {
         self.ctx.endpoints()
     }
 
+    /// The generation of this store that a pool reload last made live, if it is still alive.
+    pub fn live_generation(&self) -> Option<Arc<Self>> {
+        self.ctx.live_store().filter(|live| live.id == self.id)
+    }
+
     /// Pin the endpoint topology published by this store's instance.
     pub fn instance_endpoint_snapshot(&self) -> Option<Arc<EndpointServerPools>> {
         self.ctx.endpoint_snapshot()

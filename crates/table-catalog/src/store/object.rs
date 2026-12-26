@@ -934,6 +934,67 @@ where
         RUSTFS_META_BUCKET
     }
 
+    async fn put_table_bucket_inner(
+        &self,
+        mut entry: TableBucketEntry,
+        publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<()> {
+        self.validate_store_bucket_entry(&entry)?;
+        let (_permits, fence) = self.table_bucket_write_permits(&entry.table_bucket, publication).await?;
+        let object = self.paths.table_bucket_entry_path(&entry.table_bucket);
+        let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
+        if let Some((current, _)) = self.read_table_bucket_with_etag_unlocked(&entry.table_bucket).await? {
+            if current.active_rename_id.is_some() {
+                return Err(TableCatalogStoreError::Unavailable(format!(
+                    "table bucket {} has an active table rename",
+                    entry.table_bucket
+                )));
+            }
+            entry.updated_at = Some(next_table_catalog_update_time(current.updated_at.as_deref()));
+        }
+        self.write_entry_unlocked_with_fence(
+            self.catalog_bucket(),
+            &object,
+            &entry,
+            TableCatalogPutPrecondition::Any,
+            _guard.write_commit_guards(),
+            publication.map(|_| &fence),
+        )
+        .await
+    }
+
+    // Publication acquires the backup permits before the bucket lock. Taking
+    // them again here would wait behind a backup queued on our own permits.
+    async fn table_bucket_write_permits(
+        &self,
+        table_bucket: &str,
+        publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<(Vec<TableCatalogLockGuard>, TableCatalogObjectMutationFence)> {
+        let migration_permit = publication.and_then(|publication| publication.catalog_migration_read_permit_status());
+        let mut fence = match publication {
+            Some(publication) => {
+                if !publication.holds_table_bucket(table_bucket) || migration_permit == Some(false) {
+                    return Err(TableCatalogStoreError::Unavailable("table bucket publication lease lost".to_string()));
+                }
+                publication.object_mutation_fence().ok_or_else(|| {
+                    TableCatalogStoreError::Unavailable("table bucket publication requires a storage fence".to_string())
+                })?
+            }
+            None => TableCatalogObjectMutationFence::default(),
+        };
+        let mut permits = Vec::new();
+        if migration_permit == Some(true) {
+            self.reject_legacy_catalog_global_state().await?;
+            self.ensure_object_backed_catalog_write_permit_after_lock(table_bucket)
+                .await?;
+        } else {
+            permits.push(self.acquire_table_bucket_registry_write_permit().await?);
+            permits.push(self.acquire_object_backed_catalog_write_permit(table_bucket).await?);
+        }
+        fence.extend_signals(permits.iter().map(TableCatalogLockGuard::lock_lost_signal));
+        Ok((permits, fence))
+    }
+
     pub(super) fn acquire_table_bucket_registry_write_permit(
         &self,
     ) -> BoxFuture<'_, TableCatalogStoreResult<TableCatalogLockGuard>> {
@@ -2188,7 +2249,9 @@ where
                     "object-backed catalog has no entry for table-enabled bucket {table_bucket}"
                 )));
             };
-            if entry.state != TableCatalogEntryState::Active {
+            // An enabling bucket cannot hold tables yet, so it resolves like an active bucket
+            // without tables: ordinary keys stay usable and reserved metadata stays protected.
+            if !matches!(entry.state, TableCatalogEntryState::Active | TableCatalogEntryState::Enabling) {
                 return Err(TableCatalogStoreError::Internal(format!(
                     "table-enabled bucket {table_bucket} has an inactive object-backed catalog entry"
                 )));
@@ -3353,7 +3416,9 @@ where
                             }
                             &mut deleted
                         }
-                        TableCatalogEntryState::Renaming | TableCatalogEntryState::Deleting => {
+                        TableCatalogEntryState::Renaming
+                        | TableCatalogEntryState::Deleting
+                        | TableCatalogEntryState::Enabling => {
                             unreachable!("transient indexes are rejected above")
                         }
                     };
@@ -5710,6 +5775,10 @@ impl<B> TableCatalogStore for ObjectTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.backend.owner()
+    }
+
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>> {
         self.with_catalog_restore_read(table_bucket, async {
             let object = self.paths.table_bucket_entry_path(table_bucket);
@@ -5723,29 +5792,16 @@ where
         .await
     }
 
-    async fn put_table_bucket(&self, mut entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
-        self.validate_store_bucket_entry(&entry)?;
-        let _registry_guard = self.acquire_table_bucket_registry_write_permit().await?;
-        let _migration_guard = self.acquire_object_backed_catalog_write_permit(&entry.table_bucket).await?;
-        let object = self.paths.table_bucket_entry_path(&entry.table_bucket);
-        let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
-        if let Some((current, _)) = self.read_table_bucket_with_etag_unlocked(&entry.table_bucket).await? {
-            if current.active_rename_id.is_some() {
-                return Err(TableCatalogStoreError::Unavailable(format!(
-                    "table bucket {} has an active table rename",
-                    entry.table_bucket
-                )));
-            }
-            entry.updated_at = Some(next_table_catalog_update_time(current.updated_at.as_deref()));
-        }
-        self.write_entry_unlocked(
-            self.catalog_bucket(),
-            &object,
-            &entry,
-            TableCatalogPutPrecondition::Any,
-            _guard.write_commit_guards(),
-        )
-        .await
+    async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
+        self.put_table_bucket_inner(entry, None).await
+    }
+
+    async fn put_table_bucket_with_publication(
+        &self,
+        entry: TableBucketEntry,
+        publication: &dyn TableCommitPublication,
+    ) -> TableCatalogStoreResult<()> {
+        self.put_table_bucket_inner(entry, Some(publication)).await
     }
 
     async fn ensure_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
@@ -5769,6 +5825,50 @@ where
             _guard.write_commit_guards(),
         )
         .await
+    }
+
+    async fn get_table_bucket_versioned(
+        &self,
+        table_bucket: &str,
+    ) -> TableCatalogStoreResult<Option<(TableBucketEntry, Option<String>)>> {
+        self.with_catalog_restore_read(table_bucket, async {
+            Ok(self
+                .read_table_bucket_with_etag_unlocked(table_bucket)
+                .await?
+                .map(|(entry, etag)| (entry, Some(etag))))
+        })
+        .await
+    }
+
+    async fn activate_enabling_table_bucket(
+        &self,
+        table_bucket: &str,
+        expected_version: Option<&str>,
+        publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<bool> {
+        let (_permits, fence) = self.table_bucket_write_permits(table_bucket, publication).await?;
+        let object = self.paths.table_bucket_entry_path(table_bucket);
+        // Enablement, disablement and a re-enablement write the entry under this same lock, so
+        // an entry written again after `expected_version` was read stays as it is.
+        let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
+        let Some((mut entry, etag)) = self.read_table_bucket_with_etag_unlocked(table_bucket).await? else {
+            return Ok(false);
+        };
+        if entry.state != TableCatalogEntryState::Enabling || expected_version != Some(etag.as_str()) {
+            return Ok(false);
+        }
+        entry.state = TableCatalogEntryState::Active;
+        entry.updated_at = Some(next_table_catalog_update_time(entry.updated_at.as_deref()));
+        self.write_entry_unlocked_with_fence(
+            self.catalog_bucket(),
+            &object,
+            &entry,
+            TableCatalogPutPrecondition::IfMatch(etag),
+            _guard.write_commit_guards(),
+            Some(&fence),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn retire_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {

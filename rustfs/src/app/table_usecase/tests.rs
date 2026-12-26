@@ -938,14 +938,12 @@ async fn disable_table_bucket_preserves_objects_and_can_be_reenabled() {
     let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(object_store.clone());
     let catalog = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
     let publication = TableCommitObjectBackend::preauthorized(backend.clone());
-    enable_table_bucket_response(&catalog, &publication, object_store.as_ref(), &bucket)
+    let enablement = TableBucketEnablementContext::for_test(object_store.clone(), false);
+    enable_table_bucket_response(&enablement, &catalog, &publication, &bucket)
         .await
         .unwrap();
-    let rejected = object_store
-        .update_bucket_metadata_config_validated(&bucket, crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG, Vec::new(), || {
-            Err(crate::app::storage_api::table_usecase::StorageError::other("lost publication fence"))
-        })
-        .await;
+    // A delayed rollback from the released publication cannot remove the active marker.
+    let rejected = set_table_bucket_marker(&object_store, &bucket, &publication, false).await;
     assert!(rejected.is_err());
     assert!(
         object_store
@@ -968,6 +966,10 @@ async fn disable_table_bucket_preserves_objects_and_can_be_reenabled() {
         .await
         .unwrap();
     assert!(!response.enabled);
+    let stale = enabled_table_bucket_response(&catalog, &bucket)
+        .await
+        .expect_err("a request finishing after disablement must not report successful enablement");
+    assert_eq!(stale.status_code(), Some(StatusCode::CONFLICT));
     assert!(ensure_table_bucket_entry(&catalog, &bucket, true).await.is_err());
     assert!(
         !object_store
@@ -994,10 +996,15 @@ async fn disable_table_bucket_preserves_objects_and_can_be_reenabled() {
     );
     let publication = TableCommitObjectBackend::preauthorized(backend.clone());
     assert!(
-        enable_table_bucket_response(&catalog, &publication, object_store.as_ref(), &bucket)
-            .await
-            .unwrap()
-            .enabled
+        enable_table_bucket_response(
+            &TableBucketEnablementContext::for_test(object_store.clone(), false),
+            &catalog,
+            &publication,
+            &bucket
+        )
+        .await
+        .unwrap()
+        .enabled
     );
     backend
         .put_object(
@@ -1252,22 +1259,21 @@ fn table_catalog_admin_operation_result_labels_are_stable() {
 }
 
 #[test]
-fn enable_table_bucket_response_fences_before_marker_and_catalog_entry() {
+fn enable_table_bucket_response_publishes_the_marker_before_the_enabling_entry() {
     let src = table_usecase_source();
-    let block = function_block(&src, "fn enable_table_bucket_response");
+    let block = function_block(&src, "fn begin_table_bucket_enablement");
     let publication_fence = block
         .find("TableCommitPublication::begin_table_bucket(publication, bucket)")
         .expect("enable should acquire the table-bucket publication fence");
     let marker_write = block
-        .find("enable_table_bucket_marker(object_store, bucket).await?;")
+        .find("set_table_bucket_marker(object_store, bucket, publication, true).await?;")
         .expect("enable should write the metadata marker");
-    let catalog_entry_write = block
-        .find("ensure_table_bucket_entry(store, bucket, true).await?;")
-        .expect("enable should write the catalog entry");
-
+    let enabling_entry = block
+        .find("entry.state = Enabling;")
+        .expect("enable should store the entry as enabling");
     assert!(
-        publication_fence < marker_write && marker_write < catalog_entry_write,
-        "enable should fence object mutations before writing the metadata marker and catalog entry"
+        publication_fence < marker_write && marker_write < enabling_entry,
+        "the marker must be published under the fence before the entry turns enabling"
     );
 }
 
@@ -1651,6 +1657,29 @@ fn table_maintenance_heartbeat_request_requires_lease_id() {
     .expect_err("heartbeat request should require lease id");
 
     assert!(err.to_string().contains("lease-id"));
+}
+
+#[tokio::test]
+async fn table_bucket_activation_requires_a_versioned_store() {
+    let store = crate::table_catalog::test_support::NoopTableCatalogStore;
+    let result = store.activate_enabling_table_bucket("analytics", None, None).await;
+    assert!(matches!(result, Err(crate::table_catalog::TableCatalogStoreError::Unsupported(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn table_bucket_resume_retries_a_transient_entry_read_before_advancing() {
+    let backend = TestTableCatalogObjectBackend::default();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let mut entry = table_bucket_entry_from_metadata_marker("analytics");
+    entry.state = crate::table_catalog::TableCatalogEntryState::Enabling;
+    store.put_table_bucket(entry.clone()).await.expect("seed pending entry");
+    let path = crate::table_catalog::TableCatalogObjectPaths::default().table_bucket_entry_path("analytics");
+    backend.fail_next_read(store.catalog_bucket(), &path).await;
+    let start = tokio::time::Instant::now();
+    let mut cursor = None;
+    assert_eq!(next_table_bucket_for_resume(&store, &mut cursor).await.unwrap(), Some(entry));
+    assert!(start.elapsed() >= std::time::Duration::from_secs(2));
+    assert!(next_table_bucket_for_resume(&store, &mut cursor).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -16262,6 +16291,7 @@ async fn ensure_table_bucket_entry_seeds_enabled_bucket_before_namespace_create(
     assert_eq!(table_bucket.table_bucket, "warehouse");
     assert_eq!(table_bucket.catalog_type, crate::table_catalog::TABLE_BUCKET_CATALOG_TYPE);
     assert_eq!(table_bucket.warehouse_root, "s3://warehouse/");
+    assert_eq!(table_bucket.state, crate::table_catalog::TableCatalogEntryState::Active);
 }
 
 #[tokio::test]
@@ -18022,16 +18052,17 @@ async fn cold_object_registration_completes_while_other_bucket_backup_waits() {
 pub(crate) async fn create_dropped_empty_tables_for_cleanup<S, B>(
     catalog: &S,
     backend: &B,
-    object_store: &ECStore,
+    object_store: &std::sync::Arc<ECStore>,
     bucket: &str,
     table_count: usize,
 ) -> Vec<String>
 where
-    S: TableCatalogStore + ?Sized,
+    S: TableCatalogStore + Clone + 'static,
     B: TableCatalogObjectBackend,
 {
     object_store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
-    enable_table_bucket_response(catalog, &TableCommitObjectBackend::trusted(backend.clone()), object_store, bucket)
+    let enablement = TableBucketEnablementContext::for_test(std::sync::Arc::clone(object_store), false);
+    enable_table_bucket_response(&enablement, catalog, &TableCommitObjectBackend::trusted(backend.clone()), bucket)
         .await
         .unwrap();
     let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
@@ -18104,7 +18135,8 @@ async fn object_catalog_registration_cache_checks_real_records_without_additiona
         .make_bucket(&bucket, &MakeBucketOptions::default())
         .await
         .unwrap();
-    enable_table_bucket_response(&catalog, &TableCommitObjectBackend::trusted(backend.clone()), &object_store, &bucket)
+    let enablement = TableBucketEnablementContext::for_test(object_store.clone(), false);
+    enable_table_bucket_response(&enablement, &catalog, &TableCommitObjectBackend::trusted(backend.clone()), &bucket)
         .await
         .unwrap();
     let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
@@ -18194,7 +18226,7 @@ async fn cleanup_empty_table_bucket_reclaims_twenty_dropped_tables_and_allows_bu
         backend.clone(),
         crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
     );
-    let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 20).await;
+    let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 20).await;
     assert!(
         disable_table_bucket_response(
             &catalog,
@@ -18371,7 +18403,7 @@ async fn cleanup_empty_table_bucket_validates_authorization_and_metadata_before_
         backend.clone(),
         crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
     );
-    let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 2).await;
+    let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 2).await;
     let publication = TableCommitObjectBackend::rolling_upgrade(backend.clone());
     assert!(
         cleanup_empty_table_bucket_response(&catalog, &publication, object_store.as_ref(), &bucket)
@@ -18444,7 +18476,7 @@ async fn cleanup_empty_table_bucket_retries_after_marker_write_rejection() {
         backend.clone(),
         crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
     );
-    let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 2).await;
+    let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 2).await;
     let publication = TableCommitObjectBackend::trusted(backend.clone());
     TableCommitPublication::begin_table_bucket(&publication, &bucket)
         .await
@@ -18516,7 +18548,7 @@ async fn cleanup_empty_table_bucket_reads_incarnation_after_publication_wait() {
         backend.clone(),
         crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
     );
-    create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 0).await;
+    create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 0).await;
     let original_incarnation = object_store.bucket_incarnation_id_from_disk(&bucket).await.unwrap();
     let publication_lock = crate::table_catalog::default_table_bucket_publication_lock_path();
     let guard = backend.acquire_write_lock(&bucket, &publication_lock).await.unwrap();
@@ -18572,8 +18604,7 @@ async fn cleanup_empty_table_bucket_retries_metadata_delete_failures_without_rem
             backend.clone(),
             crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
         );
-        let mut metadata_objects =
-            create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 3).await;
+        let mut metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 3).await;
         metadata_objects.sort();
         let paths = TableCatalogObjectPaths::default();
         let index_prefix = paths.warehouse_index_entries_prefix(&bucket);
@@ -18653,7 +18684,7 @@ async fn cleanup_empty_table_bucket_retries_partial_warehouse_index_deletion() {
         backend.clone(),
         crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
     );
-    create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 2).await;
+    create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 2).await;
     let index_prefix = TableCatalogObjectPaths::default().warehouse_index_entries_prefix(&bucket);
     let indexes = backend.list_objects(RUSTFS_META_BUCKET, &index_prefix).await.unwrap();
     assert!(indexes.len() >= 2);
@@ -18721,7 +18752,7 @@ async fn cleanup_empty_table_bucket_stops_before_delete_when_publication_lease_i
         backend.clone(),
         crate::table_catalog::TableCatalogBackingMode::ObjectBacked,
     );
-    let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, object_store.as_ref(), &bucket, 1).await;
+    let metadata_objects = create_dropped_empty_tables_for_cleanup(&catalog, &backend, &object_store, &bucket, 1).await;
     let index_prefix = TableCatalogObjectPaths::default().warehouse_index_entries_prefix(&bucket);
     let indexes = backend.list_objects(RUSTFS_META_BUCKET, &index_prefix).await.unwrap();
     let publication = TableCommitObjectBackend::trusted(backend.clone());

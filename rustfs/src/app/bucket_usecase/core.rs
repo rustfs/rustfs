@@ -355,6 +355,7 @@ impl DefaultBucketUsecase {
                 authorize_request(&mut envelope, Action::S3Action(S3Action::ForceDeleteBucketAction)).await?;
             }
 
+            crate::app::table_usecase::bucket_config::refuse_bucket_delete_while_enabling(store.clone(), &bucket).await?;
             bucket_engine::lifecycle::before_delete_bucket(EngineRegistry::global(), &bucket, force).await?;
 
             // Keep the local namespace mutation and its peer hook ordered across

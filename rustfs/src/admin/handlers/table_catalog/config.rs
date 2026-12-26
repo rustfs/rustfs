@@ -42,6 +42,7 @@ pub struct EnableTableBucketHandler {}
 #[async_trait::async_trait]
 impl Operation for EnableTableBucketHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        use crate::app::bucket_usecase::notify_table_bucket_metadata_reload;
         let warehouse = warehouse_from_params(&params)?;
         let resource = TableCatalogResource::warehouse(&warehouse);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::SetTableBucketAction).await?;
@@ -51,10 +52,23 @@ impl Operation for EnableTableBucketHandler {
             .ok_or_else(|| table_catalog_internal_error("request object store is not initialized"))?;
         let store = table_catalog_store_from_backend(backend.clone())?;
         let publication = TableCommitObjectBackend::preauthorized(backend);
-        let response = enable_table_bucket_response(&store, &publication, object_store.as_ref(), &warehouse).await?;
-        crate::app::bucket_usecase::notify_table_bucket_metadata_reload(warehouse.clone(), "enable table bucket", app_context)
-            .await;
-        build_json_response(StatusCode::OK, &response)
+        let enablement = crate::app::table_usecase::bucket_config::TableBucketEnablementContext::for_request(
+            object_store,
+            app_context.as_deref(),
+        );
+        let response = enable_table_bucket_response(&enablement, &store, &publication, &warehouse).await?;
+        let reload = notify_table_bucket_metadata_reload(warehouse.clone(), "enable table bucket", app_context);
+        // A pending enablement already protects the bucket, and a background completer finishes
+        // it. A busy or unreachable peer would hold this broadcast as long as it held the drain,
+        // so it does not delay the answer; the completer reloads every peer when it finishes.
+        let status = if response.enablement_pending {
+            tokio::spawn(reload);
+            StatusCode::ACCEPTED
+        } else {
+            reload.await;
+            StatusCode::OK
+        };
+        build_json_response(status, &response)
     }
 }
 

@@ -425,6 +425,10 @@ pub fn reload_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> BoxFuture<'_, 
         if api.endpoints().get_nodes().len() >= 16 {
             let sys = bucket_metadata_sys_of(&api.ctx)?;
             let sys = sys.read().await.clone();
+            // A lazy load in flight may have read the metadata before this reload's change, so
+            // wait for it: once it has published, the authoritative reload below replaces it.
+            // Released before the uncached read, which a later load need not wait for.
+            let load_guard = sys.lazy_load_lock(bucket).lock_owned().await;
             let is_cached = sys.metadata_map.read().await.contains_key(bucket);
             if !is_cached {
                 let reload_epoch = sys.advance_override_publish_epoch(bucket);
@@ -432,6 +436,7 @@ pub fn reload_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> BoxFuture<'_, 
                 sys.missing_buckets.invalidate(bucket).await;
                 sys.fabricated_metadata.write().await.remove(bucket);
                 api.ctx.bucket_validation_caches.invalidate(bucket);
+                drop(load_guard);
                 let (metadata, persisted) = load_bucket_metadata_parse_with_presence(Arc::clone(&api), bucket, false).await?;
                 #[cfg(test)]
                 sys.maybe_pause_uncached_reload_before_publish(bucket, reload_epoch).await;

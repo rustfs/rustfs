@@ -179,14 +179,59 @@ fn direct_namespace_children(
 
 #[async_trait::async_trait]
 pub trait TableCatalogStore: Send + Sync {
+    /// The server this store was built for; see [`EcStoreTableCatalogObjectBackend::with_owner`].
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
+
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>>;
 
     async fn put_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()>;
+
+    /// Write an enablement transition under the caller's publication lease. A store
+    /// that cannot propagate the lease to the mutation must reject the transition.
+    async fn put_table_bucket_with_publication(
+        &self,
+        _entry: TableBucketEntry,
+        _publication: &dyn TableCommitPublication,
+    ) -> TableCatalogStoreResult<()> {
+        Err(TableCatalogStoreError::Unsupported(
+            "fenced table bucket writes are unavailable".to_string(),
+        ))
+    }
 
     async fn ensure_table_bucket(&self, _entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
         Err(TableCatalogStoreError::Unsupported(
             "table bucket initialization is not supported by this catalog store".to_string(),
         ))
+    }
+
+    /// Reads a table-bucket entry with an opaque version that changes on every write of the
+    /// entry. Stores without versions return `None`.
+    async fn get_table_bucket_versioned(
+        &self,
+        table_bucket: &str,
+    ) -> TableCatalogStoreResult<Option<(TableBucketEntry, Option<String>)>> {
+        Ok(self.get_table_bucket(table_bucket).await?.map(|entry| (entry, None)))
+    }
+
+    /// Turns an `Enabling` table-bucket entry `Active`, only while it is still the entry version
+    /// `expected_version` read before the drain, in one conditional write. Returns whether this
+    /// call activated it: `false` when the entry is missing, retired, already active, or was
+    /// written again in the meantime. Stores without conditional writes cannot activate.
+    ///
+    /// Catalog read permits that `publication` holds are not acquired again, because a waiting
+    /// backup or restore would block the second acquisition. The write fails once `publication`
+    /// has lost one of its locks.
+    async fn activate_enabling_table_bucket(
+        &self,
+        table_bucket: &str,
+        _expected_version: Option<&str>,
+        _publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<bool> {
+        Err(TableCatalogStoreError::Unsupported(format!(
+            "table bucket {table_bucket} needs a catalog store with conditional activation"
+        )))
     }
 
     /// Persists an inactive entry only when no namespace or retained resource exists,
@@ -972,6 +1017,10 @@ pub(crate) fn catalog_list_next_continuation(
 
 #[async_trait::async_trait]
 pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
+
     fn prepared_catalog_object_reader(&self) -> TableCatalogStoreResult<&dyn CatalogObjectReader> {
         Err(TableCatalogStoreError::Unsupported(
             "prepared catalog object reader is unavailable".into(),
@@ -1922,6 +1971,12 @@ impl<B> TableCatalogStore for ConfiguredTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        match self {
+            Self::ObjectBacked(store) => store.owner(),
+        }
+    }
+
     async fn get_table_bucket(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<TableBucketEntry>> {
         match self {
             Self::ObjectBacked(store) => store.get_table_bucket(table_bucket).await,
@@ -1934,9 +1989,43 @@ where
         }
     }
 
+    async fn put_table_bucket_with_publication(
+        &self,
+        entry: TableBucketEntry,
+        publication: &dyn TableCommitPublication,
+    ) -> TableCatalogStoreResult<()> {
+        match self {
+            Self::ObjectBacked(store) => store.put_table_bucket_with_publication(entry, publication).await,
+        }
+    }
+
     async fn ensure_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
         match self {
             Self::ObjectBacked(store) => store.ensure_table_bucket(entry).await,
+        }
+    }
+
+    async fn get_table_bucket_versioned(
+        &self,
+        table_bucket: &str,
+    ) -> TableCatalogStoreResult<Option<(TableBucketEntry, Option<String>)>> {
+        match self {
+            Self::ObjectBacked(store) => store.get_table_bucket_versioned(table_bucket).await,
+        }
+    }
+
+    async fn activate_enabling_table_bucket(
+        &self,
+        table_bucket: &str,
+        expected_version: Option<&str>,
+        publication: Option<&dyn TableCommitPublication>,
+    ) -> TableCatalogStoreResult<bool> {
+        match self {
+            Self::ObjectBacked(store) => {
+                store
+                    .activate_enabling_table_bucket(table_bucket, expected_version, publication)
+                    .await
+            }
         }
     }
 
@@ -2394,6 +2483,7 @@ pub struct EcStoreTableCatalogObjectBackend<S> {
     store: Arc<S>,
     registration_cache: TableCatalogRegistrationCache,
     managed_candidate_reader: Option<Arc<dyn CatalogManagedCandidateReader>>,
+    owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl<S> Clone for EcStoreTableCatalogObjectBackend<S> {
@@ -2402,6 +2492,7 @@ impl<S> Clone for EcStoreTableCatalogObjectBackend<S> {
             store: self.store.clone(),
             registration_cache: self.registration_cache.clone(),
             managed_candidate_reader: self.managed_candidate_reader.clone(),
+            owner: self.owner.clone(),
         }
     }
 }
@@ -2419,7 +2510,15 @@ where
             store,
             registration_cache,
             managed_candidate_reader: None,
+            owner: None,
         }
+    }
+
+    /// Records the server that owns the storage, so work started from a catalog call can run
+    /// with that server's context rather than the process's.
+    pub fn with_owner(mut self, owner: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     pub fn new_with_managed_candidate_reader(store: Arc<S>, reader: Arc<dyn CatalogManagedCandidateReader>) -> Self {
@@ -2427,6 +2526,7 @@ where
             store,
             registration_cache: TableCatalogRegistrationCache::default(),
             managed_candidate_reader: Some(reader),
+            owner: None,
         }
     }
 }
@@ -2438,6 +2538,10 @@ impl<S> TableCatalogObjectBackend for EcStoreTableCatalogObjectBackend<S>
 where
     S: TableCatalogStorage,
 {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.owner.as_deref()
+    }
+
     async fn read_table_bucket_incarnation(&self, bucket: &str) -> TableCatalogStoreResult<Uuid> {
         let metadata = self
             .store

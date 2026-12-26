@@ -80,10 +80,13 @@ pub(crate) async fn init_embedded_startup_runtime_services(
     async move {
         init_embedded_optional_service_runtime(config, store.clone()).await;
         let buckets = init_embedded_bucket_metadata_runtime(store.clone(), &ctx).await?;
-        let iam_bootstrap = init_embedded_iam_runtime(store, ctx.clone(), readiness, server_ctx.clone())
+        let iam_bootstrap = init_embedded_iam_runtime(store.clone(), ctx.clone(), readiness, server_ctx.clone())
             .await
             .map_err(|err| std::io::Error::other(format!("IAM bootstrap setup: {err}")))?;
         init_embedded_notification_runtime(endpoint_pools, buckets).await;
+        crate::app::table_usecase::bucket_config::spawn_pending_table_bucket_enablement_resume(
+            crate::app::table_usecase::bucket_config::TableBucketEnablementContext::for_server(store, server_ctx.clone()),
+        );
         #[cfg(feature = "swift")]
         let swift_expiration_worker =
             rustfs_protocols::swift::expiration_worker::start_global_expiration_worker(ctx.clone()).await;
@@ -148,6 +151,9 @@ pub(crate) async fn init_startup_runtime_services(
         spawn_site_replication_reconcile_task_for_endpoints(ctx.clone(), &endpoint_pools);
         let oidc_recovery = init_auth_integrations(ctx.child_token()).await?;
         init_notification_runtime(endpoint_pools, buckets).await?;
+        crate::app::table_usecase::bucket_config::spawn_pending_table_bucket_enablement_resume(
+            crate::app::table_usecase::bucket_config::TableBucketEnablementContext::for_server(store.clone(), server_ctx.clone()),
+        );
         let enable_scanner = init_background_service_runtime(store.clone()).await?;
         init_observability_runtime(store.clone(), ctx.clone()).await;
         let heartbeat = start_heartbeat_runtime(heartbeat_config.clone(), heartbeat_nodes, store.clone(), &ctx)?;

@@ -87,7 +87,10 @@ pub(crate) async fn create_table_bucket(
                 }
                 error => TableBucketError::Internal(format!("failed to create table bucket {name_owned}: {error}")),
             })?;
-        if let Err(error) = enable_table_bucket_response(&store, &publication, object_store.as_ref(), &name_owned).await {
+        // A pending enablement already has a background completer; the bucket is created.
+        let enablement = TableBucketEnablementContext::for_request(object_store.clone(), app_context.as_deref());
+        let enabled = enable_table_bucket_response(&enablement, &store, &publication, &name_owned).await;
+        if let Err(error) = enabled {
             let _ = object_store.delete_bucket(&name_owned, &DeleteBucketOptions::default()).await;
             crate::app::bucket_usecase::notify_table_bucket_metadata_reload(
                 name_owned.clone(),
@@ -278,9 +281,9 @@ async fn delete_table_bucket_locked(
 
     // The marker stays until the bucket is gone, so data-plane authorization
     // never has an off window.
-    if let Err(error) = retire_table_bucket_entry_for_delete(&store, &publication, object_store.as_ref(), &name).await {
-        return Err(table_bucket_error_from_s3(error));
-    }
+    let was_active = retire_table_bucket_entry_for_delete(&store, &publication, object_store.as_ref(), &name)
+        .await
+        .map_err(table_bucket_error_from_s3)?;
     let delete_result = object_store
         .delete_bucket_with_notification_under_publication_lock(&name, false)
         .await;
@@ -296,8 +299,15 @@ async fn delete_table_bucket_locked(
             // Restore the retired entry under the same fence. Dropping it first
             // would leave the entry Deleted while the marker is still active and
             // let an enable or a namespace creation interleave.
-            let rollback = enable_table_bucket_response(&store, &publication, object_store.as_ref(), &name).await;
+            let rollback =
+                restore_table_bucket_after_failed_delete(&store, &publication, object_store.as_ref(), &name, was_active).await;
             drop(fence);
+            // The rollback may have stored the entry even if it then failed; the completer exits
+            // when there is no enabling entry.
+            if !was_active {
+                let enablement = TableBucketEnablementContext::for_request(object_store.clone(), app_context.as_deref());
+                crate::app::table_usecase::bucket_config::spawn_table_bucket_enablement_completer(enablement, name.clone());
+            }
             if let Err(rollback) = rollback {
                 return Err(TableBucketError::Internal(format!(
                     "failed to delete table bucket {name}: {error}; restoring its table entry also failed: {rollback}"

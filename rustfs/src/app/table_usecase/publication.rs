@@ -818,6 +818,10 @@ impl<B> crate::table_catalog::TableCatalogObjectBackend for TableCommitObjectBac
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
+    fn owner(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.backend.owner()
+    }
+
     async fn read_table_bucket_incarnation(&self, bucket: &str) -> crate::table_catalog::TableCatalogStoreResult<Uuid> {
         self.backend.read_table_bucket_incarnation(bucket).await
     }

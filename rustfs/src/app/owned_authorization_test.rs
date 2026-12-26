@@ -333,6 +333,8 @@ async fn table_publication_guard_timeout_blocks_put_delete_and_multipart_authori
     use http_body_util::BodyExt as _;
     use std::time::Duration;
 
+    // Until the fleet is confirmed, every content mutation takes the table-bucket fence.
+    let _fleet = crate::storage::authorization::ordinary_bucket_write_gate_for_test(false);
     let store = crate::app::gating_test_env::shared_gating_ecstore().await;
     let server_ctx = ServerContextSlot::new();
     assert!(server_ctx.install(Arc::new(AppContext::new(Arc::clone(&store), Arc::new(UnreadyIam), Arc::new(TestKms)))));

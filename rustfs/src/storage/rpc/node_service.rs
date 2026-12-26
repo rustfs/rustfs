@@ -12815,6 +12815,64 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn load_bucket_metadata_of_a_table_bucket_drains_ordinary_writes_before_answering() {
+        use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let bucket = format!("reload-drain-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let service =
+            super::make_server_for_slot(crate::storage::authorization::tests::fixture::server_context(Arc::clone(&store)));
+        let reload = || {
+            service.load_bucket_metadata(Request::new(LoadBucketMetadataRequest {
+                bucket: bucket.clone(),
+                scanner_maintenance_change: true,
+            }))
+        };
+        let admission = crate::storage::authorization::hold_ordinary_bucket_write_gate_for_test(&store, &bucket).await;
+
+        // An ordinary bucket's reload does not wait for its writes.
+        let ordinary = tokio::time::timeout(std::time::Duration::from_secs(2), reload())
+            .await
+            .expect("an ordinary bucket's reload must not wait for its writes")
+            .expect("rpc should reply");
+        assert!(ordinary.into_inner().success);
+
+        // A table bucket's reload records the scanner change, then waits for the earlier write.
+        crate::app::table_usecase::bucket_config::enable_table_bucket_marker(store.as_ref(), &bucket)
+            .await
+            .expect("publish the table marker");
+        let generation = rustfs_scanner::scanner_maintenance_generation();
+        let draining = reload();
+        tokio::pin!(draining);
+        tokio::select! {
+            _ = &mut draining => panic!("a table bucket's reload must wait for the admitted ordinary-bucket write"),
+            _ = async {
+                while rustfs_scanner::scanner_maintenance_generation() == generation {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("the reload should record the scanner change first"),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut draining)
+                .await
+                .is_err(),
+            "a table bucket's reload must wait for the admitted ordinary-bucket write"
+        );
+        drop(admission);
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(5), draining)
+            .await
+            .expect("the reload should answer once the write finishes")
+            .expect("rpc should reply")
+            .into_inner();
+        assert!(drained.success, "{:?}", drained.error_info);
+    }
+
+    #[tokio::test]
     async fn test_load_bucket_metadata_failure_skips_scanner_maintenance() {
         let service = create_test_node_service();
         let maintenance_generation = rustfs_scanner::scanner_maintenance_generation();
