@@ -109,11 +109,10 @@ fn belongs(
     })
 }
 
-pub(super) async fn owned_ledger(req: &AdminRequest, deployment: Uuid) -> S3Result<SiteReplicationRepairState> {
-    let owner = caller_digest(req)?;
+pub(super) async fn owned_ledger(owner: &[u8; 32], deployment: Uuid) -> S3Result<SiteReplicationRepairState> {
     let mut ledger = read_scoped_repair_state(&HOST).await?;
     let now = OffsetDateTime::now_utc();
-    ledger.operations.retain(|id, op| belongs(id, op, deployment, &owner, now));
+    ledger.operations.retain(|id, op| belongs(id, op, deployment, owner, now));
     Ok(ledger)
 }
 
@@ -240,7 +239,7 @@ pub(in crate::admin::handlers) async fn visible(
     admitted_by: Option<OffsetDateTime>,
 ) -> S3Result<Option<Value>> {
     let owner = caller_digest(req)?;
-    let ledger = owned_ledger(req, store.id).await?;
+    let ledger = owned_ledger(&owner, store.id).await?;
     let Some(op) = ledger.operations.get(&id.to_string()) else { return Ok(None) };
     if admitted_by.is_some_and(|cutoff| op.created_at.is_none_or(|time| time > cutoff)) {
         return Ok(None);

@@ -13,6 +13,7 @@ use super::{
 };
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
 use crate::admin::handlers::admin_v5::deployment_methods;
+use crate::admin::handlers::operation_claims_v5::credential_digest;
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
 use crate::admin::handlers::site_resync_v5::check_context;
 use crate::admin::runtime_sources::AppContext;
@@ -63,7 +64,7 @@ fn unavailable() -> S3Error {
     s3_error!(ServiceUnavailable)
 }
 
-async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppContext>> {
+async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<(Arc<AppContext>, [u8; 32])> {
     if !req.body_is_known_empty() {
         return Err(s3_error!(InvalidArgument));
     }
@@ -79,7 +80,7 @@ async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppC
     if repair {
         reject_site_replicator_on_public_admin(&cred)?;
     }
-    Ok(context)
+    Ok((context, credential_digest(&cred)))
 }
 
 fn selected<'a>(state: &'a SiteReplicationState, id: &str) -> S3Result<&'a PeerInfo> {
@@ -137,7 +138,7 @@ fn peer_metadata(peer: &PeerInfo, info: &SRInfo) -> S3Result<Value> {
 impl Operation for GetSiteReplicationMetadataV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let site = filter(req.uri().query())?;
-        let context = authorize(&req, AdminAction::SiteReplicationInfoAction).await?;
+        let (context, _) = authorize(&req, AdminAction::SiteReplicationInfoAction).await?;
         let state = load_site_replication_state().await?;
         let result = metadata(&state, site.as_deref()).await?;
         check_context(&req, &context)?;
@@ -239,14 +240,14 @@ fn repair_status(enabled: bool, operation: Option<&SiteReplicationRepairOperatio
 impl Operation for GetSiteRepairStatusV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let site = filter(req.uri().query())?;
-        let context = authorize(&req, AdminAction::SiteReplicationOperationAction).await?;
+        let (context, owner) = authorize(&req, AdminAction::SiteReplicationOperationAction).await?;
         let state = load_site_replication_state().await?;
         if let Some(id) = &site {
             selected(&state, id)?;
         }
         let result = if state.enabled() {
             let mut ledger = read_site_replication_repair_state().await?;
-            let scoped = super::repair_v5::owned_ledger(&req, context.object_store().id).await?;
+            let scoped = super::repair_v5::owned_ledger(&owner, context.object_store().id).await?;
             ledger.operations.extend(scoped.operations);
             repair_status(true, latest(&ledger, site.as_deref())?, site.as_deref())?
         } else {
@@ -309,11 +310,11 @@ pub(super) fn render_operation(operation: &SiteReplicationRepairOperation) -> S3
 /// exactly and reauthorize against the original global repair action.
 pub(in crate::admin::handlers) async fn repair_operation(req: &AdminRequest, name: &str) -> S3Result<Option<Value>> {
     let Some(id) = name.strip_prefix(REPAIR_PREFIX) else { return Ok(None) };
-    let context = authorize(req, AdminAction::SiteReplicationOperationAction).await?;
+    let (context, owner) = authorize(req, AdminAction::SiteReplicationOperationAction).await?;
     if !valid_operation_id(id) {
         return Err(s3_error!(NoSuchKey));
     }
-    let scoped = super::repair_v5::owned_ledger(req, context.object_store().id).await?;
+    let scoped = super::repair_v5::owned_ledger(&owner, context.object_store().id).await?;
     let ledger = if scoped.operations.contains_key(id) {
         scoped
     } else {
@@ -451,7 +452,7 @@ impl Operation for GetSiteRemovalCapabilitiesV5Handler {
         if req.uri().query().is_some_and(|query| !query.is_empty()) {
             return Err(s3_error!(InvalidArgument));
         }
-        let context = authorize(&req, AdminAction::SiteReplicationRemoveAction).await?;
+        let (context, _) = authorize(&req, AdminAction::SiteReplicationRemoveAction).await?;
         let result = removal_capabilities(&req, &context, "GetSiteRemovalCapabilities").await?;
         check_context(&req, &context)?;
         owned_json_response(StatusCode::OK, &result)

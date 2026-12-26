@@ -371,7 +371,7 @@ async fn submit(req: Arc<AdminRequest>, store: Arc<ECStore>, mut request: input:
     })
     .await
     .map_err(|_| unavailable())??;
-    visible(&req, &store, id, None).await?.ok_or_else(unavailable)
+    visible_to(&req, &store, id, None, owner).await?.ok_or_else(unavailable)
 }
 
 #[async_trait::async_trait]
@@ -426,6 +426,18 @@ pub(in crate::admin::handlers) async fn visible(
     admitted_by: Option<OffsetDateTime>,
 ) -> S3Result<Option<Value>> {
     let owner = caller_digest(req)?;
+    visible_to(req, store, id, admitted_by, owner).await
+}
+
+// Get/ListOperations install request info. A direct mutation already
+// authenticated its owner and must not require that extra envelope state.
+async fn visible_to(
+    req: &AdminRequest,
+    store: &Arc<ECStore>,
+    id: Uuid,
+    admitted_by: Option<OffsetDateTime>,
+    owner: [u8; 32],
+) -> S3Result<Option<Value>> {
     let state = load_site_replication_state().await?;
     let Some((_, receipt)) = find(&state, store.id, &owner, id) else { return Ok(None) };
     if admitted_by.is_some_and(|cutoff| receipt.admitted_at > cutoff) || expired(receipt, OffsetDateTime::now_utc()) {
