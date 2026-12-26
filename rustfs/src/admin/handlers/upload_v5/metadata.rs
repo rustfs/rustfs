@@ -1,0 +1,118 @@
+// Copyright 2024 RustFS Team
+// Licensed under the Apache License, Version 2.0.
+
+use super::*;
+use zeroize::Zeroizing;
+
+pub(in crate::admin::handlers) struct MetadataUploads(Caller);
+
+pub(in crate::admin::handlers) struct Archive {
+    pub revision: Uuid,
+    pub digest: String,
+    pub body: Zeroizing<Vec<u8>>,
+}
+
+pub(in crate::admin::handlers) fn parse_name(name: &str) -> S3Result<Uuid> {
+    name.strip_prefix("uploads/")
+        .and_then(|value| value.strip_prefix(BUCKET_UPLOAD_PREFIX))
+        .and_then(canonical_id)
+        .ok_or_else(|| s3_error!(InvalidArgument, "expected a bucket metadata upload"))
+}
+
+impl MetadataUploads {
+    pub(in crate::admin::handlers) async fn authenticate(req: &mut AdminRequest) -> S3Result<Self> {
+        Caller::authenticate(req, Purpose::BucketMetadataImport).await.map(Self)
+    }
+
+    pub(in crate::admin::handlers) fn store(&self) -> &Arc<ECStore> {
+        &self.0.store
+    }
+
+    pub(in crate::admin::handlers) fn lock(&self) -> String {
+        self.0.lock()
+    }
+
+    pub(in crate::admin::handlers) async fn read(&self, req: &mut AdminRequest, id: Uuid) -> S3Result<Archive> {
+        self.0.reauthorize(req).await?;
+        let StoredUpload { upload, storage_etag } = self.0.active_upload(id).await?;
+        if upload.state != State::Ready {
+            return Err(conflict());
+        }
+        let (sealed, info) = com::read_config_limited_preserve_empty_with_metadata_opts(
+            self.store().clone(),
+            &self.0.record(id),
+            &StorageObjectOptions::default(),
+            MAX_BUCKET_METADATA_IMPORT_SIZE + 128 * 1024,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        if info.etag.as_ref() != Some(&storage_etag) {
+            return Err(conflict());
+        }
+        let app = app_context_from_envelope(req.envelope())
+            .filter(|app| Arc::ptr_eq(&app.object_store(), self.store()))
+            .ok_or_else(unavailable)?;
+        let root = app
+            .action_credentials_ref()
+            .get_shared()
+            .map(|credential| credential.secret_key.as_bytes().to_vec())
+            .filter(|key| !key.is_empty());
+        let keys: Vec<_> = rustfs_iam::keyring::decrypt_keys()
+            .into_iter()
+            .chain(root)
+            .map(Zeroizing::new)
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let body = keys
+                .iter()
+                .find_map(|key| rustfs_crypto::decrypt_stream_io(key, &sealed).ok())
+                .map(Zeroizing::new)
+                .ok_or_else(unavailable)?;
+            if !upload.binding.matches(&body, upload.binding.size()?) {
+                return Err(unavailable());
+            }
+            Ok(Archive {
+                revision: upload.revision,
+                digest: upload.binding.sha256,
+                body,
+            })
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    // The caller serializes apply with upload writes/deletion and makes the
+    // request claim durable before consuming the encrypted archive.
+    pub(in crate::admin::handlers) async fn consume(&self, req: &mut AdminRequest, id: Uuid, revision: Uuid) -> S3Result<()> {
+        self.0.reauthorize(req).await?;
+        let StoredUpload {
+            mut upload,
+            storage_etag,
+        } = self.0.active_upload(id).await?;
+        if upload.state != State::Ready || upload.revision != revision {
+            return Err(conflict());
+        }
+        upload.change_state(State::Consumed);
+        self.0.save_upload(id, &upload, Some(storage_etag), None).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_import_never_accepts_an_iam_upload_name_or_url() {
+        let id = Uuid::new_v4();
+        let name = Purpose::BucketMetadataImport.name(id);
+        assert_eq!(parse_name(&name).unwrap(), id);
+        for invalid in [
+            Purpose::IamImport.name(id),
+            format!("https://example.invalid/{name}"),
+            format!("{name}/"),
+            format!("{name}?version=2"),
+        ] {
+            assert!(parse_name(&invalid).is_err());
+        }
+    }
+}

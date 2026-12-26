@@ -923,12 +923,24 @@ fn read_import_member(file: &mut impl std::io::Read, member_limit: u64, remainin
 }
 
 fn read_bucket_metadata_import_archive(body: &[u8], member_limit: u64, archive_budget: u64) -> S3Result<Vec<(String, Vec<u8>)>> {
+    read_import_archive(body, member_limit, archive_budget, None)
+}
+
+pub(super) fn read_import_archive(
+    body: &[u8],
+    member_limit: u64,
+    archive_budget: u64,
+    strict_bucket_limit: Option<usize>,
+) -> S3Result<Vec<(String, Vec<u8>)>> {
     let mut zip_reader =
         ZipArchive::new(Cursor::new(body)).map_err(|e| s3_error!(InvalidRequest, "failed to read import archive: {e}"))?;
 
     // Reject diagnostic or incomplete archives before decompressing any entry,
     // even when the marker is malformed or follows ordinary config entries, and
     // skip unrecognized member paths before allocating or decompressing content.
+    if strict_bucket_limit.is_some_and(|max| zip_reader.len() > max * (BUCKET_METADATA_CONFIG_FILES.len() + 1)) {
+        return Err(s3_error!(InvalidRequest, "too many archive entries"));
+    }
     let mut recognized_entries = Vec::new();
     for i in 0..zip_reader.len() {
         let (is_dir, file_path) = zip_reader
@@ -945,6 +957,8 @@ fn read_bucket_metadata_import_archive(body: &[u8], member_limit: u64, archive_b
 
         if !is_dir && is_importable_bucket_config_path(&file_path) {
             recognized_entries.push((i, file_path));
+        } else if strict_bucket_limit.is_some() && !is_dir {
+            return Err(s3_error!(InvalidRequest, "unknown bucket metadata configuration"));
         }
     }
 
@@ -964,13 +978,13 @@ fn read_bucket_metadata_import_archive(body: &[u8], member_limit: u64, archive_b
 }
 
 #[derive(Default)]
-struct ImportedProtection {
-    object_lock: bool,
-    versioning: Option<VersioningConfiguration>,
+pub(super) struct ImportedProtection {
+    pub(super) object_lock: bool,
+    pub(super) versioning: Option<VersioningConfiguration>,
 }
 
 impl ImportedProtection {
-    fn record(&mut self, file: &str, content: &[u8]) -> S3Result<()> {
+    pub(super) fn record(&mut self, file: &str, content: &[u8]) -> S3Result<()> {
         match file {
             OBJECT_LOCK_CONFIG => {
                 let config = deserialize::<ObjectLockConfiguration>(content)
@@ -992,7 +1006,7 @@ impl ImportedProtection {
     }
 }
 
-fn validate_imported_protection(
+pub(super) fn validate_imported_protection(
     current: &BucketMetadata,
     enabling_lock: bool,
     versioning: Option<&VersioningConfiguration>,
@@ -1042,7 +1056,7 @@ fn imported_quota_requires_fleet_proof(file_contents: &[(String, Vec<u8>)]) -> S
 /// `Err` carries the parse error's display form and leaves every bucket untouched. `Ok(false)` means
 /// nothing was stored because `conf_name` is not one of these configs, or because `bucket_name` has
 /// no in-memory metadata.
-fn apply_imported_bucket_config(
+pub(super) fn apply_imported_bucket_config(
     bucket_metadatas: &mut HashMap<String, BucketMetadata>,
     bucket_name: &str,
     conf_name: &str,
@@ -1149,7 +1163,7 @@ pub(super) fn imported_configs_to_persist(metadata: &BucketMetadata) -> Vec<(&'s
 }
 
 /// Prepare the bytes to persist and the corresponding site replication item together.
-fn prepare_imported_config(
+pub(super) fn prepare_imported_config(
     bucket_name: &str,
     metadata: &BucketMetadata,
     config_file: &str,

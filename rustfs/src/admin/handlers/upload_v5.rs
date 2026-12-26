@@ -32,6 +32,8 @@ use std::sync::Arc;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::{Uuid, Variant, Version};
 
+pub(super) mod metadata;
+
 const MAX_RECORD: usize = 2048;
 const MAX_CREATE_BODY: usize = 16 * 1024;
 const UPLOAD_METADATA: &str = "admin-v5-upload";
