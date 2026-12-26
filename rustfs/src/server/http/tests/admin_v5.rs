@@ -276,6 +276,41 @@ fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_scanner_reads_separate_observation_from_recovery() {
+    use super::admin_v5_users::{policy, request};
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-scanner", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, action) in [(READER, "admin:ServerInfo"), ("info-unrelated", "admin:ConfigUpdate")] {
+            iam.set_policy(key, policy(json!([{"Effect":"Allow","Action":action}])))
+                .await
+                .unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = false;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get = |key: &str, path: &str, query: &str| answer(edge.clone(), request(key, path, query));
+        for name in ["scanner", "expiryStatus"] {
+            let path = format!("/rustfs/admin/v5/{name}");
+            let response = v5_json(get(READER, &path, "").await, StatusCode::OK);
+            assert_eq!(response["name"], name);
+            v5_json(get(READER, &path, "reset=true").await, StatusCode::BAD_REQUEST);
+            v5_json(get("info-unrelated", &path, "").await, StatusCode::FORBIDDEN);
+        }
+        let path = format!("/rustfs/admin/v5/usageRecoveryIntents/{}", "a".repeat(64));
+        v5_json(get(READER, &path, "").await, StatusCode::FORBIDDEN);
+        v5_json(get("info-unrelated", &path, "").await, StatusCode::NOT_FOUND);
+        v5_json(get("info-unrelated", &path, "resume=true").await, StatusCode::BAD_REQUEST);
+        v5_json(
+            get("info-unrelated", "/rustfs/admin/v5/usageRecoveryIntents/invalid", "").await,
+            StatusCode::BAD_REQUEST,
+        );
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_method_rollback_updates_discovery_and_existing_signed_clients() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-rollout", || async {
         let (_env, slot, _legacy) = admin_fixture().await;
@@ -607,6 +642,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetDataUsage",
             "GetHealthReport",
             "GetBackgroundHeal",
+            "GetScanner",
+            "GetExpiryStatus",
+            "GetUsageRecoveryIntent",
             "GetSiteResync",
             "ListBucketSummaries",
             "ListObjectEntries",

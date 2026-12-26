@@ -42,6 +42,7 @@ use super::{
     pools_v5::PoolRead,
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
+    scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
     site_resync_v5::GetSiteResyncV5Handler,
     storage_units::GetStorageUnitsV5Handler,
@@ -283,6 +284,13 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/backgroundHeal",
         AdminOperation(&GetBackgroundHealV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/scanner", AdminOperation(&GetScannerV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/expiryStatus", AdminOperation(&GetExpiryStatusV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/usageRecoveryIntents/{intent}",
+        AdminOperation(&GetUsageRecoveryIntentV5Handler),
     )?;
     router.insert(
         Method::GET,
@@ -723,6 +731,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetDataUsage",
         "GetHealthReport",
         "GetBackgroundHeal",
+        "GetScanner",
+        "GetExpiryStatus",
+        "GetUsageRecoveryIntent",
         "GetSiteResync",
         "ListBucketSummaries",
         "ListObjectEntries",
@@ -775,6 +786,9 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                 *method,
                 "GetApiCapabilities"
                     | "GetBackgroundHeal"
+                    | "GetScanner"
+                    | "GetExpiryStatus"
+                    | "GetUsageRecoveryIntent"
                     | "GetBucketReplication"
                     | "GetOperation"
                     | "GetSiteResync"
@@ -972,7 +986,13 @@ mod tests {
     fn cluster_maintenance_reads_require_independent_support_on_every_peer() {
         let all = peer_capabilities(&cluster_methods(&[]));
         let enabled = intersect_peer_methods(cluster_methods(&[]), std::slice::from_ref(&all));
-        for (disabled, unaffected) in [("GetBackgroundHeal", "GetSiteResync"), ("GetSiteResync", "GetBackgroundHeal")] {
+        for (disabled, unaffected) in [
+            ("GetBackgroundHeal", "GetSiteResync"),
+            ("GetSiteResync", "GetBackgroundHeal"),
+            ("GetScanner", "GetExpiryStatus"),
+            ("GetExpiryStatus", "GetUsageRecoveryIntent"),
+            ("GetUsageRecoveryIntent", "GetScanner"),
+        ] {
             assert!(enabled.contains(&disabled));
             let limited = cluster_methods(&[disabled.to_owned()]);
             for methods in [

@@ -1612,6 +1612,48 @@
           }
         }
       },
+      "/scanner": {
+        "get": {
+          "operationId": "GetScanner",
+          "description": "Read the responding node's scanner without starting a scan. Requires admin:ServerInfo. A disabled scanner, an unavailable report and a measured idle scanner are distinct. The etag identifies the observed cycle and state independently of sample time.",
+          "responses": {
+            "200": {
+              "description": "Scanner state with the observed cycle when known.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Scanner"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/expiryStatus": {
+        "get": {
+          "operationId": "GetExpiryStatus",
+          "description": "Read the responding node's lifecycle expiry backlog. Requires admin:ServerInfo. Pending counts queued and active work. Missing counters are unknown.",
+          "responses": {
+            "200": {
+              "description": "The latest expiry queue sample, when available.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExpiryStatus"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/usageRecoveryIntents/{intent}": {
+        "get": {
+          "operationId": "GetUsageRecoveryIntent",
+          "description": "Read a persisted scanner usage recovery intent without starting or resuming recovery. Requires admin:ConfigUpdate. Identity, idempotency and request digests are never returned.",
+          "parameters": [
+            {"name": "intent", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+          ],
+          "responses": {
+            "200": {
+              "description": "The state of the requested recovery intent.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RecoveryIntent"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/siteResyncs/{resync}": {
         "get": {
           "operationId": "GetSiteResync",
@@ -4229,6 +4271,39 @@
             "pendingTerminalReload": {
               "type": "boolean"
             }
+          }
+        },
+        "Scanner": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "state", "etag"],
+          "properties": {
+            "name": {"type": "string", "const": "scanner"},
+            "state": {"type": "string", "enum": ["DISABLED", "UNAVAILABLE", "IDLE", "RUNNING"]},
+            "cycleId": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "sampleTime": {"type": "string", "format": "date-time"},
+            "etag": {"$ref": "#/components/schemas/Etag"}
+          }
+        },
+        "ExpiryStatus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "const": "expiryStatus"},
+            "pending": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "sampleTime": {"type": "string", "format": "date-time"}
+          }
+        },
+        "RecoveryIntent": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "state"],
+          "properties": {
+            "name": {"type": "string", "pattern": "^usageRecoveryIntents/[0-9a-f]{64}$"},
+            "state": {"type": "string", "enum": ["ACCEPTED", "RUNNING", "COMPLETED", "FAILED"]},
+            "reason": {"type": "string"},
+            "updateTime": {"type": "string", "format": "date-time"}
           }
         },
         "BackgroundHeal": {
