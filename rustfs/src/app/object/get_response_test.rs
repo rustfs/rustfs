@@ -540,6 +540,89 @@ async fn signed_override_contract(server: &crate::embedded::RustFSServer, bucket
             }
         }
     }
+    presigned_download_names(&client, bucket).await;
+}
+
+async fn presigned_download_names(client: &aws_sdk_s3::Client, bucket: &str) {
+    use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
+    use http::header::{CONTENT_DISPOSITION, CONTENT_RANGE};
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = async |signed: PresignedRequest| {
+        let request = reqwest::Request::try_from(signed.into_http_1x_request(Bytes::new())).unwrap();
+        http.execute(request).await.map_err(reqwest::Error::without_url).unwrap()
+    };
+    let expiry = || PresigningConfig::expires_in(std::time::Duration::from_secs(60)).unwrap();
+    let key = "RCHY2601_３歳未満の子を養育する旨の申出書.xlsx";
+    let disposition = format!("attachment; filename={key}");
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(b"payload"))
+        .send()
+        .await
+        .unwrap();
+
+    // The URL carries one layer of escaping. Preserve both raw UTF-8 and literal filename* escapes.
+    for (object, name, range) in [
+        (key, None, None),
+        (key, Some(disposition.as_str()), None),
+        ("object-0", Some(disposition.as_str()), Some("bytes=1-3")),
+        ("object-0", Some("attachment; filename*=UTF-8''%E7%94%B3%E5%87%BA.xlsx"), None),
+    ] {
+        let signed = client
+            .get_object()
+            .bucket(bucket)
+            .key(object)
+            .response_content_type("application/octet-stream")
+            .set_response_content_disposition(name.map(str::to_owned))
+            .set_range(range.map(str::to_owned))
+            .presigned(expiry())
+            .await
+            .unwrap();
+        let response = send(signed).await;
+        let ranged = range.is_some();
+        assert_eq!(response.status(), if ranged { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK });
+        assert_eq!(response.headers().get(CONTENT_DISPOSITION).map(|v| v.as_bytes()), name.map(str::as_bytes));
+        assert_eq!(
+            response.headers().get(CONTENT_RANGE).map(|v| v.as_bytes()),
+            ranged.then_some(b"bytes 1-3/7".as_slice())
+        );
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            if ranged { &b"ayl"[..] } else { &b"payload"[..] }
+        );
+    }
+
+    let signed = client
+        .head_object()
+        .bucket(bucket)
+        .key(key)
+        .response_content_disposition(&disposition)
+        .presigned(expiry())
+        .await
+        .unwrap();
+    let response = send(signed).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[CONTENT_DISPOSITION].as_bytes(), disposition.as_bytes());
+    assert_eq!(response.headers()["content-length"], "7");
+    assert!(response.bytes().await.unwrap().is_empty());
+
+    let signed = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .response_content_disposition(format!("{disposition}\r\n"))
+        .presigned(expiry())
+        .await
+        .unwrap();
+    let response = send(signed).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(CONTENT_DISPOSITION));
+    let error = response.text().await.unwrap();
+    assert!(error.contains("<Code>InvalidArgument</Code>"));
+    assert!(error.contains("<Resource>ResponseContentDisposition</Resource>"));
 }
 
 async fn ssec_wire_contract(usecase: &DefaultObjectUsecase, server: &crate::embedded::RustFSServer, bucket: &str) {

@@ -73,6 +73,7 @@ pub(super) fn write_handle(bucket: &str, key: &str, phase: WritePhase) -> Handle
         key: key.to_string(),
         attrs: FileAttributes::default(),
         open_attrs: FileAttributes::empty(),
+        exclusive: false,
         phase,
     }
 }

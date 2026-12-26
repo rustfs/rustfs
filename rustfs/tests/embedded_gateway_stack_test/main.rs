@@ -35,6 +35,7 @@ mod object_meta;
 mod object_misc;
 mod object_read;
 mod object_write;
+mod sigv2_x_id;
 
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};

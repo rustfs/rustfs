@@ -14,7 +14,7 @@
 
 //! Explicit, generation-fenced recovery for orphaned bucket metadata.
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::current_object_store_handle;
@@ -60,16 +60,24 @@ pub fn register_bucket_recovery_route(router: &mut S3Router<AdminOperation>) -> 
 #[async_trait::async_trait]
 impl Operation for RecoverOrphanedBucketHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::RecoverOrphanedBucketAction)]).await?;
+        if req.credentials().is_none() {
+            return Err(S3Error::with_message(S3ErrorCode::InvalidRequest, "get cred failed"));
+        }
+        let bucket = params
+            .get("bucket")
+            .filter(|bucket| !bucket.is_empty())
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "bucket name is required"))?;
+        authorize_admin_envelope_with_scope(
+            req.envelope(),
+            vec![Action::AdminAction(AdminAction::RecoverOrphanedBucketAction)],
+            AdminResourceScope::bucket(bucket),
+        )
+        .await?;
         let credentials = req
             .credentials()
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "authentication required"))?;
         // Checked before the recovery runs, so a refusal leaves the bucket untouched.
         let response_secret = compat_response_secret(req.uri().path(), credentials.secret_key())?;
-        let bucket = params
-            .get("bucket")
-            .filter(|bucket| !bucket.is_empty())
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "bucket name is required"))?;
         let body = req
             .take_body()
             .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
@@ -182,6 +190,16 @@ mod tests {
     fn compat_recovery_with_a_secret_key_seals_with_it() {
         let secret = compat_response_secret(COMPAT_PATH, Some("secret")).expect("compat path with key");
         assert_eq!(secret.as_deref().map(String::as_str), Some("secret"));
+    }
+
+    #[test]
+    fn ghsa_cq6h_recovery_handler_scopes_authorization_to_the_request_bucket() {
+        let production = include_str!("bucket_recovery.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("authorize_admin_envelope_with_scope("));
+        assert!(production.contains("AdminResourceScope::bucket(bucket)"));
     }
 
     #[test]

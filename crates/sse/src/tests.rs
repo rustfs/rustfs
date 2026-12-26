@@ -1871,7 +1871,7 @@ fn test_encrypt_dek_writes_json_with_random_nonces() {
 }
 
 #[tokio::test]
-async fn local_provider_cipher_stays_bound_to_its_master_key() {
+async fn ghsa_5rhx_local_provider_cipher_stays_bound_to_its_master_key() {
     let context = ObjectEncryptionContext::new("bucket".to_owned(), "object".to_owned());
     let key_a = [0x31; 32];
     let writer = TestSseDekProvider::new_with_key(key_a);
@@ -1880,8 +1880,15 @@ async fn local_provider_cipher_stays_bound_to_its_master_key() {
     let (data_key, envelope) = writer.generate_sse_dek(&context, "default").await.expect("wrap with key A");
     let stored_envelope = std::str::from_utf8(&envelope).expect("stored JSON envelope");
     assert_eq!(
-        TestSseDekProvider::decrypt_dek(stored_envelope, key_a).expect("open with stateless API"),
+        writer
+            .decrypt_sse_dek(&envelope, "default", &context)
+            .await
+            .expect("open with the same context"),
         data_key.plaintext_key,
+    );
+    assert!(
+        TestSseDekProvider::decrypt_dek(stored_envelope, key_a).is_err(),
+        "context-bound envelope cannot be opened without its context"
     );
     assert!(other.decrypt_sse_dek(&envelope, "default", &context).await.is_err());
 
@@ -1893,6 +1900,252 @@ async fn local_provider_cipher_stays_bound_to_its_master_key() {
             .expect("open with cached cipher"),
         data_key.plaintext_key,
     );
+}
+
+#[tokio::test]
+async fn ghsa_5rhx_local_provider_context_bound_envelopes_reject_other_objects() {
+    let master_key = [0x61; 32];
+    let provider = TestSseDekProvider::new_with_key(master_key);
+    let outer = crate::core::keying::context::build_object_encryption_context("bucket", "outer", None)
+        .with_content_type("application/octet-stream".to_owned())
+        .with_size(128)
+        .with_encryption_context("version_id".to_owned(), "v1".to_owned())
+        .with_encryption_context("algorithm".to_owned(), "AES256".to_owned())
+        .with_encryption_context("tenant".to_owned(), "alpha".to_owned());
+    let outer_reordered = ObjectEncryptionContext::new("bucket".to_owned(), "outer".to_owned())
+        .with_content_type("application/octet-stream".to_owned())
+        .with_size(128)
+        .with_encryption_context("tenant".to_owned(), "alpha".to_owned())
+        .with_encryption_context("algorithm".to_owned(), "AES256".to_owned())
+        .with_encryption_context("version_id".to_owned(), "v1".to_owned())
+        .with_encryption_context("bucket".to_owned(), "bucket/outer".to_owned());
+
+    let (data_key, envelope) = provider.generate_sse_dek(&outer, "default").await.expect("wrap");
+    let parsed: crate::kms::local::LocalSseDekEnvelope = serde_json::from_slice(&envelope).expect("parse context-bound envelope");
+    assert_eq!(parsed.version, crate::kms::local::LOCAL_SSE_DEK_CONTEXT_BOUND_FORMAT_VERSION);
+    for valid_context in [&outer, &outer_reordered] {
+        assert_eq!(
+            provider
+                .decrypt_sse_dek(&envelope, "default", valid_context)
+                .await
+                .expect("the original canonical object context opens the envelope"),
+            data_key.plaintext_key,
+        );
+    }
+
+    let mut wrong_key = outer.clone();
+    wrong_key.object_key = "inner".to_owned();
+    let mut wrong_bucket = outer.clone();
+    wrong_bucket.bucket = "bucket-2".to_owned();
+    let mut wrong_version = outer.clone();
+    wrong_version
+        .encryption_context
+        .insert("version_id".to_owned(), "v2".to_owned());
+    let mut missing_version = outer.clone();
+    missing_version.encryption_context.remove("version_id");
+    let mut wrong_algorithm = outer.clone();
+    wrong_algorithm
+        .encryption_context
+        .insert("algorithm".to_owned(), "aws:kms".to_owned());
+    let mut extra_entry = outer.clone();
+    extra_entry
+        .encryption_context
+        .insert("injected".to_owned(), "true".to_owned());
+    let mut wrong_content_type = outer.clone();
+    wrong_content_type.content_type = Some("text/plain".to_owned());
+    let mut wrong_size = outer.clone();
+    wrong_size.size = Some(129);
+
+    for (label, tampered_context) in [
+        ("cross-key", &wrong_key),
+        ("cross-bucket", &wrong_bucket),
+        ("cross-version", &wrong_version),
+        ("missing-version", &missing_version),
+        ("wrong-algorithm", &wrong_algorithm),
+        ("extra-context-entry", &extra_entry),
+        ("wrong-content-type", &wrong_content_type),
+        ("wrong-size", &wrong_size),
+    ] {
+        assert!(
+            provider
+                .decrypt_sse_dek(&envelope, "default", tampered_context)
+                .await
+                .is_err(),
+            "{label} context tampering must fail authentication"
+        );
+    }
+
+    let boundary_a = ObjectEncryptionContext::new("a".to_owned(), "b/c".to_owned());
+    let boundary_b = ObjectEncryptionContext::new("a/b".to_owned(), "c".to_owned());
+    let (_, boundary_env) = provider
+        .generate_sse_dek(&boundary_a, "default")
+        .await
+        .expect("wrap boundary");
+    assert!(
+        provider.decrypt_sse_dek(&boundary_env, "default", &boundary_b).await.is_err(),
+        "bucket/key delimiter shift must not collide in canonical AAD"
+    );
+
+    let stored = std::str::from_utf8(&envelope).expect("stored envelope");
+    assert!(
+        TestSseDekProvider::decrypt_dek(stored, master_key).is_err(),
+        "context-free helper must reject a context-bound envelope"
+    );
+
+    // Anti-downgrade: rewriting a v2 envelope to v1 JSON or legacy nonce:ciphertext
+    // must fail AES-GCM authentication rather than opening with empty AAD.
+    let mut wire: serde_json::Value = serde_json::from_slice(&envelope).expect("json envelope");
+    let nonce_b64 = wire["nonce"].as_str().expect("nonce").to_owned();
+    let ciphertext_b64 = wire["ciphertext"].as_str().expect("ciphertext").to_owned();
+    wire["version"] = serde_json::json!(crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION);
+    let downgraded_v1 = serde_json::to_vec(&wire).expect("downgraded v1 json");
+    assert!(
+        provider.decrypt_sse_dek(&downgraded_v1, "default", &outer).await.is_err(),
+        "v2 envelope downgraded to version 1 must fail authentication"
+    );
+    let downgraded_colon = format!("{nonce_b64}:{ciphertext_b64}");
+    assert!(
+        provider
+            .decrypt_sse_dek(downgraded_colon.as_bytes(), "default", &outer)
+            .await
+            .is_err(),
+        "v2 envelope downgraded to legacy colon format must fail authentication"
+    );
+
+    // Anti-fallback: a legacy v1 envelope (sealed with empty AAD) relabeled as
+    // version 2 must NEVER fall back to empty AAD when v2 tag verification fails.
+    let legacy_v1 = TestSseDekProvider::encrypt_dek(data_key.plaintext_key, master_key).expect("legacy v1 wrap");
+    assert_eq!(
+        provider
+            .decrypt_sse_dek(legacy_v1.as_bytes(), "default", &outer)
+            .await
+            .expect("genuine v1 envelope still decrypts for backward compatibility"),
+        data_key.plaintext_key,
+    );
+    let mut forged_v2: serde_json::Value = serde_json::from_str(&legacy_v1).expect("v1 json");
+    forged_v2["version"] = serde_json::json!(crate::kms::local::LOCAL_SSE_DEK_CONTEXT_BOUND_FORMAT_VERSION);
+    let forged_v2_bytes = serde_json::to_vec(&forged_v2).expect("forged v2 json");
+    assert!(
+        provider.decrypt_sse_dek(&forged_v2_bytes, "default", &outer).await.is_err(),
+        "version 2 unwrap must never fall back to empty AAD when tag verification fails"
+    );
+
+    // Unknown envelope versions (0, >= 3) must fail closed.
+    for unsupported_version in [
+        0u8,
+        crate::kms::local::LOCAL_SSE_DEK_CONTEXT_BOUND_FORMAT_VERSION + 1,
+        u8::MAX,
+    ] {
+        wire["version"] = serde_json::json!(unsupported_version);
+        let unsupported_bytes = serde_json::to_vec(&wire).expect("unsupported version json");
+        assert!(
+            provider.decrypt_sse_dek(&unsupported_bytes, "default", &outer).await.is_err(),
+            "unsupported envelope version {unsupported_version} must fail closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ghsa_5rhx_local_sse_s3_end_to_end_rejects_transplanted_envelopes_and_reads_v1() {
+    let _guard = lock_sse_test_state().await;
+    reset_sse_dek_provider();
+    let master_key = [0x52u8; 32];
+    let encoded_master_key = BASE64_STANDARD.encode_to_string(master_key);
+
+    async_with_vars(
+        [
+            ("__RUSTFS_SSE_SIMPLE_CMK", None::<&str>),
+            ("RUSTFS_SSE_S3_MASTER_KEY", Some(encoded_master_key.as_str())),
+        ],
+        async {
+            let material = sse_encryption(
+                &HOST,
+                EncryptionRequest {
+                    bucket: "bucket-a",
+                    key: "key-a",
+                    server_side_encryption: Some(String::from(AMZ_ENCRYPTION_AES)),
+                    ssekms_key_id: None,
+                    ssekms_context: None,
+                    sse_customer_algorithm: None,
+                    sse_customer_key: None,
+                    sse_customer_key_md5: None,
+                    content_size: 64,
+                    principal: None,
+                },
+            )
+            .await
+            .expect("local SSE-S3 encryption succeeds")
+            .expect("SSE-S3 material");
+            let wrapped = material.encrypted_data_key.as_deref().expect("wrapped DEK");
+            let parsed: crate::kms::local::LocalSseDekEnvelope = serde_json::from_slice(wrapped).expect("v2 JSON envelope");
+            assert_eq!(parsed.version, crate::kms::local::LOCAL_SSE_DEK_CONTEXT_BOUND_FORMAT_VERSION);
+
+            let metadata = encryption_material_to_metadata(&material).expect("SSE-S3 metadata");
+            let opened = sse_decryption(
+                &HOST,
+                DecryptionRequest {
+                    bucket: "bucket-a",
+                    key: "key-a",
+                    metadata: &metadata,
+                    sse_customer_key: None,
+                    sse_customer_key_md5: None,
+                    principal: None,
+                },
+            )
+            .await
+            .expect("matching bucket and key decrypts")
+            .expect("decrypted SSE-S3 material");
+            assert_eq!(opened.key_bytes, material.key_bytes);
+
+            for (wrong_bucket, wrong_key) in [("bucket-a", "key-b"), ("bucket-b", "key-a")] {
+                assert!(
+                    sse_decryption(
+                        &HOST,
+                        DecryptionRequest {
+                            bucket: wrong_bucket,
+                            key: wrong_key,
+                            metadata: &metadata,
+                            sse_customer_key: None,
+                            sse_customer_key_md5: None,
+                            principal: None,
+                        },
+                    )
+                    .await
+                    .is_err(),
+                    "transplanting local SSE-S3 metadata to {wrong_bucket}/{wrong_key} must fail closed"
+                );
+            }
+
+            // Historical version 1 local SSE-S3 object metadata must remain readable after upgrade.
+            let legacy_dek = [0x77u8; 32];
+            let legacy_v1_envelope = TestSseDekProvider::encrypt_dek(legacy_dek, master_key).expect("legacy v1 envelope");
+            let legacy_metadata = HashMap::from([
+                ("x-amz-server-side-encryption".to_string(), AMZ_ENCRYPTION_AES.to_string()),
+                (
+                    INTERNAL_ENCRYPTION_KEY_HEADER.to_string(),
+                    BASE64_STANDARD.encode_to_string(legacy_v1_envelope.as_bytes()),
+                ),
+                (INTERNAL_ENCRYPTION_IV_HEADER.to_string(), BASE64_STANDARD.encode_to_string([0x24u8; 12])),
+            ]);
+            let legacy_opened = sse_decryption(
+                &HOST,
+                DecryptionRequest {
+                    bucket: "bucket-a",
+                    key: "key-a",
+                    metadata: &legacy_metadata,
+                    sse_customer_key: None,
+                    sse_customer_key_md5: None,
+                    principal: None,
+                },
+            )
+            .await
+            .expect("historical version 1 envelope remains readable")
+            .expect("legacy SSE-S3 decryption material");
+            assert_eq!(legacy_opened.key_bytes, legacy_dek);
+        },
+    )
+    .await;
+    reset_sse_dek_provider();
 }
 
 #[test]
@@ -1953,19 +2206,25 @@ fn test_decrypt_dek_rejects_invalid_lengths_and_wrong_key() {
 
 #[test]
 fn test_decrypt_dek_rejects_unknown_json_version() {
-    let envelope = serde_json::json!({
-        "version": crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION + 1,
-        "nonce": BASE64_STANDARD.encode_to_string([0u8; 12]),
-        "ciphertext": BASE64_STANDARD.encode_to_string([0u8; 48]),
-    })
-    .to_string();
+    for version in [
+        0u8,
+        crate::kms::local::LOCAL_SSE_DEK_CONTEXT_BOUND_FORMAT_VERSION + 1,
+        u8::MAX,
+    ] {
+        let envelope = serde_json::json!({
+            "version": version,
+            "nonce": BASE64_STANDARD.encode_to_string([0u8; 12]),
+            "ciphertext": BASE64_STANDARD.encode_to_string([0u8; 48]),
+        })
+        .to_string();
 
-    let error =
-        TestSseDekProvider::decrypt_dek(&envelope, [0x55u8; 32]).expect_err("unknown JSON envelope versions must fail closed");
-    assert_eq!(error.code, S3ErrorCode::InternalError);
-    assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
-    let source = error.source.as_deref().expect("the error should retain its source");
-    assert!(source.to_string().contains("Unsupported encrypted DEK format version"));
+        let error = TestSseDekProvider::decrypt_dek(&envelope, [0x55u8; 32])
+            .expect_err("unknown JSON envelope versions must fail closed");
+        assert_eq!(error.code, S3ErrorCode::InternalError);
+        assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
+        let source = error.source.as_deref().expect("the error should retain its source");
+        assert!(source.to_string().contains("Unsupported encrypted DEK format version"));
+    }
 }
 
 #[tokio::test]
@@ -2084,7 +2343,7 @@ async fn test_managed_decryption_selects_provider_from_persisted_dek() {
 
     let local_master_key = [7u8; 32];
     let local_provider = TestSseDekProvider::new_with_key(local_master_key);
-    let context = ObjectEncryptionContext::new("bucket".to_string(), "object".to_string());
+    let context = crate::core::keying::context::build_object_encryption_context("bucket", "object", None);
     let (data_key, encrypted_dek) = local_provider
         .generate_sse_dek(&context, "legacy-local-key")
         .await

@@ -360,6 +360,12 @@ uer. `ClusterIssuer` or `Issuer`. |
 | gatewayApi.secretName | string | Secret tls to via RustFS using HTTPS. |
 | gatewayApi.existingGateway.name | string | `""` |  The existing gateway name, instead of creating a new one. |
 | gatewayApi.existingGateway.namespace | string | `""` |  The namespace of the existing gateway, if not the local namespace. |
+| gatewayApi.labels | object | `{}` | Extra labels for every Gateway API resource the chart renders (Gateway, HTTPRoutes, TLSRoute). Merged over `commonLabels`. |
+| gatewayApi.annotations | object | `{}` | Extra annotations for every Gateway API resource the chart renders. |
+| gatewayApi.route.labels | object | `{}` | Labels for the console HTTPRoute; override `gatewayApi.labels`. |
+| gatewayApi.route.annotations | object | `{}` | Annotations for the console HTTPRoute; override `gatewayApi.annotations`. |
+| gatewayApi.endpointRoute.labels | object | `{}` | Labels for the S3 endpoint HTTPRoute; override `gatewayApi.labels`. |
+| gatewayApi.endpointRoute.annotations | object | `{}` | Annotations for the S3 endpoint HTTPRoute; override `gatewayApi.annotations`. |
 
 Scanner values map directly to scanner environment variables. For tuning
 workflow and `/v3/scanner/status` interpretation, see
