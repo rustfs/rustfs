@@ -3895,7 +3895,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         .await
     {
         Ok(()) => {
-            directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
+            directory_cursor::forget_bucket(&scanner.old_cache.info);
             // Get the new cache and finalize it
             let coverage_gap = scanner.coverage_gap;
             scanner.reconcile_failed_objects_after_full_scan();
@@ -3970,7 +3970,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
             }
         }
         Err(ScannerError::Io(err)) if directory_cursor::is_directory_changed_io_error(&err) => {
-            directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
+            directory_cursor::forget_bucket(&scanner.old_cache.info);
             let mut partial_cache = scanner.old_cache;
             if partial_cache.cache.is_empty() {
                 partial_cache
