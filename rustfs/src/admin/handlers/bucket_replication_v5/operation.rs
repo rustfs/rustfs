@@ -16,9 +16,15 @@ use crate::admin::handlers::operation_claims_v5::{
 };
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use crate::admin::handlers::{
-    bucket_meta_v5 as imports, object_deletion_v5 as deletions, object_transfer_v5 as transfers,
-    on_demand_migration as migrations, quota_migration_v5 as quotas, replication::legacy_repair as legacy,
-    site_replication::network_v5 as networks, site_replication::rotation_v5 as rotations, tier,
+    bucket_meta_v5 as imports,
+    ilm_transition::reconcile_v5 as transitions,
+    object_deletion_v5 as deletions, object_transfer_v5 as transfers, on_demand_migration as migrations,
+    quota_migration_v5 as quotas,
+    replication::legacy_repair as legacy,
+    site_replication::network_v5 as networks,
+    site_replication::rotation_v5 as rotations,
+    site_replication::{add_v5 as additions, removal_v5 as removals, repair_v5 as site_repairs},
+    tier,
 };
 use crate::admin::storage_api::runtime::ECStore;
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleRequest;
@@ -57,14 +63,20 @@ struct ListCursor {
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 enum Family {
+    SiteAdd,
     Groups,
     Import,
     Quota,
     Deletion,
     Transfer,
     Provision,
+    TransitionState,
+    Transaction,
+    SiteRemove,
     LegacyRepair,
+    SiteRepair,
     Resume,
+    Retry,
     Rotation,
     Replication,
     Backfill,
@@ -78,7 +90,10 @@ impl Family {
             Self::Import => Some("bucketMetadataImports"),
             Self::Quota => Some("buckets"),
             Self::LegacyRepair => Some("legacyReplicaMetadata"),
-            Self::Network | Self::Rotation => Some("siteReplication"),
+            Self::Network | Self::Rotation | Self::SiteAdd | Self::SiteRemove | Self::SiteRepair => Some("siteReplication"),
+            Self::TransitionState => Some("transitionState"),
+            Self::Transaction => Some("transitionTransactions"),
+            Self::Retry => Some("recoveryRecords"),
             Self::Tier => Some("tiers"),
             _ => None,
         }
@@ -302,6 +317,15 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = legacy::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
+        if let Some(operation) = additions::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
+        if let Some(operation) = removals::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
+        if let Some(operation) = transitions::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = rotations::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
@@ -433,7 +457,14 @@ impl Operation for ListOperationsV5Handler {
         let standalone = query.target.as_deref().filter(|target| {
             matches!(
                 *target,
-                "buckets" | "siteReplication" | "bucketMetadataImports" | "legacyReplicaMetadata" | "tiers"
+                "buckets"
+                    | "siteReplication"
+                    | "bucketMetadataImports"
+                    | "legacyReplicaMetadata"
+                    | "tiers"
+                    | "transitionState"
+                    | "transitionTransactions"
+                    | "recoveryRecords"
             )
         });
         let bucket = query
@@ -476,14 +507,20 @@ impl Operation for ListOperationsV5Handler {
         let mut last = None;
         let mut more = false;
         'kinds: for family in [
+            Family::SiteAdd,
             Family::Groups,
             Family::Import,
             Family::Quota,
             Family::Deletion,
             Family::Transfer,
             Family::Provision,
+            Family::TransitionState,
+            Family::Transaction,
+            Family::SiteRemove,
             Family::LegacyRepair,
+            Family::SiteRepair,
             Family::Resume,
+            Family::Retry,
             Family::Rotation,
             Family::Replication,
             Family::Backfill,
@@ -511,6 +548,12 @@ impl Operation for ListOperationsV5Handler {
                     Family::Deletion => deletions::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Import => imports::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::LegacyRepair => legacy::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::SiteAdd => additions::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::TransitionState => transitions::state::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Transaction => transitions::transaction::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::SiteRemove => removals::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::SiteRepair => site_repairs::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Retry => transitions::recovery::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Rotation => rotations::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Tier => tier::list_change_ids(store.clone(), &owner, start, continuation).await,
                     Family::Quota => quotas::list_ids(store.clone(), &owner, start, continuation).await,
@@ -533,6 +576,12 @@ impl Operation for ListOperationsV5Handler {
                         Family::Deletion => deletions::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Import => imports::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::LegacyRepair => legacy::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::SiteAdd => additions::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::TransitionState => transitions::state::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Transaction => transitions::transaction::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::SiteRemove => removals::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::SiteRepair => site_repairs::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Retry => transitions::recovery::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Rotation => rotations::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Tier => tier::visible_change(&req, &store, id, Some(admitted_by)).await,
                         Family::Quota => quotas::visible(&req, &store, id, Some(admitted_by)).await,

@@ -41,8 +41,12 @@ use super::{
     hourly_v5::{GetHourlyLifecycleV5Handler, UpdateHourlyLifecycleV5Handler},
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     ilm_transition::{
-        CancelTransitionJobV5Handler, CreateTransitionJobV5Handler, ExportRecoveryRecordV5Handler, GetRecoveryRecordV5Handler,
-        GetTransitionJobV5Handler, GetTransitionStateV5Handler, GetTransitionTransactionV5Handler, ListRecoveryRecordsV5Handler,
+        AbandonRemoteCleanupV5Handler, CancelTransitionJobV5Handler, CreateTransitionJobV5Handler, ExportRecoveryRecordV5Handler,
+        GetRecoveryRecordV5Handler, GetTransitionJobV5Handler, GetTransitionStateV5Handler, GetTransitionTransactionV5Handler,
+        ListRecoveryRecordsV5Handler,
+        reconcile_v5::{
+            ReconcileTransitionStateV5Handler, ReconcileTransitionTransactionV5Handler, RetryTransitionRecoveryV5Handler,
+        },
     },
     inspection_v5::InspectObjectV5Handler,
     integrity_v5::{
@@ -85,6 +89,10 @@ use super::{
         EditSiteReplicationStateV5Handler, GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler,
         GetSiteReplicationMetadataV5Handler, GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler,
         TestSiteNetworkV5Handler, UpdateSiteReplicationV5Handler,
+    },
+    site_replication::{
+        add_v5::AddReplicationSitesV5Handler, removal_v5::RemoveReplicationSitesV5Handler,
+        repair_v5::RepairSiteReplicationV5Handler,
     },
     site_resync_v5::{CancelSiteResyncV5Handler, CreateSiteResyncV5Handler, GetSiteResyncV5Handler},
     storage_units::GetStorageUnitsV5Handler,
@@ -435,6 +443,41 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/transitionJobs/{job}:cancel",
         AdminOperation(&CancelTransitionJobV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/transitionTransactions/{transaction}:reconcile",
+        AdminOperation(&ReconcileTransitionTransactionV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/transitionState:reconcile",
+        AdminOperation(&ReconcileTransitionStateV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/recoveryRecords/{record}:abandonRemoteCleanup",
+        AdminOperation(&AbandonRemoteCleanupV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/recoveryRecords/{record}:retryTransition",
+        AdminOperation(&RetryTransitionRecoveryV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/siteReplication:addSites",
+        AdminOperation(&AddReplicationSitesV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/siteReplication:removeSites",
+        AdminOperation(&RemoveReplicationSitesV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/siteReplication:repair",
+        AdminOperation(&RepairSiteReplicationV5Handler),
     )?;
     router.insert(
         Method::POST,
@@ -1270,6 +1313,13 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ExportRecoveryRecord",
         "CreateTransitionJob",
         "CancelTransitionJob",
+        "ReconcileTransitionTransaction",
+        "ReconcileTransitionState",
+        "AbandonRemoteCleanup",
+        "RetryTransitionRecovery",
+        "AddReplicationSites",
+        "RemoveReplicationSites",
+        "RepairSiteReplication",
         "CheckVectorKeys",
         "QueryVectorsByKey",
     ];
@@ -1301,6 +1351,12 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ClearTiers"
                     | "RetryTierCleanup"
                     | "ExportRecoveryRecord"
+                    | "ReconcileTransitionTransaction"
+                    | "ReconcileTransitionState"
+                    | "RetryTransitionRecovery"
+                    | "AddReplicationSites"
+                    | "RemoveReplicationSites"
+                    | "RepairSiteReplication"
                     | "ResumeBucketProvisioning"
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })

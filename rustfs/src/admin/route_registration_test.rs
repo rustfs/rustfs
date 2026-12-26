@@ -228,6 +228,13 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/recoveryRecords/{record}:export"),
         admin_route(Method::POST, "/v5/transitionJobs"),
         admin_route(Method::POST, "/v5/transitionJobs/{job}:cancel"),
+        admin_route(Method::POST, "/v5/transitionTransactions/{transaction}:reconcile"),
+        admin_route(Method::POST, "/v5/transitionState:reconcile"),
+        admin_route(Method::POST, "/v5/recoveryRecords/{record}:abandonRemoteCleanup"),
+        admin_route(Method::POST, "/v5/recoveryRecords/{record}:retryTransition"),
+        admin_route(Method::POST, "/v5/siteReplication:addSites"),
+        admin_route(Method::POST, "/v5/siteReplication:removeSites"),
+        admin_route(Method::POST, "/v5/siteReplication:repair"),
         admin_route_sample(
             Method::POST,
             "/v5/bucketSetups/{setup}:resume",
