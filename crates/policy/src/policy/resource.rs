@@ -324,7 +324,8 @@ pub(crate) fn s3vectors_request_resource(region: &str, bucket: &str, index: &str
     Some(arn)
 }
 
-enum ResourceToken {
+#[derive(Clone, Debug)]
+pub(crate) enum ResourceToken {
     Literal(u8),
     Star,
     Any,
@@ -446,7 +447,7 @@ fn resource_tokens_match(pattern: &[ResourceToken], name: &str, wildcard: bool) 
 }
 
 /// Compile policy operators before interpolation so identity values remain literal data.
-async fn resolve_resource_tokens(
+pub(crate) async fn resolve_resource_tokens(
     pattern: &str,
     conditions: &HashMap<String, Vec<String>>,
     resolver: Option<&dyn PolicyVariableResolver>,

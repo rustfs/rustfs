@@ -165,12 +165,21 @@ pub struct IamSys<T> {
 struct ResourcePolicyAuth {
     identity_policy: Policy,
     owner: bool,
+    /// Unbounded root only: may bypass an explicit bucket-policy Deny for the bucket policy APIs,
+    /// matching `decision.rs` `has_root_access` / `acts_for_root`.
+    owner_can_bypass_policy_deny: bool,
     direct_owner: bool,
     parent_account: Option<String>,
     resource_deny_parent: Option<String>,
     resource_allow_parent: Option<String>,
     boundaries: Vec<Policy>,
     groups: Option<Vec<String>>,
+}
+
+/// Resource-policy identity preparation reused across multiple bucket checks in one request.
+pub struct PreparedResourcePolicyAuth {
+    auth: ResourcePolicyAuth,
+    resolve_identity: bool,
 }
 
 fn checked_resource_claim_policy_names(claims: &HashMap<String, Value>) -> Result<Vec<String>> {
@@ -647,6 +656,10 @@ impl IamSys<crate::store::object::ObjectStore> {
     pub fn rebind_store(&self, store: Arc<crate::IamStore>) {
         self.store.api.rebind_store(store);
     }
+}
+
+fn is_loadable_iam_record_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0'])
 }
 
 impl<T> IamSys<T>
@@ -2360,12 +2373,8 @@ where
         if names.is_empty() || names.iter().any(|name| !is_safe_claim_policy_name(name)) {
             return Err(IamError::InvalidArgument);
         }
-        let (resolved, policy) = self.store.merge_policies(&names.join(",")).await;
-        let resolved_names = MappedPolicy::new(&resolved).to_slice();
-        if names.iter().any(|name| !resolved_names.contains(name)) {
-            return Err(IamError::InvalidArgument);
-        }
-        Ok((resolved, policy))
+        let policy = self.store.merge_policies_checked(names).await?;
+        Ok((names.join(","), policy))
     }
 
     async fn verified_federated_policy(
@@ -3037,11 +3046,11 @@ where
         }
     }
 
-    /// Authorize one concrete S3 Vectors action using identity and resource policies.
+    /// Authorize one concrete S3 or S3 Vectors action using identity and resource policies.
     ///
-    /// The caller supplies a verified access key and claims, current Vector resource
-    /// conditions, and a successfully loaded bucket policy. `None` means the resource
-    /// has no policy. Each additional action must be authorized separately.
+    /// The caller supplies a verified access key and claims, current action conditions,
+    /// and a successfully loaded bucket policy. `None` means the resource has no policy.
+    /// Each additional action must be authorized separately.
     /// For this entry point, `args.is_owner` is a trusted fact from the owning
     /// server: the verified identity or its verified parent is that server's root.
     /// A derived identity still requires its current IAM record and all boundaries.
@@ -3060,12 +3069,74 @@ where
         args: &Args<'_>,
         resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
     ) -> Result<bool> {
-        use rustfs_policy::policy::action::{Action, S3VectorsAction};
+        self.evaluate_with_resource_policy(args, resource_policy, false, None).await
+    }
+
+    /// Reports whether one concrete action might be allowed somewhere in the
+    /// bucket, including prefix-scoped object grants, while retaining explicit
+    /// bucket-wide denies and identity/bucket-policy boundaries. Callers must
+    /// still authorize an exact target before executing an operation.
+    pub async fn is_allowed_potential_with_resource_policy(
+        &self,
+        args: &Args<'_>,
+        resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
+    ) -> Result<bool> {
+        self.evaluate_with_resource_policy(args, resource_policy, true, None).await
+    }
+
+    /// Prepares identity and boundary context once for repeated resource-policy checks.
+    pub async fn prepare_resource_policy_auth_for_args(&self, args: &Args<'_>) -> Result<PreparedResourcePolicyAuth> {
+        let plugin = Self::policy_plugin_state().await;
+        let resolve_identity = matches!(plugin, PolicyPluginState::Disabled);
+        let auth = self.prepare_resource_policy_auth(args, resolve_identity).await?;
+        Ok(PreparedResourcePolicyAuth { auth, resolve_identity })
+    }
+
+    /// Authorizes one concrete S3 or S3 Vectors action using previously prepared policy auth.
+    pub async fn is_allowed_with_prepared_resource_policy(
+        &self,
+        prepared: &PreparedResourcePolicyAuth,
+        args: &Args<'_>,
+        resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
+    ) -> Result<bool> {
+        self.evaluate_with_resource_policy(args, resource_policy, false, Some(prepared))
+            .await
+    }
+
+    /// Reports potential bucket access using previously prepared policy auth.
+    pub async fn is_allowed_potential_with_prepared_resource_policy(
+        &self,
+        prepared: &PreparedResourcePolicyAuth,
+        args: &Args<'_>,
+        resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
+    ) -> Result<bool> {
+        self.evaluate_with_resource_policy(args, resource_policy, true, Some(prepared))
+            .await
+    }
+
+    async fn evaluate_with_resource_policy(
+        &self,
+        args: &Args<'_>,
+        resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
+        potential: bool,
+        prepared: Option<&PreparedResourcePolicyAuth>,
+    ) -> Result<bool> {
+        use rustfs_policy::policy::action::{Action, S3Action, S3VectorsAction};
+        use rustfs_policy::policy::probe::{
+            bucket_policy_action_potential, bucket_policy_blocks_action_potential, policy_action_potential,
+            policy_blocks_action_potential,
+        };
         use rustfs_policy::policy::{BucketPolicyArgs, Validator};
 
+        let concrete_action = match args.action {
+            Action::S3Action(action) => action != S3Action::AllActions,
+            Action::S3VectorsAction(action) => action != S3VectorsAction::AllActions,
+            _ => false,
+        };
         if args.account.is_empty()
             || args.deny_only
-            || !matches!(args.action, Action::S3VectorsAction(action) if action != S3VectorsAction::AllActions)
+            || !concrete_action
+            || (potential && matches!(args.action, Action::S3VectorsAction(_)))
         {
             return Err(IamError::InvalidArgument);
         }
@@ -3077,8 +3148,27 @@ where
         if !Policy::default().is_allowed(&shape_args).await {
             return Err(IamError::InvalidArgument);
         }
-        if let Some(policy) = resource_policy {
-            policy.is_valid()?;
+        if let Some(policy) = resource_policy
+            && let Err(error) = policy.is_valid()
+        {
+            let tolerated = matches!(args.action, Action::S3Action(_))
+                && matches!(
+                    &error,
+                    rustfs_policy::error::Error::PolicyError(rustfs_policy::policy::Error::KmsUnsupportedInBucketPolicy)
+                );
+            if !tolerated {
+                return Err(error.into());
+            }
+            for statement in &policy.statements {
+                if let Err(statement_error) = statement.is_valid()
+                    && !matches!(
+                        statement_error,
+                        rustfs_policy::error::Error::PolicyError(rustfs_policy::policy::Error::KmsUnsupportedInBucketPolicy)
+                    )
+                {
+                    return Err(statement_error.into());
+                }
+            }
         }
 
         let plugin = Self::policy_plugin_state().await;
@@ -3086,9 +3176,16 @@ where
         if marked && !matches!(plugin, PolicyPluginState::Disabled) {
             return Err(IamError::IAMActionNotAllowed);
         }
-        let auth = self
-            .prepare_resource_policy_auth(args, matches!(plugin, PolicyPluginState::Disabled))
-            .await?;
+        let resolve_identity = matches!(plugin, PolicyPluginState::Disabled);
+        let fresh_auth = if prepared.is_some_and(|prepared| prepared.resolve_identity == resolve_identity) {
+            None
+        } else {
+            Some(self.prepare_resource_policy_auth(args, resolve_identity).await?)
+        };
+        let auth = match prepared {
+            Some(prepared) if prepared.resolve_identity == resolve_identity => &prepared.auth,
+            _ => fresh_auth.as_ref().ok_or(IamError::IAMActionNotAllowed)?,
+        };
         if !auth.direct_owner && matches!(plugin, PolicyPluginState::Initializing | PolicyPluginState::Failed) {
             return Err(IamError::IamSysNotInitialized);
         }
@@ -3097,6 +3194,15 @@ where
             is_owner: false,
             ..args.clone()
         };
+        // Per AWS S3, the owner (root or parent=root) may bypass an explicit bucket-policy
+        // Deny only for the bucket policy APIs so a misconfigured policy stays recoverable.
+        let owner_bypass_policy_deny = auth.owner_can_bypass_policy_deny
+            && matches!(
+                effective_args.action,
+                Action::S3Action(
+                    S3Action::GetBucketPolicyAction | S3Action::PutBucketPolicyAction | S3Action::DeleteBucketPolicyAction
+                )
+            );
         let bucket_args = BucketPolicyArgs {
             account: effective_args.account,
             groups: effective_args.groups,
@@ -3106,23 +3212,57 @@ where
             conditions: effective_args.conditions,
             is_owner: true,
         };
-        if let Some(policy) = resource_policy {
-            if !policy.is_allowed(&bucket_args).await {
-                return Ok(false);
-            }
-            if let Some(parent) = auth.resource_deny_parent.as_deref()
-                && !policy
-                    .is_allowed(&BucketPolicyArgs {
-                        account: parent,
-                        ..bucket_args
-                    })
+        if let Some(policy) = resource_policy
+            && !owner_bypass_policy_deny
+        {
+            if potential {
+                if bucket_policy_blocks_action_potential(
+                    policy,
+                    &BucketPolicyArgs {
+                        is_owner: false,
+                        ..bucket_args.clone()
+                    },
+                )
+                .await
+                {
+                    return Ok(false);
+                }
+                if let Some(parent) = auth.resource_deny_parent.as_deref()
+                    && bucket_policy_blocks_action_potential(
+                        policy,
+                        &BucketPolicyArgs {
+                            account: parent,
+                            is_owner: false,
+                            ..bucket_args.clone()
+                        },
+                    )
                     .await
-            {
-                return Ok(false);
+                {
+                    return Ok(false);
+                }
+            } else {
+                if !policy.is_allowed(&bucket_args).await {
+                    return Ok(false);
+                }
+                if let Some(parent) = auth.resource_deny_parent.as_deref()
+                    && !policy
+                        .is_allowed(&BucketPolicyArgs {
+                            account: parent,
+                            ..bucket_args.clone()
+                        })
+                        .await
+                {
+                    return Ok(false);
+                }
             }
         }
         for boundary in &auth.boundaries {
-            if !boundary.is_allowed(&effective_args).await {
+            let boundary_allowed = if potential {
+                policy_action_potential(boundary, &effective_args).await
+            } else {
+                boundary.is_allowed(&effective_args).await
+            };
+            if !boundary_allowed {
                 return if marked {
                     Err(IamError::IAMActionNotAllowed)
                 } else {
@@ -3133,7 +3273,12 @@ where
 
         if !auth.direct_owner {
             match plugin {
-                PolicyPluginState::Ready(client) => return Ok(client.is_allowed(&effective_args).await),
+                PolicyPluginState::Ready(client) => {
+                    if matches!(effective_args.action, Action::S3Action(_)) {
+                        return self.eval_opa_prepared(&effective_args).await;
+                    }
+                    return Ok(client.is_allowed(&effective_args).await);
+                }
                 PolicyPluginState::Initializing | PolicyPluginState::Failed => return Err(IamError::IamSysNotInitialized),
                 PolicyPluginState::Disabled => {}
             }
@@ -3143,13 +3288,14 @@ where
             account: auth.parent_account.as_deref().unwrap_or(effective_args.account),
             ..effective_args
         };
-        if !auth
-            .identity_policy
-            .is_allowed(&Args {
-                deny_only: true,
-                ..identity_args.clone()
-            })
-            .await
+        if !potential
+            && !auth
+                .identity_policy
+                .is_allowed(&Args {
+                    deny_only: true,
+                    ..identity_args.clone()
+                })
+                .await
         {
             return if marked {
                 Err(IamError::IAMActionNotAllowed)
@@ -3157,7 +3303,19 @@ where
                 Ok(false)
             };
         }
-        let identity_allowed = auth.owner || auth.identity_policy.is_allowed(&identity_args).await;
+        if potential && policy_blocks_action_potential(&auth.identity_policy, &identity_args).await {
+            return if marked {
+                Err(IamError::IAMActionNotAllowed)
+            } else {
+                Ok(false)
+            };
+        }
+        let identity_allowed = auth.owner
+            || if potential {
+                policy_action_potential(&auth.identity_policy, &identity_args).await
+            } else {
+                auth.identity_policy.is_allowed(&identity_args).await
+            };
         if marked && !identity_allowed {
             return Err(IamError::IAMActionNotAllowed);
         }
@@ -3166,22 +3324,36 @@ where
         }
         let resource_allowed = match resource_policy {
             Some(policy) => {
-                if policy
-                    .is_allowed(&BucketPolicyArgs {
-                        is_owner: false,
-                        ..bucket_args
-                    })
+                let allowed = if potential {
+                    bucket_policy_action_potential(
+                        policy,
+                        &BucketPolicyArgs {
+                            is_owner: false,
+                            ..bucket_args.clone()
+                        },
+                    )
                     .await
-                {
-                    true
-                } else if let Some(parent) = auth.resource_allow_parent.as_deref() {
+                } else {
                     policy
                         .is_allowed(&BucketPolicyArgs {
-                            account: parent,
                             is_owner: false,
-                            ..bucket_args
+                            ..bucket_args.clone()
                         })
                         .await
+                };
+                if allowed {
+                    true
+                } else if let Some(parent) = auth.resource_allow_parent.as_deref() {
+                    let parent_args = BucketPolicyArgs {
+                        account: parent,
+                        is_owner: false,
+                        ..bucket_args
+                    };
+                    if potential {
+                        bucket_policy_action_potential(policy, &parent_args).await
+                    } else {
+                        policy.is_allowed(&parent_args).await
+                    }
                 } else {
                     false
                 }
@@ -3386,8 +3558,22 @@ where
 
     async fn prepare_resource_policy_auth(&self, args: &Args<'_>, resolve_identity: bool) -> Result<ResourcePolicyAuth> {
         let current_identity = self.store.get_user(args.account).await;
+        let marked = args.claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
+        let derived_claims = args.claims.contains_key("parent")
+            || args.claims.contains_key(SESSION_POLICY_NAME)
+            || args.claims.contains_key(SESSION_POLICY_NAME_EXTRACTED)
+            || args.claims.contains_key(VERIFIED_FEDERATED_POLICY_CLAIM)
+            || args.claims.contains_key(FEDERATED_POLICY_BOUNDARY_CLAIM)
+            || args.claims.contains_key(&iam_policy_claim_name_sa())
+            || args.claims.contains_key(SITE_REPLICATOR_CLAIM)
+            || args.claims.contains_key(OIDC_VIRTUAL_PARENT_CLAIM)
+            || args.claims.contains_key(OIDC_EXPLICIT_POLICIES_CLAIM)
+            || args.claims.contains_key("roleArn")
+            || args.claims.get("iss").and_then(Value::as_str) == Some("rustfs-oidc")
+            || is_rustfs_oidc_claims(args.claims);
         let direct_owner = args.is_owner
-            && args.claims.is_empty()
+            && !marked
+            && !derived_claims
             && current_identity.as_ref().is_none_or(|identity| {
                 identity.credentials.parent_user.is_empty()
                     && !identity.credentials.is_service_account()
@@ -3397,6 +3583,7 @@ where
             return Ok(ResourcePolicyAuth {
                 identity_policy: Policy::default(),
                 owner: true,
+                owner_can_bypass_policy_deny: true,
                 direct_owner: true,
                 parent_account: None,
                 resource_deny_parent: None,
@@ -3405,11 +3592,44 @@ where
                 groups: self.resource_policy_groups(args.groups, args.account),
             });
         }
-        let identity = self.resource_policy_identity(args.account).await?;
+        let identity = match current_identity {
+            Some(identity) => identity,
+            None => {
+                if is_loadable_iam_record_name(args.account) {
+                    self.store.load_user(args.account).await?;
+                }
+                match self.store.get_user(args.account).await {
+                    Some(identity) => identity,
+                    None if !resolve_identity && !derived_claims => {
+                        return Ok(ResourcePolicyAuth {
+                            identity_policy: Policy::default(),
+                            owner: false,
+                            owner_can_bypass_policy_deny: false,
+                            direct_owner: false,
+                            parent_account: None,
+                            resource_deny_parent: None,
+                            resource_allow_parent: None,
+                            boundaries: Vec::new(),
+                            groups: self.resource_policy_groups(args.groups, args.account),
+                        });
+                    }
+                    None => return Err(IamError::IAMActionNotAllowed),
+                }
+            }
+        };
+        if !identity.credentials.is_valid() {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        let service_account = identity.credentials.is_service_account();
+        let temporary = identity.credentials.is_temp() && !service_account;
+        // A server-scoped root may differ from the process root and has no regular user record.
+        if temporary
+            && (!args.is_owner || identity.sts_generation.is_some())
+            && !self.sts_generation_is_current(&identity).await?
+        {
+            return Err(IamError::IAMActionNotAllowed);
+        }
         let credential = identity.credentials;
-        let service_account = credential.is_service_account();
-        let temporary = credential.is_temp() && !service_account;
-        let marked = args.claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
         if marked && (!temporary || args.claims.get(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM) != Some(&Value::Bool(true))) {
             return Err(IamError::IAMActionNotAllowed);
         }
@@ -3431,6 +3651,7 @@ where
             return Ok(ResourcePolicyAuth {
                 identity_policy,
                 owner: false,
+                owner_can_bypass_policy_deny: false,
                 direct_owner: false,
                 parent_account: None,
                 resource_deny_parent: None,
@@ -3514,19 +3735,13 @@ where
         let role_arn_present = role_arn.is_some();
         let identity_policy = if !resolve_identity || owner || bypass_parent_policy {
             Policy::default()
+        } else if federated {
+            self.verified_federated_policy(args.claims, parent_user, &credential.groups)
+                .await?
+                .ok_or(IamError::InvalidArgument)?
+                .1
         } else {
-            let names = if federated {
-                let names = if service_account || is_verified_federated_session(args.claims, parent_user) {
-                    claim_names
-                } else {
-                    let mapped = self.store.policy_db_get_checked(parent_user, &groups).await?;
-                    if mapped.is_empty() { claim_names } else { mapped }
-                };
-                if names.is_empty() {
-                    return Err(IamError::InvalidArgument);
-                }
-                names
-            } else if let Some(arn) = role_arn {
+            let names = if let Some(arn) = role_arn {
                 let mapped = self.roles_map.get(&arn).ok_or(IamError::IAMActionNotAllowed)?;
                 let names = MappedPolicy::new(mapped).to_slice();
                 if temporary && names.is_empty() { claim_names } else { names }
@@ -3537,9 +3752,14 @@ where
             self.store.merge_policies_checked(&names).await?
         };
         let distinct_parent = (!parent_user.is_empty() && parent_user != args.account).then(|| parent_user.to_owned());
+        // Only an unbounded root credential may bypass an explicit bucket-policy Deny for the
+        // bucket policy APIs. Root-derived sessions bounded by a session policy or policy
+        // boundary, and the site-replicator parent-policy bypass, must still honor it.
+        let owner_can_bypass_policy_deny = owner && boundaries.is_empty();
         Ok(ResourcePolicyAuth {
             identity_policy,
             owner: owner || bypass_parent_policy,
+            owner_can_bypass_policy_deny,
             direct_owner: false,
             parent_account: service_account.then(|| parent_user.to_owned()),
             resource_deny_parent: distinct_parent.clone(),
@@ -4019,7 +4239,7 @@ mod tests {
         use super::*;
         use futures::FutureExt;
         use rustfs_policy::policy::BucketPolicy;
-        use rustfs_policy::policy::action::S3VectorsAction;
+        use rustfs_policy::policy::action::{S3Action, S3VectorsAction};
         use serde_json::json;
 
         const ACCOUNT: &str = "sts-empty-parent-policy-test";
@@ -4203,6 +4423,94 @@ mod tests {
                     assert!(
                         matches!(result, Ok(value) if value == expected),
                         "I={identity:?}, expected={expected}, got {result:?}"
+                    );
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn s3_actions_combine_identity_and_bucket_policy_grants() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(ACCOUNT, &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                for (identity, resource, expected) in [
+                    (Some("Allow"), None, true),
+                    (None, Some("Allow"), true),
+                    (Some("Allow"), Some("Allow"), true),
+                    (None, None, false),
+                    (Some("Deny"), Some("Allow"), false),
+                    (Some("Deny"), None, false),
+                    (Some("Allow"), Some("Deny"), false),
+                    (None, Some("Deny"), false),
+                ] {
+                    attach(&iam, ACCOUNT, identity.map(|effect| policy(effect, "s3:ListBucket")));
+                    let resource = resource.map(|effect| {
+                        serde_json::from_value::<BucketPolicy>(json!({
+                            "Version":"2012-10-17",
+                            "Statement":[{"Effect":effect,"Principal":{"AWS":ACCOUNT},
+                                "Action":"s3:ListBucket","Resource":"arn:aws:s3:::bucket"}]
+                        }))
+                        .expect("parse S3 bucket policy")
+                    });
+                    let result = iam.is_allowed_with_resource_policy(&request, resource.as_ref()).await;
+                    assert!(
+                        matches!(result, Ok(value) if value == expected),
+                        "I={identity:?}, R={resource:?}, expected={expected}, got {result:?}"
+                    );
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn s3_bucket_wide_object_denies_block_potential_grants() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(ACCOUNT, &claims, &conditions);
+                request.action = Action::S3Action(S3Action::PutObjectAction);
+                request.bucket = "bucket";
+                request.object = "";
+                for (identity, resource, expected) in [
+                    (
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::*"}]})),
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":ACCOUNT},"Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]})),
+                        false,
+                    ),
+                    (
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/logs/*"}]})),
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":ACCOUNT},"Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]})),
+                        false,
+                    ),
+                    (
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]})),
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":ACCOUNT},"Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]})),
+                        false,
+                    ),
+                    (
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/logs/*"}]})),
+                        Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":ACCOUNT},"Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/logs/*"}]})),
+                        true,
+                    ),
+                ] {
+                    let identity = identity.map(|value| {
+                        Policy::parse_config(&serde_json::to_vec(&value).expect("serialize identity policy"))
+                            .expect("parse identity policy")
+                    });
+                    attach(&iam, ACCOUNT, identity);
+                    let resource = resource
+                        .map(|value| serde_json::from_value::<BucketPolicy>(value).expect("parse bucket policy"));
+                    let result = iam.is_allowed_potential_with_resource_policy(&request, resource.as_ref()).await;
+                    assert!(
+                        matches!(result, Ok(value) if value == expected),
+                        "expected={expected}, got {result:?}"
                     );
                 }
             })
@@ -4608,6 +4916,193 @@ mod tests {
 
         #[tokio::test]
         #[serial]
+        async fn potential_resource_policy_rejects_s3vectors_actions() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let root = crate::root_credentials::credentials().expect("test root credentials");
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(&root.access_key, &claims, &conditions);
+                request.is_owner = true;
+                let allow = resource_policy(&root.access_key, "Allow");
+                let direct = iam.is_allowed_potential_with_resource_policy(&request, Some(&allow)).await;
+                assert!(
+                    matches!(direct, Err(Error::InvalidArgument)),
+                    "direct potential check must reject S3 Vectors actions: {direct:?}"
+                );
+                let prepared = iam
+                    .prepare_resource_policy_auth_for_args(&request)
+                    .await
+                    .expect("prepare resource-policy auth");
+                let prepared_result = iam
+                    .is_allowed_potential_with_prepared_resource_policy(&prepared, &request, Some(&allow))
+                    .await;
+                assert!(
+                    matches!(prepared_result, Err(Error::InvalidArgument)),
+                    "prepared potential check must reject S3 Vectors actions: {prepared_result:?}"
+                );
+                let concrete = iam.is_allowed_with_resource_policy(&request, Some(&allow)).await;
+                assert!(
+                    matches!(concrete, Ok(true)),
+                    "concrete S3 Vectors authorization remains supported: {concrete:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn owner_bucket_policy_actions_bypass_explicit_bucket_policy_deny() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let root = crate::root_credentials::credentials().expect("test root credentials");
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(&root.access_key, &claims, &conditions);
+                request.is_owner = true;
+                request.bucket = "bucket";
+                request.object = "";
+                for (action, name) in [
+                    (S3Action::GetBucketPolicyAction, "s3:GetBucketPolicy"),
+                    (S3Action::PutBucketPolicyAction, "s3:PutBucketPolicy"),
+                    (S3Action::DeleteBucketPolicyAction, "s3:DeleteBucketPolicy"),
+                ] {
+                    request.action = Action::S3Action(action);
+                    let deny: BucketPolicy = serde_json::from_value(json!({
+                        "Version":"2012-10-17",
+                        "Statement":[{"Effect":"Deny","Principal":{"AWS":root.access_key.as_str()},
+                            "Action":name,"Resource":"*"}]
+                    }))
+                    .expect("parse bucket policy Deny");
+                    let concrete = iam.is_allowed_with_resource_policy(&request, Some(&deny)).await;
+                    assert!(matches!(concrete, Ok(true)), "{name}: {concrete:?}");
+                    let prepared = iam
+                        .prepare_resource_policy_auth_for_args(&request)
+                        .await
+                        .expect("prepare resource-policy auth");
+                    let prepared_result = iam
+                        .is_allowed_with_prepared_resource_policy(&prepared, &request, Some(&deny))
+                        .await;
+                    assert!(matches!(prepared_result, Ok(true)), "{name} prepared: {prepared_result:?}");
+                    let potential = iam.is_allowed_potential_with_resource_policy(&request, Some(&deny)).await;
+                    assert!(matches!(potential, Ok(true)), "{name} potential: {potential:?}");
+                }
+                request.action = Action::S3Action(S3Action::PutObjectAction);
+                let deny: BucketPolicy = serde_json::from_value(json!({
+                    "Version":"2012-10-17",
+                    "Statement":[{"Effect":"Deny","Principal":{"AWS":root.access_key.as_str()},
+                        "Action":"s3:PutObject","Resource":"*"}]
+                }))
+                .expect("parse bucket policy Deny");
+                let denied = iam.is_allowed_with_resource_policy(&request, Some(&deny)).await;
+                assert!(
+                    matches!(denied, Ok(false)),
+                    "owner bypass must not extend to other S3 actions: {denied:?}"
+                );
+                let potential = iam.is_allowed_potential_with_resource_policy(&request, Some(&deny)).await;
+                assert!(
+                    matches!(potential, Ok(false)),
+                    "owner bypass must not extend to other S3 actions in potential mode: {potential:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn bounded_root_sessions_and_site_replicator_do_not_bypass_bucket_policy_deny() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let root = crate::root_credentials::credentials().expect("test root credentials");
+                let conditions = conditions();
+                let deny: BucketPolicy = serde_json::from_value(json!({
+                    "Version":"2012-10-17",
+                    "Statement":[{"Effect":"Deny","Principal":{"AWS":"*"},
+                        "Action":"s3:GetBucketPolicy","Resource":"*"}]
+                }))
+                .expect("parse bucket policy Deny");
+                let extracted = json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{"Effect": "Allow", "Action": "s3:GetBucketPolicy", "Resource": "*"}]
+                })
+                .to_string();
+
+                // A root-derived STS session or service account bounded by a session policy
+                // must not take the unbounded-root bypass for the bucket policy APIs.
+                let bounded = [
+                    (
+                        false,
+                        None,
+                        HashMap::from([(SESSION_POLICY_NAME_EXTRACTED.to_owned(), json!(extracted))]),
+                    ),
+                    (true, Some(policy("Allow", "s3:GetBucketPolicy")), HashMap::new()),
+                ];
+                for (service_account, session, extra_claims) in bounded {
+                    let credential = issue_credential(&iam, &root.access_key, session, service_account, extra_claims).await;
+                    let mut request = args(
+                        &credential.access_key,
+                        credential.claims.as_ref().expect("verified root-derived claims"),
+                        &conditions,
+                    );
+                    request.is_owner = true;
+                    request.bucket = "bucket";
+                    request.object = "";
+                    request.action = Action::S3Action(S3Action::GetBucketPolicyAction);
+                    let concrete = iam.is_allowed_with_resource_policy(&request, Some(&deny)).await;
+                    assert!(
+                        matches!(concrete, Ok(false)),
+                        "service_account={service_account}: a session-bounded root identity must honor the bucket-policy Deny: {concrete:?}"
+                    );
+                    let prepared = iam
+                        .prepare_resource_policy_auth_for_args(&request)
+                        .await
+                        .expect("prepare resource-policy auth");
+                    let prepared_result = iam
+                        .is_allowed_with_prepared_resource_policy(&prepared, &request, Some(&deny))
+                        .await;
+                    assert!(
+                        matches!(prepared_result, Ok(false)),
+                        "service_account={service_account} prepared: {prepared_result:?}"
+                    );
+                }
+
+                // The site-replicator service account bypasses its parent identity policy but
+                // must still honor an explicit bucket-policy Deny.
+                iam.store.cache.add_or_update_user(
+                    &root.access_key,
+                    &UserIdentity::from(root.clone()),
+                    OffsetDateTime::now_utc(),
+                );
+                let mut replicator = issue_credential(
+                    &iam,
+                    &root.access_key,
+                    Some(policy("Allow", "s3:GetBucketPolicy")),
+                    true,
+                    HashMap::from([(SITE_REPLICATOR_CLAIM.to_owned(), json!(true))]),
+                )
+                .await;
+                replicator.access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_owned();
+                store_credential(&iam, &replicator).await;
+                let mut request = args(
+                    &replicator.access_key,
+                    replicator.claims.as_ref().expect("verified site-replicator claims"),
+                    &conditions,
+                );
+                request.is_owner = false;
+                request.bucket = "bucket";
+                request.object = "";
+                request.action = Action::S3Action(S3Action::GetBucketPolicyAction);
+                let concrete = iam.is_allowed_with_resource_policy(&request, Some(&deny)).await;
+                assert!(
+                    matches!(concrete, Ok(false)),
+                    "the site-replicator identity must honor the bucket-policy Deny: {concrete:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
         async fn server_root_identity_uses_the_verified_owner_fact() {
             fixture(|iam| async move {
                 ensure_test_global_credentials();
@@ -4743,6 +5238,191 @@ mod tests {
 
         #[tokio::test]
         #[serial]
+        async fn root_parent_derived_identities_keep_account_info_access() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let root = crate::root_credentials::credentials().expect("test root credentials");
+                let conditions = conditions();
+                for (service, session, expected) in [
+                    (false, Some(policy("Allow", "s3:ListBucket")), true),
+                    (false, Some(policy("Deny", "s3:ListBucket")), false),
+                    (true, Some(policy("Allow", "s3:ListBucket")), true),
+                    (true, Some(policy("Deny", "s3:ListBucket")), false),
+                ] {
+                    let credential = issue_credential(&iam, &root.access_key, session, service, HashMap::new()).await;
+                    let mut request =
+                        args(&credential.access_key, credential.claims.as_ref().expect("verified claims"), &conditions);
+                    request.action = Action::S3Action(S3Action::ListBucketAction);
+                    request.bucket = "bucket";
+                    request.object = "";
+                    request.is_owner = true;
+                    let result = iam.is_allowed_with_resource_policy(&request, None).await;
+                    assert!(
+                        matches!(result, Ok(value) if value == expected),
+                        "service={service}, expected={expected}, got {result:?}"
+                    );
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn keystone_and_external_identities_keep_account_info_and_opa_paths() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let admin_claims = HashMap::from([
+                    ("keystone_scope".to_owned(), json!("system")),
+                    ("keystone_roles".to_owned(), json!(["admin"])),
+                ]);
+                let mut request = args("keystone:admin-user", &admin_claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                request.is_owner = true;
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
+
+                *iam.store.api.bucket_tags.lock().expect("tag state") = Ok(HashMap::new());
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                let user_claims = HashMap::from([
+                    ("keystone_scope".to_owned(), json!("project")),
+                    ("keystone_roles".to_owned(), json!(["member"])),
+                ]);
+                let mut request = args("keystone:user", &user_claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
+                let input = receiver.await.expect("external identity reaches OPA");
+                assert_eq!(input["input"]["identity"]["account"], "keystone:user");
+                assert_eq!(input["input"]["identity"]["is_owner"], false);
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn potential_mode_handles_bucket_arn_and_conditional_object_denies() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                for (document, bucket, expected) in [
+                    (
+                        json!({"Version":"2012-10-17","Statement":[
+                            {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"},
+                            {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket"}
+                        ]}),
+                        "bucket",
+                        true,
+                    ),
+                    (
+                        json!({"Version":"2012-10-17","Statement":[
+                            {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"},
+                            {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*",
+                             "Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}
+                        ]}),
+                        "bucket",
+                        true,
+                    ),
+                    (
+                        json!({"Version":"2012-10-17","Statement":[
+                            {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"},
+                            {"Effect":"Deny","Action":"s3:PutObject","NotResource":"arn:aws:s3:::bucket"}
+                        ]}),
+                        "bucket",
+                        false,
+                    ),
+                    (
+                        json!({"Version":"2012-10-17","Statement":[
+                            {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/logs/*"},
+                            {"Effect":"Deny","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/**"}
+                        ]}),
+                        "bucket",
+                        false,
+                    ),
+                    (
+                        json!({"Version":"2012-10-17","Statement":[
+                            {"Effect":"Allow","Action":"s3:PutObject","NotResource":"arn:aws:s3:::prod-*"}
+                        ]}),
+                        "prod-data",
+                        false,
+                    ),
+                ] {
+                    let policy =
+                        Policy::parse_config(serde_json::to_vec(&document).expect("serialize potential policy").as_slice())
+                            .expect("parse potential policy");
+                    attach(&iam, ACCOUNT, Some(policy));
+                    let credential = issue_credential(&iam, ACCOUNT, None, false, HashMap::new()).await;
+                    let mut request =
+                        args(&credential.access_key, credential.claims.as_ref().expect("verified claims"), &conditions);
+                    request.action = Action::S3Action(S3Action::PutObjectAction);
+                    request.bucket = bucket;
+                    request.object = "";
+                    let result = iam.is_allowed_potential_with_resource_policy(&request, None).await;
+                    assert!(
+                        matches!(result, Ok(value) if value == expected),
+                        "policy {document}, bucket {bucket}, expected {expected}, got {result:?}"
+                    );
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn legacy_kms_bucket_policy_still_validates_following_statements() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3:ListBucket")));
+                let claims = HashMap::new();
+                let mut request = args(ACCOUNT, &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                let invalid: BucketPolicy = serde_json::from_value(json!({
+                    "Version":"2012-10-17",
+                    "Statement":[
+                        {"Effect":"Allow","Principal":{"AWS":ACCOUNT},"Action":"kms:Decrypt",
+                         "Resource":"arn:aws:kms:us-east-1:123456789012:key/abc"},
+                        {"Effect":"Allow","Principal":{"AWS":ACCOUNT},"Action":"s3:ListBucket",
+                         "Resource":"arn:aws:s3:::bucket","NotResource":"arn:aws:s3:::other/*"}
+                    ]
+                }))
+                .expect("parse legacy KMS bucket policy with malformed trailing statement");
+                let result = iam.is_allowed_with_resource_policy(&request, Some(&invalid)).await;
+                assert!(
+                    result.is_err(),
+                    "policy validation must not stop at the tolerated KMS statement: {result:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn legacy_kms_bucket_policy_does_not_hide_s3_access() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3:ListBucket")));
+                let claims = HashMap::new();
+                let mut request = args(ACCOUNT, &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                let kms: BucketPolicy = serde_json::from_value(json!({
+                    "Version":"2012-10-17",
+                    "Statement":[{"Effect":"Allow","Principal":{"AWS":ACCOUNT},"Action":"kms:Decrypt",
+                        "Resource":"arn:aws:kms:us-east-1:123456789012:key/abc"}]
+                }))
+                .expect("parse legacy KMS bucket policy");
+                let result = iam.is_allowed_with_resource_policy(&request, Some(&kms)).await;
+                assert!(matches!(result, Ok(true)), "legacy KMS statement must not hide S3 access: {result:?}");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
         async fn server_root_derived_identities_still_require_opa() {
             fixture(|iam| async move {
                 let conditions = conditions();
@@ -4830,10 +5510,10 @@ mod tests {
                         ..request.clone()
                     };
                     assert!(!iam.is_allowed(&ordinary).await, "Vector grant must not authorize {action:?}");
-                    assert!(matches!(
-                        iam.is_allowed_with_resource_policy(&ordinary, None).await,
-                        Err(Error::InvalidArgument)
-                    ));
+                    assert!(
+                        matches!(iam.is_allowed_with_resource_policy(&ordinary, None).await, Ok(false)),
+                        "Vector grant must not authorize {action:?} through the resource-policy path"
+                    );
                 }
                 let wildcard = Args {
                     action: Action::S3VectorsAction(S3VectorsAction::AllActions),
@@ -5070,6 +5750,177 @@ mod tests {
                         .await,
                     Ok(true)
                 ));
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn resource_policy_opa_path_loads_bucket_tags_and_fails_closed() {
+            fixture(|iam| async move {
+                let conditions = HashMap::from([
+                    ("userid".to_owned(), vec!["tag-user".to_owned()]),
+                    ("ExistingBucketTag/Department".to_owned(), vec!["forged".to_owned()]),
+                    ("existingbuckettag/role".to_owned(), vec!["forged".to_owned()]),
+                ]);
+                let claims = HashMap::from([("keystone_scope".to_owned(), json!("project"))]);
+                let mut request = args("keystone:tag-user", &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "finance";
+                request.object = "";
+                *iam.store.api.bucket_tags.lock().expect("tag state") =
+                    Ok(HashMap::from([("Department".to_owned(), "Finance".to_owned())]));
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                assert!(
+                    matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)),
+                    "OPA resource-policy path must authorize with loaded bucket tags"
+                );
+                let input = receiver.await.expect("resource-policy OPA input");
+                assert_eq!(
+                    input["input"]["context"]["conditions"],
+                    json!({"userid": ["tag-user"], "ExistingBucketTag/Department": ["Finance"]}),
+                    "OPA resource-policy path must replace untrusted bucket tag conditions"
+                );
+
+                *iam.store.api.bucket_tags.lock().expect("tag state") = Err(Error::other("bucket metadata unavailable"));
+                let result = iam.is_allowed_with_resource_policy(&request, None).await;
+                assert!(
+                    result.is_err(),
+                    "OPA resource-policy path must propagate unreadable bucket tags: {result:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn resource_policy_opa_path_rejects_disabled_and_derived_identities() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+
+                let disabled = UserIdentity::from(Credentials {
+                    access_key: "disabled-resource-user".to_owned(),
+                    secret_key: "disabled-resource-secret".to_owned(),
+                    status: rustfs_policy::auth::ACCOUNT_OFF.to_owned(),
+                    ..Default::default()
+                });
+                iam.store
+                    .api
+                    .save_user_identity("disabled-resource-user", UserType::Reg, disabled, None)
+                    .await
+                    .expect("persist disabled resource-policy user");
+                let claims = HashMap::new();
+                let mut request = args("disabled-resource-user", &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                let result = iam.is_allowed_with_resource_policy(&request, None).await;
+                assert!(
+                    matches!(result, Err(Error::IAMActionNotAllowed)),
+                    "disabled local user must not pass through OPA: {result:?}"
+                );
+
+                let sa_claim = iam_policy_claim_name_sa();
+                for (account, claim, value) in [
+                    ("missing-session-policy", "sessionPolicy", json!("opaque")),
+                    ("missing-extracted-session", "sessionPolicy-extracted", json!("opaque")),
+                    ("missing-federated", "x-rustfs-internal-federated-policy", json!(true)),
+                    ("missing-federated-boundary", FEDERATED_POLICY_BOUNDARY_CLAIM, json!("opaque")),
+                    ("missing-service-policy", sa_claim.as_str(), json!("opaque")),
+                    ("missing-site-replicator", SITE_REPLICATOR_CLAIM, json!(true)),
+                    ("missing-oidc-virtual-parent", OIDC_VIRTUAL_PARENT_CLAIM, json!("parent")),
+                    ("missing-oidc-explicit", OIDC_EXPLICIT_POLICIES_CLAIM, json!([])),
+                    ("missing-role", "roleArn", json!("arn:aws:sts::123456789012:role/test")),
+                    ("missing-oidc", "iss", json!("rustfs-oidc")),
+                ] {
+                    let claims = HashMap::from([(claim.to_owned(), value)]);
+                    let mut request = args(account, &claims, &conditions);
+                    request.action = Action::S3Action(S3Action::ListBucketAction);
+                    request.bucket = "bucket";
+                    request.object = "";
+                    let result = iam.is_allowed_with_resource_policy(&request, None).await;
+                    assert!(
+                        matches!(result, Err(Error::IAMActionNotAllowed)),
+                        "{claim} on a missing identity must not pass through OPA: {result:?}"
+                    );
+                }
+
+                let external_claims = HashMap::from([("keystone_scope".to_owned(), json!("project"))]);
+                let mut request = args("keystone:allowed-user", &external_claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                *iam.store.api.bucket_tags.lock().expect("tag state") = Ok(HashMap::new());
+                assert!(
+                    matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)),
+                    "genuine external identity must still reach OPA"
+                );
+                receiver.await.expect("external identity reaches OPA");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn prepared_resource_policy_auth_reuses_loaded_identity() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::from([("keystone_scope".to_owned(), json!("project"))]);
+                let mut request = args("keystone:prepared-user", &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                *iam.store.api.bucket_tags.lock().expect("tag state") = Ok(HashMap::new());
+                let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                let prepared = iam
+                    .prepare_resource_policy_auth_for_args(&request)
+                    .await
+                    .expect("prepare resource policy auth");
+                let reads_after_prepare = iam.store.api.load_user_calls.load(std::sync::atomic::Ordering::SeqCst);
+                let allowed = iam.is_allowed_with_prepared_resource_policy(&prepared, &request, None).await;
+                let reads_after_check = iam.store.api.load_user_calls.load(std::sync::atomic::Ordering::SeqCst);
+                let input = receiver.await.expect("prepared OPA input");
+                get_policy_plugin_state().store(Arc::new(previous));
+                assert_eq!(reads_after_prepare, 3, "one cache miss should probe the three user types once");
+                assert!(matches!(allowed, Ok(true)), "prepared resource-policy auth must authorize through OPA");
+                assert_eq!(
+                    reads_after_check, reads_after_prepare,
+                    "prepared resource-policy auth must not reload identity storage"
+                );
+                assert_eq!(input["input"]["identity"]["account"], "keystone:prepared-user");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn resource_policy_opa_name_with_slash_passes_through() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::from([("keystone_scope".to_owned(), json!("project"))]);
+                let mut request = args("keystone/oauth-user", &claims, &conditions);
+                request.action = Action::S3Action(S3Action::ListBucketAction);
+                request.bucket = "bucket";
+                request.object = "";
+                *iam.store.api.bucket_tags.lock().expect("tag state") = Ok(HashMap::new());
+                let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                let allowed = iam.is_allowed_with_resource_policy(&request, None).await;
+                let reads = iam.store.api.load_user_calls.load(std::sync::atomic::Ordering::SeqCst);
+                let input = receiver.await.expect("slash-name OPA input");
+                get_policy_plugin_state().store(Arc::new(previous));
+                assert!(
+                    matches!(allowed, Ok(true)),
+                    "external OPA names containing '/' must not fail IAM record validation"
+                );
+                assert_eq!(input["input"]["identity"]["account"], "keystone/oauth-user");
+                assert_eq!(reads, 0, "unloadable external names must skip IAM storage reads");
             })
             .await;
         }
@@ -6161,6 +7012,7 @@ mod tests {
         vector_policy_documents: Arc<Mutex<HashMap<String, PolicyDoc>>>,
         vector_policy_load_gate: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
         saved_sts_users: Arc<Mutex<HashMap<String, UserIdentity>>>,
+        load_user_calls: Arc<std::sync::atomic::AtomicUsize>,
         saved_svc_policies: Arc<Mutex<HashMap<String, MappedPolicy>>>,
         svc_revisions: Arc<Mutex<HashMap<String, u64>>>,
         saved_service_account_count: Arc<Mutex<usize>>,
@@ -6235,6 +7087,7 @@ mod tests {
                 vector_policy_documents: Arc::new(Mutex::new(HashMap::new())),
                 vector_policy_load_gate: Arc::new(Mutex::new(None)),
                 bucket_tags: Arc::new(Mutex::new(Err(Error::other("bucket metadata unavailable")))),
+                load_user_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 saved_sts_users: Arc::new(Mutex::new({
                     let name = if empty_policies {
                         "sts-empty-parent-policy-test"
@@ -6441,6 +7294,7 @@ mod tests {
         }
 
         async fn load_user(&self, name: &str, user_type: UserType, m: &mut HashMap<String, UserIdentity>) -> Result<()> {
+            self.load_user_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if matches!(name, "deleted-notify-user" | "deleted-notify-sts") {
                 return Err(Error::NoSuchUser(name.to_string()));
             }
@@ -7644,10 +8498,24 @@ mod tests {
             .await
             .expect("store pre-upgrade session");
         assert!(issuer.check_key(&legacy.access_key).await.expect("legacy parent and child").1);
+        let claims = HashMap::from([("parent".to_owned(), Value::String(name.to_owned()))]);
+        let request = Args {
+            account: &legacy.access_key,
+            groups: &None,
+            action: Action::S3Action(S3Action::ListBucketAction),
+            bucket: "bucket",
+            object: "",
+            conditions: &HashMap::new(),
+            claims: &claims,
+            is_owner: false,
+            deny_only: false,
+        };
+        assert!(issuer.prepare_resource_policy_auth_for_args(&request).await.is_ok());
         writer
             .rotate_user_secret_key(name, "new-fixture-secret")
             .await
             .expect("upgrade parent generation atomically");
+        assert!(issuer.prepare_resource_policy_auth_for_args(&request).await.is_err());
         assert!(matches!(issuer.check_key(&legacy.access_key).await, Ok((None, false))));
     }
 
@@ -9694,10 +10562,24 @@ mod tests {
             (POLICYNAME.to_string(), Value::String("readwrite,readonly".to_string())),
             (OIDC_EXPLICIT_POLICIES_CLAIM.to_string(), serde_json::json!(["readonly"])),
             ("groups".to_string(), serde_json::json!(["testgroup"])),
+            (
+                "exp".to_string(),
+                serde_json::json!((OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp()),
+            ),
         ]);
+        let root = crate::root_credentials::credentials().expect("test root");
+        let mut session = get_new_credentials_with_metadata(&claims, &root.secret_key).expect("issue OIDC STS session");
+        session.parent_user = parent_user.to_owned();
+        session.groups = groups.clone();
+        session.claims = Some(claims.clone());
+        iam_sys.store.cache.add_or_update_sts_account(
+            &session.access_key,
+            &UserIdentity::new(session.clone()),
+            OffsetDateTime::now_utc(),
+        );
         let conditions = HashMap::new();
         let sts_args = Args {
-            account: "OIDCGROUPCALLER01",
+            account: &session.access_key,
             groups: &groups,
             action: Action::S3Action(S3Action::PutObjectAction),
             bucket: "bucket",
@@ -9713,13 +10595,6 @@ mod tests {
             "OIDC STS must include policies mapped from verified groups"
         );
 
-        let caller = Credentials {
-            access_key: "OIDCGROUPCALLER01".to_string(),
-            parent_user: parent_user.to_string(),
-            groups: groups.clone(),
-            claims: Some(claims.clone()),
-            ..Default::default()
-        };
         let (service_account, _, replication_claims) = iam_sys
             .new_service_account_from_caller(
                 parent_user,
@@ -9729,7 +10604,7 @@ mod tests {
                     secret_key: "oidcGroupServiceSecret123".to_string(),
                     ..Default::default()
                 },
-                &caller,
+                &session,
             )
             .await
             .expect("group-authorized OIDC caller should create a service account");
@@ -9756,6 +10631,11 @@ mod tests {
 
         let now = OffsetDateTime::now_utc();
         let deny_read = Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"}]}"#).expect("parse Deny");
+        let allow_read = serde_json::from_value(serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect":"Allow", "Principal":"*", "Action":"s3:GetObject", "Resource":"arn:aws:s3:::bucket/*"}]
+        }))
+        .expect("bucket read grant");
         iam_sys
             .store
             .cache
@@ -9799,6 +10679,31 @@ mod tests {
                     expected,
                     "service account: {mapping}, enabled={enabled}"
                 );
+                for request in [&sts, &service] {
+                    let prepared = iam_sys.prepare_resource_policy_auth_for_args(request).await;
+                    if mapping == "readwrite,missing-deny" {
+                        assert!(prepared.is_err(), "unresolved group policies must fail closed");
+                        continue;
+                    }
+                    let prepared = prepared.expect("prepare account info authorization");
+                    let grant = (action == S3Action::GetObjectAction).then_some(&allow_read);
+                    assert_eq!(
+                        iam_sys
+                            .is_allowed_with_prepared_resource_policy(&prepared, request, grant)
+                            .await
+                            .unwrap(),
+                        expected,
+                        "resource policy: {mapping}, enabled={enabled}"
+                    );
+                    assert_eq!(
+                        iam_sys
+                            .is_allowed_potential_with_prepared_resource_policy(&prepared, request, grant)
+                            .await
+                            .unwrap(),
+                        expected,
+                        "potential: {mapping}, enabled={enabled}"
+                    );
+                }
                 if mapping == "readwrite,deny-read" && action == S3Action::GetObjectAction {
                     let child = iam_sys.prepare_service_account_auth(&service, parent_user).await;
                     for (prepared, args) in [(&prepared, &sts), (&child, &service)] {
@@ -9829,6 +10734,7 @@ mod tests {
                 !iam_sys.eval_prepared(&prepared, &args).await,
                 "ambiguous legacy grouped credentials must be reissued"
             );
+            assert!(iam_sys.prepare_resource_policy_auth_for_args(&args).await.is_err());
         }
     }
 

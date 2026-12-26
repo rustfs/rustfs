@@ -820,7 +820,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
         let role_arn = effective_role_target_arn(self);
 
         for rule in &self.rules {
-            if rule.status == Status::DISABLED.as_str() {
+            if rule.status != Status::ENABLED.as_str() {
                 continue;
             }
             if rule.destination.bucket.trim() == arn || rule_target_arn(role_arn, rule) == arn {
@@ -1493,6 +1493,27 @@ mod tests {
         ]);
         assert_eq!(config.has_existing_object_replication("arn:target:disabled-eor"), (true, false));
         assert_eq!(config.has_existing_object_replication("arn:target:enabled"), (true, true));
+
+        let mut disabled_with_eor = replication_rule("rule-mixed-disabled", "arn:target:mixed");
+        disabled_with_eor.status = Status::DISABLED.to_string();
+        let config = structure_config(vec![
+            disabled_with_eor,
+            replication_rule_existing_object_disabled("rule-mixed-enabled", "arn:target:mixed"),
+        ]);
+        assert_eq!(
+            config.has_existing_object_replication("arn:target:mixed"),
+            (true, false),
+            "a disabled rule with existing object replication enabled must not count over an enabled rule on the same ARN"
+        );
+
+        let mut unknown_status = replication_rule("rule-unknown-status", "arn:target:unknown");
+        unknown_status.status = "Suspended".to_string();
+        let config = structure_config(vec![unknown_status]);
+        assert_eq!(
+            config.has_existing_object_replication("arn:target:unknown"),
+            (false, false),
+            "only an explicitly enabled rule counts"
+        );
 
         let mut disabled = replication_rule("rule-legacy-disabled", "arn:target:legacy-disabled");
         disabled.status = Status::DISABLED.to_string();
