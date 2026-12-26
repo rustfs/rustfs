@@ -850,6 +850,13 @@ fn object_shard(dir: &Path) -> &'static Mutex<ObjectShard> {
     &OBJECTS[(hasher.finish() as usize) % OBJECT_SHARDS]
 }
 
+/// Whether the object listing cache holds an entry for `dir`, without
+/// validating it. Lets a single-object read skip `statx` stamping for an
+/// object that was never cached, while still serving one that was.
+pub(crate) fn has_object(dir: &Path) -> bool {
+    object_shard(dir).lock().entries.contains_key(dir)
+}
+
 /// Cached read of the object directory `dir` (generation slot `slot`), if
 /// `current`, taken after the caller's [`ReadTicket`], still matches the
 /// stamps it was read under and no RustFS mutation touched it since.

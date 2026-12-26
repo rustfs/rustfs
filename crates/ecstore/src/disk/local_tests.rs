@@ -16335,7 +16335,7 @@ async fn listing_metadata_batch_publishes_before_the_next_read_completes() {
     let (resume_tx, resume_rx) = std::sync::mpsc::channel();
     let worker = tokio::task::spawn_blocking(move || {
         let mut started_tx = Some(started_tx);
-        stream_listing_metadata_batch(&["first".to_string(), "second".to_string()], tx, |name| {
+        stream_listing_metadata_batch(&["first".to_string(), "second".to_string()], tx, true, |name| {
             if name == "second" {
                 started_tx
                     .take()
@@ -16344,7 +16344,7 @@ async fn listing_metadata_batch_publishes_before_the_next_read_completes() {
                     .expect("notify reader");
                 resume_rx.recv().expect("resume second read");
             }
-            Ok(listing_batch_fixture(name.as_bytes().to_vec(), false))
+            ListingMetadataItem::Object(listing_batch_fixture(name.as_bytes().to_vec(), false))
         });
     });
     started_rx.await.expect("worker must reach the blocked second read");
@@ -16355,18 +16355,16 @@ async fn listing_metadata_batch_publishes_before_the_next_read_completes() {
     assert_eq!(
         first
             .expect("first result must already be published")
-            .ok()
-            .expect("first read succeeds")
-            .bytes,
+            .object_bytes()
+            .expect("first read succeeds"),
         b"first"
     );
     assert_eq!(
         rx.recv()
             .await
             .expect("second result")
-            .ok()
-            .expect("second read succeeds")
-            .bytes,
+            .object_bytes()
+            .expect("second read succeeds"),
         b"second"
     );
     assert!(rx.recv().await.is_none());
@@ -16380,12 +16378,12 @@ fn listing_metadata_batch_stops_on_boundaries_and_cancellation() {
             rx.close();
         }
         let mut reads = 0;
-        stream_listing_metadata_batch(&["first".to_string(), "second".to_string()], tx, |_| {
+        stream_listing_metadata_batch(&["first".to_string(), "second".to_string()], tx, true, |_| {
             reads += 1;
             if boundary == "error" {
-                Err(ReadAllError::Disk(DiskError::FileNotFound))
+                ListingMetadataItem::Failed(ReadAllError::Disk(DiskError::FileNotFound))
             } else {
-                Ok(listing_batch_fixture(
+                ListingMetadataItem::Object(listing_batch_fixture(
                     vec![
                         0;
                         if boundary == "bytes" {
@@ -17872,8 +17870,8 @@ async fn scan_dir_read_ahead_streams_exactly_what_one_batch_at_a_time_streams() 
 }
 
 /// A walk never holds more than [`LISTING_READ_AHEAD_BATCHES`] batches read
-/// ahead, however deep the tree: a directory suspended while the walk descends
-/// into a child keeps none. Every level starts with a subdirectory, so the
+/// ahead, including the active batches of suspended directories.
+/// Every level starts with a subdirectory, so the
 /// walk descends into it right after reading ahead the objects that follow.
 #[tokio::test]
 async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
@@ -17904,6 +17902,7 @@ async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
 
     LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
     LISTING_READ_AHEAD_MOST_HELD.with(|most| most.set(0));
+    LISTING_SUSPENDED_BATCHES_MOST_HELD.with(|most| most.set(0));
     let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
     let mut objects: Vec<String> = listed
         .into_iter()
@@ -17920,6 +17919,43 @@ async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
     assert!(
         most_held <= LISTING_READ_AHEAD_BATCHES,
         "{most_held} batches read ahead at once over {DEPTH} levels, bound is {LISTING_READ_AHEAD_BATCHES}"
+    );
+    let most_suspended = LISTING_SUSPENDED_BATCHES_MOST_HELD.with(std::cell::Cell::get);
+    assert_eq!(most_suspended, 1, "only one suspended batch may survive across the tree");
+
+    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+    LISTING_SUSPENDED_BATCHES_MOST_HELD.with(|most| most.set(0));
+    use crate::disk::io_admission::{DiskIoAdmission, DiskIoContext, with_disk_io_context};
+    let admission = DiskIoAdmission::new(bucket);
+    let context = DiskIoContext {
+        class: DiskIoClass::Background,
+        admission: Some(admission.clone()),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        admission_deadline: None,
+        permit: None,
+        resource_unit: None,
+    };
+    let background = with_disk_io_context(context, scan_entries_with(&disk, bucket, None, 0, true));
+    let background_listed = tokio::time::timeout(Duration::from_secs(10), background)
+        .await
+        .expect("background descent must release the parent permit");
+    assert!(admission.background_admissions_for_tests() > 0);
+    let mut background_objects: Vec<String> = background_listed
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !name.ends_with('/'))
+        .collect();
+    background_objects.sort();
+    assert_eq!(background_objects, expected);
+    assert_eq!(
+        LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get),
+        0,
+        "background walks must not start read-ahead batches"
+    );
+    assert_eq!(
+        LISTING_SUSPENDED_BATCHES_MOST_HELD.with(std::cell::Cell::get),
+        0,
+        "background walks must drop the parent batch before acquiring a child directory's sole admission"
     );
 }
 
@@ -30507,4 +30543,749 @@ async fn std_backend_mount_lease_and_deferred_delete_path_validation_reject_syml
         .await
         .expect("read v2");
     assert_eq!(read_v2.data.as_deref(), Some(v2_payload.as_ref()));
+}
+
+// --- Fused plain-directory probe and prefetch (recursive small-object listing) ---
+
+#[test]
+fn plain_dir_prefetch_lists_a_tiny_plain_directory_and_its_children() {
+    let dir = tempfile::tempdir().expect("root");
+    let plain = dir.path().join("bucket").join("files").join("f1");
+    std::fs::create_dir_all(plain.join("content")).expect("plain dir");
+    let expected_child = dir.path().join("bucket").join("files").join("f1").join("content");
+    let mut read = |path: &Path| {
+        assert_eq!(path, expected_child);
+        Ok(listing_batch_fixture(b"xl.meta bytes".to_vec(), false))
+    };
+    let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
+    let prefetch = PlainDirPrefetch {
+        max_entries: 8,
+        max_children: 4,
+        ..PlainDirPrefetch::RECURSIVE
+    };
+    let (progress_tx, progress_rx) = tokio::sync::watch::channel(());
+    let listing = probe
+        .list("files/f1", &plain, prefetch, || false, || progress_tx.send_replace(()))
+        .expect("listing");
+    assert!(listing.is_complete());
+    assert_eq!(listing.entries, vec!["content/".to_owned()]);
+    assert_eq!(listing.children.len(), 1);
+    assert_eq!(listing.children[0].object_name, "files/f1/content");
+    assert_eq!(listing.children[0].read.bytes, b"xl.meta bytes");
+    assert!(listing.buffered_bytes() > 0);
+    assert!(
+        progress_rx.has_changed().expect("progress sender must remain open"),
+        "completed fused I/O must reset the local walk watchdog"
+    );
+}
+
+#[test]
+fn plain_dir_prefetch_empty_listing_notifies_walk_progress() {
+    let dir = tempfile::tempdir().expect("root");
+    let empty = dir.path().join("bucket").join("files").join("empty");
+    std::fs::create_dir_all(&empty).expect("empty plain dir");
+    let reads = std::cell::Cell::new(0);
+    let mut read = |_path: &Path| {
+        reads.set(reads.get() + 1);
+        Ok(listing_batch_fixture(Vec::new(), false))
+    };
+    let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
+    let (progress_tx, progress_rx) = tokio::sync::watch::channel(());
+    let listing = probe
+        .list(
+            "files/empty",
+            &empty,
+            PlainDirPrefetch::RECURSIVE,
+            || false,
+            || progress_tx.send_replace(()),
+        )
+        .expect("listing");
+    assert!(listing.is_complete());
+    assert!(listing.entries.is_empty());
+    assert!(listing.children.is_empty());
+    assert_eq!(reads.get(), 0, "an empty listing has no child metadata to prefetch");
+    assert!(
+        progress_rx.has_changed().expect("progress sender must remain open"),
+        "an empty directory still completed real read_dir I/O"
+    );
+}
+
+#[test]
+fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
+    let dir = tempfile::tempdir().expect("root");
+    let plain = dir.path().join("files").join("f2");
+    for child in ["a", "b", "c"] {
+        std::fs::create_dir_all(plain.join(child)).expect("child dir");
+    }
+    let reads = std::cell::Cell::new(0);
+    let mut read = |_path: &Path| {
+        reads.set(reads.get() + 1);
+        Ok(listing_batch_fixture(Vec::new(), false))
+    };
+    let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
+    // Complete, but more children than the prefetch allows.
+    let prefetch = PlainDirPrefetch {
+        max_entries: 8,
+        max_children: 2,
+        ..PlainDirPrefetch::RECURSIVE
+    };
+    let listing = probe.list("files/f2", &plain, prefetch, || false, || {}).expect("listing");
+    assert!(listing.is_complete());
+    assert_eq!(listing.entries.len(), 3);
+    assert!(listing.children.is_empty());
+    // Truncated: the limit is reached before the directory ends.
+    let prefetch = PlainDirPrefetch {
+        max_entries: 2,
+        max_children: 4,
+        ..PlainDirPrefetch::RECURSIVE
+    };
+    let listing = probe.list("files/f2", &plain, prefetch, || false, || {}).expect("listing");
+    assert!(!listing.is_complete());
+    assert!(listing.children.is_empty());
+    assert_eq!(reads.get(), 0, "no child metadata may be read for these listings");
+}
+
+#[test]
+fn plain_dir_prefetch_reports_an_unlistable_directory_as_none() {
+    let dir = tempfile::tempdir().expect("root");
+    let missing = dir.path().join("files").join("absent");
+    let mut read = |_: &Path| Ok(listing_batch_fixture(Vec::new(), false));
+    let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
+    assert!(
+        probe
+            .list("files/absent", &missing, PlainDirPrefetch::RECURSIVE, || false, || {})
+            .is_none()
+    );
+}
+
+#[test]
+fn listing_batch_yields_before_background_descent() {
+    let prefetch = PlainDirPrefetch::for_recursive_walk(false);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let names = ["empty".to_owned(), "parent".to_owned(), "sibling".to_owned()];
+    let mut visited = Vec::new();
+    stream_listing_metadata_batch(&names, tx, prefetch.read_past_plain_dirs, |name| {
+        visited.push(name.to_owned());
+        ListingMetadataItem::PlainDirectory(PrefetchedPlainDir {
+            entries: if name == "empty" {
+                Vec::new()
+            } else {
+                vec!["child/".to_owned()]
+            },
+            complete: true,
+            children: Vec::new(),
+        })
+    });
+    assert_eq!(visited, ["empty", "parent"]);
+    assert_eq!(rx.len(), 2);
+}
+
+#[test]
+fn listing_batch_reads_past_plain_directories_and_stops_on_failure() {
+    let names = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    stream_listing_metadata_batch(&names, tx, true, |name| {
+        if name == "c" {
+            ListingMetadataItem::Failed(ReadAllError::Disk(DiskError::FileNotFound))
+        } else {
+            ListingMetadataItem::PlainDirectory(PrefetchedPlainDir {
+                entries: vec!["content/".to_owned()],
+                complete: true,
+                children: Vec::new(),
+            })
+        }
+    });
+    let mut ends_batch = Vec::new();
+    let mut plain_dirs = 0;
+    while let Ok(item) = rx.try_recv() {
+        ends_batch.push(item.ends_batch());
+        if let ListingMetadataItem::PlainDirectory(listing) = item {
+            assert_eq!(listing.entries, vec!["content/".to_owned()]);
+            plain_dirs += 1;
+        }
+    }
+    assert_eq!(plain_dirs, 2);
+    assert_eq!(ends_batch, vec![false, false, true]);
+}
+
+#[test]
+fn pending_plain_dirs_keep_the_newest_listings_within_capacity() {
+    let mut pending = PendingPlainDirs::default();
+    for index in 0..PendingPlainDirs::CAPACITY + 2 {
+        pending.push(
+            format!("dir-{index}/"),
+            PrefetchedPlainDir {
+                entries: Vec::new(),
+                complete: true,
+                children: Vec::new(),
+            },
+        );
+    }
+    assert_eq!(pending.dirs.len(), PendingPlainDirs::CAPACITY);
+    assert!(pending.take("dir-0/").is_none(), "the oldest listing is evicted");
+    let newest = format!("dir-{}/", PendingPlainDirs::CAPACITY + 1);
+    let listing = pending.take(&newest).expect("newest listing");
+    assert!(listing.entries.is_empty() && listing.is_complete());
+    assert!(pending.take(&newest).is_none(), "a listing is consumed once");
+}
+
+#[test]
+fn plain_dir_prefetch_caps_entries_at_listing_cache_threshold() {
+    let bounded = PlainDirPrefetch::for_recursive_walk_with_cache_min(None);
+    assert_eq!(bounded.max_entries, PlainDirPrefetch::RECURSIVE.max_entries);
+    assert_eq!(bounded.max_children, PlainDirPrefetch::RECURSIVE.max_children);
+
+    let default_cache = PlainDirPrefetch::for_recursive_walk_with_cache_min(Some(1024));
+    assert_eq!(default_cache.max_entries, PlainDirPrefetch::RECURSIVE.max_entries);
+
+    let low_cache_threshold = PlainDirPrefetch::for_recursive_walk_with_cache_min(Some(16));
+    assert_eq!(low_cache_threshold.max_entries, 16);
+    assert_eq!(low_cache_threshold.max_children, PlainDirPrefetch::RECURSIVE.max_children);
+}
+
+#[test]
+#[serial_test::serial]
+fn recursive_scan_skips_read_dir_metrics_for_prefetched_plain_directory() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime should be created");
+    let recorder = crate::test_metrics::CapturingRecorder::default();
+    let previous_gate = rustfs_io_metrics::get_stage_metrics_enabled();
+    rustfs_io_metrics::set_get_stage_metrics_enabled(true);
+
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir should be created");
+            let bucket = "test-bucket";
+            let object_dir = dir.path().join(bucket).join("plain").join("child");
+            fs::create_dir_all(&object_dir)
+                .await
+                .expect("child object directory should be created");
+            fs::write(object_dir.join(STORAGE_FORMAT_FILE), b"meta")
+                .await
+                .expect("child object metadata should be written");
+
+            let endpoint =
+                Endpoint::try_from(dir.path().to_str().expect("tempdir path should be utf8")).expect("endpoint should parse");
+            let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+            let mut sink = tokio::io::sink();
+            let mut out = MetacacheWriter::new(&mut sink);
+            let opts = WalkDirOptions {
+                bucket: bucket.to_owned(),
+                recursive: true,
+                ..Default::default()
+            };
+            let mut objects_returned = 0;
+
+            disk.scan_dir(String::new(), String::new(), &opts, &mut out, &mut objects_returned, false, None)
+                .await
+                .expect("scan_dir should succeed");
+            out.close().await.expect("metacache writer should close");
+            assert_eq!(objects_returned, 1, "the prefetched child object must be emitted");
+        });
+    });
+    rustfs_io_metrics::set_get_stage_metrics_enabled(previous_gate);
+
+    assert_eq!(
+        recorder.counter_value(
+            "rustfs_s3_list_objects_local_read_dir_total",
+            &[("outcome", "ok"), ("count_mode", "whole"), ("is_root", "true")]
+        ),
+        1,
+        "the real root directory scan must still be recorded"
+    );
+    assert_eq!(
+        recorder.counter_value(
+            "rustfs_s3_list_objects_local_read_dir_total",
+            &[("outcome", "ok"), ("count_mode", "whole"), ("is_root", "false")]
+        ),
+        0,
+        "reusing a prefetched listing is not another read_dir call"
+    );
+}
+
+#[tokio::test]
+async fn walk_dir_reuses_prefetched_children_without_desynchronizing_batches() {
+    use rustfs_filemeta::MetacacheReader;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "prefetched-child-alignment";
+    let bucket_dir = dir.path().join(bucket);
+    let expected_objects = ["dir/a/one", "dir/b", "dir/c/two"];
+    for name in expected_objects {
+        let object_dir = bucket_dir.join(name);
+        std::fs::create_dir_all(&object_dir).expect("object dir");
+        std::fs::write(object_dir.join(STORAGE_FORMAT_FILE), format!("metadata for {name}")).expect("object metadata");
+    }
+
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    settle_directory().await;
+
+    let (reader, mut writer) = tokio::io::duplex(1 << 20);
+    let (progress, _observed) = tokio::sync::watch::channel(());
+    disk.walk_dir(
+        WalkDirOptions {
+            bucket: bucket.to_owned(),
+            recursive: true,
+            local_walk_progress: Some(progress),
+            ..Default::default()
+        },
+        &mut writer,
+    )
+    .await
+    .expect("walk_dir should succeed");
+    drop(writer);
+
+    let listed: Vec<(String, Vec<u8>)> = MetacacheReader::new(reader)
+        .read_all()
+        .await
+        .expect("read walk output")
+        .into_iter()
+        .filter(|entry| !entry.metadata.is_empty())
+        .map(|entry| (entry.name, entry.metadata))
+        .collect();
+    assert_eq!(
+        listed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        expected_objects,
+        "a prefetched child must not shift the next positional batch item onto another entry"
+    );
+    for (name, metadata) in listed {
+        assert_eq!(
+            metadata,
+            format!("metadata for {name}").into_bytes(),
+            "each listed entry must retain its own metadata"
+        );
+    }
+}
+
+#[test]
+fn recursive_plain_dir_fallback_propagates_timeout_and_io_errors() {
+    let timeout = probed_plain_dir_from_recursive_fallback(Err(DiskError::Timeout), 64);
+    assert!(matches!(timeout, Err(DiskError::Timeout)));
+
+    let io_error = probed_plain_dir_from_recursive_fallback(
+        Err(DiskError::Io(std::io::Error::other("simulated directory read failure"))),
+        64,
+    );
+    assert!(matches!(io_error, Err(DiskError::Io(_))));
+
+    let missing = probed_plain_dir_from_recursive_fallback(Err(Error::FileNotFound), 64);
+    assert!(matches!(missing, Ok(None)), "a directory that vanished may be skipped");
+
+    let complete = probed_plain_dir_from_recursive_fallback(Ok(vec!["child/".to_owned()]), 2);
+    assert!(matches!(
+        complete,
+        Ok(Some(ProbedPlainDir::Complete(PrefetchedPlainDir { entries, complete: true, .. })))
+            if entries == vec!["child/".to_owned()]
+    ));
+
+    let truncated = probed_plain_dir_from_recursive_fallback(Ok(vec!["a/".to_owned(), "b/".to_owned()]), 2);
+    assert!(matches!(truncated, Ok(Some(ProbedPlainDir::NonEmpty))));
+}
+
+#[test]
+fn plain_dir_prefetch_notifies_between_child_reads() {
+    let dir = tempfile::tempdir().expect("root");
+    let plain = dir.path().join("bucket").join("files").join("multi");
+    for child in ["a", "b"] {
+        std::fs::create_dir_all(plain.join(child)).expect("child dir");
+    }
+    let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(());
+    let reads = std::cell::Cell::new(0);
+    let mut read = |path: &Path| {
+        let call = reads.get() + 1;
+        reads.set(call);
+        if call == 1 {
+            assert!(
+                progress_rx.has_changed().expect("progress sender must remain open"),
+                "the completed directory read must notify before child I/O starts"
+            );
+            progress_rx.borrow_and_update();
+        } else if call == 2 {
+            assert!(
+                progress_rx.has_changed().expect("progress sender must remain open"),
+                "the first completed child read must notify before the second begins"
+            );
+        }
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("child");
+        Ok(listing_batch_fixture(name.as_bytes().to_vec(), false))
+    };
+    let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
+
+    let listing = probe
+        .list(
+            "files/multi",
+            &plain,
+            PlainDirPrefetch::RECURSIVE,
+            || false,
+            || progress_tx.send_replace(()),
+        )
+        .expect("listing");
+    assert!(listing.is_complete());
+    assert_eq!(reads.get(), 2);
+    assert_eq!(listing.children.len(), 2);
+    assert!(
+        progress_rx.has_changed().expect("progress sender must remain open"),
+        "the final child read must also advance walk progress"
+    );
+}
+
+#[tokio::test]
+async fn listing_metadata_batch_wait_resets_stall_deadline_on_own_progress() {
+    tokio::time::pause();
+    let (item_tx, mut item_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (worker_progress, mut progress_rx) = tokio::sync::watch::channel(());
+    let worker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        worker_progress.send_replace(());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        item_tx
+            .send(ListingMetadataItem::PlainDirectory(PrefetchedPlainDir {
+                entries: Vec::new(),
+                complete: true,
+                children: Vec::new(),
+            }))
+            .expect("send batch item");
+    });
+
+    let received =
+        recv_listing_metadata_batch_with_walk_stall(Some(Duration::from_secs(5)), &mut item_rx, Some(&mut progress_rx))
+            .await
+            .expect("child-completion progress must extend the receive deadline");
+    assert!(matches!(received, Some(ListingMetadataItem::PlainDirectory(_))));
+    worker.await.expect("worker task");
+}
+
+#[cfg(not(windows))]
+fn pause_listing_read(
+    disk: &LocalDisk,
+    bucket: &str,
+    key: &str,
+) -> (
+    os::prepared_publication_test_hooks::Guard,
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use os::prepared_publication_test_hooks::{Stage, install_at};
+    let path = disk.io_get_object_path(bucket, key).expect("listing path");
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    let guard = install_at(Stage::NativeReadOpen, &path, move || {
+        let _ = entered.send(());
+        let _ = release.recv_timeout(Duration::from_secs(15));
+    });
+    (guard, ready, resume)
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn listing_metadata_batch_renews_its_deadline_without_a_walk_observer() {
+    let root = tempfile::tempdir().expect("temporary disk");
+    let bucket = "no-walk-observer";
+    for key in ["dir/a", "dir/b"] {
+        let path = root.path().join(bucket).join(key);
+        std::fs::create_dir_all(&path).expect("child directory");
+        std::fs::write(path.join(STORAGE_FORMAT_FILE), key).expect("child metadata");
+    }
+    let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let (_parent, parent_ready, resume_parent) = pause_listing_read(&disk, bucket, "dir");
+    let (_child, child_ready, resume_child) = pause_listing_read(&disk, bucket, "dir/a");
+    let stall = Some(Duration::from_secs(5));
+    let mut batch = disk
+        .spawn_listing_metadata_batch(bucket, vec!["dir".to_owned()], 0, stall, Some(PlainDirPrefetch::RECURSIVE), None)
+        .await
+        .expect("start fused batch");
+    tokio::time::timeout(Duration::from_secs(5), parent_ready)
+        .await
+        .expect("parent deadline")
+        .expect("parent read");
+    tokio::time::pause();
+    let wait = recv_listing_metadata_batch_with_walk_stall(stall, &mut batch.rx, batch.progress.as_mut());
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    resume_parent.send(()).expect("complete parent probe");
+    tokio::time::timeout(Duration::from_secs(1), child_ready)
+        .await
+        .expect("child must start before the original deadline")
+        .expect("child read after directory progress");
+    assert!(futures::poll!(&mut wait).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(
+        futures::poll!(&mut wait).is_pending(),
+        "the completed directory read must renew the batch deadline"
+    );
+    resume_child.send(()).expect("complete child probe");
+    let item = wait.await.expect("batch deadline").expect("batch result");
+    assert!(matches!(item, ListingMetadataItem::PlainDirectory(listing) if listing.children.len() == 2));
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn walk_dir_read_ahead_progress_cannot_extend_a_stalled_active_batch() {
+    let root = tempfile::tempdir().expect("temporary disk");
+    let bucket = "read-ahead-stall";
+    for i in 0..=LISTING_READ_AHEAD_BATCH_SIZE {
+        std::fs::create_dir_all(root.path().join(bucket).join(format!("key-{i:03}"))).expect("plain directory");
+    }
+    let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let (_active, active_ready, resume_active) = pause_listing_read(&disk, bucket, "key-000");
+    let sibling = format!("key-{LISTING_READ_AHEAD_BATCH_SIZE:03}");
+    let (_ahead, ahead_ready, resume_ahead) = pause_listing_read(&disk, bucket, &sibling);
+    let (progress, mut observed) = tokio::sync::watch::channel(());
+    let opts = WalkDirOptions {
+        bucket: bucket.to_owned(),
+        recursive: true,
+        stall_timeout_ms: Some(5000),
+        local_walk_progress: Some(progress),
+        ..Default::default()
+    };
+    let mut sink = tokio::io::sink();
+    let walk = disk.walk_dir(opts, &mut sink);
+    tokio::pin!(walk);
+    tokio::select! {
+        result = &mut walk => panic!("walk ended before both batches started: {result:?}"),
+        ready = tokio::time::timeout(Duration::from_secs(5), async { tokio::try_join!(active_ready, ahead_ready) }) => {
+            ready.expect("both workers must start").expect("both reads entered");
+        }
+    }
+    observed.borrow_and_update();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    resume_ahead.send(()).expect("let the sibling progress");
+    tokio::time::timeout(Duration::from_secs(1), observed.changed())
+        .await
+        .expect("sibling must make progress before the active deadline")
+        .expect("sibling must notify the walk");
+    assert!(futures::poll!(&mut walk).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let result = futures::poll!(&mut walk);
+    resume_active.send(()).expect("release active worker");
+    assert!(matches!(result, std::task::Poll::Ready(Err(DiskError::Timeout))), "{result:?}");
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn walk_dir_wire_options_flush_the_prefix_before_multiple_child_reads() {
+    use rustfs_filemeta::MetacacheReader;
+
+    let root = tempfile::tempdir().expect("temporary disk");
+    let bucket = "wire-walk";
+    let keys = ["dir/a", "dir/b"];
+    for key in keys {
+        let path = root.path().join(bucket).join(key);
+        std::fs::create_dir_all(&path).expect("child directory");
+        std::fs::write(path.join(STORAGE_FORMAT_FILE), key).expect("child metadata");
+    }
+    let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let (_guard, entered, resume) = pause_listing_read(&disk, bucket, "dir/a");
+    let wire = serde_json::to_vec(&WalkDirOptions {
+        bucket: bucket.to_owned(),
+        recursive: true,
+        stall_timeout_ms: Some(5000),
+        local_walk_progress: Some(tokio::sync::watch::channel(()).0),
+        ..Default::default()
+    })
+    .expect("encode remote walk");
+    let opts: WalkDirOptions = serde_json::from_slice(&wire).expect("decode remote walk");
+    assert!(opts.local_walk_progress.is_none());
+    let (reader, mut writer) = tokio::io::duplex(65536);
+    let walk = disk.walk_dir(opts, &mut writer);
+    tokio::pin!(walk);
+    tokio::select! {
+        result = &mut walk => panic!("walk ended before child read: {result:?}"),
+        ready = tokio::time::timeout(Duration::from_secs(5), entered) => {
+            ready.expect("child deadline").expect("child read");
+        }
+    }
+    let mut reader = MetacacheReader::new(reader);
+    let prefix = futures::FutureExt::now_or_never(reader.peek());
+    resume.send(()).expect("release child");
+    assert!(matches!(prefix, Some(Ok(Some(entry))) if entry.name == "dir/" && entry.metadata.is_empty()));
+    walk.await.expect("complete remote-style walk");
+    let entries = tokio::time::timeout(Duration::from_secs(5), reader.read_all())
+        .await
+        .expect("walk trailer deadline")
+        .expect("remaining entries");
+    let objects: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| !entry.metadata.is_empty())
+        .map(|entry| (entry.name, entry.metadata))
+        .collect();
+    assert_eq!(objects, keys.map(|key| (key.to_owned(), key.as_bytes().to_vec())));
+}
+
+#[tokio::test]
+async fn listing_metadata_batches_report_to_the_same_walk_but_have_independent_progress() {
+    let root = tempfile::tempdir().expect("temporary disk");
+    let bucket = "batch-progress";
+    let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let (walk_tx, mut walk_rx) = tokio::sync::watch::channel(());
+    let mut previous = None;
+    for name in ["first", "sibling"] {
+        std::fs::create_dir_all(root.path().join(bucket).join(name)).expect("empty directory");
+        let mut batch = disk
+            .spawn_listing_metadata_batch(
+                bucket,
+                vec![name.to_owned()],
+                0,
+                Some(Duration::from_secs(5)),
+                Some(PlainDirPrefetch::RECURSIVE),
+                Some(walk_tx.clone()),
+            )
+            .await
+            .expect("start metadata batch");
+        let mut progress = batch.progress.take().expect("timed recursive probe");
+        assert!(!progress.same_channel(&walk_rx));
+        if let Some(first) = &previous {
+            assert!(!progress.same_channel(first), "sibling I/O cannot renew the first batch's deadline");
+        }
+        let item = tokio::time::timeout(Duration::from_secs(5), batch.rx.recv())
+            .await
+            .expect("worker deadline");
+        assert!(matches!(item, Some(ListingMetadataItem::PlainDirectory(_))));
+        assert!(matches!(futures::FutureExt::now_or_never(progress.changed()), Some(Ok(()))));
+        assert!(walk_rx.has_changed().expect("walk is active"));
+        walk_rx.borrow_and_update();
+        previous = Some(progress);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn listing_metadata_batch_times_out_after_progress_stops_or_closes() {
+    for close_progress in [false, true] {
+        let (_item_tx, mut item_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(());
+        let wait =
+            recv_listing_metadata_batch_with_walk_stall(Some(Duration::from_secs(5)), &mut item_rx, Some(&mut progress_rx));
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        progress_tx.send_replace(());
+        assert!(futures::poll!(&mut wait).is_pending());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        if close_progress {
+            drop(progress_tx);
+        }
+        assert!(futures::poll!(&mut wait).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(futures::poll!(&mut wait), std::task::Poll::Ready(Err(DiskError::Timeout))));
+    }
+}
+
+#[tokio::test]
+async fn pending_plain_dirs_drop_only_deferred_child_metadata() {
+    let root = tempfile::tempdir().expect("temporary disk");
+    let bucket = "pending-children";
+    // "a" is probed first, but "a-x/" sorts before "a/" in the emitted stream.
+    let keys = ["a-x/first", "a/later"];
+    for key in keys {
+        let path = root.path().join(bucket).join(key);
+        std::fs::create_dir_all(&path).expect("object directory");
+        std::fs::write(path.join(STORAGE_FORMAT_FILE), key).expect("distinct child metadata");
+    }
+    let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    LISTING_PREFETCHED_CHILD_BYTES_BEFORE_SUSPEND_MOST.with(|most| most.set(0));
+    LISTING_PREFETCHED_CHILD_BYTES_SUSPENDED_MOST.with(|most| most.set(0));
+    let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
+    let objects: Vec<_> = listed.into_iter().filter(|(_, metadata)| !metadata.is_empty()).collect();
+    assert_eq!(objects, keys.map(|key| (key.to_owned(), key.as_bytes().to_vec())));
+    assert_eq!(
+        LISTING_PREFETCHED_CHILD_BYTES_BEFORE_SUSPEND_MOST.with(std::cell::Cell::get),
+        "a/later".len()
+    );
+    assert_eq!(LISTING_PREFETCHED_CHILD_BYTES_SUSPENDED_MOST.with(std::cell::Cell::get), 0);
+}
+
+#[tokio::test]
+async fn suspended_frames_drop_prefetched_child_metadata() {
+    const DEPTH: usize = 5;
+    const CHILD_BYTES: usize = 64 * 1024;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "prefetched-child-depth";
+    let mut level_dir = dir.path().join(bucket);
+    let mut expected = Vec::new();
+    let mut prefix = String::new();
+    for _ in 0..DEPTH {
+        let name = format!("{prefix}z");
+        let object_dir = level_dir.join("z");
+        std::fs::create_dir_all(&object_dir).expect("object child dir");
+        let marker = format!("metadata for {name}:");
+        let mut metadata = Vec::with_capacity(CHILD_BYTES);
+        while metadata.len() < CHILD_BYTES {
+            metadata.extend_from_slice(marker.as_bytes());
+        }
+        metadata.truncate(CHILD_BYTES);
+        std::fs::write(object_dir.join(STORAGE_FORMAT_FILE), metadata).expect("object child metadata");
+        expected.push(name);
+        level_dir = level_dir.join("a");
+        prefix.push_str("a/");
+    }
+
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    settle_directory().await;
+    LISTING_PREFETCHED_CHILD_BYTES_BEFORE_SUSPEND_MOST.with(|most| most.set(0));
+    LISTING_PREFETCHED_CHILD_BYTES_SUSPENDED_MOST.with(|most| most.set(0));
+
+    let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
+    let mut objects: Vec<(String, Vec<u8>)> = listed.into_iter().filter(|(_, metadata)| !metadata.is_empty()).collect();
+    objects.sort_by(|left, right| left.0.cmp(&right.0));
+    expected.sort();
+    assert_eq!(
+        objects.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        expected.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    for (name, metadata) in &objects {
+        assert!(
+            metadata.starts_with(format!("metadata for {name}:").as_bytes()),
+            "dropping a suspended prefetched child must fall back to its own metadata"
+        );
+    }
+    assert!(
+        LISTING_PREFETCHED_CHILD_BYTES_BEFORE_SUSPEND_MOST.with(std::cell::Cell::get) > 0,
+        "the fixture must actually prefetch an object child before descending"
+    );
+    assert_eq!(
+        LISTING_PREFETCHED_CHILD_BYTES_SUSPENDED_MOST.with(std::cell::Cell::get),
+        0,
+        "suspending a frame must not retain prefetched child metadata across depth"
+    );
 }
