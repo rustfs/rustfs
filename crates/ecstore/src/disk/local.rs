@@ -629,6 +629,8 @@ fn probed_plain_dir_from_recursive_fallback(result: Result<Vec<String>>, max_ent
 struct ListingMetadataBatch {
     volume_dir: PathBuf,
     rx: tokio::sync::mpsc::UnboundedReceiver<ListingMetadataItem>,
+    // Only this worker's completed I/O may renew the batch's stall deadline.
+    progress: Option<tokio::sync::watch::Receiver<()>>,
     /// Index in the frame's `entries` for the next item this batch is expected
     /// to yield. Positional consumption validates this before taking an item.
     next_entry_idx: usize,
@@ -1063,10 +1065,10 @@ where
         object_dir: &Path,
         prefetch: PlainDirPrefetch,
         cancelled: impl Fn() -> bool,
-        progress: Option<&tokio::sync::watch::Sender<()>>,
+        progress: impl Fn(),
     ) -> Option<PrefetchedPlainDir> {
         let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled)?;
-        notify_local_walk_progress(progress);
+        progress();
         let mut children = Vec::new();
         if complete && entries.len() <= prefetch.max_children {
             for entry in &entries {
@@ -1086,7 +1088,7 @@ where
                     continue;
                 }
                 let read = self.read(&child_dir);
-                notify_local_walk_progress(progress);
+                progress();
                 if let Ok(read) = read {
                     children.push(PrefetchedChild {
                         object_name: child_object,
@@ -5894,33 +5896,22 @@ fn notify_local_walk_progress(progress: Option<&tokio::sync::watch::Sender<()>>)
 async fn recv_listing_metadata_batch_with_walk_stall(
     stall: Option<Duration>,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<ListingMetadataItem>,
-    progress: Option<&tokio::sync::watch::Sender<()>>,
+    progress: Option<&mut tokio::sync::watch::Receiver<()>>,
 ) -> Result<Option<ListingMetadataItem>> {
-    let Some(stall) = stall.filter(|stall| !stall.is_zero()) else {
-        return Ok(rx.recv().await);
+    let (Some(stall), Some(progress)) = (stall.filter(|stall| !stall.is_zero()), progress) else {
+        return with_walk_stall_deadline(stall, rx.recv()).await;
     };
-    let mut progress = progress.map(tokio::sync::watch::Sender::subscribe);
-    if let Some(progress) = progress.as_mut() {
-        progress.borrow_and_update();
-    }
-    let mut progress_open = progress.is_some();
-    let mut deadline = Box::pin(tokio::time::sleep(stall));
+    // Ignore progress buffered before this wait, including earlier read-ahead work.
+    progress.borrow_and_update();
+    let deadline = tokio::time::sleep(stall);
+    tokio::pin!(deadline);
     loop {
         tokio::select! {
             biased;
             item = rx.recv() => return Ok(item),
-            update = async {
-                if let Some(progress) = progress.as_mut() {
-                    progress.changed().await
-                } else {
-                    std::future::pending().await
-                }
-            }, if progress_open => {
-                if update.is_err() {
-                    progress_open = false;
-                } else {
-                    deadline.as_mut().reset(tokio::time::Instant::now() + stall);
-                }
+            // A closed progress channel disables this branch without extending the wait.
+            Ok(()) = progress.changed() => {
+                deadline.as_mut().reset(tokio::time::Instant::now() + stall);
             }
             _ = &mut deadline => return Err(DiskError::Timeout),
         }
@@ -15198,7 +15189,17 @@ impl LocalDisk {
         let objects_enabled = dir_listing_cache::objects_enabled();
         let batch_uses_object_cache = objects_enabled && remaining > 1;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (batch_progress, progress) = if plain_dir_prefetch.is_some() && stall.is_some_and(|stall| !stall.is_zero()) {
+            let (tx, rx) = tokio::sync::watch::channel(());
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         drop(spawn_blocking_with_disk_io_permit(io_permit, move || {
+            let report_progress = || {
+                notify_local_walk_progress(batch_progress.as_ref());
+                notify_local_walk_progress(local_walk_progress.as_ref());
+            };
             let mut stamper = ListingStamper::default();
             let mut read_entry = |object_dir: &Path| {
                 let use_object_cache = batch_uses_object_cache || (objects_enabled && dir_listing_cache::has_object(object_dir));
@@ -15262,7 +15263,7 @@ impl LocalDisk {
                         if let Some(prefetch) = plain_dir_prefetch
                             && is_missing_listing_metadata(&err)
                             && let Some(listing) =
-                                probe.list(object_name, &object_dir, prefetch, || tx.is_closed(), local_walk_progress.as_ref())
+                                probe.list(object_name, &object_dir, prefetch, || tx.is_closed(), report_progress)
                         {
                             return ListingMetadataItem::PlainDirectory(listing);
                         }
@@ -15274,6 +15275,7 @@ impl LocalDisk {
         Ok(ListingMetadataBatch {
             volume_dir,
             rx,
+            progress,
             next_entry_idx,
             remaining,
         })
@@ -16766,14 +16768,14 @@ impl LocalDisk {
             }
             (!read.data_dirs.is_empty()).then(|| read.data_dirs.into_iter().map(|dir| dir.to_string()).collect::<HashSet<_>>())
         });
-        let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip));
+        let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip, None::<PrefetchedPlainDir>));
         let mut ancestors: Vec<ScanFrame> = Vec::new();
         // Listings read by fused probes, waiting for the frame that descends into
         // each directory instead of enumerating the same directory again.
         let mut pending_plain_dirs = PendingPlainDirs::default();
 
         'walk: loop {
-            let mut frame = if let Some((current, skip_current_dir_object, multipart_dir_to_skip)) = next_dir.take() {
+            let mut frame = if let Some((current, skip_current_dir_object, multipart_dir_to_skip, prefetched)) = next_dir.take() {
                 if opts.identifier_tree_leaf.is_some() {
                     let relative = current
                         .strip_prefix(&opts.base_dir)
@@ -16801,9 +16803,8 @@ impl LocalDisk {
                 let dir_path_abs = self.io_get_object_path(&opts.bucket, current.trim_start_matches(SLASH_SEPARATOR))?;
                 // A listing read by the fused probe that proved this plain directory
                 // has no object metadata, reused here instead of enumerating again.
-                let (prefetched, prefetched_children) = pending_plain_dirs
-                    .take(&current)
-                    .map_or((None, Vec::new()), |listing| (Some(listing.entries), listing.children));
+                let (prefetched, prefetched_children) =
+                    prefetched.map_or((None, Vec::new()), |listing| (Some(listing.entries), listing.children));
                 // Large plain directories are served from a sorted listing, shared
                 // with later pages while the directory stays unchanged. When the
                 // cache is enabled, recursive prefetch stops below its admission
@@ -17141,27 +17142,33 @@ impl LocalDisk {
                         write_metacache_obj(out, &prefix).await?;
                     }
                     if descend {
-                        next_dir = Some((prefix.name, skip_object, dir_to_skip));
+                        // Transfer the selected listing before releasing metadata for deferred siblings.
+                        let listing = pending_plain_dirs.take(&prefix.name);
+                        next_dir = Some((prefix.name, skip_object, dir_to_skip, listing));
                         // The final child needs no continuation for this directory.
                         if entry.is_some() || !dir_stack.is_empty() {
                             // A suspended directory keeps no batches read ahead.
                             read_ahead.clear();
                             #[cfg(test)]
-                            {
-                                let before = ancestors
+                            let child_bytes = |children: &[PrefetchedChild], pending: &PendingPlainDirs| {
+                                ancestors
                                     .iter()
                                     .flat_map(|ancestor| &ancestor.prefetched_children)
+                                    .chain(children)
+                                    .chain(pending.dirs.iter().flat_map(|(_, listing)| &listing.children))
                                     .map(|child| child.read.bytes.len())
                                     .sum::<usize>()
-                                    + prefetched_children.iter().map(|child| child.read.bytes.len()).sum::<usize>();
+                            };
+                            #[cfg(test)]
+                            {
+                                let before = child_bytes(prefetched_children, &pending_plain_dirs);
                                 LISTING_PREFETCHED_CHILD_BYTES_BEFORE_SUSPEND_MOST.with(|most| most.set(most.get().max(before)));
                             }
-                            // A suspended frame must not pin child metadata while the walk
-                            // can grow by another directory level. Re-read it later if that
-                            // object child is still in range.
+                            // Earlier ancestors were cleared when suspended. Keep only
+                            // the directory names needed to resume each pending listing.
                             prefetched_children.clear();
-                            for ancestor in &mut ancestors {
-                                ancestor.prefetched_children.clear();
+                            for (_, listing) in &mut pending_plain_dirs.dirs {
+                                listing.children.clear();
                             }
                             if let Some(batch) = prefetched_batch.take()
                                 && may_read_ahead
@@ -17178,12 +17185,7 @@ impl LocalDisk {
                                     + read_ahead.len()
                                     + usize::from(prefetched_batch.is_some());
                                 LISTING_SUSPENDED_BATCHES_MOST_HELD.with(|most| most.set(most.get().max(held)));
-                                let held_child_bytes = ancestors
-                                    .iter()
-                                    .flat_map(|ancestor| &ancestor.prefetched_children)
-                                    .map(|child| child.read.bytes.len())
-                                    .sum::<usize>()
-                                    + prefetched_children.iter().map(|child| child.read.bytes.len()).sum::<usize>();
+                                let held_child_bytes = child_bytes(prefetched_children, &pending_plain_dirs);
                                 LISTING_PREFETCHED_CHILD_BYTES_SUSPENDED_MOST
                                     .with(|most| most.set(most.get().max(held_child_bytes)));
                             }
@@ -17268,12 +17270,8 @@ impl LocalDisk {
                                 let next_res = match batch.rx.try_recv() {
                                     Ok(res) => Some(res),
                                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                                        recv_listing_metadata_batch_with_walk_stall(
-                                            stall,
-                                            &mut batch.rx,
-                                            opts.local_walk_progress.as_ref(),
-                                        )
-                                        .await?
+                                        recv_listing_metadata_batch_with_walk_stall(stall, &mut batch.rx, batch.progress.as_mut())
+                                            .await?
                                     }
                                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
                                 };
