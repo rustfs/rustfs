@@ -1056,6 +1056,9 @@ impl Operation for ImportIam {
 
             if let Some(file_content) = file_content {
                 let policies: HashMap<String, rustfs_policy::policy::Policy> = decode_iam_import_json(&file_content, &file_path)?;
+                for name in policies.keys() {
+                    crate::admin::handlers::policies::validate_policy_name(name)?;
+                }
                 for (name, policy) in policies {
                     if policy.is_empty() {
                         let res = iam_store.delete_policy(&name, true).await;
@@ -2568,6 +2571,80 @@ mod tests {
                 .await
                 .is_none(),
             "rejected user policy mapping must not be stored"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ghsa_v9wq_import_iam_rejects_traversal_policy_names() {
+        use crate::admin::operation::test_support::TestRequest;
+
+        let fixture = import_iam_service_account_fixture(
+            "v9wq-import-root",
+            "v9wq-import-root-secret",
+            "v9wq-import-parent",
+            "v9wq-import-svc",
+            "v9wq-import-svc-secret",
+        )
+        .await;
+        let readwrite_before = fixture.iam.get_policy_doc("readwrite").await.expect("built-in readwrite");
+        let attacker_policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::*"]}]
+        });
+
+        for bad_name in [
+            "../policies/readwrite",
+            "./readwrite",
+            "readwrite/",
+            r"..\policies\readwrite",
+            "policy,name",
+            "policy name",
+        ] {
+            let policies_json = serde_json::to_vec(&serde_json::json!({
+                "valid-companion-policy": attacker_policy,
+                bad_name: attacker_policy,
+            }))
+            .expect("serialize policies.json");
+            let archive = build_iam_import_archive(&[("iam-assets/policies.json", policies_json)]);
+            let request = TestRequest::new(Method::PUT, Uri::from_static("/rustfs/admin/v3/import-iam"))
+                .credentials("v9wq-import-root", "v9wq-import-root-secret", None)
+                .body(archive)
+                .build();
+            let error = crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+                ImportIam {}.call(request, Params::new()).await
+            })
+            .await
+            .expect_err("IAM import must reject traversal or invalid policy names");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument, "{bad_name:?}");
+            assert!(
+                matches!(
+                    fixture.iam.get_policy_doc("valid-companion-policy").await,
+                    Err(rustfs_iam::error::Error::NoSuchPolicy)
+                ),
+                "rejected IAM import archive must not partially persist companion policies ({bad_name:?})"
+            );
+        }
+
+        let valid_archive = build_iam_import_archive(&[(
+            "iam-assets/policies.json",
+            serde_json::to_vec(&serde_json::json!({ "valid-companion-policy": attacker_policy })).expect("valid json"),
+        )]);
+        let valid_req = TestRequest::new(Method::PUT, Uri::from_static("/rustfs/admin/v3/import-iam"))
+            .credentials("v9wq-import-root", "v9wq-import-root-secret", None)
+            .body(valid_archive)
+            .build();
+        crate::runtime_sources::with_test_global_app_context(Arc::clone(&fixture.context), async {
+            ImportIam {}.call(valid_req, Params::new()).await
+        })
+        .await
+        .expect("valid policy archive with the same body must succeed");
+
+        let reloaded = fixture.iam.list_policy_docs("").await.expect("reload policies");
+        assert!(reloaded.contains_key("valid-companion-policy"));
+        assert_eq!(
+            serde_json::to_value(&reloaded.get("readwrite").expect("readwrite").policy).expect("reloaded"),
+            serde_json::to_value(&readwrite_before.policy).expect("before")
         );
     }
 
