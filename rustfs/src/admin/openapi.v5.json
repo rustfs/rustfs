@@ -5067,7 +5067,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ReplicationSite"
+                  "$ref": "#/components/schemas/UpdatedReplicationSite"
                 }
               }
             }
@@ -8579,6 +8579,9 @@
           "type": "object",
           "required": [
             "name",
+            "displayName",
+            "s3Endpoint",
+            "state",
             "etag"
           ],
           "properties": {
@@ -8602,15 +8605,8 @@
             },
             "etag": {
               "$ref": "#/components/schemas/Etag"
-            },
-            "detailsStatus": {
-              "$ref": "#/components/schemas/SectionStatus"
-            },
-            "propagationStatus": {
-              "$ref": "#/components/schemas/SectionStatus"
             }
-          },
-          "description": "Topology reads include the current site details. options.pendingS3Endpoint identifies a verified S3 address awaiting promotion. A write without admin:SiteReplicationInfo returns only the site name, etag, submitted public values, propagationStatus and detailsStatus PERMISSION_DENIED."
+          }
         },
         "SiteQueue": {
           "type": "object",
@@ -11831,6 +11827,43 @@
           }
         },
         "additionalProperties": false
+      },
+      "UpdatedReplicationSite": {
+        "type": "object",
+        "required": [
+          "name",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "s3Endpoint": {
+            "type": "string"
+          },
+          "adminEndpoint": {
+            "type": "string"
+          },
+          "options": {
+            "type": "object"
+          },
+          "state": {
+            "type": "string"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "detailsStatus": {
+            "$ref": "#/components/schemas/SectionStatus"
+          },
+          "propagationStatus": {
+            "$ref": "#/components/schemas/SectionStatus"
+          }
+        },
+        "description": "A single updated site. Without admin:SiteReplicationInfo, only the site name, etag, submitted public values, propagationStatus and detailsStatus PERMISSION_DENIED are available."
       },
       "UpdateReplicationSiteRequest": {
         "type": "object",
