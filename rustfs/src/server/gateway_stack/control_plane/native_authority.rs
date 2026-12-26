@@ -78,7 +78,9 @@ pub(super) async fn authorize(
             | ops::get_v5_health_report::NAME
             | ops::get_v5_identity_providers::NAME
             | ops::get_v5_identity_providers_by_provider::NAME
+            | ops::get_v5_kms::NAME
             | ops::get_v5_kms_rekey_status::NAME
+            | ops::get_v5_kms_status::NAME
             | ops::get_v5_module_switches::NAME
             | ops::get_v5_notification_targets::NAME
             | ops::get_v5_operations::NAME
@@ -318,7 +320,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_identity_providers_by_provider::NAME => {
             Some((ops::get_v5_identity_providers_by_provider::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
+        ops::get_v5_kms::NAME => Some((ops::get_v5_kms::AUTH, None)),
         ops::get_v5_kms_rekey_status::NAME => Some((ops::get_v5_kms_rekey_status::AUTH, None)),
+        ops::get_v5_kms_status::NAME => Some((ops::get_v5_kms_status::AUTH, None)),
         ops::get_v5_module_switches::NAME => Some((ops::get_v5_module_switches::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_notification_targets::NAME => {
             Some((ops::get_v5_notification_targets::AUTH, Some(AdminAction::GetBucketTargetAction)))
@@ -954,6 +958,28 @@ mod tests {
         }
         request.action = "s3:GetReplicationConfiguration";
         assert!(permission(&request).is_err());
+    }
+
+    #[test]
+    fn v5_kms_reads_require_service_control_without_a_bucket_or_key() {
+        use ops::{get_v5_kms as overview, get_v5_kms_status as status};
+
+        let bucket = BucketName::new("other-bucket").unwrap();
+        for (name, auth) in [(overview::NAME, overview::AUTH), (status::NAME, status::AUTH)] {
+            assert_eq!(auth.actions(), &["kms:ServiceControl"]);
+            let mut read = route(name, auth, None);
+            assert_eq!(permission(&read).unwrap(), Permission::SectionRead);
+            for action in ["kms:Configure", "kms:Rekey", "admin:ServerInfo", "admin:*"] {
+                read.action = action;
+                assert!(permission(&read).is_err());
+            }
+            read.action = auth.action;
+            read.route_bucket = Some(&bucket);
+            assert!(permission(&read).is_err());
+            read.route_bucket = None;
+            read.subject = Some(&Subject::Caller);
+            assert!(permission(&read).is_err());
+        }
     }
 
     #[test]
