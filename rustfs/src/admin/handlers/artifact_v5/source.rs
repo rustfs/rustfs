@@ -293,7 +293,6 @@ impl Source {
 
 #[cfg(test)]
 mod tests {
-    use super::diagnostic_report_v5::Binding;
     use super::*;
 
     #[test]
