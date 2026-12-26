@@ -944,9 +944,14 @@ async fn probe_mixed_multipart_failure(
     // The shared absolute deadline bounds both headers and a slow/infinite
     // response body; a send-only timeout would leave the cluster alive forever.
     let result = tokio::time::timeout_at(deadline, async {
+        let endpoint = if head {
+            cluster.nodes[node].url.clone()
+        } else {
+            cluster.nodes[node].admin_url()
+        };
         let mut response = signed_request(
             method,
-            &format!("{}{path}", cluster.nodes[node].url.trim_end_matches('/')),
+            &format!("{}{path}", endpoint.trim_end_matches('/')),
             &cluster.access_key,
             &cluster.secret_key,
             None,
@@ -1409,7 +1414,7 @@ async fn wait_for_rollback_quiescence(
     phase: &str,
 ) -> TestResult {
     let drives: Vec<_> = cluster.nodes.iter().map(|node| node.data_dir.as_str()).collect();
-    let url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].url);
+    let url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].admin_url());
     let deadline = Instant::now() + DRIVE_READMISSION_TIMEOUT;
     let mut saw_reconnect = vec![false; offsets.len()];
     let mut heal_state = String::from("waiting for disk reconnect");
@@ -1478,7 +1483,8 @@ async fn prepare_release_baseline(
         } else {
             Vec::new()
         };
-        cluster.start_node_from_binary(node, previous_binary).await?;
+        cluster.start_node_from_previous_binary(node, previous_binary).await?;
+        assert_eq!(cluster.nodes[node].admin_url(), cluster.nodes[node].url);
         let context = format!("{prefix}-restart-{node}");
         wait_for_upgrade_write_readiness(
             std::slice::from_ref(&clients[node]),
@@ -2348,7 +2354,7 @@ async fn rc5_checkpoint_upgrade_rewinds_signed_progress_without_losing_objects()
         .await?;
     env.create_test_bucket(BUCKET).await?;
     let (status, durability) = admin_request(
-        &env.url,
+        &env.admin_url(),
         Method::GET,
         &format!("/rustfs/admin/v3/bucket-durability/{BUCKET}"),
         None,
@@ -2394,7 +2400,7 @@ async fn rc5_checkpoint_upgrade_rewinds_signed_progress_without_losing_objects()
         let (status, body) = tokio::time::timeout(
             Duration::from_secs(15),
             admin_request(
-                &env.url,
+                &env.admin_url(),
                 Method::POST,
                 "/rustfs/admin/v3/heal/",
                 Some(
@@ -2732,6 +2738,8 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
 
     cluster.stop_node(0)?;
     cluster.start_node_from_binary(0, &current_binary).await?;
+    assert_ne!(cluster.nodes[0].admin_url(), cluster.nodes[0].url);
+    assert!(cluster.nodes[1..].iter().all(|peer| peer.admin_url() == peer.url));
     let mut mixed_deleted_keys = Vec::new();
     if let Some(key) = exercise_mixed_cluster(&cluster, "one-current-node", 0, 1, source.supports_delete_recovery).await? {
         mixed_deleted_keys.push(key);
@@ -3296,7 +3304,7 @@ pub(crate) async fn set_bucket_quota(env: &RustFSTestEnvironment, bucket: &str, 
     let deadline = Instant::now() + QUOTA_READINESS_TIMEOUT;
     loop {
         let (status, response) =
-            admin_request(&env.url, Method::PUT, &path, Some(body.clone()), &env.access_key, &env.secret_key).await?;
+            admin_request(&env.admin_url(), Method::PUT, &path, Some(body.clone()), &env.access_key, &env.secret_key).await?;
         if status.is_success() {
             return Ok(());
         }
@@ -3340,7 +3348,7 @@ async fn get_bucket_quota(env: &RustFSTestEnvironment, bucket: &str) -> Result<O
     loop {
         let (status, response) = tokio::time::timeout_at(
             deadline,
-            admin_request(&env.url, Method::GET, &path, None, &env.access_key, &env.secret_key),
+            admin_request(&env.admin_url(), Method::GET, &path, None, &env.access_key, &env.secret_key),
         )
         .await
         .map_err(|_| format!("reading the quota of {bucket} exceeded the usage-readiness timeout"))??;
@@ -3364,7 +3372,7 @@ async fn get_bucket_quota(env: &RustFSTestEnvironment, bucket: &str) -> Result<O
 /// empty list — the caller must distinguish the two.
 async fn list_remote_targets(env: &RustFSTestEnvironment, bucket: &str) -> Result<Vec<serde_json::Value>, BoxError> {
     let path = format!("/rustfs/admin/v3/list-remote-targets?bucket={}", urlencoding::encode(bucket));
-    let (status, response) = admin_request(&env.url, Method::GET, &path, None, &env.access_key, &env.secret_key).await?;
+    let (status, response) = admin_request(&env.admin_url(), Method::GET, &path, None, &env.access_key, &env.secret_key).await?;
     if status != StatusCode::OK {
         return Err(format!("list-remote-targets for {bucket} failed: {status} {response}").into());
     }
@@ -3498,7 +3506,7 @@ fn bucket_policy_document(bucket: &str) -> serde_json::Value {
 /// engaging the migration path.
 async fn assert_migration_not_configured(env: &RustFSTestEnvironment, bucket: &str) -> TestResult {
     let path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}/status");
-    let (status, response) = admin_request(&env.url, Method::GET, &path, None, &env.access_key, &env.secret_key).await?;
+    let (status, response) = admin_request(&env.admin_url(), Method::GET, &path, None, &env.access_key, &env.secret_key).await?;
     assert_eq!(
         status,
         StatusCode::OK,

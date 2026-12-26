@@ -1409,7 +1409,7 @@ mod tests {
 
             // Check `/accountinfo?view=snapshot` remains healthy and never reports a
             // previous incarnation's certified size for the newly created incarnation.
-            let (status, account_json) = fetch_accountinfo_snapshot(&env.url, &env.access_key, &env.secret_key).await?;
+            let (status, account_json) = fetch_accountinfo_snapshot(&env.admin_url(), &env.access_key, &env.secret_key).await?;
             assert_eq!(status, 200, "incarnation {cycle}: accountinfo?view=snapshot returned HTTP {status}");
             if let Some(row) = account_json["buckets"]
                 .as_array()
@@ -1678,7 +1678,7 @@ mod tests {
             .into_bytes();
         assert_eq!(warm_body.as_ref(), payload.as_slice());
         let (warm_status, _) =
-            fetch_accountinfo_snapshot(&cluster.nodes[1].url, &cluster.access_key, &cluster.secret_key).await?;
+            fetch_accountinfo_snapshot(&cluster.nodes[1].admin_url(), &cluster.access_key, &cluster.secret_key).await?;
         assert_eq!(warm_status, 200);
 
         // --- Budget 1: Per-S3-GET RPC & Lock ceilings (10 sequential GETs) ---
@@ -1759,7 +1759,7 @@ mod tests {
 
         // --- Budget 2: Concurrent `/accountinfo?view=snapshot` polling ceilings ---
         const CONCURRENT_POLLS: usize = 8;
-        let poll_url = cluster.nodes[1].url.clone();
+        let poll_url = cluster.nodes[1].admin_url();
         let access_key = cluster.access_key.clone();
         let secret_key = cluster.secret_key.clone();
 

@@ -27,7 +27,15 @@ async fn create_user(
     username: &str,
     password: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    admin_create_user_via(AdminTransport::Awscurl, &env.url, &env.access_key, &env.secret_key, username, password).await
+    admin_create_user_via(
+        AdminTransport::Awscurl,
+        &env.admin_url(),
+        &env.access_key,
+        &env.secret_key,
+        username,
+        password,
+    )
+    .await
 }
 
 fn create_user_client(env: &RustFSTestEnvironment, access_key: &str, secret_key: &str) -> Client {

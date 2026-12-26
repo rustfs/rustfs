@@ -602,6 +602,20 @@ pub fn rustfs_binary_path() -> PathBuf {
     rustfs_binary_path_with_features(requested_rustfs_build_features().as_deref())
 }
 
+fn selected_server_path(workspace: &Path) -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_rustfs")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+            resolve_rustfs_binary_path(workspace, target.as_deref())
+        })
+}
+
+fn is_workspace_server(binary: &Path) -> bool {
+    let selected = selected_server_path(&workspace_root());
+    selected == binary || selected.canonicalize().is_ok_and(|path| path == binary)
+}
+
 fn resolve_rustfs_binary_path(workspace: &Path, configured_target_dir: Option<&Path>) -> PathBuf {
     let mut path = match configured_target_dir {
         Some(path) if path.is_absolute() => path.to_path_buf(),
@@ -617,10 +631,7 @@ fn resolve_rustfs_binary_path(workspace: &Path, configured_target_dir: Option<&P
 /// Requested features are a required subset of the server's resolved Cargo features.
 pub fn rustfs_binary_path_with_features(requested_features: Option<&str>) -> PathBuf {
     let workspace = workspace_root();
-    let configured_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
-    let binary_path = std::env::var_os("CARGO_BIN_EXE_rustfs")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_rustfs_binary_path(&workspace, configured_target_dir.as_deref()));
+    let binary_path = selected_server_path(&workspace);
     let receipt_path = std::env::var_os("RUSTFS_E2E_BINARY_RECEIPT").map(PathBuf::from);
     receipt_path
         .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "missing E2E run receipt"))
@@ -764,6 +775,7 @@ pub struct RustFSTestEnvironment {
     pub address: String,
     pub url: String,
     management_address: Option<String>,
+    legacy_listener: bool,
     pub access_key: String,
     pub secret_key: String,
     pub process: Option<Child>,
@@ -802,10 +814,17 @@ impl RustFSTestEnvironment {
     }
 
     /// Return the configured management endpoint for a split-listener test.
+    fn active_management_address(&self) -> Option<&str> {
+        self.management_address.as_deref().filter(|_| !self.legacy_listener)
+    }
+
+    pub(crate) fn admin_address(&self) -> &str {
+        self.active_management_address().unwrap_or(&self.address)
+    }
+
     pub(crate) fn management_url(&self) -> io::Result<String> {
         let address = self
-            .management_address
-            .as_deref()
+            .active_management_address()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "fixture has no separate management listener"))?;
         let scheme = if self.tls.is_some() { "https" } else { "http" };
         Ok(format!("{scheme}://{address}"))
@@ -852,6 +871,7 @@ impl RustFSTestEnvironment {
             address: address.to_string(),
             url,
             management_address: None,
+            legacy_listener: false,
             access_key: fixture_access_key(DEFAULT_ACCESS_KEY),
             secret_key: DEFAULT_SECRET_KEY.to_string(),
             process: None,
@@ -867,7 +887,7 @@ impl RustFSTestEnvironment {
         Self::find_available_port_excluding(&[]).await
     }
 
-    async fn find_available_port_excluding(excluded: &[u16]) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
+    pub(crate) async fn find_available_port_excluding(excluded: &[u16]) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
         use std::net::TcpListener;
         // A cluster can reserve a port before the first single-node fixture exists.
         #[cfg(windows)]
@@ -952,6 +972,12 @@ impl RustFSTestEnvironment {
             self.cleanup_existing_processes().await?;
         }
 
+        // Pinned releases and tests that start their own Console choose their own listeners.
+        self.legacy_listener =
+            !is_workspace_server(binary_path) || extra_env.iter().any(|(key, _)| *key == "RUSTFS_CONSOLE_ADDRESS");
+        if !self.legacy_listener && self.management_address.is_none() {
+            self.management_address = Some(self.allocate_management_address().await?);
+        }
         let args = self.build_start_args(extra_args);
 
         info!("Starting RustFS server with args: {:?}", args);
@@ -966,7 +992,7 @@ impl RustFSTestEnvironment {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        if let Some(address) = &self.management_address {
+        if let Some(address) = self.active_management_address() {
             command.env("RUSTFS_CONSOLE_ADDRESS", address);
             command.env("RUSTFS_ADMIN_LEGACY_ON_S3", "false");
         }
@@ -982,7 +1008,7 @@ impl RustFSTestEnvironment {
         self.process = Some(process);
 
         let result = self.wait_for_server_ready_with_probe(read_quorum_only).await;
-        if result.is_err() && self.management_address.is_some() {
+        if result.is_err() && !self.legacy_listener {
             self.stop_server();
         }
         result
@@ -1076,12 +1102,14 @@ impl RustFSTestEnvironment {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!("Waiting for RustFS server to be ready on {}", self.address);
         let client = self.create_s3_client();
-        let health_client = self.http_client_builder().timeout(Duration::from_secs(2)).build()?;
+        let health_client = self
+            .http_client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()?;
         let management_health = self
-            .management_address
-            .as_ref()
-            .map(|_| self.management_url().map(|url| format!("{url}/health/ready")))
-            .transpose()?;
+            .active_management_address()
+            .map(|_| format!("{}/health/ready", self.admin_url()));
 
         for i in 0..60 {
             if let Some(process) = self.process.as_mut()
@@ -1546,6 +1574,7 @@ pub struct ClusterNode {
     pub address: String,
     pub url: String,
     management_address: Option<SocketAddr>,
+    legacy_listener: bool,
     /// Primary data directory for the node. For single-drive nodes this is the
     /// node's only drive; for multi-drive nodes it is the first drive. Kept as a
     /// stable field so existing single-drive tests continue to compile.
@@ -1560,7 +1589,9 @@ pub struct ClusterNode {
 impl ClusterNode {
     fn management_url(&self) -> Option<String> {
         let scheme = if self.url.starts_with("https://") { "https" } else { "http" };
-        self.management_address.map(|address| format!("{scheme}://{address}"))
+        self.management_address
+            .filter(|_| !self.legacy_listener)
+            .map(|address| format!("{scheme}://{address}"))
     }
 
     /// Use the dedicated management listener when configured, or the shared listener on legacy fixtures.
@@ -1689,6 +1720,7 @@ impl RustFSTestClusterEnvironment {
                 address,
                 url,
                 management_address: None,
+                legacy_listener: false,
                 data_dir: data_dirs[0].clone(),
                 data_dirs,
                 pool_idx,
@@ -1723,7 +1755,7 @@ impl RustFSTestClusterEnvironment {
         if !self.all_stopped() {
             return Err("configure cluster management listeners before starting nodes".into());
         }
-        if self.nodes.first().is_some_and(|node| node.management_address.is_some()) {
+        if self.nodes.iter().all(|node| node.management_address.is_some()) {
             return Ok(());
         }
 
@@ -1733,7 +1765,11 @@ impl RustFSTestClusterEnvironment {
             .flat_map(|port| [port.saturating_sub(1), *port, port.saturating_add(1)])
             .collect();
         let mut management_addresses = Vec::with_capacity(self.nodes.len());
-        for _ in &self.nodes {
+        for node in &self.nodes {
+            if let Some(address) = node.management_address {
+                management_addresses.push(address);
+                continue;
+            }
             let port = RustFSTestEnvironment::find_available_port_excluding(&excluded).await?;
             excluded.push(port);
             management_addresses.push(SocketAddr::from(([127, 0, 0, 1], port)));
@@ -1982,10 +2018,24 @@ impl RustFSTestClusterEnvironment {
     /// Upgrade compatibility tests use this to initialize a cluster with a
     /// pinned previous release before replacing nodes with the workspace build.
     pub async fn start_with_binary(&mut self, binary_path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !self.all_stopped() {
+            return Err("stop all cluster nodes before starting the cluster".into());
+        }
+        if is_workspace_server(binary_path) {
+            self.enable_management_listeners().await?;
+        }
+        let result = self.start_all_nodes(binary_path).await;
+        if result.is_err() {
+            self.stop();
+        }
+        result
+    }
+
+    async fn start_all_nodes(&mut self, binary_path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let volumes_arg = self.build_volumes_arg();
 
         for node_idx in 0..self.nodes.len() {
-            self.spawn_node(node_idx, binary_path, &volumes_arg)?;
+            self.spawn_node(node_idx, binary_path, &volumes_arg, false)?;
         }
 
         for node_idx in 0..self.nodes.len() {
@@ -2009,24 +2059,59 @@ impl RustFSTestClusterEnvironment {
     /// quorum one node at a time before the S3 service can become ready.
     pub async fn start_node_process(&mut self, node_idx: usize) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let binary_path = rustfs_binary_path();
-        let volumes_arg = self.build_volumes_arg();
-        self.spawn_node(node_idx, &binary_path, &volumes_arg)?;
-        self.wait_for_node_ready(node_idx).await
+        self.start_one_node(node_idx, &binary_path, false, false).await
     }
 
-    /// Start one stopped cluster node with a specific RustFS binary while
-    /// preserving the cluster's volume layout and that node's data directory.
+    /// Start a stopped node without changing the other nodes' listeners.
     pub async fn start_node_from_binary(
         &mut self,
         node_idx: usize,
         binary_path: &Path,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let volumes_arg = self.build_volumes_arg();
-        self.spawn_node(node_idx, binary_path, &volumes_arg)?;
+        self.start_one_node(node_idx, binary_path, true, false).await
+    }
 
-        self.wait_for_node_ready(node_idx).await?;
-        self.wait_for_node_service_ready(node_idx).await?;
-        Ok(())
+    /// A downgrade keeps the reserved management port for the next workspace restart.
+    pub(crate) async fn start_node_from_previous_binary(
+        &mut self,
+        node_idx: usize,
+        binary_path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.start_one_node(node_idx, binary_path, true, true).await
+    }
+
+    async fn start_one_node(
+        &mut self,
+        node_idx: usize,
+        binary_path: &Path,
+        wait_for_service: bool,
+        legacy_listener: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.ensure_node_index(node_idx)?;
+        if self.nodes[node_idx].process.is_some() {
+            return Err(format!("cluster node {node_idx} is already running").into());
+        }
+        if !legacy_listener && is_workspace_server(binary_path) && self.nodes[node_idx].management_address.is_none() {
+            let mut excluded = self.allocated_ports()?;
+            let data_port = self.nodes[node_idx].address.parse::<SocketAddr>()?.port();
+            excluded.extend([data_port.saturating_sub(1), data_port.saturating_add(1)]);
+            let port = RustFSTestEnvironment::find_available_port_excluding(&excluded).await?;
+            self.nodes[node_idx].management_address = Some(SocketAddr::from(([127, 0, 0, 1], port)));
+        }
+        let volumes_arg = self.build_volumes_arg();
+        self.spawn_node(node_idx, binary_path, &volumes_arg, legacy_listener)?;
+        let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
+            self.wait_for_node_ready(node_idx).await?;
+            if wait_for_service {
+                self.wait_for_node_service_ready(node_idx).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            self.stop_node(node_idx)?;
+        }
+        result
     }
 
     fn spawn_node(
@@ -2034,6 +2119,7 @@ impl RustFSTestClusterEnvironment {
         node_idx: usize,
         binary_path: &Path,
         volumes_arg: &str,
+        legacy_listener: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.ensure_node_index(node_idx)?;
         if self.nodes[node_idx].process.is_some() {
@@ -2062,7 +2148,8 @@ impl RustFSTestClusterEnvironment {
         for (key, value) in &self.node_extra_env[node_idx] {
             command.env(key, value);
         }
-        if let Some(management_address) = node.management_address {
+        node.legacy_listener = legacy_listener;
+        if let Some(management_address) = node.management_address.filter(|_| !legacy_listener) {
             command
                 .env("RUSTFS_CONSOLE_ADDRESS", management_address.to_string())
                 .env("RUSTFS_ADMIN_LEGACY_ON_S3", "false");
@@ -2348,6 +2435,7 @@ impl RustFSTestClusterEnvironment {
             url: format!("{}://{address}", if self.tls_ca_pem.is_some() { "https" } else { "http" }),
             address,
             management_address,
+            legacy_listener: false,
             data_dir: data_dirs[0].clone(),
             data_dirs,
             pool_idx: pools.len(),
@@ -3093,6 +3181,7 @@ mod tests {
                     url: format!("http://{}", address),
                     address,
                     management_address: None,
+                    legacy_listener: false,
                     data_dir: data_dirs[0].clone(),
                     data_dirs,
                     pool_idx: pool_of_node[i],
@@ -3299,6 +3388,27 @@ mod tests {
         );
 
         proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cluster_listener_allocation_preserves_the_other_nodes_on_rolling_upgrade()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut cluster = RustFSTestClusterEnvironment::new(4).await?;
+        cluster.enable_management_listeners().await?;
+        let original = cluster.nodes.iter().map(ClusterNode::admin_url).collect::<Vec<_>>();
+        let ports = cluster.allocated_ports()?;
+        assert_eq!(ports.into_iter().collect::<std::collections::HashSet<_>>().len(), 8);
+        cluster.nodes[1].legacy_listener = true;
+        assert_eq!(cluster.nodes[1].admin_url(), cluster.nodes[1].url);
+        assert_eq!(cluster.nodes[0].admin_url(), original[0]);
+        cluster.nodes[1].legacy_listener = false;
+        cluster.nodes[2].management_address = None;
+        cluster.enable_management_listeners().await?;
+        for i in [0, 1, 3] {
+            assert_eq!(cluster.nodes[i].admin_url(), original[i]);
+        }
+        assert_ne!(cluster.nodes[2].admin_url(), cluster.nodes[2].url);
+        Ok(())
     }
 
     #[tokio::test]

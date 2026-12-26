@@ -659,7 +659,7 @@ mod tests {
         cluster: &RustFSTestClusterEnvironment,
     ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
         let (status, body) = admin_request(
-            &cluster.nodes[0].url,
+            &cluster.nodes[0].admin_url(),
             Method::GET,
             "/rustfs/admin/v4/heal/replacement-recovery",
             None,

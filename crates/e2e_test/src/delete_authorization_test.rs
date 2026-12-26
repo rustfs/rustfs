@@ -38,7 +38,7 @@ type VersionSnapshot = BTreeSet<(String, String, bool)>;
 async fn set_policy(env: &RustFSTestEnvironment, name: &str, policy: &Value) -> TestResult {
     admin_add_canned_policy_via(
         AdminTransport::Signed,
-        &env.url,
+        &env.admin_url(),
         &env.access_key,
         &env.secret_key,
         name,
@@ -54,8 +54,15 @@ async fn policy_user(env: &RustFSTestEnvironment, policy_name: &str, policy: Opt
     if let Some(policy) = policy {
         set_policy(env, policy_name, &policy).await?;
     }
-    admin_attach_user_policy_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, policy_name, &username)
-        .await?;
+    admin_attach_user_policy_via(
+        AdminTransport::Signed,
+        &env.admin_url(),
+        &env.access_key,
+        &env.secret_key,
+        policy_name,
+        &username,
+    )
+    .await?;
     Ok(env.create_s3_client_with_credentials(&username, &secret))
 }
 
