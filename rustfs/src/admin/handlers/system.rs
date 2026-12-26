@@ -241,7 +241,7 @@ struct ServiceActionResponse {
 // handler that runs the graceful-shutdown sequence.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn request_graceful_shutdown() {
+pub(super) fn request_graceful_shutdown() {
     // Defer slightly so the HTTP response can flush before shutdown begins.
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -254,7 +254,7 @@ fn request_graceful_shutdown() {
 }
 
 #[cfg(not(unix))]
-fn request_graceful_shutdown() {}
+pub(super) fn request_graceful_shutdown() {}
 
 #[async_trait::async_trait]
 impl Operation for ServiceHandle {
