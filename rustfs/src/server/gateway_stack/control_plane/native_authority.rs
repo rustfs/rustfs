@@ -60,6 +60,11 @@ pub(super) async fn authorize(
             | ops::get_v5_background_heal::NAME
             | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_backfill::NAME
+            | ops::get_v5_buckets_by_bucket_durability::NAME
+            | ops::get_v5_buckets_by_bucket_etag_config::NAME
+            | ops::get_v5_buckets_by_bucket_hourly_lifecycle::NAME
+            | ops::get_v5_buckets_by_bucket_integrity_inventory::NAME
+            | ops::get_v5_buckets_by_bucket_integrity_jobs_by_job::NAME
             | ops::get_v5_buckets_by_bucket_kv_overview::NAME
             | ops::get_v5_buckets_by_bucket_lifecycle::NAME
             | ops::get_v5_buckets_by_bucket_migration::NAME
@@ -71,6 +76,7 @@ pub(super) async fn authorize(
             | ops::get_v5_buckets_by_bucket_replication::NAME
             | ops::get_v5_buckets_by_bucket_replication_targets::NAME
             | ops::get_v5_buckets_by_bucket_settings::NAME
+            | ops::get_v5_buckets_by_bucket_usage::NAME
             | ops::get_v5_cluster::NAME
             | ops::get_v5_cluster_snapshot::NAME
             | ops::get_v5_data_usage::NAME
@@ -82,6 +88,7 @@ pub(super) async fn authorize(
             | ops::get_v5_health_report::NAME
             | ops::get_v5_identity_providers::NAME
             | ops::get_v5_identity_providers_by_provider::NAME
+            | ops::get_v5_integrity_readiness::NAME
             | ops::get_v5_kms::NAME
             | ops::get_v5_kms_backup_status::NAME
             | ops::get_v5_kms_config::NAME
@@ -107,6 +114,9 @@ pub(super) async fn authorize(
             | ops::get_v5_service_accounts::NAME
             | ops::get_v5_service_accounts_by_service_account::NAME
             | ops::get_v5_site_replication::NAME
+            | ops::get_v5_site_replication_metadata::NAME
+            | ops::get_v5_site_replication_removal_capabilities::NAME
+            | ops::get_v5_site_replication_repair_status::NAME
             | ops::get_v5_site_replication_status::NAME
             | ops::get_v5_site_resyncs_by_resync::NAME
             | ops::get_v5_storage::NAME
@@ -121,6 +131,9 @@ pub(super) async fn authorize(
             | ops::get_v5_users::NAME
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
+            | ops::patch_v5_buckets_by_bucket_durability::NAME
+            | ops::patch_v5_buckets_by_bucket_etag_config::NAME
+            | ops::patch_v5_buckets_by_bucket_hourly_lifecycle::NAME
             | ops::patch_v5_buckets_by_bucket_migration::NAME
             | ops::patch_v5_buckets_by_bucket_quota::NAME
             | ops::patch_v5_buckets_by_bucket_settings::NAME
@@ -130,6 +143,8 @@ pub(super) async fn authorize(
             | ops::post_v5_bucket_setups_by_setup_resume::NAME
             | ops::post_v5_buckets_by_bucket_backfill_cancel::NAME
             | ops::post_v5_buckets_by_bucket_backfill_start::NAME
+            | ops::post_v5_buckets_by_bucket_durability_reset::NAME
+            | ops::post_v5_buckets_by_bucket_etag_config_reset::NAME
             | ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_save_rule::NAME
@@ -348,6 +363,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_identity_providers_by_provider::NAME => {
             Some((ops::get_v5_identity_providers_by_provider::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
+        ops::get_v5_integrity_readiness::NAME => {
+            Some((ops::get_v5_integrity_readiness::AUTH, Some(AdminAction::ServerInfoAdminAction)))
+        }
         ops::get_v5_kms::NAME => Some((ops::get_v5_kms::AUTH, None)),
         ops::get_v5_kms_backup_status::NAME => Some((ops::get_v5_kms_backup_status::AUTH, None)),
         ops::get_v5_kms_config::NAME => Some((ops::get_v5_kms_config::AUTH, None)),
@@ -390,6 +408,17 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_site_replication::NAME => {
             Some((ops::get_v5_site_replication::AUTH, Some(AdminAction::SiteReplicationInfoAction)))
         }
+        ops::get_v5_site_replication_metadata::NAME => {
+            Some((ops::get_v5_site_replication_metadata::AUTH, Some(AdminAction::SiteReplicationInfoAction)))
+        }
+        ops::get_v5_site_replication_removal_capabilities::NAME => Some((
+            ops::get_v5_site_replication_removal_capabilities::AUTH,
+            Some(AdminAction::SiteReplicationRemoveAction),
+        )),
+        ops::get_v5_site_replication_repair_status::NAME => Some((
+            ops::get_v5_site_replication_repair_status::AUTH,
+            Some(AdminAction::SiteReplicationOperationAction),
+        )),
         ops::get_v5_site_replication_status::NAME => {
             Some((ops::get_v5_site_replication_status::AUTH, Some(AdminAction::SiteReplicationInfoAction)))
         }
@@ -486,6 +515,13 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(ops::delete_v5_buckets_by_bucket_replication_targets_by_target::AUTH)
         }
         ops::get_v5_buckets_by_bucket_backfill::NAME => Some(ops::get_v5_buckets_by_bucket_backfill::AUTH),
+        ops::get_v5_buckets_by_bucket_durability::NAME => Some(ops::get_v5_buckets_by_bucket_durability::AUTH),
+        ops::get_v5_buckets_by_bucket_etag_config::NAME => Some(ops::get_v5_buckets_by_bucket_etag_config::AUTH),
+        ops::get_v5_buckets_by_bucket_hourly_lifecycle::NAME => Some(ops::get_v5_buckets_by_bucket_hourly_lifecycle::AUTH),
+        ops::get_v5_buckets_by_bucket_integrity_inventory::NAME => Some(ops::get_v5_buckets_by_bucket_integrity_inventory::AUTH),
+        ops::get_v5_buckets_by_bucket_integrity_jobs_by_job::NAME => {
+            Some(ops::get_v5_buckets_by_bucket_integrity_jobs_by_job::AUTH)
+        }
         ops::get_v5_buckets_by_bucket_kv_overview::NAME => Some(ops::get_v5_buckets_by_bucket_kv_overview::AUTH),
         ops::get_v5_buckets_by_bucket_lifecycle::NAME => Some(ops::get_v5_buckets_by_bucket_lifecycle::AUTH),
         ops::get_v5_buckets_by_bucket_migration::NAME => Some(ops::get_v5_buckets_by_bucket_migration::AUTH),
@@ -497,11 +533,17 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_buckets_by_bucket_replication::NAME => Some(ops::get_v5_buckets_by_bucket_replication::AUTH),
         ops::get_v5_buckets_by_bucket_replication_targets::NAME => Some(ops::get_v5_buckets_by_bucket_replication_targets::AUTH),
         ops::get_v5_buckets_by_bucket_settings::NAME => Some(ops::get_v5_buckets_by_bucket_settings::AUTH),
+        ops::get_v5_buckets_by_bucket_usage::NAME => Some(ops::get_v5_buckets_by_bucket_usage::AUTH),
+        ops::patch_v5_buckets_by_bucket_durability::NAME => Some(ops::patch_v5_buckets_by_bucket_durability::AUTH),
+        ops::patch_v5_buckets_by_bucket_etag_config::NAME => Some(ops::patch_v5_buckets_by_bucket_etag_config::AUTH),
+        ops::patch_v5_buckets_by_bucket_hourly_lifecycle::NAME => Some(ops::patch_v5_buckets_by_bucket_hourly_lifecycle::AUTH),
         ops::patch_v5_buckets_by_bucket_migration::NAME => Some(ops::patch_v5_buckets_by_bucket_migration::AUTH),
         ops::patch_v5_buckets_by_bucket_quota::NAME => Some(ops::patch_v5_buckets_by_bucket_quota::AUTH),
         ops::patch_v5_buckets_by_bucket_settings::NAME => Some(ops::patch_v5_buckets_by_bucket_settings::AUTH),
         ops::post_v5_buckets_by_bucket_backfill_cancel::NAME => Some(ops::post_v5_buckets_by_bucket_backfill_cancel::AUTH),
         ops::post_v5_buckets_by_bucket_backfill_start::NAME => Some(ops::post_v5_buckets_by_bucket_backfill_start::AUTH),
+        ops::post_v5_buckets_by_bucket_durability_reset::NAME => Some(ops::post_v5_buckets_by_bucket_durability_reset::AUTH),
+        ops::post_v5_buckets_by_bucket_etag_config_reset::NAME => Some(ops::post_v5_buckets_by_bucket_etag_config_reset::AUTH),
         ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME => {
             Some(ops::post_v5_buckets_by_bucket_kv_entries_verify_read::AUTH)
         }
@@ -967,6 +1009,66 @@ mod tests {
     }
 
     #[test]
+    fn v5_bucket_modes_hourly_rules_usage_and_integrity_are_bound_to_the_path_bucket() {
+        let bucket = BucketName::new("photos").unwrap();
+        let other = BucketName::new("other-bucket").unwrap();
+        for (name, auth) in [
+            (
+                ops::get_v5_buckets_by_bucket_durability::NAME,
+                ops::get_v5_buckets_by_bucket_durability::AUTH,
+            ),
+            (
+                ops::get_v5_buckets_by_bucket_etag_config::NAME,
+                ops::get_v5_buckets_by_bucket_etag_config::AUTH,
+            ),
+            (
+                ops::get_v5_buckets_by_bucket_hourly_lifecycle::NAME,
+                ops::get_v5_buckets_by_bucket_hourly_lifecycle::AUTH,
+            ),
+            (
+                ops::get_v5_buckets_by_bucket_integrity_inventory::NAME,
+                ops::get_v5_buckets_by_bucket_integrity_inventory::AUTH,
+            ),
+            (
+                ops::get_v5_buckets_by_bucket_integrity_jobs_by_job::NAME,
+                ops::get_v5_buckets_by_bucket_integrity_jobs_by_job::AUTH,
+            ),
+            (ops::get_v5_buckets_by_bucket_usage::NAME, ops::get_v5_buckets_by_bucket_usage::AUTH),
+            (
+                ops::patch_v5_buckets_by_bucket_durability::NAME,
+                ops::patch_v5_buckets_by_bucket_durability::AUTH,
+            ),
+            (
+                ops::patch_v5_buckets_by_bucket_etag_config::NAME,
+                ops::patch_v5_buckets_by_bucket_etag_config::AUTH,
+            ),
+            (
+                ops::patch_v5_buckets_by_bucket_hourly_lifecycle::NAME,
+                ops::patch_v5_buckets_by_bucket_hourly_lifecycle::AUTH,
+            ),
+            (
+                ops::post_v5_buckets_by_bucket_durability_reset::NAME,
+                ops::post_v5_buckets_by_bucket_durability_reset::AUTH,
+            ),
+            (
+                ops::post_v5_buckets_by_bucket_etag_config_reset::NAME,
+                ops::post_v5_buckets_by_bucket_etag_config_reset::AUTH,
+            ),
+        ] {
+            let mut request = route(name, auth, Some(&bucket));
+            for &action in auth.actions() {
+                request.action = action;
+                assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
+            }
+            request.route_bucket = Some(&other);
+            assert!(permission(&request).is_err());
+            request.route_bucket = Some(&bucket);
+            request.action = "s3:PutObject";
+            assert!(permission(&request).is_err());
+        }
+    }
+
+    #[test]
     fn v5_object_actions_and_migration_changes_reject_scope_and_action_mismatches() {
         use ops::{
             patch_v5_buckets_by_bucket_migration as edit, post_v5_buckets_by_bucket_backfill_start as start,
@@ -1195,6 +1297,26 @@ mod tests {
             (resync::NAME, resync::AUTH, Some(AdminAction::SiteReplicationResyncAction)),
             (topology::NAME, topology::AUTH, Some(AdminAction::SiteReplicationInfoAction)),
             (status::NAME, status::AUTH, Some(AdminAction::SiteReplicationInfoAction)),
+            (
+                ops::get_v5_integrity_readiness::NAME,
+                ops::get_v5_integrity_readiness::AUTH,
+                Some(AdminAction::ServerInfoAdminAction),
+            ),
+            (
+                ops::get_v5_site_replication_metadata::NAME,
+                ops::get_v5_site_replication_metadata::AUTH,
+                Some(AdminAction::SiteReplicationInfoAction),
+            ),
+            (
+                ops::get_v5_site_replication_repair_status::NAME,
+                ops::get_v5_site_replication_repair_status::AUTH,
+                Some(AdminAction::SiteReplicationOperationAction),
+            ),
+            (
+                ops::get_v5_site_replication_removal_capabilities::NAME,
+                ops::get_v5_site_replication_removal_capabilities::AUTH,
+                Some(AdminAction::SiteReplicationRemoveAction),
+            ),
             (cluster::NAME, cluster::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (storage::NAME, storage::AUTH, Some(AdminAction::StorageInfoAdminAction)),
             (health::NAME, health::AUTH, Some(AdminAction::HealthInfoAdminAction)),
