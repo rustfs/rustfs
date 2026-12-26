@@ -5826,6 +5826,9 @@ impl SetDisks {
 
     /// A truncated single-drive index has no version records left to order.
     /// Never discard a nonempty index: even unreadable metadata can hold inline data.
+    ///
+    /// Returns the head and whether it was synthesized for a truncated empty
+    /// index; callers must not read that index again to answer history queries.
     pub(super) async fn recover_empty_single_drive_put_head(
         &self,
         bucket: &str,
@@ -5833,7 +5836,7 @@ impl SetDisks {
         opts: &ObjectOptions,
         head: Result<SinglePoolPutHead>,
         disks: &[Option<DiskStore>],
-    ) -> Result<SinglePoolPutHead> {
+    ) -> Result<(SinglePoolPutHead, bool)> {
         match head {
             Err(Error::FileCorrupt)
                 if self.set_drive_count == 1
@@ -5847,12 +5850,20 @@ impl SetDisks {
                         .is_some_and(|s| matches!(s.state(), ObjectLockConfigState::ConfirmedAbsent))
                     && Self::empty_local_index(disks, bucket, object).await =>
             {
-                Ok(SinglePoolPutHead {
-                    previous: None,
-                    version_id: None,
-                })
+                tracing::warn!(
+                    bucket = %bucket,
+                    object = %object,
+                    "recovering truncated 0-byte single-drive xl.meta"
+                );
+                Ok((
+                    SinglePoolPutHead {
+                        previous: None,
+                        version_id: None,
+                    },
+                    true,
+                ))
             }
-            result => result,
+            result => result.map(|head| (head, false)),
         }
     }
 
@@ -6901,7 +6912,7 @@ impl SetDisks {
                     write_quorum,
                 });
                 let predecessor = self.single_pool_put_predecessor(bucket, object, opts, targets).boxed().await;
-                let head = self
+                let (head, _recovered_empty_index) = self
                     .recover_empty_single_drive_put_head(bucket, object, opts, predecessor, &shuffle_disks)
                     .await?;
                 if shuffle_disks.iter().flatten().count() < write_quorum {
