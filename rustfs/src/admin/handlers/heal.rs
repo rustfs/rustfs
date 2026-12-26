@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::auth::{AdminRequestOrigin, authenticate_envelope_credentials_with_context, validate_admin_request};
+use crate::admin::auth::{
+    AdminRequestOrigin, AdminResourceScope, authenticate_envelope_credentials_with_context, validate_admin_request,
+    validate_admin_request_with_bucket_object,
+};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::app_context_from_envelope;
@@ -84,7 +87,7 @@ struct HealInitParams {
     since_seq: Option<u64>,
 }
 
-fn decode_heal_target(params: Params<'_, '_>) -> S3Result<(String, String)> {
+fn decode_heal_target(params: &Params<'_, '_>) -> S3Result<(String, String)> {
     // Decode captured URI bytes exactly once so a literal %2F does not alias a path separator.
     let bucket = percent_decode_str(params.get("bucket").unwrap_or_default())
         .decode_utf8()
@@ -99,7 +102,7 @@ fn decode_heal_target(params: Params<'_, '_>) -> S3Result<(String, String)> {
 }
 
 fn extract_heal_init_params(body: &Bytes, uri: &Uri, params: Params<'_, '_>) -> S3Result<HealInitParams> {
-    let (bucket, obj_prefix) = decode_heal_target(params)?;
+    let (bucket, obj_prefix) = decode_heal_target(&params)?;
     let mut hip = HealInitParams {
         bucket,
         obj_prefix,
@@ -1613,6 +1616,38 @@ fn validate_heal_admin_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>
     Box::pin(async move { authenticate_heal_admin_request(req).await.map(|_| ()) })
 }
 
+fn authenticate_heal_admin_request_with_scope<'a>(
+    req: &'a AdminRequest,
+    scope: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<String>> {
+    Box::pin(async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
+
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
+
+        validate_admin_request_with_bucket_object(
+            req.headers(),
+            &cred,
+            owner,
+            false,
+            vec![Action::AdminAction(AdminAction::HealAdminAction)],
+            AdminRequestOrigin::with_server_context(req.envelope()),
+            scope,
+        )
+        .await?;
+        Ok(cred.access_key)
+    })
+}
+
+pub(super) fn validate_heal_admin_request_with_scope<'a>(
+    req: &'a AdminRequest,
+    scope: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move { authenticate_heal_admin_request_with_scope(req, scope).await.map(|_| ()) })
+}
+
 const HISTORICAL_MARKER_RECOVERY_QUERY: &str = "historicalMarkerRecovery";
 
 fn historical_marker_recovery_requested(uri: &Uri) -> S3Result<bool> {
@@ -1647,7 +1682,7 @@ fn validate_historical_marker_target(bucket: &str, object: &str, request_bucket:
 }
 
 async fn recover_historical_markers(mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-    let (bucket, object) = decode_heal_target(params)?;
+    let (bucket, object) = decode_heal_target(&params)?;
     let store = crate::admin::runtime_sources::object_store_from_envelope(req.envelope())
         .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is not ready"))?;
     let body = req
@@ -1671,7 +1706,16 @@ pub struct HealHandler {}
 #[async_trait::async_trait]
 impl Operation for HealHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_heal_admin_request(&req).await?;
+        // A malformed target still authenticates first and is then rejected by
+        // the existing query/body parsers below; a valid target is scoped so
+        // bucket- or prefix-restricted Heal grants cannot reach another target.
+        let target = decode_heal_target(&params);
+        let scope = match target.as_ref() {
+            Ok((bucket, prefix)) if !bucket.is_empty() && !prefix.is_empty() => AdminResourceScope::bucket_object(bucket, prefix),
+            Ok((bucket, _)) => AdminResourceScope::bucket(bucket),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        authenticate_heal_admin_request_with_scope(&req, scope).await?;
         if historical_marker_recovery_requested(req.uri())? {
             return recover_historical_markers(req, params).await;
         }
@@ -4694,5 +4738,27 @@ mod tests {
         assert_eq!(content_type, Some("application/json"),);
         let content_length = headers.get(CONTENT_LENGTH).and_then(|value| value.to_str().ok());
         assert_eq!(content_length, Some("2"),);
+    }
+
+    #[test]
+    fn ghsa_cq6h_heal_handler_scopes_authorization_to_the_request_target() {
+        let src = include_str!("heal.rs");
+        let handler = src
+            .split("impl Operation for HealHandler")
+            .nth(1)
+            .and_then(|block| block.split("if historical_marker_recovery_requested").next())
+            .expect("HealHandler block must precede query handling");
+        assert!(handler.contains("authenticate_heal_admin_request_with_scope(&req, scope).await?;"));
+        assert!(handler.contains("AdminResourceScope::bucket_object(bucket, prefix)"));
+        assert!(handler.contains("AdminResourceScope::bucket(bucket)"));
+
+        let helper = src
+            .split("fn authenticate_heal_admin_request_with_scope")
+            .nth(1)
+            .and_then(|block| block.split("pub(super) fn validate_heal_admin_request_with_scope").next())
+            .expect("scoped heal gate must exist");
+        assert!(helper.contains("validate_admin_request_with_bucket_object("));
+        assert!(helper.contains("AdminRequestOrigin::with_server_context(req.envelope())"));
+        assert!(helper.contains("AdminAction::HealAdminAction"));
     }
 }

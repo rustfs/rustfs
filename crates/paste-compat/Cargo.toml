@@ -9,7 +9,7 @@ repository.workspace = true
 description = "RustFS internal compatibility shim mapping paste 1.x consumers onto maintained pastey"
 
 [dependencies]
-pastey = "0.2.3"
+pastey = "0.2.4"
 
 [lints]
 workspace = true

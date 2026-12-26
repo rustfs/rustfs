@@ -242,6 +242,7 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
             "acl-user-scoped",
             "ghsa-owned",
             "ghsa-protected",
+            "ghsa-3fmq",
         ];
         let mut buckets = Vec::with_capacity(containers.len());
         for c in containers {
@@ -269,6 +270,7 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
             project_id, &account, &creds,
         ))
         .await;
+        Box::pin(ghsa_3fmq_swift_rejects_reserved_directory_markers_end_to_end(&account, &creds)).await;
     }));
     runtime.block_on(handle).expect("hardening integration task panicked");
 }
@@ -1741,4 +1743,100 @@ async fn ghsa_q8f2_container_and_account_mutations(project_id: &str, account: &s
         None
     );
     assert_eq!(request(Method::DELETE, &path, &[], &writer).await, StatusCode::NO_CONTENT);
+}
+
+/// GHSA-3fmq-mfpx-57rj: Swift PUT, COPY, and `?extract-archive` must reject the
+/// reserved `__XLDIR__` storage directory marker before writing to storage while
+/// preserving normal object, pseudo-directory, copy, and listing operations.
+async fn ghsa_3fmq_swift_rejects_reserved_directory_markers_end_to_end(account: &str, creds: &Credentials) {
+    let container = "ghsa-3fmq";
+
+    // Positive controls: ordinary objects and trailing-slash directory objects remain valid.
+    for (key, payload) in [("seed.txt", &b"seed-payload"[..]), ("folder/", &b""[..])] {
+        let (status, _) = send_swift_http(
+            Method::PUT,
+            &format!("/v1/{account}/{container}/{key}"),
+            &[],
+            payload.to_vec(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "ordinary Swift PUT for {key} must succeed");
+    }
+
+    // Swift PUT (plain and percent-encoded) must reject every `__XLDIR__` placement with 400.
+    for uri_object in [
+        "__XLDIR__",
+        "__XLDIR__/",
+        "%5F%5FXLDIR%5F%5F",
+        "prefix/__XLDIR__",
+        "prefix/%5f%5fXLDIR%5f%5f",
+        "dir/__XLDIR__/child",
+        "file__XLDIR__",
+    ] {
+        let (status, _) = send_swift_http(
+            Method::PUT,
+            &format!("/v1/{account}/{container}/{uri_object}"),
+            &[],
+            b"forbidden".to_vec(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "Swift PUT must reject {uri_object}");
+    }
+
+    // Swift COPY must reject reserved directory markers in `Destination` (plain and percent-encoded).
+    let copy_method = Method::from_bytes(b"COPY").expect("COPY method");
+    for dest_object in [
+        "__XLDIR__",
+        "%5F%5FXLDIR%5F%5F",
+        "prefix/__XLDIR__",
+        "dir/__XLDIR__/child",
+        "file__XLDIR__",
+    ] {
+        let destination = format!("/{container}/{dest_object}");
+        let (status, _) = send_swift_http(
+            copy_method.clone(),
+            &format!("/v1/{account}/{container}/seed.txt"),
+            &[("destination", destination.as_str())],
+            Vec::new(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "Swift COPY must reject Destination {destination}");
+    }
+
+    // Positive control: Swift COPY to a valid destination still succeeds.
+    let valid_dest = format!("/{container}/copied.txt");
+    let (copy_status, _) = send_swift_http(
+        copy_method,
+        &format!("/v1/{account}/{container}/seed.txt"),
+        &[("destination", valid_dest.as_str())],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(copy_status, StatusCode::CREATED);
+
+    // Swift `?extract-archive=tar` must reject archives containing `__XLDIR__` entries before writing them.
+    for marker in ["__XLDIR__", "prefix/__XLDIR__", "dir/__XLDIR__/child", "file__XLDIR__"] {
+        let tar_bytes = make_tar(&[(marker, b"archive-payload")]).await;
+        let (status, _) = send_swift_http(
+            Method::PUT,
+            &format!("/v1/{account}/{container}?extract-archive=tar"),
+            &[("content-type", "application/x-tar")],
+            tar_bytes,
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bulk extract must reject {marker}");
+    }
+
+    // Verify zero `__XLDIR__` keys reached storage and container listing succeeds cleanly.
+    let listed = list_objects(account, container, creds, None, None, None, None)
+        .await
+        .expect("list container after rejected directory-marker writes");
+    let mut names: Vec<String> = listed.into_iter().map(|obj| obj.name).collect();
+    names.sort();
+    assert_eq!(names, vec!["copied.txt".to_string(), "folder/".to_string(), "seed.txt".to_string()]);
 }
