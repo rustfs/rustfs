@@ -32,6 +32,7 @@ use crate::storage::rpc::node_service::heal::{
 use crate::storage::rpc::node_service::mrf::MrfLegacyResponsibilityAction;
 use crate::storage::rpc::node_service::mrf::{MrfLegacyResponsibilityActionRequest, validate_mrf_legacy_responsibility_action};
 mod delete_residue;
+pub(super) mod jobs_v5;
 mod mrf_management;
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -1318,6 +1319,8 @@ fn submit_cluster_heal_channel_command<'a>(
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct HealTaskStatusPayload {
+    #[serde(default, skip_serializing)]
+    cancelled: bool,
     #[serde(skip)]
     adapted_detail: Option<String>,
     #[serde(default, rename = "settings", skip_serializing)]

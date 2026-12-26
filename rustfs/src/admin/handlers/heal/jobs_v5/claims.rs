@@ -1,0 +1,324 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use crate::admin::handlers::operation_claims_v5::write_bounded_operation_record;
+use crate::storage::storage_api::{
+    StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
+};
+
+const MAX_RECORD: usize = 24 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Key {
+    deployment: Uuid,
+    id: Uuid,
+    cancel: bool,
+}
+
+impl Key {
+    pub(super) fn new(access: &Access, method: &str, request: Option<Uuid>) -> Self {
+        Self::derive(access.store.id, method, access.caller, request.unwrap_or_else(Uuid::new_v4))
+    }
+
+    pub(super) fn derive(deployment: Uuid, method: &str, caller: [u8; 32], request: Uuid) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"rustfs.admin.v5.heal.claim.v1\0");
+        hash.update(deployment.as_bytes());
+        hash.update(method.as_bytes());
+        hash.update(caller);
+        hash.update(request.as_bytes());
+        let mut seed = [0; 16];
+        seed.copy_from_slice(&hash.finalize()[..16]);
+        Self {
+            deployment,
+            id: uuid::Builder::from_random_bytes(seed).into_uuid(),
+            cancel: method == CANCEL,
+        }
+    }
+
+    fn path(self) -> String {
+        let method = if self.cancel { CANCEL } else { CREATE };
+        format!("admin-v5/heal-jobs/{}/{method}/{}.json", self.deployment, self.id)
+    }
+
+    pub(super) fn lock(self) -> String {
+        format!("{}:attempt", self.path())
+    }
+
+    pub(super) async fn read(self, store: &Arc<ECStore>) -> S3Result<Option<(Claim, String)>> {
+        let (bytes, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
+            store.clone(),
+            &self.path(),
+            &StorageObjectOptions::default(),
+            MAX_RECORD,
+        )
+        .await
+        {
+            Ok(parts) => parts,
+            Err(StorageError::ConfigNotFound) => return Ok(None),
+            Err(_) => return Err(unavailable()),
+        };
+        let claim: Claim = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        claim.validate(self)?;
+        Ok(Some((claim, info.etag.filter(|value| !value.is_empty()).ok_or_else(unavailable)?)))
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Job {
+    key: Key,
+    epoch: u64,
+    pub(super) token: Uuid,
+    bucket: String,
+    prefix: String,
+}
+
+impl Job {
+    pub(super) fn new(key: Key, input: &HealInitParams, epoch: u64) -> Self {
+        Self {
+            key,
+            epoch,
+            token: Uuid::new_v4(),
+            bucket: input.bucket.clone(),
+            prefix: input.obj_prefix.clone(),
+        }
+    }
+
+    pub(super) async fn read(store: &Arc<ECStore>, id: Uuid) -> S3Result<Self> {
+        let key = Key {
+            deployment: store.id,
+            id,
+            cancel: false,
+        };
+        let (claim, _) = key.read(store).await?.ok_or_else(|| s3_error!(NoSuchKey))?;
+        if !matches!(claim.state, Disposition::Pending | Disposition::Accepted) {
+            return Err(s3_error!(NoSuchKey));
+        }
+        claim.job.ok_or_else(unavailable)
+    }
+
+    pub(super) fn route(&self, app: &AppContext) -> S3Result<PreparedHealControlRoute> {
+        let route = prepare_heal_control_route(app)?;
+        if route.coordinator_epoch != self.epoch || app.object_store().id != self.key.deployment {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        Ok(route)
+    }
+
+    pub(super) fn path(&self) -> String {
+        encode_heal_control_path(&self.bucket, &self.prefix)
+    }
+
+    pub(super) fn etag(&self) -> S3Result<String> {
+        Ok(format!("\"{}\"", faster_hex::hex_string(&digest(self)?)))
+    }
+
+    pub(super) fn verify(&self, etag: &str) -> S3Result<()> {
+        if self.etag()? != etag {
+            return Err(etag_mismatch());
+        }
+        Ok(())
+    }
+
+    pub(super) fn accepted(&self) -> S3Result<Value> {
+        let mut view = json!({"name": format!("healJobs/{}",self.key.id), "etag":self.etag()?, "progress":{"state":"ACCEPTED"}});
+        if !self.bucket.is_empty() {
+            view["bucket"] = json!(self.bucket);
+        }
+        if !self.prefix.is_empty() {
+            view["prefix"] = json!(self.prefix);
+        }
+        Ok(view)
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Disposition {
+    Pending,
+    Accepted,
+    Busy,
+    Rejected,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Claim {
+    version: u8,
+    key: Key,
+    owner: [u8; 32],
+    binding: [u8; 32],
+    pub(super) state: Disposition,
+    job: Option<Job>,
+}
+
+impl Claim {
+    pub(super) fn new(key: Key, owner: [u8; 32], binding: [u8; 32], job: Option<Job>) -> Self {
+        Self {
+            version: 1,
+            key,
+            owner,
+            binding,
+            state: Disposition::Pending,
+            job,
+        }
+    }
+
+    fn validate(&self, key: Key) -> S3Result<()> {
+        if self.version != 1
+            || self.key != key
+            || key.deployment.is_nil()
+            || key.id.is_nil()
+            || key.cancel != self.job.is_none()
+            || (key.cancel && !matches!(self.state, Disposition::Accepted | Disposition::Pending))
+        {
+            return Err(unavailable());
+        }
+        if let Some(job) = &self.job
+            && (job.key != key
+                || job.epoch == 0
+                || canonical_id(&job.token.to_string()).is_none()
+                || validate_heal_target(&job.bucket, &job.prefix).is_err())
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check(&self, caller: [u8; 32], binding: [u8; 32]) -> S3Result<()> {
+        if self.owner != caller || self.binding != binding {
+            return Err(request_id_reused());
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit(&mut self, result: HealAdmissionResult, token: &str) -> S3Result<()> {
+        self.state = match result {
+            HealAdmissionResult::Accepted | HealAdmissionResult::Merged => {
+                let id = canonical_id(token).ok_or_else(unavailable)?;
+                let job = self.job.as_mut().ok_or_else(unavailable)?;
+                if result == HealAdmissionResult::Accepted && id != job.token {
+                    return Err(unavailable());
+                }
+                // An equivalent legacy start may already own this exact scan.
+                // The coordinator's returned token is the sole cancellation target.
+                job.token = id;
+                Disposition::Accepted
+            }
+            HealAdmissionResult::Full | HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull) => Disposition::Busy,
+            HealAdmissionResult::Dropped(_) => Disposition::Rejected,
+        };
+        Ok(())
+    }
+
+    pub(super) fn job(&self) -> S3Result<&Job> {
+        match self.state {
+            Disposition::Pending | Disposition::Accepted => self.job.as_ref().ok_or_else(unavailable),
+            Disposition::Busy => Err(s3_error!(SlowDown)),
+            Disposition::Rejected => Err(s3_error!(OperationAborted)),
+        }
+    }
+
+    pub(super) async fn save(
+        &self,
+        store: &Arc<ECStore>,
+        guard: &WriteCommitGuard,
+        revision: Option<String>,
+    ) -> S3Result<String> {
+        self.validate(self.key)?;
+        if guard.is_lock_lost() || self.key.deployment != store.id {
+            return Err(unavailable());
+        }
+        let conditions = HTTPPreconditions {
+            if_none_match: revision.is_none().then(|| "*".to_owned()),
+            if_match: revision,
+            ..Default::default()
+        };
+        write_bounded_operation_record(store.clone(), &self.key.path(), self, conditions, MAX_RECORD)
+            .await
+            .map_err(|_| unavailable())?;
+        let (confirmed, revision) = self.key.read(store).await?.ok_or_else(unavailable)?;
+        if guard.is_lock_lost() || confirmed != *self {
+            return Err(unavailable());
+        }
+        Ok(revision)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_claim_pins_the_deployment_caller_method_and_normalized_request() {
+        let deployment = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let owner = [1; 32];
+        let key = Key::derive(deployment, CREATE, owner, request);
+        assert!(key == Key::derive(deployment, CREATE, owner, request));
+        assert!(key != Key::derive(deployment, CANCEL, owner, request));
+        assert!(key != Key::derive(deployment, CREATE, [2; 32], request));
+        assert!(key != Key::derive(Uuid::new_v4(), CREATE, owner, request));
+        let input = Create::default().normalize().expect("cluster");
+        let binding = digest(&input).expect("request");
+        let job = Job::new(key, &input, 7);
+        let mut claim = Claim::new(key, owner, binding, Some(job));
+        let mut changed = input;
+        changed.force_start = true;
+        let mismatch = claim
+            .check(owner, digest(&changed).expect("new digest"))
+            .expect_err("different forceStart");
+        assert_eq!(mismatch.code().as_str(), "RequestIdReused");
+        assert!(claim.check([2; 32], binding).is_err());
+        assert!(claim.validate(key).is_ok());
+        assert!(
+            claim
+                .validate(Key::derive(deployment, CREATE, owner, Uuid::new_v4()))
+                .is_err()
+        );
+        assert!(
+            claim
+                .admit(HealAdmissionResult::Accepted, &Uuid::new_v4().to_string())
+                .is_err()
+        );
+        let existing = Uuid::new_v4();
+        claim
+            .admit(HealAdmissionResult::Merged, &existing.to_string())
+            .expect("merged generation");
+        let snapshot = serde_json::to_vec(&claim).expect("encode admission");
+        let stored: Claim = serde_json::from_slice(&snapshot).expect("read admission");
+        stored.validate(key).expect("validate admission");
+        let resumed = stored.job().expect("active");
+        assert_eq!(resumed.token, existing);
+        let view = resumed.accepted().expect("public job");
+        assert_eq!(view["name"], format!("healJobs/{}", key.id));
+        assert!(view.get("bucket").is_none() && view.get("prefix").is_none());
+        assert!(!view.to_string().contains(&existing.to_string()));
+        assert!(view.get("requestId").is_none());
+        assert!(view.get("clientToken").is_none());
+    }
+
+    #[test]
+    fn previous_heal_etag_cannot_cancel_a_replacement_even_on_the_same_path() {
+        let key = Key::derive(Uuid::new_v4(), CREATE, [1; 32], Uuid::new_v4());
+        let input = Create {
+            bucket: Some("example".into()),
+            prefix: Some("/x%2Fy".into()),
+            ..Default::default()
+        }
+        .normalize()
+        .expect("target");
+        let mut job = Job::new(key, &input, 3);
+        assert_eq!(job.path(), "example//x%2Fy");
+        let tag = job.etag().expect("etag");
+        assert!(valid_etag(&tag));
+        job.verify(&tag).expect("current");
+        job.token = Uuid::new_v4();
+        assert_eq!(job.verify(&tag).expect_err("later run").code().as_str(), "EtagMismatch");
+        let next = job.etag().expect("next tag");
+        job.epoch += 1;
+        assert!(job.verify(&next).is_err());
+    }
+}
