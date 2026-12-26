@@ -90,26 +90,16 @@ fn query_param_value<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> 
     })
 }
 
-/// Parsed query parameters for a Swift container object listing.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ContainerListParams {
-    limit: Option<i32>,
-    marker: Option<String>,
-    end_marker: Option<String>,
-    prefix: Option<String>,
-    delimiter: Option<String>,
-}
-
 fn decode_query_value(value: &str) -> String {
     urlencoding::decode(value)
         .map(|decoded| decoded.into_owned())
         .unwrap_or_else(|_| value.to_string())
 }
 
-fn parse_container_list_params(query: Option<&str>) -> ContainerListParams {
-    let mut params = ContainerListParams::default();
+fn parse_container_list_params(query: Option<&str>) -> Result<container::ContainerListOptions, SwiftError> {
+    let mut params = container::ContainerListOptions::default();
     let Some(query) = query else {
-        return params;
+        return Ok(params);
     };
 
     for param in query.split('&') {
@@ -117,7 +107,20 @@ fn parse_container_list_params(query: Option<&str>) -> ContainerListParams {
             continue;
         };
         match name {
-            "limit" => params.limit = decode_query_value(value).parse().ok(),
+            "limit" => {
+                let raw = decode_query_value(value);
+                if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(SwiftError::BadRequest(format!("Invalid limit value: {raw}")));
+                }
+                let requested: u128 = raw.parse().unwrap_or(u128::MAX);
+                if requested > container::SWIFT_LIST_MAX_LIMIT as u128 {
+                    return Err(SwiftError::PreconditionFailed(format!(
+                        "Maximum limit is {}",
+                        container::SWIFT_LIST_MAX_LIMIT
+                    )));
+                }
+                params.limit = Some(requested as i32);
+            }
             "marker" => params.marker = Some(decode_query_value(value)),
             "end_marker" => params.end_marker = Some(decode_query_value(value)),
             "prefix" => params.prefix = Some(decode_query_value(value)),
@@ -126,7 +129,7 @@ fn parse_container_list_params(query: Option<&str>) -> ContainerListParams {
         }
     }
 
-    params
+    Ok(params)
 }
 
 /// The request body as the Swift handlers read it: the body the server hands
@@ -591,24 +594,11 @@ async fn handle_authenticated_request(
 
                     // Parse query parameters for listing. Use split_once so
                     // values may contain '=' (e.g. prefix=a=b or delimiter==).
-                    let params = parse_container_list_params(uri_query);
+                    let params = parse_container_list_params(uri_query)?;
 
-                    // List objects and delimiter-folded subdirectories in container
-                    let mut entries = container::list_container_entries(
-                        &account,
-                        &container,
-                        &credentials,
-                        params.limit,
-                        params.marker,
-                        params.prefix,
-                        params.delimiter,
-                    )
-                    .await?;
-
-                    // Apply end_marker filtering if provided
-                    if let Some(end) = params.end_marker {
-                        entries.retain(|entry| entry.name() < end.as_str());
-                    }
+                    // List objects and delimiter-folded subdirectories in container.
+                    // end_marker stops pagination inside the listing loop.
+                    let entries = container::list_container_entries(&account, &container, &credentials, params).await?;
 
                     // Generate JSON response
                     let json = serde_json::to_string(&entries)
@@ -1995,12 +1985,13 @@ mod tests {
 
     #[test]
     fn container_list_query_parses_values_containing_equals_and_percent_encoding() {
-        use super::{ContainerListParams, parse_container_list_params};
+        use super::{container::ContainerListOptions, parse_container_list_params};
 
-        let params = parse_container_list_params(Some("limit=10&marker=foo=bar&end_marker=z=9&prefix=a=b&delimiter==&unknown=x"));
+        let params = parse_container_list_params(Some("limit=10&marker=foo=bar&end_marker=z=9&prefix=a=b&delimiter==&unknown=x"))
+            .expect("valid listing query");
         assert_eq!(
             params,
-            ContainerListParams {
+            ContainerListOptions {
                 limit: Some(10),
                 marker: Some("foo=bar".to_string()),
                 end_marker: Some("z=9".to_string()),
@@ -2009,12 +2000,41 @@ mod tests {
             }
         );
 
-        let encoded = parse_container_list_params(Some("prefix=a%3Db%20c&marker=foo%3Dbar&end_marker="));
+        let encoded =
+            parse_container_list_params(Some("prefix=a%3Db%20c&marker=foo%3Dbar&end_marker=")).expect("encoded listing query");
         assert_eq!(encoded.prefix.as_deref(), Some("a=b c"));
         assert_eq!(encoded.marker.as_deref(), Some("foo=bar"));
         assert_eq!(encoded.end_marker.as_deref(), Some(""));
         assert_eq!(encoded.delimiter, None);
-        assert_eq!(parse_container_list_params(None), ContainerListParams::default());
+        assert_eq!(parse_container_list_params(None).expect("empty query"), ContainerListOptions::default());
+    }
+
+    #[test]
+    fn container_list_query_rejects_invalid_and_over_limit_values() {
+        use super::parse_container_list_params;
+        use crate::swift::SwiftError;
+
+        for raw in ["abc", "", "-1", "+1", "1.5"] {
+            let err = parse_container_list_params(Some(&format!("limit={raw}"))).expect_err("malformed limit must be rejected");
+            assert!(matches!(err, SwiftError::BadRequest(_)), "{raw}: {err:?}");
+        }
+        for raw in [
+            "10001",
+            "2147483647",
+            "2147483648",
+            "99999999999999999999999999999999999999999",
+        ] {
+            let err =
+                parse_container_list_params(Some(&format!("limit={raw}"))).expect_err("limit above the ceiling must be rejected");
+            assert!(matches!(err, SwiftError::PreconditionFailed(_)), "{raw}: {err:?}");
+        }
+        let err = parse_container_list_params(Some("limit=-2147483649")).expect_err("negative overflow must be rejected");
+        assert!(matches!(err, SwiftError::BadRequest(_)), "{err:?}");
+        assert_eq!(
+            parse_container_list_params(Some("limit=0")).expect("zero limit").limit,
+            Some(0),
+            "zero remains a valid empty listing"
+        );
     }
 
     #[test]

@@ -167,9 +167,13 @@ fn container_listing_honors_query_values_containing_equals() {
         let (status, body) = send_swift(Method::GET, &format!("{pages_path}?limit=1001"), &[], &[], creds.clone()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(listed_names(&body).len(), 1001, "limit is honored across storage pages");
-        for limit in ["10001", "2147483647"] {
+        for limit in ["10001", "2147483647", "2147483648"] {
             let (status, _) = send_swift(Method::GET, &format!("{pages_path}?limit={limit}"), &[], &[], creds.clone()).await;
             assert_eq!(status, StatusCode::PRECONDITION_FAILED, "limit {limit} exceeds the Swift listing ceiling");
+        }
+        for limit in ["abc", "-1", "-2147483649", ""] {
+            let (status, _) = send_swift(Method::GET, &format!("{pages_path}?limit={limit}"), &[], &[], creds.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "malformed limit {limit:?} must be rejected");
         }
 
         // Delimiter listings return subdirectories and count them toward the limit.
