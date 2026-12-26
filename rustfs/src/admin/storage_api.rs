@@ -173,6 +173,7 @@ pub(crate) fn encode_rebalance_stop_propagation_record(record: &RebalanceStopPro
 
 pub(crate) trait AdminReplicationConfigExt {
     fn filter_all_replication_target_arns(&self) -> Vec<String>;
+    fn filter_metadata_target_arns(&self, key: &str, tags: &str, version: uuid::Uuid) -> Vec<String>;
     fn has_existing_object_replication(&self, arn: &str) -> (bool, bool);
 }
 
@@ -185,6 +186,17 @@ impl AdminReplicationConfigExt for rustfs_gateway_types::persistence::PersistedR
         <rustfs_gateway_types::persistence::PersistedReplicationConfiguration as ecstore_bucket::replication::ReplicationConfigurationExt>::filter_target_arns(
             self, &obj,
         )
+    }
+
+    fn filter_metadata_target_arns(&self, key: &str, tags: &str, version: uuid::Uuid) -> Vec<String> {
+        let obj = ecstore_bucket::replication::ObjectOpts {
+            name: key.to_owned(),
+            user_tags: tags.to_owned(),
+            version_id: Some(version),
+            op_type: ecstore_bucket::replication::ReplicationType::Metadata,
+            ..Default::default()
+        };
+        <Self as ecstore_bucket::replication::ReplicationConfigurationExt>::filter_target_arns(self, &obj)
     }
 
     fn has_existing_object_replication(&self, arn: &str) -> (bool, bool) {

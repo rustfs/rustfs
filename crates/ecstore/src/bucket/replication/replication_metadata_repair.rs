@@ -140,6 +140,16 @@ pub struct ReplicaMetadataReport {
 }
 
 impl ReplicaMetadataReport {
+    /// Only the original verified tag-repair path is safe without external
+    /// audit evidence. An inconclusive target read must not count as healthy.
+    pub fn tag_repair_candidate(&self) -> Option<bool> {
+        match self.tags {
+            ReplicaTagStatus::Unverified => None,
+            ReplicaTagStatus::RepairCandidate => Some(true),
+            _ => Some(false),
+        }
+    }
+
     fn unverified(version_id: Uuid) -> Self {
         Self {
             source_version_id: version_id,
@@ -647,6 +657,25 @@ mod tests {
                 .iter()
                 .all(|result| result.protocol == ProtocolChecksumStatus::TargetUnavailable)
         );
+    }
+
+    #[test]
+    fn tag_preview_counts_only_verified_candidates_and_preserves_uncertainty() {
+        let mut report = ReplicaMetadataReport::unverified(Uuid::new_v4());
+        assert_eq!(report.tag_repair_candidate(), None);
+        report.version_identity = ReplicaIdentityStatus::TargetUnavailable;
+        assert_eq!(report.tag_repair_candidate(), None);
+        report.version_identity = ReplicaIdentityStatus::SourceVersion;
+        for status in [
+            ReplicaTagStatus::Equal,
+            ReplicaTagStatus::TargetHasDifferentTags,
+            ReplicaTagStatus::SourceTaggingTimestampUnknown,
+        ] {
+            report.tags = status;
+            assert_eq!(report.tag_repair_candidate(), Some(false));
+        }
+        report.tags = ReplicaTagStatus::RepairCandidate;
+        assert_eq!(report.tag_repair_candidate(), Some(true));
     }
 
     #[test]

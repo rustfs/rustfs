@@ -13,6 +13,9 @@
 // limitations under the License.
 
 mod metadata_repair;
+mod reads_v5;
+
+pub(super) use reads_v5::{GetLegacyReplicaMetadataV5Handler, GetReplicationMetricsV5Handler, ListReplicationFailuresV5Handler};
 
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_scope};
 use crate::admin::handlers::site_replication::site_replication_peer_deployment_id_for_endpoint;
