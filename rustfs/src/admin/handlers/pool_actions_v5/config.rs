@@ -7,7 +7,7 @@ use crate::pool_reload::{CheckSeverity, PoolSpec, PoolValidation};
 use serde_json::json;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
-const MAX_PLAN_BYTES: usize = 384 * 1024;
+pub(super) const MAX_PLAN_BYTES: usize = 384 * 1024;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -113,23 +113,24 @@ fn validation(report: &PoolValidation, topology: &str) -> Value {
 
 pub(super) async fn check(req: &AdminRequest, ctx: Context, input: Check) -> S3Result<AdminResponse> {
     let pools = input.config.resolve()?;
-    let snapshot = ctx.inventory().await?;
+    let snapshot = ctx.inventory(req).await?;
     let report = pool_reload::validate_pool_config(req.envelope().server_context(), &ctx.store, pools, None)
         .await
         .map_err(native_error)?;
-    ctx.ensure_current(&snapshot)?;
+    ctx.ensure_current(req, &snapshot)?;
     owned_json_response(StatusCode::OK, &validation(&report, &snapshot.etag))
 }
 
-#[derive(Serialize)]
-struct Plan<'a> {
-    version: u8,
-    expires: i64,
-    topology: &'a str,
-    maintenance_id: &'a str,
-    maintenance_etag: &'a str,
-    fingerprint: [u8; 32],
-    inline_volumes: Option<&'a [String]>,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Plan {
+    pub version: u8,
+    pub expires: i64,
+    pub topology: String,
+    pub maintenance_id: String,
+    pub maintenance_etag: String,
+    pub fingerprint: [u8; 32],
+    pub inline_volumes: Option<Vec<String>>,
 }
 
 pub(super) async fn preflight(req: &AdminRequest, ctx: Context, input: Preflight) -> S3Result<AdminResponse> {
@@ -139,7 +140,7 @@ pub(super) async fn preflight(req: &AdminRequest, ctx: Context, input: Preflight
     let pools = input.config.resolve()?;
     ctx.require_fleet(req, "PreflightPoolReload").await?;
     let inline = pools.is_some();
-    let snapshot = ctx.inventory().await?;
+    let snapshot = ctx.inventory(req).await?;
     if input.etag != snapshot.etag {
         return Err(etag_mismatch());
     }
@@ -163,7 +164,7 @@ pub(super) async fn preflight(req: &AdminRequest, ctx: Context, input: Preflight
     if current.as_ref().map(|(_, id)| id) != record.as_ref().map(|(_, id)| id) {
         return Err(etag_mismatch());
     }
-    ctx.ensure_current(&snapshot)?;
+    ctx.ensure_current(req, &snapshot)?;
     let mut output = validation(&report, &snapshot.etag);
     let Some(maintenance_id) = input.maintenance_id else {
         output["valid"] = json!(false);
@@ -177,11 +178,11 @@ pub(super) async fn preflight(req: &AdminRequest, ctx: Context, input: Preflight
         let plan = Plan {
             version: 1,
             expires: expires.unix_timestamp(),
-            topology: &snapshot.etag,
-            maintenance_id: &maintenance_id,
-            maintenance_etag: window["etag"].as_str().ok_or_else(unavailable)?,
+            topology: snapshot.etag,
+            maintenance_id,
+            maintenance_etag: window["etag"].as_str().ok_or_else(unavailable)?.to_owned(),
             fingerprint: report.fingerprint.ok_or_else(unavailable)?,
-            inline_volumes: inline.then_some(report.config.candidate_volumes.as_slice()),
+            inline_volumes: inline.then_some(report.config.candidate_volumes),
         };
         // FILE plans contain only the digest, not the file or its secrets.
         let scope = PageScope::new(req, "PreflightPoolReload", &())?;

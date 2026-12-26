@@ -51,7 +51,7 @@ fn safe_volume(value: &str) -> bool {
         .is_none_or(|(_, rest)| !rest.contains(['?', '#']) && !rest.split('/').next().unwrap_or_default().contains('@'))
 }
 
-fn lock_candidate(store: &ECStore, evaluation: &EvaluatedConfigCheck, specs: Option<&[PoolSpec]>) -> Option<[u8; 32]> {
+pub(super) fn lock_candidate(store: &ECStore, evaluation: &EvaluatedConfigCheck, specs: Option<&[PoolSpec]>) -> Option<[u8; 32]> {
     let (target, _) = evaluation.parsed_endpoints.as_ref()?;
     let candidate = evaluation.candidate.as_ref()?;
     let policy = store.locked_erasure_policy()?;
@@ -67,8 +67,32 @@ fn lock_candidate(store: &ECStore, evaluation: &EvaluatedConfigCheck, specs: Opt
     }
     // Include the exact staging file digest and the actual expanded sets, not
     // just shell expressions or the user-supplied geometry.
-    let bytes = serde_json::to_vec(&(&candidate.source, candidate.config_sha256.as_ref()?, &candidate.volumes, resolved)).ok()?;
+    let file = candidate.source.starts_with("config_file");
+    let bytes = serde_json::to_vec(&(file, candidate.config_sha256.as_ref()?, &candidate.volumes, resolved)).ok()?;
     Some(Sha256::digest(bytes).into())
+}
+
+// Include startup revisions of all participants, even for an inline plan
+// that will replace only RUSTFS_VOLUMES. RPC response order is immaterial.
+pub(super) fn bound_candidate(digest: Option<[u8; 32]>, report: &PoolPreflightReport) -> Option<[u8; 32]> {
+    let mut revisions: Vec<_> = report
+        .nodes
+        .iter()
+        .map(|node| (&node.endpoint, &node.config_sha256))
+        .collect();
+    revisions.sort_unstable();
+    let bytes = serde_json::to_vec(&(digest?, revisions)).ok()?;
+    Some(Sha256::digest(bytes).into())
+}
+
+pub(super) fn count_offline(report: &PoolPreflightReport) -> usize {
+    report.disk_probe.as_ref().map_or(0, |probe| {
+        probe
+            .disks
+            .iter()
+            .filter(|disk| !disk.reachable || disk.format_state == CandidateDiskFormatState::Offline)
+            .count()
+    })
 }
 
 pub(crate) async fn validate_pool_config(
@@ -155,13 +179,8 @@ pub(crate) async fn validate_pool_config(
         evaluated,
     )
     .await?;
-    let offline_disks = report.disk_probe.as_ref().map_or(0, |report| {
-        report
-            .disks
-            .iter()
-            .filter(|disk| !disk.reachable || disk.format_state == CandidateDiskFormatState::Offline)
-            .count()
-    });
+    let offline_disks = count_offline(&report);
+    let fingerprint = bound_candidate(fingerprint, &report);
     Ok(PoolValidation {
         valid: report.ready_for_hot_reload && fingerprint.is_some() && offline_disks == 0,
         config: report.config_check,

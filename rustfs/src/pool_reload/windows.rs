@@ -12,7 +12,7 @@ use uuid::Uuid;
 const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
 const MAX_HISTORY_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WindowRequest {
     pub caller: [u8; 32],
     pub id: Uuid,
@@ -41,6 +41,8 @@ struct Receipt {
 
 #[derive(Default, Deserialize, Serialize)]
 struct History {
+    #[serde(flatten)]
+    reloads: operations::Journal,
     #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "windowReceipts")]
     receipts: Vec<Receipt>,
 }
@@ -108,7 +110,7 @@ impl History {
             window_id: state.window_id,
             generation: None,
         });
-        if serde_json::to_vec(self).map_err(|_| unavailable())?.len() > MAX_HISTORY_BYTES {
+        if serde_json::to_vec(&self.receipts).map_err(|_| unavailable())?.len() > MAX_HISTORY_BYTES {
             return Err(unavailable());
         }
         Ok(())
@@ -147,6 +149,25 @@ pub(super) async fn save(
     expected_epoch: Option<u64>,
     condition: Option<WindowCondition>,
 ) -> Result<Option<WindowResult>, PoolReloadError> {
+    save_inner(store, state, expected_epoch, condition, None).await
+}
+
+pub(super) async fn save_reload(
+    store: &Arc<ECStore>,
+    state: &PoolMaintenanceState,
+    expected_epoch: Option<u64>,
+    action: Option<operations::Event>,
+) -> Result<(), PoolReloadError> {
+    save_inner(store, state, expected_epoch, None, action).await.map(|_| ())
+}
+
+async fn save_inner(
+    store: &Arc<ECStore>,
+    state: &PoolMaintenanceState,
+    expected_epoch: Option<u64>,
+    condition: Option<WindowCondition>,
+    action: Option<operations::Event>,
+) -> Result<Option<WindowResult>, PoolReloadError> {
     if test_fault_enabled("fail_persist_maintenance") {
         return Err(PoolReloadError::Internal(
             "injected pool maintenance state persistence failure".to_string(),
@@ -183,6 +204,9 @@ pub(super) async fn save(
                 history.append(&state, request, check.pools.clone())?;
             }
         }
+        history
+            .reloads
+            .update(action, &state, revision, store.topology_generation())?;
         let payload = serde_json::to_vec(&Document {
             state: &state,
             history: &history,

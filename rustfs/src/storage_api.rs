@@ -595,6 +595,7 @@ pub(crate) mod pool_reload {
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
     };
+    pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
     pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
     pub(crate) use crate::storage::storage_api::ecstore_runtime::current_ctx;
     pub(crate) use crate::storage::storage_api::ecstore_storage::{
