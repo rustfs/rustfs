@@ -2488,7 +2488,7 @@ mod tests {
             let mut first = Box::pin(target.backend.get_object(request()));
             assert!(futures::poll!(first.as_mut()).is_pending(), "the first GET must wait at the gate");
             drop(first);
-            let mut retry = Box::pin(target.backend.get_object(request()));
+            let mut retry = std::pin::pin!(target.backend.get_object(request()));
             assert!(futures::poll!(retry.as_mut()).is_pending(), "a cancelled GET must not consume the gate");
             drop(gate);
             let std::task::Poll::Ready(response) = futures::poll!(retry.as_mut()) else {

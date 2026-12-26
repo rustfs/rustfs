@@ -524,3 +524,82 @@ async fn lifecycle_exact_io_is_independent_of_parent_directory_width() {
         );
     }
 }
+
+#[tokio::test]
+async fn replication_history_keeps_pending_purges_and_every_version() {
+    let (dirs, store, bucket, _) = fixture(1).await;
+    configure_versioning(&store, &bucket, "Enabled").await;
+    let pending = "pending";
+    let (entry, _) = super::test::test_pending_version_purge_meta_entry(&bucket, pending);
+    for dir in &dirs {
+        let path = dir.path().join(&bucket).join(pending);
+        tokio::fs::create_dir_all(&path).await.expect("object directory");
+        tokio::fs::write(path.join(crate::disk::STORAGE_FORMAT_FILE), &entry.metadata)
+            .await
+            .expect("persist pending purge");
+    }
+    let listed = store
+        .clone()
+        .inner_list_object_versions(&bucket, pending, None, None, None, 1000)
+        .await
+        .expect("list versions");
+    assert!(listed.objects.is_empty(), "listings hide a version whose purge is pending");
+    let history = store
+        .read_replication_version_history(&bucket, pending)
+        .await
+        .expect("read pending purge");
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].version_purge_status,
+        crate::bucket::replication::VersionPurgeStatusType::Pending
+    );
+
+    let object = "history";
+    let versions = (0..1002)
+        .map(|index| {
+            version(
+                object,
+                Some(Uuid::from_u128(index + 1)),
+                1_700_000_000 + i64::try_from(index).expect("timestamp"),
+            )
+        })
+        .collect::<Vec<_>>();
+    seed(&dirs, &bucket, object, &versions).await;
+    let history = store
+        .read_replication_version_history(&bucket, object)
+        .await
+        .expect("read a history longer than a listing page");
+    assert_eq!(history.len(), 1002);
+}
+
+#[tokio::test]
+async fn replication_history_never_shortens_what_it_cannot_read() {
+    let (dirs, store, bucket, _) = fixture(2).await;
+    configure_versioning(&store, &bucket, "Enabled").await;
+    let object = "probe";
+    let versions = [version(object, Some(Uuid::from_u128(1)), 1_700_000_000)];
+    seed(&dirs[..4], &bucket, object, &versions).await;
+
+    // The other pool never held the key. One drive that cannot answer there
+    // could not hold a committed version alone; two could.
+    let other = &store.pools[1].disk_set[0];
+    let saved = other.disks.read().await.clone();
+    *other.disks.write().await = vec![saved[0].clone(), saved[1].clone(), saved[2].clone(), None];
+    let history = store
+        .read_replication_version_history(&bucket, object)
+        .await
+        .expect("an unrelated offline drive must not stop replication");
+    assert_eq!(history.len(), 1);
+    *other.disks.write().await = vec![saved[0].clone(), saved[1].clone(), None, None];
+    assert!(store.read_replication_version_history(&bucket, object).await.is_err());
+    *other.disks.write().await = saved;
+
+    for dir in &dirs[..4] {
+        let path = dir.path().join(&bucket).join(object).join(crate::disk::STORAGE_FORMAT_FILE);
+        tokio::fs::write(path, b"corrupt").await.expect("corrupt fixture metadata");
+    }
+    assert!(
+        store.read_replication_version_history(&bucket, object).await.is_err(),
+        "corruption is not an empty history"
+    );
+}

@@ -44,6 +44,7 @@ use temp_env::with_var;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub(crate) mod bucket_deletion_fence;
 mod checkpoint_coverage_identity;
 #[cfg(unix)]
 mod checkpoint_owner;
@@ -560,7 +561,7 @@ pub(crate) async fn setup_local_scanner_store(pool_count: usize, drives_per_set:
 
 // The RPC entry point resolves a process-wide store. Serial worker tests share the resolver,
 // but each test owns its store and can drop the entire disk fixture.
-fn select_test_rpc_store(store: &Arc<ECStore>) {
+pub(crate) fn select_test_rpc_store(store: &Arc<ECStore>) {
     static CURRENT: StdMutex<std::sync::Weak<ECStore>> = StdMutex::new(std::sync::Weak::new());
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
@@ -615,6 +616,10 @@ async fn epoch_fenced_cache_save_uses_background_admission_on_every_disk() {
     let (root, store) = setup_local_scanner_store(1, 4).await;
     let set = store.pools[0].disk_set[0].clone();
     let epoch = scanner_publication_epoch(set.clone()).await.expect("publication epoch");
+    store
+        .make_bucket("background-admission", &MakeBucketOptions::default())
+        .await
+        .expect("bucket that owns the cache");
     let cache_name = "background-admission/.usage-cache.bin";
     let mut cache = DataUsageCache::default();
     cache.info.name = "background-admission".to_string();
@@ -729,6 +734,10 @@ async fn open_local_scanner_store(
 #[serial]
 async fn checkpoint_uses_global_cycle_fence_with_set_scoped_cache_revisions() {
     let (_temp_dir, store) = setup_two_pool_scanner_store().await;
+    store
+        .make_bucket("checkpoint-bucket", &MakeBucketOptions::default())
+        .await
+        .expect("bucket that owns the checkpoint");
     let cycle = 41341;
     let leader_epoch = 17;
     save_config(
@@ -1251,6 +1260,10 @@ impl crate::storage_api::owner::ObjectIO for CheckpointFenceStore {
 #[serial]
 async fn checkpoint_rejects_unreadable_or_changed_global_fence() {
     let (_temp_dir, store) = setup_two_pool_scanner_store().await;
+    store
+        .make_bucket("checkpoint-bucket", &MakeBucketOptions::default())
+        .await
+        .expect("bucket that owns the checkpoint");
     let set = &store.pools[1].disk_set[0];
     let publication_epoch = scanner_publication_epoch(set.clone()).await.expect("idle set admission");
     let cycle = 41341;
@@ -3013,6 +3026,7 @@ async fn set_snapshot_reuse_requires_execution_identity_and_fences_stale_writers
             digest: DataUsageScanPlanDigest([6; 32]),
             bucket_coverage_digest: DataUsageScanPlanDigest([6; 32]),
             checkpoint_coverage_digest: DataUsageScanPlanDigest([6; 32]),
+            checkpoint_maintenance_coverage_digest: None,
             checkpoint_coverage_tracks_all_producers: false,
             local_activity_dirty_usage_generation: None,
             completed_checkpoint_cycle_floor: None,
@@ -4354,7 +4368,7 @@ async fn current_root_reuse_counts_only_successful_collector_delivery() {
     let (sender, _receiver) = mpsc::channel(1);
     sender.send(root()).await.expect("fill bounded collector channel");
     {
-        let mut send = Box::pin(super::io_cache::send_current_cache_root_entry(
+        let mut send = std::pin::pin!(super::io_cache::send_current_cache_root_entry(
             &sender,
             root(),
             &cache,
@@ -5925,6 +5939,8 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
     use crate::storage_api::owner::ObjectOperations as _;
     for same_cycle in [false, true] {
         let (_temp_dir, store) = setup_local_scanner_store(1, 1).await;
+        // Bucket metadata lookups must follow the fresh store on the retry too.
+        select_test_rpc_store(&store);
         clear_dirty_usage_buckets_for_tests();
         let bucket = "status-bucket";
         let object = "cold/object";
@@ -5952,6 +5968,21 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
         .await
         .expect("persist initial object");
         wait_for_namespace_commit_tails(store.as_ref()).await;
+
+        // The first scan must cache the same active rule the retry reads from bucket metadata.
+        // A registered target without credentials keeps the accounting local.
+        crate::storage_api::scanner_io::update_bucket_metadata(
+            bucket,
+            crate::storage_api::scanner_io::BUCKET_REPLICATION_CONFIG,
+            br#"<ReplicationConfiguration><Role></Role><Rule><ID>status</ID><Priority>1</Priority><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:test</Bucket></Destination></Rule></ReplicationConfiguration>"#.to_vec(),
+        )
+        .await
+        .expect("persist the replication accounting rule");
+        let targets = BucketTargetSys::get();
+        let remotes = crate::storage_api::EcstoreBucketTargets {
+            targets: vec![serde_json::from_value(serde_json::json!({ "arn": "arn:test" })).expect("local accounting target")],
+        };
+        targets.update_all_targets(bucket, Some(&remotes)).await;
 
         let ctx = CancellationToken::new();
         let (updates, mut receiver) = mpsc::channel(1);
@@ -5990,22 +6021,6 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
             .await
             .expect("load complete bucket cache");
         assert!(cache.info.snapshot_complete);
-        // Keep an accounting context with no remote work in this local fixture.
-        let replication: ReplicationConfig = serde_json::from_value(serde_json::json!({
-            "config": {
-                "role": "",
-                "rules": [{
-                    "destination": { "bucket": "arn:test" },
-                    "id": "status",
-                    "prefix": "",
-                    "priority": 1,
-                    "status": "Enabled"
-                }]
-            },
-            "remotes": crate::storage_api::EcstoreBucketTargets::default(),
-        }))
-        .expect("decode the local replication accounting fixture");
-        cache.info.replication = Some(Arc::new(replication));
         // A complete compacted prefix is eligible for normal usage sampling.
         let mut compacted = cache.checked_flatten(bucket).expect("complete cached usage");
         compacted.children.clear();
@@ -6090,6 +6105,7 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
         )
         .await
         .expect("normal scan must refresh the status bucket");
+        targets.update_all_targets(bucket, None).await;
         assert_eq!(result.status, ScannerCycleStatus::Complete);
         let refreshed = receiver.recv().await.expect("refreshed usage publication");
         assert_eq!(refreshed.buckets_usage[bucket].objects_count, 1);

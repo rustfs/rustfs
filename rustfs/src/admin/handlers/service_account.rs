@@ -110,6 +110,33 @@ fn bounded_service_account_expiration(caller: &StoredCredentials, requested: Opt
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedUpdateExpiration {
+    /// Request omitted `newExpiration`: preserve the existing account's expiration.
+    Omitted,
+    /// Request sent the epoch-0 clear sentinel (`1970-01-01T00:00:00Z`) and the
+    /// caller has no lifetime bound: clear expiration to unlimited (`None`).
+    Clear,
+    /// Request sets (or caller bounds) a finite expiration timestamp.
+    Set(OffsetDateTime),
+}
+
+fn resolve_update_service_account_expiration(
+    caller: &StoredCredentials,
+    requested: Option<OffsetDateTime>,
+) -> ResolvedUpdateExpiration {
+    match requested {
+        None => ResolvedUpdateExpiration::Omitted,
+        Some(expiration) if expiration.unix_timestamp() == 0 => match bounded_service_account_expiration(caller, None) {
+            Some(limit) => ResolvedUpdateExpiration::Set(limit),
+            None => ResolvedUpdateExpiration::Clear,
+        },
+        Some(expiration) => {
+            ResolvedUpdateExpiration::Set(bounded_service_account_expiration(caller, Some(expiration)).unwrap_or(expiration))
+        }
+    }
+}
+
 fn set_service_account_duration_condition(
     conditions: &mut HashMap<String, Vec<String>>,
     expiration: Option<OffsetDateTime>,
@@ -736,18 +763,20 @@ impl Operation for UpdateServiceAccount {
         // need the existing expiration when the request omits it.
         let existing_account = iam_store.get_service_account(&access_key).await;
 
-        if update_req.new_expiration.is_some() {
-            update_req.new_expiration = bounded_service_account_expiration(&cred, update_req.new_expiration);
-        }
+        let resolved_expiration = resolve_update_service_account_expiration(&cred, update_req.new_expiration);
+        let effective_expiration = match resolved_expiration {
+            ResolvedUpdateExpiration::Omitted => existing_account.as_ref().ok().and_then(|(account, _)| account.expiration),
+            ResolvedUpdateExpiration::Clear => None,
+            ResolvedUpdateExpiration::Set(expiration) => Some(expiration),
+        };
+        update_req.new_expiration = match resolved_expiration {
+            ResolvedUpdateExpiration::Omitted => None,
+            ResolvedUpdateExpiration::Clear => Some(OffsetDateTime::UNIX_EPOCH),
+            ResolvedUpdateExpiration::Set(expiration) => Some(expiration),
+        };
         let mut conditions =
             get_condition_values_with_client_info(req.headers(), &cred, None, None, req.policy_source_addr(), req.client_info());
-        set_service_account_duration_condition(
-            &mut conditions,
-            update_req
-                .new_expiration
-                .or_else(|| existing_account.as_ref().ok().and_then(|(account, _)| account.expiration)),
-            OffsetDateTime::now_utc(),
-        );
+        set_service_account_duration_condition(&mut conditions, effective_expiration, OffsetDateTime::now_utc());
 
         if !iam_store
             .is_allowed(&Args {
@@ -4392,6 +4421,218 @@ mod tests {
                 .await
                 .expect("renewed account must authenticate");
             assert_eq!(verified.access_key, access_key);
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn update_service_account_finite_duration_policy_denies_epoch_zero_clear_and_preserves_omitted_expiration() {
+        crate::app::gating_test_env::run_large_stack_test("service-account-duration-clear-policy", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use rustfs_iam::store::object::ObjectStore;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<ObjectStore>> {
+                    self.0.clone()
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let root_cred = rustfs_credentials::get_global_action_cred().unwrap_or_else(|| {
+                let _ = rustfs_credentials::init_global_action_credentials(
+                    Some("root-duration-sa".to_owned()),
+                    Some("root-duration-sa-secret".to_owned()),
+                );
+                rustfs_credentials::get_global_action_cred().expect("global action credentials initialized")
+            });
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(
+                    json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("initialize IAM storage");
+            let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("initialized IAM");
+
+            let limited_policy = Policy::parse_config(
+                br#"{"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":["admin:UpdateServiceAccount"],"Resource":"*"},
+                    {"Effect":"Deny","Action":["admin:UpdateServiceAccount"],"Resource":"*",
+                     "Condition":{"NumericGreaterThan":{"svc:DurationSeconds":"3600"}}}
+                ]}"#,
+            )
+            .expect("parse finite duration policy");
+            iam.set_policy("limited-sa-updater", limited_policy)
+                .await
+                .expect("save policy");
+            let parent = "duration-limited-user";
+            let parent_secret = "parent-secret-1234";
+            iam.create_user(
+                parent,
+                &rustfs_madmin::AddOrUpdateUserReq {
+                    secret_key: parent_secret.to_owned(),
+                    policy: None,
+                    status: rustfs_madmin::AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create user");
+            iam.policy_db_set(parent, rustfs_iam::store::UserType::Reg, false, "limited-sa-updater")
+                .await
+                .expect("attach finite duration policy");
+
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(root_cred.clone()));
+            let canonical = publish_test_app_context(context);
+            if canonical.action_credentials().get().is_none() {
+                let _ = canonical.publish_action_credentials(root_cred.clone());
+            }
+            let active_root = canonical
+                .action_credentials()
+                .get()
+                .expect("canonical AppContext must expose action credentials");
+            let iam = canonical.iam().handle();
+
+            let access_key = "duration-target-sa";
+            let initial_exp = OffsetDateTime::now_utc() + time::Duration::seconds(1800);
+            iam.new_service_account(
+                parent,
+                None,
+                NewServiceAccountOpts {
+                    access_key: access_key.to_owned(),
+                    secret_key: "target-secret-0123456789".to_owned(),
+                    expiration: Some(initial_exp),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create finite service account");
+
+            // 1. Finite duration policy MUST deny clearing expiration via UNIX_EPOCH (unlimited = i64::MAX > 3600).
+            let clear_req = TestRequest::new(
+                http::Method::POST,
+                format!("/rustfs/admin/v3/update-service-account?accessKey={access_key}").as_str(),
+            )
+            .credentials(parent, parent_secret, None)
+            .body(serde_json::to_vec(&json!({"newExpiration": "1970-01-01T00:00:00Z"})).unwrap())
+            .build();
+            let err = UpdateServiceAccount {}
+                .call(clear_req, Params::new())
+                .await
+                .expect_err("finite duration policy must deny clearing expiration to unlimited");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            let after_denied = iam.get_service_account(access_key).await.expect("read after denied").0;
+            assert_eq!(
+                after_denied.expiration.map(OffsetDateTime::unix_timestamp),
+                Some(initial_exp.unix_timestamp()),
+                "denied clear request must leave finite expiration intact"
+            );
+
+            // 2. Omitting newExpiration keeps the existing finite expiration (1800s <= 3600s) and succeeds.
+            let omitted_req = TestRequest::new(
+                http::Method::POST,
+                format!("/rustfs/admin/v3/update-service-account?accessKey={access_key}").as_str(),
+            )
+            .credentials(parent, parent_secret, None)
+            .body(serde_json::to_vec(&json!({"newDescription": "metadata-only"})).unwrap())
+            .build();
+            assert_eq!(
+                UpdateServiceAccount {}
+                    .call(omitted_req, Params::new())
+                    .await
+                    .expect("omitted expiration within limit must succeed")
+                    .into_parts()
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            let after_omitted = iam.get_service_account(access_key).await.expect("read after omitted").0;
+            assert_eq!(after_omitted.description.as_deref(), Some("metadata-only"));
+            assert_eq!(
+                after_omitted.expiration.map(OffsetDateTime::unix_timestamp),
+                Some(initial_exp.unix_timestamp()),
+                "omitted newExpiration must preserve existing expiration unchanged"
+            );
+
+            // 3. Explicit finite expiration within 3600s succeeds; beyond 3600s is denied.
+            let within_limit = OffsetDateTime::now_utc() + time::Duration::seconds(2400);
+            let allowed_req = TestRequest::new(
+                http::Method::POST,
+                format!("/rustfs/admin/v3/update-service-account?accessKey={access_key}").as_str(),
+            )
+            .credentials(parent, parent_secret, None)
+            .body(
+                serde_json::to_vec(&json!({
+                    "newExpiration": within_limit.format(&time::format_description::well_known::Rfc3339).unwrap()
+                }))
+                .unwrap(),
+            )
+            .build();
+            assert_eq!(
+                UpdateServiceAccount {}
+                    .call(allowed_req, Params::new())
+                    .await
+                    .expect("finite expiration within limit must succeed")
+                    .into_parts()
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            let beyond_limit = OffsetDateTime::now_utc() + time::Duration::seconds(7200);
+            let denied_future_req = TestRequest::new(
+                http::Method::POST,
+                format!("/rustfs/admin/v3/update-service-account?accessKey={access_key}").as_str(),
+            )
+            .credentials(parent, parent_secret, None)
+            .body(
+                serde_json::to_vec(&json!({
+                    "newExpiration": beyond_limit.format(&time::format_description::well_known::Rfc3339).unwrap()
+                }))
+                .unwrap(),
+            )
+            .build();
+            let err = UpdateServiceAccount {}
+                .call(denied_future_req, Params::new())
+                .await
+                .expect_err("finite expiration above 3600s must be denied");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            // 4. Unrestricted owner may clear expiration with UNIX_EPOCH sentinel, persisting None.
+            let root_clear_req = TestRequest::new(
+                http::Method::POST,
+                format!("/rustfs/admin/v3/update-service-account?accessKey={access_key}").as_str(),
+            )
+            .credentials(&active_root.access_key, &active_root.secret_key, None)
+            .body(serde_json::to_vec(&json!({"newExpiration": "1970-01-01T00:00:00Z"})).unwrap())
+            .build();
+            assert_eq!(
+                UpdateServiceAccount {}
+                    .call(root_clear_req, Params::new())
+                    .await
+                    .expect("unrestricted owner clear must succeed")
+                    .into_parts()
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            let after_root_clear = iam.get_service_account(access_key).await.expect("read after clear").0;
+            assert_eq!(after_root_clear.expiration, None, "unrestricted clear must persist None");
 
             if let Some(previous) = previous {
                 publish_test_app_context(previous);

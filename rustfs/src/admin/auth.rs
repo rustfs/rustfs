@@ -575,6 +575,33 @@ pub(crate) fn usage_snapshot_access<'a>(
     .boxed()
 }
 
+async fn authorize_admin_envelope_with_scope_and_owner_inner(
+    req: &RequestEnvelope,
+    actions: Vec<Action>,
+    resource: AdminResourceScope<'_>,
+) -> S3Result<(Credentials, bool)> {
+    let Some(input_cred) = req.credentials() else {
+        return Err(s3_error!(InvalidRequest, "get cred failed"));
+    };
+
+    let (cred, owner) = authenticate_envelope_credentials(input_cred).await?;
+    // Policy conditions see the verified proxy client, never the raw peer.
+    validate_admin_request_with_bucket_object(req.headers(), &cred, owner, false, actions, req, resource).await?;
+
+    Ok((cred, owner))
+}
+
+/// Full admin gate over RustFS-owned request facts scoped to a bucket/object
+/// resource against the process-ambient IAM domain (matching ambient-store
+/// admin handlers). Also returns whether the authenticated caller is the owner.
+pub(crate) fn authorize_admin_envelope_with_scope_and_owner<'a>(
+    req: &'a RequestEnvelope,
+    actions: Vec<Action>,
+    resource: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<(Credentials, bool)>> {
+    authorize_admin_envelope_with_scope_and_owner_inner(req, actions, resource).boxed()
+}
+
 /// Full admin gate over RustFS-owned request facts scoped to a bucket/object
 /// resource against the process-ambient IAM domain (matching ambient-store
 /// admin handlers).
@@ -584,17 +611,19 @@ pub(crate) fn authorize_admin_envelope_with_scope<'a>(
     resource: AdminResourceScope<'a>,
 ) -> BoxFuture<'a, S3Result<Credentials>> {
     async move {
-        let Some(input_cred) = req.credentials() else {
-            return Err(s3_error!(InvalidRequest, "get cred failed"));
-        };
-
-        let (cred, owner) = authenticate_envelope_credentials(input_cred).await?;
-        // Policy conditions see the verified proxy client, never the raw peer.
-        validate_admin_request_with_bucket_object(req.headers(), &cred, owner, false, actions, req, resource).await?;
-
+        let (cred, _) = authorize_admin_envelope_with_scope_and_owner_inner(req, actions, resource).await?;
         Ok(cred)
     }
     .boxed()
+}
+
+/// Full admin gate over RustFS-owned request facts for handlers that must know
+/// whether the authenticated caller is the owner.
+pub(crate) fn authorize_admin_envelope_with_owner<'a>(
+    req: &'a RequestEnvelope,
+    actions: Vec<Action>,
+) -> BoxFuture<'a, S3Result<(Credentials, bool)>> {
+    authorize_admin_envelope_with_scope_and_owner(req, actions, AdminResourceScope::bucket_object("", ""))
 }
 
 /// Full admin gate over RustFS-owned request facts scoped to both the request's

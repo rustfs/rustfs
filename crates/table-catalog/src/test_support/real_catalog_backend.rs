@@ -379,6 +379,10 @@ impl<B: TableCatalogObjectBackend> TableCatalogObjectBackend for RealCatalogBack
         self.inner.revalidate_bucket_handle(expected).await
     }
 
+    async fn set_vector_bucket_retiring_state(&self, expected: &BucketHandle, retiring: bool) -> TableCatalogStoreResult<()> {
+        self.inner.set_vector_bucket_retiring_state(expected, retiring).await
+    }
+
     async fn acquire_bucket_lifecycle_read(&self, expected: &BucketHandle) -> TableCatalogStoreResult<TableCatalogLockGuard> {
         let guard = self.inner.acquire_bucket_lifecycle_read(expected).await?;
         self.observe_lock(expected.storage_bucket_id().as_str(), "bucket-lifecycle", &guard);
@@ -723,6 +727,19 @@ impl<B: TableCatalogObjectBackend> TableCatalogObjectBackend for RealCatalogBack
         self.inner.list_catalog_objects_page(bucket, prefix, start_after, limit).await
     }
 
+    async fn list_catalog_identifier_tree_leaves_page(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        leaf: &str,
+        start_after: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> TableCatalogStoreResult<TableCatalogCleanupPage> {
+        self.inner
+            .list_catalog_identifier_tree_leaves_page(bucket, prefix, leaf, start_after, limit)
+            .await
+    }
+
     async fn list_objects_page(
         &self,
         bucket: &str,
@@ -747,6 +764,10 @@ impl<B: TableCatalogObjectBackend> TableCatalogObjectBackend for RealCatalogBack
 
     async fn authorize_table_warehouse_location(&self, table_bucket: &str, location: &str) -> TableCatalogStoreResult<()> {
         self.inner.authorize_table_warehouse_location(table_bucket, location).await
+    }
+
+    async fn authorize_view_warehouse_location(&self, table_bucket: &str, location: &str) -> TableCatalogStoreResult<()> {
+        self.inner.authorize_view_warehouse_location(table_bucket, location).await
     }
 
     fn table_publication_preparation_budget(&self) -> Arc<TablePublicationPreparation> {

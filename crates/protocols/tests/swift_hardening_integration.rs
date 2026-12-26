@@ -57,7 +57,7 @@ use tokio::sync::Barrier;
 use tower::ServiceExt;
 
 mod ecstore_test_compat;
-use ecstore_test_compat::{invalidate_data_usage_snapshot_cache, store_data_usage_in_backend};
+use ecstore_test_compat::{ObjectOptions, PutObjReader, invalidate_data_usage_snapshot_cache, store_data_usage_in_backend};
 
 fn keystone_credentials(project_id: &str) -> Credentials {
     let mut claims = HashMap::new();
@@ -236,11 +236,13 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
             "quota-copy-dst",
             "quota-copy-overwrite",
             "acl-settings",
+            "copy-records",
             "acl-readonly",
             "acl-writable",
             "acl-user-scoped",
             "ghsa-owned",
             "ghsa-protected",
+            "ghsa-3fmq",
         ];
         let mut buckets = Vec::with_capacity(containers.len());
         for c in containers {
@@ -259,6 +261,7 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
         Box::pin(scenario_slo_put_atomic_two_object_quota(&account, &creds)).await;
         Box::pin(scenario_dlo_register_quota(&account, &creds)).await;
         Box::pin(scenario_copy_object_destination_quota(&account, &creds)).await;
+        Box::pin(scenario_copy_object_drops_source_replication_history(&env, project_id, &account, &creds)).await;
         Box::pin(ghsa_q8f2_container_and_account_mutations(project_id, &account)).await;
         Box::pin(ghsa_j5h3_bulk_delete_enforces_container_write_acls(project_id, &account, &creds)).await;
         Box::pin(ghsa_j5h3_bulk_extract_enforces_container_write_acls(project_id, &account, &creds)).await;
@@ -267,6 +270,7 @@ fn swift_hardening_bounds_and_quotas_end_to_end() {
             project_id, &account, &creds,
         ))
         .await;
+        Box::pin(ghsa_3fmq_swift_rejects_reserved_directory_markers_end_to_end(&account, &creds)).await;
     }));
     runtime.block_on(handle).expect("hardening integration task panicked");
 }
@@ -683,6 +687,63 @@ async fn scenario_dlo_register_quota(account: &str, creds: &Credentials) {
     .await
     .expect_err("second DLO registration must exceed count=1 quota");
     assert!(matches!(err, SwiftError::RequestEntityTooLarge(_)));
+}
+
+/// A Swift COPY writes a new object. The source's replication status and the
+/// version ids a target assigned to it belong to the source's replica.
+async fn scenario_copy_object_drops_source_replication_history(
+    env: &TestECStoreEnv,
+    project_id: &str,
+    account: &str,
+    creds: &Credentials,
+) {
+    use rustfs_storage_api::{ObjectIO as _, ObjectOperations as _};
+    use rustfs_utils::http::{
+        SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX, contains_key_str, insert_str,
+    };
+
+    const ARN: &str = "arn:rustfs:replication::target-1:bucket";
+    let bucket = ContainerMapper::default().swift_to_s3_bucket("copy-records", project_id);
+    let target_version = format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{ARN}");
+    let mut user_defined = HashMap::from([("x-amz-meta-owner".to_string(), "source".to_string())]);
+    insert_str(&mut user_defined, SUFFIX_REPLICATION_STATUS, format!("{ARN}=COMPLETED;"));
+    insert_str(&mut user_defined, &target_version, "assigned-by-target".to_string());
+    env.ecstore
+        .put_object(
+            &bucket,
+            "source.bin",
+            &mut PutObjReader::from_vec(vec![0x33u8; 64]),
+            &ObjectOptions {
+                user_defined,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed replicated source");
+
+    for destination in ["copied.bin", "source.bin"] {
+        copy_object(
+            account,
+            "copy-records",
+            "source.bin",
+            account,
+            "copy-records",
+            destination,
+            creds,
+            &HeaderMap::new(),
+        )
+        .await
+        .expect("COPY replicated source");
+        let copied = env
+            .ecstore
+            .get_object_info(&bucket, destination, &ObjectOptions::default())
+            .await
+            .expect("stat copied object");
+        assert_eq!(copied.user_defined.get("x-amz-meta-owner").map(String::as_str), Some("source"));
+        for suffix in [SUFFIX_REPLICATION_STATUS, target_version.as_str()] {
+            assert!(!contains_key_str(&copied.user_defined, suffix), "{destination} inherited {suffix}");
+        }
+    }
 }
 
 async fn scenario_copy_object_destination_quota(account: &str, creds: &Credentials) {
@@ -1682,4 +1743,100 @@ async fn ghsa_q8f2_container_and_account_mutations(project_id: &str, account: &s
         None
     );
     assert_eq!(request(Method::DELETE, &path, &[], &writer).await, StatusCode::NO_CONTENT);
+}
+
+/// GHSA-3fmq-mfpx-57rj: Swift PUT, COPY, and `?extract-archive` must reject the
+/// reserved `__XLDIR__` storage directory marker before writing to storage while
+/// preserving normal object, pseudo-directory, copy, and listing operations.
+async fn ghsa_3fmq_swift_rejects_reserved_directory_markers_end_to_end(account: &str, creds: &Credentials) {
+    let container = "ghsa-3fmq";
+
+    // Positive controls: ordinary objects and trailing-slash directory objects remain valid.
+    for (key, payload) in [("seed.txt", &b"seed-payload"[..]), ("folder/", &b""[..])] {
+        let (status, _) = send_swift_http(
+            Method::PUT,
+            &format!("/v1/{account}/{container}/{key}"),
+            &[],
+            payload.to_vec(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "ordinary Swift PUT for {key} must succeed");
+    }
+
+    // Swift PUT (plain and percent-encoded) must reject every `__XLDIR__` placement with 400.
+    for uri_object in [
+        "__XLDIR__",
+        "__XLDIR__/",
+        "%5F%5FXLDIR%5F%5F",
+        "prefix/__XLDIR__",
+        "prefix/%5f%5fXLDIR%5f%5f",
+        "dir/__XLDIR__/child",
+        "file__XLDIR__",
+    ] {
+        let (status, _) = send_swift_http(
+            Method::PUT,
+            &format!("/v1/{account}/{container}/{uri_object}"),
+            &[],
+            b"forbidden".to_vec(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "Swift PUT must reject {uri_object}");
+    }
+
+    // Swift COPY must reject reserved directory markers in `Destination` (plain and percent-encoded).
+    let copy_method = Method::from_bytes(b"COPY").expect("COPY method");
+    for dest_object in [
+        "__XLDIR__",
+        "%5F%5FXLDIR%5F%5F",
+        "prefix/__XLDIR__",
+        "dir/__XLDIR__/child",
+        "file__XLDIR__",
+    ] {
+        let destination = format!("/{container}/{dest_object}");
+        let (status, _) = send_swift_http(
+            copy_method.clone(),
+            &format!("/v1/{account}/{container}/seed.txt"),
+            &[("destination", destination.as_str())],
+            Vec::new(),
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "Swift COPY must reject Destination {destination}");
+    }
+
+    // Positive control: Swift COPY to a valid destination still succeeds.
+    let valid_dest = format!("/{container}/copied.txt");
+    let (copy_status, _) = send_swift_http(
+        copy_method,
+        &format!("/v1/{account}/{container}/seed.txt"),
+        &[("destination", valid_dest.as_str())],
+        Vec::new(),
+        Some(creds.clone()),
+    )
+    .await;
+    assert_eq!(copy_status, StatusCode::CREATED);
+
+    // Swift `?extract-archive=tar` must reject archives containing `__XLDIR__` entries before writing them.
+    for marker in ["__XLDIR__", "prefix/__XLDIR__", "dir/__XLDIR__/child", "file__XLDIR__"] {
+        let tar_bytes = make_tar(&[(marker, b"archive-payload")]).await;
+        let (status, _) = send_swift_http(
+            Method::PUT,
+            &format!("/v1/{account}/{container}?extract-archive=tar"),
+            &[("content-type", "application/x-tar")],
+            tar_bytes,
+            Some(creds.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bulk extract must reject {marker}");
+    }
+
+    // Verify zero `__XLDIR__` keys reached storage and container listing succeeds cleanly.
+    let listed = list_objects(account, container, creds, None, None, None, None)
+        .await
+        .expect("list container after rejected directory-marker writes");
+    let mut names: Vec<String> = listed.into_iter().map(|obj| obj.name).collect();
+    names.sort();
+    assert_eq!(names, vec!["copied.txt".to_string(), "folder/".to_string(), "seed.txt".to_string()]);
 }

@@ -77,9 +77,10 @@ Choose a prefix that does not collide with S3 bucket paths.
 
 The console routes, embedded frontend asset URLs, browser redirects, and OIDC
 console redirects use this prefix. Admin API paths and the identity provider's
-`/rustfs/admin/v3/oidc/callback/...` URL remain unchanged. `RUSTFS_CONSOLE_ADDRESS`
-continues to control only the listening address and port. The server adapts bundled
-console asset references from their build-time base path to the runtime prefix.
+`/rustfs/admin/v3/oidc/callback/...` URL remain unchanged unless
+`RUSTFS_CONSOLE_API_PREFIX` is set. `RUSTFS_CONSOLE_ADDRESS` continues to control only
+the listening address and port. The server adapts bundled console asset references
+from their build-time base path to the runtime prefix.
 
 OEM builds can set `RUSTFS_CONSOLE_BASE_PATH` when compiling RustFS to embed a
 different default, such as `/nuofans/console`. Build the bundled console with the
@@ -93,6 +94,14 @@ rebuild both components to change the embedded default. If a runtime prefix is
 configured, asset adaptation uses the compiled base path as its source, including
 when restoring `/rustfs/console` for a custom OEM build.
 
+## Console API prefix
+
+`RUSTFS_CONSOLE_API_PREFIX` serves the requests the embedded console makes (its admin API, STS, and S3 calls) under a path prefix, so a reverse proxy can expose the console and its APIs under one path without stripping the prefix. It is unset by default and disabled when empty. For example, `RUSTFS_CONSOLE_API_PREFIX=/tools/rustfs/api` moves the default console to `/tools/rustfs/api/rustfs/console`; setting `RUSTFS_CONSOLE_PREFIX=/tools/rustfs/console` keeps the UI at `/tools/rustfs/console` while its API remains under `/tools/rustfs/api`. Unprefixed routes keep working for direct and in-cluster clients.
+
+The API prefix follows the same syntax and reserved-route validation as `RUSTFS_CONSOLE_PREFIX`. It must not equal or be nested under the console prefix; the console may be nested under the API prefix. Console paths are matched first, so the console subtree is not stripped and belongs to the console rather than to an S3 bucket. Internode HTTP and gRPC paths are never served through the prefix. A request whose path matches the prefix only after percent-decoding is rejected with HTTP 400.
+
+The bundled console sends the prefix on the wire while signing the unprefixed path (`NEXT_PUBLIC_API_PREFIX`). The Console listener injects that runtime value into served HTML and strips the prefix before routing and signature verification, so SigV4 matches the path the console signed; the S3 listener never strips it, so S3 keys and presigned URLs remain unchanged. Clients that sign the prefixed path, such as stock AWS SDKs configured with a prefixed endpoint, are not supported by this option and must keep using the unprefixed endpoint. OIDC callback URLs, object ZIP download links, and ILM recovery export download links generated for Console-listener requests include the configured API prefix; requests served directly by the S3 listener receive unprefixed URLs. Object Lambda source URLs keep the configured S3 origin unprefixed because the webhook fetches the server-to-server S3 origin, not the console prefix. Two console features still use unprefixed URLs in current bundled console builds: OIDC provider discovery requests `/rustfs/admin/v3/oidc/...`, and browser presigned URLs request the S3 endpoint at the origin root for object previews and downloads. Forward those unprefixed paths to the same listener when using OIDC or browser presigned downloads behind a prefix-only proxy.
+
 ## Browser redirect environment variables
 
 - `RUSTFS_BROWSER_REDIRECT_URL` sets the externally reachable browser origin used for OIDC callback, console success redirect, and logout fallback URLs. Configure it to the public scheme and authority without a path, for example `https://console.example.com`. In load-balancer deployments, keep OIDC authorize and callback requests on the same backend node because the in-flight OIDC `state` is local to the RustFS node.
@@ -102,6 +111,19 @@ when restoring `/rustfs/console` for a custom OEM build.
 - `RUSTFS_API_OBJECT_MAX_VERSIONS` caps the number of retained versions for a single object. It defaults to `9223372036854775807`, matching MinIO's practical-unlimited default. Set a positive integer to enforce a lower per-object metadata bound.
 - `RUSTFS_VEEAM_SOSAPI_ENABLE` serves Veeam SOSAPI `system.xml` and `capacity.xml` for an authenticated GET or HEAD of those exact bucket-root keys. It defaults to `true`. Explicit version reads use the normal object path. Capacity requests return `ServiceUnavailable` until the scanner publishes a complete snapshot certified for the current bucket incarnation and authoritative quota metadata can be read. Legacy or mixed-version snapshots without an incarnation proof cannot serve capacity until a compatible scanner publishes a certified snapshot. Capacity also returns `ServiceUnavailable` when cluster or disk observations are missing, stale, or degraded. Retry after scanner convergence and storage or metadata recovery. Capacity assumes shard paths have independent backing space; shared physical storage can make the estimate optimistic. Set the flag to `false` to restore the normal object path, including deletion of a real object previously stored at that key.
 - `MINIO_API_OBJECT_MAX_VERSIONS` is accepted as a compatibility alias when the canonical RustFS variable is not set.
+
+### S3 compatibility during upgrades
+
+`RUSTFS_S3_STRICT_CHECKS` selects independent checks at startup. Leave it unset or empty to preserve existing behavior. For example, `RUSTFS_S3_STRICT_CHECKS=payload-sha256,region` only enables the two signing checks. Unknown values and empty list entries fail startup. Remove an option and restart to restore its compatibility behavior.
+
+| Option | Before enabling it on every node |
+| --- | --- |
+| `payload-sha256` | Send concrete `x-amz-content-sha256` digests as 64 lowercase hex characters. Keep Base64 for `x-amz-checksum-sha256`. Streaming and unsigned markers retain their own rules. Leave this check off for Trino 477 Iceberg writes, which send Base64 payload digests even with `s3tables` signing. |
+| `catalog-service` | Sign Iceberg REST requests under `/iceberg/v1` and `/_iceberg/v1` with `s3tables` in the Authorization header. Test catalog operations and data-file access separately. Keep `s3` for ordinary objects and `sts` for STS. |
+| `region` | Supply a nonempty SigV4 region. Valid custom regions continue to work. Check both replication directions, retries and recovery during mixed-version upgrades. Replace outstanding empty-region URLs and forms or wait for expiry. SigV4 presigned URLs can last seven days. |
+| `paths` | Inventory bucket domains, proxies and stored keys. Configure the hostnames clients use. With domains configured, unknown DNS names are refused. Split bucket and key on a literal slash and encode keys once. Match `x-id` to the operation. Initial slashes and repeated slashes in a key are refused, including in multi-delete bodies. New buckets must obey reserved-name rules. Existing buckets keep their names. |
+
+Use the [S3 upgrade guide](../../docs/operations/s3-compatibility-upgrades.md) to monitor `rustfs_s3_legacy_signing_total`, check historical keys and rehearse rollback before changing the whole fleet. None of these checks migrates stored objects or rewrites target configuration.
 
 ## Distributed endpoint locality
 

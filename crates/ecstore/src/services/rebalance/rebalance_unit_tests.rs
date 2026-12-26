@@ -2109,6 +2109,115 @@ async fn test_defer_rebalance_bucket_keeps_pending_entry_defer_without_surfacing
     assert_eq!(pool_stat.info.last_error, Some(migration_error));
 }
 
+#[tokio::test]
+async fn test_defer_rebalance_bucket_entry_last_error_survives_other_bucket_completion() {
+    let id = "rebalance-multi-bucket-deferred-entry";
+    let meta = RebalanceMeta {
+        id: id.to_string(),
+        pool_stats: vec![RebalanceStats {
+            participating: true,
+            buckets: vec!["bucket-a".to_string(), "bucket-b".to_string()],
+            info: RebalanceInfo {
+                status: RebalStatus::Started,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let checkpoint = meta.clone();
+    let store = test_store_with_rebalance_meta(meta);
+    let migration_error = format!("{REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX} slow down on bucket-a");
+
+    store
+        .defer_rebalance_bucket(0, "bucket-a".to_string(), migration_error.clone(), id, RebalanceDeferKind::Entry)
+        .await
+        .expect("bucket-a entry deferral should succeed");
+    {
+        let mut guard = store.rebalance_meta.write().await;
+        let live = guard.as_mut().expect("live rebalance");
+        assert_eq!(merge_rebalance_meta(live, &checkpoint), RebalanceMetaMergeOutcome::Merged);
+        assert!(
+            has_deferred_rebalance_error(&live.pool_stats[0]),
+            "an older checkpoint must not erase a pending retry"
+        );
+    }
+    store
+        .bucket_rebalance_done(0, "bucket-b".to_string(), id)
+        .await
+        .expect("bucket-b completion should succeed");
+    {
+        let meta = store.rebalance_meta.read().await;
+        let pool_stat = &meta.as_ref().expect("rebalance metadata should exist").pool_stats[0];
+        assert_eq!(
+            pool_stat.info.last_error,
+            Some(migration_error),
+            "completing bucket-b must not clear last_error while bucket-a still has a deferred entry"
+        );
+        assert!(has_deferred_rebalance_error(pool_stat));
+    }
+
+    store
+        .bucket_rebalance_done(0, "bucket-a".to_string(), id)
+        .await
+        .expect("bucket-a completion should succeed");
+    let meta = store.rebalance_meta.read().await;
+    let pool_stat = &meta.as_ref().expect("rebalance metadata should exist").pool_stats[0];
+    assert_eq!(pool_stat.info.last_error, None, "clearing the last deferred bucket must clear last_error");
+}
+
+#[tokio::test]
+async fn deferred_entry_survives_checkpoint_reload_and_unrelated_completion() {
+    let id = "reload-deferred-owner";
+    let meta = RebalanceMeta {
+        id: id.to_string(),
+        percent_free_goal: 0.5,
+        pool_stats: vec![RebalanceStats {
+            participating: true,
+            init_capacity: 100,
+            init_free_space: 50,
+            buckets: vec!["b".into(), "c".into(), "a".into()],
+            deferred_entry_buckets: ["a".to_owned()].into(),
+            info: RebalanceInfo {
+                status: RebalStatus::Started,
+                last_error: Some(format!("{REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX} timeout")),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bytes = rmp_serde::to_vec(&meta).expect("encode checkpoint");
+    let reloaded: RebalanceMeta = rmp_serde::from_slice(&bytes).expect("reload checkpoint");
+    let store = test_store_with_rebalance_meta(reloaded);
+    store.bucket_rebalance_done(0, "b".into(), id).await.expect("finish b");
+    assert!(!store.check_if_rebalance_done(0, id).await.expect("check after b"));
+    store
+        .defer_rebalance_bucket(
+            0,
+            "c".into(),
+            format!("{REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX} slow down"),
+            id,
+            RebalanceDeferKind::Entry,
+        )
+        .await
+        .expect("defer c");
+    store
+        .defer_rebalance_bucket(
+            0,
+            "a".into(),
+            format!("{REBALANCE_SOURCE_CLEANUP_DEFERRED_ERROR_PREFIX} retry"),
+            id,
+            RebalanceDeferKind::SourceCleanup,
+        )
+        .await
+        .expect("move a behind c without forgetting its pending retry");
+    store.bucket_rebalance_done(0, "c".into(), id).await.expect("finish c");
+    assert!(!store.check_if_rebalance_done(0, id).await.expect("check after c"));
+    store.bucket_rebalance_done(0, "a".into(), id).await.expect("finish a");
+    assert!(store.check_if_rebalance_done(0, id).await.expect("check after a"));
+}
+
 #[test]
 fn test_resolve_rebalance_migrate_result_error_preserves_inner_error() {
     let err = resolve_rebalance_migrate_result_error(Some(Error::SlowDown), 2, "bucket-a", "obj.txt", Some("vid-1"));
@@ -3480,7 +3589,7 @@ fn test_validate_rebalance_disk_stats_coverage_rejects_missing_pool_capacity() {
         DiskStat::default(),
     ];
 
-    let err = validate_rebalance_disk_stats_coverage(&disk_stats)
+    let err = validate_rebalance_disk_stats_coverage(&disk_stats, &crate::core::pools::PoolMeta::default())
         .expect_err("missing pool capacity should reject rebalance initialization");
 
     assert!(err.to_string().contains("pool 1 has no reported capacity"));
@@ -3499,7 +3608,7 @@ fn test_validate_rebalance_disk_stats_coverage_accepts_all_pools() {
         },
     ];
 
-    assert!(validate_rebalance_disk_stats_coverage(&disk_stats).is_ok());
+    assert!(validate_rebalance_disk_stats_coverage(&disk_stats, &crate::core::pools::PoolMeta::default()).is_ok());
 }
 
 #[test]

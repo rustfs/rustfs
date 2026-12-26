@@ -85,6 +85,24 @@ pub enum KeystoneVersion {
     V3,
 }
 
+/// Authorization scope reported by Keystone for a validated token.
+///
+/// A project-scoped token's roles apply only to that project; they must not be
+/// confused with domain- or system-scoped role assignments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeystoneTokenScope {
+    /// Unscoped token (no project, domain, or system scope)
+    #[default]
+    Unscoped,
+    /// Project-scoped token
+    Project,
+    /// Domain-scoped token
+    Domain,
+    /// System-scoped token
+    System,
+}
+
 /// Keystone token information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeystoneToken {
@@ -104,6 +122,9 @@ pub struct KeystoneToken {
     pub domain_name: Option<String>,
     /// Assigned roles
     pub roles: Vec<String>,
+    /// Scope the token and its role assignments are valid for
+    #[serde(default)]
+    pub scope: KeystoneTokenScope,
     /// Token expiration time
     pub expires_at: OffsetDateTime,
     /// Token issue time

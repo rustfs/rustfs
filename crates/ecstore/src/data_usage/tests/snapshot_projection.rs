@@ -289,7 +289,11 @@ async fn persisted_scalar_projection_shares_cache_refresh_and_invalidation() {
     info.scanner_cycle = Some(1);
     info.scanner_epoch = Some(1);
     let incarnation = uuid::Uuid::from_u128(7);
-    for usage in info.buckets_usage.values_mut() {
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    for (bucket, usage) in &mut info.buckets_usage {
+        crate::bucket::metadata::save_bucket_incarnation(store.clone(), bucket, incarnation)
+            .await
+            .expect("persist matching sidecar for the stamped projection");
         usage.bucket_incarnation = Some(incarnation.to_string());
     }
     save_config(
@@ -443,7 +447,7 @@ fn admin_snapshot_transient_fallback_expires_from_the_last_success() {
     });
     let expiry = Duration::from_secs(2 * DATA_USAGE_CACHE_TTL_SECS);
     assert_eq!(
-        recent_admin_snapshot(&cache, measured + expiry / 2).unwrap().buckets_usage["known"].size,
+        recent_admin_snapshot(&cache, measured + expiry / 2).unwrap().0.buckets_usage["known"].size,
         42
     );
     assert!(recent_admin_snapshot(&cache, measured + expiry).is_none());

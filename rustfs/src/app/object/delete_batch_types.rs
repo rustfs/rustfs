@@ -30,8 +30,8 @@ pub(crate) struct DeleteBatchEntry {
     pub(crate) version_id: Option<String>,
     pub(crate) e_tag: Option<DeleteBatchETag>,
     /// Seconds since the Unix epoch and nanoseconds within that second.
-    pub(crate) _last_modified_time: Option<(i64, u32)>,
-    pub(crate) _size: Option<i64>,
+    pub(crate) last_modified_time: Option<(i64, u32)>,
+    pub(crate) size: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

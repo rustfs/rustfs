@@ -1302,8 +1302,43 @@ impl FolderScanner {
                 .is_some_and(|parent| self.should_reuse_clean_root_child(folder, into, name, hash, &parent.children))
     }
 
+    fn is_mixed_coverage(&self) -> bool {
+        self.old_cache
+            .info
+            .scan_progress
+            .is_some_and(|progress| progress.started_plan != progress.requested_plan)
+            || self
+                .new_cache
+                .info
+                .scan_progress
+                .is_some_and(|progress| progress.started_plan != progress.requested_plan)
+    }
+
+    fn has_maintenance_work_for_prefix(&self, folder_name: &str) -> bool {
+        let (_, prefix) = path2_bucket_object_with_base_path(&self.root, folder_name);
+        self.old_cache
+            .info
+            .hourly_lifecycle
+            .as_ref()
+            .is_some_and(|config| config.has_active_rules(&prefix))
+            || self
+                .old_cache
+                .info
+                .lifecycle
+                .as_ref()
+                .is_some_and(|config| config.has_active_rules(&prefix))
+            || self
+                .old_cache
+                .info
+                .replication
+                .as_ref()
+                .is_some_and(|config| config.has_active_rules(&prefix, true))
+    }
+
     fn can_restore_linked_child(&self, folder: &CachedFolder, into: &DataUsageEntry, name: &str) -> bool {
-        self.can_reuse_covered_namespace(name, false)
+        let reuse_covered = !(self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(name))
+            && self.can_reuse_covered_namespace(name, false);
+        reuse_covered
             || (self.prefix_scan_scope.is_some()
                 && self.old_cache.find(name).is_some()
                 && self.can_reuse_scoped_child(folder, into, name, &hash_path(name)))
@@ -2934,7 +2969,7 @@ impl FolderScanner {
                     continue;
                 }
 
-                entry_type = native_io::EntryFileType::from_os(metadata.file_type());
+                entry_type = metadata.file_type();
                 entry_metadata_len = Some(metadata.len());
                 if is_storage_format_entry {
                     found_object_metadata = true;
@@ -3368,11 +3403,12 @@ impl FolderScanner {
             // A saved prefix tree must actually contain the contributions
             // the parked queue has consumed. A failed cache save can leave
             // this process's classified names ahead of its durable values.
-            if !into.compacted
-                && !work
-                    .linked
-                    .iter()
-                    .all(|name| self.can_restore_linked_child(folder, into, name))
+            if (into.compacted && self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(&folder.name))
+                || (!into.compacted
+                    && !work
+                        .linked
+                        .iter()
+                        .all(|name| self.can_restore_linked_child(folder, into, name)))
             {
                 work.rewind();
             }

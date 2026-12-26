@@ -27,21 +27,21 @@
 
 Generated deterministically by `vector_compat_list_vectors_boundary_samples_verify_metering_and_match_pr10_fixture` (`compat_harness/list_vectors_samples.rs`) and `scripts/test/s3vectors_dual_compat.py`.
 
-### Local Verified Findings (Current RustFS Baseline)
+### Local Verified Findings (PR 10 · 60 MiB Processed-Dataset Baseline)
 
-- **Projection flags affect current 1 MiB page metering**:
-  - Current `rustfs/src/vector/service.rs` accumulates `serde_json::to_vec(&ListOutputVector).len()` against `1,048,576` B (`1 MiB`).
+- **Projected-column 60 MiB (`62,914,560` B) page metering & zero double serialization**:
+  - `rustfs/src/vector/service.rs` meters raw projected Arrow column bytes (`key` UTF-8 + optional `float32` vector + optional raw metadata JSON) against `62,914,560` B (`60 MiB` = `60 * 1024 * 1024`) without per-row `serde_json::to_vec` re-serialization or unprojected column reads.
   - On `ds_16x96k_over_1mib` (`16` records x `96,000` B non-filterable `"blob"`, `dimension = 256`, `maxResults = 1000`, `~1.55 MB` raw logical dataset):
-    - `(None, None)`, `(false, false)`, and `(true, false)` return **1 page of 16 records** (`nextToken = None`).
-    - `(false, true)` and `(true, true)` split into **2 pages (`[10, 6]` records)**: `vec-0000`..`vec-0009` on Page 1 (`nextToken = Some`), `vec-0010`..`vec-0015` on Page 2 (`nextToken = None`).
-- **Single-byte boundary attribution (`1,048,575` B, `1,048,576` B, `1,048,577` B)**:
-  - `1,048,575` B (`1 MiB - 1`, 16 records): Record `vec-0015` stays on **Page 1**, `nextToken = None`.
-  - `1,048,576` B (`1 MiB` exact, 16 records): Inclusive `<= 1,048,576` keeps `vec-0015` on **Page 1**, `nextToken = None` (zero empty trailing page). When a 17th record `vec-0016` exists, Page 1 has 16 records (`nextToken = Some`) and Page 2 begins at `vec-0016` (`nextToken = None`).
-  - `1,048,577` B (`1 MiB + 1`, 16 records): Record `vec-0015` overflows Page 1 and becomes `first_key` of **Page 2** (`[15, 1]` records).
-  - Note for PR 10: A single valid S3 Vectors record has `key <= 4,096 B`, `dimension <= 4,096` floats, and `metadata <= 102,400 B` (`< 160 KiB` total), so a single valid record can never exceed `1 MiB` or `60 MB`.
+    - All 5 projection cases (`(None, None)`, `(false, false)`, `(true, false)`, `(false, true)`, and `(true, true)`) return **1 page of 16 records** (`nextToken = None`), confirming pages > `1 MiB` up to `60 MiB` / `maxResults` no longer split prematurely at `1 MiB`.
+- **Single-byte boundary attribution (`60 MiB - 1`, `60 MiB`, `60 MiB + 1`)**:
+  - `62,914,559` B (`60 MiB - 1`, 640 records): Record `vec-0639` stays on **Page 1**, `nextToken = None`.
+  - `62,914,560` B (`60 MiB` exact, 640 records): Inclusive `<= 62,914,560` keeps `vec-0639` on **Page 1**, `nextToken = None` (zero empty trailing page). When a 641st record `vec-0640` exists, Page 1 has 640 records (`nextToken = Some`) and Page 2 begins at `vec-0640` (`nextToken = None`).
+  - `62,914,561` B (`60 MiB + 1`, 640 records): Record `vec-0639` overflows Page 1 and becomes `first_key` of **Page 2** (`[639, 1]` records).
+  - Former `1 MiB` single-byte boundary datasets (`1,048,575` B, `1,048,576` B, `1,048,577` B) all return in **1 page** (`nextToken = None`).
+  - A single valid S3 Vectors record has `key <= 4,096 B`, `dimension <= 4,096` floats, and `metadata <= 102,400 B` (`< 160 KiB` total), so a single valid record can never exceed `60 MiB`.
 - **Dynamic `maxResults` and Segmented Metering (`1`, `2`, `4`, `16` segments)**:
-  - Changing `maxResults` mid-session (`3 -> 9 -> 1000`) is accepted and yields `[3, 9, 4]` records; changing `segmentCount`, `segmentIndex`, `returnData`, or `returnMetadata` with `nextToken` returns `400 ValidationException`.
-  - Parallel segments (`segmentCount = 1, 2, 4, 16` over `36 x 96 KiB` = `~3.46 MiB`) meter bytes per-segment (skipped sibling rows are not charged), are pairwise disjoint, cover all 36 keys without omission, and omit `nextToken` on terminal pages.
+  - Changing `maxResults` mid-session (`3 -> 9 -> 1000`, or `5 -> 1000 [60 MiB cap] -> 50`) is accepted; changing `segmentCount`, `segmentIndex`, `returnData`, or `returnMetadata` with `nextToken` returns `400 ValidationException`.
+  - Parallel segments (`segmentCount = 1, 2, 4, 16` over `36 x 96 KiB` = `~3.46 MiB` and `segmentCount = 16` over `640 x 96 KiB` = `60 MiB`) meter bytes per-segment (skipped sibling rows are not charged), are pairwise disjoint, cover all keys without omission, and omit `nextToken` on terminal pages.
 
 ### AWS Documented Contract & Pending Live Confirmation Probes for PR 10
 

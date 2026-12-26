@@ -428,6 +428,8 @@ pub struct InstanceContext {
     /// decommission, and topology hot-reload starts serialize even across
     /// generation retirement.
     movement_start_gate: Arc<Mutex<()>>,
+    // Bound inventory work without holding the movement or topology gates during a walk.
+    pub(crate) rebalance_planning_gate: Mutex<()>,
     /// Set once startup disk format discovery/creation and local disk-ID map
     /// prewarming have completed (before entering `pool_join_standby`).
     startup_formats_ready: AtomicBool,
@@ -545,6 +547,9 @@ pub struct InstanceContext {
     data_movement_generation: AtomicU64,
     data_movement_generation_exhausted: AtomicBool,
     data_movement_generation_notify: Arc<Notify>,
+    rebalance_status_fence_gen: AtomicU64,
+    #[cfg(test)]
+    pub(crate) rebalance_status_load_pause: std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     /// Last storage-owned movement snapshot observed under the operation
     /// gate. SetDisks cache writers fail closed until ECStore refreshes it.
     scanner_publication_state: AtomicU8,
@@ -703,6 +708,7 @@ impl InstanceContext {
             active_store_ptr: std::sync::atomic::AtomicUsize::new(0),
             active_generation_cancel: std::sync::Mutex::new(None),
             movement_start_gate: Arc::new(Mutex::new(())),
+            rebalance_planning_gate: Mutex::new(()),
             startup_formats_ready: AtomicBool::new(false),
             bucket_metadata_refresh_started: AtomicBool::new(false),
             pool_join_wakeup: Notify::new(),
@@ -733,6 +739,9 @@ impl InstanceContext {
             data_movement_generation: AtomicU64::new(0),
             data_movement_generation_exhausted: AtomicBool::new(false),
             data_movement_generation_notify: Arc::new(Notify::new()),
+            rebalance_status_fence_gen: AtomicU64::new(0),
+            #[cfg(test)]
+            rebalance_status_load_pause: std::sync::Mutex::new(None),
             scanner_publication_state: AtomicU8::new(SCANNER_PUBLICATION_STATE_UNKNOWN),
             namespace_commits: AtomicU64::new(0),
             namespace_commit_generation: AtomicU64::new(0),
@@ -1021,6 +1030,14 @@ impl InstanceContext {
 
     pub(crate) fn data_movement_generation_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.data_movement_generation_notify)
+    }
+
+    pub(crate) fn rebalance_status_fence_gen(&self) -> u64 {
+        self.rebalance_status_fence_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn advance_rebalance_status_fence_gen(&self) {
+        self.rebalance_status_fence_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn observe_durable_data_movement_generation(&self, generation: u64) {

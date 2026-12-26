@@ -53,6 +53,7 @@ async fn run_turn(
                     digest: DataUsageScanPlanDigest([31; 32]),
                     bucket_coverage_digest: DataUsageScanPlanDigest([32; 32]),
                     checkpoint_coverage_digest: DataUsageScanPlanDigest([33; 32]),
+                    checkpoint_maintenance_coverage_digest: None,
                     checkpoint_coverage_tracks_all_producers: false,
                     local_activity_dirty_usage_generation: None,
                     completed_checkpoint_cycle_floor: None,
@@ -370,6 +371,7 @@ async fn intermediate_source_turn_continuation_skips_carried_set_snapshot_publis
                     digest: DataUsageScanPlanDigest([31; 32]),
                     bucket_coverage_digest: DataUsageScanPlanDigest([32; 32]),
                     checkpoint_coverage_digest: DataUsageScanPlanDigest([33; 32]),
+                    checkpoint_maintenance_coverage_digest: None,
                     checkpoint_coverage_tracks_all_producers: false,
                     local_activity_dirty_usage_generation: None,
                     completed_checkpoint_cycle_floor: None,
@@ -440,6 +442,7 @@ async fn intermediate_source_turn_continuation_skips_carried_set_snapshot_publis
                         digest: DataUsageScanPlanDigest([31; 32]),
                         bucket_coverage_digest: DataUsageScanPlanDigest([32; 32]),
                         checkpoint_coverage_digest: DataUsageScanPlanDigest([33; 32]),
+                        checkpoint_maintenance_coverage_digest: None,
                         checkpoint_coverage_tracks_all_producers: false,
                         local_activity_dirty_usage_generation: None,
                         completed_checkpoint_cycle_floor: None,
@@ -511,4 +514,44 @@ pub(crate) async fn assert_source_turn_retirement_contract() -> serde_json::Valu
         "source_cycle_epoch_plan_tier_fences_preserved": true,
         "fixtures_removed": true,
     })
+}
+
+#[tokio::test]
+#[serial]
+async fn bucket_deleted_between_walk_and_save_does_not_leave_the_source_incomplete() {
+    let (directory, store) = setup_local_scanner_store(1, 4).await;
+    for bucket in [RETIRED, LIVE] {
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create source bucket");
+    }
+    wait_for_namespace_commit_tails(&store).await;
+    let buckets = vec![bucket_info(RETIRED), bucket_info(LIVE)];
+    let failures = ScannerBucketFailureState::default();
+    super::bucket_deletion_fence::delete_before_fence(&store, RETIRED);
+
+    let after = run_turn(&store.pools[0].disk_set[0], &buckets, None, failures.clone())
+        .await
+        .expect("a deletion must not fail the source turn")
+        .expect("source snapshot");
+
+    assert!(super::bucket_deletion_fence::deletion_happened(), "the save must reach its fence");
+    assert!(
+        after.info.snapshot_complete,
+        "both walks finished; the deletion supersedes the cycle by itself"
+    );
+    assert!(failures.hard.lock().await.is_empty(), "a rejected save is not a worker failure");
+    assert!(failures.partial.lock().await.is_empty(), "a finished walk owes no other sweep");
+    wait_for_namespace_commit_tails(&store).await;
+    for drive in 0..4 {
+        let prefix = directory
+            .path()
+            .join(format!("pool0-disk{drive}"))
+            .join(RUSTFS_META_BUCKET)
+            .join(BUCKET_META_PREFIX)
+            .join(RETIRED);
+        assert!(!prefix.exists(), "the rejected save must leave nothing in {}", prefix.display());
+    }
+    close_fixture(directory, store).await;
 }

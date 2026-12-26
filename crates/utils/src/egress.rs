@@ -28,7 +28,216 @@ use url::Url;
 /// metadata, and unspecified addresses remain forbidden even when their origin appears in the list.
 pub const ENV_OUTBOUND_ALLOW_ORIGINS: &str = "RUSTFS_OUTBOUND_ALLOW_ORIGINS";
 
+/// Non-HTTP destination schemes supported by notification and audit targets.
+///
+/// `RUSTFS_OUTBOUND_ALLOW_ORIGINS` accepts exact `scheme://host:port` origins for these
+/// schemes in addition to HTTP(S) origins. The schemes are intentionally limited to
+/// the outbound transports RustFS actually configures.
+const TARGET_OUTBOUND_SCHEMES: &[&str] = &[
+    "amqp",
+    "amqps",
+    "kafka",
+    "mqtt",
+    "mqtts",
+    "ssl",
+    "tcp",
+    "tcps",
+    "tls",
+    "ws",
+    "wss",
+    "nats",
+    "pulsar",
+    "pulsar+ssl",
+    "redis",
+    "rediss",
+    "valkey",
+    "valkeys",
+    "postgres",
+    "postgresql",
+    "mysql",
+];
+
 static OUTBOUND_POLICY: OnceLock<Result<OutboundPolicy, OutboundPolicyError>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CanonicalOutboundHost {
+    host: String,
+    ip: Option<IpAddr>,
+    is_ipv6: bool,
+}
+
+fn is_target_outbound_scheme(scheme: &str) -> bool {
+    TARGET_OUTBOUND_SCHEMES.contains(&scheme)
+}
+
+fn default_target_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "amqp" => Some(5672),
+        "amqps" => Some(5671),
+        "kafka" => Some(9092),
+        "mqtt" | "tcp" => Some(1883),
+        "mqtts" | "ssl" | "tcps" => Some(8883),
+        "nats" => Some(4222),
+        "pulsar" => Some(6650),
+        "pulsar+ssl" => Some(6651),
+        "redis" | "rediss" | "valkey" | "valkeys" => Some(6379),
+        "postgres" | "postgresql" => Some(5432),
+        "mysql" => Some(3306),
+        "ws" => Some(80),
+        "wss" => Some(443),
+        // `tls` is shared by MQTT (8883) and NATS (4222); callers pass the
+        // protocol's effective default port during validation and portless
+        // `tls://` origins are rejected in the allowlist.
+        _ => None,
+    }
+}
+
+fn canonical_outbound_ip(ip: IpAddr) -> CanonicalOutboundHost {
+    match ip {
+        IpAddr::V4(ip) => CanonicalOutboundHost {
+            host: ip.to_string(),
+            ip: Some(IpAddr::V4(ip)),
+            is_ipv6: false,
+        },
+        IpAddr::V6(ip) => CanonicalOutboundHost {
+            host: ip.to_string(),
+            ip: Some(IpAddr::V6(ip)),
+            is_ipv6: true,
+        },
+    }
+}
+
+fn canonicalize_outbound_domain(domain: &str) -> Result<CanonicalOutboundHost, &'static str> {
+    let lower = domain.to_ascii_lowercase();
+    let trimmed = lower.strip_suffix('.').unwrap_or(&lower);
+    if trimmed.is_empty() || trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.split('.').any(str::is_empty) {
+        return Err("invalid host literal");
+    }
+    // Re-classify after dot normalization and IDNA mapping so alternate IPv4
+    // spellings or trailing-dot literals cannot stay an unchecked domain.
+    let reparsed = url::Host::parse(trimmed).map_err(|_| "invalid host literal")?;
+    match reparsed {
+        url::Host::Ipv4(ip) => Ok(canonical_outbound_ip(IpAddr::V4(ip))),
+        url::Host::Ipv6(ip) => Ok(canonical_outbound_ip(IpAddr::V6(ip))),
+        url::Host::Domain(reparsed) => {
+            let reparsed = reparsed.to_ascii_lowercase();
+            let reparsed = reparsed.strip_suffix('.').unwrap_or(&reparsed);
+            if reparsed.is_empty()
+                || reparsed.starts_with('.')
+                || reparsed.ends_with('.')
+                || reparsed.split('.').any(str::is_empty)
+            {
+                return Err("invalid host literal");
+            }
+            Ok(CanonicalOutboundHost {
+                host: reparsed.to_string(),
+                ip: None,
+                is_ipv6: false,
+            })
+        }
+    }
+}
+
+fn canonicalize_outbound_host(raw_host: &str) -> Result<CanonicalOutboundHost, &'static str> {
+    if raw_host.is_empty() {
+        return Err("invalid host literal");
+    }
+    let host_input = if raw_host.starts_with('[') {
+        if !raw_host.ends_with(']') {
+            return Err("invalid host literal");
+        }
+        raw_host.to_string()
+    } else if raw_host.contains(':') {
+        if raw_host.parse::<Ipv6Addr>().is_err() {
+            return Err("invalid host literal");
+        }
+        format!("[{raw_host}]")
+    } else {
+        raw_host.to_string()
+    };
+    let host = url::Host::parse(&host_input).map_err(|_| "invalid host literal")?;
+    match host {
+        url::Host::Ipv4(ip) => Ok(canonical_outbound_ip(IpAddr::V4(ip))),
+        url::Host::Ipv6(ip) => Ok(canonical_outbound_ip(IpAddr::V6(ip))),
+        url::Host::Domain(domain) => canonicalize_outbound_domain(&domain),
+    }
+}
+
+fn is_localhost_hostname(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+fn is_metadata_hostname(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(host.as_str(), "metadata.google.internal" | "metadata.goog")
+}
+
+fn format_target_origin(scheme: &str, host: &CanonicalOutboundHost, port: Option<u16>) -> String {
+    let port = port.or_else(|| default_target_port(scheme));
+    let host = if host.is_ipv6 {
+        format!("[{}]", host.host)
+    } else {
+        host.host.clone()
+    };
+    match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+fn normalized_target_origin(url: &Url) -> Option<String> {
+    let scheme = url.scheme();
+    if !is_target_outbound_scheme(scheme) {
+        return None;
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    if scheme == "tls" && url.port().is_none() {
+        return None;
+    }
+    let raw_host = url.host_str()?;
+    let host = canonicalize_outbound_host(raw_host).ok()?;
+    Some(format_target_origin(scheme, &host, url.port()))
+}
+
+/// Returns the canonical `scheme://host[:port]` origin for a supported non-HTTP
+/// outbound target URL, ignoring credentials, path, query, and fragment.
+///
+/// This is used to match exact origin entries in [`ENV_OUTBOUND_ALLOW_ORIGINS`] and
+/// to format operator remediation hints without exposing URL credentials or paths.
+pub fn target_url_origin(url: &Url) -> Option<String> {
+    target_url_origin_with_default_port(url, None)
+}
+
+/// Like [`target_url_origin`], applying a protocol-specific default port when the
+/// URL omits one (for example MQTT `tls://` on 8883 or NATS `tls://` on 4222).
+pub fn target_url_origin_with_default_port(url: &Url, default_port: Option<u16>) -> Option<String> {
+    let scheme = url.scheme();
+    if !is_target_outbound_scheme(scheme) {
+        return None;
+    }
+    let raw_host = url.host_str()?;
+    let host = canonicalize_outbound_host(raw_host).ok()?;
+    Some(format_target_origin(scheme, &host, url.port().or(default_port)))
+}
+
+/// Returns the canonical `scheme://host[:port]` origin for a non-HTTP outbound
+/// target endpoint, ignoring path and credentials that are not part of `host`.
+pub fn target_endpoint_origin(scheme: &str, host: &str, port: Option<u16>) -> Option<String> {
+    let scheme = scheme.to_ascii_lowercase();
+    if !is_target_outbound_scheme(&scheme) {
+        return None;
+    }
+    let host = canonicalize_outbound_host(host).ok()?;
+    Some(format_target_origin(&scheme, &host, port))
+}
 
 /// Identifies which outbound network hop an egress check or DNS resolution applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,7 +588,7 @@ pub fn should_bypass_proxy_for_url(url: &Url) -> bool {
         return false;
     };
     let host = normalize_host_str(raw_host);
-    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(is_loopback_ip)
+    is_localhost_hostname(host) || host.parse::<IpAddr>().is_ok_and(is_loopback_ip)
 }
 
 struct ValidatedTarget {
@@ -438,10 +647,15 @@ impl OutboundPolicy {
                 return Err(OutboundPolicyError::InvalidAllowedOrigin { position });
             }
             let url = Url::parse(entry).map_err(|_| OutboundPolicyError::InvalidAllowedOrigin { position })?;
-            let origin = normalized_origin(&url).ok_or(OutboundPolicyError::InvalidAllowedOrigin { position })?;
-            if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-                return Err(OutboundPolicyError::InvalidAllowedOrigin { position });
-            }
+            let origin = if matches!(url.scheme(), "http" | "https") {
+                let origin = normalized_origin(&url).ok_or(OutboundPolicyError::InvalidAllowedOrigin { position })?;
+                if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+                    return Err(OutboundPolicyError::InvalidAllowedOrigin { position });
+                }
+                origin
+            } else {
+                normalized_target_origin(&url).ok_or(OutboundPolicyError::InvalidAllowedOrigin { position })?
+            };
             allowed_restricted_origins.insert(origin);
         }
         Ok(Self {
@@ -451,6 +665,69 @@ impl OutboundPolicy {
 
     pub fn validate_url(&self, url: &Url) -> Result<(), OutboundPolicyError> {
         self.validate_target(url, false, false).map(|_| ())
+    }
+
+    /// Validate a non-HTTP outbound target URL against the literal host policy.
+    ///
+    /// Host literals are normalized for every supported scheme (including alternate
+    /// IPv4 notation and embedded-IPv6 forms), so the URL parser's special-scheme
+    /// normalization is not required. Loopback, private, shared, and reserved literal
+    /// addresses can be authorized only by an exact matching origin in
+    /// [`ENV_OUTBOUND_ALLOW_ORIGINS`]; metadata, link-local, unspecified, and
+    /// translation addresses remain unconditionally forbidden. Hostnames are not
+    /// resolved here.
+    pub fn validate_target_url(&self, url: &Url) -> Result<(), OutboundPolicyError> {
+        self.validate_target_url_with_default_port(url, None)
+    }
+
+    /// Validate a non-HTTP outbound target URL using a protocol-specific default
+    /// port when the URL has no explicit port (used for ambiguous `tls://` targets).
+    pub fn validate_target_url_with_default_port(&self, url: &Url, default_port: Option<u16>) -> Result<(), OutboundPolicyError> {
+        let scheme = url.scheme();
+        if !is_target_outbound_scheme(scheme) {
+            return Err(OutboundPolicyError::UnsupportedScheme {
+                scheme: scheme.to_string(),
+            });
+        }
+        let raw_host = url
+            .host_str()
+            .filter(|host| !host.trim_end_matches('.').is_empty())
+            .ok_or(OutboundPolicyError::MissingHost)?;
+        self.validate_target_endpoint(scheme, raw_host, url.port().or(default_port))
+    }
+
+    /// Validate a non-HTTP outbound target endpoint against the literal host policy.
+    ///
+    /// `host` must not include userinfo; callers with non-URL connection strings
+    /// (such as MySQL DSNs) pass the exact host handed to the client library.
+    pub fn validate_target_endpoint(&self, scheme: &str, host: &str, port: Option<u16>) -> Result<(), OutboundPolicyError> {
+        let scheme = scheme.to_ascii_lowercase();
+        if !is_target_outbound_scheme(&scheme) {
+            return Err(OutboundPolicyError::UnsupportedScheme { scheme });
+        }
+        let canonical = canonicalize_outbound_host(host).map_err(|reason| OutboundPolicyError::ForbiddenHost {
+            host: host.to_string(),
+            reason,
+        })?;
+        let classification = if is_localhost_hostname(&canonical.host) {
+            Err("loopback host")
+        } else if is_metadata_hostname(&canonical.host) {
+            Err("metadata endpoint")
+        } else if let Some(ip) = canonical.ip {
+            validate_policy_ip_with_options(ip, false, false)
+        } else {
+            Ok(())
+        };
+        let origin = format_target_origin(&scheme, &canonical, port);
+        let allow_restricted = self.allowed_restricted_origins.contains(&origin);
+        match classification {
+            Ok(()) => Ok(()),
+            Err(reason) if allow_restricted && restricted_reason_can_be_overridden(reason) => Ok(()),
+            Err(reason) => Err(OutboundPolicyError::ForbiddenHost {
+                host: host.to_string(),
+                reason,
+            }),
+        }
     }
 
     pub fn resolver_for(&self, url: &Url) -> Result<OutboundDnsResolver, OutboundPolicyError> {
@@ -621,9 +898,12 @@ impl OutboundPolicy {
         let host = normalized.to_ascii_lowercase();
         let parsed_ip = host.parse::<IpAddr>().ok();
         let is_ipv6 = parsed_ip.is_some_and(|ip| ip.is_ipv6());
-        let bypass_proxy = host == "localhost" || parsed_ip.is_some_and(is_loopback_ip);
-        let classification = if host == "localhost" {
+        let is_localhost = is_localhost_hostname(&host);
+        let bypass_proxy = is_localhost || parsed_ip.is_some_and(is_loopback_ip);
+        let classification = if is_localhost {
             if allow_loopback { Ok(()) } else { Err("loopback host") }
+        } else if is_metadata_hostname(&host) {
+            Err("metadata endpoint")
         } else if let Some(ip) = parsed_ip {
             validate_policy_ip_with_options(ip, allow_private, allow_loopback)
         } else {
@@ -828,23 +1108,32 @@ impl reqwest::dns::Resolve for OutboundDnsResolver {
 /// hostname-bearing URLs must pair URL validation with [`OutboundPolicy::resolver_for`]
 /// at the connection boundary.
 pub fn validate_outbound_url(url: &Url) -> Result<(), OutboundUrlError> {
-    let Some(raw_host) = url.host_str() else {
+    let Some(raw_host) = url.host_str().filter(|host| !host.trim_end_matches('.').is_empty()) else {
         return Err(OutboundUrlError::MissingHost);
     };
-    let normalized_host = normalize_host_str(raw_host);
+    let canonical = canonicalize_outbound_host(raw_host).map_err(|reason| OutboundUrlError::ForbiddenHost {
+        host: raw_host.to_string(),
+        reason,
+    })?;
 
-    if normalized_host.eq_ignore_ascii_case("localhost") {
+    if is_localhost_hostname(&canonical.host) {
         return Err(OutboundUrlError::ForbiddenHost {
             host: raw_host.to_string(),
             reason: "loopback host",
         });
     }
+    if is_metadata_hostname(&canonical.host) {
+        return Err(OutboundUrlError::ForbiddenHost {
+            host: raw_host.to_string(),
+            reason: "metadata endpoint",
+        });
+    }
 
-    let Ok(ip) = normalized_host.parse::<IpAddr>() else {
+    let Some(ip) = canonical.ip else {
         return Ok(());
     };
 
-    validate_outbound_ip(ip).map_err(|reason| OutboundUrlError::ForbiddenHost {
+    validate_outbound_literal_ip(ip).map_err(|reason| OutboundUrlError::ForbiddenHost {
         host: raw_host.to_string(),
         reason,
     })
@@ -862,7 +1151,10 @@ pub fn validate_outbound_url_allow_private(url: &Url) -> Result<(), OutboundUrlE
                 ..
             },
         ) => {
-            let ip = normalized_host(url).and_then(|host| host.parse::<IpAddr>().ok());
+            let ip = url
+                .host_str()
+                .and_then(|host| canonicalize_outbound_host(host).ok())
+                .and_then(|host| host.ip);
             if ip.is_some_and(|ip| !is_metadata_endpoint(ip)) {
                 Ok(())
             } else {
@@ -890,8 +1182,10 @@ fn normalize_host_str(host: &str) -> &str {
 }
 
 fn classify_url_host(normalized_host: &str) -> Result<(), &'static str> {
-    if normalized_host.eq_ignore_ascii_case("localhost") {
+    if is_localhost_hostname(normalized_host) {
         Err("loopback host")
+    } else if is_metadata_hostname(normalized_host) {
+        Err("metadata endpoint")
     } else if let Ok(ip) = normalized_host.parse::<IpAddr>() {
         validate_policy_ip(ip)
     } else {
@@ -1081,6 +1375,31 @@ fn policy_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     }
 
     None
+}
+
+/// Literal guard classification used by [`validate_outbound_url`].
+///
+/// It preserves the legacy literal-guard behavior for shared/reserved IPv4 space while
+/// classifying embedded IPv4 forms (IPv4-mapped, IPv4-compatible, `::ffff:0:0/96`,
+/// NAT64 `64:ff9b::/96`, and 6to4 `2002::/16`) and known cloud metadata endpoints.
+fn validate_outbound_literal_ip(ip: IpAddr) -> Result<(), &'static str> {
+    if is_metadata_endpoint(ip) {
+        return Err("metadata endpoint");
+    }
+    if let IpAddr::V6(v6) = ip {
+        let segments = v6.segments();
+        if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 1 {
+            return Err("translation address");
+        }
+        if let Some(v4) = policy_embedded_ipv4(v6) {
+            let embedded = IpAddr::V4(v4);
+            if is_metadata_endpoint(embedded) {
+                return Err("metadata endpoint");
+            }
+            return validate_outbound_ip(embedded);
+        }
+    }
+    validate_outbound_ip(ip)
 }
 
 fn validate_outbound_ip(ip: IpAddr) -> Result<(), &'static str> {
@@ -1855,6 +2174,7 @@ mod tests {
             "http://[::1]:9000/.well-known/openid-configuration",
             "http://[::ffff:127.0.0.1]:9000/.well-known/openid-configuration",
             "http://[::127.0.0.1]:9000/.well-known/openid-configuration",
+            "http://sub.localhost:9000/.well-known/openid-configuration",
         ] {
             let url = Url::parse(loopback_url).expect("loopback URL should parse");
             assert!(should_bypass_proxy_for_url(&url), "expected proxy bypass for {loopback_url}");
@@ -1862,7 +2182,6 @@ mod tests {
 
         for non_loopback_url in [
             "https://sso-sit.intra.kommunale.it/.well-known/openid-configuration",
-            "http://sub.localhost:9000/.well-known/openid-configuration",
             "http://10.0.0.1:9000/.well-known/openid-configuration",
             "http://100.64.0.1:9000/.well-known/openid-configuration",
             "http://169.254.169.254/latest/meta-data",
@@ -2492,5 +2811,290 @@ mod tests {
             .await
             .expect("public literal IP should resolve without DNS");
         assert_eq!(addrs, vec![SocketAddr::new("8.8.8.8".parse().expect("ip"), 8443)]);
+    }
+
+    #[test]
+    fn non_http_target_literal_bypasses_are_rejected_for_all_schemes() {
+        let endpoints = [
+            "mqtt://2852039166:1883",
+            "mqtt://2130706433:1883",
+            "mqtt://0177.0.0.1:1883",
+            "mqtt://0x7f000001:1883",
+            "mqtt://127.1:1883",
+            "mqtt://2852039166.:1883",
+            "mqtt://localhost.:1883",
+            "redis://2130706433:6379/",
+            "redis://0x7f000001:6379/",
+            "postgres://u:p@127.1:5432/db",
+            "postgres://u:p@2852039166:5432/db",
+            "mysql://u:p@2852039166:3306/db",
+            "nats://2852039166:4222",
+            "kafka://2852039166:9092",
+            "amqp://user:pass@2852039166:5672/%2f",
+            "amqp://2852039166:5672/%2f",
+            "pulsar://2852039166:6650",
+            "mqtt://[64:ff9b::169.254.169.254]:1883",
+            "mqtt://[64:ff9b::127.0.0.1]:1883",
+            "mqtt://[2002:a9fe:a9fe::1]:1883",
+            "mqtt://[2002:7f00:1::]:1883",
+            "mqtt://[::ffff:0:127.0.0.1]:1883",
+            "mqtt://[::ffff:0:169.254.169.254]:1883",
+            "mqtt://100.100.100.200:1883",
+            "mqtt://168.63.129.16:1883",
+            "mqtt://[fd00:ec2::254]:1883",
+            "mqtt://[fd20:ce::254]:1883",
+            "amqp://169.254.1.10:5672/%2f",
+            "redis://[64:ff9b:1::1]:6379/0",
+            "kafka://0.0.0.0:9092",
+        ];
+        let policy = OutboundPolicy::default();
+        for endpoint in endpoints {
+            let url = Url::parse(endpoint).unwrap_or_else(|err| panic!("endpoint {endpoint} should parse: {err}"));
+            assert!(
+                validate_outbound_url(&url).is_err(),
+                "literal guard must reject non-HTTP target bypass: {endpoint}"
+            );
+            assert!(
+                policy.validate_target_url(&url).is_err(),
+                "target policy must reject non-HTTP target bypass: {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_http_target_rejects_double_dot_and_idna_literal_bypasses() {
+        let policy = OutboundPolicy::default();
+        for endpoint in [
+            "mqtt://169.254.169.254%2e%2e:1883",
+            "mqtt://2852039166%2e%2e:1883",
+            "mqtt://127.0.0.1\u{3002}\u{3002}:1883",
+            "mqtt://169.254.169.254\u{3002}:1883",
+        ] {
+            let url = Url::parse(endpoint).unwrap_or_else(|err| panic!("endpoint {endpoint} should parse: {err}"));
+            assert!(
+                validate_outbound_url(&url).is_err(),
+                "literal guard must reject double-dot/IDNA bypass: {endpoint}"
+            );
+            assert!(
+                policy.validate_target_url(&url).is_err(),
+                "target policy must reject double-dot/IDNA bypass: {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_http_target_classifies_localhost_wildcard_and_metadata_hostnames() {
+        let policy = OutboundPolicy::default();
+        for (endpoint, expected_reason) in [
+            ("mqtt://broker.localhost:1883", "loopback host"),
+            ("mqtt://metadata.google.internal:1883", "metadata endpoint"),
+            ("mqtt://metadata.goog:1883", "metadata endpoint"),
+        ] {
+            let url = Url::parse(endpoint).unwrap_or_else(|err| panic!("endpoint {endpoint} should parse: {err}"));
+            assert!(validate_outbound_url(&url).is_err(), "literal guard must reject hostname: {endpoint}");
+            match policy.validate_target_url(&url) {
+                Err(OutboundPolicyError::ForbiddenHost { reason, .. }) => {
+                    assert_eq!(reason, expected_reason, "unexpected reason for {endpoint}");
+                }
+                other => panic!("expected forbidden host for {endpoint}, got {other:?}"),
+            }
+        }
+
+        let allowlisted = OutboundPolicy::from_allowed_origins(
+            "mqtt://broker.localhost:1883,mqtt://metadata.google.internal:1883,mqtt://metadata.goog:1883",
+        )
+        .expect("syntactically valid origins should parse");
+        let loopback = Url::parse("mqtt://broker.localhost:1883").expect("loopback URL");
+        allowlisted
+            .validate_target_url(&loopback)
+            .expect("an exact loopback origin may be explicitly allowlisted");
+        for endpoint in ["mqtt://metadata.google.internal:1883", "mqtt://metadata.goog:1883"] {
+            let url = Url::parse(endpoint).expect("metadata hostname URL");
+            assert!(
+                allowlisted.validate_target_url(&url).is_err(),
+                "metadata hostnames must remain non-overridable: {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_allowlist_handles_tls_ws_and_wss_default_ports() {
+        assert!(
+            OutboundPolicy::from_allowed_origins("tls://192.168.1.20").is_err(),
+            "portless tls origins are ambiguous between MQTT and NATS"
+        );
+        let policy = OutboundPolicy::from_allowed_origins(
+            "tls://192.168.1.20:8883,ws://192.168.1.20,ws://192.168.1.21:80,wss://192.168.1.20,wss://192.168.1.21:443",
+        )
+        .expect("explicit/default-port origins should parse");
+
+        let mqtt_tls = Url::parse("tls://192.168.1.20").expect("TLS URL");
+        policy
+            .validate_target_url_with_default_port(&mqtt_tls, Some(8883))
+            .expect("MQTT tls:// defaults to 8883");
+        assert!(
+            policy.validate_target_url_with_default_port(&mqtt_tls, Some(4222)).is_err(),
+            "a 8883 origin must not authorize a 4222 NATS default"
+        );
+        assert!(
+            policy.validate_target_url_with_default_port(&mqtt_tls, None).is_err(),
+            "private tls targets need an effective default port for matching"
+        );
+        assert_eq!(
+            super::target_url_origin_with_default_port(&mqtt_tls, Some(8883)).as_deref(),
+            Some("tls://192.168.1.20:8883")
+        );
+
+        for endpoint in [
+            "ws://192.168.1.20",
+            "ws://192.168.1.21:80",
+            "wss://192.168.1.20",
+            "wss://192.168.1.21:443",
+        ] {
+            let url = Url::parse(endpoint).expect("websocket URL");
+            policy
+                .validate_target_url(&url)
+                .unwrap_or_else(|err| panic!("ws/wss default port should match: {endpoint}: {err}"));
+        }
+        assert!(
+            policy
+                .validate_target_url(&Url::parse("wss://192.168.1.20:8443").expect("wss URL"))
+                .is_err(),
+            "explicit non-default wss port must not match the 443 origin"
+        );
+    }
+
+    #[test]
+    fn non_http_target_validation_rejects_zone_ids_and_invalid_host_literals() {
+        let policy = OutboundPolicy::default();
+        for host in [
+            "fe80::1%eth0",
+            "[fe80::1%25eth0]",
+            "evil@169.254.169.254",
+            "evil.example/path",
+            "evil.example?x=1",
+            "evil.example#fragment",
+            "evil.example\\path",
+            "127.0.0.999",
+        ] {
+            assert!(
+                policy.validate_target_endpoint("mqtt", host, Some(1883)).is_err(),
+                "invalid or escaped host literal must fail closed: {host}"
+            );
+        }
+        if let Ok(url) = Url::parse("mqtt://[fe80::1%25eth0]:1883") {
+            assert!(policy.validate_target_url(&url).is_err(), "zone identifier URLs must be rejected");
+        }
+    }
+
+    #[test]
+    fn outbound_allow_origins_accept_exact_non_http_target_origins() {
+        let policy = OutboundPolicy::from_allowed_origins(
+            "mqtt://192.168.1.20:1883,amqp://10.0.0.5:5672,kafka://192.168.1.21:9092,redis://192.168.1.22:6379,postgres://192.168.1.23:5432,mysql://192.168.1.24:3306,nats://192.168.1.25:4222,pulsar://192.168.1.26:6650,redis://[fd12:3456::1]:6379,redis://127.0.0.1:6379",
+        )
+        .expect("exact non-HTTP target origins should parse");
+
+        for endpoint in [
+            "mqtt://192.168.1.20:1883",
+            "mqtt://192.168.1.20.:1883",
+            "amqp://guest:guest@10.0.0.5:5672/%2f",
+            "kafka://192.168.1.21:9092",
+            "redis://user:pass@192.168.1.22:6379/0",
+            "postgres://user:pass@192.168.1.23:5432/db",
+            "mysql://user:pass@192.168.1.24:3306/db",
+            "nats://192.168.1.25:4222",
+            "pulsar://192.168.1.26:6650",
+            "redis://[fd12:3456::1]:6379/0",
+            "redis://127.0.0.1:6379/0",
+        ] {
+            let url = Url::parse(endpoint).unwrap_or_else(|err| panic!("endpoint {endpoint} should parse: {err}"));
+            policy
+                .validate_target_url(&url)
+                .unwrap_or_else(|err| panic!("exact allowlisted origin should authorize {endpoint}: {err}"));
+        }
+
+        for endpoint in [
+            "mqtt://192.168.1.20:1884",
+            "mqtts://192.168.1.20:1883",
+            "mqtt://192.168.1.200:1883",
+            "redis://192.168.1.22:6380/0",
+            "postgres://user:pass@192.168.1.23:5433/db",
+            "mysql://user:pass@192.168.1.24:3307/db",
+        ] {
+            let url = Url::parse(endpoint).expect("mismatched origin URL should parse");
+            assert!(
+                policy.validate_target_url(&url).is_err(),
+                "an exact origin must not authorize another scheme, host, or port: {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_origin_allowlist_canonicalizes_alternate_ipv4_and_default_ports() {
+        let policy = OutboundPolicy::from_allowed_origins(
+            "mqtt://192.168.1.30,mqtt://192.168.1.20:1883,postgres://Db.Example.Internal:5432,kafka://192.168.1.21:9092",
+        )
+        .expect("target origins with default/canonical forms should parse");
+
+        for endpoint in [
+            "mqtt://192.168.1.30:1883",
+            "mqtt://3232235806:1883",
+            "mqtt://3232235796:1883",
+            "postgres://user:pass@db.example.internal:5432/db",
+            "postgres://user:pass@DB.EXAMPLE.INTERNAL.:5432/db",
+            "kafka://0xc0a80115:9092",
+        ] {
+            let url = Url::parse(endpoint).unwrap_or_else(|err| panic!("endpoint {endpoint} should parse: {err}"));
+            policy
+                .validate_target_url(&url)
+                .unwrap_or_else(|err| panic!("canonical allowlisted origin should authorize {endpoint}: {err}"));
+        }
+    }
+
+    #[test]
+    fn target_allowlist_never_allows_metadata_link_local_or_unspecified_literals() {
+        let policy = OutboundPolicy::from_allowed_origins(
+            "mqtt://169.254.169.254:1883,mqtt://100.100.100.200:1883,mqtt://168.63.129.16:1883,mqtt://[fd00:ec2::254]:1883,mqtt://169.254.1.10:1883,amqp://169.254.1.10:5672,redis://0.0.0.0:6379,mqtt://[64:ff9b:1::1]:1883,mqtt://[64:ff9b::169.254.169.254]:1883,mqtt://[2002:a9fe:a9fe::1]:1883,mqtt://[::ffff:0:169.254.169.254]:1883",
+        )
+        .expect("syntactically valid target origins should parse");
+
+        for endpoint in [
+            "mqtt://169.254.169.254:1883",
+            "mqtt://100.100.100.200:1883",
+            "mqtt://168.63.129.16:1883",
+            "mqtt://[fd00:ec2::254]:1883",
+            "mqtt://169.254.1.10:1883",
+            "amqp://169.254.1.10:5672/%2f",
+            "redis://0.0.0.0:6379/0",
+            "mqtt://[64:ff9b:1::1]:1883",
+            "mqtt://[64:ff9b::169.254.169.254]:1883",
+            "mqtt://[2002:a9fe:a9fe::1]:1883",
+            "mqtt://[::ffff:0:169.254.169.254]:1883",
+            "mqtt://2852039166:1883",
+        ] {
+            let url = Url::parse(endpoint).expect("non-overridable target URL should parse");
+            assert!(
+                policy.validate_target_url(&url).is_err(),
+                "non-overridable destination must stay blocked even when allowlisted: {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn outbound_allow_origins_reject_invalid_non_http_target_entries() {
+        for origin in [
+            "mqtt://192.168.1.20:1883/events",
+            "redis://user:pass@192.168.1.22:6379",
+            "postgres://192.168.1.23:5432?sslmode=require",
+            "amqp://192.168.1.24:5672/%2f",
+            "ftp://192.168.1.20:21",
+            "mqtt://",
+            "mqtt://[fe80::1%25eth0]:1883",
+        ] {
+            assert!(
+                OutboundPolicy::from_allowed_origins(origin).is_err(),
+                "invalid target allowlist entry must fail closed: {origin}"
+            );
+        }
     }
 }

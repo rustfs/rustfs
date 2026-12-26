@@ -20,7 +20,7 @@
 
 use super::handler::SwiftRequestBody;
 use super::storage_api::large_object::HTTPRangeSpec;
-use super::{SwiftError, object};
+use super::{SwiftError, SwiftResult, object};
 use axum::http::{HeaderMap, Response, StatusCode};
 use md5::{Digest as Md5Digest, Md5};
 use rustfs_credentials::Credentials;
@@ -511,12 +511,15 @@ async fn create_slo_stream(
     };
 
     let account = account.to_string();
+    let kms_facts = super::sse::current_request_facts();
 
-    // Create stream that fetches and streams segments on-demand
+    // Create stream that fetches and streams segments on-demand while retaining
+    // the originating request's KMS policy facts after the outer handler returns.
     let stream = stream::iter(segments_to_fetch)
         .then(move |(_seg_idx, byte_start, byte_end, segment)| {
             let account = account.clone();
             let creds = creds.clone();
+            let kms_facts = std::sync::Arc::clone(&kms_facts);
 
             async move {
                 let (container, object_name) = parse_segment_path(&segment.path)
@@ -533,9 +536,12 @@ async fn create_slo_stream(
                     None
                 };
 
-                let reader = object::get_object(&account, &container, &object_name, &creds, range_spec)
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let reader = super::sse::scope_request_facts(
+                    kms_facts,
+                    object::get_object(&account, &container, &object_name, &creds, range_spec),
+                )
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
 
                 // Convert AsyncRead to Stream using ReaderStream
                 Ok::<_, std::io::Error>(tokio_util::io::ReaderStream::new(reader.stream))
@@ -575,6 +581,15 @@ pub async fn handle_slo_get_manifest(
         .map_err(|e| SwiftError::InternalServerError(format!("Failed to build response: {}", e)))
 }
 
+/// Treat an already-absent SLO segment as deleted while preserving every other
+/// storage or authorization failure.
+fn ignore_missing_slo_segment(result: SwiftResult<()>) -> SwiftResult<()> {
+    match result {
+        Err(SwiftError::NotFound(_)) => Ok(()),
+        other => other,
+    }
+}
+
 /// Handle DELETE ?multipart-manifest=delete (remove manifest + all segments)
 pub async fn handle_slo_delete(
     account: &str,
@@ -606,11 +621,12 @@ pub async fn handle_slo_delete(
     // Deleting segments in another container requires that container's write ACL.
     authorize_slo_segment_containers(account, &manifest, creds, headers, true).await?;
 
-    // 2. Delete all segments
+    // 2. Delete all segments. A missing segment is already idempotent, but any
+    // other failure aborts before the manifest or marker is removed so the
+    // segments remain reachable for cleanup.
     for segment in &manifest.segments {
         let (seg_container, seg_object) = parse_segment_path(&segment.path)?;
-        // Ignore errors if segment doesn't exist (idempotent delete)
-        let _ = object::delete_object(account, &seg_container, &seg_object, creds).await;
+        ignore_missing_slo_segment(object::delete_object(account, &seg_container, &seg_object, creds).await)?;
     }
 
     // 3. Delete manifest object
@@ -643,6 +659,20 @@ mod tests {
         assert_eq!(object, "path/to/object");
 
         assert!(parse_segment_path("invalid").is_err());
+    }
+
+    #[test]
+    fn slo_segment_delete_ignores_only_not_found() {
+        assert!(ignore_missing_slo_segment(Ok(())).is_ok());
+        assert!(ignore_missing_slo_segment(Err(SwiftError::NotFound("missing segment".to_string()))).is_ok());
+
+        let internal = ignore_missing_slo_segment(Err(SwiftError::InternalServerError("storage failed".to_string())))
+            .expect_err("storage failures must abort SLO delete");
+        assert!(matches!(internal, SwiftError::InternalServerError(_)));
+
+        let forbidden = ignore_missing_slo_segment(Err(SwiftError::Forbidden("denied".to_string())))
+            .expect_err("authorization failures must abort SLO delete");
+        assert!(matches!(forbidden, SwiftError::Forbidden(_)));
     }
 
     #[test]

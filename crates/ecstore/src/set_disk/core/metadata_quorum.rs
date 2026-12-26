@@ -438,6 +438,34 @@ pub(in crate::set_disk) fn decided_absence_quorum(total_disks: usize, default_pa
     reply_quorum.max(total_disks / 2 + 1)
 }
 
+/// A versioned PUT orders its timestamp after the previous head, including a
+/// delete marker. A strict majority of identical key misses rules out a
+/// readable head on the remaining drives, and must also reach the layout's
+/// read quorum. Only missing files vote. A single returned version or damaged
+/// index, even below quorum, requires normal predecessor resolution.
+pub(in crate::set_disk) fn versioned_put_absence(slots: &[MetadataDiskObservation], default_parity_count: usize) -> bool {
+    let Some(read_quorum) = slots.len().checked_sub(default_parity_count) else {
+        return false;
+    };
+    let required = read_quorum.max(decided_absence_quorum(slots.len(), default_parity_count));
+    let mut missing = 0;
+    for slot in slots {
+        match &slot.result {
+            Some(Err(DiskError::FileNotFound)) => missing += 1,
+            None
+            | Some(Err(
+                DiskError::DiskNotFound
+                | DiskError::Timeout
+                | DiskError::FaultyDisk
+                | DiskError::FaultyRemoteDisk
+                | DiskError::RemoteClientUnavailable(_),
+            )) => {}
+            _ => return false,
+        }
+    }
+    missing >= required
+}
+
 /// Absence replies of one metadata fan-out, tallied per variant as the reducer
 /// votes them.
 ///
@@ -975,6 +1003,68 @@ mod absence_cutoff_tests {
             }
         }
         tally
+    }
+
+    #[test]
+    fn versioned_put_mixed_peer_failure_does_not_discard_four_real_misses() {
+        let mut replies = [Reply::NotFound; 6];
+        replies[4] = Reply::Faulty;
+        replies[5] = Reply::Timeout;
+        assert_eq!(reduced_absence(&replies, 3), Some(DiskError::FileNotFound));
+        let (_, errors) = build(&replies, 3);
+        let mut slots: Vec<_> = errors
+            .into_iter()
+            .enumerate()
+            .map(|(disk_index, error)| MetadataDiskObservation {
+                disk_index,
+                result: error.map(Err),
+            })
+            .collect();
+        // A peer's two drives can transition to Faulty at different times.
+        // Neither its cached health nor a transport error is an absence vote.
+        for error in [DiskError::Timeout, DiskError::RemoteClientUnavailable("offline".into())] {
+            slots[5].result = Some(Err(error));
+            slots[3].result = Some(Err(DiskError::FileNotFound));
+            assert!(versioned_put_absence(&slots, 3));
+            slots[3].result = Some(Err(DiskError::FaultyDisk));
+            assert!(!versioned_put_absence(&slots, 3));
+        }
+    }
+
+    #[test]
+    fn versioned_put_absence_requires_decisive_misses_and_rejects_late_evidence() {
+        let mut slots: Vec<_> = (0..6)
+            .map(|disk_index| MetadataDiskObservation {
+                disk_index,
+                result: (disk_index < 4).then_some(Err(DiskError::FileNotFound)),
+            })
+            .collect();
+        assert!(versioned_put_absence(&slots, 3));
+        slots[4].result = Some(Err(DiskError::Timeout));
+        slots[5].result = Some(Err(DiskError::RemoteClientUnavailable("disconnected".into())));
+        assert!(versioned_put_absence(&slots, 3));
+        assert!(!versioned_put_absence(&slots, 1), "the configured read quorum is five");
+        assert!(!versioned_put_absence(&slots, 0), "zero parity requires every drive");
+        slots[3].result = None;
+        assert!(!versioned_put_absence(&slots, 3), "three misses still permit a readable head");
+        slots[3].result = Some(Err(DiskError::FileNotFound));
+
+        for late in [
+            Reply::Object,
+            Reply::DeleteMarker,
+            Reply::Transitioned,
+            Reply::Corrupt,
+            Reply::VersionNotFound,
+            Reply::VolumeNotFound,
+        ] {
+            let mut replies = [Reply::NotFound; 6];
+            replies[4] = Reply::Timeout;
+            replies[5] = late;
+            let (mut parts, mut errors) = build(&replies, 3);
+            let part = parts.pop().expect("late disk metadata");
+            slots[5].result = Some(errors.pop().expect("late disk error").map_or(Ok(part), Err));
+            assert!(!versioned_put_absence(&slots, 3), "late response: {late:?}");
+        }
     }
 
     #[test]

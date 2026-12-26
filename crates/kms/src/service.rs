@@ -413,6 +413,13 @@ impl ObjectEncryptionService {
             .await
     }
 
+    #[cfg(feature = "vault")]
+    pub(crate) async fn reopen_bucket_key(&self, encrypted_key: &[u8], context: &ObjectEncryptionContext) -> Result<DataKey> {
+        let request = Self::data_key_decrypt_request(encrypted_key, request_encryption_context(context));
+        let plaintext = self.kms_manager.backend().reopen_bucket_key(request).await?;
+        Self::decrypted_data_key(plaintext)
+    }
+
     /// Decrypt a data key written by legacy RustFS versions that reused KMS data
     /// keys across objects with different encryption contexts.
     ///
@@ -426,23 +433,26 @@ impl ObjectEncryptionService {
         encrypted_key: &[u8],
         encryption_context: HashMap<String, String>,
     ) -> Result<DataKey> {
-        let decrypt_request = DecryptRequest {
+        let request = Self::data_key_decrypt_request(encrypted_key, encryption_context);
+        let response = self.kms_manager.decrypt(request).await?;
+        Self::decrypted_data_key(response.plaintext)
+    }
+
+    fn data_key_decrypt_request(encrypted_key: &[u8], encryption_context: HashMap<String, String>) -> DecryptRequest {
+        DecryptRequest {
             ciphertext: encrypted_key.to_vec(),
             encryption_context,
             grant_tokens: Vec::new(),
-        };
+        }
+    }
 
-        let decrypt_response = self.kms_manager.decrypt(decrypt_request).await?;
-
-        let data_key = DataKey {
-            plaintext_key: decrypt_response
-                .plaintext
+    fn decrypted_data_key(plaintext: Vec<u8>) -> Result<DataKey> {
+        Ok(DataKey {
+            plaintext_key: plaintext
                 .try_into()
                 .map_err(|_| KmsError::internal_error("Invalid key length"))?,
             nonce: [0u8; 12], // This will be replaced by stored nonce during GET
-        };
-
-        Ok(data_key)
+        })
     }
 
     /// Encrypt object data using server-side encryption

@@ -349,6 +349,7 @@ mod execute;
 use execute::*;
 #[path = "vector_bucket_retirement/evidence.rs"]
 mod evidence;
+pub use evidence::is_vector_bucket_delete_draining_conflict;
 #[cfg(test)]
 #[path = "vector_bucket_retirement/execute_tests.rs"]
 mod execute_tests;

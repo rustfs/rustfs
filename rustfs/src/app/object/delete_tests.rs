@@ -3344,3 +3344,180 @@ async fn durable_quota_reclaims_overwrites_and_deleted_bytes() {
         }
     ));
 }
+
+#[test]
+#[serial_test::serial]
+fn delete_objects_enforces_size_and_last_modified_time_preconditions() {
+    crate::app::gating_test_env::run_large_stack_test("delete-objects-size-mtime", || async {
+        let (store, bucket) = crate::app::gating_test_env::durable_quota_test_bucket("delete-size-mtime", 16_384).await;
+        let payload = b"conditional-delete-size-and-mtime";
+        let mut reader = PutObjReader::from_vec(payload.to_vec());
+        let info = store
+            .put_object(&bucket, "target", &mut reader, &ObjectOptions::default())
+            .await
+            .expect("put target object");
+        let mod_secs = info.mod_time.expect("mod_time").unix_timestamp();
+
+        let policy_json = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:DeleteObject"],"Resource":["arn:aws:s3:::{bucket}/*"]}},{{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::{bucket}/target"]}},{{"Effect":"Deny","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::{bucket}/denied"]}}]}}"#
+        );
+        let mut denied_reader = PutObjReader::from_vec(payload.to_vec());
+        store
+            .put_object(&bucket, "denied", &mut denied_reader, &ObjectOptions::default())
+            .await
+            .expect("put denied object");
+        let mut metadata = (*crate::storage::get_bucket_metadata(&bucket).await.expect("bucket metadata")).clone();
+        metadata.policy_config = Some(serde_json::from_str(&policy_json).expect("parse policy"));
+        metadata.policy_config_json = policy_json.into_bytes();
+        crate::storage::storage_api::set_bucket_metadata(bucket.clone(), metadata)
+            .await
+            .expect("set bucket policy");
+
+        let usecase = DefaultObjectUsecase::from_global();
+
+        // Negative <Size>, version_id + conditional field, and missing s3:GetObject auth must be rejected.
+        let mut req = method_only_delete_envelope(Method::POST);
+        req.install_req_info(crate::storage::req_info::ReqInfo::default());
+        let resp = usecase
+            .execute_delete_objects(
+                req,
+                DeleteBatchInput {
+                    bucket: bucket.clone(),
+                    objects: vec![
+                        DeleteBatchEntry {
+                            key: "target".to_string(),
+                            size: Some(-1),
+                            ..Default::default()
+                        },
+                        DeleteBatchEntry {
+                            key: "target".to_string(),
+                            version_id: Some("null".to_string()),
+                            size: Some(payload.len() as i64),
+                            ..Default::default()
+                        },
+                        DeleteBatchEntry {
+                            key: "denied".to_string(),
+                            size: Some(payload.len() as i64),
+                            ..Default::default()
+                        },
+                        DeleteBatchEntry {
+                            key: "denied".to_string(),
+                            last_modified_time: Some((mod_secs, 0)),
+                            ..Default::default()
+                        },
+                    ],
+                    quiet: Some(false),
+                },
+            )
+            .await
+            .expect("batch delete should return per-entry errors");
+        let errors = resp.errors.unwrap_or_default();
+        assert_eq!(
+            errors
+                .iter()
+                .map(|e| (e.key.as_deref(), e.code.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("target"), Some("InvalidArgument")),
+                (Some("target"), Some("InvalidRequest")),
+                (Some("denied"), Some("AccessDenied")),
+                (Some("denied"), Some("AccessDenied")),
+            ]
+        );
+        store
+            .get_object_info(&bucket, "denied", &ObjectOptions::default())
+            .await
+            .expect("denied object must be preserved when s3:GetObject is denied");
+
+        // Mismatched <Size> must return PreconditionFailed and preserve the object.
+        let mut req = method_only_delete_envelope(Method::POST);
+        req.install_req_info(crate::storage::req_info::ReqInfo::default());
+        let resp = usecase
+            .execute_delete_objects(
+                req,
+                DeleteBatchInput {
+                    bucket: bucket.clone(),
+                    objects: vec![DeleteBatchEntry {
+                        key: "target".to_string(),
+                        size: Some(payload.len() as i64 + 1),
+                        ..Default::default()
+                    }],
+                    quiet: Some(false),
+                },
+            )
+            .await
+            .expect("batch delete should return per-entry error");
+        let errors = resp.errors.unwrap_or_default();
+        assert_eq!(
+            errors
+                .iter()
+                .map(|e| (e.key.as_deref(), e.code.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![(Some("target"), Some("PreconditionFailed"))],
+            "mismatched <Size> must fail with PreconditionFailed"
+        );
+        store
+            .get_object_info(&bucket, "target", &ObjectOptions::default())
+            .await
+            .expect("object must be preserved when <Size> mismatches");
+
+        // Mismatched <LastModifiedTime> must return PreconditionFailed and preserve the object.
+        let mut req = method_only_delete_envelope(Method::POST);
+        req.install_req_info(crate::storage::req_info::ReqInfo::default());
+        let resp = usecase
+            .execute_delete_objects(
+                req,
+                DeleteBatchInput {
+                    bucket: bucket.clone(),
+                    objects: vec![DeleteBatchEntry {
+                        key: "target".to_string(),
+                        last_modified_time: Some((mod_secs - 60, 0)),
+                        ..Default::default()
+                    }],
+                    quiet: Some(false),
+                },
+            )
+            .await
+            .expect("batch delete should return per-entry error");
+        let errors = resp.errors.unwrap_or_default();
+        assert_eq!(
+            errors
+                .iter()
+                .map(|e| (e.key.as_deref(), e.code.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![(Some("target"), Some("PreconditionFailed"))],
+            "mismatched <LastModifiedTime> must fail with PreconditionFailed"
+        );
+        store
+            .get_object_info(&bucket, "target", &ObjectOptions::default())
+            .await
+            .expect("object must be preserved when <LastModifiedTime> mismatches");
+
+        // Matching <Size> and <LastModifiedTime> (second precision) must delete the object.
+        let mut req = method_only_delete_envelope(Method::POST);
+        req.install_req_info(crate::storage::req_info::ReqInfo::default());
+        let resp = usecase
+            .execute_delete_objects(
+                req,
+                DeleteBatchInput {
+                    bucket: bucket.clone(),
+                    objects: vec![DeleteBatchEntry {
+                        key: "target".to_string(),
+                        last_modified_time: Some((mod_secs, 0)),
+                        size: Some(payload.len() as i64),
+                        ..Default::default()
+                    }],
+                    quiet: Some(false),
+                },
+            )
+            .await
+            .expect("matching <Size> + <LastModifiedTime> should delete");
+        assert!(resp.errors.unwrap_or_default().is_empty());
+        assert_eq!(resp.deleted.unwrap_or_default().len(), 1);
+        let missing = store
+            .get_object_info(&bucket, "target", &ObjectOptions::default())
+            .await
+            .expect_err("object must be deleted when <Size> and <LastModifiedTime> match");
+        assert!(is_err_object_not_found(&missing));
+    });
+}

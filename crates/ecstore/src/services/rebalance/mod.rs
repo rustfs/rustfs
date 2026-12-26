@@ -45,6 +45,7 @@ pub(crate) use control::{REBALANCE_REFRESH_ACTIVATION_GATE, REBALANCE_REFRESH_MO
 mod entry;
 mod meta;
 mod migration;
+mod planning;
 mod runtime;
 mod types;
 mod worker;

@@ -363,8 +363,59 @@ impl VectorTextBuildRequests {
     pub fn submit_deleted_index(&self, entry: &VectorCatalogEntry) {
         let head = entry.head();
         if let Ok(resource) = VectorMaintenanceResourceV1::try_new(head.resource_identity(), head.namespace(), head.name()) {
-            self.enqueue_resource_advance(resource, VectorMaintenanceResourceGcStage::History);
+            self.submit_deleted_resource(resource);
         }
+    }
+
+    /// Submit a logically deleted Vector index resource instance (for example when
+    /// an index is deleted on a live bucket). Avoids downgrading an already-queued
+    /// or in-flight continuation stage (such as `HistoryPrepared -> OrphanGc`) back
+    /// to `History`.
+    pub fn submit_deleted_resource(&self, resource: VectorMaintenanceResourceV1) {
+        let Some(queue) = self.queue.lock().upgrade() else {
+            return;
+        };
+        let target = VectorMaintenanceQueuedTarget::new(
+            resource,
+            VectorMaintenanceQueuedAction::AdvanceResource(VectorMaintenanceResourceGcStage::History),
+        );
+        match queue.push_if_idle(target) {
+            Ok(true) => self.ready.notify_one(),
+            Ok(false) => {}
+            Err(_) => {
+                self.mark_overflow();
+                self.ready.notify_one();
+            }
+        }
+    }
+
+    /// Submit a logically deleted Vector index resource instance inside a committed
+    /// retiring Vector bucket. If an earlier pre-unbind pass already advanced past
+    /// `History` under the 15-minute live-bucket safety window, reset queued or
+    /// in-flight continuation back to `History` so the 0-second retiring cutoff runs.
+    pub fn submit_deleted_resource_for_retiring_bucket(&self, resource: VectorMaintenanceResourceV1) {
+        let Some(queue) = self.queue.lock().upgrade() else {
+            return;
+        };
+        let target = VectorMaintenanceQueuedTarget::new(
+            resource,
+            VectorMaintenanceQueuedAction::AdvanceResource(VectorMaintenanceResourceGcStage::History),
+        );
+        match queue.push_for_retiring_bucket(target) {
+            Ok(true) => self.ready.notify_one(),
+            Ok(false) => {}
+            Err(_) => {
+                self.mark_overflow();
+                self.ready.notify_one();
+            }
+        }
+    }
+
+    fn take_retiring_history_reset(&self, resource: &VectorMaintenanceResourceV1) -> bool {
+        let Some(queue) = self.queue.lock().upgrade() else {
+            return false;
+        };
+        queue.take_retiring_history_reset(resource)
     }
 
     fn enqueue(&self, resource: VectorMaintenanceResourceV1, checkpoint: (Uuid, u64)) {
@@ -423,6 +474,18 @@ impl SharedVectorMaintenanceQueue {
         self.slots.lock().push(target)
     }
 
+    fn push_if_idle(&self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        self.slots.lock().push_if_idle(target)
+    }
+
+    fn push_for_retiring_bucket(&self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        self.slots.lock().push_for_retiring_bucket(target)
+    }
+
+    fn take_retiring_history_reset(&self, resource: &VectorMaintenanceResourceV1) -> bool {
+        self.slots.lock().take_retiring_history_reset(resource)
+    }
+
     fn len(&self) -> usize {
         self.slots.lock().len()
     }
@@ -442,18 +505,17 @@ impl SharedVectorMaintenanceQueue {
         lane: VectorMaintenanceLane,
         unavailable: &mut Vec<VectorMaintenanceResourceV1>,
     ) -> TableCatalogStoreResult<Option<(VectorMaintenanceQueueSlot, VectorMaintenanceTaskPermit)>> {
-        // Keep the slot reserved until admission succeeds. Producers must not fill
-        // a slot that the scheduler is about to restore.
+        // Keep equal-priority work in order while a resource is busy. Moving
+        // HistoryGc to the tail can let OrphanGc run before it.
         let mut queue = self.slots.lock();
-        let Some(slot) = queue.pop_ready_excluding(lane, OffsetDateTime::now_utc(), unavailable) else {
+        let Some((index, slot)) = queue.ready_slot(lane, OffsetDateTime::now_utc(), unavailable) else {
             return Ok(None);
         };
         let resource = slot.target.resource.identity()?;
         match queue.budgets.try_admit(&resource, lane) {
-            Ok(permit) => Ok(Some((slot, permit))),
+            Ok(permit) => Ok(Some((queue.remove_ready(lane, index), permit))),
             Err(_) => {
                 unavailable.push(slot.target.resource.clone());
-                queue.restore(slot);
                 Ok(None)
             }
         }
@@ -463,6 +525,7 @@ impl SharedVectorMaintenanceQueue {
 struct VectorMaintenanceQueue {
     compute: Vec<VectorMaintenanceQueueSlot>,
     control: Vec<VectorMaintenanceQueueSlot>,
+    retiring_history_resets: Vec<CatalogResourceIdentity>,
     compute_bytes: usize,
     control_bytes: usize,
     base_bytes: usize,
@@ -502,6 +565,7 @@ impl VectorMaintenanceQueue {
         Ok(Self {
             compute: Vec::with_capacity(lane_capacity),
             control: Vec::with_capacity(lane_capacity),
+            retiring_history_resets: Vec::new(),
             compute_bytes: base_bytes,
             control_bytes: base_bytes,
             base_bytes,
@@ -523,6 +587,70 @@ impl VectorMaintenanceQueue {
 
     fn len(&self) -> usize {
         self.compute.len() + self.control.len()
+    }
+
+    fn push_if_idle(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        if self
+            .compute
+            .iter()
+            .chain(&self.control)
+            .any(|slot| slot.target.resource == target.resource)
+        {
+            return Ok(false);
+        }
+        if let Ok(identity) = target.resource.identity()
+            && self.budgets.is_resource_active(&identity)
+        {
+            return Ok(false);
+        }
+        self.push(target)
+    }
+
+    fn push_for_retiring_bucket(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
+        if let Some(slot) = self.control.iter_mut().find(|slot| {
+            slot.target.resource == target.resource
+                && matches!(slot.target.action, VectorMaintenanceQueuedAction::AdvanceResource(_))
+        }) {
+            slot.target.action = VectorMaintenanceQueuedAction::AdvanceResource(VectorMaintenanceResourceGcStage::History);
+            if let Ok(identity) = target.resource.identity() {
+                self.retiring_history_resets.retain(|item| item != &identity);
+            }
+            return Ok(false);
+        }
+        if self
+            .compute
+            .iter()
+            .chain(&self.control)
+            .any(|slot| slot.target.resource == target.resource)
+        {
+            if let Ok(identity) = target.resource.identity()
+                && !self.retiring_history_resets.contains(&identity)
+            {
+                self.retiring_history_resets.push(identity);
+            }
+            return Ok(false);
+        }
+        if let Ok(identity) = target.resource.identity()
+            && self.budgets.is_resource_active(&identity)
+        {
+            if !self.retiring_history_resets.contains(&identity) {
+                self.retiring_history_resets.push(identity);
+            }
+            return Ok(false);
+        }
+        if let Ok(identity) = target.resource.identity() {
+            self.retiring_history_resets.retain(|item| item != &identity);
+        }
+        self.push(target)
+    }
+
+    fn take_retiring_history_reset(&mut self, resource: &VectorMaintenanceResourceV1) -> bool {
+        let Ok(identity) = resource.identity() else {
+            return false;
+        };
+        let before = self.retiring_history_resets.len();
+        self.retiring_history_resets.retain(|item| item != &identity);
+        self.retiring_history_resets.len() != before
     }
 
     fn push(&mut self, target: VectorMaintenanceQueuedTarget) -> Result<bool, VectorMaintenanceBudgetError> {
@@ -635,20 +763,21 @@ impl VectorMaintenanceQueue {
 
     #[cfg(test)]
     fn pop_ready(&mut self, lane: VectorMaintenanceLane, now: OffsetDateTime) -> Option<VectorMaintenanceQueueSlot> {
-        self.pop_ready_excluding(lane, now, &[])
+        let (index, _) = self.ready_slot(lane, now, &[])?;
+        Some(self.remove_ready(lane, index))
     }
 
-    fn pop_ready_excluding(
-        &mut self,
+    fn ready_slot(
+        &self,
         lane: VectorMaintenanceLane,
         now: OffsetDateTime,
         unavailable: &[VectorMaintenanceResourceV1],
-    ) -> Option<VectorMaintenanceQueueSlot> {
-        let (items, used) = match lane {
-            VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
-            VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
+    ) -> Option<(usize, &VectorMaintenanceQueueSlot)> {
+        let items = match lane {
+            VectorMaintenanceLane::Compute => &self.compute,
+            VectorMaintenanceLane::Control => &self.control,
         };
-        let index = items
+        items
             .iter()
             .enumerate()
             .filter(|(_, slot)| slot.target.ready(now) && !unavailable.contains(&slot.target.resource))
@@ -656,7 +785,13 @@ impl VectorMaintenanceQueue {
                 VectorMaintenanceLane::Compute => u8::from(slot.target.kind() != Some(self.next_compute)),
                 VectorMaintenanceLane::Control => slot.target.priority(),
             })
-            .map(|(index, _)| index)?;
+    }
+
+    fn remove_ready(&mut self, lane: VectorMaintenanceLane, index: usize) -> VectorMaintenanceQueueSlot {
+        let (items, used) = match lane {
+            VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
+            VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
+        };
         let slot = items.remove(index);
         *used -= slot.bytes;
         if lane == VectorMaintenanceLane::Compute {
@@ -667,18 +802,7 @@ impl VectorMaintenanceQueue {
             };
         }
         self.publish_lane_backlog(lane);
-        Some(slot)
-    }
-
-    fn restore(&mut self, slot: VectorMaintenanceQueueSlot) {
-        let target_lane = slot.target.lane();
-        let (lane, used) = match target_lane {
-            VectorMaintenanceLane::Compute => (&mut self.compute, &mut self.compute_bytes),
-            VectorMaintenanceLane::Control => (&mut self.control, &mut self.control_bytes),
-        };
-        *used += slot.bytes;
-        lane.push(slot);
-        self.publish_lane_backlog(target_lane);
+        slot
     }
 
     fn earliest_due(&self, include_overdue: bool) -> Option<OffsetDateTime> {
@@ -1241,8 +1365,13 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 let task_observation = observation.clone();
                 let shutdown = cancellation.clone();
                 let admission_deadline = control.admission_deadline;
+                let task_requests = self.config.text_build_requests.clone();
                 let execution = async move {
                     let VectorMaintenanceQueueSlot { target, _memory, .. } = slot;
+                    let post_permit_executor = context.executor.clone();
+                    let post_permit_resource = target.resource.clone();
+                    let mut deferred_job_finished: Option<(VectorMaintenanceKind, VectorMaintenanceJobState)> = None;
+                    let mut deferred_resource_terminal = false;
                     let mut allow_resource_continuation = true;
                     let result = async {
                         if let VectorMaintenanceQueuedAction::AdvanceResource(stage) = target.action {
@@ -1257,6 +1386,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             let Some((next_target, next_stage)) =
                                 context.source.next_resource_target(&target.resource, stage, &budget).await?
                             else {
+                                deferred_resource_terminal = true;
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
                             };
                             let Some(queued) = prepare_vector_maintenance_target(
@@ -1270,6 +1400,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             )
                             .await?
                             else {
+                                deferred_resource_terminal = true;
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
                             };
                             return Ok(VectorMaintenanceWorkerResult::NextTarget {
@@ -1333,17 +1464,22 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                                     control,
                                 )
                                 .await?;
-                                allow_resource_continuation = store
+                                let inspected = store
                                     .read_vector_maintenance_job(&resource_identity, job_id)
                                     .await
                                     .ok()
-                                    .flatten()
-                                    .is_some_and(|snapshot| {
-                                        matches!(
-                                            snapshot.job().state(),
-                                            VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::RetryScheduled
-                                        )
-                                    });
+                                    .flatten();
+                                if let Some(snapshot) = &inspected
+                                    && *snapshot.job().state() == VectorMaintenanceJobState::Succeeded
+                                {
+                                    deferred_job_finished = Some((*snapshot.job().kind(), VectorMaintenanceJobState::Succeeded));
+                                }
+                                allow_resource_continuation = inspected.is_some_and(|snapshot| {
+                                    matches!(
+                                        snapshot.job().state(),
+                                        VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::RetryScheduled
+                                    )
+                                });
                                 Ok(result)
                             }
                             VectorMaintenanceQueuedAction::PrepareRecovery { kind, expected_source } => {
@@ -1373,7 +1509,17 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                                 .await
                             }
                             VectorMaintenanceQueuedAction::Job { job_id, .. } => {
-                                execute_vector_maintenance_job(store, target.resource, job_id, worker, context, control).await
+                                let (res, finished) = super::worker::execute_vector_maintenance_job_deferred_hook(
+                                    store,
+                                    target.resource,
+                                    job_id,
+                                    worker,
+                                    context,
+                                    control,
+                                )
+                                .await;
+                                deferred_job_finished = finished;
+                                res
                             }
                             VectorMaintenanceQueuedAction::Preparation { kind, expected } => {
                                 execute_vector_maintenance_preparation(store, target.resource, kind, expected, context, control)
@@ -1390,23 +1536,40 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     );
                     let resource_changed = matches!(
                         &result,
-                        Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged))
+                        Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)
+                            | VectorMaintenanceWorkerResult::Replay(VectorMaintenanceJobState::Succeeded))
                     );
+                    let reset_to_history = task_requests
+                        .as_ref()
+                        .is_some_and(|requests| requests.take_retiring_history_reset(&post_permit_resource));
+                    if reset_to_history {
+                        if let Some(requests) = &task_requests {
+                            requests.enqueue_resource_advance(
+                                post_permit_resource.clone(),
+                                VectorMaintenanceResourceGcStage::History,
+                            );
+                        }
+                    } else if (completed || resource_changed)
+                        && allow_resource_continuation
+                        && let Some((requests, resource, stage)) = resource_continuation
+                    {
+                        requests.enqueue_resource_advance(resource, stage);
+                    }
                     if completed {
-                        permit.complete();
                         if let Some((requests, resource, progress)) = continuation
                             && let Some(&checkpoint) = progress.get()
                         {
                             requests.enqueue(resource, checkpoint);
                         }
+                        permit.complete();
                     } else {
                         drop(permit);
                     }
-                    if (completed || resource_changed)
-                        && allow_resource_continuation
-                        && let Some((requests, resource, stage)) = resource_continuation
-                    {
-                        requests.enqueue_resource_advance(resource, stage);
+                    if let Some((kind, state)) = deferred_job_finished {
+                        post_permit_executor.on_job_finished(&post_permit_resource, kind, state);
+                    }
+                    if deferred_resource_terminal && !reset_to_history {
+                        post_permit_executor.on_resource_terminal(&post_permit_resource);
                     }
                     // The descriptor allocation also remains owned while dispatch uses its strings.
                     drop(_memory);
@@ -1719,7 +1882,30 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
         {
             return Ok(None);
         }
-        let not_before = if let Some(value) = snapshot.job().next_retry_at() {
+        let require_exact_base_head = !matches!(
+            snapshot.job().kind(),
+            VectorMaintenanceKind::DeleteRecovery | VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc
+        );
+        let superseded_retry = *snapshot.job().state() == VectorMaintenanceJobState::RetryScheduled
+            && require_exact_base_head
+            && if let Some(expected) = snapshot.job().input().base_head() {
+                if !budget.try_start_call() {
+                    return Ok(None);
+                }
+                let namespace =
+                    Namespace::parse(resource.namespace()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
+                let name =
+                    CatalogName::parse(resource.name().clone()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
+                let observed = store
+                    .read_vector_maintenance_resource(&resource.identity()?, &namespace, &name)
+                    .await?;
+                observed.head() != Some(expected)
+            } else {
+                false
+            };
+        let not_before = if superseded_retry {
+            None
+        } else if let Some(value) = snapshot.job().next_retry_at() {
             Some(
                 OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
                     .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance retry time".into()))?,
@@ -3369,6 +3555,97 @@ mod vector_queue_tests {
     }
 
     #[test]
+    fn busy_preferred_compute_preserves_rotation_and_lane_bytes() {
+        let config = VectorMaintenanceRuntimeConfig::default();
+        let budgets = VectorMaintenanceBudgets::new(&config, None).expect("budgets");
+        let queue = SharedVectorMaintenanceQueue {
+            slots: parking_lot::Mutex::new(VectorMaintenanceQueue::new(&config, budgets.clone()).expect("queue")),
+        };
+        let preferred = job(1, VectorMaintenanceKind::AnnBuild);
+        let identity = preferred.resource.identity().expect("identity");
+        let busy = budgets
+            .try_admit(&identity, VectorMaintenanceLane::Control)
+            .expect("hold resource");
+        // Put compaction first so the preferred kind must win over insertion order.
+        assert!(
+            queue
+                .push(job(2, VectorMaintenanceKind::Compaction))
+                .expect("enqueue compaction")
+        );
+        assert!(queue.push(preferred).expect("enqueue ANN build"));
+        let bytes = queue.slots.lock().compute_bytes;
+        let lane = VectorMaintenanceLane::Compute;
+        let mut unavailable = Vec::new();
+        assert!(queue.try_admit(lane, &mut unavailable).expect("busy").is_none());
+        {
+            let slots = queue.slots.lock();
+            assert_eq!(slots.next_compute, VectorMaintenanceKind::AnnBuild);
+            assert_eq!(slots.compute_bytes, bytes);
+            assert_eq!(slots.compute.len(), 2);
+        }
+
+        let (other, permit) = queue
+            .try_admit(lane, &mut unavailable)
+            .expect("admission")
+            .expect("ready compaction");
+        assert_eq!(other.target.kind(), Some(VectorMaintenanceKind::Compaction));
+        {
+            let slots = queue.slots.lock();
+            assert_eq!(slots.next_compute, VectorMaintenanceKind::TextBuild);
+            assert_eq!(slots.compute_bytes, bytes - other.bytes);
+        }
+        drop(permit);
+        drop(busy);
+        let (build, _permit) = queue
+            .try_admit(lane, &mut Vec::new())
+            .expect("admission")
+            .expect("unblocked build");
+        assert_eq!(build.target.kind(), Some(VectorMaintenanceKind::AnnBuild));
+        let slots = queue.slots.lock();
+        assert_eq!(slots.compute_bytes, slots.base_bytes);
+    }
+
+    #[test]
+    fn busy_resource_preserves_history_before_orphan_gc() {
+        let config = VectorMaintenanceRuntimeConfig::default();
+        let budgets = VectorMaintenanceBudgets::new(&config, None).expect("budgets");
+        let queue = SharedVectorMaintenanceQueue {
+            slots: parking_lot::Mutex::new(VectorMaintenanceQueue::new(&config, budgets.clone()).expect("queue")),
+        };
+        let lane = VectorMaintenanceLane::Control;
+        let history = job(1, VectorMaintenanceKind::HistoryGc);
+        let identity = history.resource.identity().expect("identity");
+        let mut orphan = job(2, VectorMaintenanceKind::OrphanGc);
+        orphan.resource = history.resource.clone();
+        let busy = budgets
+            .try_admit(&identity, VectorMaintenanceLane::Compute)
+            .expect("hold resource");
+        for target in [history, orphan, job(3, VectorMaintenanceKind::HistoryGc)] {
+            assert!(queue.push(target).expect("enqueue"));
+        }
+
+        let mut unavailable = Vec::new();
+        assert!(queue.try_admit(lane, &mut unavailable).expect("busy").is_none());
+        assert_eq!(queue.len(), 3);
+        let (other, permit) = queue
+            .try_admit(lane, &mut unavailable)
+            .expect("admission")
+            .expect("independent work");
+        assert_eq!(other.target.resource, resource(uuid::Uuid::from_u128(3)));
+        drop(permit);
+        drop(busy);
+
+        for kind in [VectorMaintenanceKind::HistoryGc, VectorMaintenanceKind::OrphanGc] {
+            let (slot, _permit) = queue
+                .try_admit(lane, &mut Vec::new())
+                .expect("admission")
+                .expect("queued work");
+            assert_eq!(slot.target.kind(), Some(kind));
+        }
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
     fn vector_queue_enforces_count_and_deduplicates_complete_identity() {
         let config = VectorMaintenanceRuntimeConfig {
             queue_capacity: NonZeroUsize::new(4).unwrap(),
@@ -4216,6 +4493,348 @@ mod vector_queue_tests {
                 VectorMaintenanceTaskOutcome::RetryScheduled,
                 "TextBuild at attempt == max_attempts must record RetryScheduled due to text_retry_generation rotation"
             );
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn claim_finalized_superseded_retry_scheduled_job_records_no_work_succeeded_diagnostic() {
+        use crate::tests::prepared_commit::{native_vector_index_fixture, run_native_vector_delete_test};
+        use crate::vector_observability::VectorDiagnostics;
+
+        struct HookObserver {
+            finished: parking_lot::Mutex<Vec<(VectorMaintenanceKind, VectorMaintenanceJobState)>>,
+        }
+        #[async_trait::async_trait]
+        impl<B: TableCatalogObjectBackend> VectorMaintenanceExecutor<B> for HookObserver {
+            async fn recover_native(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenanceWork,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Ok(())
+            }
+            async fn execute(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenanceWork,
+                _: VectorMaintenanceControl,
+            ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
+                panic!("superseded RetryScheduled job must finalize on claim without entering execute()");
+            }
+            async fn prepare(
+                &self,
+                _: Arc<ObjectTableCatalogStore<B>>,
+                _: VectorMaintenancePreparationAction,
+                _: VectorMaintenanceControl,
+            ) -> Result<(), VectorMaintenanceExecutionError> {
+                Ok(())
+            }
+            fn on_job_finished(
+                &self,
+                _: &VectorMaintenanceResourceV1,
+                kind: VectorMaintenanceKind,
+                state: VectorMaintenanceJobState,
+            ) {
+                self.finished.lock().push((kind, state));
+            }
+        }
+
+        struct AllowAllSource;
+        #[async_trait::async_trait]
+        impl VectorMaintenanceSource for AllowAllSource {
+            async fn check_admission(&self, _: &VectorMaintenanceExecutionIdentityV1) -> TableCatalogStoreResult<()> {
+                Ok(())
+            }
+            async fn authorize_preparation(
+                &self,
+                _: &VectorMaintenanceExecutionIdentityV1,
+                _: &VectorMaintenanceResourceV1,
+            ) -> TableCatalogStoreResult<()> {
+                Ok(())
+            }
+            async fn next_targets(
+                &self,
+                _: Option<&VectorMaintenanceDiscoveryCursor>,
+                _: NonZeroUsize,
+                _: &VectorMaintenanceDiscoveryBudget,
+            ) -> TableCatalogStoreResult<VectorMaintenanceTargetPage> {
+                Ok(VectorMaintenanceTargetPage {
+                    targets: vec![],
+                    failures: vec![],
+                    next_cursor: None,
+                })
+            }
+        }
+
+        run_native_vector_delete_test("vector-claim-finalized-diagnostic", || async {
+            let (store, entry, _fixture) = native_vector_index_fixture().await;
+            let entry = VectorCatalogEntry::from_entry(entry).unwrap();
+            let res_id = entry.head().resource_identity().clone();
+            let entry = store
+                .enroll_vector_maintenance(
+                    &entry,
+                    crate::vector_maintenance_enroll_commit_id(&res_id, &VectorMaintenanceHeadV1::from_entry(&entry).unwrap())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let base_head = VectorMaintenanceHeadV1::from_entry(&entry).unwrap();
+            let resource = VectorMaintenanceResourceV1::try_new(&res_id, entry.head().namespace(), entry.head().name()).unwrap();
+            let policy = crate::VectorMaintenancePolicyV1::try_new(120, 30, 3, 300, 300).unwrap();
+
+            let ann_spec = VectorMaintenanceJobSpec::from_semantic(
+                VectorMaintenanceSemanticSpec::try_new(
+                    resource.clone(),
+                    VectorMaintenanceKind::AnnBuild,
+                    VectorMaintenanceOrigin::Periodic,
+                    VectorMaintenanceInputV1::try_new(Some(base_head.clone()), None, None).unwrap(),
+                    execution_identity(),
+                    None,
+                    policy.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let ann_job_id = ann_spec.job_id();
+            let created = store.create_vector_maintenance_job(ann_spec).await.unwrap();
+            let observed = store
+                .read_vector_maintenance_resource(&res_id, entry.head().namespace(), entry.head().name())
+                .await
+                .unwrap();
+            let worker = VectorMaintenanceWorker::try_new("claim-worker".into(), Uuid::new_v4(), execution_identity()).unwrap();
+            let VectorMaintenanceClaimOutcome::Acquired(ann_work) = store
+                .claim_vector_maintenance_job(
+                    &res_id,
+                    ann_job_id,
+                    crate::VectorMaintenanceClaimCondition::from_snapshot(&created, observed),
+                    worker.clone(),
+                    Uuid::new_v4(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected initial claim acquisition");
+            };
+            let ann_guard = store.begin_vector_maintenance_dispatch(ann_work.lease()).await.unwrap();
+            let unresolved = store
+                .finish_vector_maintenance_job(
+                    &ann_guard,
+                    *ann_work.snapshot().job().revision(),
+                    VectorMaintenanceExecutionOutcome::Unknown {
+                        reason: VectorMaintenanceFailureCode::Conflict,
+                    },
+                )
+                .await
+                .unwrap();
+            drop(ann_guard);
+
+            let orig_src = store
+                .copy_vector_maintenance_source(&res_id, unresolved.observed_object())
+                .await
+                .unwrap();
+            let rec_spec = VectorMaintenanceJobSpec::from_semantic(
+                VectorMaintenanceSemanticSpec::try_new(
+                    resource.clone(),
+                    VectorMaintenanceKind::CommitRecovery,
+                    VectorMaintenanceOrigin::Recovery,
+                    VectorMaintenanceInputV1::try_new(
+                        None,
+                        Some(
+                            crate::VectorMaintenanceSourceV1::try_new(
+                                crate::VectorMaintenanceSourceKind::MaintenanceJob,
+                                (&orig_src).into(),
+                            )
+                            .unwrap(),
+                        ),
+                        None,
+                    )
+                    .unwrap(),
+                    execution_identity(),
+                    None,
+                    policy,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let rec_id = rec_spec.job_id();
+            let rec_created = store.create_vector_maintenance_job(rec_spec).await.unwrap();
+            let rec_obs = store
+                .read_vector_maintenance_resource(&res_id, entry.head().namespace(), entry.head().name())
+                .await
+                .unwrap();
+            let VectorMaintenanceClaimOutcome::Acquired(rec_work) = store
+                .claim_vector_maintenance_job(
+                    &res_id,
+                    rec_id,
+                    crate::VectorMaintenanceClaimCondition::from_snapshot(&rec_created, rec_obs),
+                    worker.clone(),
+                    Uuid::new_v4(),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected CommitRecovery claim acquisition");
+            };
+            let rec_guard = store.begin_vector_maintenance_dispatch(rec_work.lease()).await.unwrap();
+            let stage_id = crate::vector_maintenance_stage_commit_id(ann_job_id, 1, "ann-build").unwrap();
+            let not_prepared = crate::VectorMaintenanceStageResultV1::try_new(
+                "ann-build".into(),
+                stage_id.clone(),
+                Some(base_head),
+                None,
+                crate::VectorMaintenanceStageOutcome::NotPrepared,
+                None,
+            )
+            .unwrap();
+            let completion =
+                crate::VectorMaintenanceOwnedCompletion::try_from_completed_operations(ann_work.lease(), Vec::new(), Vec::new())
+                    .unwrap();
+            let evidence = crate::PreparedVectorMaintenanceRecovery::try_from_verified_parts(
+                orig_src,
+                rec_work.lease().clone(),
+                vec![not_prepared],
+                completion,
+            )
+            .unwrap()
+            .with_absent_candidates(vec![
+                crate::VectorMaintenanceAbsentStageCandidate::try_new(
+                    "ann-build".into(),
+                    crate::CatalogObjectKey::try_new(format!(
+                        "{}_versions/{}/2.manifest",
+                        res_id.dataset_prefix(),
+                        stage_id.as_str()
+                    ))
+                    .unwrap(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+            let retry_scheduled = store
+                .recover_vector_maintenance_job(&rec_guard, &unresolved, evidence)
+                .await
+                .unwrap();
+            assert_eq!(*retry_scheduled.job().state(), VectorMaintenanceJobState::RetryScheduled);
+            let completed_ref = store
+                .read_vector_maintenance_completed_original_with_guard(&rec_guard)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .finish_vector_maintenance_job(
+                    &rec_guard,
+                    *rec_work.snapshot().job().revision(),
+                    VectorMaintenanceExecutionOutcome::Completed {
+                        result: Box::new(
+                            crate::VectorMaintenanceResultV1::try_for_work(
+                                &rec_work,
+                                crate::VectorMaintenanceResultEffect::Recovered,
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                vec![(&completed_ref).into()],
+                                None,
+                            )
+                            .unwrap(),
+                        ),
+                    },
+                )
+                .await
+                .unwrap();
+            drop(rec_guard);
+
+            // Delete the index so `base_head` is superseded before `next_retry_at` (300s).
+            let (del_guard, cur_entry) = store
+                .begin_vector_operation(res_id.vector_bucket().unwrap(), entry.head().namespace(), entry.head().name())
+                .await
+                .unwrap();
+            store
+                .delete_vector_index_with_guard(
+                    &del_guard,
+                    &cur_entry,
+                    crate::CatalogCommitId::try_new(Uuid::new_v4().to_string()).unwrap(),
+                )
+                .await
+                .unwrap();
+            drop(del_guard);
+
+            let diagnostics = Arc::new(VectorDiagnostics::default());
+            let config = VectorMaintenanceRuntimeConfig {
+                diagnostics: Some(diagnostics.clone()),
+                ..enabled_config()
+            };
+            let budgets = VectorMaintenanceBudgets::new(&config, None).unwrap();
+            let observer = Arc::new(HookObserver {
+                finished: parking_lot::Mutex::new(Vec::new()),
+            });
+
+            // 1. First worker call transitions `RetryScheduled -> Succeeded` on claim:
+            //    must record `NoWork` + `durable_state = Some(Succeeded)` and fire `on_job_finished`.
+            let ctrl_1 = VectorMaintenanceControl::new(
+                CancellationToken::new(),
+                Instant::now() + StdDuration::from_secs(60),
+                budgets.clone(),
+            )
+            .with_diagnostics(diagnostics.clone())
+            .with_expected_kind(VectorMaintenanceKind::AnnBuild);
+            let res_1 = execute_vector_maintenance_job(
+                store.clone(),
+                resource.clone(),
+                ann_job_id,
+                worker.clone(),
+                VectorMaintenanceExecutionContext {
+                    identity: execution_identity(),
+                    source: Arc::new(AllowAllSource),
+                    executor: observer.clone(),
+                },
+                ctrl_1,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                res_1,
+                VectorMaintenanceWorkerResult::Replay(VectorMaintenanceJobState::Succeeded)
+            ));
+            assert_eq!(
+                *observer.finished.lock(),
+                vec![(VectorMaintenanceKind::AnnBuild, VectorMaintenanceJobState::Succeeded)]
+            );
+            let rec_1 = diagnostics.snapshot().maintenance.last().cloned().unwrap();
+            assert_eq!(rec_1.job_id, Some(ann_job_id));
+            assert_eq!(rec_1.attempt, Some(1));
+            assert_eq!(rec_1.outcome, VectorMaintenanceTaskOutcome::NoWork);
+            assert_eq!(rec_1.durable_state, Some(VectorMaintenanceJobState::Succeeded));
+            assert_eq!(rec_1.failure_code, None);
+
+            // 2. Subsequent duplicate execution on the already-terminal `Succeeded` job must record
+            //    `Skipped` + `durable_state = None` and must not re-fire `on_job_finished`.
+            let ctrl_2 =
+                VectorMaintenanceControl::new(CancellationToken::new(), Instant::now() + StdDuration::from_secs(60), budgets)
+                    .with_diagnostics(diagnostics.clone())
+                    .with_expected_kind(VectorMaintenanceKind::AnnBuild);
+            let res_2 = execute_vector_maintenance_job(
+                store,
+                resource,
+                ann_job_id,
+                worker,
+                VectorMaintenanceExecutionContext {
+                    identity: execution_identity(),
+                    source: Arc::new(AllowAllSource),
+                    executor: observer.clone(),
+                },
+                ctrl_2,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                res_2,
+                VectorMaintenanceWorkerResult::Skipped(crate::VectorMaintenanceNotEligible::Terminal)
+            ));
+            assert_eq!(observer.finished.lock().len(), 1);
+            let rec_2 = diagnostics.snapshot().maintenance.last().cloned().unwrap();
+            assert_eq!(rec_2.outcome, VectorMaintenanceTaskOutcome::Skipped);
+            assert_eq!(rec_2.durable_state, None);
         });
     }
 }

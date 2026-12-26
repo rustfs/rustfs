@@ -47,6 +47,8 @@ RECIPE_PATHS = (
     "scripts/release/publish.py",
     "scripts/release/signing.py",
     "scripts/release/install_cosign.sh",
+    "scripts/release/verify_release_asset.sh",
+    "scripts/download_rc.sh",
     "scripts/release/release_gate.py",
     "scripts/release/verify_cert_verdict.py",
     "scripts/release/package_versions.sh",
