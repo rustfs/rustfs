@@ -1757,6 +1757,125 @@
           }
         }
       },
+      "/siteReplication": {
+        "get": {
+          "operationId": "GetSiteReplication",
+          "description": "Read the site topology with admin:SiteReplicationInfo. BASIC performs no peer probes. HEALTH includes the local identity only with admin:ServerInfo. Health is sampled only when replication is enabled. Retry and resync observations never change the topology etag. Continue drift with GetSiteReplicationStatus and no filters.",
+          "parameters": [
+            {
+              "name": "view",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "BASIC",
+                  "HEALTH"
+                ],
+                "default": "BASIC"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Topology and optional health sections.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SiteReplication"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/siteReplication/status": {
+        "get": {
+          "operationId": "GetSiteReplicationStatus",
+          "description": "Read site health and page drift with admin:SiteReplicationInfo. Filters select one site and the exact resources to compare. Failed probes appear as unreachable sites, never as empty inventories. Queue counters require admin:SiteReplicationOperation. Resync references require admin:SiteReplicationResync. A changed topology or drift set invalidates the page token.",
+          "parameters": [
+            {
+              "name": "site",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "bucket",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "policy",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "user",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "group",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact resource ID or name."
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 50
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Reachability and one page of drift across the sampled sites.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SiteStatus"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/siteResyncs/{resync}": {
         "get": {
           "operationId": "GetSiteResync",
@@ -2383,6 +2502,131 @@
           },
           "409": { "$ref": "#/components/responses/Error" },
           "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/objectZipDownloads": {
+      "post": {
+        "operationId": "CreateObjectZipDownload",
+        "description": "Authorize a short-lived ZIP selection. Each directory requires s3:ListBucket. Entries require s3:GetObject or s3:GetObjectVersion for explicit versions and applicable kms:Decrypt. The download rechecks permissions, the bucket and the selected generations. A requestId can only reissue the same selection within the original five minutes.",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateObjectZipDownloadRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Authorized ZIP download reference",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZipDownload"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}": {
+      "delete": {
+        "operationId": "DeleteBucket",
+        "description": "Delete an empty bucket with s3:DeleteBucket and the etag from ListBucketSummaries. A stale incarnation returns ABORTED. No force option, request body or automatic replay is supported.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "etag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Etag"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bucket deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/objects:modifyTags": {
+      "post": {
+        "operationId": "ModifyObjectTags",
+        "description": "Apply a tag delta to one local object version using tags.etag from InspectObject. Requires s3:GetObjectTagging and s3:PutObjectTagging for the final tag set or s3:DeleteObjectTagging to clear it. An explicit version requires the corresponding version actions. Supply signed JSON up to 16 KiB. Reject repeated or overlapping keys, more than ten final tags and stale revisions. Available on single-node deployments only. A restart invalidates previous tag etags. Do not retry automatically.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModifyObjectTagsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Final tags and a fresh etag from the committed write.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectTags"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -4546,6 +4790,162 @@
             "reasons": {"type": "array", "items": {"type": "string", "enum": ["NOTIFICATION_SYSTEM_UNAVAILABLE", "PEER_TOPOLOGY_INCOMPLETE", "PEER_STATUS_UNSUPPORTED", "PEER_STATUS_UNAVAILABLE"]}}
           }
         },
+        "SiteReplication": {
+          "type": "object",
+          "required": [
+            "name",
+            "sites",
+            "etag",
+            "enabled"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "siteReplication"
+            },
+            "sites": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/ReplicationSite"
+              }
+            },
+            "etag": {
+              "$ref": "#/components/schemas/Etag"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "replicateIlmExpiry": {
+              "type": "boolean"
+            },
+            "identityStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "localSite": {
+              "type": "string"
+            },
+            "healthStatus": {
+              "$ref": "#/components/schemas/SectionStatus"
+            },
+            "health": {
+              "$ref": "#/components/schemas/SiteStatus"
+            }
+          }
+        },
+        "ReplicationSite": {
+          "type": "object",
+          "required": [
+            "name",
+            "displayName",
+            "s3Endpoint",
+            "state",
+            "etag"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "displayName": {
+              "type": "string"
+            },
+            "s3Endpoint": {
+              "type": "string"
+            },
+            "adminEndpoint": {
+              "type": "string"
+            },
+            "options": {
+              "type": "object"
+            },
+            "state": {
+              "type": "string"
+            },
+            "etag": {
+              "$ref": "#/components/schemas/Etag"
+            }
+          }
+        },
+        "SiteQueue": {
+          "type": "object",
+          "required": [
+            "pendingCount"
+          ],
+          "properties": {
+            "pendingCount": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            },
+            "failedCount": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          }
+        },
+        "PeerHealth": {
+          "type": "object",
+          "required": [
+            "site",
+            "state"
+          ],
+          "properties": {
+            "site": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            },
+            "lastError": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "queue": {
+              "$ref": "#/components/schemas/SiteQueue"
+            },
+            "resync": {
+              "type": "string"
+            }
+          }
+        },
+        "SiteStatus": {
+          "type": "object",
+          "required": [
+            "name",
+            "state"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "siteReplication/status"
+            },
+            "state": {
+              "type": "string"
+            },
+            "unreachable": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "sampleTime": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "peers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/PeerHealth"
+              }
+            },
+            "drift": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Finding"
+              }
+            },
+            "nextPageToken": {
+              "type": "string"
+            }
+          }
+        },
         "SiteResync": {
           "type": "object",
           "additionalProperties": false,
@@ -5766,13 +6166,233 @@
           "versionId": { "type": "string", "minLength": 1, "description": "Omit for the current version, or supply a version UUID or the literal string null." }
         }
       },
+      "SelectionItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omit for the current version, or supply a version UUID or the literal string null."
+          }
+        }
+      },
+      "CreateObjectZipDownloadRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63
+          },
+          "basePrefix": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Empty or a literal directory ending in /. All selections must be inside it."
+          },
+          "objects": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/SelectionItem"
+            }
+          },
+          "prefixes": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "/$"
+            },
+            "description": "Literal directory prefixes ending in /. Each requires ListBucket."
+          },
+          "fileName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "A file name of at most 255 UTF-8 bytes without path separators."
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "objects"
+            ],
+            "properties": {
+              "objects": {
+                "minItems": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "prefixes"
+            ],
+            "properties": {
+              "prefixes": {
+                "minItems": 1
+              }
+            }
+          }
+        ],
+        "description": "Up to 1,000 combined explicit objects and directories. The expanded ZIP must contain 1 to 10,000 distinct entries and fit in 4 GiB. Conflicting versions or ambiguous archive paths are rejected."
+      },
+      "ZipDownload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "artifact",
+          "expireTime"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^objectZipDownloads/[0-9a-f-]{36}$"
+          },
+          "artifact": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "Short-lived, sensitive management-relative ZIP URL. Fetch it from the same trusted management origin. Do not log or cache it."
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ModifyObjectTagsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object",
+          "etag"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omit for the current version, or supply a version UUID or the literal string null."
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "upsert": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "object",
+              "required": [
+                "key",
+                "value"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "remove": {
+            "type": "array",
+            "maxItems": 10,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "upsert"
+            ],
+            "properties": {
+              "upsert": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "remove"
+            ],
+            "properties": {
+              "remove": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          }
+        ]
+      },
+      "ObjectTags": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "object",
+          "etag",
+          "tags"
+        ],
+        "properties": {
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omit for the current version, or supply a version UUID or the literal string null."
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            }
+          }
+        }
+      },
       "ObjectInspection": {
         "type": "object",
         "required": ["object", "revision", "metadata", "tags", "retention", "legalHold"],
         "properties": {
           "object": { "type": "string" },
           "versionId": { "type": "string" },
-          "revision": { "type": "string", "description": "Opaque object generation. A tag edit requires a separate durable revision. Tags are read-only until all writers advance it." },
+          "revision": { "type": "string", "description": "Opaque object generation, separate from the tag revision. On a single node, use tags.etag for authorized edits. A server restart invalidates that tag revision." },
           "metadata": { "$ref": "#/components/schemas/SectionStatus" },
           "tags": { "$ref": "#/components/schemas/SectionStatus" },
           "retention": { "$ref": "#/components/schemas/SectionStatus" },

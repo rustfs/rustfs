@@ -63,6 +63,10 @@ use tokio_util::io::ReaderStream;
 use url::form_urlencoded;
 use uuid::Uuid;
 
+#[path = "object_zip_download_v5.rs"]
+mod v5;
+pub(super) use v5::CreateObjectZipDownloadV5Handler;
+
 // A v1 ticket cannot identify a recreated bucket. During a rolling upgrade
 // each version must reject tickets issued by the other version.
 const ZIP_TOKEN_PREFIX: &str = "v2.";
@@ -155,6 +159,7 @@ struct ObjectZipDownloadToken {
     auth_context: ObjectZipDownloadAuthContext,
     bucket_incarnation: Uuid,
     request: CreateObjectZipDownloadRequest,
+    selection: Option<v5::Selection>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -171,8 +176,20 @@ struct ObjectZipDownloadTokenPayload {
     req_info: ObjectZipDownloadReqInfoSnapshot,
     auth_context: ObjectZipDownloadAuthContextSnapshot,
     bucket_incarnation: Uuid,
-    request: CreateObjectZipDownloadRequest,
+    request: TicketRequest,
     expires_at_unix: i64,
+}
+
+// Keep existing v3 tickets readable. Their strict request schema also makes
+// earlier readers reject an unfamiliar bound selection instead of dropping it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum TicketRequest {
+    Legacy(CreateObjectZipDownloadRequest),
+    Bound {
+        request: CreateObjectZipDownloadRequest,
+        selection: v5::Selection,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -618,23 +635,25 @@ fn decode_download_token(token: &str, credentials: &Credentials) -> S3Result<Obj
 }
 
 fn create_download_token(
-    principal: String,
-    req_info: ReqInfo,
-    auth_context: ObjectZipDownloadAuthContext,
-    bucket_incarnation: Uuid,
-    request: CreateObjectZipDownloadRequest,
+    record: ObjectZipDownloadToken,
     now: OffsetDateTime,
     credentials: &Credentials,
 ) -> S3Result<CreatedObjectZipDownloadToken> {
-    let id = Uuid::new_v4().to_string();
+    let id = record.id;
     let expires_at = now + OBJECT_ZIP_DOWNLOAD_TOKEN_TTL;
     let payload = ObjectZipDownloadTokenPayload {
         id: id.clone(),
-        principal,
-        req_info: ObjectZipDownloadReqInfoSnapshot::from(&req_info),
-        auth_context: ObjectZipDownloadAuthContextSnapshot::from(&auth_context),
-        bucket_incarnation,
-        request,
+        principal: record.principal,
+        req_info: ObjectZipDownloadReqInfoSnapshot::from(&record.req_info),
+        auth_context: ObjectZipDownloadAuthContextSnapshot::from(&record.auth_context),
+        bucket_incarnation: record.bucket_incarnation,
+        request: match record.selection {
+            Some(selection) => TicketRequest::Bound {
+                request: record.request,
+                selection,
+            },
+            None => TicketRequest::Legacy(record.request),
+        },
         expires_at_unix: expires_at.unix_timestamp(),
     };
     let token = encode_download_token(&payload, credentials)?;
@@ -665,13 +684,18 @@ fn validate_download_token(
         return Err(s3_error!(AccessDenied, "invalid or expired download token"));
     }
 
+    let (request, selection) = match payload.request {
+        TicketRequest::Legacy(request) => (request, None),
+        TicketRequest::Bound { request, selection } => (request, Some(selection)),
+    };
     Ok(ObjectZipDownloadToken {
         id: payload.id,
         principal: payload.principal,
         req_info: payload.req_info.into(),
         auth_context: payload.auth_context.try_into()?,
         bucket_incarnation: payload.bucket_incarnation,
-        request: payload.request,
+        request,
+        selection,
     })
 }
 
@@ -913,19 +937,16 @@ impl Operation for CreateObjectZipDownloadHandler {
         let snapshot = read_scoped_listing_snapshot(&store, &request.bucket, false).await;
         authorize_object_zip_download_scope(&mut req, &request).await?;
         let bucket_incarnation = snapshot.map_err(storage_error_to_s3)?.bucket_incarnation;
-        let principal = authenticated_zip_download_principal(&req)?;
-        let req_info = authenticated_zip_download_req_info(&req)?;
-        let auth_context = authenticated_zip_download_auth_context(&req);
-        let credentials = current_download_token_credentials()?;
-        let created = create_download_token(
-            principal,
-            req_info,
-            auth_context,
+        let record = ObjectZipDownloadToken {
+            id: Uuid::new_v4().to_string(),
+            principal: authenticated_zip_download_principal(&req)?,
+            req_info: authenticated_zip_download_req_info(&req)?,
+            auth_context: authenticated_zip_download_auth_context(&req),
             bucket_incarnation,
             request,
-            OffsetDateTime::now_utc(),
-            &credentials,
-        )?;
+            selection: None,
+        };
+        let created = create_download_token(record, OffsetDateTime::now_utc(), &current_download_token_credentials()?)?;
 
         build_json_response(
             StatusCode::OK,
@@ -1214,7 +1235,9 @@ impl From<ApiError> for ZipArchiveError {
 
 fn prepare_zip_download_archive(record: &ObjectZipDownloadToken) -> BoxFuture<'_, S3Result<PreparedZipArchive>> {
     Box::pin(async move {
-        validate_zip_download_request(record).await?;
+        if record.selection.is_none() {
+            validate_zip_download_request(record).await?;
+        }
         let permit = acquire_object_zip_download_permit(&record.principal)?;
 
         let temp_file =
@@ -1256,6 +1279,14 @@ where
         let store = current_object_store_handle().ok_or_else(|| io::Error::other("object store not initialized"))?;
         let read_principal = zip_download_sse_kms_principal(record)?;
 
+        if let Some(selection) = &record.selection {
+            let items = v5::redeem(record, selection, &store).await?;
+            for entry in &items {
+                write_zip_item(&mut zip, &record.request.bucket, &read_principal, &entry.item, Some(entry)).await?;
+            }
+            zip.close().await.map_err(io::Error::other)?;
+            return Ok(());
+        }
         let explicit_items = collect_explicit_zip_items(&record.request)?;
         let explicit_keys = explicit_zip_item_keys(&explicit_items);
         write_zip_items(&mut zip, &record.request.bucket, &read_principal, &explicit_items).await?;
@@ -1322,7 +1353,7 @@ where
 {
     Box::pin(async move {
         for item in items {
-            write_zip_item(zip, bucket, read_principal, item)
+            write_zip_item(zip, bucket, read_principal, item, None)
                 .await
                 .map_err(|err| match err {
                     ZipArchiveError::S3(s3_err) => ZipArchiveError::S3(s3_err),
@@ -1341,19 +1372,24 @@ fn write_zip_item<'a, W>(
     bucket: &'a str,
     read_principal: &'a SseKmsPrincipal,
     item: &'a ZipDownloadItem,
+    bound: Option<&'a v5::Entry>,
 ) -> BoxFuture<'a, Result<(), ZipArchiveError>>
 where
     W: tokio::io::AsyncWrite + Unpin + Send,
 {
     Box::pin(async move {
         let store = current_object_store_handle().ok_or_else(|| io::Error::other("object store not initialized"))?;
+        let options = bound.map(v5::Entry::options).unwrap_or_default();
         let mut reader = store
-            .get_object_reader(bucket, &item.key, None, HeaderMap::new(), &ObjectOptions::default())
+            .get_object_reader(bucket, &item.key, None, HeaderMap::new(), &options)
             .await
             .map_err(|err| io::Error::other(format!("failed to open object reader: {err}")))?;
         // The object layer resolves SSE-KMS read material without a request identity.
         // Re-authorize against the object version actually opened before any bytes
         // are copied into the archive, defending against concurrent replacement.
+        if let Some(entry) = bound {
+            entry.verify(&reader.object_info)?;
+        }
         authorize_sse_kms_object_read(Some(read_principal), &reader.object_info.user_defined).await?;
         let entry = ZipEntryBuilder::new(item.entry_name.clone().into(), Compression::Stored);
         let mut entry_writer = zip
@@ -1654,6 +1690,7 @@ mod tests {
             },
             auth_context,
             bucket_incarnation: Uuid::new_v4(),
+            selection: None,
             request: CreateObjectZipDownloadRequest {
                 bucket: "photos".to_owned(),
                 prefix: None,
@@ -2551,11 +2588,15 @@ mod tests {
     fn create_test_download_token(now: OffsetDateTime) -> CreatedObjectZipDownloadToken {
         let credentials = test_signing_credentials();
         create_download_token(
-            "alice".to_string(),
-            test_req_info(),
-            test_auth_context(),
-            Uuid::from_u128(1),
-            valid_request(),
+            ObjectZipDownloadToken {
+                id: Uuid::new_v4().to_string(),
+                principal: "alice".to_string(),
+                req_info: test_req_info(),
+                auth_context: test_auth_context(),
+                bucket_incarnation: Uuid::from_u128(1),
+                request: valid_request(),
+                selection: None,
+            },
             now,
             &credentials,
         )

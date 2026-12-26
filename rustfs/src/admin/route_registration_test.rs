@@ -162,6 +162,9 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/groups"),
         admin_route(Method::POST, "/v5/groups:batchModifyMembers"),
         admin_route(Method::POST, "/v5/buckets:provision"),
+        admin_route(Method::DELETE, "/v5/buckets/{bucket}"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/objects:modifyTags"),
+        admin_route(Method::POST, "/v5/objectZipDownloads"),
         admin_route_sample(
             Method::POST,
             "/v5/bucketSetups/{setup}:resume",
@@ -207,6 +210,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
             "/v5/usageRecoveryIntents/{intent}",
             "/v5/usageRecoveryIntents/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ),
+        admin_route(Method::GET, "/v5/siteReplication"),
+        admin_route(Method::GET, "/v5/siteReplication/status"),
         admin_route_sample(Method::GET, "/v5/siteResyncs/{resync}", "/v5/siteResyncs/resync-example"),
         admin_route(Method::GET, "/v5/bucketSummaries"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/objectEntries"),

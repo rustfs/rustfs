@@ -294,6 +294,18 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     ),
     admin(
         HttpMethod::Get,
+        "/rustfs/admin/v5/siteReplication",
+        SITE_REPLICATION_INFO,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/siteReplication/status",
+        SITE_REPLICATION_INFO,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
         "/rustfs/admin/v5/siteResyncs/{resync}",
         SITE_REPLICATION_RESYNC,
         RouteRiskLevel::Sensitive,
@@ -2242,6 +2254,21 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     deferred(
         HttpMethod::Post,
         "/rustfs/admin/v5/buckets:provision",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Delete,
+        "/rustfs/admin/v5/buckets/{bucket}",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/buckets/{bucket}/objects:modifyTags",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/objectZipDownloads",
         DeferredRoutePolicyReason::MultipleActions,
     ),
     deferred(

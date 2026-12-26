@@ -44,6 +44,7 @@ pub(super) async fn authorize(
     if matches!(
         request.operation,
         ops::get_v3_storage_units::NAME
+            | ops::delete_v5_buckets_by_bucket::NAME
             | ops::delete_v5_buckets_by_bucket_replication_targets_by_target::NAME
             | ops::delete_v5_uploads_by_upload::NAME
             | ops::get_media_v5_artifacts_by_artifact::NAME
@@ -105,6 +106,8 @@ pub(super) async fn authorize(
             | ops::get_v5_scanner::NAME
             | ops::get_v5_service_accounts::NAME
             | ops::get_v5_service_accounts_by_service_account::NAME
+            | ops::get_v5_site_replication::NAME
+            | ops::get_v5_site_replication_status::NAME
             | ops::get_v5_site_resyncs_by_resync::NAME
             | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
@@ -132,6 +135,7 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_notifications_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
             | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
+            | ops::post_v5_buckets_by_bucket_objects_modify_tags::NAME
             | ops::post_v5_buckets_by_bucket_quota_clear::NAME
             | ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_replication_save_rule::NAME
@@ -144,6 +148,7 @@ pub(super) async fn authorize(
             | ops::post_v5_groups_by_group_enable::NAME
             | ops::post_v5_groups_by_group_remove_members::NAME
             | ops::post_v5_iam_exports::NAME
+            | ops::post_v5_object_zip_downloads::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
             | ops::post_v5_uploads::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
@@ -377,6 +382,12 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             ops::get_v5_service_accounts_by_service_account::AUTH,
             Some(AdminAction::ListServiceAccountsAdminAction),
         )),
+        ops::get_v5_site_replication::NAME => {
+            Some((ops::get_v5_site_replication::AUTH, Some(AdminAction::SiteReplicationInfoAction)))
+        }
+        ops::get_v5_site_replication_status::NAME => {
+            Some((ops::get_v5_site_replication_status::AUTH, Some(AdminAction::SiteReplicationInfoAction)))
+        }
         ops::get_v5_site_resyncs_by_resync::NAME => {
             Some((ops::get_v5_site_resyncs_by_resync::AUTH, Some(AdminAction::SiteReplicationResyncAction)))
         }
@@ -423,6 +434,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::RemoveUserFromGroupAdminAction),
         )),
         ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
+        ops::post_v5_object_zip_downloads::NAME => Some((ops::post_v5_object_zip_downloads::AUTH, None)),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
         ops::post_v5_uploads::NAME => Some((ops::post_v5_uploads::AUTH, Some(AdminAction::ImportIAMAction))),
         ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME => Some((
@@ -463,6 +475,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         };
     }
     let v5_bucket = match request.operation {
+        ops::delete_v5_buckets_by_bucket::NAME => Some(ops::delete_v5_buckets_by_bucket::AUTH),
         ops::delete_v5_buckets_by_bucket_replication_targets_by_target::NAME => {
             Some(ops::delete_v5_buckets_by_bucket_replication_targets_by_target::AUTH)
         }
@@ -500,6 +513,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(ops::post_v5_buckets_by_bucket_object_versions_search::AUTH)
         }
         ops::post_v5_buckets_by_bucket_objects_inspect::NAME => Some(ops::post_v5_buckets_by_bucket_objects_inspect::AUTH),
+        ops::post_v5_buckets_by_bucket_objects_modify_tags::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_objects_modify_tags::AUTH)
+        }
         ops::post_v5_buckets_by_bucket_quota_clear::NAME => Some(ops::post_v5_buckets_by_bucket_quota_clear::AUTH),
         ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME => {
             Some(ops::post_v5_buckets_by_bucket_replication_remove_rule::AUTH)
@@ -826,6 +842,32 @@ mod tests {
     }
 
     #[test]
+    fn v5_bucket_deletion_object_tags_and_archives_keep_their_signed_scope() {
+        use ops::{
+            delete_v5_buckets_by_bucket as delete, post_v5_buckets_by_bucket_objects_modify_tags as tags,
+            post_v5_object_zip_downloads as zip,
+        };
+        let bucket = BucketName::new("photos").unwrap();
+        let other = BucketName::new("other-bucket").unwrap();
+        for (name, auth) in [(delete::NAME, delete::AUTH), (tags::NAME, tags::AUTH)] {
+            let mut request = route(name, auth, Some(&bucket));
+            assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
+            request.route_bucket = Some(&other);
+            assert!(permission(&request).is_err());
+            request.route_bucket = Some(&bucket);
+            request.action = "s3:PutObject";
+            assert!(permission(&request).is_err());
+        }
+        let mut request = route(zip::NAME, zip::AUTH, None);
+        assert_eq!(permission(&request).unwrap(), Permission::SectionRead);
+        request.route_bucket = Some(&bucket);
+        assert!(permission(&request).is_err());
+        request.route_bucket = None;
+        request.action = "s3:PutObject";
+        assert!(permission(&request).is_err());
+    }
+
+    #[test]
     fn v5_settings_and_signed_object_reads_are_bound_to_the_path_bucket() {
         use ops::{
             get_v5_buckets_by_bucket_settings as settings, post_v5_buckets_by_bucket_kv_entries_verify_read as verify,
@@ -1069,6 +1111,7 @@ mod tests {
             get_v5_health_report as health, get_v5_object_data_cache as cache, get_v5_operations as operations,
             get_v5_operations_by_operation as operation, get_v5_operations_by_operation_results as operation_results,
             get_v5_profiling_status as profiling, get_v5_replacement_recovery as recovery, get_v5_scanner as scanner,
+            get_v5_site_replication as topology, get_v5_site_replication_status as status,
             get_v5_site_resyncs_by_resync as resync, get_v5_storage as storage, get_v5_tls_diagnostics as tls,
             get_v5_usage_recovery_intents_by_intent as intent,
             post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys,
@@ -1085,6 +1128,8 @@ mod tests {
         assert_eq!(expiry::AUTH.actions(), &["admin:ServerInfo"]);
         assert_eq!(intent::AUTH.actions(), &["admin:ConfigUpdate"]);
         assert_eq!(resync::AUTH.actions(), &["admin:SiteReplicationResync"]);
+        assert_eq!(topology::AUTH.actions(), &["admin:SiteReplicationInfo"]);
+        assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
             (summary::NAME, summary::AUTH, Some(AdminAction::HealAdminAction)),
@@ -1096,6 +1141,8 @@ mod tests {
             (expiry::NAME, expiry::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (intent::NAME, intent::AUTH, Some(AdminAction::ConfigUpdateAdminAction)),
             (resync::NAME, resync::AUTH, Some(AdminAction::SiteReplicationResyncAction)),
+            (topology::NAME, topology::AUTH, Some(AdminAction::SiteReplicationInfoAction)),
+            (status::NAME, status::AUTH, Some(AdminAction::SiteReplicationInfoAction)),
             (cluster::NAME, cluster::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (storage::NAME, storage::AUTH, Some(AdminAction::StorageInfoAdminAction)),
             (health::NAME, health::AUTH, Some(AdminAction::HealthInfoAdminAction)),

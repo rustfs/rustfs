@@ -243,6 +243,8 @@ fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-heal-and-resync", || async {
         const BACKGROUND: &str = "/rustfs/admin/v5/backgroundHeal";
         const RESYNC: &str = "/rustfs/admin/v5/siteResyncs/not-present";
+        const TOPOLOGY: &str = "/rustfs/admin/v5/siteReplication";
+        const STATUS: &str = "/rustfs/admin/v5/siteReplication/status";
         let (_env, slot, _legacy) = admin_fixture().await;
         let iam = slot.installed_app_context().unwrap().iam().handle();
         for (key, action) in [(READER, "admin:Heal"), ("info-unrelated", "admin:SiteReplicationResync")] {
@@ -267,6 +269,20 @@ fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
         let recovery = v5_json(get(READER, "/rustfs/admin/v5/replacementRecovery", "set=0").await, StatusCode::OK);
         assert_eq!(recovery["name"], "replacementRecovery");
         assert!(recovery["progress"]["state"].is_string());
+        for path in [TOPOLOGY, STATUS] {
+            v5_json(get("info-unrelated", path, "").await, StatusCode::FORBIDDEN);
+            v5_json(get(READER, path, "").await, StatusCode::FORBIDDEN);
+        }
+        let info = v5_json(get(ROOT, TOPOLOGY, "").await, StatusCode::OK);
+        assert_eq!(info["enabled"], false);
+        assert!(info.get("healthStatus").is_none());
+        let health = v5_json(get(ROOT, TOPOLOGY, "view=HEALTH").await, StatusCode::OK);
+        assert_eq!(health["etag"], info["etag"]);
+        assert_eq!(health["healthStatus"]["state"], "NOT_CONFIGURED");
+        assert!(health.get("health").is_none());
+        assert_eq!(v5_json(get(ROOT, STATUS, "").await, StatusCode::OK)["state"], "DISABLED");
+        v5_json(get(ROOT, TOPOLOGY, "view=OTHER").await, StatusCode::BAD_REQUEST);
+        v5_json(get(ROOT, STATUS, "pageSize=-1").await, StatusCode::BAD_REQUEST);
         v5_json(get("info-unrelated", RESYNC, "").await, StatusCode::NOT_FOUND);
         v5_json(get("info-unrelated", RESYNC, "pageSize=-1").await, StatusCode::BAD_REQUEST);
         let mut repeated = request("info-unrelated", RESYNC, "pageSize=1");
@@ -593,6 +609,75 @@ fn admin_v5_upload_preserves_early_refusals() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_empty_bucket_deletion_and_zip_use_the_listed_resources() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-bucket-actions", || async {
+        const LIST: &str = "/rustfs/admin/v5/bucketSummaries";
+        const ZIP: &str = "/rustfs/admin/v5/objectZipDownloads";
+        let (env, slot, _legacy) = admin_fixture().await;
+        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
+            .await
+            .unwrap();
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        for bucket in ["actions-empty", "actions-full"] {
+            env.make_bucket(bucket, false).await;
+        }
+        env.put_object_bytes("actions-full", "dir/photo.txt", b"photo".to_vec()).await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let list = || answer(edge.clone(), signed(LIST, "view=FULL", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header));
+        let rows = v5_json(list().await, StatusCode::OK);
+        let etag = |bucket: &str| {
+            let row = rows["bucketSummaries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["bucket"] == bucket)
+                .unwrap();
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair("etag", row["etag"].as_str().unwrap())
+                .finish()
+        };
+        let delete = |bucket: &str, query: String| {
+            let path = format!("/rustfs/admin/v5/buckets/{bucket}");
+            let request = crate::server::gateway_handlers::test_support::signed_body_request(
+                Method::DELETE,
+                &path,
+                &query,
+                ROOT,
+                ROOT_SECRET,
+                Bytes::new(),
+            );
+            answer(edge.clone(), request)
+        };
+        let stale = v5_json(delete("actions-empty", etag("actions-full")).await, StatusCode::CONFLICT);
+        assert_eq!(stale["error"]["details"][0]["reason"], "ETAG_MISMATCH");
+        let full = v5_json(delete("actions-full", etag("actions-full")).await, StatusCode::CONFLICT);
+        assert_eq!(full["error"]["status"], "FAILED_PRECONDITION");
+        assert_eq!(full["error"]["details"][0]["reason"], "BUCKET_NOT_EMPTY");
+        let zip = |user| {
+            let selection = json!({"bucket":"actions-full","basePrefix":"dir/","objects":[{"object":"dir/photo.txt"}]});
+            answer(edge.clone(), signed_json(ZIP, user, &serde_json::to_vec(&selection).unwrap()))
+        };
+        v5_json(zip(READER).await, StatusCode::FORBIDDEN);
+        let ticket = v5_json(zip(ROOT).await, StatusCode::OK);
+        assert!(ticket["name"].as_str().unwrap().starts_with("objectZipDownloads/"));
+        assert!(ticket["artifact"].as_str().unwrap().starts_with("/rustfs/"));
+        assert!(ticket["expireTime"].is_string());
+        assert_eq!(v5_json(delete("actions-empty", etag("actions-empty")).await, StatusCode::OK), json!({}));
+        let after = v5_json(list().await, StatusCode::OK);
+        assert!(
+            after["bucketSummaries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["bucket"] != "actions-empty")
+        );
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_provision_bucket_binds_protections_identity_and_receipts() {
     crate::app::gating_test_env::run_large_stack_test("v5-provision-bucket", || async {
         const PATH: &str = "/rustfs/admin/v5/buckets:provision";
@@ -740,10 +825,13 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetScanner",
             "GetExpiryStatus",
             "GetUsageRecoveryIntent",
+            "GetSiteReplication",
+            "GetSiteReplicationStatus",
             "GetSiteResync",
             "ListBucketSummaries",
             "ProvisionBucket",
             "ResumeBucketProvisioning",
+            "DeleteBucket",
             "ListObjectEntries",
             "GetBucketSettings",
             "UpdateBucketSettings",
@@ -767,6 +855,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetTierDeletionCheck",
             "SearchObjectVersions",
             "InspectObject",
+            "ModifyObjectTags",
+            "CreateObjectZipDownload",
             "CheckVectorKeys",
             "QueryVectorsByKey",
         ];
@@ -781,6 +871,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             methods.len(),
             expected_methods.len() + engine_methods.len() * usize::from(cfg!(feature = "bucket-engines"))
         );
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "GetSiteReplication", "views": ["BASIC", "HEALTH"]
+        })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]
         })));
