@@ -33,6 +33,8 @@ use http::Method;
 use serde::{Deserialize, Serialize, de};
 use std::time::Duration;
 
+pub mod v5;
+
 /// Default admin API path prefix on a RustFS endpoint.
 pub const DEFAULT_ADMIN_API_PREFIX: &str = "/rustfs/admin";
 const MINIO_ADMIN_API_PREFIX: &str = "/minio/admin";

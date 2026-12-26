@@ -11770,6 +11770,7 @@ dependencies = [
  "humantime",
  "hyper",
  "jiff 1.1.1",
+ "proptest",
  "reqwest",
  "rmp-serde",
  "rustfs-signer",
