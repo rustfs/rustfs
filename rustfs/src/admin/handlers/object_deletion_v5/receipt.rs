@@ -37,6 +37,9 @@ impl Worker {
     pub(super) fn id(&self) -> Uuid {
         self.0
     }
+    pub(super) fn cancellation(&self) -> CancellationToken {
+        self.1.clone()
+    }
     pub(super) fn cancelled(&self) -> bool {
         self.1.is_cancelled()
     }
@@ -249,6 +252,8 @@ pub(in crate::admin::handlers) struct Receipt {
     pub(super) key: Key,
     pub(super) bucket: String,
     pub(super) incarnation: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) binding_etag: Option<String>,
     digest: [u8; 32],
     grant: Grant,
     worker: Uuid,
@@ -271,6 +276,7 @@ impl Receipt {
             key,
             bucket,
             incarnation,
+            binding_etag: None,
             digest,
             grant,
             worker,
@@ -393,7 +399,11 @@ pub(in crate::admin::handlers) async fn get(req: &AdminRequest, store: &Arc<ECSt
     let key = Key::new(store, caller_digest(req)?, id);
     let mut receipt = key.read(store).await?.ok_or_else(|| s3_error!(NoSuchKey))?;
     receipt.grant.authorize(req, &receipt.bucket).await?;
-    if snapshot(store, &receipt.bucket).await?.0 != receipt.incarnation {
+    let incarnation = match &receipt.binding_etag {
+        Some(tag) => kv::Binding::observe(store, &receipt.bucket, tag).await?.incarnation(),
+        None => snapshot(store, &receipt.bucket).await?.0,
+    };
+    if incarnation != receipt.incarnation {
         return Err(s3_error!(NoSuchKey));
     }
     if !receipt.state.terminal() && !ACTIVE.lock().contains_key(&receipt.worker) {

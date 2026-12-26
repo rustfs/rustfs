@@ -36,7 +36,7 @@ use rustfs_bucket_engine::{
     BucketContext, BucketEngine, BucketEngineBinding, BucketFeature, ByteRange, CustomOperationSpec, CustomRequest,
     CustomResponse, EngineCapabilities, EngineDescriptor, EngineError, EngineName, EngineObject, EngineObjectInfo,
     EngineObjectOperation, EngineResult, ListPage, ListPageBuilder, ListQuery, NodeEnvironment, ObjectWriteMeta, OperationAction,
-    OperationName, RdmaTransfer, ReadVerification,
+    OperationName, PreparedLocalDelete, RdmaTransfer, ReadVerification,
 };
 use rustfs_kvcache::{EntryInfo, KvError, KvStore, ListItem, PutOutcome, StatvfsFs};
 use tokio_util::sync::CancellationToken;
@@ -852,6 +852,40 @@ impl BucketEngine for KvCacheEngine {
         }
     }
 
+    fn prepare_local_delete(&self, bucket: &BucketContext, key: &str) -> EngineResult<PreparedLocalDelete> {
+        let view = self.environment.placement();
+        let owner = view
+            .owner(key.as_bytes())
+            .filter(|target| target.node == self.environment.node() && view.nodes.len() == 1)
+            .ok_or_else(|| self.unsupported("PrepareLocalDelete"))?;
+        let state = self.bucket(bucket)?;
+        let observed = state.context.read().clone();
+        if observed.as_ref() != bucket {
+            return Err(EngineError::Unavailable("kv-cache binding changed".into()));
+        }
+        let selected = state.store.select_for_delete(owner.drive, key).ok_or(EngineError::NotFound)?;
+        let state = Arc::downgrade(&state);
+        let environment = self.environment.clone();
+        let key = key.to_owned();
+        Ok(Box::new(move || {
+            let Some(state) = state.upgrade() else {
+                return Ok(false);
+            };
+            // Context read -> drive writer -> index shard. Reconfigure takes
+            // the context write lock and cannot switch bindings mid-append.
+            let attached = state.context.read();
+            let current = environment.placement();
+            if !Arc::ptr_eq(&attached, &observed)
+                || state.maintenance.is_cancelled()
+                || current.version != view.version
+                || current.owner(key.as_bytes()).as_ref() != Some(&owner)
+            {
+                return Ok(false);
+            }
+            state.store.delete_selected(selected, now_ms()).map_err(store_error)
+        }))
+    }
+
     async fn delete_object(&self, bucket: &BucketContext, key: &str) -> EngineResult<()> {
         match self.owner(key)? {
             Owner::Local(_) => self.local_delete(bucket, key.to_owned()).await,
@@ -1127,6 +1161,47 @@ mod tests {
             .map(|i| format!("hicache/{i:08x}"))
             .find(|key| matches!(engine.owner(key), Ok(Owner::Local(_))) == local)
             .expect("some key routes each way")
+    }
+
+    #[tokio::test]
+    async fn selected_delete_is_bound_to_placement_incarnation_and_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let env = environment(root.path(), &["a:9000"]);
+        let engine = KvCacheEngine::new(env.clone());
+        let mut context = bucket(small_segments());
+        engine.attach(&context).await.unwrap();
+        let key = "entry/中文+A%2F: part";
+        engine
+            .put_object(&context, key, Bytes::from_static(b"original"), ObjectWriteMeta::default())
+            .await
+            .unwrap();
+        let selection = engine.prepare_local_delete(&context, key).unwrap();
+        let mut other = context.clone();
+        other.bucket = "other".into();
+        assert!(engine.prepare_local_delete(&other, key).is_err());
+        other.incarnation += 1;
+        assert!(engine.prepare_local_delete(&other, key).is_err());
+        let original = context.binding.clone();
+        context.binding.config["spare_segments"] = serde_json::json!(1);
+        engine.reconfigure(&context, &original).await.unwrap();
+        let changed = std::mem::replace(&mut context.binding, original);
+        engine.reconfigure(&context, &changed).await.unwrap();
+        assert!(!selection().unwrap(), "a reverted binding is a new attachment revision");
+        let selection = engine.prepare_local_delete(&context, key).unwrap();
+        let original = env.placement();
+        env.set_placement((*environment(root.path(), &["a:9000", "b:9000"]).placement()).clone());
+        assert!(engine.prepare_local_delete(&context, key).is_err());
+        assert!(!selection().unwrap());
+        env.set_placement((*original).clone());
+        let before_detach = engine.prepare_local_delete(&context, key).unwrap();
+        engine.detach(&context).await.unwrap();
+        engine.attach(&context).await.unwrap();
+        assert!(!before_detach().unwrap());
+        assert_eq!(engine.head_object(&context, key).await.unwrap().size, 8);
+        let valid = engine.prepare_local_delete(&context, key).unwrap();
+        assert!(valid().unwrap());
+        assert!(matches!(engine.head_object(&context, key).await, Err(EngineError::NotFound)));
+        engine.detach(&context).await.unwrap();
     }
 
     #[tokio::test]

@@ -80,6 +80,39 @@ fn deletion_selection_requires_distinct_named_items_and_enforces_the_limit() {
     }
 }
 
+#[test]
+fn kv_deletion_only_selects_exact_distinct_unversioned_keys() {
+    let tag = format!("\"{}\"", "f".repeat(64));
+    let make = |items: Value| json!({"scope":"SELECTION","objects":items,"bindingEtag":tag,"confirm":true,"allVersions":false});
+    let original = "目录/中文+A%2F: live";
+    let valid = make(json!([{"object":original},{"object":"raw/child"}]));
+    assert!(matches!(parsed(valid.clone()),Some(Selection::Items(items)) if items.len()==2 && items[0].object==original));
+    for key in ["", "/", "dir/", "/entry", "a//b", "a/../b", "a/./b", "a\u{0}b", "a\tb"] {
+        assert!(parsed(make(json!([{"object":key}]))).is_none(), "{key:?}");
+    }
+    for items in [
+        json!([{"object":"k","versionId":"null"}]),
+        json!([{"object":"k","versionId":Uuid::new_v4()}]),
+        json!([{"object":"k"},{"object":"k"}]),
+        json!([{"object":"k","bucket":"elsewhere"}]),
+        json!([{"object":"k"},{"prefix":"dir/"}]),
+    ] {
+        assert!(parsed(make(items)).is_none());
+    }
+    for (key, value) in [
+        ("scope", json!("PREFIX")),
+        ("scope", json!("EXACT")),
+        ("bindingEtag", Value::Null),
+        ("bindingEtag", json!("unquoted")),
+        ("allVersions", json!(true)),
+        ("confirm", json!(false)),
+    ] {
+        let mut bad = valid.clone();
+        bad[key] = value;
+        assert!(parsed(bad).is_none());
+    }
+}
+
 proptest! {
     #[test]
     fn deletion_explicit_version_never_falls_back_to_current(id in ".{0,73}"){

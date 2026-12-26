@@ -4,6 +4,7 @@
 //! A deletion job owns its selection. The worker records the selected generations
 //! before deleting anything and reuses the native, conditional single-object path.
 
+mod kv;
 mod plan;
 mod receipt;
 #[cfg(test)]
@@ -154,11 +155,22 @@ impl Input {
                 objects,
                 all_versions: false,
                 confirm: true,
-                binding_etag: None,
+                binding_etag,
             } if (1..=1000).contains(&objects.len()) => {
+                if binding_etag.as_deref().is_some_and(|tag| !super::admin_v5::valid_etag(tag)) {
+                    return Err(invalid());
+                }
                 let mut seen = HashSet::with_capacity(objects.len());
                 for Selected(item) in &objects {
                     item.inspect().validate(bucket)?;
+                    if binding_etag.is_some()
+                        && (item.version_id.is_some()
+                            || item.object.len() > 1024
+                            || item.object.chars().any(char::is_control)
+                            || item.object.split('/').any(|part| matches!(part, "" | "." | "..")))
+                    {
+                        return Err(invalid());
+                    }
                     if !seen.insert(item) {
                         return Err(invalid());
                     }
@@ -213,6 +225,11 @@ impl Grant {
 }
 
 async fn snapshot(store: &Arc<ECStore>, bucket: &str) -> S3Result<(Uuid, Vec<u8>)> {
+    if crate::bucket_engine::dispatch::bound_bucket(bucket)?
+        .is_some_and(|bound| bound.context.binding.engine.as_str() == "kv-cache")
+    {
+        return Err(invalid());
+    }
     crate::bucket_engine::dispatch::refuse_unrouted(bucket, "CreateObjectDeletion")?;
     let settings = BucketSettingsSnapshot::read(store.clone(), bucket)
         .await
@@ -237,12 +254,20 @@ impl Operation for CreateObjectDeletionV5Handler {
         let store = authenticate_settings_request(&mut req).await?;
         let input: Input = read_json_body_with_validated_query(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
         let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&(&bucket, &input)).map_err(|_| invalid())?).into();
+        let binding_etag = match &input {
+            Input::Selection { binding_etag, .. } => binding_etag.clone(),
+            _ => None,
+        };
         let selection = input.validate(&bucket)?;
         let key = Key::new(&store, caller_digest(&req)?, id);
-        let pinned = snapshot(&store, &bucket).await;
+        let pinned = match &binding_etag {
+            Some(tag) => kv::Binding::observe(&store, &bucket, tag)
+                .await
+                .map(|binding| (binding.incarnation(), Vec::new(), Some(binding))),
+            None => snapshot(&store, &bucket).await.map(|(id, versioning)| (id, versioning, None)),
+        };
         let grant = selection.grant(&req, &bucket).await?;
-        let (incarnation, versioning) = pinned?;
-        let _topology = store.try_pin_topology().ok_or_else(unavailable)?;
+        let (incarnation, versioning, binding) = pinned?;
         if !single_node_deployment(&store) || !deployment_methods(&req, &store).await.contains(&"CreateObjectDeletion") {
             return Err(unavailable());
         }
@@ -250,8 +275,20 @@ impl Operation for CreateObjectDeletionV5Handler {
             return saved.replay(&req, &store, incarnation, digest).await;
         }
         let worker = Worker::reserve()?;
-        let receipt = receipt::Receipt::new(key, bucket, incarnation, digest, grant, worker.id());
+        let kv_plan = match binding {
+            Some(binding) => Some(binding.prepare(&req, &store, &selection).await?),
+            None => None,
+        };
+        // KV preparation takes authoritative metadata snapshots. Reacquire the
+        // topology guard only after those reads to avoid recursive read locks.
+        let topology = store.try_pin_topology().ok_or_else(unavailable)?;
+        if !single_node_deployment(&store) {
+            return Err(unavailable());
+        }
+        let mut receipt = receipt::Receipt::new(key, bucket, incarnation, digest, grant, worker.id());
+        receipt.binding_etag = binding_etag;
         if !receipt.admit(&store).await? {
+            drop(topology);
             return key
                 .read(&store)
                 .await?
@@ -260,7 +297,10 @@ impl Operation for CreateObjectDeletionV5Handler {
                 .await;
         }
         let response = receipt.render()?;
-        tokio::spawn(plan::run(req, store, worker, receipt, selection, versioning));
+        match kv_plan {
+            Some(plan) => tokio::spawn(plan.run(req, store, worker, receipt)),
+            None => tokio::spawn(plan::run(req, store, worker, receipt, selection, versioning)),
+        };
         owned_json_response(StatusCode::ACCEPTED, &response)
     }
 }

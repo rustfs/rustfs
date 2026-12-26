@@ -59,6 +59,15 @@ struct Location {
     write_time_ms: u64,
 }
 
+/// A process-local selection. Reopening, evicting or replacing the segment
+/// invalidates the selection, even for identical values written in one tick.
+pub struct DeleteSelection {
+    key: String,
+    drive: u16,
+    segment: std::sync::Weak<SegmentFile>,
+    offset: u64,
+}
+
 /// What a lookup reports about an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryInfo {
@@ -610,13 +619,17 @@ impl KvStore {
         {
             shard.remove(key);
             drop(shard);
-            if let Some(info) = self.drives[usize::from(location.drive)]
-                .segments
-                .write()
-                .get_mut(&location.segment.id())
-            {
-                info.live_bytes = info.live_bytes.saturating_sub(entry_footprint(location.value_len));
-            }
+            self.remove_live_bytes(location);
+        }
+    }
+
+    fn remove_live_bytes(&self, location: &Location) {
+        if let Some(info) = self.drives[usize::from(location.drive)]
+            .segments
+            .write()
+            .get_mut(&location.segment.id())
+        {
+            info.live_bytes = info.live_bytes.saturating_sub(entry_footprint(location.value_len));
         }
     }
 
@@ -624,6 +637,48 @@ impl KvStore {
     /// concurrent lookups of entries in the same segment do not contend.
     pub fn head(&self, key: &str) -> Option<EntryInfo> {
         self.index[shard_of(key)].read().get(key).map(entry_info)
+    }
+
+    /// Capture only a key physically mapped to its expected owner drive.
+    pub fn select_for_delete(&self, drive: u16, key: &str) -> Option<DeleteSelection> {
+        let location = self.locate(key).filter(|entry| entry.drive == drive)?;
+        Some(DeleteSelection {
+            key: key.to_owned(),
+            drive,
+            segment: Arc::downgrade(&location.segment),
+            offset: location.offset,
+        })
+    }
+
+    /// Delete only the selected entry. A stale selection writes no tombstone.
+    ///
+    /// # Errors
+    /// Returns the underlying storage error if the tombstone cannot be appended.
+    pub fn delete_selected(&self, selected: DeleteSelection, now_ms: u64) -> KvResult<bool> {
+        let Some(state) = self.drives.get(usize::from(selected.drive)) else {
+            return Ok(false);
+        };
+        // Drive writer -> index shard -> segment accounting. An evictor releases
+        // the segment map before taking a shard. Keep the shard until the
+        // tombstone is durable in the same sense as a normal cache deletion.
+        let mut writer = state.writer.lock();
+        let mut shard = self.index[shard_of(&selected.key)].write();
+        let Some(location) = shard
+            .get(&selected.key)
+            .filter(|entry| {
+                entry.drive == selected.drive
+                    && entry.offset == selected.offset
+                    && selected.segment.ptr_eq(&Arc::downgrade(&entry.segment))
+            })
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        self.append_locked(state, &mut writer, &selected.key, &[], now_ms, true)?;
+        shard.remove(&selected.key);
+        drop(shard);
+        self.remove_live_bytes(&location);
+        Ok(true)
     }
 
     /// Deletes `key`: a tombstone is appended to its drive so the delete
@@ -916,6 +971,36 @@ mod tests {
         let (reopened, report) = open(&dirs);
         assert_eq!(report.resealed, 1, "only the segment written after recovery was open");
         assert_eq!(reopened.len(), 12);
+    }
+
+    #[test]
+    fn conditional_delete_never_appends_a_tombstone_for_a_replaced_entry() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 2);
+        let stale_after_reopen = {
+            let (store, _) = open(&dirs);
+            store.put(0, "key", b"same", 10).unwrap();
+            let old = store.select_for_delete(0, "key").unwrap();
+            assert!(store.select_for_delete(1, "key").is_none());
+            assert!(store.select_for_delete(0, "absent").is_none());
+            assert!(store.delete("key", 10).unwrap());
+            assert_eq!(store.put(0, "key", b"same", 10).unwrap(), PutOutcome::Written);
+            assert!(!store.delete_selected(old, 11).unwrap());
+            assert_eq!(store.get("key").unwrap().unwrap().as_slice(), b"same");
+            store.select_for_delete(0, "key").unwrap()
+        };
+        {
+            let (store, report) = open(&dirs);
+            assert_eq!(report.tombstones, 1);
+            assert!(!store.delete_selected(stale_after_reopen, 12).unwrap());
+            let first = store.select_for_delete(0, "key").unwrap();
+            let second = store.select_for_delete(0, "key").unwrap();
+            assert!(store.delete_selected(first, 13).unwrap());
+            assert!(!store.delete_selected(second, 14).unwrap());
+        }
+        let (store, report) = open(&dirs);
+        assert_eq!(report.tombstones, 2);
+        assert!(!store.contains("key"));
     }
 
     #[test]

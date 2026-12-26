@@ -2784,14 +2784,24 @@ fn set_replication_rule_commit(metadata: &mut BucketMetadata, commit: &Replicati
     Ok(())
 }
 
-/// Holds one migration configuration revision stable through a checkpoint commit.
-pub struct BucketMigrationRevisionFence {
+/// Holds a bucket incarnation and its settings revision through a local commit.
+pub struct BucketSettingsRevisionFence {
     transaction: rustfs_lock::NamespaceLockGuard,
     lifecycle: crate::store::BucketIncarnationFenceGuard,
     _topology: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
-impl BucketMigrationRevisionFence {
+/// Compatibility name for the migration checkpoint fence.
+pub type BucketMigrationRevisionFence = BucketSettingsRevisionFence;
+
+impl BucketSettingsRevisionFence {
+    /// Check the held locks again after scheduling a blocking engine write.
+    pub fn is_current(&self, store: &ECStore, bucket: &str) -> bool {
+        !store.is_retired()
+            && store.validate_bucket_incarnation_fence(&self.lifecycle, bucket).is_ok()
+            && BucketMetadataSys::ensure_transaction_lock_held(bucket, &self.transaction).is_ok()
+    }
+
     /// Propagate loss of either namespace lock into the checkpoint commit checks.
     pub fn attach_to_object_options(&self, opts: &mut ObjectOptions) {
         self.lifecycle.attach_to_object_options(opts);
@@ -2824,32 +2834,66 @@ impl BucketSettingsSnapshot {
         incarnation: Uuid,
         revision: OffsetDateTime,
     ) -> Result<BucketMigrationRevisionFence> {
+        let (fence, metadata) = Self::settings_fence(store, bucket, incarnation, "odm_backfill_cancel").await?;
+        if metadata
+            .on_demand_migration_config()
+            .is_none_or(|(_, updated)| updated != revision)
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(fence)
+    }
+
+    /// Fence a local engine mutation against rebinding and bucket recreation.
+    ///
+    /// # Errors
+    /// Refuses a stale store, identity or binding, including an identical binding
+    /// republished with a newer revision.
+    pub async fn fence_engine_revision(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        observed: &BucketEngineSnapshot,
+    ) -> Result<BucketSettingsRevisionFence> {
+        let (fence, metadata) = Self::settings_fence(store, bucket, observed.bucket_incarnation, "engine_entry_delete").await?;
+        if metadata
+            .engine_config()
+            .is_none_or(|(binding, updated)| binding != observed.binding.as_slice() || updated != observed.updated_at)
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(fence)
+    }
+
+    async fn settings_fence(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        incarnation: Uuid,
+        purpose: &'static str,
+    ) -> Result<(BucketSettingsRevisionFence, Arc<BucketMetadata>)> {
         // Match bucket settings writes: topology, bucket lifecycle, then metadata transaction.
         let topology = store.ctx.bucket_topology_gate().read_owned().await;
         let sys = require_bucket_metadata_sys_in(&store.ctx)?.read().await.clone();
         let owner = sys.object_store_if_live().filter(|owner| Arc::ptr_eq(owner, store));
         let owner = owner.ok_or(Error::PreconditionFailed)?;
         let lifecycle = store.acquire_bucket_incarnation_fence(bucket, incarnation).await?;
-        let transaction =
-            acquire_metadata_transaction_guard(owner, bucket, "odm_backfill_cancel", rustfs_lock::LockType::Shared).await?;
+        let transaction = acquire_metadata_transaction_guard(owner, bucket, purpose, rustfs_lock::LockType::Shared).await?;
         let authority = sys
             .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
             .await?;
         BucketMetadataSys::ensure_transaction_lock_held(bucket, &transaction)?;
         store.validate_bucket_incarnation_fence(&lifecycle, bucket)?;
         let metadata = Self::settings_metadata(bucket, authority)?.ok_or(Error::PreconditionFailed)?;
-        if metadata.bucket_incarnation_id != incarnation
-            || metadata
-                .on_demand_migration_config()
-                .is_none_or(|(_, updated_at)| updated_at != revision)
-        {
+        if metadata.bucket_incarnation_id != incarnation {
             return Err(Error::PreconditionFailed);
         }
-        Ok(BucketMigrationRevisionFence {
-            lifecycle,
-            transaction,
-            _topology: topology,
-        })
+        Ok((
+            BucketSettingsRevisionFence {
+                lifecycle,
+                transaction,
+                _topology: topology,
+            },
+            metadata,
+        ))
     }
 
     fn settings_metadata(bucket: &str, authority: BucketMetadataAuthority) -> Result<Option<Arc<BucketMetadata>>> {
@@ -7532,6 +7576,51 @@ mod tests {
         let metadata = updated.metadata().expect("source bucket exists");
         assert!(metadata.replication_config_xml.is_empty());
         assert_eq!(metadata.bucket_targets_config_json, target_data);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn engine_revision_fence_rejects_rebinding_and_a_different_bucket() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "kv-entry-conditional";
+        let other = "kv-entry-other";
+        let config = crate::bucket::metadata::BUCKET_ENGINE_CONFIG;
+        let raw = br#"{"engine":"kv-cache","config_version":1,"config":{}}"#;
+        for name in [bucket, other] {
+            store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+            store.update_bucket_metadata_config(name, config, raw.to_vec()).await.unwrap();
+        }
+        let observed = read_scoped_engine_snapshot(&store, bucket).await.unwrap().unwrap();
+        assert!(
+            BucketSettingsSnapshot::fence_engine_revision(&store, other, &observed)
+                .await
+                .is_err()
+        );
+        let fence = BucketSettingsSnapshot::fence_engine_revision(&store, bucket, &observed)
+            .await
+            .unwrap();
+        assert!(fence.is_current(&store, bucket));
+        let writer = store.update_bucket_metadata_config(bucket, config, Vec::new());
+        tokio::pin!(writer);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut writer)
+                .await
+                .is_err()
+        );
+        drop(fence);
+        tokio::time::timeout(std::time::Duration::from_secs(10), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .update_bucket_metadata_config(bucket, config, raw.to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(
+            BucketSettingsSnapshot::fence_engine_revision(&store, bucket, &observed).await,
+            Err(Error::PreconditionFailed)
+        ));
     }
 
     #[tokio::test]

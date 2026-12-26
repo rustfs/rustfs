@@ -73,7 +73,7 @@ impl Planned {
     }
 }
 
-fn classify(error: S3Error) -> Outcome {
+pub(super) fn classify(error: S3Error) -> Outcome {
     match error.code() {
         S3ErrorCode::AccessDenied => Outcome::Denied,
         S3ErrorCode::PreconditionFailed | S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion | S3ErrorCode::NoSuchBucket => {
