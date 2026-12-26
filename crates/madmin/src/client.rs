@@ -692,6 +692,17 @@ impl AdminClient {
         body: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<reqwest::Request, AdminClientError> {
+        self.signed_request(method, url, body, content_type, rustfs_signer::constants::UNSIGNED_PAYLOAD)
+    }
+
+    fn signed_request(
+        &self,
+        method: Method,
+        url: reqwest::Url,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+        payload_hash: &str,
+    ) -> Result<reqwest::Request, AdminClientError> {
         let authority = match (url.host_str(), url.port()) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
             (Some(host), None) => host.to_string(),
@@ -701,7 +712,7 @@ impl AdminClient {
             .method(method.clone())
             .uri(self.signing_uri(&url)?)
             .header(http::header::HOST, &authority)
-            .header("x-amz-content-sha256", rustfs_signer::constants::UNSIGNED_PAYLOAD);
+            .header("x-amz-content-sha256", payload_hash);
         if let Some(content_type) = content_type {
             builder = builder.header(http::header::CONTENT_TYPE, content_type);
         }
@@ -710,14 +721,15 @@ impl AdminClient {
         let unsigned = builder
             .body(())
             .map_err(|err| AdminClientError::InvalidEndpoint(format!("build request failed: {err}")))?;
-        let signed = rustfs_signer::sign_v4(
+        let signed = rustfs_signer::try_sign_v4(
             unsigned,
-            body.len() as i64,
+            i64::try_from(body.len()).map_err(|_| AdminClientError::InvalidEndpoint("admin request too large".into()))?,
             &self.access_key,
             &self.secret_key,
             &self.session_token,
             &self.region,
-        );
+        )
+        .map_err(|_| AdminClientError::InvalidEndpoint("unable to sign admin request".into()))?;
 
         let mut request = self
             .http
