@@ -275,14 +275,14 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations and legacy metadata repairs. Read export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation and recovery retries. Read export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
           {
             "name": "target",
             "in": "query",
             "schema": {
               "type": "string",
-              "pattern": "^(groups|buckets|siteReplication|tiers|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
+              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
             }
           },
           {
@@ -330,7 +330,7 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read an authorized operation by its returned name. Bucket imports, exports, repairs, tier changes and site service account rotations require the original scope and credential. A missing, expired or replaced receipt returns 404.",
+        "description": "Read an authorized operation by its returned name. Recheck the original permissions, resource and credential, including transition recovery and site membership. A missing or expired receipt returns 404.",
         "parameters": [
           {
             "name": "operation",
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -1101,7 +1101,7 @@
         "/buckets/{bucket}/lifecycle:saveRule": {
           "post": {
             "operationId": "SaveBucketLifecycleRule",
-            "description": "Create or update one rule from its standard or hourly etag. Requires s3:GetBucketLifecycle and s3:PutBucketLifecycle. Other rules and the other kind stay unchanged.",
+            "description": "Create or update one rule from its standard or hourly etag. Requires s3:GetBucketLifecycle and s3:PutBucketLifecycle. Other rules and the other kind stay unchanged. An optional requestId durably identifies this mutation. A replay checks current permissions before returning the original result. A different request with the same ID conflicts.",
             "parameters": [
               {
                 "name": "bucket",
@@ -1136,6 +1136,9 @@
               },
               "default": {
                 "$ref": "#/components/responses/Error"
+              },
+              "409": {
+                "$ref": "#/components/responses/Error"
               }
             }
           }
@@ -1143,7 +1146,7 @@
         "/buckets/{bucket}/lifecycle:removeRule": {
           "post": {
             "operationId": "RemoveBucketLifecycleRule",
-            "description": "Remove one rule from its standard or hourly etag. Requires s3:GetBucketLifecycle and s3:PutBucketLifecycle. Removing the last rule clears only its kind.",
+            "description": "Remove one rule from its standard or hourly etag. Requires s3:GetBucketLifecycle and s3:PutBucketLifecycle. Removing the last rule clears only its kind. An optional requestId durably identifies this mutation. A replay checks current permissions before returning the original result. A different request with the same ID conflicts.",
             "parameters": [
               {
                 "name": "bucket",
@@ -1177,6 +1180,9 @@
                 }
               },
               "default": {
+                "$ref": "#/components/responses/Error"
+              },
+              "409": {
                 "$ref": "#/components/responses/Error"
               }
             }
@@ -1619,21 +1625,45 @@
       "/buckets/{bucket}/replication:removeRule": {
         "post": {
           "operationId": "RemoveBucketReplicationRule",
-          "description": "Remove one operator-managed rule at the supplied configuration revision with s3:GetReplicationConfiguration and s3:PutReplicationConfiguration. Configured targets are preserved. Stale revisions return 409.",
+          "description": "Remove one operator-managed rule at the supplied configuration revision with s3:GetReplicationConfiguration and s3:PutReplicationConfiguration. Configured targets are preserved. Stale revisions return 409. Reusing a requestId only returns the original removal result for the same caller, bucket incarnation and input, subject to current permissions.",
           "parameters": [
-            {"name": "bucket", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}}
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            }
           ],
           "requestBody": {
             "required": true,
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RemoveBucketReplicationRuleRequest"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoveBucketReplicationRuleRequest"
+                }
+              }
+            }
           },
           "responses": {
             "200": {
               "description": "Committed local removal and peer propagation status when applicable.",
-              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReplicationChange"}}}
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ReplicationChange"
+                  }
+                }
+              }
             },
-            "409": {"$ref": "#/components/responses/Error"},
-            "default": {"$ref": "#/components/responses/Error"}
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
           }
         }
       },
@@ -1757,7 +1787,7 @@
       "/buckets/{bucket}/replicationTargets/{target}": {
         "delete": {
           "operationId": "DeleteReplicationTarget",
-          "description": "Remove one unused replication target with admin:SetBucketTarget on the source bucket. Checks the target etag and all rule references under the same metadata transaction, including disabled rules and legacy Role.",
+          "description": "Remove one unused replication target with admin:SetBucketTarget on the source bucket. Checks the target etag and all rule references under the same metadata transaction, including disabled rules and legacy Role. Reusing a requestId only returns the original removal result for the same caller, bucket incarnation and input, subject to current permissions.",
           "parameters": [
             {
               "name": "bucket",
@@ -1783,6 +1813,16 @@
               "required": true,
               "schema": {
                 "type": "string"
+              }
+            },
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
               }
             }
           ],
@@ -3034,62 +3074,169 @@
         "operationId": "GetBucketSettings",
         "description": "Reads the selected settings from one bucket metadata revision. Omit sections for all seven or repeat sections for distinct names. Each section checks its S3 read action independently. Quota uses the same access and projection as GetBucketQuota FULL. No eligible section returns 403.",
         "parameters": [
-          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
           {
-            "name": "sections", "in": "query", "style": "form", "explode": true,
+            "name": "bucket",
+            "in": "path",
+            "required": true,
             "schema": {
-              "type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 7,
-              "items": { "type": "string", "enum": ["policy", "encryption", "cors", "tags", "objectLock", "versioning", "quota"] }
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "sections",
+            "in": "query",
+            "style": "form",
+            "explode": true,
+            "schema": {
+              "type": "array",
+              "uniqueItems": true,
+              "minItems": 1,
+              "maxItems": 7,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "encryption",
+                  "cors",
+                  "tags",
+                  "objectLock",
+                  "versioning",
+                  "quota"
+                ]
+              }
             }
           }
         ],
         "responses": {
           "200": {
             "description": "Only requested sections have a status. Only AVAILABLE sections have a value. AVAILABLE and NOT_CONFIGURED sections carry per-incarnation configuration etags.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketSettings" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketSettings"
+                }
+              }
+            }
           },
-          "default": { "$ref": "#/components/responses/Error" }
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       },
       "patch": {
         "operationId": "UpdateBucketSettings",
-        "description": "Replaces one settings section selected by updateMask. Tags require s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. CORS requires s3:PutBucketCors and the current cors etag. Default encryption requires s3:PutBucketEncryption and the current encryption etag. Policy requires s3:PutBucketPolicy, the current policy etag and the current bindingEtag for KV buckets. Policy follows S3 validation and public access block rules. Object Lock requires s3:PutBucketObjectLockConfiguration, the current objectLock etag, and already enabled Object Lock and full versioning. Omitting defaultRetention removes the bucket default while Object Lock remains enabled. Versioning requires s3:PutBucketVersioning and the current versioning etag. Existing versioning extensions are preserved, and suspension requires a bucket without Object Lock or replication. The response includes only the selected section and checks its read permission independently.",
+        "description": "Replaces one settings section selected by updateMask. Tags require s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. CORS requires s3:PutBucketCors and the current cors etag. Default encryption requires s3:PutBucketEncryption and the current encryption etag. Policy requires s3:PutBucketPolicy, the current policy etag and the current bindingEtag for KV buckets. Policy follows S3 validation and public access block rules. Object Lock requires s3:PutBucketObjectLockConfiguration, the current objectLock etag, and already enabled Object Lock and full versioning. Omitting defaultRetention removes the bucket default while Object Lock remains enabled. Versioning requires s3:PutBucketVersioning and the current versioning etag. Existing versioning extensions are preserved, and suspension requires a bucket without Object Lock or replication. The response includes only the selected section and checks its read permission independently. An optional requestId durably identifies this mutation. A replay checks current permissions before returning the original result. A different request with the same ID conflicts.",
         "parameters": [
-          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } },
-          { "name": "updateMask", "in": "query", "required": true, "schema": { "type": "string", "enum": ["tags", "cors", "encryption", "policy", "objectLock", "versioning"] } }
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "tags",
+                "cors",
+                "encryption",
+                "policy",
+                "objectLock",
+                "versioning"
+              ]
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "description": "Canonical UUIDv4. Reuse only with the original operation, caller, bucket incarnation, and arguments."
+            }
+          }
         ],
         "requestBody": {
           "required": true,
-          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateBucketSettingsRequest" } } }
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBucketSettingsRequest"
+              }
+            }
+          }
         },
         "responses": {
           "200": {
             "description": "Committed. PERMISSION_DENIED redacts the section value, etag and any binding. UNAVAILABLE means the committed revision could not be read back.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketSettings" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketSettings"
+                }
+              }
+            }
           },
-          "409": { "$ref": "#/components/responses/Error" },
-          "default": { "$ref": "#/components/responses/Error" }
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
     "/buckets/{bucket}/settings:clear": {
       "post": {
         "operationId": "ClearBucketSetting",
-        "description": "Clears one settings section. Clearing tags preserves Swift metadata and requires s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. Clearing CORS requires s3:DeleteBucketCors and the current cors etag. Clearing default encryption requires s3:PutBucketEncryption and the current encryption etag. Clearing policy requires s3:DeleteBucketPolicy, the current policy etag and the current bindingEtag for KV buckets. The response includes only the selected section and checks its read permission independently.",
+        "description": "Clears one settings section. Clearing tags preserves Swift metadata and requires s3:PutBucketTagging, the current tags etag and the current bindingEtag for KV buckets. Clearing CORS requires s3:DeleteBucketCors and the current cors etag. Clearing default encryption requires s3:PutBucketEncryption and the current encryption etag. Clearing policy requires s3:DeleteBucketPolicy, the current policy etag and the current bindingEtag for KV buckets. The response includes only the selected section and checks its read permission independently. An optional requestId durably identifies this mutation. A replay checks current permissions before returning the original result. A different request with the same ID conflicts.",
         "parameters": [
-          { "name": "bucket", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[^/]+$" } }
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
-          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClearBucketSettingRequest" } } }
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClearBucketSettingRequest"
+              }
+            }
+          }
         },
         "responses": {
           "200": {
             "description": "Committed. A readable section reports NOT_CONFIGURED. PERMISSION_DENIED and UNAVAILABLE omit the value, etag and binding.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BucketSettings" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketSettings"
+                }
+              }
+            }
           },
-          "409": { "$ref": "#/components/responses/Error" },
-          "default": { "$ref": "#/components/responses/Error" }
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -5518,10 +5665,357 @@
         }
       }
     },
+    "/transitionTransactions/{transaction}:reconcile": {
+      "post": {
+        "operationId": "ReconcileTransitionTransaction",
+        "description": "Requires admin:SetTier. Accepts signed JSON up to 16 KiB without query parameters. A preview returns a synchronous, non-retrievable Operation with a RecoveryResult and does not write. Actual submissions bind requestId to the caller and exact request. Replays never retry uncertain effects. A changed observation or an unconfirmed outcome after acceptance is reported in Operation.error without a response. Use the etag and unexpired observationReceipt from GetTransitionTransaction. Recheck the expired unknown-upload journal and remote probe. WOULD_DELETE_CANDIDATE means execution deletes only the observed exact version. A separate fresh observation proving the candidate missing is required for WOULD_FINALIZE_JOURNAL. Ambiguous and unversioned candidates are rejected. The actual operation name starts with operations/reconcile-transition-transaction-. Successful execution returns CANDIDATE_DELETED or JOURNAL_FINALIZED.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcileTransitionTransactionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Synchronous validation or a previously completed operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The operation is durable and can be read by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "transaction",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            }
+          }
+        ]
+      }
+    },
+    "/transitionState:reconcile": {
+      "post": {
+        "operationId": "ReconcileTransitionState",
+        "description": "Requires admin:SetTier. Accepts signed JSON up to 16 KiB without query parameters. A preview returns a synchronous, non-retrievable Operation with a RecoveryResult and does not write. Actual submissions bind requestId to the caller and exact request. Replays never retry uncertain effects. A changed observation or an unconfirmed outcome after acceptance is reported in Operation.error without a response. Omit planId only to preview unfiltered fleet readiness with the etag of GetTransitionState. For a specific object use the etag and unexpired planId from an exact bucket, object and version inspection. WOULD_MIGRATE returns the same plan without extending it. Execution checks the bucket incarnation, original physical sets, tier destination, source and fleet proof again. The actual operation name starts with operations/reconcile-transition-state-. Successful execution returns MIGRATED.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcileTransitionStateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Synchronous validation or a previously completed operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The operation is durable and can be read by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication:repair": {
+      "post": {
+        "operationId": "RepairSiteReplication",
+        "description": "Requires admin:SiteReplicationOperation. Sign the complete JSON request of at most 16 KiB. Validation returns an inline preview with planned totals and no durable operation or peer mutations. Supply a UUIDv4 requestId to recover the same operation after interruption. An explicit retry resumes only unconfirmed checkpoints if the signed plan still matches. Scoped repair and existing repair share a single execution lock. Up to 32 receipts are retained, with terminal results kept for 30 days. A full ledger rejects new submissions without evicting active or unexpired receipts.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepairSiteReplicationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A caller-owned Operation with a MigrationReport for successful or partial repair. Failed attempts without effects return an error and per-site details. Existing legacy repair records retain their previous visibility.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication:removeSites": {
+      "post": {
+        "operationId": "RemoveReplicationSites",
+        "description": "Requires admin:SiteReplicationRemove. Send signed JSON of at most 16 KiB. Every site must be single-node and advertise acknowledged cleanup for all participants. First validate the selected deployments and current topology etag with validateOnly set to true. The inline preview makes no changes. To confirm, submit the same selection and etag with validateOnly set to false and the returned planId. The plan is bound to the caller and protocol. Unavailable sites cannot be forcibly retired with this method. The server never falls back to legacy removal. Retain the UUIDv4 requestId to resume an interrupted operation. Terminal receipts are retained for 30 days with a limit of 32 unexpired entries.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveReplicationSitesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A preview returns SiteReplication with planId and removalProtocol. Confirmation starts an operation that waits for each original participant, including the selected sites. GetOperation returns the original result after cleanup. Without admin:SiteReplicationInfo the site list is withheld and sitesStatus is PERMISSION_DENIED.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication:addSites": {
+      "post": {
+        "operationId": "AddReplicationSites",
+        "description": "Requires admin:SiteReplicationAdd on a single-node deployment. Send signed JSON of at most 16 KiB. Register the S3 and management origins of every site before joining. Include all existing remote sites unchanged and at least one new remote site. The local site may be omitted. Supply the S3 CA as dataCaCertPem when needed. The management CA comes from the verified registration. Credentials are write-only. Retain the UUIDv4 requestId to read the original result after a disconnect. Reusing it never repeats the join. Terminal receipts are retained for 30 days with a limit of 32 live entries.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddReplicationSitesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The operation returns SiteReplication and confirmed progress. PARTIAL means a peer or bootstrap step was not confirmed. Reconcile the participating sites before starting a new request. An interrupted operation with no final receipt can report UNKNOWN. Without admin:SiteReplicationInfo the site list is withheld and sitesStatus is PERMISSION_DENIED.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/recoveryRecords/{record}:abandonRemoteCleanup": {
+      "post": {
+        "operationId": "AbandonRemoteCleanup",
+        "description": "Requires admin:SetTier. Signed JSON up to 16 KiB. Omit all confirmation fields for DRY_RUN. Use the observationReceipt from GetRecoveryRecord and the export ID and content checksum in the downloaded recovery export. DRY_RUN checks all evidence without writing and returns a short-lived receipt. Supply this receipt as observationReceipt for EXECUTE with both confirmations. The result receipt identifies the disposition. This does not delete the remote object.",
+        "parameters": [
+          {
+            "name": "record",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AbandonRemoteCleanupRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The validation or disposition receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/recoveryRecords/{record}:retryTransition": {
+      "post": {
+        "operationId": "RetryTransitionRecovery",
+        "description": "Requires admin:SetTier. Signed JSON up to 16 KiB. Omit all confirmation fields for DRY_RUN. Use the revision and sourceGenerationSha256 from GetRecoveryRecord. DRY_RUN returns a non-retrievable validation operation. EXECUTE requires confirm=true and rechecks the observed source before requesting a retry. A successful request does not imply that the transition has completed.",
+        "parameters": [
+          {
+            "name": "record",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryTransitionRecoveryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Synchronous validation or a previously completed operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The operation is durable and can be read by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/buckets/{bucket}/objectDeletions": {
       "post": {
         "operationId": "CreateObjectDeletion",
-        "description": "Plan an exact key, a directory prefix or up to 1000 individually selected keys in one ordinary bucket. Requires a signed JSON body of at most 1 MiB. Check list permissions on the actual prefix and delete permissions, retention and legal holds for each version. All versions includes delete markers. Skip replacements. Retrying a request ID only reads its original operation. Cancellation stops outstanding work and never restores deleted items. Available on a single node. KV keys require conditional engine deletion and are not accepted.",
+        "description": "Plan an exact key, a directory prefix or up to 1000 individually selected keys in one ordinary bucket. Requires a signed JSON body of at most 1 MiB. Check list permissions on the actual prefix and delete permissions, retention and legal holds for each version. All versions includes delete markers. Skip replacements. Retrying a request ID only reads its original operation. Cancellation stops outstanding work and never restores deleted items. Available on a single node. KV buckets require SELECTION, bindingEtag and exact unversioned keys. The engine binding and entry identity are checked again at execution.",
         "parameters": [
           {
             "name": "bucket",
@@ -5775,7 +6269,7 @@
     "/buckets/{bucket}": {
       "delete": {
         "operationId": "DeleteBucket",
-        "description": "Delete an empty bucket with s3:DeleteBucket and the etag from ListBucketSummaries. A stale incarnation returns ABORTED. No force option, request body or automatic replay is supported.",
+        "description": "Delete an empty bucket with s3:DeleteBucket and the etag from ListBucketSummaries. A stale incarnation returns ABORTED. Use the original requestId and etag to retrieve a completed deletion without deleting a replacement bucket. No force option or request body is supported.",
         "parameters": [
           {
             "name": "bucket",
@@ -5792,6 +6286,17 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Etag"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "description": "Canonical UUIDv4. Reuse only with the original operation, caller, bucket incarnation, and arguments."
             }
           }
         ],
@@ -7006,6 +7511,12 @@
                     "$ref": "#/components/schemas/HourlyLifecycleRule"
                   }
                 ]
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                "description": "Canonical UUIDv4. Reuse only with the original operation, caller, bucket incarnation, and arguments."
               }
             },
             "required": [
@@ -7081,6 +7592,12 @@
                 "type": "string",
                 "minLength": 1,
                 "description": "Current etag of the selected lifecycle kind."
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                "description": "Canonical UUIDv4. Reuse only with the original operation, caller, bucket incarnation, and arguments."
               }
             },
             "required": [
@@ -7586,8 +8103,19 @@
       "CancelBucketBackfillRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["runId"],
-        "properties": {"runId": {"type": "string", "format": "uuid"}}
+        "required": [
+          "runId"
+        ],
+        "properties": {
+          "runId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
       },
       "MigrationBackfillJob": {
         "type": "object",
@@ -7686,6 +8214,12 @@
               },
               {
                 "$ref": "#/components/schemas/SiteStatus"
+              },
+              {
+                "$ref": "#/components/schemas/RecoveryResult"
+              },
+              {
+                "$ref": "#/components/schemas/SiteReplication"
               },
               {
                 "type": "object",
@@ -7883,10 +8417,26 @@
       "RemoveBucketReplicationRuleRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["ruleId", "etag"],
+        "required": [
+          "ruleId",
+          "etag"
+        ],
         "properties": {
-          "ruleId": {"type": "string", "minLength": 1, "description": "The exact ruleId from the snapshot."},
-          "etag": {"type": "string", "minLength": 1, "description": "The rules section etag from the same snapshot."}
+          "ruleId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The exact ruleId from the snapshot."
+          },
+          "etag": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The rules section etag from the same snapshot."
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
         }
       },
       "ReplicationChange": {
@@ -8572,6 +9122,48 @@
             },
             "propagationStatus": {
               "$ref": "#/components/schemas/SectionStatus"
+            },
+            "planId": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{43}$"
+            },
+            "removalProtocol": {
+              "type": "string",
+              "const": "DURABLE_ALL_PEERS_V2"
+            },
+            "addProgress": {
+              "type": "object",
+              "required": [
+                "remoteCount",
+                "serviceAccountReady",
+                "joinedCount",
+                "synchronizedCount",
+                "topologyCommitted"
+              ],
+              "properties": {
+                "remoteCount": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "format": "int32"
+                },
+                "serviceAccountReady": {
+                  "type": "boolean"
+                },
+                "joinedCount": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "format": "int32"
+                },
+                "synchronizedCount": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "format": "int32"
+                },
+                "topologyCommitted": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
             }
           }
         },
@@ -9741,39 +10333,99 @@
       "ClearBucketTagsSettingRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["section", "etag"],
+        "required": [
+          "section",
+          "etag"
+        ],
         "properties": {
-          "section": { "type": "string", "const": "tags" },
-          "etag": { "$ref": "#/components/schemas/Etag" },
-          "bindingEtag": { "$ref": "#/components/schemas/Etag" }
+          "section": {
+            "type": "string",
+            "const": "tags"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "bindingEtag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "description": "Canonical UUIDv4. Reuse only with the original operation, caller, bucket incarnation, and arguments."
+          }
         }
       },
       "ClearBucketCorsSettingRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["section", "etag"],
+        "required": [
+          "section",
+          "etag"
+        ],
         "properties": {
-          "section": { "type": "string", "const": "cors" },
-          "etag": { "$ref": "#/components/schemas/Etag" }
+          "section": {
+            "type": "string",
+            "const": "cors"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "description": "Canonical UUIDv4. Reuse only with the original operation, caller, bucket incarnation, and arguments."
+          }
         }
       },
       "ClearBucketEncryptionSettingRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["section", "etag"],
+        "required": [
+          "section",
+          "etag"
+        ],
         "properties": {
-          "section": { "type": "string", "const": "encryption" },
-          "etag": { "$ref": "#/components/schemas/Etag" }
+          "section": {
+            "type": "string",
+            "const": "encryption"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "description": "Canonical UUIDv4. Reuse only with the original operation, caller, bucket incarnation, and arguments."
+          }
         }
       },
       "ClearBucketPolicySettingRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["section", "etag"],
+        "required": [
+          "section",
+          "etag"
+        ],
         "properties": {
-          "section": { "type": "string", "const": "policy" },
-          "etag": { "$ref": "#/components/schemas/Etag" },
-          "bindingEtag": { "$ref": "#/components/schemas/Etag" }
+          "section": {
+            "type": "string",
+            "const": "policy"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "bindingEtag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "description": "Canonical UUIDv4. Reuse only with the original operation, caller, bucket incarnation, and arguments."
+          }
         }
       },
       "BucketSettings": {
@@ -10431,6 +11083,13 @@
           },
           "planId": {
             "type": "string"
+          },
+          "sites": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiteRepairResult"
+            },
+            "description": "Repair task counts for each selected remote deployment."
           }
         }
       },
@@ -12262,6 +12921,408 @@
           "etag"
         ]
       },
+      "RecoveryResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "type": "string",
+            "minLength": 1
+          },
+          "receipt": {
+            "type": "string"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          },
+          "planId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ]
+      },
+      "ReconcileTransitionTransactionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "observationReceipt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          },
+          "validateOnly": {
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "etag",
+          "observationReceipt",
+          "validateOnly"
+        ]
+      },
+      "ReconcileTransitionStateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "validateOnly": {
+            "type": "boolean"
+          },
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "etag",
+          "validateOnly"
+        ],
+        "if": {
+          "properties": {
+            "validateOnly": {
+              "const": false
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "planId"
+          ]
+        }
+      },
+      "RepairSiteReplicationRequest": {
+        "type": "object",
+        "required": [
+          "sites",
+          "validateOnly"
+        ],
+        "properties": {
+          "sites": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^(?:replicationSites/)?(?!\\.{1,2}$)[A-Za-z0-9._-]{1,255}$"
+            },
+            "description": "Remote deployments only. Duplicate aliases are invalid."
+          },
+          "buckets": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^(?:buckets/)?[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+            },
+            "description": "Omit for full site repair, including IAM. A bucket selection excludes IAM and all other buckets."
+          },
+          "validateOnly": {
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SiteRepairResult": {
+        "type": "object",
+        "required": [
+          "site",
+          "planned",
+          "completed",
+          "failed",
+          "state"
+        ],
+        "properties": {
+          "site": {
+            "type": "string",
+            "pattern": "^replicationSites/[A-Za-z0-9._-]{1,255}$"
+          },
+          "planned": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "completed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failed": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "VALIDATED",
+              "PENDING",
+              "RUNNING",
+              "PARTIAL",
+              "SUCCEEDED",
+              "FAILED",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "RemoveReplicationSitesRequest": {
+        "type": "object",
+        "required": [
+          "sites",
+          "etag",
+          "validateOnly"
+        ],
+        "properties": {
+          "sites": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(?:replicationSites/)?(?!\\.{1,2}$)[A-Za-z0-9._-]{1,255}$"
+            },
+            "uniqueItems": true,
+            "minItems": 1,
+            "description": "Select remote deployments explicitly. A display name does not identify a deployment."
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "planId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{43}$"
+          },
+          "validateOnly": {
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "validateOnly": {
+                "const": true
+              }
+            },
+            "not": {
+              "required": [
+                "planId"
+              ]
+            }
+          },
+          {
+            "properties": {
+              "validateOnly": {
+                "const": false
+              }
+            },
+            "required": [
+              "planId"
+            ]
+          }
+        ]
+      },
+      "AddReplicationSitesRequest": {
+        "type": "object",
+        "required": [
+          "sites",
+          "etag"
+        ],
+        "properties": {
+          "sites": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiteInput"
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SiteInput": {
+        "type": "object",
+        "required": [
+          "displayName",
+          "s3Endpoint",
+          "adminEndpoint",
+          "credentials"
+        ],
+        "properties": {
+          "displayName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Unique name of at most 255 UTF-8 bytes, without surrounding whitespace or control characters."
+          },
+          "s3Endpoint": {
+            "type": "string",
+            "minLength": 1,
+            "format": "uri",
+            "description": "Canonical HTTP or HTTPS origin, without credentials, path, query or fragment."
+          },
+          "adminEndpoint": {
+            "type": "string",
+            "minLength": 1,
+            "format": "uri",
+            "description": "Canonical HTTP or HTTPS origin, without credentials, path, query or fragment."
+          },
+          "credentials": {
+            "type": "object",
+            "required": [
+              "accessKey",
+              "secretKey"
+            ],
+            "properties": {
+              "accessKey": {
+                "type": "string",
+                "minLength": 1,
+                "writeOnly": true
+              },
+              "secretKey": {
+                "type": "string",
+                "minLength": 1,
+                "writeOnly": true
+              },
+              "dataCaCertPem": {
+                "type": "string",
+                "minLength": 1,
+                "writeOnly": true
+              }
+            },
+            "additionalProperties": false,
+            "writeOnly": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "AbandonRemoteCleanupRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "DRY_RUN",
+              "EXECUTE"
+            ]
+          },
+          "observationReceipt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "exportId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "exportSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "reasonCode": {
+            "type": "string",
+            "enum": [
+              "LEGACY_REMOTE_CLEANUP_ABANDONED"
+            ]
+          },
+          "confirm": {
+            "enum": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "acknowledgeRemoteCleanupAbandoned": {
+            "enum": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "mode",
+          "observationReceipt",
+          "exportId",
+          "exportSha256",
+          "reasonCode"
+        ]
+      },
+      "RetryTransitionRecoveryRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "DRY_RUN",
+              "EXECUTE"
+            ]
+          },
+          "expectedControlRevision": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,19}$",
+            "description": "A positive uint64 revision in canonical decimal form."
+          },
+          "expectedSourceGenerationSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "confirm": {
+            "enum": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "mode",
+          "expectedControlRevision",
+          "expectedSourceGenerationSha256"
+        ]
+      },
       "CreateObjectDeletionRequest": {
         "oneOf": [
           {
@@ -12394,6 +13455,10 @@
               },
               "confirm": {
                 "const": true
+              },
+              "bindingEtag": {
+                "$ref": "#/components/schemas/Etag",
+                "description": "Required only for a selection of exact, unversioned KV keys from this engine binding."
               }
             }
           }
@@ -12973,6 +14038,10 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
           }
         },
         "anyOf": [
