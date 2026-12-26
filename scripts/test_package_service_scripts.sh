@@ -430,10 +430,13 @@ diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 # file path; protected system paths and multi-token values are skipped.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
 RUSTFS_CONFIG_FILE=/etc/rustfs/pool.env
-RUSTFS_CONFIG_FILE="/srv/a /srv/b"
+RUSTFS_CONFIG_FILE=/srv/a /srv/b
 ENVEOF
 run_script after-install configure 1.0.1
-[[ ! -e $dropin_file ]]
+if [[ -e $dropin_file ]]; then
+  echo "FAIL: protected or multi-token RUSTFS_CONFIG_FILE entered the drop-in" >&2
+  exit 1
+fi
 
 # Overlapping ranges are deduplicated before consuming budget, so the final
 # unique paths still fit even when the token expands past the remaining budget.
