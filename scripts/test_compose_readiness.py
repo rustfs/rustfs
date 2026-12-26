@@ -3,6 +3,7 @@
 
 import json
 import os
+import secrets
 import subprocess
 import tempfile
 import threading
@@ -141,6 +142,67 @@ class ComposeReadiness(unittest.TestCase):
                                 )
                                 self.assertEqual(run.returncode == 0, index == 0, run.stderr)
                                 self.assertEqual(server.requests, ["/health/ready"])
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+class EntrypointReadiness(unittest.TestCase):
+    def test_entrypoint_bootstrap(self):
+        with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Endpoint) as server:
+            root = Path(tmp)
+            (root / "buckets.json").write_text('["probe-bucket"]')
+            (root / "public-access-block.json").write_bytes((ROOT / "bootstrap/public-access-block.json").read_bytes())
+            # Run the normal entrypoint. Replace only the two image binaries.
+            entry = (
+                (ROOT / "entrypoint.sh")
+                .read_text()
+                .replace("/usr/bin/rustfs", "./rustfs")
+                .replace("/usr/bin/rc", "./rc")
+            )
+            (root / "rustfs").write_text(
+                '#!/bin/sh\nwhile [ -d "$RUSTFS_VOLUMES" ] && [ ! -f done ]; do sleep 0.05; done\n'
+            )
+            (root / "rc").write_text(
+                '#!/bin/sh\n[ "$3" = --help ] && exit 0\necho "$2" >> calls\nif [ "$3" = set ]; then touch done; fi\n'
+            )
+            for name in ("rc", "rustfs"):
+                (root / name).chmod(0o700)
+            env = dict(
+                PATH=os.environ["PATH"],
+                RUSTFS_BOOTSTRAP_DIR=tmp,
+                RUSTFS_BOOTSTRAP_ENDPOINT=f"http://127.0.0.1:{server.server_port}",
+                RUSTFS_BOOTSTRAP_TIMEOUT="1",
+                RUSTFS_VOLUMES=str(root / "data"),
+                RUSTFS_ACCESS_KEY=secrets.token_hex(8),
+                RUSTFS_SECRET_KEY=secrets.token_hex(16),
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for response in [
+                    (302, READY, {}),
+                    (200, b"<html>Log in</html>", {"Content-Type": "text/html"}),
+                    (200, READY, {"Age": "42"}),
+                    (200, b'{"status":"ok","ready":false}', {}),
+                    (200, READY, {}),
+                ]:
+                    with self.subTest(response=response):
+                        for marker in ("calls", "done"):
+                            (root / marker).unlink(missing_ok=True)
+                        server.response = response
+                        server.requests = []
+                        run = subprocess.run(["sh", "-ec", entry], cwd=root, env=env, capture_output=True, timeout=8)
+                        self.assertEqual(server.requests, ["/health/ready"])
+                        if response == (200, READY, {}):
+                            self.assertEqual(run.returncode, 0, run.stderr)
+                            self.assertEqual(
+                                (root / "calls").read_text().splitlines(), ["create", "public-access-block"]
+                            )
+                        else:
+                            self.assertFalse((root / "calls").exists(), "unready server received bootstrap writes")
+                            self.assertNotEqual(run.returncode, 0)
+                            self.assertIn(b"did not become ready", run.stderr)
             finally:
                 server.shutdown()
                 thread.join()

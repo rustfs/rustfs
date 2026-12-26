@@ -373,6 +373,19 @@ bootstrap_bucket_config() {
   return 0
 }
 
+bootstrap_ready() {
+  [ "$1" -gt 0 ] || return 1
+  if [ "$1" -gt 5 ]; then set -- 5; fi
+  reply=$(curl --disable --noproxy '*' -sS --connect-timeout 3 --max-time "$1" \
+    -H 'Cache-Control: no-cache, no-store' -w '\n%{http_code}\n%{header_json}' "$BOOTSTRAP_HEALTH_URL") || return 1
+  printf '%s\n' "$reply" | jq -se '
+    length == 3 and .[1] == 200 and .[0].status == "ok" and .[0].ready == true and
+    (.[2]["content-type"][0] | split(";")[0] | ascii_downcase) == "application/json" and
+    (.[2].age // ["0"]) == ["0"] and
+    (.[2].date[0] | strptime("%a, %d %b %Y %H:%M:%S GMT") | mktime | now - . | fabs) <= 10
+  '
+}
+
 cleanup_bootstrap() {
   if [ -n "${RUSTFS_PID:-}" ]; then
     kill "$RUSTFS_PID" 2>/dev/null || true
@@ -513,7 +526,6 @@ if [ "$1" = "/usr/bin/rustfs" ]; then
       ''|*[!0-9]*|0) echo "ERROR: RUSTFS_BOOTSTRAP_TIMEOUT must be a positive integer number of seconds." >&2; exit 1 ;;
     esac
     [ "$BOOTSTRAP_TIMEOUT" -le 3600 ] || { echo "ERROR: RUSTFS_BOOTSTRAP_TIMEOUT must not exceed 3600 seconds." >&2; exit 1; }
-    MAX_BOOTSTRAP_ATTEMPTS=$(((BOOTSTRAP_TIMEOUT + 1) / 2))
 
     "$@" &
     RUSTFS_PID=$!
@@ -523,12 +535,14 @@ if [ "$1" = "/usr/bin/rustfs" ]; then
     trap 'exit 143' TERM
 
     BOOTSTRAP_HEALTH_URL="${BOOTSTRAP_ENDPOINT%/}/health/ready"
-    attempt=0
-    while ! curl -fsS "$BOOTSTRAP_HEALTH_URL" >/dev/null 2>&1; do
+    # Include slow HTTP requests in the overall readiness budget.
+    deadline=$(( $(date +%s) + BOOTSTRAP_TIMEOUT ))
+    remaining=$BOOTSTRAP_TIMEOUT
+    while ! bootstrap_ready "$remaining" >/dev/null 2>&1; do
       kill -0 "$RUSTFS_PID" 2>/dev/null || { echo "ERROR: RustFS exited before becoming ready for bootstrap." >&2; exit 1; }
-      attempt=$((attempt + 1))
-      [ "$attempt" -lt "$MAX_BOOTSTRAP_ATTEMPTS" ] || { echo "ERROR: RustFS did not become ready for bootstrap at RUSTFS_BOOTSTRAP_ENDPOINT within RUSTFS_BOOTSTRAP_TIMEOUT." >&2; exit 1; }
+      [ "$((deadline - $(date +%s)))" -gt 2 ] || { echo "ERROR: RustFS did not become ready for bootstrap at RUSTFS_BOOTSTRAP_ENDPOINT within RUSTFS_BOOTSTRAP_TIMEOUT." >&2; exit 1; }
       sleep 2
+      remaining=$((deadline - $(date +%s)))
     done
 
     set +e
