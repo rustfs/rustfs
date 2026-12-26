@@ -2156,19 +2156,24 @@ mod tests {
         for offset_date in [
             "2026-01-01T00:00:00+05:00",
             "2026-01-01T00:00:00-05:00",
-            "2025-12-31T19:00:00-05:00",
+            "2026-01-01T01:00:00Z",
         ] {
             let err = expiration_rule(offset_date)
                 .validate(&ObjectLockConfiguration::default())
                 .await
-                .expect_err("non-UTC offset must not satisfy midnight UTC");
+                .expect_err("non-midnight UTC instant must be rejected");
             assert_eq!(err.to_string(), ERR_LIFECYCLE_INVALID_EXPIRATION_DATE_NOT_MIDNIGHT, "{offset_date}");
         }
-        for utc_date in ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00"] {
+        for utc_date in [
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T05:00:00+05:00",
+            "2025-12-31T19:00:00-05:00",
+        ] {
             expiration_rule(utc_date)
                 .validate(&ObjectLockConfiguration::default())
                 .await
-                .expect("UTC midnight must be accepted");
+                .expect("midnight UTC instant must be accepted");
         }
 
         let transition = |date: &str| PersistedTransition {
@@ -2179,10 +2184,14 @@ mod tests {
         for offset_date in ["2026-01-01T00:00:00+05:00", "2026-01-01T00:00:00-05:00"] {
             assert!(transition(offset_date).validate().is_err(), "{offset_date}");
         }
-        for utc_date in ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00"] {
+        for utc_date in [
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T05:00:00+05:00",
+        ] {
             transition(utc_date)
                 .validate()
-                .expect("UTC midnight transition must be accepted");
+                .expect("midnight UTC transition instant must be accepted");
         }
     }
 

@@ -509,7 +509,7 @@ const EVERY_MEMBER: &str = "<LifecycleConfiguration><Rule><Status>Enabled</Statu
 </Filter><Transition><Days>1</Days><StorageClass>WARM</StorageClass></Transition></Rule><Rule><ID>markers</ID>\
 <Status>Disabled</Status><Filter><Prefix>markers/</Prefix></Filter><DelMarkerExpiration><Days>4</Days>\
 </DelMarkerExpiration></Rule></LifecycleConfiguration>";
-/// A midnight in the local time of a +08:00 offset.
+/// Local wall-clock midnight at +08:00, which is not midnight UTC.
 const OFFSET_MIDNIGHT: &str = "<LifecycleConfiguration><Rule><ID>offset</ID><Status>Disabled</Status><Filter><Prefix>a/\
 </Prefix></Filter><Expiration><Date>2099-01-01T00:00:00+08:00</Date></Expiration></Rule></LifecycleConfiguration>";
 /// A midnight in UTC, written in the local time of a +08:00 offset.
@@ -517,8 +517,10 @@ const OFFSET_UTC_MIDNIGHT: &str = "<LifecycleConfiguration><Rule><ID>offset</ID>
 </Prefix></Filter><Expiration><Date>2099-01-01T08:00:00+08:00</Date></Expiration></Rule></LifecycleConfiguration>";
 const OFFSET_TRANSITION: &str = "<LifecycleConfiguration><Rule><ID>days</ID><Status>Disabled</Status><Filter><Prefix>new/</Prefix>\
 </Filter><Transition><Days>10</Days><StorageClass>WARM</StorageClass></Transition></Rule><Rule><ID>date</ID><Status>Disabled</Status>\
-<Filter><Prefix>old/</Prefix></Filter><Transition><Date>1970-01-01T00:00:00-08:00</Date><StorageClass>WARM</StorageClass>\
+<Filter><Prefix>old/</Prefix></Filter><Transition><Date>2099-01-01T08:00:00+08:00</Date><StorageClass>WARM</StorageClass>\
 </Transition></Rule></LifecycleConfiguration>";
+const OFFSET_TRANSITION_WALL_MIDNIGHT: &str = "<LifecycleConfiguration><Rule><ID>date</ID><Status>Disabled</Status><Filter><Prefix>old/</Prefix>\
+</Filter><Transition><Date>2099-01-01T00:00:00-08:00</Date><StorageClass>WARM</StorageClass></Transition></Rule></LifecycleConfiguration>";
 const NEGATIVE_TRANSITION_INSTANT: &str = "<LifecycleConfiguration><Rule><ID>date</ID><Status>Disabled</Status><Filter><Prefix>old/</Prefix>\
 </Filter><Transition><Date>1970-01-01T00:00:00+08:00</Date><StorageClass>WARM</StorageClass></Transition></Rule></LifecycleConfiguration>";
 const OFFSET_SUB_MILLISECOND: &str = "<LifecycleConfiguration><Rule><ID>fraction</ID><Status>Disabled</Status><Filter><Prefix>a/\
@@ -539,7 +541,7 @@ const NO_RULE: &str = "<LifecycleConfiguration></LifecycleConfiguration>";
 const EVERY_MEMBER_STORED: &str = "<LifecycleConfiguration><Rule><Filter><And><ObjectSizeGreaterThan>1</ObjectSizeGreaterThan><ObjectSizeLessThan>99</ObjectSizeLessThan><Prefix>logs/</Prefix><Tag><Key>tier</Key><Value>cold</Value></Tag></And></Filter><ID>rule-0</ID><NoncurrentVersionTransition><NewerNoncurrentVersions>2</NewerNoncurrentVersions><NoncurrentDays>3</NoncurrentDays><StorageClass>WARM</StorageClass></NoncurrentVersionTransition><Status>Enabled</Status><Transition><Days>10</Days><StorageClass>WARM</StorageClass></Transition></Rule><Rule><AbortIncompleteMultipartUpload><DaysAfterInitiation>3</DaysAfterInitiation></AbortIncompleteMultipartUpload><ID>rule-1</ID><Prefix>old/</Prefix><Status>Disabled</Status><Transition><Date>2099-01-01T00:00:00.000Z</Date><StorageClass>WARM</StorageClass></Transition></Rule><Rule><Filter><Tag><Key>k</Key><Value>v</Value></Tag></Filter><ID>rule-2</ID><Status>Disabled</Status><Transition><Days>1</Days><StorageClass>WARM</StorageClass></Transition></Rule><Rule><DelMarkerExpiration><Days>4</Days></DelMarkerExpiration><Filter><Prefix>markers/</Prefix></Filter><ID>markers</ID><Status>Disabled</Status></Rule></LifecycleConfiguration>";
 const OFFSET_MIDNIGHT_STORED: &str = "<LifecycleConfiguration><Rule><Expiration><Date>2099-01-01T00:00:00.000Z</Date></Expiration><Filter><Prefix>a/</Prefix></Filter><ID>offset</ID><Status>Disabled</Status></Rule></LifecycleConfiguration>";
 
-const OFFSET_TRANSITION_STORED: &str = "<LifecycleConfiguration><Rule><Filter><Prefix>new/</Prefix></Filter><ID>days</ID><Status>Disabled</Status><Transition><Days>10</Days><StorageClass>WARM</StorageClass></Transition></Rule><Rule><Filter><Prefix>old/</Prefix></Filter><ID>date</ID><Status>Disabled</Status><Transition><Date>1970-01-01T00:00:00.000Z</Date><StorageClass>WARM</StorageClass></Transition></Rule></LifecycleConfiguration>";
+const OFFSET_TRANSITION_STORED: &str = "<LifecycleConfiguration><Rule><Filter><Prefix>new/</Prefix></Filter><ID>days</ID><Status>Disabled</Status><Transition><Days>10</Days><StorageClass>WARM</StorageClass></Transition></Rule><Rule><Filter><Prefix>old/</Prefix></Filter><ID>date</ID><Status>Disabled</Status><Transition><Date>2099-01-01T00:00:00.000Z</Date><StorageClass>WARM</StorageClass></Transition></Rule></LifecycleConfiguration>";
 
 const VALID_DAY: &str = "<LifecycleConfiguration><Rule><ID>expiry</ID><Status>Disabled</Status><Filter><Prefix>logs/</Prefix></Filter><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>";
 
@@ -563,7 +565,8 @@ async fn lifecycle_put_preserves_responses_and_storage(server: RustFSServer) {
             ("unknown tier", UNKNOWN_TIER, "InvalidArgument"),
             ("two predicates", TWO_PREDICATES, "MalformedXML"),
             ("no rule", NO_RULE, "MalformedXML"),
-            ("offset utc midnight", OFFSET_UTC_MIDNIGHT, "InvalidArgument"),
+            ("offset wall midnight", OFFSET_MIDNIGHT, "InvalidArgument"),
+            ("offset transition wall midnight", OFFSET_TRANSITION_WALL_MIDNIGHT, "InvalidArgument"),
             ("sub-millisecond", SUB_MILLISECOND, "InvalidArgument"),
             ("offset sub-millisecond", OFFSET_SUB_MILLISECOND, "InvalidArgument"),
             ("negative transition instant", NEGATIVE_TRANSITION_INSTANT, "InvalidArgument"),
@@ -579,7 +582,7 @@ async fn lifecycle_put_preserves_responses_and_storage(server: RustFSServer) {
         let before = stored_lifecycle(bucket).await;
         assert_eq!(answer(put_lifecycle(&writer, bucket, EVERY_MEMBER).await), refused("AccessDenied", 403));
         assert_eq!(stored_lifecycle(bucket).await, before, "a wrong-resource refusal must not store");
-        assert_eq!(put_lifecycle(&root, bucket, OFFSET_MIDNIGHT).await, Ok(()));
+        assert_eq!(put_lifecycle(&root, bucket, OFFSET_UTC_MIDNIGHT).await, Ok(()));
         assert_eq!(stored_lifecycle(bucket).await, OFFSET_MIDNIGHT_STORED);
         assert_eq!(put_lifecycle(&root, bucket, OFFSET_TRANSITION).await, Ok(()));
         assert_eq!(stored_lifecycle(bucket).await, OFFSET_TRANSITION_STORED);
@@ -609,7 +612,7 @@ fn gateway_lifecycle_put_accepts_owned_configuration() {
     );
     const MIXED: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
-        "<Expiration><Date>2099-01-01T00:00:00+08:00</Date></Expiration></Rule>",
+        "<Expiration><Date>2099-01-01T08:00:00+08:00</Date></Expiration></Rule>",
         "<Rule><ID>second</ID><Status>Disabled</Status><Filter/>",
         "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
     );
@@ -683,7 +686,7 @@ fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() 
     );
     const MISSING_SECOND_SCOPE: &str = concat!(
         "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
-        "<Expiration><Date>2099-01-01T00:00:00+08:00</Date></Expiration></Rule>",
+        "<Expiration><Date>2099-01-01T00:00:00Z</Date></Expiration></Rule>",
         "<Rule><ID>second</ID><Status>Disabled</Status>",
         "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
     );
