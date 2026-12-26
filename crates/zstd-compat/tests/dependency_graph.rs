@@ -25,6 +25,7 @@ fn legacy_constraints_resolve_only_to_the_fixed_registry_implementation() {
     assert_eq!(dependencies.len(), 1, "the adapter must have one canonical codec implementation");
     let implementation = &dependencies["zstd_fixed"];
     assert_eq!(implementation["package"].as_str(), Some("zstd"));
+    assert_eq!(implementation["version"].as_str(), Some("=0.14.6"));
     assert!(implementation.get("path").is_none());
     assert!(implementation.get("git").is_none());
 
@@ -59,7 +60,7 @@ fn legacy_constraints_resolve_only_to_the_fixed_registry_implementation() {
             adapters += 1;
             assert_eq!(version, Version::new(0, 13, 4));
             let runtime = package["dependencies"].as_array().expect("adapter dependency edges");
-            assert!(runtime.iter().any(|value| value.as_str() == Some("zstd 0.14.5")));
+            assert!(runtime.iter().any(|value| value.as_str() == Some("zstd 0.14.6")));
         } else {
             let source = package["source"].as_str().expect("registry codec source");
             assert!(source.starts_with("registry+"), "codec implementation must remain a registry package");
