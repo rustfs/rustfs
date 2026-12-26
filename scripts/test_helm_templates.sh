@@ -838,7 +838,6 @@ nondefault_local_host=$(statefulset_env_value RUSTFS_LOCAL_ENDPOINT_HOST <<<"$no
 nondefault_namespace=$(yq eval '.metadata.namespace' - <<<"$nondefault_statefulset")
 nondefault_endpoint_port=$(yq eval '.spec.template.spec.containers[0].ports[] | select(.name == "endpoint") | .containerPort' - <<<"$nondefault_statefulset")
 mtls_liveness_port=$(yq eval '.spec.template.spec.containers[0].livenessProbe.tcpSocket.port' - <<<"$nondefault_statefulset")
-mtls_readiness_command=$(yq eval '.spec.template.spec.containers[0].readinessProbe.exec.command[-1]' - <<<"$nondefault_statefulset")
 if [[ "$nondefault_local_host" != '$(RUSTFS_CHART_POD_NAME).tenant-rustfs-headless.object-storage.svc.cluster.corp' ]]; then
   echo "Combined generated topology produced an unexpected local endpoint host: $nondefault_local_host" >&2
   exit 1
@@ -851,10 +850,15 @@ if [[ "$mtls_liveness_port" != 9443 ]]; then
   echo "mTLS liveness must check the listener independently of certificate validity" >&2
   exit 1
 fi
-if ! grep -Fq 'https://127.0.0.1:9443/health/ready' <<<"$mtls_readiness_command"; then
-  echo "mTLS readiness must use the ready endpoint" >&2
-  exit 1
-fi
+mtls_deployment=$(render_standalone_deployment --set mtls.enabled=true --set-string config.rustfs.console_enable=false \
+  --set service.endpoint.port=9443 --set config.rustfs.address=:9443)
+for workload in "$mtls_deployment" "$nondefault_statefulset"; do
+  command=$(yq eval -o=json -I=0 '.spec.template.spec.containers[0].readinessProbe.exec.command' - <<<"$workload")
+  if [[ "$command" != '["curl","-skf","--cert","/opt/tls/client_cert.pem","--key","/opt/tls/client_key.pem","https://127.0.0.1:9443/health/ready"]' ]]; then
+    echo "mTLS readiness must check only the S3 ready endpoint with client credentials: $command" >&2
+    exit 1
+  fi
+done
 if ! grep -Fq 'RUSTFS_VOLUMES: "https://tenant-rustfs-{0...3}.tenant-rustfs-headless.object-storage.svc.cluster.corp:9443/data/rustfs{0...3}"' <<<"$nondefault_generated"; then
   echo "Combined generated topology must use its release fullname, namespace, domain, mTLS scheme, and endpoint port" >&2
   exit 1
