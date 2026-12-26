@@ -57,7 +57,6 @@ const LOG_COMPONENT_SCANNER: &str = "scanner";
 #[cfg(test)]
 const LOG_SUBSYSTEM_RUNTIME: &str = "runtime";
 const LOG_SUBSYSTEM_RUNTIME_CONFIG: &str = "runtime_config";
-#[cfg(test)]
 const EVENT_SCANNER_RUNTIME_CONFIG: &str = "scanner_runtime_config";
 const EVENT_SCANNER_RUNTIME_CONFIG_PARSE: &str = "scanner_runtime_config_parse";
 
@@ -983,10 +982,49 @@ pub(crate) fn lookup_scanner_runtime_config(
     })
 }
 
+/// Publish override ownership before admin readiness, even on scanner-disabled nodes.
+pub fn record_scanner_env_managed_config() {
+    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_env_managed_config(env_managed_config_keys());
+}
+
+fn env_managed_config_keys() -> Vec<String> {
+    const KEYS: [(&str, &str); 11] = [
+        (SCANNER_SPEED, ENV_SCANNER_SPEED),
+        (SCANNER_DELAY, ENV_SCANNER_DELAY),
+        (SCANNER_MAX_WAIT, ENV_SCANNER_MAX_WAIT_SECS),
+        (SCANNER_CYCLE, ENV_SCANNER_CYCLE),
+        (SCANNER_START_DELAY, ENV_SCANNER_START_DELAY_SECS),
+        (SCANNER_START_DELAY, ENV_SCANNER_START_DELAY_SECS_DEPRECATED),
+        (SCANNER_MAX_CONCURRENT_SET_SCANS, ENV_SCANNER_MAX_CONCURRENT_SET_SCANS),
+        (SCANNER_MAX_CONCURRENT_DISK_SCANS, ENV_SCANNER_MAX_CONCURRENT_DISK_SCANS),
+        (SCANNER_WALKERS_PER_DISK, ENV_SCANNER_WALKERS_PER_DISK),
+        (SCANNER_DISK_IO_BUDGET_IOPS, ENV_SCANNER_DISK_IO_BUDGET_IOPS),
+        (SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC, ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC),
+    ];
+    KEYS.into_iter()
+        .filter(|(_, env_key)| rustfs_utils::get_env_opt_str(env_key).is_some())
+        .map(|(key, _)| key.to_owned())
+        .collect()
+}
+
 fn apply_resolved_runtime_config(config: Option<ScannerRuntimeConfig>) -> bool {
+    apply_resolved_runtime_config_impl(config, false)
+}
+
+fn apply_resolved_runtime_config_if_unapplied(config: Option<ScannerRuntimeConfig>) -> bool {
+    apply_resolved_runtime_config_impl(config, true)
+}
+
+fn apply_resolved_runtime_config_impl(config: Option<ScannerRuntimeConfig>, only_if_unapplied: bool) -> bool {
+    record_scanner_env_managed_config();
     let Ok(mut state) = SCANNER_RUNTIME_CONFIG.write() else {
         return false;
     };
+    // An admin update may have landed while this caller resolved the startup
+    // snapshot; never replace a configuration already applied by someone else.
+    if only_if_unapplied && state.applied {
+        return false;
+    }
     // Failed resolution can initialize the retained startup snapshot, but
     // must not replace a newer configuration accepted by another caller.
     let config = config.unwrap_or_else(|| state.config.clone());
@@ -1086,7 +1124,40 @@ pub(crate) fn current_scanner_runtime_config() -> ScannerRuntimeConfig {
         .unwrap_or_default()
 }
 
+fn scanner_runtime_config_applied() -> bool {
+    SCANNER_RUNTIME_CONFIG.read().map(|state| state.applied).unwrap_or(false)
+}
+
+/// Load the persisted scanner configuration even when the scanner is disabled
+/// at startup, so status and admin reads do not report process defaults.
+pub fn refresh_scanner_runtime_config_if_unapplied() {
+    if scanner_runtime_config_applied() {
+        return;
+    }
+    let Some(server_config) = current_server_config() else {
+        return;
+    };
+    match lookup_scanner_runtime_config(Some(&server_config)) {
+        Ok(resolved) => {
+            apply_resolved_runtime_config_if_unapplied(Some(resolved));
+        }
+        Err(err) => {
+            apply_resolved_runtime_config_if_unapplied(None);
+            warn!(
+                target: "rustfs::scanner",
+                event = EVENT_SCANNER_RUNTIME_CONFIG,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_RUNTIME_CONFIG,
+                state = "status_refresh_failed",
+                error = %err,
+                "Scanner runtime config refresh failed while reading status"
+            );
+        }
+    }
+}
+
 pub fn scanner_runtime_config_status() -> ScannerRuntimeConfigStatus {
+    refresh_scanner_runtime_config_if_unapplied();
     let config = current_scanner_runtime_config();
     ScannerRuntimeConfigStatus {
         speed: ScannerRuntimeConfigValue {
@@ -1275,6 +1346,23 @@ mod tests {
     use std::time::Duration;
     use temp_env::{with_var, with_var_unset};
 
+    #[test]
+    #[serial]
+    fn scanner_environment_ownership_covers_both_start_delay_names() {
+        for env_key in [
+            super::ENV_SCANNER_START_DELAY_SECS,
+            super::ENV_SCANNER_START_DELAY_SECS_DEPRECATED,
+        ] {
+            with_var(env_key, Some("invalid"), || {
+                assert!(
+                    super::env_managed_config_keys()
+                        .iter()
+                        .any(|key| key == super::SCANNER_START_DELAY)
+                );
+            });
+        }
+    }
+
     fn server_config_with_scanner(entries: &[(&str, &str)]) -> ServerConfig {
         init_ecstore_config_for_scanner_tests();
         let mut config = ServerConfig::new();
@@ -1406,6 +1494,27 @@ mod tests {
             assert!(report.leader_lease_without_progress);
         })
         .await;
+        super::refresh_scanner_runtime_config_for_tests();
+    }
+
+    #[test]
+    #[serial]
+    fn refresh_does_not_overwrite_a_config_applied_while_it_resolved() {
+        let applied = super::ScannerRuntimeConfig {
+            cycle_interval: Duration::from_secs(90),
+            ..Default::default()
+        };
+        let refresh = super::ScannerRuntimeConfig {
+            cycle_interval: Duration::from_secs(30),
+            ..Default::default()
+        };
+        {
+            let mut state = super::SCANNER_RUNTIME_CONFIG.write().expect("runtime config state");
+            state.config = applied;
+            state.applied = true;
+        }
+        assert!(!super::apply_resolved_runtime_config_if_unapplied(Some(refresh)));
+        assert_eq!(super::current_scanner_runtime_config().cycle_interval, Duration::from_secs(90));
         super::refresh_scanner_runtime_config_for_tests();
     }
 

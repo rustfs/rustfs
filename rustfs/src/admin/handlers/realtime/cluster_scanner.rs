@@ -18,7 +18,7 @@ use crate::admin::storage_api::metrics::{CollectMetricsOpts, MetricType, collect
 use futures::future::BoxFuture;
 use futures::{StreamExt, stream};
 use jiff::Timestamp;
-use rustfs_madmin::metrics::{ScannerAttemptSample, ScannerNodeSample};
+use rustfs_madmin::metrics::{ScannerAttemptSample, ScannerCheckpointSample, ScannerNodeSample};
 use serde::Serialize;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -30,52 +30,74 @@ const FENCE_WINDOW: Duration = Duration::from_secs(1);
 const REUSE_WINDOW: Duration = Duration::from_secs(2);
 const PROBE_CONCURRENCY: usize = 8;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum State {
+pub(crate) enum State {
     Scanning,
     Idle,
     Unknown,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub(super) struct Summary {
-    state: State,
-    nodes_total: usize,
-    nodes_responded: usize,
-    sampled_at: Timestamp,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    current: Option<Current>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_attempt: Option<LastAttempt>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_success_at: Option<Timestamp>,
+impl State {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scanning => "scanning",
+            Self::Idle => "idle",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct Current {
-    cycle: u64,
-    started_at: Timestamp,
-    objects_scanned: u64,
-    leader: String,
+pub(crate) struct Summary {
+    pub(crate) state: State,
+    pub(crate) nodes_total: usize,
+    pub(crate) nodes_responded: usize,
+    pub(crate) sampled_at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) leader: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) current: Option<Current>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_attempt: Option<LastAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_success_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint: Option<ScannerCheckpointSample>,
+    #[serde(skip)]
+    pub(crate) env_managed_config: Vec<String>,
+    #[serde(skip)]
+    pub(crate) config_coverage_complete: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct LastAttempt {
-    cycle: u64,
-    result: String,
+pub(crate) struct Current {
+    #[serde(skip)]
+    pub(crate) epoch: u64,
+    pub(crate) cycle: u64,
+    pub(crate) started_at: Timestamp,
+    pub(crate) objects_scanned: u64,
+    pub(crate) leader: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct LastAttempt {
+    #[serde(skip)]
+    pub(crate) epoch: u64,
+    pub(crate) cycle: u64,
+    pub(crate) result: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    partial_reason: Option<String>,
-    duration_seconds: f64,
+    pub(crate) partial_reason: Option<String>,
+    pub(crate) duration_seconds: f64,
 }
 
-struct DurableCycle {
-    epoch: u64,
-    cycle: u64,
-    last_success_at: Option<Timestamp>,
+pub(crate) struct DurableCycle {
+    pub(crate) epoch: u64,
+    pub(crate) cycle: u64,
+    pub(crate) last_success_at: Option<Timestamp>,
 }
 
-fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Option<DurableCycle>) -> Summary {
+pub(crate) fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Option<DurableCycle>) -> Summary {
     let fence = durable.as_ref().map(|record| (record.epoch, record.cycle));
     let covered = total > 0 && total == samples.len();
     let active_count = samples.iter().filter(|(_, node)| node.active).count();
@@ -105,6 +127,7 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
             return None;
         }
         Some(Current {
+            epoch,
             cycle: node.cycle,
             started_at,
             objects_scanned: node.objects_scanned,
@@ -120,20 +143,50 @@ fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], durable: Opt
     };
     let last_attempt = latest
         .filter(|a| covered && !tied && fence.is_some_and(|head| (a.epoch, a.cycle) <= head))
+        .or_else(|| {
+            // A timed-out follower probe must not hide the fenced leader's
+            // verified previous attempt while the leader is actively scanning.
+            // Only fall back when the probe set is incomplete and the leader's
+            // attempt is the latest in the fenced epoch.
+            let head = fence?;
+            (state == State::Scanning && !covered && !tied)
+                .then(|| fenced_leader.and_then(|(_, node)| node.last_attempt.as_ref()))
+                .flatten()
+                .filter(|a| {
+                    a.epoch == head.0 && a.cycle <= head.1 && latest.is_none_or(|l| (l.epoch, l.cycle) <= (a.epoch, a.cycle))
+                })
+        })
         .map(|a: &ScannerAttemptSample| LastAttempt {
+            epoch: a.epoch,
             cycle: a.cycle,
             result: a.result.clone(),
             partial_reason: a.partial_reason.clone(),
             duration_seconds: a.duration_seconds,
         });
+    let leader = (state != State::Unknown)
+        .then(|| fenced_leader.map(|(host, _)| host.clone()))
+        .flatten();
+    let checkpoint = (state != State::Unknown)
+        .then(|| fenced_leader.and_then(|(_, node)| node.checkpoint.clone()))
+        .flatten();
+    let mut env_managed_config: Vec<String> = samples
+        .iter()
+        .flat_map(|(_, node)| node.env_managed_config.iter().flatten().cloned())
+        .collect();
+    env_managed_config.sort_unstable();
+    env_managed_config.dedup();
     Summary {
         state,
         nodes_total: total,
         nodes_responded: samples.len(),
         sampled_at: Timestamp::now(),
+        leader,
         current,
         last_attempt,
         last_success_at: durable.and_then(|record| record.last_success_at),
+        checkpoint,
+        env_managed_config,
+        config_coverage_complete: covered && samples.iter().all(|(_, node)| node.env_managed_config.is_some()),
     }
 }
 
@@ -206,7 +259,7 @@ struct Cache {
 
 /// Concurrent Console refreshes share a cancellable, bounded fan-out. Never reuse a
 /// sample from another server context or refresh its observation timestamp on a hit.
-pub(super) fn read(context: Option<Arc<AppContext>>) -> BoxFuture<'static, Summary> {
+pub(crate) fn read(context: Option<Arc<AppContext>>) -> BoxFuture<'static, Summary> {
     Box::pin(async move {
         static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
         let Some(context) = context else { return summarize(0, &[], None) };
@@ -353,6 +406,113 @@ mod tests {
     }
 
     #[test]
+    fn cluster_scanner_keeps_fenced_leader_attempt_when_a_follower_probe_times_out() {
+        let previous = ScannerAttemptSample {
+            result: "success".into(),
+            partial_reason: None,
+            ..partial(9, 39)
+        };
+        let scan_leader = ScannerNodeSample {
+            last_attempt: Some(previous),
+            ..leader(40)
+        };
+        let samples = [node("scan-leader", scan_leader)];
+        let summary = summarize(2, &samples, durable(9, 40));
+        assert_eq!(summary.state, State::Scanning);
+        assert_eq!((summary.nodes_responded, summary.nodes_total), (1, 2));
+        let attempt = summary
+            .last_attempt
+            .expect("the fenced leader's verified previous attempt survives a missing follower");
+        assert_eq!((attempt.epoch, attempt.cycle, attempt.result.as_str()), (9, 39, "success"));
+        // The leader's own attempt is required; an unrelated follower attempt is not substituted.
+        let leader_without_attempt = summarize(2, &[node("scan-leader", leader(40))], durable(9, 40));
+        assert!(leader_without_attempt.last_attempt.is_none());
+    }
+
+    #[test]
+    fn cluster_scanner_fallback_ignores_tied_attempts() {
+        let tied = |total| {
+            summarize(
+                total,
+                &[
+                    node(
+                        "scan-leader",
+                        ScannerNodeSample {
+                            last_attempt: Some(partial(9, 39)),
+                            ..leader(40)
+                        },
+                    ),
+                    node(
+                        "peer",
+                        ScannerNodeSample {
+                            last_attempt: Some(partial(9, 39)),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+                durable(9, 40),
+            )
+        };
+        let covered = tied(2);
+        assert_eq!(covered.state, State::Scanning);
+        assert!(covered.last_attempt.is_none());
+        let incomplete = tied(3);
+        assert_eq!(incomplete.state, State::Scanning);
+        assert!(incomplete.last_attempt.is_none());
+    }
+
+    #[test]
+    fn cluster_scanner_fallback_requires_the_fenced_epoch() {
+        let previous_epoch = ScannerNodeSample {
+            epoch: Some(10),
+            last_attempt: Some(partial(9, 39)),
+            ..leader(40)
+        };
+        let stale = summarize(2, &[node("scan-leader", previous_epoch)], durable(10, 40));
+        assert_eq!(stale.state, State::Scanning);
+        assert!(stale.last_attempt.is_none());
+        let stale_with_peer = summarize(
+            3,
+            &[
+                node(
+                    "scan-leader",
+                    ScannerNodeSample {
+                        epoch: Some(10),
+                        last_attempt: Some(partial(9, 39)),
+                        ..leader(40)
+                    },
+                ),
+                node(
+                    "peer",
+                    ScannerNodeSample {
+                        last_attempt: Some(partial(10, 39)),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            durable(10, 40),
+        );
+        assert_eq!(stale_with_peer.state, State::Scanning);
+        assert!(stale_with_peer.last_attempt.is_none());
+    }
+
+    #[test]
+    fn cluster_scanner_fallback_does_not_override_a_newer_same_epoch_peer_attempt() {
+        let scan_leader = ScannerNodeSample {
+            epoch: Some(10),
+            last_attempt: Some(partial(10, 39)),
+            ..leader(41)
+        };
+        let peer = ScannerNodeSample {
+            last_attempt: Some(partial(10, 40)),
+            ..Default::default()
+        };
+        let summary = summarize(3, &[node("scan-leader", scan_leader), node("peer", peer)], durable(10, 41));
+        assert_eq!(summary.state, State::Scanning);
+        assert!(summary.last_attempt.is_none());
+    }
+
+    #[test]
     fn cluster_scanner_withholds_conflicting_or_unidentified_coordinators() {
         let ambiguous = with_fence(2, &[node("former", leader(39)), node("new", leader(40))]);
         assert_eq!(ambiguous.state, State::Unknown);
@@ -386,6 +546,105 @@ mod tests {
         let json = serde_json::to_value(status.state).expect("state");
         assert_eq!(json, "unknown");
         let json = serde_json::to_value(with_fence(2, &[node("one", Default::default())])).expect("frame");
-        assert!(json.get("last_success_at").is_none() && json.get("last_attempt").is_none() && json.get("current").is_none());
+        assert!(
+            json.get("last_success_at").is_none()
+                && json.get("last_attempt").is_none()
+                && json.get("current").is_none()
+                && json.get("leader").is_none()
+                && json.get("checkpoint").is_none()
+        );
+    }
+
+    #[test]
+    fn cluster_scanner_unions_environment_managed_config_from_responded_nodes() {
+        let leader_sample = ScannerNodeSample {
+            env_managed_config: Some(vec!["speed".into(), "delay".into()]),
+            ..leader(40)
+        };
+        let follower = ScannerNodeSample {
+            env_managed_config: Some(vec!["walkers_per_disk".into(), "speed".into()]),
+            ..Default::default()
+        };
+        let status = with_fence(2, &[node("leader", leader_sample), node("follower", follower)]);
+        assert_eq!(status.env_managed_config, ["delay", "speed", "walkers_per_disk"]);
+        assert!(status.config_coverage_complete);
+        assert!(!summarize(0, &[], None).config_coverage_complete);
+        assert!(!summarize(1, &[("old".into(), ScannerNodeSample::default())], None).config_coverage_complete);
+        let ready = ScannerNodeSample {
+            env_managed_config: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(!summarize(2, &[("a".into(), ready.clone())], None).config_coverage_complete);
+        assert!(summarize(1, &[("a".into(), ready)], None).config_coverage_complete);
+        let json = serde_json::to_value(&status).expect("summary json");
+        assert!(json.get("env_managed_config").is_none());
+    }
+
+    #[test]
+    fn cluster_scanner_reports_the_verified_idle_leader_and_checkpoint() {
+        let checkpoint = ScannerCheckpointSample {
+            persisted_sets: 2,
+            cleared: 1,
+            ..Default::default()
+        };
+        let idle = ScannerNodeSample {
+            leader: true,
+            epoch: Some(9),
+            checkpoint: Some(checkpoint.clone()),
+            ..Default::default()
+        };
+        let status = summarize(1, &[node("owner", idle)], durable(9, 41));
+        assert_eq!(status.state, State::Idle);
+        assert_eq!(status.leader.as_deref(), Some("owner"));
+        assert_eq!(status.checkpoint, Some(checkpoint));
+    }
+
+    #[test]
+    fn cluster_scanner_reports_checkpoint_only_from_a_verified_leader() {
+        let checkpoint = ScannerCheckpointSample {
+            resume_after: "bucket/prefix".into(),
+            reason: "objects".into(),
+            last_event: "used".into(),
+            persisted_sets: 2,
+            used: 3,
+            ignored: 1,
+            stale: 0,
+            cleared: 0,
+            save_failures: 1,
+        };
+        let mut active = leader(40);
+        active.checkpoint = Some(checkpoint.clone());
+        let status = with_fence(1, &[node("leader", active.clone())]);
+        assert_eq!(status.state, State::Scanning);
+        assert_eq!(status.checkpoint, Some(checkpoint.clone()));
+
+        let ambiguous = with_fence(2, &[node("former", active.clone()), node("new", leader(40))]);
+        assert_eq!(ambiguous.state, State::Unknown);
+        assert!(ambiguous.checkpoint.is_none());
+
+        let unverified = ScannerNodeSample { epoch: None, ..active };
+        assert_eq!(with_fence(1, &[node("unknown", unverified)]).state, State::Unknown);
+        assert!(
+            with_fence(
+                1,
+                &[node(
+                    "unknown",
+                    ScannerNodeSample {
+                        epoch: None,
+                        ..leader(40)
+                    }
+                )]
+            )
+            .checkpoint
+            .is_none()
+        );
+
+        let follower = ScannerNodeSample {
+            checkpoint: Some(checkpoint),
+            ..Default::default()
+        };
+        let leader_without_checkpoint = with_fence(2, &[node("leader", leader(40)), node("follower", follower)]);
+        assert_eq!(leader_without_checkpoint.state, State::Scanning);
+        assert!(leader_without_checkpoint.checkpoint.is_none());
     }
 }
