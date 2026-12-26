@@ -96,8 +96,12 @@ pub trait NoncurrentVersionTransitionOps {
     fn validate(&self) -> Result<(), std::io::Error>;
 }
 
-fn is_midnight(date: OffsetDateTime) -> bool {
-    date.hour() == 0 && date.minute() == 0 && date.second() == 0 && date.nanosecond() == 0
+pub(crate) fn is_midnight(date: OffsetDateTime) -> bool {
+    date.offset() == time::UtcOffset::UTC
+        && date.hour() == 0
+        && date.minute() == 0
+        && date.second() == 0
+        && date.nanosecond() == 0
 }
 
 impl TransitionOps for PersistedTransition {

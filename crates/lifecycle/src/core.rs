@@ -26,7 +26,7 @@ use time::{self, Duration, OffsetDateTime};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::rule::{Filter, NoncurrentVersionTransitionOps, TransitionOps};
+use crate::rule::{Filter, NoncurrentVersionTransitionOps, TransitionOps, is_midnight};
 
 pub const TRANSITION_COMPLETE: &str = "complete";
 pub const TRANSITION_PENDING: &str = "pending";
@@ -639,7 +639,7 @@ impl Lifecycle for PersistedLifecycleConfiguration {
                 }
                 if let Some(expiration_date) = &expiration.date {
                     let date = parse_lifecycle_date(expiration_date)?;
-                    if date.hour() != 0 || date.minute() != 0 || date.second() != 0 || date.nanosecond() != 0 {
+                    if !is_midnight(date) {
                         return Err(std::io::Error::other(ERR_LIFECYCLE_INVALID_EXPIRATION_DATE_NOT_MIDNIGHT));
                     }
                 }
@@ -2128,6 +2128,62 @@ mod tests {
         let err = lc.validate(&ObjectLockConfiguration::default()).await.unwrap_err();
 
         assert_eq!(err.to_string(), ERR_LIFECYCLE_INVALID_EXPIRATION_DATE_NOT_MIDNIGHT);
+    }
+
+    #[tokio::test]
+    async fn validate_requires_expiration_and_transition_dates_at_midnight_utc() {
+        use crate::rule::TransitionOps as _;
+
+        let expiration_rule = |date: &str| PersistedLifecycleConfiguration {
+            transition_default_minimum_object_size: None,
+            expiry_updated_at: None,
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: Some(PersistedLifecycleExpiration {
+                    date: Some(date.to_owned()),
+                    ..Default::default()
+                }),
+                abort_incomplete_multipart_upload: None,
+                del_marker_expiration: None,
+                filter: None,
+                id: None,
+                noncurrent_version_expiration: None,
+                noncurrent_version_transitions: None,
+                prefix: None,
+                transitions: None,
+            }],
+        };
+        for offset_date in [
+            "2026-01-01T00:00:00+05:00",
+            "2026-01-01T00:00:00-05:00",
+            "2025-12-31T19:00:00-05:00",
+        ] {
+            let err = expiration_rule(offset_date)
+                .validate(&ObjectLockConfiguration::default())
+                .await
+                .expect_err("non-UTC offset must not satisfy midnight UTC");
+            assert_eq!(err.to_string(), ERR_LIFECYCLE_INVALID_EXPIRATION_DATE_NOT_MIDNIGHT, "{offset_date}");
+        }
+        for utc_date in ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00"] {
+            expiration_rule(utc_date)
+                .validate(&ObjectLockConfiguration::default())
+                .await
+                .expect("UTC midnight must be accepted");
+        }
+
+        let transition = |date: &str| PersistedTransition {
+            days: None,
+            storage_class: Some("STANDARD".to_owned()),
+            date: Some(date.to_owned()),
+        };
+        for offset_date in ["2026-01-01T00:00:00+05:00", "2026-01-01T00:00:00-05:00"] {
+            assert!(transition(offset_date).validate().is_err(), "{offset_date}");
+        }
+        for utc_date in ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00"] {
+            transition(utc_date)
+                .validate()
+                .expect("UTC midnight transition must be accepted");
+        }
     }
 
     #[tokio::test]
