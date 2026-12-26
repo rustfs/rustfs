@@ -200,6 +200,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn golden_v5_oidc_config() {
+        let mut kvs = KVS::new();
+        for (key, value) in [
+            ("enable", "true"),
+            ("config_url", "https://idp.example.com/realms/rustfs/.well-known/openid-configuration"),
+            ("client_id", "rustfs-console"),
+            ("client_secret", "fixture-only"),
+            ("display_name", "Corporate SSO"),
+            ("hide_from_ui", "true"),
+            ("redirect_uri_dynamic", "true"),
+        ] {
+            kvs.insert(key.into(), value.into());
+        }
+        let mut config = Config::new();
+        config
+            .0
+            .entry("identity_openid".into())
+            .or_default()
+            .insert("corp_sso".into(), kvs);
+        let providers = project(Some(&config), Some(ProviderType::Oidc)).expect("OIDC projection");
+        let row = &providers["oidc:corp_sso"];
+        assert!(matches!(&row.settings, Settings::Oidc { source: "PERSISTED", .. }));
+        assert!(!serde_json::to_string(row).unwrap().contains("fixture-only"));
+        super::super::assert_v5_golden("oidc_config.json", row);
+    }
+
+    #[test]
     fn provider_selection_is_strict_and_scoped_by_type() {
         assert_eq!(selection(None).unwrap().0, None);
         assert_eq!(selection(Some("providerType=OIDC&pageSize=0")).unwrap().0, Some(ProviderType::Oidc));

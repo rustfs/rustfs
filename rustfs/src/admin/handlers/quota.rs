@@ -1532,6 +1532,19 @@ mod tests {
     }
 
     #[test]
+    fn golden_v5_bucket_quota_unmeasured() {
+        let snapshot = BucketQuotaSnapshot {
+            config: BucketQuota::new_sharded(1_610_612_736),
+            bucket_incarnation: uuid::Uuid::from_u128(1),
+            quota_revision: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+            used_bytes: None,
+            reserved_bytes: None,
+        };
+        let quota = BucketQuotaV5::from_snapshot("analytics-lake", &snapshot).expect("unmeasured quota");
+        super::super::assert_v5_golden("bucket_quota_unmeasured.json", &quota);
+    }
+
+    #[test]
     fn quota_v5_preserves_exact_byte_counts_and_versions_only_the_configuration() {
         let incarnation = uuid::Uuid::new_v4();
         let revision = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1);

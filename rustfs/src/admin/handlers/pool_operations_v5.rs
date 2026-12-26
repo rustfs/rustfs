@@ -271,6 +271,25 @@ mod tests {
     }
 
     #[test]
+    fn golden_v5_rebalance_status_stopping() {
+        let mut meta = run(RebalStatus::Started);
+        meta.id = "01946a10-7c00-7000-8000-000000000001".into();
+        meta.stopped_at = Some(OffsetDateTime::parse("2026-01-15T12:05:00Z", &Rfc3339).unwrap());
+        meta.pool_stats[0].bytes = 2_147_483_648;
+        meta.pool_stats[0].info.stopping = true;
+        meta.pool_stats[0].info.last_error = Some(encode_rebalance_stop_propagation_record(&RebalanceStopPropagationRecord {
+            stop_attempt_at: meta.stopped_at,
+            stop_failures: vec!["node-2:9000".into()],
+            terminal_reload_attempt_at: None,
+            terminal_reload_failures: Vec::new(),
+        }));
+        let pools = [1, 2].map(|id| format!("pools/{id:064x}"));
+        let status = rebalance_view(Uuid::from_u128(1), &pools, &meta, true).expect("stopping rebalance");
+        assert!(!status.to_string().contains("node-2"));
+        super::super::assert_v5_golden("rebalance_status_stopping.json", &status);
+    }
+
+    #[test]
     fn maintenance_snapshot_redacts_unverified_owners_and_binds_the_durable_revision() {
         let deployment = Uuid::new_v4();
         let mut record = (

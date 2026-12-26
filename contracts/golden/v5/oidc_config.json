@@ -1,0 +1,12 @@
+{
+  "credentialsConfigured": true,
+  "enabled": true,
+  "name": "identityProviders/oidc:corp_sso",
+  "providerType": "OIDC",
+  "settings": {
+    "displayName": "Corporate SSO",
+    "hideFromUi": true,
+    "redirectUriDynamic": true,
+    "source": "PERSISTED"
+  }
+}

@@ -147,6 +147,27 @@ async fn read_decommissions(store: &ECStore, names: &[String]) -> S3Result<Vec<O
     Ok(records)
 }
 
+fn pool_row(
+    name: &str,
+    etag: &str,
+    set_count: usize,
+    policy: &storageclass::ClusterErasurePolicyLock,
+    state: &str,
+    record: Option<Decommission>,
+) -> S3Result<Value> {
+    let revision = digest(&("rustfs.admin.v5.pool-record", etag, name))?;
+    let mut row = json!({
+        "name": name, "state": state, "erasureSets": set_count, "stripeWidth": policy.stripe_width,
+        "standardParity": policy.standard_parity, "rrsParity": policy.rrs_parity,
+        "etag": format!("\"{revision}\"")
+    });
+    if let Some(record) = record {
+        row["state"] = json!(record.pool_state);
+        row["decommission"] = record.value;
+    }
+    Ok(row)
+}
+
 pub(super) async fn inventory(app: &AppContext, with_decommission: bool) -> S3Result<Inventory> {
     let store = app.object_store();
     let generation = store.topology_generation();
@@ -204,17 +225,7 @@ pub(super) async fn inventory(app: &AppContext, with_decommission: bool) -> S3Re
     let mut records = records.into_iter().flatten();
     let mut pools = Vec::with_capacity(names.len());
     for (name, pool) in names.iter().zip(&store.pools) {
-        let revision = digest(&("rustfs.admin.v5.pool-record", &etag, name))?;
-        let mut row = json!({
-            "name": name, "state": state, "erasureSets": pool.set_count, "stripeWidth": policy.stripe_width,
-            "standardParity": policy.standard_parity, "rrsParity": policy.rrs_parity,
-            "etag": format!("\"{revision}\"")
-        });
-        if let Some(Some(record)) = records.next() {
-            row["state"] = json!(record.pool_state);
-            row["decommission"] = record.value;
-        }
-        pools.push(row);
+        pools.push(pool_row(name, &etag, pool.set_count, &policy, state, records.next().flatten())?);
     }
     if generation != store.topology_generation() || store.locked_erasure_policy() != Some(policy) {
         return Err(unavailable());
@@ -295,6 +306,26 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    #[test]
+    fn golden_v5_pool_status_drained() {
+        let deployment = Uuid::from_u128(1);
+        let policy = storageclass::ClusterErasurePolicyLock::new(4, 2, 1);
+        let sets = vec![(2..=5).map(Uuid::from_u128).collect()];
+        let name = pool_name(deployment, &sets, policy.stripe_width, &mut HashSet::new()).unwrap();
+        let etag = topology_etag(deployment, std::slice::from_ref(&name), "endpoint-layout", &policy).unwrap();
+        let mut source = running_pool();
+        source.last_update = OffsetDateTime::parse("2026-01-15T12:00:00Z", &Rfc3339).unwrap();
+        let info = source.decommission.as_mut().unwrap();
+        info.start_time = Some(OffsetDateTime::parse("2026-01-15T10:00:00Z", &Rfc3339).unwrap());
+        info.complete = true;
+        info.bytes_done = 549_755_813_888;
+        info.capacity_reservation.as_mut().unwrap().released_at = Some(source.last_update);
+        let record = decommission(deployment, &name, &source).unwrap();
+        let row = pool_row(&name, &etag, sets.len(), &policy, "CONFIGURED", record).unwrap();
+        assert_eq!(row["state"], "DECOMMISSIONED");
+        super::super::assert_v5_golden("pool_status_drained.json", &row);
     }
 
     #[test]

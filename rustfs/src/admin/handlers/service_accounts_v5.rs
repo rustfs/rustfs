@@ -199,3 +199,29 @@ impl Operation for GetServiceAccountV5Handler {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn golden_v5_service_account() {
+        let account = ServiceAccountSummary {
+            access_key: "ci-deploy".into(),
+            parent_user: "alice".into(),
+            enabled: true,
+            implied_policy: true,
+            expiration: None,
+            name: Some("ci-deploy-key".into()),
+            description: Some("Read-only deployment key".into()),
+        };
+        let detail = Detail {
+            summary: account.try_into().expect("service account projection"),
+            etag: "\"revision-1\"".into(),
+            policy: None,
+            parent_policy_status: None,
+            parent_policy: None,
+        };
+        super::super::assert_v5_golden("service_account.json", &detail);
+    }
+}

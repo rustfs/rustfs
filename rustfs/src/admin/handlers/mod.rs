@@ -189,6 +189,22 @@ where
     .boxed()
 }
 
+// Keep v5 examples on the same private projections as the HTTP handlers.
+#[cfg(test)]
+fn assert_v5_golden(file: &str, value: &impl serde::Serialize) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts/golden/v5");
+    let path = dir.join(file);
+    let mut value = serde_json::to_value(value).expect("serialize v5 response");
+    value.sort_all_objects();
+    let wire = serde_json::to_string_pretty(&value).expect("format v5 response") + "\n";
+    if std::env::var("UPDATE_GOLDEN").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        std::fs::create_dir_all(dir).expect("create v5 fixture directory");
+        std::fs::write(&path, &wire).expect("save v5 fixture");
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    assert_eq!(wire, expected, "v5 contract drift in {file}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
