@@ -571,6 +571,7 @@ pub(crate) fn table_commit_request_from_rest_request(
         .new_metadata_location
         .ok_or_else(|| s3_error!(InvalidRequest, "legacy commit requires new-metadata-location"))?;
     Ok(crate::table_catalog::TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: bucket.to_string(),
         namespace: namespace.public_name(),
         table: table.to_string(),
@@ -588,4 +589,18 @@ pub(crate) fn table_commit_request_from_rest_request(
         requirements: request.requirements,
         writer: request.writer,
     })
+}
+
+pub(crate) fn explicit_commit_request_fingerprint(request: &crate::table_catalog::TableCommitRequest) -> S3Result<String> {
+    crate::table_catalog::canonical_json_sha256(&serde_json::json!({
+        "kind": "explicit",
+        "version": 1,
+        "expected_version_token": request.expected_version_token,
+        "expected_metadata_location": request.expected_metadata_location,
+        "new_metadata_location": request.new_metadata_location,
+        "operation": request.operation,
+        "writer": request.writer,
+        "requirements": request.requirements,
+    }))
+    .map_err(catalog_store_error)
 }

@@ -33,6 +33,8 @@ pub struct TableCommitRequest {
     #[serde(default)]
     pub requirements: Vec<serde_json::Value>,
     pub writer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_fingerprint: Option<String>,
 }
 
 pub fn commit_log_matches_request(commit_log: &CommitLogEntry, request: &TableCommitRequest, table_id: &str) -> bool {
@@ -44,6 +46,10 @@ pub fn commit_log_matches_request(commit_log: &CommitLogEntry, request: &TableCo
         && commit_log.expected_version_token == request.expected_version_token
         && commit_log.previous_metadata_location == request.expected_metadata_location
         && commit_log.new_metadata_location == request.new_metadata_location
+        && optional_request_fingerprints_compatible(
+            commit_log.request_fingerprint.as_deref(),
+            request.request_fingerprint.as_deref(),
+        )
         && commit_log.requirements == request.requirements
         && commit_log.writer == request.writer
 }
@@ -86,6 +92,13 @@ pub fn table_catalog_recovery_summary(
 }
 
 /// Validate the exact base, candidate, and graph evidence under publication protection.
+fn rollback_history_conflict(err: TableCatalogStoreError) -> TableCatalogStoreError {
+    match err {
+        TableCatalogStoreError::Invalid(message) => TableCatalogStoreError::Conflict(message),
+        err => err,
+    }
+}
+
 fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
     backend: &'a B,
     reader: &'a dyn CatalogObjectReader,
@@ -142,7 +155,13 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
         let (base, candidate, state) = tokio::task::spawn_blocking(move || {
             validate_commit_metadata_digest(&parse_request, &candidate_object)?;
             let candidate = decode_table_metadata_json(&parse_request.new_metadata_location, &candidate_object.data)?;
-            validate_supported_table_metadata(&candidate)?;
+            validate_supported_table_metadata(&candidate).map_err(|err| {
+                if parse_request.operation == "rollback" {
+                    rollback_history_conflict(err)
+                } else {
+                    err
+                }
+            })?;
             let state = table_metadata_commit_state(
                 &parse_request.table_bucket,
                 &parse_request.new_metadata_location,
@@ -184,6 +203,31 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
         }
         if let Some(version) = state.format_version {
             target.format_version = version;
+        }
+        if request.operation == "rollback" {
+            for history_object in
+                backup_reference_metadata_log_locations(&candidate, &target).map_err(rollback_history_conflict)?
+            {
+                if history_object == request.new_metadata_location {
+                    continue;
+                }
+                let historical = reader
+                    .read_object_limited(&request.table_bucket, &history_object, TABLE_METADATA_JSON_MAX_SIZE)
+                    .await
+                    .or_else(|err| match err {
+                        TableCatalogStoreError::NotFound(_) => Ok(None),
+                        err => Err(rollback_history_conflict(err)),
+                    })?
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Conflict(format!(
+                            "rollback target required metadata history object is missing: {history_object}"
+                        ))
+                    })?;
+                let historical =
+                    decode_table_metadata_json(&history_object, &historical.data).map_err(rollback_history_conflict)?;
+                validate_backup_reference_table_metadata(&target, &history_object, &historical, false)
+                    .map_err(rollback_history_conflict)?;
+            }
         }
         if let Some((graph, publication)) = graph {
             graph.validate_for_commit(&target, base.as_ref(), &candidate, publication)?;
@@ -227,7 +271,8 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
             serde_json::to_vec(&request.requirements).map_err(|err| {
                 TableCatalogStoreError::Invalid(format!("failed to encode Iceberg compatibility requirements: {err}"))
             })?,
-        )
+        )?
+        .with_request_fingerprint(request.request_fingerprint)
     })
 }
 
@@ -262,6 +307,19 @@ pub trait IcebergCatalogCommit: Send + Sync {
         graph: ValidatedIcebergSnapshotGraph,
         publication: &(dyn IcebergGraphPublication + Sync),
     ) -> TableCatalogStoreResult<TableCommitResult>;
+
+    /// Deletes eligible dropped metadata and hands off candidates outside the inline budget.
+    ///
+    /// # Errors
+    /// Returns storage or publication errors for the cleanup only. The commit is already published.
+    async fn cleanup_dropped_metadata_after_commit(
+        &self,
+        _entry: &TableEntry,
+        _dropped: Vec<String>,
+        _authorizer: &dyn PostCommitMetadataCleanupAuthorizer,
+    ) -> TableCatalogStoreResult<PostCommitMetadataCleanupOutcome> {
+        Ok(PostCommitMetadataCleanupOutcome::default())
+    }
 
     async fn replace_view(&self, request: ViewCommitRequest) -> TableCatalogStoreResult<ViewCommitResult>;
 
@@ -332,6 +390,15 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ObjectTableCatalogSt
         publication: &(dyn IcebergGraphPublication + Sync),
     ) -> TableCatalogStoreResult<TableCommitResult> {
         commit_iceberg_with_graph(self, request, publication, Some((&graph, publication))).await
+    }
+
+    async fn cleanup_dropped_metadata_after_commit(
+        &self,
+        entry: &TableEntry,
+        dropped: Vec<String>,
+        authorizer: &dyn PostCommitMetadataCleanupAuthorizer,
+    ) -> TableCatalogStoreResult<PostCommitMetadataCleanupOutcome> {
+        crate::maintenance::post_commit_cleanup::cleanup_dropped_metadata(self, entry, dropped, authorizer).await
     }
 
     async fn replace_view(&self, request: ViewCommitRequest) -> TableCatalogStoreResult<ViewCommitResult> {
@@ -516,6 +583,7 @@ fn commit_iceberg_with_graph<'a, B: TableCatalogObjectBackend>(
             expected_metadata_location: request.expected_metadata_location.clone(),
             new_metadata_location: request.new_metadata_location.clone(),
             writer: request.writer.clone(),
+            request_fingerprint: request.request_fingerprint.clone(),
         };
         let preparation = IcebergCommitPreparation {
             backend: &store.backend,
@@ -562,6 +630,17 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ConfiguredTableCatal
             Self::ObjectBacked(store) => store.commit_table_with_validated_graph(request, graph, publication).await,
         }
     }
+    async fn cleanup_dropped_metadata_after_commit(
+        &self,
+        entry: &TableEntry,
+        dropped: Vec<String>,
+        authorizer: &dyn PostCommitMetadataCleanupAuthorizer,
+    ) -> TableCatalogStoreResult<PostCommitMetadataCleanupOutcome> {
+        match self {
+            Self::ObjectBacked(store) => store.cleanup_dropped_metadata_after_commit(entry, dropped, authorizer).await,
+        }
+    }
+
     async fn replace_view(&self, request: ViewCommitRequest) -> TableCatalogStoreResult<ViewCommitResult> {
         match self {
             Self::ObjectBacked(store) => store.replace_view(request).await,
@@ -594,6 +673,7 @@ impl IcebergPreparedCommitExt for PreparedCatalogCommit {
     fn legacy_request(&self) -> TableCatalogStoreResult<TableCommitRequest> {
         let fields = CatalogCommitFields::from_prepared(self);
         Ok(TableCommitRequest {
+            request_fingerprint: fields.request_fingerprint,
             table_bucket: fields.table_bucket,
             namespace: fields.namespace,
             table: fields.table,

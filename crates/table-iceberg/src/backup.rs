@@ -70,7 +70,11 @@ fn insert_backup_reference_kind(
     Ok(())
 }
 
-pub(super) fn backup_reference_metadata_log_locations(
+/// Returns the validated direct metadata history keys needed by backup and rollback.
+///
+/// # Errors
+/// Rejects malformed history and keys outside the table's metadata directory.
+pub fn backup_reference_metadata_log_locations(
     metadata: &serde_json::Value,
     entry: &TableEntry,
 ) -> TableCatalogStoreResult<BTreeSet<String>> {
@@ -106,7 +110,11 @@ pub(super) fn backup_reference_metadata_log_locations(
     Ok(locations)
 }
 
-pub(super) fn validate_backup_reference_table_metadata(
+/// Checks the identity and location of a metadata JSON referenced by backup or rollback.
+///
+/// # Errors
+/// Rejects unsupported metadata, mismatched identity, and keys outside the table's scope.
+pub fn validate_backup_reference_table_metadata(
     entry: &TableEntry,
     object: &str,
     metadata: &serde_json::Value,

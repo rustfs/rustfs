@@ -22,6 +22,14 @@ pub(crate) trait TableCommitRequestAuthorizer: Send {
     }
 }
 
+pub(crate) trait TableCommitGraphPublication:
+    IcebergGraphPublication + crate::table_catalog::PostCommitMetadataCleanupAuthorizer
+{
+    fn metadata_log_retention_fleet_confirmed(&self) -> bool {
+        false
+    }
+}
+
 #[derive(Clone)]
 enum TableCommitObjectAuthorization {
     Request(Arc<tokio::sync::Mutex<Box<dyn TableCommitRequestAuthorizer>>>),
@@ -74,6 +82,7 @@ pub(crate) struct TableCommitObjectBackend<B> {
     authorization_error: Arc<tokio::sync::Mutex<Option<S3Error>>>,
     pub(crate) publication: Arc<parking_lot::Mutex<TableCommitPublicationState>>,
     pub(crate) publication_fence_fleet_confirmed: bool,
+    pub(crate) metadata_log_retention_fleet_confirmed: bool,
     graph_observer: IcebergGraphObserverId,
     pub(crate) preparation: Arc<crate::table_catalog::TablePublicationPreparation>,
 }
@@ -82,13 +91,19 @@ impl<B> TableCommitObjectBackend<B>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    fn new(backend: B, authorization: TableCommitObjectAuthorization, publication_fence_fleet_confirmed: bool) -> Self {
+    fn new(
+        backend: B,
+        authorization: TableCommitObjectAuthorization,
+        publication_fence_fleet_confirmed: bool,
+        metadata_log_retention_fleet_confirmed: bool,
+    ) -> Self {
         Self {
             backend,
             authorization,
             authorization_error: Arc::new(tokio::sync::Mutex::new(None)),
             publication: Arc::new(parking_lot::Mutex::new(TableCommitPublicationState::default())),
             publication_fence_fleet_confirmed,
+            metadata_log_retention_fleet_confirmed,
             graph_observer: IcebergGraphObserverId::new(),
             preparation: Arc::new(crate::table_catalog::TablePublicationPreparation::default()),
         }
@@ -99,6 +114,7 @@ where
             backend,
             TableCommitObjectAuthorization::Request(Arc::new(tokio::sync::Mutex::new(Box::new(authorizer)))),
             rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, false),
+            crate::table_catalog::table_catalog_metadata_log_retention_fleet_confirmed(),
         )
     }
 
@@ -107,17 +123,18 @@ where
             backend,
             TableCommitObjectAuthorization::Preauthorized,
             rustfs_utils::get_env_bool(crate::table_catalog::ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED, false),
+            crate::table_catalog::table_catalog_metadata_log_retention_fleet_confirmed(),
         )
     }
 
     #[cfg(test)]
     pub(crate) fn trusted(backend: B) -> Self {
-        Self::new(backend, TableCommitObjectAuthorization::Preauthorized, true)
+        Self::new(backend, TableCommitObjectAuthorization::Preauthorized, true, true)
     }
 
     #[cfg(test)]
     pub(crate) fn rolling_upgrade(backend: B) -> Self {
-        Self::new(backend, TableCommitObjectAuthorization::Preauthorized, false)
+        Self::new(backend, TableCommitObjectAuthorization::Preauthorized, false, false)
     }
 
     #[cfg(test)]
@@ -132,6 +149,7 @@ where
                 authorized_objects,
                 denied_object,
             },
+            true,
             true,
         )
     }
@@ -204,30 +222,34 @@ where
         action: S3Action,
     ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<()>> {
         Box::pin(async move {
-            let result = match &self.authorization {
-                TableCommitObjectAuthorization::Request(req) => {
-                    let mut req = req.lock().await;
-                    req.authorize_s3_actions(bucket, object, &[action]).await
-                }
-                TableCommitObjectAuthorization::Preauthorized => Ok(()),
-                #[cfg(test)]
-                TableCommitObjectAuthorization::Test {
-                    authorized_objects,
-                    denied_object,
-                } => {
-                    authorized_objects.lock().await.push((object.to_string(), action));
-                    if denied_object
-                        .as_deref()
-                        .is_some_and(|denied| denied == "*" || denied == object)
-                    {
-                        Err(s3_error!(AccessDenied, "test object authorization denied"))
-                    } else {
-                        Ok(())
-                    }
-                }
-            };
+            let result = self.check_authorization(bucket, object, action).await;
             self.record_authorization_result(result).await
         })
+    }
+
+    async fn check_authorization(&self, bucket: &str, object: &str, action: S3Action) -> S3Result<()> {
+        match &self.authorization {
+            TableCommitObjectAuthorization::Request(req) => {
+                let mut req = req.lock().await;
+                req.authorize_s3_actions(bucket, object, &[action]).await
+            }
+            TableCommitObjectAuthorization::Preauthorized => Ok(()),
+            #[cfg(test)]
+            TableCommitObjectAuthorization::Test {
+                authorized_objects,
+                denied_object,
+            } => {
+                authorized_objects.lock().await.push((object.to_string(), action));
+                if denied_object
+                    .as_deref()
+                    .is_some_and(|denied| denied == "*" || denied == object)
+                {
+                    Err(s3_error!(AccessDenied, "test object authorization denied"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     fn record_authorization_result(
@@ -743,6 +765,38 @@ impl<B: crate::table_catalog::TableCatalogObjectBackend> IcebergGraphPublication
     }
 }
 
+impl<B: crate::table_catalog::TableCatalogObjectBackend> TableCommitGraphPublication for TableCommitObjectBackend<B> {
+    fn metadata_log_retention_fleet_confirmed(&self) -> bool {
+        self.metadata_log_retention_fleet_confirmed
+    }
+}
+
+#[async_trait::async_trait]
+impl<B: crate::table_catalog::TableCatalogObjectBackend> crate::table_catalog::PostCommitMetadataCleanupAuthorizer
+    for TableCommitObjectBackend<B>
+{
+    fn is_preauthorized(&self) -> bool {
+        matches!(self.authorization, TableCommitObjectAuthorization::Preauthorized)
+    }
+
+    async fn authorize_candidate_read(&self, bucket: &str, object: &str) -> crate::table_catalog::TableCatalogStoreResult<()> {
+        self.check_authorization(bucket, object, S3Action::GetObjectAction)
+            .await
+            .map_err(|_| {
+                crate::table_catalog::TableCatalogStoreError::Internal("metadata cleanup read authorization failed".into())
+            })
+    }
+
+    async fn authorize_candidate_delete(&self, bucket: &str, object: &str) -> crate::table_catalog::TableCatalogStoreResult<()> {
+        // The commit already succeeded. Keep the IAM outcome local to cleanup.
+        self.check_authorization(bucket, object, S3Action::DeleteObjectAction)
+            .await
+            .map_err(|_| {
+                crate::table_catalog::TableCatalogStoreError::Internal("metadata cleanup delete authorization failed".into())
+            })
+    }
+}
+
 #[async_trait::async_trait]
 impl<B: crate::table_catalog::TableCatalogObjectBackend> crate::table_catalog::CatalogObjectReader
     for TableCommitObjectBackend<B>
@@ -995,6 +1049,10 @@ where
 
     fn table_publication_preparation_budget(&self) -> Arc<crate::table_catalog::TablePublicationPreparation> {
         self.preparation.clone()
+    }
+
+    fn persist_table_commit_request_fingerprint(&self) -> bool {
+        self.metadata_log_retention_fleet_confirmed
     }
 
     async fn begin_table_bucket_commit_publication(

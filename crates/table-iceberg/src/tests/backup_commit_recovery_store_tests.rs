@@ -33,6 +33,7 @@ async fn backup_recovery_commit_request(
         .seed_object("analytics", &metadata_path, serde_json::to_vec(&metadata).unwrap())
         .await;
     TableCommitRequest {
+        request_fingerprint: None,
         table_bucket: "analytics".to_string(),
         namespace: "sales".to_string(),
         table: "orders".to_string(),

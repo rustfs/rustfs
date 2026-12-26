@@ -564,6 +564,7 @@ async fn renamed_table_can_commit_and_back_up_after_dropping_its_source_namespac
     assert_eq!(resource.table_id, source.table_id);
     store
         .commit_table(TableCommitRequest {
+            request_fingerprint: None,
             table_bucket: bucket.to_string(),
             namespace: "curated".to_string(),
             table: "orders_v2".to_string(),

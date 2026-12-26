@@ -327,6 +327,78 @@ pub struct CommitLogEntry {
     pub writer: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_fingerprint: Option<String>,
+}
+
+/// Authority required to delete the exact candidates in a cleanup backlog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TableMetadataCleanupAuthorization {
+    Authorized,
+    RequiresMaintenanceOrCallerAuth,
+}
+
+/// A transient metadata cleanup failure waiting for another attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableMetadataCleanupRetry {
+    pub key: String,
+    pub attempts: u16,
+    pub next_retry_after_unix_seconds: i64,
+}
+
+/// Deferred metadata cleanup for one table incarnation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableMetadataCleanupBacklog {
+    pub version: u16,
+    pub table_bucket: String,
+    pub namespace: String,
+    pub table: String,
+    pub table_id: String,
+    pub table_uuid: String,
+    pub authorization: TableMetadataCleanupAuthorization,
+    pub pending_candidates: Vec<String>,
+    #[serde(default)]
+    pub pending_pages: Vec<String>,
+    #[serde(default)]
+    pub deferred_retries: Vec<TableMetadataCleanupRetry>,
+}
+
+/// An exact page of deferred candidates for one table incarnation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableMetadataCleanupBacklogPage {
+    pub version: u16,
+    pub page_id: String,
+    pub table_bucket: String,
+    pub namespace: String,
+    pub table: String,
+    pub table_id: String,
+    pub table_uuid: String,
+    pub candidates: Vec<String>,
+}
+
+impl TableMetadataCleanupBacklogPage {
+    /// Checks that this page belongs to the supplied table incarnation.
+    pub fn matches_table(&self, entry: &TableEntry) -> bool {
+        self.table_bucket == entry.table_bucket
+            && self.namespace == entry.namespace
+            && self.table == entry.table
+            && self.table_id == entry.table_id
+            && self.table_uuid == entry.table_uuid
+    }
+}
+
+impl TableMetadataCleanupBacklog {
+    pub fn matches_table(&self, entry: &TableEntry) -> bool {
+        self.table_bucket == entry.table_bucket
+            && self.namespace == entry.namespace
+            && self.table == entry.table
+            && self.table_id == entry.table_id
+            && self.table_uuid == entry.table_uuid
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1798,6 +1870,7 @@ pub struct PreparedCatalogCommit {
     format_descriptor: CatalogFormatDescriptor,
     commit_id: CatalogCommitId,
     request_digest: CatalogRequestDigest,
+    request_fingerprint: Option<String>,
     operation: String,
     idempotency_key: Option<String>,
     writer: Option<String>,
@@ -1852,6 +1925,7 @@ impl PreparedCatalogCommit {
             format_descriptor,
             commit_id: parts.commit_id,
             request_digest: CatalogRequestDigest([0; 32]),
+            request_fingerprint: None,
             operation: parts.operation,
             idempotency_key: parts.idempotency_key,
             writer: parts.writer,
@@ -1863,6 +1937,25 @@ impl PreparedCatalogCommit {
         prepared.request_digest = catalog_prepared_request_digest(&prepared)?;
         Ok(prepared)
     }
+    /// Binds an Iceberg commit to the canonical digest of its original request.
+    ///
+    /// # Errors
+    /// Rejects malformed SHA-256 checksums and fingerprints on other formats.
+    pub fn with_request_fingerprint(mut self, fingerprint: Option<String>) -> TableCatalogStoreResult<Self> {
+        if fingerprint.as_deref().is_some_and(|value| {
+            self.resource_identity.format() != CatalogFormat::Iceberg || !rustfs_utils::crypto::is_sha256_checksum(value)
+        }) {
+            return Err(TableCatalogStoreError::Invalid("invalid Iceberg request fingerprint".into()));
+        }
+        self.request_fingerprint = fingerprint;
+        self.request_digest = catalog_prepared_request_digest(&self)?;
+        Ok(self)
+    }
+
+    pub fn request_fingerprint(&self) -> Option<&str> {
+        self.request_fingerprint.as_deref()
+    }
+
     pub fn with_retirement_validation(mut self, validation: CatalogRetirementValidation) -> TableCatalogStoreResult<Self> {
         if self.resource_identity != validation.resource
             || self.candidate_metadata != validation.metadata
@@ -2849,6 +2942,8 @@ impl<'de> Deserialize<'de> for CommitLogEntry {
             updated_at: Option<String>,
             #[serde(default)]
             vector_resource_mutation: Option<VectorResourceMutationBinding>,
+            #[serde(default)]
+            request_fingerprint: Option<String>,
         }
         impl Fields {
             fn finish<E: serde::de::Error>(self, object: bool) -> Result<CommitLogEntry, E> {
@@ -2862,7 +2957,15 @@ impl<'de> Deserialize<'de> for CommitLogEntry {
                 {
                     return Err(E::custom("Vector v3 commit requires object records and a string status"));
                 }
+                if self.request_fingerprint.as_deref().is_some_and(|value| {
+                    self.version != TABLE_CATALOG_ENTRY_VERSION
+                        || self.vector_commit_binding.is_some()
+                        || !rustfs_utils::crypto::is_sha256_checksum(value)
+                }) {
+                    return Err(E::custom("invalid Iceberg request fingerprint"));
+                }
                 Ok(CommitLogEntry {
+                    request_fingerprint: self.request_fingerprint,
                     vector_commit_binding: self.vector_commit_binding.map(|binding| binding.into_binding()),
                     vector_resource_mutation: self.vector_resource_mutation,
                     version: self.version,

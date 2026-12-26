@@ -128,6 +128,14 @@ pub const ENV_TABLE_CATALOG_PUBLICATION_PREPARATION_TIMEOUT_SECS: &str =
 pub const DEFAULT_TABLE_CATALOG_PUBLICATION_PREPARATION_TIMEOUT_SECS: u64 = 30;
 pub const MAX_TABLE_CATALOG_PUBLICATION_PREPARATION_TIMEOUT_SECS: u64 = 86_400;
 pub const ENV_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED: &str = "RUSTFS_TABLE_CATALOG_PUBLICATION_FENCE_FLEET_CONFIRMED";
+pub const ENV_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED: &str =
+    "RUSTFS_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED";
+/// Whether all nodes support metadata log retention writes and cleanup.
+pub fn table_catalog_metadata_log_retention_fleet_confirmed() -> bool {
+    // RUSTFS_COMPAT_TODO(table-metadata-log-retention-v1): Remove after every supported direct-upgrade and rollback release supports persisted fingerprints, trimmed metadata-log replay, and metadata cleanup backlog sidecars, and the default has been flipped on.
+    rustfs_utils::get_env_bool(ENV_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED, false)
+}
+
 pub const TABLE_CATALOG_BACKING_OBJECT: &str = "object";
 pub const TABLE_RESERVED_PREFIX: &str = BUCKET_TABLE_RESERVED_PREFIX;
 const WAREHOUSE_ROOT: &str = "warehouses";
@@ -163,6 +171,14 @@ const EXTERNAL_CATALOG_ROOT: &str = "external-catalog";
 const EXTERNAL_CATALOG_BRIDGE_FILE: &str = "bridge.json";
 const MAINTENANCE_ROOT: &str = "maintenance";
 pub const MAINTENANCE_CONFIG_FILE: &str = "config.json";
+pub const MAINTENANCE_METADATA_CLEANUP_BACKLOG_FILE: &str = "metadata-cleanup-backlog.json";
+pub const BACKLOG_MAX_EXPLICIT_CANDIDATES: usize = 256;
+pub const MAINTENANCE_BACKLOG_PAGE_ROOT: &str = "backlog-pages";
+pub const BACKLOG_PAGE_MAX_CANDIDATES: usize = 4_096;
+pub const BACKLOG_MAX_PAGES: usize = 1024;
+pub const BACKLOG_MAX_RETRY_ATTEMPTS: u16 = 3;
+pub const BACKLOG_RETRY_INITIAL_BACKOFF_SECONDS: i64 = 5;
+pub const BACKLOG_RETRY_MAX_BACKOFF_SECONDS: i64 = 300;
 const MAINTENANCE_JOB_ROOT: &str = "jobs";
 const MAINTENANCE_LATEST_JOB_FILE: &str = "latest.json";
 const MAINTENANCE_CURRENT_JOB_FILE: &str = "current.json";

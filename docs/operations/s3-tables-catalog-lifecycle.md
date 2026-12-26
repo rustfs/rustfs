@@ -1,7 +1,15 @@
 # S3 Tables Catalog Lifecycle
 
-**Use this when:** disabling an object-backed table catalog, cleaning up metadata left by deleted empty tables, diagnosing catalog registration reads, or recovering an interrupted table rename.
-**Source of truth:** `rustfs/src/admin/handlers/table_catalog/config.rs`, `crates/table-catalog/src/store/cleanup.rs`, and `crates/table-catalog/src/store/registration_cache.rs`.
+**Use this when:** rolling out Iceberg metadata retention, disabling an object-backed table catalog, cleaning up metadata left by deleted empty tables, diagnosing catalog registration reads, or recovering an interrupted table rename.
+**Source of truth:** `crates/table-iceberg/src/maintenance/post_commit_cleanup.rs`, `rustfs/src/admin/handlers/table_catalog/config.rs`, `crates/table-catalog/src/store/cleanup.rs`, and `crates/table-catalog/src/store/registration_cache.rs`.
+
+## Roll Out Iceberg Metadata Retention
+
+Leave `RUSTFS_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED` at its default of `false` during a rolling upgrade. Table properties alone do not enable automatic trimming. Set the flag to `true` on all nodes only after all serving nodes, maintenance workers and rollback targets support [metadata retention records](../architecture/compat-cleanup-register.md). Older releases can reject commit fingerprints and cleanup records or fail to replay a trimmed commit.
+
+With the flag enabled, catalog-generated metadata retains the newest `write.metadata.previous-versions-max` history entries (default 100, minimum 1). Check the new head's `metadata-log` after the next commit. Trimming leaves old files in place by default. To request best-effort deletion of files dropped by future commits, set the table property `write.metadata.delete-after-commit.enabled` to `true`. The committing principal needs `s3:GetObject` and `s3:DeleteObject` on those files. Protected or still referenced metadata can remain.
+
+Turning the fleet flag off stops new retention writes. Existing cleanup work can still run, and the flag cannot restore deleted files or remove persisted compatibility requirements. To stop deletion for a table, set `write.metadata.delete-after-commit.enabled` to `false` before disabling the fleet flag.
 
 ## Disable A Table Catalog
 

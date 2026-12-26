@@ -51,6 +51,7 @@ fn object(path: String, data: Vec<u8>) -> ObjectCatalogBackupObject {
 
 fn current_commit(entry: &TableEntry) -> CommitLogEntry {
     CommitLogEntry {
+        request_fingerprint: None,
         vector_resource_mutation: None,
         vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
