@@ -661,7 +661,7 @@ impl Resource {
         let pattern = match self {
             Resource::All => return true,
             Resource::S3(s) => s.as_str(),
-            Resource::Kms(_) | Resource::S3Vectors(_) => return false,
+            Resource::Kms(_) | Resource::S3Vectors(_) | Resource::S3Express(_) => return false,
         };
 
         let cp = path::clean(bucket);
@@ -958,6 +958,18 @@ mod tests {
                 .is_match_with_resolver("bucket/alice", &HashMap::new(), Some(&resolver))
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn express_arns_do_not_match_ordinary_s3_bucket_wildcards() {
+        let resource = Resource::S3Express("arn:aws:s3express:us-east-1:123456789012:bucket/*".to_owned());
+        for unresolved in [false, true] {
+            assert!(
+                !resource
+                    .is_match_s3_bucket_wildcard_with_unresolved("bucket", &HashMap::new(), None, unresolved)
+                    .await
+            );
+        }
     }
 
     #[tokio::test]
