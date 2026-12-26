@@ -1588,7 +1588,7 @@ async fn post_baseline_observation_only_companion_retains_certified_buckets_and_
     use crate::config::com::save_config;
     use crate::storage_api_contracts::bucket::MakeBucketOptions;
 
-    let (_temp_dir, store) = isolated_store_over_temp_disks().await;
+    let (dirs, store) = isolated_store_over_temp_disks().await;
     init_bucket_metadata_sys(store.clone(), Vec::new()).await;
     clear_usage_memory_cache_for_test().await;
     invalidate_data_usage_snapshot_cache().await;
@@ -1834,6 +1834,11 @@ async fn post_baseline_observation_only_companion_retains_certified_buckets_and_
     // the admin snapshot cache must also restore the canonical baseline immediately.
     store.delete_bucket(hot, &Default::default()).await.unwrap();
     store.make_bucket(hot, &MakeBucketOptions::default()).await.unwrap();
+    let successor = store
+        .bucket_incarnation_id_from_disk(hot)
+        .await
+        .expect("read recreated bucket identity");
+    assert_ne!(successor.to_string(), incarnations[hot]);
     let admin_stale_cached = load_admin_data_usage_from_backend_cached(store.clone())
         .await
         .expect("stale-incarnation cache hit should restore canonical baseline");
@@ -1869,6 +1874,42 @@ async fn post_baseline_observation_only_companion_retains_certified_buckets_and_
     clear_usage_memory_cache_for_test().await;
     invalidate_data_usage_snapshot_cache().await;
     invalidate_admin_data_usage_snapshot_cache().await;
+    drop(store);
+    for dir in dirs {
+        dir.close().expect("remove multi-set observation fixture");
+    }
+    let retained = |snapshot: &DataUsageInfo| {
+        serde_json::json!({
+            "objects": snapshot.objects_total_count,
+            "bytes": snapshot.objects_total_size,
+            "timestamp_preserved": snapshot.last_update == baseline.last_update,
+            "converged": snapshot.usage_snapshot_converged,
+            "complete": snapshot.is_complete_bucket_usage_snapshot(),
+            "certified": snapshot.buckets_usage[cold].usage_value_state == Some(BucketUsageValueState::Certified),
+            "hot_visible": snapshot.buckets_usage.contains_key(hot),
+            "partial_visible": snapshot.buckets_usage.contains_key(partial)
+        })
+    };
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({
+            "case_id": "USAGE-11", "assertion_id": "USAGE-11-A05", "status": "PASS",
+            "evidence": {
+                "sets": set_states_base.len(),
+                "incomplete_sources": missing_set_coverage.usage_snapshot_bucket_observations[hot].sources.len(),
+                "complete_sources": observed.usage_snapshot_bucket_observations[hot].sources.len(),
+                "incarnation_changed": successor.to_string() != incarnations[hot],
+                "missing_set": retained(&admin_missing),
+                "stale_identity": retained(&admin_stale),
+                "recreated": retained(&admin_stale_cached),
+                "observed_bytes": admin.buckets_usage[hot].size,
+                "observed": admin.buckets_usage[hot].usage_value_state == Some(BucketUsageValueState::Observed),
+                "display_bytes": admin.objects_total_size,
+                "quota_bytes": quota_loaded.degraded_baseline[cold]
+            }
+        })
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-11", "status": "PASS"}));
 }
 
 #[tokio::test]
