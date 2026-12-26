@@ -148,6 +148,7 @@ RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/notify-webhook-primary
 RUSTFS_AUDIT_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/audit-webhook-primary
 RUSTFS_KMS_KEY_DIR=/srv/kms-keys
 RUSTFS_OBS_LOG_DIRECTORY=/srv/rustfs-logs
+RUSTFS_CONFIG_FILE=/srv/rustfs-config/pool.env
 ENVEOF
 : > "$PACKAGE_SCRIPT_LOG"
 run_script after-install configure 1.0.0
@@ -166,6 +167,7 @@ ReadWritePaths=-/srv/audit-webhook-primary
 ReadWritePaths=-/srv/kms-keys
 ReadWritePaths=-/srv/notify-webhook
 ReadWritePaths=-/srv/notify-webhook-primary
+ReadWritePaths=-/srv/rustfs-config/pool.env
 ReadWritePaths=-/srv/rustfs-drive
 ReadWritePaths=-/srv/rustfs-logs
 ReadWritePaths=-/srv/rustfs-state
@@ -423,6 +425,15 @@ cat > "${test_tmp}/expected-dropin" <<'DROPIN'
 ReadWritePaths=-/srv/custom-static
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# RUSTFS_CONFIG_FILE hot-reload paths must be a single validated non-protected
+# file path; protected system paths and multi-token values are skipped.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_CONFIG_FILE=/etc/rustfs/pool.env
+RUSTFS_CONFIG_FILE="/srv/a /srv/b"
+ENVEOF
+run_script after-install configure 1.0.1
+[[ ! -e $dropin_file ]]
 
 # Overlapping ranges are deduplicated before consuming budget, so the final
 # unique paths still fit even when the token expands past the remaining budget.
