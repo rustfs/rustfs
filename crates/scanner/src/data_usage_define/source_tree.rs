@@ -20,11 +20,15 @@ pub struct SourceTree {
     ancestors: Vec<RawEnumerationPageIndex>,
     #[serde(default)]
     coverage_measured_at: Option<u64>,
+    #[serde(default)]
+    maintenance_revisited: bool,
 }
 
 impl Serialize for SourceTree {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(10 + usize::from(self.coverage_measured_at.is_some())))?;
+        let mut map = serializer.serialize_map(Some(
+            10 + usize::from(self.coverage_measured_at.is_some()) + usize::from(self.maintenance_revisited),
+        ))?;
         map.serialize_entry("bucket", &self.bucket)?;
         map.serialize_entry("identity", &self.identity)?;
         map.serialize_entry("started_plan", &self.started_plan)?;
@@ -37,6 +41,9 @@ impl Serialize for SourceTree {
         map.serialize_entry("ancestors", &self.ancestors)?;
         if let Some(measured_at) = self.coverage_measured_at {
             map.serialize_entry("coverage_measured_at", &measured_at)?;
+        }
+        if self.maintenance_revisited {
+            map.serialize_entry("maintenance_revisited", &true)?;
         }
         map.end()
     }
@@ -147,6 +154,7 @@ impl SourceTree {
             cursor: staged.info.scan_raw_enumeration_cursor,
             index: staged.info.scan_raw_enumeration_page_index,
             ancestors: staged.info.scan_raw_enumeration_path_page_indexes,
+            maintenance_revisited: self.maintenance_revisited,
         })
     }
 }
@@ -234,6 +242,7 @@ impl DataUsageCache {
             cursor: self.info.scan_raw_enumeration_cursor.take(),
             index: self.info.scan_raw_enumeration_page_index.take(),
             ancestors: std::mem::take(&mut self.info.scan_raw_enumeration_path_page_indexes),
+            maintenance_revisited: std::mem::take(&mut self.info.scan_maintenance_revisited),
         };
         if linked && other_live_location(&previous) {
             self.info.scan_source_trees.insert(previous, Arc::new(previous_tree));
@@ -248,6 +257,7 @@ impl DataUsageCache {
             self.info.scan_raw_enumeration_cursor = tree.cursor;
             self.info.scan_raw_enumeration_page_index = tree.index;
             self.info.scan_raw_enumeration_path_page_indexes = tree.ancestors;
+            self.info.scan_maintenance_revisited = tree.maintenance_revisited;
             // A dormant tree must provide the same coverage/graph guarantees
             // required of an active checkpoint. Validate its receipt under the
             // saved identity before re-signing it under the adopted epoch;
@@ -278,6 +288,7 @@ impl DataUsageCache {
         self.info.scan_raw_enumeration_cursor = None;
         self.info.scan_raw_enumeration_page_index = None;
         self.info.scan_raw_enumeration_path_page_indexes.clear();
+        self.info.scan_maintenance_revisited = false;
     }
 }
 
@@ -350,13 +361,17 @@ mod tests {
             index: None,
             ancestors: Vec::new(),
             coverage_measured_at: Some(10_000),
+            maintenance_revisited: true,
         };
         let bytes = rmp_serde::to_vec(&tree).expect("encode additive named source tree");
+        let current: SourceTree = rmp_serde::from_slice(&bytes).expect("current reader keeps additive fields");
+        assert_eq!((current.coverage_measured_at, current.maintenance_revisited), (Some(10_000), true));
         let old: LegacySourceTree = rmp_serde::from_slice(&bytes).expect("old reader ignores diagnostic time");
         let bytes = rmp_serde::to_vec(&old).expect("encode old positional source tree");
         let recovered: SourceTree = rmp_serde::from_slice(&bytes).expect("new reader accepts old positional source tree");
         assert_eq!(recovered.bucket, tree.bucket);
         assert_eq!(recovered.entries.len(), 1);
         assert_eq!(recovered.coverage_measured_at, None);
+        assert!(!recovered.maintenance_revisited);
     }
 }

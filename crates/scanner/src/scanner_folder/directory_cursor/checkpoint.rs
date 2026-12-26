@@ -134,6 +134,8 @@ pub struct DirectoryCheckpoint {
     /// Diagnostic time of the last acknowledged aggregate, never a save time.
     #[serde(default)]
     pub(super) measured_at: Option<u64>,
+    #[serde(default)]
+    pub(super) maintenance_revisited: bool,
     /// Versions two and three count (pivot, end] followed by [start, pivot].
     /// Version three records that a second coverage reanchor was used.
     #[serde(default)]
@@ -142,7 +144,7 @@ pub struct DirectoryCheckpoint {
 
 impl Serialize for DirectoryCheckpoint {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.measured_at.is_none() && self.pivot.is_none() {
+        if self.measured_at.is_none() && !self.maintenance_revisited && self.pivot.is_none() {
             // Enumeration-only receipts retain the compact version-one bytes
             // so optional diagnostics do not enlarge each name-budget quantum.
             let mut state = serializer.serialize_struct("DirectoryCheckpoint", 13)?;
@@ -161,10 +163,10 @@ impl Serialize for DirectoryCheckpoint {
             state.serialize_field("digest", &self.digest)?;
             return state.end();
         }
-        // Version-one readers accept named fields and ignore this additive
-        // diagnostic field. Keep the existing coverage checksum unchanged.
-        let mut map =
-            serializer.serialize_map(Some(13 + usize::from(self.measured_at.is_some()) + usize::from(self.pivot.is_some())))?;
+        // Version-one readers accept named fields and ignore additive
+        // fields. Keep the existing coverage checksum unchanged.
+        let additive = [self.measured_at.is_some(), self.maintenance_revisited, self.pivot.is_some()];
+        let mut map = serializer.serialize_map(Some(13 + additive.into_iter().filter(|present| *present).count()))?;
         map.serialize_entry("version", &self.version)?;
         map.serialize_entry("parent", &self.parent)?;
         map.serialize_entry("scope", &self.scope)?;
@@ -180,6 +182,9 @@ impl Serialize for DirectoryCheckpoint {
         map.serialize_entry("digest", &self.digest)?;
         if let Some(measured_at) = self.measured_at {
             map.serialize_entry("measured_at", &measured_at)?;
+        }
+        if self.maintenance_revisited {
+            map.serialize_entry("maintenance_revisited", &true)?;
         }
         if let Some(pivot) = &self.pivot {
             map.serialize_entry("pivot", pivot)?;
@@ -298,6 +303,7 @@ impl DirectoryCheckpoint {
         fresh.pivot = Some(pivot);
         fresh.aggregate = None;
         fresh.measured_at = None;
+        fresh.maintenance_revisited = false;
         fresh.digest = fresh.checksum(manifest)?;
         Some(fresh)
     }
@@ -536,6 +542,7 @@ impl Recorder {
                 endpoint: self.endpoint.clone(),
                 digest: [0; 32],
                 measured_at: work.measured_at,
+                maintenance_revisited: work.maintenance_revisited,
             };
             checkpoint.checksum(checkpoint.manifest()).map(|digest| {
                 checkpoint.digest = digest;

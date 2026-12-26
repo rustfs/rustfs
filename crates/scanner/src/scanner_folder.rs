@@ -616,8 +616,25 @@ fn force_compact_limit_for_sweep(interrupted: bool) -> usize {
     }
 }
 
+fn is_mixed_sweep(info: &DataUsageCacheInfo) -> bool {
+    info.scan_progress
+        .is_some_and(|progress| progress.started_plan != progress.requested_plan)
+}
+
+fn has_active_maintenance_rules(info: &DataUsageCacheInfo, prefix: &str) -> bool {
+    info.hourly_lifecycle
+        .as_ref()
+        .is_some_and(|config| config.has_active_rules(prefix))
+        || info.lifecycle.as_ref().is_some_and(|config| config.has_active_rules(prefix))
+        || info
+            .replication
+            .as_ref()
+            .is_some_and(|config| config.has_active_rules(prefix, true))
+}
+
 fn clear_sweep_position(info: &mut DataUsageCacheInfo) {
     info.scan_mutation_origin = None;
+    info.scan_maintenance_revisited = false;
     info.scan_resume_after = None;
     info.scan_checkpoint = None;
     info.scan_raw_enumeration_cursor = None;
@@ -957,6 +974,8 @@ pub struct FolderScanner {
     coverage_frontier: Option<String>,
     circular_root: bool,
     resume_frontier: Option<String>,
+    /// This turn restarts the linked coverage of its source for active maintenance rules.
+    revisit_maintenance: bool,
     resume_failed_paths: Vec<String>,
     coverage_gap: bool,
     raw_enumeration_progress: Vec<RawEnumerationProgress>,
@@ -1316,28 +1335,35 @@ impl FolderScanner {
 
     fn has_maintenance_work_for_prefix(&self, folder_name: &str) -> bool {
         let (_, prefix) = path2_bucket_object_with_base_path(&self.root, folder_name);
-        self.old_cache
-            .info
-            .hourly_lifecycle
-            .as_ref()
-            .is_some_and(|config| config.has_active_rules(&prefix))
-            || self
-                .old_cache
-                .info
-                .lifecycle
-                .as_ref()
-                .is_some_and(|config| config.has_active_rules(&prefix))
-            || self
-                .old_cache
-                .info
-                .replication
-                .as_ref()
-                .is_some_and(|config| config.has_active_rules(&prefix, true))
+        has_active_maintenance_rules(&self.old_cache.info, &prefix)
+    }
+
+    fn owes_maintenance_revisit(&self, folder_name: &str) -> bool {
+        self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(folder_name)
+    }
+
+    fn linked_maintenance_revisit_pending(&self) -> bool {
+        !self.new_cache.info.scan_maintenance_revisited
+            && is_mixed_sweep(&self.new_cache.info)
+            && has_active_maintenance_rules(&self.old_cache.info, "")
+    }
+
+    fn start_linked_maintenance_revisit(&mut self) {
+        if self.linked_maintenance_revisit_pending() {
+            self.revisit_maintenance = true;
+            self.new_cache.info.scan_maintenance_revisited = true;
+            self.coverage_frontier = None;
+        }
+    }
+
+    /// Whether this turn must walk a covered linked prefix again because its
+    /// active rules were last applied before the sweep became mixed.
+    fn must_revisit_maintenance(&self, folder_name: &str) -> bool {
+        self.revisit_maintenance && self.has_maintenance_work_for_prefix(folder_name)
     }
 
     fn can_restore_linked_child(&self, folder: &CachedFolder, into: &DataUsageEntry, name: &str) -> bool {
-        let reuse_covered = !(self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(name))
-            && self.can_reuse_covered_namespace(name, false);
+        let reuse_covered = !self.must_revisit_maintenance(name) && self.can_reuse_covered_namespace(name, false);
         reuse_covered
             || (self.prefix_scan_scope.is_some()
                 && self.old_cache.find(name).is_some()
@@ -3403,7 +3429,7 @@ impl FolderScanner {
             // A saved prefix tree must actually contain the contributions
             // the parked queue has consumed. A failed cache save can leave
             // this process's classified names ahead of its durable values.
-            if (into.compacted && self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(&folder.name))
+            if (into.compacted && self.owes_maintenance_revisit(&folder.name) && work.start_maintenance_revisit())
                 || (!into.compacted
                     && !work
                         .linked
@@ -3828,6 +3854,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         coverage_frontier: clone_cache_value(&resume_frontier),
         circular_root,
         resume_frontier,
+        revisit_maintenance: false,
         resume_failed_paths,
         coverage_gap: false,
         raw_enumeration_progress: Vec::new(),
@@ -3845,6 +3872,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         partial_heal_discovery_observer: None,
     };
 
+    scanner.start_linked_maintenance_revisit();
     let now = scanner.current_unix_secs();
     prune_size_reconciliation(&mut scanner.new_cache.info, now);
     // Keep pre-scan attempt counts strictly below u32::MAX so any re-observed
@@ -3888,8 +3916,16 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
             let coverage_gap = scanner.coverage_gap;
             scanner.reconcile_failed_objects_after_full_scan();
             scanner.reconcile_size_reconciliation_after_full_scan();
+            // A change first found below the root can leave already reused
+            // siblings unchecked. Keep the mixed plan for a pass from the root.
+            let revisit_frontier = scanner
+                .resume_frontier
+                .as_ref()
+                .filter(|_| scanner.linked_maintenance_revisit_pending())
+                .map(|previous| clone_cache_value(scanner.coverage_frontier.as_ref().unwrap_or(previous)));
+            let revisit_pending = revisit_frontier.is_some();
             let new_cache = scanner.as_mut_new_cache();
-            new_cache.force_compact(force_compact_limit_for_sweep(false));
+            new_cache.force_compact(force_compact_limit_for_sweep(revisit_pending));
             new_cache.info.last_update = Some(SystemTime::now());
             new_cache.info.next_cycle = next_cycle;
             let unresolved_objects = coverage_gap
@@ -3901,7 +3937,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                 .scan_progress
                 .is_some_and(|progress| progress.started_plan != progress.requested_plan);
             new_cache.info.snapshot_complete = !unresolved_objects && !mixed_coverage;
-            if mixed_coverage && !unresolved_objects {
+            if mixed_coverage && !unresolved_objects && !revisit_pending {
                 new_cache.record_completed_bucket_observation();
                 // A companion is not an old-reader LKG or a reusable main value.
                 new_cache.info.lkg_snapshot_complete = false;
@@ -3916,7 +3952,9 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                 } else {
                     // Retain observations, then verify from the beginning under
                     // the latest plan. A clean tail cannot certify an old prefix.
-                    progress.started_plan = progress.requested_plan;
+                    if !revisit_pending {
+                        progress.started_plan = progress.requested_plan;
+                    }
                     new_cache.info.scan_plan_digest = None;
                 }
             } else if coverage_gap {
@@ -3924,7 +3962,14 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                 new_cache.info.scan_plan_digest = None;
             }
             let had_scan_checkpoint = had_scan_checkpoint || new_cache.info.scan_checkpoint.is_some();
+            let mutation_origin = new_cache.info.scan_mutation_origin;
+            let directory_source = new_cache.info.scan_directory_source.take();
             clear_sweep_position(&mut new_cache.info);
+            if let Some(frontier) = revisit_frontier {
+                new_cache.info.scan_mutation_origin = mutation_origin;
+                new_cache.info.scan_directory_source = directory_source;
+                new_cache.seal_scan_frontier(Some(&frontier))?;
+            }
             if had_scan_checkpoint {
                 global_metrics().record_scanner_checkpoint_cleared();
             }
@@ -4286,6 +4331,7 @@ mod size_reconciliation_reconcile_tests {
             coverage_frontier: None,
             circular_root: false,
             resume_frontier: None,
+            revisit_maintenance: false,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,
             raw_enumeration_progress: Vec::new(),

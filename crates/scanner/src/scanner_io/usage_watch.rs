@@ -817,6 +817,7 @@ pub(crate) fn bind_usage_watch_to_checkpoint(
                 cache.info.scan_directory_work = vec![root];
                 cache.info.scan_progress = Some(progress);
                 cache.info.scan_mutation_origin = None;
+                cache.info.scan_maintenance_revisited = false;
                 cache.info.scan_usage_watch = proof.cloned();
             }
         }

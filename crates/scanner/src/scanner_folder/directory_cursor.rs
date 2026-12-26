@@ -268,6 +268,7 @@ pub(super) struct DirectoryWork {
     pub(super) measured_at: Option<u64>,
     pub(super) gap: bool,
     compacted: bool,
+    maintenance_revisited: bool,
     recorder: Option<Recorder>,
 }
 
@@ -276,6 +277,12 @@ impl DirectoryWork {
         if self.compacted && !compacted {
             self.rewind();
         }
+    }
+    /// Whether the compacted count must start again for active maintenance
+    /// rules. The answer is recorded with this position, so it is asked for
+    /// each directory and replica that is actually reached, and only once.
+    pub(super) fn start_maintenance_revisit(&mut self) -> bool {
+        !std::mem::replace(&mut self.maintenance_revisited, true)
     }
     fn maybe_checkpoint(&mut self) {
         if let Some(recorder) = &mut self.recorder
@@ -584,6 +591,7 @@ impl ScannerDirectory {
                         .resume_circular(pivot, saved.aggregate.as_ref().map(|a| a.through.as_str()));
                     work.compacted = true;
                 }
+                work.maintenance_revisited = saved.maintenance_revisited;
                 if let Some(aggregate) = &saved.aggregate {
                     work.compacted = true;
                     work.compacted_total = aggregate.value.clone();

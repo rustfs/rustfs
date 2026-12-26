@@ -82,7 +82,7 @@ impl FolderScanner {
                 }
                 continue;
             }
-            let reuse_covered = !(self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(&folder_item.name))
+            let reuse_covered = !self.must_revisit_maintenance(&folder_item.name)
                 && self.can_reuse_covered_namespace(&folder_item.name, into.compacted);
             // Single-drive objects also store external parts below a UUID directory.
             let mut child_mode = if is_erasure_candidate(&folder_item.name) {
@@ -459,6 +459,7 @@ mod tests {
             pending_heals_changed: false,
             coverage_frontier: None,
             resume_frontier: None,
+            revisit_maintenance: false,
             circular_root: false,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,
@@ -703,6 +704,7 @@ mod tests {
             pending_heals_changed: false,
             coverage_frontier: None,
             resume_frontier: None,
+            revisit_maintenance: false,
             circular_root: false,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,
@@ -994,6 +996,7 @@ mod tests {
             pending_heals_changed: false,
             coverage_frontier: Some("bucket/b".to_string()),
             resume_frontier: Some("bucket/b".to_string()),
+            revisit_maintenance: true,
             circular_root: false,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,

@@ -1231,6 +1231,11 @@ pub struct DataUsageCacheInfo {
     /// Older readers can ignore this hint: the mixed plan still prevents certification.
     #[serde(default)]
     pub scan_mutation_origin: Option<DataUsageScanPlanDigest>,
+    /// The linked coverage of the active source was restarted for active
+    /// maintenance rules after this sweep became mixed. A dormant source and a
+    /// compacted directory keep their own marker next to their own position.
+    #[serde(default)]
+    pub scan_maintenance_revisited: bool,
 }
 
 impl Serialize for DataUsageCacheInfo {
@@ -1253,6 +1258,7 @@ impl Serialize for DataUsageCacheInfo {
             + usize::from(self.scan_coverage_receipt.is_some())
             + usize::from(self.scan_coverage_measured_at.is_some())
             + usize::from(self.scan_mutation_origin.is_some())
+            + usize::from(self.scan_maintenance_revisited)
             + usize::from(self.scan_coverage_digest.is_some())
             + usize::from(self.tier_registry_generation.is_some())
             + usize::from(!self.size_reconciliation.is_empty())
@@ -1362,6 +1368,9 @@ impl Serialize for DataUsageCacheInfo {
         }
         if let Some(origin) = self.scan_mutation_origin {
             state.serialize_entry("scan_mutation_origin", &origin)?;
+        }
+        if self.scan_maintenance_revisited {
+            state.serialize_entry("scan_maintenance_revisited", &true)?;
         }
         if !self.orphan_erasure_objects.is_empty() {
             state.serialize_entry("orphan_erasure_objects", &self.orphan_erasure_objects)?;
@@ -1773,6 +1782,7 @@ impl DataUsageCache {
                 requested_plan: checkpoint_plan_digest,
             });
             self.info.scan_mutation_origin = None;
+            self.info.scan_maintenance_revisited = false;
             self.info.scan_resume_after = None;
             self.info.scan_checkpoint = None;
             self.info.scan_raw_enumeration_cursor = None;
