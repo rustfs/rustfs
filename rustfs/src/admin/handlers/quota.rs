@@ -983,11 +983,18 @@ impl Operation for UpdateBucketQuotaV5Handler {
         let bucket = params
             .get("bucket")
             .ok_or_else(|| s3_error!(InvalidArgument, "bucket is required"))?;
-        authorize_quota_write(&req, bucket).await?;
+        let caller = authorize_quota_write(&req, bucket).await?;
         let (protocol_selected, request_id) = quota_update_mask(req.uri().query())?;
         let body: UpdateQuotaV5Request = super::admin_v5::read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
         let limit = body.parse_limit(bucket, protocol_selected)?;
-        mutate_quota_v5(req, bucket, body.etag, Some((limit, body.reservation_protocol)), request_id).await
+        mutate_quota_v5(
+            req,
+            bucket,
+            body.etag,
+            Some((limit, body.reservation_protocol)),
+            request_id.map(|id| (id, caller)),
+        )
+        .await
     }
 }
 
@@ -997,22 +1004,22 @@ impl Operation for ClearBucketQuotaV5Handler {
         let bucket = params
             .get("bucket")
             .ok_or_else(|| s3_error!(InvalidArgument, "bucket is required"))?;
-        authorize_quota_write(&req, bucket).await?;
+        let caller = authorize_quota_write(&req, bucket).await?;
         let body: ClearQuotaV5Request = super::admin_v5::read_json_body(&mut req).await?;
         let request_id = super::upload_v5::request_id(body.request_id.as_deref())?;
-        mutate_quota_v5(req, bucket, body.etag, None, request_id).await
+        mutate_quota_v5(req, bucket, body.etag, None, request_id.map(|id| (id, caller))).await
     }
 }
 
-async fn authorize_quota_write(req: &AdminRequest, bucket: &str) -> S3Result<()> {
+async fn authorize_quota_write(req: &AdminRequest, bucket: &str) -> S3Result<[u8; 32]> {
     validate_quota_bucket_name(bucket)?;
-    authorize_admin_envelope_with_context_and_scope(
+    let actor = authorize_admin_envelope_with_context_and_scope(
         req.envelope(),
         QuotaView::Config.actions(bucket),
         AdminResourceScope::bucket(bucket),
     )
     .await?;
-    Ok(())
+    Ok(super::operation_claims_v5::credential_digest(&actor))
 }
 
 fn quota_etag_mismatch() -> S3Error {
@@ -1026,7 +1033,7 @@ async fn mutate_quota_v5(
     bucket: &str,
     etag: String,
     update: Option<(u64, Option<u32>)>,
-    request_id: Option<Uuid>,
+    request_id: Option<(Uuid, [u8; 32])>,
 ) -> S3Result<AdminResponse> {
     if !etag
         .strip_prefix('"')
@@ -1037,15 +1044,17 @@ async fn mutate_quota_v5(
     }
     let store =
         object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable, "object store unavailable"))?;
-    let Some(id) = request_id else {
+    let Some((id, caller)) = request_id else {
         return commit_quota_v5(&req, store, bucket, &etag, update, None).await;
     };
-    let key = receipt::Key::new(&req, store.id, id, update.is_some())?;
+    let key = receipt::Key::new(&caller, store.id, id, update.is_some())?;
     let bucket = bucket.to_owned();
     // Serialize attempts for one caller and request before taking the bucket
     // lifecycle and metadata locks. The original etag still fences other writers.
     crate::storage::storage_api::with_config_object_write_lock(store.clone(), key.attempt_path(), move |guard| async move {
-        authorize_quota_write(&req, &bucket).await?;
+        if authorize_quota_write(&req, &bucket).await? != caller {
+            return Err(s3_error!(AccessDenied));
+        }
         commit_quota_v5(&req, store, &bucket, &etag, update, Some((key, &guard))).await
     })
     .await

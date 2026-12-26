@@ -26,13 +26,17 @@ pub(super) fn caller_digest(req: &AdminRequest) -> S3Result<[u8; 32]> {
         .req_info()
         .and_then(|info| info.cred.as_ref())
         .ok_or_else(|| s3_error!(AccessDenied))?;
+    Ok(credential_digest(cred))
+}
+
+pub(super) fn credential_digest(cred: &rustfs_credentials::Credentials) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"rustfs.admin.v5.operation.caller.v1\0");
     for value in [&cred.access_key, &cred.parent_user, &cred.session_token] {
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value.as_bytes());
     }
-    Ok(digest.finalize().into())
+    digest.finalize().into()
 }
 
 /// Bind replays to the original resource and request without retaining request data.

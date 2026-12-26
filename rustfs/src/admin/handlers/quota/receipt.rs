@@ -7,7 +7,7 @@ use super::{
     AdminRequest, AdminResourceScope, AdminResponse, BucketQuota, BucketQuotaSnapshot, QuotaMetadataReloadStatus, QuotaView,
     authorize_admin_envelope_with_context_and_scope, quota_response,
 };
-use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, caller_digest, write_operation_record};
+use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, write_operation_record};
 use crate::admin::handlers::upload_v5::request_id_reused;
 use crate::storage::storage_api::{
     ECStore, StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com,
@@ -23,11 +23,11 @@ use uuid::Uuid;
 pub(super) struct Key(String);
 
 impl Key {
-    pub(super) fn new(req: &AdminRequest, cluster: Uuid, id: Uuid, update: bool) -> S3Result<Self> {
+    pub(super) fn new(caller: &[u8; 32], cluster: Uuid, id: Uuid, update: bool) -> S3Result<Self> {
         if cluster.is_nil() {
             return Err(s3_error!(ServiceUnavailable));
         }
-        let caller = faster_hex::hex_string(&caller_digest(req)?);
+        let caller = faster_hex::hex_string(caller);
         let method = if update { "update" } else { "clear" };
         Ok(Self(format!("admin-v5/operations/bucket-quota/{cluster}/{method}/{caller}/{id}.json")))
     }
