@@ -60,10 +60,11 @@ mod tests {
         env: &RustFSTestEnvironment,
         status_endpoint: &str,
     ) -> Result<String, Box<dyn Error + Send + Sync>> {
+        let admin_url = env.management_url()?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (status, body) =
-                signed_request(&env.url, http::Method::GET, status_endpoint, None, &env.access_key, &env.secret_key).await?;
+                signed_request(&admin_url, http::Method::GET, status_endpoint, None, &env.access_key, &env.secret_key).await?;
             assert_eq!(
                 status,
                 reqwest::StatusCode::OK,
@@ -124,7 +125,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn non_admin_credential_denied_on_admin_api() -> Result<(), Box<dyn Error + Send + Sync>> {
         init_logging();
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
+        let admin_url = env.management_url()?;
         env.start_rustfs_server(vec![]).await?;
 
         let user_ak = "sec4limited";
@@ -133,15 +135,19 @@ mod tests {
 
         // Root credential is authorized: proves the endpoint works.
         let (root_status, root_body) =
-            signed_request(&env.url, http::Method::GET, ADMIN_INFO_PATH, None, &env.access_key, &env.secret_key).await?;
+            signed_request(&admin_url, http::Method::GET, ADMIN_INFO_PATH, None, &env.access_key, &env.secret_key).await?;
         assert_eq!(
             root_status,
             reqwest::StatusCode::OK,
             "root credential must be authorized on the admin API, body: {root_body}"
         );
 
+        let (status, _) =
+            signed_request(&env.url, http::Method::GET, ADMIN_INFO_PATH, None, &env.access_key, &env.secret_key).await?;
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "admin info must not be served on S3");
+
         // Non-admin credential is rejected by the admin authorization gate.
-        let (status, body) = signed_request(&env.url, http::Method::GET, ADMIN_INFO_PATH, None, user_ak, user_sk).await?;
+        let (status, body) = signed_request(&admin_url, http::Method::GET, ADMIN_INFO_PATH, None, user_ak, user_sk).await?;
         assert_eq!(
             status,
             reqwest::StatusCode::FORBIDDEN,
@@ -162,7 +168,8 @@ mod tests {
         const METRICS_PATH: &str = "/rustfs/admin/v3/realtime?n=1";
 
         init_logging();
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
+        let admin_url = env.management_url()?;
         env.start_rustfs_server(vec![]).await?;
 
         let user_ak = "metricslimited";
@@ -170,14 +177,14 @@ mod tests {
         create_limited_user(&env, user_ak, user_sk).await?;
 
         let (root_status, root_body) =
-            signed_request(&env.url, http::Method::GET, METRICS_PATH, None, &env.access_key, &env.secret_key).await?;
+            signed_request(&admin_url, http::Method::GET, METRICS_PATH, None, &env.access_key, &env.secret_key).await?;
         assert_eq!(
             root_status,
             reqwest::StatusCode::OK,
             "root credential must be authorized on the metrics API, body: {root_body}"
         );
 
-        let (status, body) = signed_request(&env.url, http::Method::GET, METRICS_PATH, None, user_ak, user_sk).await?;
+        let (status, body) = signed_request(&admin_url, http::Method::GET, METRICS_PATH, None, user_ak, user_sk).await?;
         assert_eq!(
             status,
             reqwest::StatusCode::FORBIDDEN,
@@ -192,7 +199,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn non_admin_credential_denied_on_manual_transition_run() -> Result<(), Box<dyn Error + Send + Sync>> {
         init_logging();
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
+        let admin_url = env.management_url()?;
         env.start_rustfs_server(vec![]).await?;
 
         let user_ak = "ilmtransitionlimited";
@@ -205,7 +213,7 @@ mod tests {
             .await?;
 
         let (root_status, root_body) = signed_request(
-            &env.url,
+            &admin_url,
             http::Method::POST,
             ADMIN_MANUAL_TRANSITION_PATH,
             None,
@@ -257,7 +265,7 @@ mod tests {
         );
 
         let (root_status, root_body) =
-            signed_request(&env.url, http::Method::DELETE, status_endpoint, None, &env.access_key, &env.secret_key).await?;
+            signed_request(&admin_url, http::Method::DELETE, status_endpoint, None, &env.access_key, &env.secret_key).await?;
         assert_eq!(
             root_status,
             reqwest::StatusCode::OK,
@@ -275,7 +283,7 @@ mod tests {
         );
 
         let (status, body) =
-            signed_request(&env.url, http::Method::POST, ADMIN_MANUAL_TRANSITION_PATH, None, user_ak, user_sk).await?;
+            signed_request(&admin_url, http::Method::POST, ADMIN_MANUAL_TRANSITION_PATH, None, user_ak, user_sk).await?;
         assert_eq!(
             status,
             reqwest::StatusCode::FORBIDDEN,
@@ -285,7 +293,7 @@ mod tests {
             body.contains("AccessDenied"),
             "manual transition rejection must carry the AccessDenied S3 error code, body: {body}"
         );
-        let (status, body) = signed_request(&env.url, http::Method::GET, status_endpoint, None, user_ak, user_sk).await?;
+        let (status, body) = signed_request(&admin_url, http::Method::GET, status_endpoint, None, user_ak, user_sk).await?;
         assert_eq!(
             status,
             reqwest::StatusCode::FORBIDDEN,
@@ -296,7 +304,7 @@ mod tests {
             body.contains("AccessDenied"),
             "manual transition status rejection must carry the AccessDenied S3 error code, body: {body}"
         );
-        let (status, body) = signed_request(&env.url, http::Method::DELETE, status_endpoint, None, user_ak, user_sk).await?;
+        let (status, body) = signed_request(&admin_url, http::Method::DELETE, status_endpoint, None, user_ak, user_sk).await?;
         assert_eq!(
             status,
             reqwest::StatusCode::FORBIDDEN,
@@ -319,7 +327,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn root_credential_rotation_takes_effect() -> Result<(), Box<dyn Error + Send + Sync>> {
         init_logging();
-        let mut env = RustFSTestEnvironment::new().await?;
+        let mut env = RustFSTestEnvironment::new_with_management().await?;
+        let admin_url = env.management_url()?;
 
         let old_ak = env.access_key.clone();
         let old_sk = env.secret_key.clone();
@@ -328,7 +337,7 @@ mod tests {
         env.start_rustfs_server(vec![]).await?;
 
         // Admin plane accepts the original root credential.
-        let (status, body) = signed_request(&env.url, http::Method::GET, ADMIN_INFO_PATH, None, &old_ak, &old_sk).await?;
+        let (status, body) = signed_request(&admin_url, http::Method::GET, ADMIN_INFO_PATH, None, &old_ak, &old_sk).await?;
         assert_eq!(status, reqwest::StatusCode::OK, "original root must reach admin API, body: {body}");
         // S3 plane accepts the original root credential.
         s3_client_with(&env, &old_ak, &old_sk)
@@ -347,7 +356,7 @@ mod tests {
         env.start_rustfs_server(vec![]).await?;
 
         // New root credential works on both planes.
-        let (status, body) = signed_request(&env.url, http::Method::GET, ADMIN_INFO_PATH, None, new_ak, new_sk).await?;
+        let (status, body) = signed_request(&admin_url, http::Method::GET, ADMIN_INFO_PATH, None, new_ak, new_sk).await?;
         assert_eq!(status, reqwest::StatusCode::OK, "rotated root must reach admin API, body: {body}");
         s3_client_with(&env, new_ak, new_sk)
             .list_buckets()
@@ -356,7 +365,7 @@ mod tests {
             .expect("rotated root must be able to list buckets on the S3 plane");
 
         // Old root credential is now rejected on both planes.
-        let (status, body) = signed_request(&env.url, http::Method::GET, ADMIN_INFO_PATH, None, &old_ak, &old_sk).await?;
+        let (status, body) = signed_request(&admin_url, http::Method::GET, ADMIN_INFO_PATH, None, &old_ak, &old_sk).await?;
         assert_eq!(
             status,
             reqwest::StatusCode::FORBIDDEN,

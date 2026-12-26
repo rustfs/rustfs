@@ -41,9 +41,8 @@ const PATHS: [&str; 5] = [
 
 async fn duplicate_authorization(
     env: &RustFSTestEnvironment,
-    path: &str,
+    url: &str,
 ) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}{path}", env.url);
     let uri: http::Uri = url.parse()?;
     let authority = uri.authority().ok_or("inventory URL missing authority")?.to_string();
     let request = http::Request::builder()
@@ -77,7 +76,8 @@ fn assert_unloaded_target(entry: &Value, path: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn target_inventory_preserves_unloaded_targets_and_http_auth_boundaries() -> TestResult {
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management_url = env.management_url()?;
     // Enabled destinations remain configured while both delivery modules are
     // disabled, so inventory reads must not require a loaded target runtime.
     env.start_rustfs_server_with_env(
@@ -127,7 +127,7 @@ async fn target_inventory_preserves_unloaded_targets_and_http_auth_boundaries() 
                 ),
             ] {
                 let (status, body) = admin_request_with_session_token(
-                    &env.url,
+                    &management_url,
                     http::Method::GET,
                     path,
                     None,
@@ -178,12 +178,13 @@ async fn target_inventory_preserves_unloaded_targets_and_http_auth_boundaries() 
                 }
             }
 
-            let unsigned = local_http_client().get(format!("{}{path}", env.url)).send().await?;
+            let url = format!("{management_url}{path}");
+            let unsigned = local_http_client().get(&url).send().await?;
             assert_eq!(unsigned.status(), StatusCode::FORBIDDEN, "{path}: unsigned request was not denied");
             let body = unsigned.text().await?;
             assert!(body.contains("<Code>AccessDenied</Code>") && body.contains("Signature is required"));
 
-            let ambiguous = duplicate_authorization(&env, path).await?;
+            let ambiguous = duplicate_authorization(&env, &url).await?;
             assert_eq!(
                 ambiguous.status(),
                 StatusCode::FORBIDDEN,
@@ -192,7 +193,8 @@ async fn target_inventory_preserves_unloaded_targets_and_http_auth_boundaries() 
             let body = ambiguous.text().await?;
             assert!(body.contains("<Code>AccessDenied</Code>") && body.contains("Signature is required"));
 
-            let (status, body) = admin_request(&env.url, http::Method::GET, path, None, LIMITED_KEY, LIMITED_SECRET).await?;
+            let (status, body) =
+                admin_request(&management_url, http::Method::GET, path, None, LIMITED_KEY, LIMITED_SECRET).await?;
             assert_eq!(status, StatusCode::FORBIDDEN, "{path}: principal without admin policy was not denied");
             assert!(body.contains("<Code>AccessDenied</Code>"), "{path}: unexpected authorization error");
             assert!(!body.contains("Signature is required") && !body.contains("SignatureDoesNotMatch"));
