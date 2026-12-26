@@ -426,11 +426,13 @@ impl Statement {
             return false;
         }
 
-        if matches!(args.action, Action::KmsAction(KmsAction::BackupAction | KmsAction::RestoreAction))
-            && ((!self.resources.is_empty() && !self.resources.iter().any(|resource| matches!(resource, Resource::All)))
-                || !self.not_resources.is_empty())
+        if matches!(
+            args.action,
+            Action::KmsAction(KmsAction::BackupAction | KmsAction::RestoreAction | KmsAction::RekeyAction)
+        ) && ((!self.resources.is_empty() && !self.resources.iter().any(|resource| matches!(resource, Resource::All)))
+            || !self.not_resources.is_empty())
         {
-            // Global bundle operations require an unscoped Allow, while a Deny
+            // Cluster-wide operations require an unscoped Allow, while a Deny
             // covering any key must still block an operation covering every key.
             return matches!(self.effect, Effect::Deny);
         }

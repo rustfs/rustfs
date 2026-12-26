@@ -2739,7 +2739,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_kms_bundle_actions_require_an_unscoped_statement() -> Result<()> {
+    async fn test_kms_cluster_actions_require_an_unscoped_statement() -> Result<()> {
         use crate::policy::action::{Action, KmsAction};
 
         let scoped = Policy::parse_config(
@@ -2760,7 +2760,7 @@ mod test {
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["kms:Backup", "kms:Restore"]
+      "Action": ["kms:Backup", "kms:Restore", "kms:Rekey"]
     }
   ]
 }"#,
@@ -2771,7 +2771,7 @@ mod test {
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["kms:Backup", "kms:Restore"],
+      "Action": ["kms:Backup", "kms:Restore", "kms:Rekey"],
       "NotResource": ["arn:aws:kms:::key/protected"]
     }
   ]
@@ -2783,11 +2783,11 @@ mod test {
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["kms:Backup", "kms:Restore"]
+      "Action": ["kms:Backup", "kms:Restore", "kms:Rekey"]
     },
     {
       "Effect": "Deny",
-      "Action": ["kms:Backup", "kms:Restore"],
+      "Action": ["kms:Backup", "kms:Restore", "kms:Rekey"],
       "Resource": ["arn:aws:kms:::key/protected"]
     }
   ]
@@ -2796,7 +2796,7 @@ mod test {
         let conditions = HashMap::new();
         let claims = HashMap::new();
 
-        for action in [KmsAction::BackupAction, KmsAction::RestoreAction] {
+        for action in [KmsAction::BackupAction, KmsAction::RestoreAction, KmsAction::RekeyAction] {
             let args = kms_args(Action::KmsAction(action), "", &conditions, &claims);
             assert!(
                 !scoped.is_allowed(&args).await,
