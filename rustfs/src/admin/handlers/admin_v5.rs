@@ -759,8 +759,10 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
             matches!(
                 *method,
                 "GetApiCapabilities"
+                    | "GetBackgroundHeal"
                     | "GetBucketReplication"
                     | "GetOperation"
+                    | "GetSiteResync"
                     | "ListOperations"
                     | "ListOperationResults"
                     | "SaveBucketReplicationRule"
@@ -949,6 +951,23 @@ mod tests {
         assert!(!methods.contains(&"GetOperation"));
         assert!(!methods.contains(&"ListOperationResults"));
         assert!(!methods.contains(&"SaveBucketReplicationRule"));
+    }
+
+    #[test]
+    fn cluster_maintenance_reads_require_independent_support_on_every_peer() {
+        let all = peer_capabilities(&cluster_methods(&[]));
+        let enabled = intersect_peer_methods(cluster_methods(&[]), std::slice::from_ref(&all));
+        for (disabled, unaffected) in [("GetBackgroundHeal", "GetSiteResync"), ("GetSiteResync", "GetBackgroundHeal")] {
+            assert!(enabled.contains(&disabled));
+            let limited = cluster_methods(&[disabled.to_owned()]);
+            for methods in [
+                intersect_peer_methods(limited.clone(), std::slice::from_ref(&all)),
+                intersect_peer_methods(cluster_methods(&[]), &[all.clone(), peer_capabilities(&limited)]),
+            ] {
+                assert!(!methods.contains(&disabled));
+                assert!(methods.contains(&unaffected));
+            }
+        }
     }
 
     #[test]
