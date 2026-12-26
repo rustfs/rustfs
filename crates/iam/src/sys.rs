@@ -10087,7 +10087,37 @@ mod tests {
             now,
         );
 
+        let mut disabled_group = GroupInfo::new(Vec::new());
+        disabled_group.status = STATUS_DISABLED.to_owned();
+        iam_sys
+            .store
+            .cache
+            .add_or_update_group("disabled-group", &disabled_group, now);
+        iam_sys
+            .store
+            .cache
+            .add_or_update_group_policy("disabled-group", &MappedPolicy::new("group-reader"), now);
+        let disabled_user = UserIdentity::new(Credentials {
+            access_key: "disabled-group-user".to_string(),
+            secret_key: "disabled-group-secret".to_string(),
+            status: ACCOUNT_ON.to_string(),
+            ..Default::default()
+        });
+        iam_sys
+            .store
+            .cache
+            .add_or_update_user("disabled-group-user", &disabled_user, now);
+        iam_sys.store.cache.add_or_update_user_group_membership(
+            "disabled-group-user",
+            &HashSet::from(["disabled-group".to_string()]),
+            now,
+        );
+
         let mut listed = iam_sys.list_bucket_users("group-bucket").await.expect("list bucket users");
+        assert!(
+            !listed.contains_key("disabled-group-user"),
+            "a policy from a disabled group must not make a user a bucket policy holder: {listed:?}"
+        );
         let listed = listed
             .remove("group-only-user")
             .expect("group-only policy holder must appear in bucket-scoped user listing");
