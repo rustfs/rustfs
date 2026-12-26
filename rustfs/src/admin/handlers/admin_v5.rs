@@ -22,10 +22,12 @@ use super::{
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
+    diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
     groups_v5::{
         CreateGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler,
         batch::BatchModifyGroupMembersV5Handler,
     },
+    heal_summary_v5::GetHealSummaryV5Handler,
     health_report_v5::GetHealthReportV5Handler,
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     inspection_v5::InspectObjectV5Handler,
@@ -41,6 +43,7 @@ use super::{
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pools_v5::PoolRead,
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
+    replacement_recovery_v5::GetReplacementRecoveryV5Handler,
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
@@ -284,6 +287,27 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/backgroundHeal",
         AdminOperation(&GetBackgroundHealV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/healSummary", AdminOperation(&GetHealSummaryV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/replacementRecovery",
+        AdminOperation(&GetReplacementRecoveryV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/objectDataCache",
+        AdminOperation(&GetObjectDataCacheV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/profilingStatus",
+        AdminOperation(&GetProfilingStatusV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/tlsDiagnostics",
+        AdminOperation(&GetTlsDiagnosticsV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/scanner", AdminOperation(&GetScannerV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/expiryStatus", AdminOperation(&GetExpiryStatusV5Handler))?;
@@ -731,6 +755,11 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetDataUsage",
         "GetHealthReport",
         "GetBackgroundHeal",
+        "GetHealSummary",
+        "GetReplacementRecovery",
+        "GetObjectDataCache",
+        "GetProfilingStatus",
+        "GetTlsDiagnostics",
         "GetScanner",
         "GetExpiryStatus",
         "GetUsageRecoveryIntent",
@@ -786,6 +815,11 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                 *method,
                 "GetApiCapabilities"
                     | "GetBackgroundHeal"
+                    | "GetHealSummary"
+                    | "GetReplacementRecovery"
+                    | "GetObjectDataCache"
+                    | "GetProfilingStatus"
+                    | "GetTlsDiagnostics"
                     | "GetScanner"
                     | "GetExpiryStatus"
                     | "GetUsageRecoveryIntent"
@@ -988,6 +1022,11 @@ mod tests {
         let enabled = intersect_peer_methods(cluster_methods(&[]), std::slice::from_ref(&all));
         for (disabled, unaffected) in [
             ("GetBackgroundHeal", "GetSiteResync"),
+            ("GetHealSummary", "GetReplacementRecovery"),
+            ("GetReplacementRecovery", "GetObjectDataCache"),
+            ("GetObjectDataCache", "GetProfilingStatus"),
+            ("GetProfilingStatus", "GetTlsDiagnostics"),
+            ("GetTlsDiagnostics", "GetHealSummary"),
             ("GetSiteResync", "GetBackgroundHeal"),
             ("GetScanner", "GetExpiryStatus"),
             ("GetExpiryStatus", "GetUsageRecoveryIntent"),

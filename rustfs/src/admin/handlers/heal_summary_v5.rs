@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn heal_summary_serializes_measured_zero_and_full_uint64_without_node_addresses() {
-        assert_eq!(json!(HealSummary::from((0, vec![]))), json!({"name": "healSummary", "pending": "0"}));
+        super::super::assert_v5_golden("heal_summary_empty.json", &HealSummary::from((0, vec![])));
         let id = mrf::node_id("peer.internal:9000");
         assert_eq!(
             json!(HealSummary::from((u64::MAX, vec![id.clone()]))),

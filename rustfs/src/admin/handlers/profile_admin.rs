@@ -39,6 +39,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::error;
 use url::form_urlencoded;
 
+pub(super) const LOCAL_PPROF_STATUS: &str = "not_supported";
+
 #[derive(Serialize)]
 struct ProfileStatus {
     enabled: &'static str,
@@ -126,7 +128,7 @@ impl Operation for ProfileStatusHandler {
 
         let status = ProfileStatus {
             enabled: "false",
-            status: "not_supported",
+            status: LOCAL_PPROF_STATUS,
             platform: std::env::consts::OS,
             message: crate::profiling::LOCAL_CPU_PPROF_UNSUPPORTED_SUMMARY,
         };

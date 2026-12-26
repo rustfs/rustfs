@@ -1612,6 +1612,75 @@
           }
         }
       },
+      "/healSummary": {
+        "get": {
+          "operationId": "GetHealSummary",
+          "description": "Count outstanding MRF work on reporting nodes. Requires admin:Heal. Missing nodes are identified by opaque digests. If no node reports, return 503 instead of a false zero.",
+          "responses": {
+            "200": {
+              "description": "Pending count from the available reports.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HealSummary"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/replacementRecovery": {
+        "get": {
+          "operationId": "GetReplacementRecovery",
+          "description": "Read the current replacement task records. Requires admin:Heal. Counts refer to tasks, not objects or bytes. A single task can identify its generation. An inconclusive snapshot reports UNKNOWN without counts.",
+          "parameters": [
+            {"in":"query","name":"pool","description":"Stable pool name from ListDecommissions.","schema":{"type":"string","pattern":"^pools/[0-9a-f]{64}$"}},
+            {"in":"query","name":"set","description":"Zero-based set index in the selected pool or in each matching pool.","schema":{"type":"integer","minimum":0}}
+          ],
+          "responses": {
+            "200": {
+              "description": "Recovery state for the selected pools and sets.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReplacementRecovery"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/objectDataCache": {
+        "get": {
+          "operationId": "GetObjectDataCache",
+          "description": "Read the responding node's object data cache without listing keys. Requires admin:ServerInfo. A missing counter is unmeasured. A disabled cache omits the entry count.",
+          "responses": {
+            "200": {
+              "description": "Local cache measurements with the node identity used by GetCluster.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ObjectDataCache"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/profilingStatus": {
+        "get": {
+          "operationId": "GetProfilingStatus",
+          "description": "Read the local CPU profiler status without starting a capture. Requires admin:Profiling. The current implementation does not support collection.",
+          "responses": {
+            "200": {
+              "description": "Local profiling support.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProfilingStatus"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/tlsDiagnostics": {
+        "get": {
+          "operationId": "GetTlsDiagnostics",
+          "description": "Read the native management connection's TLS state and outbound configuration flags. Requires admin:Profiling. Forwarded headers do not determine the transport. No paths or certificate material are returned.",
+          "responses": {
+            "200": {
+              "description": "Transport state and observed configuration flags.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TlsDiagnostics"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/scanner": {
         "get": {
           "operationId": "GetScanner",
@@ -4271,6 +4340,69 @@
             "pendingTerminalReload": {
               "type": "boolean"
             }
+          }
+        },
+        "HealSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "pending"],
+          "properties": {
+            "name": {"type": "string", "const": "healSummary"},
+            "pending": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "unreachable": {"type": "array", "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+          }
+        },
+        "ReplacementRecovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "progress"],
+          "properties": {
+            "name": {"type": "string", "const": "replacementRecovery"},
+            "progress": {"$ref": "#/components/schemas/Progress"},
+            "generation": {"type": "string", "format": "uuid"}
+          }
+        },
+        "Progress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state"],
+          "properties": {
+            "state": {"type": "string", "enum": ["IDLE", "WAITING_FOR_REPLACEMENT", "RUNNING", "INCOMPLETE", "UNRECOVERABLE", "TRANSFERRED", "CLEANUP_PENDING", "COMPLETED", "MIXED", "UNKNOWN"]},
+            "completed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "total": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "lastError": {"$ref": "#/components/schemas/Finding"},
+            "updateTime": {"type": "string", "format": "date-time"}
+          }
+        },
+        "ObjectDataCache": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "node"],
+          "properties": {
+            "name": {"type": "string", "const": "objectDataCache"},
+            "node": {"type": "string", "pattern": "^nodes/[0-9a-f]{64}$"},
+            "entries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+          }
+        },
+        "ProfilingStatus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "state"],
+          "properties": {
+            "name": {"type": "string", "const": "profilingStatus"},
+            "state": {"type": "string", "enum": ["NOT_SUPPORTED"]},
+            "profile": {"$ref": "#/components/schemas/ResourceRef"}
+          }
+        },
+        "TlsDiagnostics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "state", "findings"],
+          "properties": {
+            "name": {"type": "string", "const": "tlsDiagnostics"},
+            "state": {"type": "string", "enum": ["TLS", "PLAINTEXT", "UNKNOWN"]},
+            "findings": {"type": "array", "items": {"$ref": "#/components/schemas/Finding"}}
           }
         },
         "Scanner": {

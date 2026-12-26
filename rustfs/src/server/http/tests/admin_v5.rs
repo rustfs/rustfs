@@ -258,6 +258,15 @@ fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
         assert_eq!(background["name"], "backgroundHeal");
         assert!(background["coverage"]["expected"].is_string());
         v5_json(get(READER, BACKGROUND, "pageSize=1").await, StatusCode::BAD_REQUEST);
+        for name in ["healSummary", "replacementRecovery"] {
+            let path = format!("/rustfs/admin/v5/{name}");
+            v5_json(get("info-allowed", &path, "").await, StatusCode::FORBIDDEN);
+            v5_json(get("info-unrelated", &path, "").await, StatusCode::FORBIDDEN);
+            v5_json(get(READER, &path, "resume=true").await, StatusCode::BAD_REQUEST);
+        }
+        let recovery = v5_json(get(READER, "/rustfs/admin/v5/replacementRecovery", "set=0").await, StatusCode::OK);
+        assert_eq!(recovery["name"], "replacementRecovery");
+        assert!(recovery["progress"]["state"].is_string());
         v5_json(get("info-unrelated", RESYNC, "").await, StatusCode::NOT_FOUND);
         v5_json(get("info-unrelated", RESYNC, "pageSize=-1").await, StatusCode::BAD_REQUEST);
         let mut repeated = request("info-unrelated", RESYNC, "pageSize=1");
@@ -270,6 +279,35 @@ fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
             ("info-unrelated", BACKGROUND),
         ] {
             v5_json(get(actor, path, "").await, StatusCode::FORBIDDEN);
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_diagnostics_keep_profiling_separate_from_server_info() {
+    use super::admin_v5_users::{policy, request};
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-diagnostics", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        iam.set_policy(READER, policy(json!([{"Effect":"Allow","Action":"admin:Profiling"}])))
+            .await
+            .unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = false;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get = |key: &str, path: &str, query: &str| answer(edge.clone(), request(key, path, query));
+        for (name, allowed, denied) in [
+            ("profilingStatus", READER, "info-allowed"),
+            ("tlsDiagnostics", READER, "info-allowed"),
+            ("objectDataCache", "info-allowed", READER),
+        ] {
+            let path = format!("/rustfs/admin/v5/{name}");
+            let response = v5_json(get(allowed, &path, "").await, StatusCode::OK);
+            assert_eq!(response["name"], name);
+            v5_json(get(denied, &path, "").await, StatusCode::FORBIDDEN);
+            v5_json(get(allowed, &path, "start=true").await, StatusCode::BAD_REQUEST);
         }
     });
 }
@@ -642,6 +680,11 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetDataUsage",
             "GetHealthReport",
             "GetBackgroundHeal",
+            "GetHealSummary",
+            "GetReplacementRecovery",
+            "GetObjectDataCache",
+            "GetProfilingStatus",
+            "GetTlsDiagnostics",
             "GetScanner",
             "GetExpiryStatus",
             "GetUsageRecoveryIntent",

@@ -69,7 +69,7 @@ fn no_query(req: &AdminRequest) -> S3Result<()> {
     Ok(())
 }
 
-async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppContext>> {
+pub(super) async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppContext>> {
     let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
     authorize_admin_envelope_with_context_and_scope(
         req.envelope(),
@@ -106,6 +106,20 @@ fn node_ref(deployment: Uuid, endpoint: &str, generation: u64, boot: Option<Syst
         format!("\"{value}\"")
     });
     ResourceRef { name, etag }
+}
+
+/// Use the same node identity as GetCluster without sampling remote storage.
+pub(super) fn local_node_name(context: &AppContext) -> S3Result<String> {
+    let store = context.object_store();
+    let generation = store.topology_generation();
+    let endpoints = store.instance_endpoints().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let members = ClusterControlPlane::new(endpoints).membership_snapshot();
+    let mut local = members.nodes.iter().filter(|member| member.is_local);
+    let node = local.next().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    if store.id.is_nil() || node.node_id.is_empty() || local.next().is_some() || generation != store.topology_generation() {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    Ok(node_ref(store.id, &node.node_id, generation, None).name)
 }
 
 #[derive(Serialize)]

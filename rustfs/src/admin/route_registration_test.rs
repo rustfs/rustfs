@@ -189,6 +189,11 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/dataUsage"),
         admin_route(Method::GET, "/v5/healthReport"),
         admin_route(Method::GET, "/v5/backgroundHeal"),
+        admin_route(Method::GET, "/v5/healSummary"),
+        admin_route(Method::GET, "/v5/replacementRecovery"),
+        admin_route(Method::GET, "/v5/objectDataCache"),
+        admin_route(Method::GET, "/v5/profilingStatus"),
+        admin_route(Method::GET, "/v5/tlsDiagnostics"),
         admin_route(Method::GET, "/v5/scanner"),
         admin_route(Method::GET, "/v5/expiryStatus"),
         admin_route_sample(

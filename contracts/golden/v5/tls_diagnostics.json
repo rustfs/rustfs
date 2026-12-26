@@ -1,0 +1,14 @@
+{
+  "findings": [
+    {
+      "field": "outbound",
+      "reason": "TRUST_ROOTS_CONFIGURED"
+    },
+    {
+      "field": "outbound",
+      "reason": "MTLS_IDENTITY_CONFIGURED"
+    }
+  ],
+  "name": "tlsDiagnostics",
+  "state": "TLS"
+}
