@@ -163,6 +163,7 @@ native_routes!(
     post_v5_buckets_by_bucket_replication_save_rule::PostV5BucketsByBucketReplicationSaveRule,
     post_v5_buckets_by_bucket_settings_clear::PostV5BucketsByBucketSettingsClear,
     post_v5_groups::PostV5Groups,
+    post_v5_groups_batch_modify_members::PostV5GroupsBatchModifyMembers,
     post_v5_groups_by_group_add_members::PostV5GroupsByGroupAddMembers,
     post_v5_groups_by_group_disable::PostV5GroupsByGroupDisable,
     post_v5_groups_by_group_enable::PostV5GroupsByGroupEnable,

@@ -121,6 +121,7 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_replication_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
             | ops::post_v5_groups::NAME
+            | ops::post_v5_groups_batch_modify_members::NAME
             | ops::post_v5_groups_by_group_add_members::NAME
             | ops::post_v5_groups_by_group_disable::NAME
             | ops::post_v5_groups_by_group_enable::NAME
@@ -361,6 +362,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
         ops::post_v5_groups::NAME => Some((ops::post_v5_groups::AUTH, Some(AdminAction::AddUserToGroupAdminAction))),
+        ops::post_v5_groups_batch_modify_members::NAME => Some((ops::post_v5_groups_batch_modify_members::AUTH, None)),
         ops::post_v5_groups_by_group_add_members::NAME => Some((
             ops::post_v5_groups_by_group_add_members::AUTH,
             Some(AdminAction::AddUserToGroupAdminAction),
@@ -741,6 +743,21 @@ mod tests {
     }
 
     #[test]
+    fn group_batches_defer_both_member_actions_only_for_the_service() {
+        use ops::post_v5_groups_batch_modify_members as batch;
+        let mut request = route(batch::NAME, batch::AUTH, None);
+        for action in ["admin:AddUserToGroup", "admin:RemoveUserFromGroup"] {
+            request.action = action;
+            assert_eq!(permission(&request).unwrap(), Permission::SectionRead);
+        }
+        request.subject = Some(&Subject::Caller);
+        assert!(permission(&request).is_err());
+        request.subject = None;
+        request.action = "admin:EnableGroup";
+        assert!(permission(&request).is_err());
+    }
+
+    #[test]
     fn v5_lists_preserve_the_service_and_path_bucket_authorization_shapes() {
         use ops::{get_v5_bucket_summaries as summaries, get_v5_buckets_by_bucket_object_entries as entries};
         let bucket = BucketName::new("photos").unwrap();
@@ -926,7 +943,12 @@ mod tests {
     fn v5_operation_cancellation_defers_only_its_declared_run_permissions() {
         use ops::post_v5_operations_by_operation_cancel as cancel;
         let mut request = route(cancel::NAME, cancel::AUTH, None);
-        for action in ["admin:Rebalance", "kms:Rekey"] {
+        for action in [
+            "admin:Rebalance",
+            "kms:Rekey",
+            "admin:AddUserToGroup",
+            "admin:RemoveUserFromGroup",
+        ] {
             request.action = action;
             assert_eq!(permission(&request).unwrap(), Permission::SectionRead);
         }
