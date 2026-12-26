@@ -249,6 +249,44 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/cluster", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/pools:checkConfig", DECOMMISSION, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/pools:enterMaintenance",
+        DECOMMISSION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/pools:exitMaintenance",
+        DECOMMISSION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/pools:preflightReload",
+        DECOMMISSION,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL, RouteRiskLevel::High),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/healJobs/{job}", HEAL, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs/{job}:cancel", HEAL, RouteRiskLevel::High),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/deleteResidues", HEAL, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/deleteResidues/{residue}",
+        HEAL,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/deleteResidues/{residue}:discard",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/logEntries", CONSOLE_LOG, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/traceEntries", TRACE, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/metricSamples", GET_METRICS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/rebalance", REBALANCE, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms", KMS_SERVICE_CONTROL, RouteRiskLevel::Sensitive),
     admin(
@@ -3691,6 +3729,23 @@ mod tests {
             "/rustfs/admin/v3/object-zip-downloads/{id}.zip",
             DeferredRoutePolicyReason::CredentialOnly,
         );
+    }
+
+    #[test]
+    fn route_policy_binds_maintenance_and_observations_to_their_existing_actions() {
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:checkConfig", DECOMMISSION);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:enterMaintenance", DECOMMISSION);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:exitMaintenance", DECOMMISSION);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:preflightReload", DECOMMISSION);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/healJobs/{job}", HEAL);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/healJobs/{job}:cancel", HEAL);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/deleteResidues", HEAL);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/deleteResidues/{residue}", HEAL);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/deleteResidues/{residue}:discard", HEAL);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/logEntries", CONSOLE_LOG);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/traceEntries", TRACE);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/metricSamples", GET_METRICS);
     }
 
     #[test]

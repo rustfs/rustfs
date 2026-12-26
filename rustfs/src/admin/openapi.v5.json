@@ -2137,6 +2137,609 @@
           }
         }
       },
+      "/pools:checkConfig": {
+        "post": {
+          "operationId": "CheckPoolConfig",
+          "description": "Requires admin:Decommission. Send signed JSON of at most 256 KiB without query parameters. Validate native syntax, pool boundaries, stripe width and STANDARD/RRS parity against the established cluster policy. No live disk, peer or movement preflight is run. Read valid and issues before proceeding.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckPoolConfigRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Validated pool configuration or readiness findings.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Validation"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pools:enterMaintenance": {
+        "post": {
+          "operationId": "EnterPoolMaintenance",
+          "description": "Requires admin:Decommission. Send signed JSON of at most 256 KiB without query parameters. Supply the inactive PoolMaintenance etag and the complete set of stable pool names from ListPools. Maintenance covers the whole cluster. A subset or duplicate pool is rejected. The mode defaults to EXPAND. All peers must support the operation. An optional canonical UUIDv4 requestId binds the normalized input to the original caller for 30 days. Reusing it with a different request returns 409. New receipts fail closed if the history is full.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnterPoolMaintenanceRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The original committed maintenance state.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/PoolMaintenance"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pools:exitMaintenance": {
+        "post": {
+          "operationId": "ExitPoolMaintenance",
+          "description": "Requires admin:Decommission. Send signed JSON of at most 256 KiB without query parameters. Supply the current maintenanceId and PoolMaintenance etag. Release that exact active window without applying changes. A pending commit cannot be abandoned or forced through this action. All peers must support the operation. An optional canonical UUIDv4 requestId binds the normalized input to the original caller for 30 days. Reusing it with a different request returns 409. New receipts fail closed if the history is full.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExitPoolMaintenanceRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The original committed maintenance state.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/PoolMaintenance"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pools:preflightReload": {
+        "post": {
+          "operationId": "PreflightPoolReload",
+          "description": "Requires admin:Decommission. Send signed JSON of at most 256 KiB without query parameters. Use snapshotEtag from ListPools with view OPERATIONS and the active maintenanceId. Without an active window the response includes MAINTENANCE_REQUIRED and no plan. A stale or pending window returns 409. All peers must support this action. A successful preflight returns a 15-minute sealed plan bound to the deployment, management authority, caller, session, window, topology, configuration digest, resolved sets and both parity counts. Preflight never applies the candidate or exits maintenance.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreflightPoolReloadRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Validated pool configuration or readiness findings.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Validation"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/healJobs": {
+        "post": {
+          "operationId": "CreateHealJob",
+          "description": "Requires admin:Heal. Start a real heal on the deterministic cluster coordinator. Omit bucket for a cluster traversal. Supply pool and set together. Root and bucket targets are recursive. Repeat an optional UUIDv4 requestId with the same input to retrieve the original admission without starting again.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateHealJobRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The accepted job and its stable generation etag.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HealJob"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/healJobs/{job}": {
+        "get": {
+          "operationId": "GetHealJob",
+          "description": "Requires admin:Heal. Query the original coordinator without starting work. Without a paging argument only progress is returned. Set pageSize for a snapshot of retained results. Continue within the same authenticated management origin and job generation. Missing or expired tasks are not recreated.",
+          "parameters": [
+            {
+              "name": "job",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                "format": "uuid"
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 50
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "An authorized progress projection and an optional page of redacted findings.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HealJob"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/healJobs/{job}:cancel": {
+        "post": {
+          "operationId": "CancelHealJob",
+          "description": "Requires admin:Heal. Cancel only the recorded execution matching the job etag. Never stops by path. An optional UUIDv4 requestId recovers the same accepted cancellation. A completed run or a changed topology cannot be cancelled.",
+          "parameters": [
+            {
+              "name": "job",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelHealJobRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The accepted cancellation for this exact task.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Receipt"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/deleteResidues": {
+        "get": {
+          "operationId": "ListDeleteResidues",
+          "description": "Scan one physical drive of one bucket per page, inspecting up to 16 transactions. Continue on the same server while nextPageToken is present, including after empty pages. Physical continuations are single use and expire after five minutes. A page can reflect concurrent changes. Summaries omit object names and disk identities. Requires admin:Heal.",
+          "parameters": [
+            {
+              "name": "filter",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "description": "Optional single bucket equality, such as bucket=\"photos\". Omit to scan all regular buckets in name order."
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 16384
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "The selected page and cumulative indication of incomplete coverage.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListDeleteResiduesResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/deleteResidues/{residue}": {
+        "get": {
+          "operationId": "GetDeleteResidue",
+          "description": "Inspect an opaque residue name again under the current identity. An old name cannot select a recreated bucket or replacement transaction. Only eligible evidence has a fingerprint. Requires admin:Heal.",
+          "parameters": [
+            {
+              "name": "residue",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 16384,
+                "pattern": "^[A-Za-z0-9_-]+$"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Fresh evidence for one exact key in a pool and set.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/DeleteResidue"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/deleteResidues/{residue}:discard": {
+        "post": {
+          "operationId": "DiscardDeleteResidue",
+          "description": "Discard only the observed legacy evidence. The server rechecks the full participant set and fingerprint under lock. Supply a signed JSON body up to 16 KiB. A completed requestId with identical inputs can replay without touching new evidence. Requires admin:Heal.",
+          "parameters": [
+            {
+              "name": "residue",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 16384,
+                "pattern": "^[A-Za-z0-9_-]+$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscardDeleteResidueRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The matching residue was discarded.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": false
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/logEntries": {
+        "get": {
+          "operationId": "ListLogEntries",
+          "description": "Local observations in sequence order. Requires admin:ConsoleLog. Only static event identifiers or their emitting RustFS module are returned. Formatted messages and user-supplied fields are never retained. The default window ends now and spans one minute. The maximum is five minutes. A gap marks a possibly incomplete interval. A continuation is bound to this node, caller, selection and snapshot for one minute. Lost continuations return 409 OBSERVATION_GAP with startTime and endTime in ErrorInfo metadata.",
+          "parameters": [
+            {
+              "name": "startTime",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            {
+              "name": "endTime",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            {
+              "name": "filter",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              },
+              "description": "One equality expression, for example severity = \"WARN\"."
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "schema": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Bounded local observations.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListLogEntriesResponse"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/traceEntries": {
+        "get": {
+          "operationId": "ListTraceEntries",
+          "description": "Local observations in sequence order. Requires admin:ServerTrace. Completed S3 requests at response headers. No identities, request targets, headers or bodies. Latency is measured in seconds. The default window ends now and spans one minute. The maximum is five minutes. A gap marks a possibly incomplete interval. A continuation is bound to this node, caller, selection and snapshot for one minute. Lost continuations return 409 OBSERVATION_GAP with startTime and endTime in ErrorInfo metadata.",
+          "parameters": [
+            {
+              "name": "startTime",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            {
+              "name": "endTime",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            {
+              "name": "filter",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              },
+              "description": "One equality expression, for example method = \"GET\" or status = 404."
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "schema": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Bounded local observations.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListTraceEntriesResponse"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/metricSamples": {
+        "get": {
+          "operationId": "ListMetricSamples",
+          "description": "Local observations in sequence order. Requires admin:GetMetrics. Sample local realtime counters on demand, at most once a second. No sample is synthesized for an earlier window. Missing fields produce no row. The default window ends now and spans one minute. The maximum is five minutes. A gap marks a possibly incomplete interval. A continuation is bound to this node, caller, selection and snapshot for one minute. Lost continuations return 409 OBSERVATION_GAP with startTime and endTime in ErrorInfo metadata.",
+          "parameters": [
+            {
+              "name": "startTime",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            {
+              "name": "endTime",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            {
+              "name": "filter",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              },
+              "description": "One equality expression, for example metric = \"scanner.objects_scanned\"."
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "schema": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Bounded local observations.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListMetricSamplesResponse"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/poolMaintenance": {
         "get": {
           "operationId": "GetPoolMaintenance",
@@ -8768,6 +9371,696 @@
             }
           }
         },
+        "PoolSpec": {
+          "type": "object",
+          "required": [
+            "endpoints",
+            "stripeWidth",
+            "standardParity",
+            "rrsParity"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "endpoints": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "description": "Native volume expressions for one pool. Use one ellipsis expression per pool for a multi-pool topology. No credentials or query parameters."
+            },
+            "stripeWidth": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "standardParity": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "rrsParity": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "PoolConfig": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "INLINE",
+                "FILE"
+              ],
+              "default": "INLINE"
+            },
+            "pools": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/PoolSpec"
+              },
+              "minItems": 1
+            }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "pools"
+              ],
+              "properties": {
+                "source": {
+                  "const": "INLINE"
+                }
+              }
+            },
+            {
+              "required": [
+                "source"
+              ],
+              "properties": {
+                "source": {
+                  "const": "FILE"
+                }
+              },
+              "not": {
+                "required": [
+                  "pools"
+                ]
+              }
+            }
+          ],
+          "description": "INLINE requires an explicit, complete pool configuration. FILE reads only the configured startup file on the receiving node and does not accept pools or a client-supplied path."
+        },
+        "Validation": {
+          "type": "object",
+          "required": [
+            "valid",
+            "issues"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "valid": {
+              "type": "boolean"
+            },
+            "issues": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Finding"
+              }
+            },
+            "changes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Finding"
+              }
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Finding"
+              }
+            },
+            "etag": {
+              "$ref": "#/components/schemas/Etag"
+            },
+            "candidateVolumes": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "planId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 393216
+            },
+            "expireTime": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "CheckPoolConfigRequest": {
+          "type": "object",
+          "required": [
+            "config"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "config": {
+              "$ref": "#/components/schemas/PoolConfig"
+            }
+          }
+        },
+        "EnterPoolMaintenanceRequest": {
+          "type": "object",
+          "required": [
+            "pools",
+            "etag",
+            "reason"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "pools": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^pools/[0-9a-f]{64}$"
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "EXPAND",
+                "DECOMMISSION"
+              ],
+              "default": "EXPAND"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S",
+              "description": "A nonblank explanation without control characters."
+            },
+            "requestId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        "ExitPoolMaintenanceRequest": {
+          "type": "object",
+          "required": [
+            "maintenanceId",
+            "etag"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "maintenanceId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "The current maintenance window identity. Returned only while the window is active."
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "requestId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        "PreflightPoolReloadRequest": {
+          "type": "object",
+          "required": [
+            "config",
+            "etag"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "config": {
+              "$ref": "#/components/schemas/PoolConfig"
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "maintenanceId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "The current maintenance window identity. Returned only while the window is active."
+            }
+          }
+        },
+        "HealJobProgress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "ACCEPTED",
+                "RUNNING",
+                "SUCCEEDED",
+                "FAILED",
+                "PARTIAL",
+                "CANCELLED"
+              ]
+            },
+            "completed": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "total": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "lastError": {
+              "$ref": "#/components/schemas/Finding"
+            }
+          },
+          "description": "completed counts object scans. total is an optional usage baseline. Neither counter certifies a repaired object."
+        },
+        "HealJob": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^healJobs/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "bucket": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 63
+            },
+            "prefix": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "An exact UTF-8 object key, or a prefix with recursive=true. At most 1024 bytes. Requires a bucket. No URL decoding is applied."
+            },
+            "progress": {
+              "$ref": "#/components/schemas/HealJobProgress"
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "nextPageToken": {
+              "type": "string"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Finding"
+              },
+              "description": "A bounded, redacted result window. HEAL_RESULTS_TRUNCATED marks lost detail."
+            }
+          },
+          "required": [
+            "name",
+            "progress",
+            "etag"
+          ]
+        },
+        "CreateHealJobRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bucket": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 63
+            },
+            "prefix": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "An exact UTF-8 object key, or a prefix with recursive=true. At most 1024 bytes. Requires a bucket. No URL decoding is applied."
+            },
+            "options": {
+              "$ref": "#/components/schemas/HealJobOptions"
+            },
+            "forceStart": {
+              "type": "boolean"
+            }
+          }
+        },
+        "HealJobOptions": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "recursive": {
+              "type": "boolean"
+            },
+            "remove": {
+              "type": "boolean"
+            },
+            "recreate": {
+              "type": "boolean"
+            },
+            "dryRun": {
+              "type": "boolean"
+            },
+            "scanMode": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "enum": [
+                    1,
+                    2
+                  ]
+                },
+                {
+                  "type": "string",
+                  "enum": [
+                    "normal",
+                    "deep",
+                    "Normal",
+                    "Deep",
+                    "1",
+                    "2"
+                  ]
+                }
+              ]
+            },
+            "updateParity": {
+              "type": "boolean"
+            },
+            "pool": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "set": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "nolock": {
+              "type": "boolean",
+              "enum": [
+                false
+              ]
+            },
+            "readRepair": {
+              "type": "boolean",
+              "enum": [
+                false
+              ]
+            }
+          }
+        },
+        "CancelHealJobRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "etag"
+          ]
+        },
+        "DeleteResidue": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "pool",
+            "set",
+            "discardable",
+            "reason"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^deleteResidues/[A-Za-z0-9_-]+$",
+              "description": "Opaque, issuer- and caller-bound resource name. Use the returned identifier as is."
+            },
+            "pool": {
+              "type": "string",
+              "pattern": "^pools/[0-9a-f]{64}$"
+            },
+            "set": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "discardable": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "DISCARD_ELIGIBLE",
+                "BUCKET_PROTECTED",
+                "CONFLICTING_HISTORY",
+                "CURRENT_OBJECT_PRESENT",
+                "UNSAFE_LAYOUT",
+                "WORK_LIMIT",
+                "NO_LEGACY_RESIDUE",
+                "INCOMPLETE"
+              ]
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "object": {
+              "$ref": "#/components/schemas/ObjectRef",
+              "description": "Detail only. Preserve the exact key, including the trailing slash of a directory object."
+            }
+          }
+        },
+        "ListDeleteResiduesResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "deleteResidues"
+          ],
+          "properties": {
+            "deleteResidues": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "$ref": "#/components/schemas/DeleteResidue"
+              }
+            },
+            "nextPageToken": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16384
+            },
+            "incomplete": {
+              "type": "boolean",
+              "description": "True if this or an earlier page skipped an unreadable source or could not inspect all participants. Such a scan cannot prove absence."
+            }
+          }
+        },
+        "DiscardDeleteResidueRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "expectedFingerprint"
+          ],
+          "properties": {
+            "expectedFingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "requestId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        "ObservationGap": {
+          "type": "object",
+          "required": [
+            "startTime",
+            "endTime"
+          ],
+          "properties": {
+            "startTime": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "endTime": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        "LogEntry": {
+          "type": "object",
+          "required": [
+            "name",
+            "time",
+            "severity",
+            "message"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "time": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "severity": {
+              "type": "string",
+              "enum": [
+                "TRACE",
+                "DEBUG",
+                "INFO",
+                "WARN",
+                "ERROR"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "node": {
+              "type": "string"
+            }
+          }
+        },
+        "TraceEntry": {
+          "type": "object",
+          "required": [
+            "name",
+            "time",
+            "method",
+            "status"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "time": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "method": {
+              "type": "string",
+              "enum": [
+                "GET",
+                "HEAD",
+                "DELETE",
+                "PUT",
+                "POST",
+                "PATCH",
+                "OPTIONS"
+              ]
+            },
+            "status": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 999
+            },
+            "latency": {
+              "type": "string",
+              "pattern": "^[0-9]+(?:\\.[0-9]{1,9})?s$"
+            }
+          }
+        },
+        "MetricSample": {
+          "type": "object",
+          "required": [
+            "name",
+            "time",
+            "metric",
+            "value",
+            "unit"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "time": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "metric": {
+              "type": "string",
+              "enum": [
+                "scanner.cycle",
+                "scanner.objects_scanned",
+                "network.received_bytes",
+                "network.sent_bytes",
+                "http.requests"
+              ]
+            },
+            "value": {
+              "type": "number"
+            },
+            "unit": {
+              "type": "string"
+            }
+          }
+        },
+        "ListLogEntriesResponse": {
+          "type": "object",
+          "required": [
+            "logEntries"
+          ],
+          "properties": {
+            "logEntries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/LogEntry"
+              }
+            },
+            "nextPageToken": {
+              "type": "string"
+            },
+            "gap": {
+              "$ref": "#/components/schemas/ObservationGap"
+            }
+          }
+        },
+        "ListTraceEntriesResponse": {
+          "type": "object",
+          "required": [
+            "traceEntries"
+          ],
+          "properties": {
+            "traceEntries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/TraceEntry"
+              }
+            },
+            "nextPageToken": {
+              "type": "string"
+            },
+            "gap": {
+              "$ref": "#/components/schemas/ObservationGap"
+            }
+          }
+        },
+        "ListMetricSamplesResponse": {
+          "type": "object",
+          "required": [
+            "metricSamples"
+          ],
+          "properties": {
+            "metricSamples": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MetricSample"
+              }
+            },
+            "nextPageToken": {
+              "type": "string"
+            },
+            "gap": {
+              "$ref": "#/components/schemas/ObservationGap"
+            }
+          }
+        },
         "PoolMaintenance": {
           "type": "object",
           "additionalProperties": false,
@@ -8779,6 +10072,11 @@
             "pendingCommit"
           ],
           "properties": {
+            "maintenanceId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "The current maintenance window identity. Returned only while the window is active."
+            },
             "name": {
               "type": "string",
               "const": "poolMaintenance"

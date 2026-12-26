@@ -398,7 +398,8 @@ impl Operation for ListObservationsV5Handler {
         let cursor = scope.decode::<Cursor>(query.page_token.as_deref())?;
         if cursor.is_none() {
             selection.window(OffsetDateTime::now_utc())?;
-            if matches!(self, Self::MetricSamples) && selection.end.is_none() {
+            let live_metrics = matches!(self, Self::MetricSamples) && selection.end.is_none();
+            if live_metrics {
                 sample_metrics().await?;
             }
         }

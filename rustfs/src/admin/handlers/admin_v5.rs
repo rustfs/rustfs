@@ -31,11 +31,13 @@ use super::{
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     bucket_usage_v5::GetBucketUsageV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
+    delete_residue_v5::{DiscardDeleteResidueV5Handler, GetDeleteResidueV5Handler, ListDeleteResiduesV5Handler},
     diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
     groups_v5::{
         CreateGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler,
         batch::BatchModifyGroupMembersV5Handler,
     },
+    heal::jobs_v5::{CancelHealJobV5Handler, CreateHealJobV5Handler, GetHealJobV5Handler},
     heal_summary_v5::GetHealSummaryV5Handler,
     health_report_v5::GetHealthReportV5Handler,
     hourly_v5::{GetHourlyLifecycleV5Handler, UpdateHourlyLifecycleV5Handler},
@@ -64,12 +66,16 @@ use super::{
     object_transfer_v5::CreateObjectTransferV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
     object_zip_download::CreateObjectZipDownloadV5Handler,
+    observations_v5::ListObservationsV5Handler,
     on_demand_migration::{
         BucketMigrationRead, CancelBucketBackfillV5Handler, ResetBucketMigrationV5Handler, StartBucketBackfillV5Handler,
         UpdateBucketMigrationV5Handler,
     },
     operation_cancel_v5::{CancelOperationV5Handler, GetKmsRekeyStatusV5Handler},
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
+    pool_actions_v5::{
+        CheckPoolConfigV5Handler, EnterPoolMaintenanceV5Handler, ExitPoolMaintenanceV5Handler, PreflightPoolReloadV5Handler,
+    },
     pools_v5::PoolRead,
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
     quota_check_v5::CheckBucketQuotaV5Handler,
@@ -654,6 +660,63 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/decommissions",
         AdminOperation(&PoolRead::ListDecommissions),
     )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pools:checkConfig",
+        AdminOperation(&CheckPoolConfigV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pools:enterMaintenance",
+        AdminOperation(&EnterPoolMaintenanceV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pools:exitMaintenance",
+        AdminOperation(&ExitPoolMaintenanceV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pools:preflightReload",
+        AdminOperation(&PreflightPoolReloadV5Handler),
+    )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/healJobs", AdminOperation(&CreateHealJobV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/healJobs/{job}", AdminOperation(&GetHealJobV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/healJobs/{job}:cancel",
+        AdminOperation(&CancelHealJobV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/deleteResidues",
+        AdminOperation(&ListDeleteResiduesV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/deleteResidues/{residue}",
+        AdminOperation(&GetDeleteResidueV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/deleteResidues/{residue}:discard",
+        AdminOperation(&DiscardDeleteResidueV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/logEntries",
+        AdminOperation(&ListObservationsV5Handler::LogEntries),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/traceEntries",
+        AdminOperation(&ListObservationsV5Handler::TraceEntries),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/metricSamples",
+        AdminOperation(&ListObservationsV5Handler::MetricSamples),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/rebalance", AdminOperation(&PoolRead::GetRebalance))?;
     router.insert(Method::GET, "/rustfs/admin/v5/kms", AdminOperation(&GetKmsV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/kms/status", AdminOperation(&GetKmsStatusV5Handler))?;
@@ -1202,6 +1265,19 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetPool",
         "GetPoolMaintenance",
         "ListDecommissions",
+        "CheckPoolConfig",
+        "EnterPoolMaintenance",
+        "ExitPoolMaintenance",
+        "PreflightPoolReload",
+        "CreateHealJob",
+        "GetHealJob",
+        "CancelHealJob",
+        "ListDeleteResidues",
+        "GetDeleteResidue",
+        "DiscardDeleteResidue",
+        "ListLogEntries",
+        "ListTraceEntries",
+        "ListMetricSamples",
         "GetRebalance",
         "GetKms",
         "GetKmsStatus",
@@ -1370,6 +1446,17 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     .iter()
                     .any(|disabled| matches!(disabled.as_str(), "ListOperationResults" | "CancelOperation"))
         })
+        .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
+        .filter(|name| {
+            !matches!(*name, "EnterPoolMaintenance" | "PreflightPoolReload")
+                || !disabled.iter().any(|method| method == "ListPools")
+        })
+        .filter(|name| {
+            *name != "EnterPoolMaintenance"
+                || !disabled
+                    .iter()
+                    .any(|method| matches!(method.as_str(), "GetPoolMaintenance" | "ExitPoolMaintenance"))
+        })
         .filter(|name| *name != "ProvisionBucket" || !disabled.iter().any(|disabled| disabled == "ResumeBucketProvisioning"))
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
         .collect()
@@ -1383,6 +1470,22 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
             matches!(
                 *method,
                 "GetApiCapabilities"
+                    | "ListPools"
+                    | "GetPool"
+                    | "GetPoolMaintenance"
+                    | "CheckPoolConfig"
+                    | "EnterPoolMaintenance"
+                    | "ExitPoolMaintenance"
+                    | "PreflightPoolReload"
+                    | "CreateHealJob"
+                    | "GetHealJob"
+                    | "CancelHealJob"
+                    | "ListDeleteResidues"
+                    | "GetDeleteResidue"
+                    | "DiscardDeleteResidue"
+                    | "ListLogEntries"
+                    | "ListTraceEntries"
+                    | "ListMetricSamples"
                     | "GetBackgroundHeal"
                     | "GetHealSummary"
                     | "GetReplacementRecovery"
@@ -1644,10 +1747,44 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_starts_require_their_follow_up_methods_on_each_peer() {
+        let local = cluster_methods(&[]);
+        for (disabled, start, other) in [
+            ("GetHealJob", "CreateHealJob", "CancelHealJob"),
+            ("ListPools", "EnterPoolMaintenance", "ExitPoolMaintenance"),
+            ("ListPools", "PreflightPoolReload", "CheckPoolConfig"),
+            ("GetPoolMaintenance", "EnterPoolMaintenance", "ExitPoolMaintenance"),
+            ("ExitPoolMaintenance", "EnterPoolMaintenance", "GetPoolMaintenance"),
+        ] {
+            let limited = cluster_methods(&[disabled.to_owned()]);
+            let common = intersect_peer_methods(local.clone(), &[peer_capabilities(&limited)]);
+            assert!(local.contains(&start));
+            assert!(!common.contains(&start));
+            assert!(common.contains(&other));
+        }
+    }
+
+    #[test]
     fn cluster_maintenance_reads_require_independent_support_on_every_peer() {
         let all = peer_capabilities(&cluster_methods(&[]));
         let enabled = intersect_peer_methods(cluster_methods(&[]), std::slice::from_ref(&all));
         for (disabled, unaffected) in [
+            ("ListPools", "GetHealSummary"),
+            ("GetPool", "GetHealSummary"),
+            ("GetPoolMaintenance", "GetHealSummary"),
+            ("CheckPoolConfig", "GetHealSummary"),
+            ("EnterPoolMaintenance", "GetHealSummary"),
+            ("ExitPoolMaintenance", "GetHealSummary"),
+            ("PreflightPoolReload", "GetHealSummary"),
+            ("CreateHealJob", "GetHealSummary"),
+            ("GetHealJob", "GetHealSummary"),
+            ("CancelHealJob", "GetHealSummary"),
+            ("ListDeleteResidues", "GetHealSummary"),
+            ("GetDeleteResidue", "GetHealSummary"),
+            ("DiscardDeleteResidue", "GetHealSummary"),
+            ("ListLogEntries", "GetHealSummary"),
+            ("ListTraceEntries", "GetHealSummary"),
+            ("ListMetricSamples", "GetHealSummary"),
             ("GetBackgroundHeal", "GetSiteResync"),
             ("GetHealSummary", "GetReplacementRecovery"),
             ("GetReplacementRecovery", "GetObjectDataCache"),
