@@ -1181,6 +1181,22 @@ pub(crate) fn site_replication_remote_peer_deployment_ids() -> BoxFuture<'static
     rustfs_site_replication::site_replication_remote_peer_deployment_ids(&HOST)
 }
 
+pub(crate) fn update_site_replication_topology<T, F>(update: F) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<T> + Send + 'static,
+{
+    update_site_replication_topology_when_changed(move |state| update(state).map(StateCommit::Changed))
+}
+
+pub(crate) fn update_site_replication_topology_when_changed<T, F>(update: F) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
+{
+    rustfs_site_replication::update_site_replication_topology_when_changed(&HOST, update)
+}
+
 pub(crate) fn update_site_replication_state<T, F>(update: F) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,

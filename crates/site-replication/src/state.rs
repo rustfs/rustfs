@@ -557,12 +557,31 @@ fn downcast_state_value<T: Send + 'static>(boxed: BoxedStateValue) -> S3Result<T
         .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "site replication state update type mismatch"))
 }
 
+enum StateUpdate {
+    Operational(ErasedStateUpdate),
+    Topology(ErasedStateUpdate),
+}
+
 fn update_site_replication_state_when_changed_erased(
     host: &'static dyn SiteReplicationHost,
-    update: ErasedStateUpdate,
+    update: StateUpdate,
 ) -> BoxFuture<'static, S3Result<BoxedStateValue>> {
     with_site_replication_state_lock(host, move |tx| async move {
-        let (mut state, origins) = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+        let (mut state, mut origins) = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+        let update = match update {
+            StateUpdate::Operational(update) => update,
+            StateUpdate::Topology(update) => {
+                // An empty peer map can still carry a pending removal. Check
+                // both objects before any mutation, including a state delete.
+                let registry = match origins {
+                    Some(loaded) => loaded,
+                    None => load_registered_origins(tx.read_no_lock(ENDPOINTS_PATH)).await?,
+                };
+                registry.check_revision_floors(tx.as_ref()).await?;
+                origins = Some(registry);
+                update
+            }
+        };
         match update(&mut state)? {
             StateCommit::Changed(result) => {
                 persist_state_with_origins(tx.as_ref(), state, origins).await?;
@@ -587,7 +606,7 @@ where
     Box::pin(async move {
         let erased: ErasedStateUpdate =
             Box::new(move |state| update(state).map(|value| StateCommit::Changed(Box::new(value) as BoxedStateValue)));
-        let boxed = update_site_replication_state_when_changed_erased(host, erased).await?;
+        let boxed = update_site_replication_state_when_changed_erased(host, StateUpdate::Operational(erased)).await?;
         downcast_state_value(boxed)
     })
 }
@@ -633,14 +652,40 @@ where
     F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
 {
     Box::pin(async move {
-        let erased: ErasedStateUpdate = Box::new(move |state| {
-            update(state).map(|commit| match commit {
-                StateCommit::Changed(value) => StateCommit::Changed(Box::new(value) as BoxedStateValue),
-                StateCommit::Unchanged(value) => StateCommit::Unchanged(Box::new(value) as BoxedStateValue),
-            })
-        });
-        let boxed = update_site_replication_state_when_changed_erased(host, erased).await?;
+        let boxed =
+            update_site_replication_state_when_changed_erased(host, StateUpdate::Operational(erase_state_update(update))).await?;
         downcast_state_value(boxed)
+    })
+}
+
+/// Admit a topology mutation only while every previously registered deployment
+/// has a current management binding. Ordinary data delivery and registration
+/// recovery deliberately do not depend on the health of unrelated bindings.
+pub fn update_site_replication_topology_when_changed<T, F>(
+    host: &'static dyn SiteReplicationHost,
+    update: F,
+) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
+{
+    Box::pin(async move {
+        let boxed =
+            update_site_replication_state_when_changed_erased(host, StateUpdate::Topology(erase_state_update(update))).await?;
+        downcast_state_value(boxed)
+    })
+}
+
+fn erase_state_update<T, F>(update: F) -> ErasedStateUpdate
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
+{
+    Box::new(move |state| {
+        update(state).map(|commit| match commit {
+            StateCommit::Changed(value) => StateCommit::Changed(Box::new(value) as BoxedStateValue),
+            StateCommit::Unchanged(value) => StateCommit::Unchanged(Box::new(value) as BoxedStateValue),
+        })
     })
 }
 

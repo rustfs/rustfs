@@ -142,10 +142,11 @@ impl Operation for SiteRemovalV2Handler {
                 return Ok(site_removal_status(&plan, None, token, true, Vec::new()));
             }
             if state.pending_remove_v2.is_none() {
+                admin_endpoint::registered_peers().await?;
                 probe_removal_peers(&plan, &state).await?;
                 let planned = plan.clone();
                 let local_id = local.deployment_id;
-                update_site_replication_state(move |state| admit_site_removal(state, planned, &local_id, true)).await?;
+                update_site_replication_topology(move |state| admit_site_removal(state, planned, &local_id, true)).await?;
             }
             let errors = drive_site_removal_v2_locked(&plan.id).await?;
             let final_state = load_site_replication_state().await?;
@@ -225,12 +226,13 @@ impl Operation for SiteRemovalV2PeerHandler {
                 }
                 let plan = input.plan.clone();
                 let local_id = local.deployment_id;
-                update_site_replication_state(move |state| admit_site_removal(state, plan, &local_id, false)).await?;
+                update_site_replication_topology(move |state| admit_site_removal(state, plan, &local_id, false)).await?;
             }
+            admin_endpoint::registered_peers().await?;
             cleanup_site_removal_v2_local(&input.plan.id).await?;
             if input.phase == "commit" {
                 let id = input.plan.id.clone();
-                update_site_replication_state(move |state| {
+                update_site_replication_topology(move |state| {
                     let pending = state
                         .pending_remove_v2
                         .as_mut()
@@ -265,6 +267,9 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
         let Some(pending) = state.pending_remove_v2.as_ref().filter(|pending| pending.plan.id == id) else {
             return Ok(Vec::new());
         };
+        // A coordinator can have no remote participants. Check before any
+        // cleanup, including resumed operations with no outstanding peer IO.
+        admin_endpoint::registered_peers().await?;
         if !pending.coordinator {
             cleanup_site_removal_v2_local(id).await?;
             return Ok(Vec::new());
@@ -294,7 +299,7 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
             if candidates != pending.secret_candidates {
                 let id = id.to_string();
                 let saved = candidates.clone();
-                update_site_replication_state(move |state| {
+                update_site_replication_topology(move |state| {
                     let pending = state
                         .pending_remove_v2
                         .as_mut()
@@ -338,7 +343,7 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
                         let id = id.to_string();
                         let peer_id = peer_id.clone();
                         let commit = phase == "commit";
-                        update_site_replication_state_when_changed(move |state| {
+                        update_site_replication_topology_when_changed(move |state| {
                             let pending = state
                                 .pending_remove_v2
                                 .as_mut()
@@ -362,7 +367,7 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
             }
             if phase == "prepare" {
                 let id = id.to_string();
-                update_site_replication_state_when_changed(move |state| {
+                update_site_replication_topology_when_changed(move |state| {
                     let pending = state
                         .pending_remove_v2
                         .as_mut()
@@ -381,7 +386,7 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
             }
         }
         let id = id.to_string();
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = state.pending_remove_v2.as_ref().filter(|pending| pending.plan.id == id) else {
                 return Ok(StateCommit::Unchanged(()));
             };
@@ -426,7 +431,7 @@ fn cleanup_site_removal_v2_local(id: &str) -> BoxFuture<'_, S3Result<()>> {
         }
         cleanup_removed_site_replication_buckets(&removed).await?;
         let id = id.to_string();
-        update_site_replication_state(move |state| {
+        update_site_replication_topology(move |state| {
             let pending = state
                 .pending_remove_v2
                 .as_mut()

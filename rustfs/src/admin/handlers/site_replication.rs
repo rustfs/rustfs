@@ -4502,7 +4502,7 @@ fn record_pending_remove_secret_candidate(remove_id: &str, secret: String) -> Bo
             return Ok(());
         }
 
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = state.pending_remove.as_mut().filter(|pending| pending.id == remove_id) else {
                 return Ok(StateCommit::Unchanged(()));
             };
@@ -4532,7 +4532,7 @@ fn mark_pending_remove_peer_acked(remove_id: &str, deployment_id: &str) -> BoxFu
     let remove_id = remove_id.to_string();
     let deployment_id = deployment_id.to_string();
     Box::pin(async move {
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = state.pending_remove.as_mut().filter(|pending| pending.id == remove_id) else {
                 return Ok(StateCommit::Unchanged(()));
             };
@@ -4711,7 +4711,7 @@ fn mark_pending_endpoint_refresh_peer_acked(refresh_id: &str, deployment_id: &st
     let refresh_id = refresh_id.to_string();
     let deployment_id = deployment_id.to_string();
     Box::pin(async move {
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = state
                 .pending_endpoint_refresh
                 .as_mut()
@@ -4743,7 +4743,7 @@ fn finalize_pending_endpoint_refresh_if_complete<'a>(
         refresh_bucket_targets_after_endpoint_edit(refresh_id, service_account_secret_key).await?;
 
         let refresh_id = refresh_id.to_string();
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == refresh_id) else {
                 return Ok(StateCommit::Unchanged(true));
             };
@@ -4764,6 +4764,7 @@ fn drive_pending_endpoint_refresh<'a>(
     pending: &'a PendingEndpointRefresh,
 ) -> BoxFuture<'a, S3Result<(Vec<String>, bool)>> {
     Box::pin(async move {
+        admin_endpoint::registered_peers().await?;
         if state.service_account_access_key.is_empty() {
             return Err(s3_error!(InvalidRequest, "site replication service account is not configured"));
         }
@@ -4909,7 +4910,7 @@ fn pending_remove_ready_to_finalize<'a>(
 fn clear_pending_remove(remove_id: &str) -> BoxFuture<'static, S3Result<()>> {
     let remove_id = remove_id.to_string();
     Box::pin(async move {
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             if state.pending_remove.as_ref().is_none_or(|pending| pending.id != remove_id) {
                 return Ok(StateCommit::Unchanged(()));
             }
@@ -4938,6 +4939,7 @@ fn drive_pending_remove<'a>(
     local_peer: &'a PeerInfo,
 ) -> BoxFuture<'a, S3Result<(Vec<String>, bool)>> {
     Box::pin(async move {
+        admin_endpoint::registered_peers().await?;
         let mut peer_errors = Vec::new();
         let mut secret_candidates = pending_remove.secret_candidates.clone();
         if pending_remove.service_account_access_key.is_empty() {
@@ -5720,6 +5722,7 @@ fn cleanup_removed_site_replication_buckets<'a>(removed_deployment_ids: &'a Hash
             return Ok(0);
         }
 
+        admin_endpoint::registered_peers().await?;
         let store = current_object_store_handle()
             .ok_or_else(|| s3_error!(InternalError, "object store is unavailable during cleanup"))?;
         let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
@@ -6037,6 +6040,7 @@ fn refresh_bucket_targets_after_endpoint_edit<'a>(
     service_account_secret_key: &'a str,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
+        admin_endpoint::registered_peers().await?;
         let store = current_object_store_handle()
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "object store is not initialized".to_string()))?;
         let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
@@ -7857,7 +7861,7 @@ impl Operation for SiteReplicationAddHandler {
                     })
                     .collect::<HashSet<_>>();
                 ensure_add_bucket_set_matches_preflight(&expected_buckets, &present)?;
-                let (state, edit_generation) = update_site_replication_state(move |state| {
+                let (state, edit_generation) = update_site_replication_topology(move |state| {
                     if state.updated_at != expected_updated_at || pending_endpoint_refresh(state).is_some() || state.pending_remove_v2.is_some() {
                         return Err(s3_error!(
                             InvalidRequest,
@@ -7953,7 +7957,7 @@ impl Operation for SiteReplicationRemoveHandler {
         let (pending_remove, local_peer) =
             with_config_object_write_lock(admission_store, SITE_REMOVE_V2_ADMISSION_LOCK.to_string(), move |_guard| async move {
                 let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
-                update_site_replication_state_when_changed(move |state| {
+                update_site_replication_topology_when_changed(move |state| {
                     let local_peer = local_peer_at_endpoint(local_endpoint, state);
                     if let Some(pending) = pending_endpoint_refresh(state)
                         && !pending_endpoint_refresh_allows_remove(state, &pending, &local_peer, &remove_req)
@@ -8240,7 +8244,7 @@ where
                 apply_iam(join_req.clone()).await?;
 
                 let incoming_updated_at = join_req.updated_at;
-                update_site_replication_state_when_changed(move |state| {
+                update_site_replication_topology_when_changed(move |state| {
                     if state.pending_remove_v2.is_some() {
                         return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
                     }
@@ -8630,8 +8634,9 @@ impl Operation for SiteReplicationEditHandler {
         }
         let persisted_pending = pending_endpoint_refresh(&current_state);
         let endpoint_refresh_requested = peer_endpoint_refresh_requested(&current_state, &incoming);
-        if endpoint_refresh_requested && let Some(binding) = admin_endpoint::registered_peer(&incoming.deployment_id).await? {
-            binding.admin_connection(&incoming)?;
+        let registrations = admin_endpoint::registered_peers().await?;
+        if endpoint_refresh_requested {
+            admin_endpoint::validate_registered_peer(&registrations, &incoming)?;
         }
         if persisted_pending.is_some() && !endpoint_refresh_requested {
             return Err(s3_error!(InvalidRequest, "an endpoint target refresh is already pending"));
@@ -8695,7 +8700,7 @@ impl Operation for SiteReplicationEditHandler {
             // No peers to notify: the edit is the whole operation, so it is
             // computed and committed in one transaction.
             let incoming = incoming.clone();
-            update_site_replication_state(move |state| {
+            update_site_replication_topology(move |state| {
                 ensure_edit_precondition(state, expected_updated_at, expected_pending_id.as_ref(), "the edit")?;
                 *state = edit_state(std::mem::take(state), incoming, ilm_expiry_override);
                 Ok(())
@@ -8753,7 +8758,7 @@ impl Operation for SiteReplicationEditHandler {
                 // that landed during the capability probes above cannot be
                 // overwritten by this snapshot.
                 let expected_pending_id = expected_pending_id.clone();
-                let pending = update_site_replication_state(move |state| {
+                let pending = update_site_replication_topology(move |state| {
                     ensure_edit_precondition(state, expected_updated_at, expected_pending_id.as_ref(), "capability probe")?;
                     let pending = merge_pending_endpoint_refresh(state, &pending, std::iter::empty::<String>())?;
                     set_pending_endpoint_refresh(state, pending.clone())?;
@@ -8796,7 +8801,7 @@ impl Operation for SiteReplicationEditHandler {
                 }
 
                 let acked_pending_id = pending_id.clone();
-                let service_account_access_key = update_site_replication_state(move |state| {
+                let service_account_access_key = update_site_replication_topology(move |state| {
                     let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == acked_pending_id) else {
                         return Err(endpoint_refresh_state_changed());
                     };
@@ -8810,7 +8815,7 @@ impl Operation for SiteReplicationEditHandler {
                 }
                 let service_account_secret_key = site_replicator_service_account_secret(&service_account_access_key).await?;
                 refresh_bucket_targets_after_endpoint_edit(&pending_id, &service_account_secret_key).await?;
-                update_site_replication_state(move |state| {
+                update_site_replication_topology(move |state| {
                     let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == pending_id) else {
                         return Err(endpoint_refresh_state_changed());
                     };
@@ -8832,7 +8837,7 @@ impl Operation for SiteReplicationEditHandler {
                 // state-object lock, so it orders this edit against one
                 // another node of this site accepts concurrently.
                 let incoming = incoming.clone();
-                let (edit_generation, peers_to_send) = update_site_replication_state(move |state| {
+                let (edit_generation, peers_to_send) = update_site_replication_topology(move |state| {
                     ensure_edit_precondition(state, expected_updated_at, expected_pending_id.as_ref(), "the edit")?;
                     *state = edit_state(std::mem::take(state), incoming.clone(), ilm_expiry_override);
                     let peers_to_send: Vec<PeerInfo> = if ilm_expiry_override.is_some() {
@@ -8964,7 +8969,7 @@ impl Operation for SRPeerEditHandler {
         // let the check pass on one snapshot and the write land on another.
         let commit_endpoint = local_endpoint.clone();
         let commit_refresh_id = refresh_id.clone();
-        let outcome = update_site_replication_state_when_changed(move |state| {
+        let outcome = update_site_replication_topology_when_changed(move |state| {
             require_site_replicator_on_peer_route(&cred, state)?;
             let mut incoming = incoming;
             let local_peer = local_peer_at_endpoint(commit_endpoint, state);
@@ -9094,7 +9099,7 @@ impl Operation for SRPeerEditHandler {
             // The bucket-target rewrite talks to the store for every bucket;
             // it runs between the two transactions, never inside one.
             refresh_bucket_targets_after_endpoint_edit(&pending_id, &service_account_secret_key).await?;
-            let committed = update_site_replication_state_when_changed(move |state| {
+            let committed = update_site_replication_topology_when_changed(move |state| {
                 let local_peer = local_peer_at_endpoint(local_endpoint, state);
                 let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == pending_id) else {
                     return Ok(StateCommit::Unchanged(false));
@@ -9144,7 +9149,7 @@ impl Operation for SRPeerRemoveHandler {
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
-        let removed_deployment_ids = update_site_replication_state(move |state| {
+        let removed_deployment_ids = update_site_replication_topology(move |state| {
             if state.pending_remove_v2.is_some() {
                 return Err(s3_error!(InvalidRequest, "legacy peer removal cannot cross a durable decommission"));
             }
@@ -9363,7 +9368,7 @@ impl Operation for SRStateEditHandler {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
         reject_site_replicator_on_public_admin(&cred)?;
         let body: SRStateEditReq = read_site_replication_json(req, "", false).await?;
-        update_site_replication_state(move |state| {
+        update_site_replication_topology(move |state| {
             if state.pending_remove_v2.is_some() {
                 return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
             }

@@ -34,9 +34,10 @@
 //! delivery must run after the read lock is released.
 //!
 //! Lock order: lifecycle -> bucket-mutation admission -> per-bucket mutation
-//! -> bucket operation -> repair admission -> state object lock ->
-//! per-bucket metadata. A path may skip levels, but must not acquire an
-//! earlier level while holding a later one.
+//! -> bucket operation -> repair admission -> state object lock -> per-bucket
+//! metadata. Registration writers take the shared state lock, then the
+//! management registry and required revisions in that order. A path may skip
+//! levels, but must not acquire an earlier level while holding a later one.
 
 use crate::host::{
     BoxedAny, ConfigLockError, ConfigObjectReadTx, ConfigObjectWriteTx, ConfigReadLockOp, ConfigWriteLockOp, SiteReplicationHost,

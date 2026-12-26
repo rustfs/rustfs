@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::host::{ConfigLockError, ConfigObjectWriteTx, SiteReplicationHost};
+use crate::host::{ConfigLockError, ConfigObjectWriteTx, ConfigWriteLockOp, SiteReplicationHost};
 use crate::identity::site_identity_key;
 use crate::transport::PeerConnection;
 use rustfs_madmin::PeerInfo;
@@ -158,7 +158,7 @@ async fn save_revisions(tx: &dyn ConfigObjectWriteTx, required: &RequiredRevisio
 ///
 /// # Errors
 /// Returns an error if storage is unavailable or either record is invalid.
-pub async fn migrate_site_admin_revisions(host: &dyn SiteReplicationHost) -> S3Result<()> {
+pub async fn migrate_site_admin_revisions(host: &'static dyn SiteReplicationHost) -> S3Result<()> {
     let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
     let bindings = decode_endpoints(bytes.as_deref())?;
     if bindings.is_empty() {
@@ -169,8 +169,9 @@ pub async fn migrate_site_admin_revisions(host: &dyn SiteReplicationHost) -> S3R
     if !merge_revisions(&mut preview, &bindings) {
         return Ok(());
     }
-    host.with_config_write_lock(
-        REQUIRED_REVISIONS_PATH.to_owned(),
+    with_registration_write(
+        host,
+        REQUIRED_REVISIONS_PATH,
         Box::new(move |tx| {
             Box::pin(async move {
                 let mut current = stored_revisions(tx.as_ref()).await?;
@@ -182,8 +183,23 @@ pub async fn migrate_site_admin_revisions(host: &dyn SiteReplicationHost) -> S3R
         }),
     )
     .await
-    .map_err(config_error)??;
-    Ok(())
+}
+
+// Registration writes and floor migration share the topology read lock with
+// in-flight deliveries, excluding a concurrent topology commit.
+// Never load the topology here: repairing a lost registry must remain possible.
+async fn with_registration_write(
+    host: &'static dyn SiteReplicationHost,
+    path: &'static str,
+    operation: ConfigWriteLockOp,
+) -> S3Result<()> {
+    crate::state_lock::with_site_replication_read_tx(host, move |_| async move {
+        host.with_config_write_lock(path.to_owned(), operation)
+            .await
+            .map_err(config_error)??;
+        Ok(())
+    })
+    .await
 }
 
 fn decode_endpoints(bytes: Option<&[u8]>) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
@@ -231,6 +247,10 @@ impl RegisteredDataOrigins {
             }
         }
         Ok(owners)
+    }
+
+    pub(crate) async fn check_revision_floors(&self, tx: &dyn ConfigObjectWriteTx) -> S3Result<()> {
+        require_all_revisions(&self.bindings, stored_revisions(tx).await?)
     }
 
     pub(crate) fn into_endpoint(self, required: Option<&[u8]>, id: Uuid) -> S3Result<Option<SiteAdminEndpoint>> {
@@ -310,11 +330,20 @@ fn checked_endpoint(
 pub async fn load_site_admin_endpoints(host: &dyn SiteReplicationHost) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
     let required = host.read_config(REQUIRED_REVISIONS_PATH).await.map_err(config_error)?;
     let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
-    let bindings = decode_endpoints(bytes.as_deref())?;
-    for (id, revision) in decode_required_revisions(required.as_deref())? {
+    checked_endpoints(bytes.as_deref(), required.as_deref())
+}
+
+fn checked_endpoints(bytes: Option<&[u8]>, required: Option<&[u8]>) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
+    let bindings = decode_endpoints(bytes)?;
+    require_all_revisions(&bindings, decode_required_revisions(required)?)?;
+    Ok(bindings)
+}
+
+fn require_all_revisions(bindings: &BTreeMap<Uuid, SiteAdminEndpoint>, required: RequiredRevisions) -> S3Result<()> {
+    for (id, revision) in required {
         require_revision(bindings.get(&id), revision)?;
     }
-    Ok(bindings)
+    Ok(())
 }
 
 /// Finds the optional registration for the requested S3 connection before add
@@ -369,8 +398,9 @@ pub async fn save_verified_site_admin_endpoint(
         admin_origin: admin.endpoint().to_owned(),
         admin_ca_cert_pem: admin.ca_cert_pem,
     };
-    host.with_config_write_lock(
-        ENDPOINTS_PATH.to_owned(),
+    with_registration_write(
+        host,
+        ENDPOINTS_PATH,
         Box::new(move |tx| {
             Box::pin(async move {
                 // Always lock the registry before the revision object. Each
@@ -389,8 +419,7 @@ pub async fn save_verified_site_admin_endpoint(
             })
         }),
     )
-    .await
-    .map_err(config_error)??;
+    .await?;
     Ok(next.get())
 }
 
@@ -544,6 +573,58 @@ mod tests {
         })
         .await;
         server.abort();
+    }
+
+    #[test]
+    fn topology_requires_both_local_and_remote_registration_floors_but_not_legacy_peers() {
+        let local = Uuid::new_v4();
+        let remote = Uuid::new_v4();
+        let revisions = serde_json::to_vec(&BTreeMap::from([(local, 2), (remote, 3)])).expect("revision floors");
+        let binding = |deployment_id, revision, name: &str| SiteAdminEndpoint {
+            deployment_id,
+            revision: NonZeroU64::new(revision).expect("revision"),
+            data_origin: format!("https://{name}.example.com"),
+            admin_origin: format!("https://admin-{name}.example.com"),
+            admin_ca_cert_pem: String::new(),
+        };
+        let registry = |a, b| {
+            let mut entries = BTreeMap::new();
+            if let Some(revision) = a {
+                entries.insert(local, binding(local, revision, "local"));
+            }
+            if let Some(revision) = b {
+                entries.insert(remote, binding(remote, revision, "remote"));
+            }
+            serde_json::to_vec(&entries).expect("registry")
+        };
+        for table in [
+            None,
+            Some(registry(None, Some(3))),
+            Some(registry(Some(2), None)),
+            Some(registry(Some(1), Some(3))),
+            Some(registry(Some(2), Some(2))),
+        ] {
+            let error = checked_endpoints(table.as_deref(), Some(&revisions))
+                .err()
+                .expect("lost or stale registration must reject topology writes");
+            assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+        }
+
+        assert!(checked_endpoints(None, None).expect("legacy installation").is_empty());
+        let mixed = registry(None, Some(3));
+        let only_remote = serde_json::to_vec(&BTreeMap::from([(remote, 3)])).expect("one registered peer");
+        assert_eq!(
+            checked_endpoints(Some(&mixed), Some(&only_remote))
+                .expect("legacy local peer")
+                .len(),
+            1
+        );
+        assert_eq!(
+            checked_endpoints(Some(&registry(Some(2), Some(4))), Some(&revisions))
+                .expect("restored")
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

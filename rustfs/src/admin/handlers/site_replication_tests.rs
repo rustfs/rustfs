@@ -2053,7 +2053,7 @@ fn test_tls_capability_gates_run_before_add_or_edit_state_side_effects() {
     );
     assert!(
         edit.find("require_edit_peer_tls_capability").expect("edit capability gate")
-            < edit.find("update_site_replication_state(").expect("state commit"),
+            < edit.find("update_site_replication_topology(").expect("state commit"),
         "edit capability gate must run before the state is committed"
     );
 }
@@ -2752,7 +2752,7 @@ fn test_sr_peer_edit_handler_uses_site_replication_operation_action() {
     // lock would let the check pass on one snapshot and the write land on
     // another — which is the interleaving the fence exists to reject.
     assert!(
-        handler_block.contains("update_site_replication_state_when_changed(move |state| {"),
+        handler_block.contains("update_site_replication_topology_when_changed(move |state| {"),
         "SRPeerEditHandler must take the fence decision inside the state transaction"
     );
     assert!(
