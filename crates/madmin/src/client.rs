@@ -505,7 +505,8 @@ impl AdminClient {
                 Ok(HealStopOutcome::Stopped(Box::new(status)))
             }
             None => {
-                let success: HealStartSuccess = self.post_json(&heal_path(bucket, prefix), &query, Vec::new()).await?;
+                // Without a token the server decodes HealOpts even for forceStop.
+                let success: HealStartSuccess = self.post_json(&heal_path(bucket, prefix), &query, b"{}".to_vec()).await?;
                 Ok(HealStopOutcome::PathStopped(success))
             }
         }
@@ -649,6 +650,35 @@ impl AdminClient {
         Ok(url)
     }
 
+    fn signing_uri(&self, url: &reqwest::Url) -> Result<String, AdminClientError> {
+        let api_prefix = self.api_prefix.trim_end_matches('/');
+        let signing_prefix = [DEFAULT_ADMIN_API_PREFIX, MINIO_ADMIN_API_PREFIX]
+            .into_iter()
+            .find(|prefix| api_prefix.ends_with(prefix))
+            .unwrap_or(api_prefix);
+        let route = url
+            .path()
+            .strip_prefix(api_prefix)
+            .ok_or_else(|| AdminClientError::InvalidEndpoint("request is outside the configured API prefix".to_string()))?;
+        let mut uri = url.origin().ascii_serialization();
+        uri.push_str(signing_prefix);
+        if let Some((bucket, prefix)) = route.strip_prefix("/v3/heal/").and_then(|path| path.split_once('/')) {
+            // SigV4 treats slashes in the object prefix as separators. Keep them
+            // encoded on the wire and avoid URL normalization of embedded dot segments.
+            uri.push_str("/v3/heal/");
+            uri.push_str(bucket);
+            uri.push('/');
+            uri.push_str(&prefix.replace("%2F", "/"));
+        } else {
+            uri.push_str(route);
+        }
+        if let Some(query) = url.query() {
+            uri.push('?');
+            uri.push_str(query);
+        }
+        Ok(uri)
+    }
+
     /// Build a SigV4-signed request via the same signer the server trusts,
     /// then hand the signed headers to the HTTP client. The signature covers
     /// method, path, query, and an unsigned-payload marker — the same shape
@@ -665,20 +695,9 @@ impl AdminClient {
             (Some(host), None) => host.to_string(),
             _ => return Err(AdminClientError::InvalidEndpoint("endpoint has no authority".to_string())),
         };
-        let api_prefix = self.api_prefix.trim_end_matches('/');
-        let proxy_prefix = [DEFAULT_ADMIN_API_PREFIX, MINIO_ADMIN_API_PREFIX]
-            .into_iter()
-            .find_map(|admin_prefix| api_prefix.strip_suffix(admin_prefix))
-            .unwrap_or_default();
-        let signing_path = url
-            .path()
-            .strip_prefix(proxy_prefix)
-            .ok_or_else(|| AdminClientError::InvalidEndpoint("request is outside the configured proxy prefix".to_string()))?;
-        let mut signing_url = url.clone();
-        signing_url.set_path(signing_path);
         let mut builder = http::Request::builder()
             .method(method.clone())
-            .uri(signing_url.as_str())
+            .uri(self.signing_uri(&url)?)
             .header(http::header::HOST, &authority)
             .header("x-amz-content-sha256", rustfs_signer::constants::UNSIGNED_PAYLOAD);
         if let Some(content_type) = content_type {
@@ -791,6 +810,33 @@ mod tests {
         assert_eq!(heal_path(Some(""), Some("")), "/v3/heal/");
         assert_eq!(heal_path(Some("bucket"), None), "/v3/heal/bucket");
         assert_eq!(heal_path(Some("bucket"), Some("pre/fix")), "/v3/heal/bucket/pre%2Ffix");
+    }
+
+    #[test]
+    fn heal_signs_prefix_slashes_without_changing_the_wire_path_or_query() {
+        let client = AdminClient::new("http://localhost:9001", "ak", "sk")
+            .expect("valid origin")
+            .with_api_prefix("/proxy/rustfs/admin/");
+        let path = heal_path(Some("bucket"), Some("pre/../a+b %2F/"));
+        let url = client
+            .url_for(&path, &[("clientToken", "a/b".to_owned())])
+            .expect("valid heal path");
+        assert_eq!(
+            client.signing_uri(&url).expect("signing URI"),
+            "http://localhost:9001/rustfs/admin/v3/heal/bucket/pre/../a%2Bb%20%252F/?clientToken=a%2Fb"
+        );
+        assert_eq!(
+            url.as_str(),
+            "http://localhost:9001/proxy/rustfs/admin/v3/heal/bucket/pre%2F..%2Fa%2Bb%20%252F%2F?clientToken=a%2Fb"
+        );
+
+        let url = client
+            .url_for("/v3/scanner/usage-state/recovery-intents/a%2Fb", &[])
+            .expect("valid scanner path");
+        assert_eq!(
+            client.signing_uri(&url).expect("signing URI"),
+            "http://localhost:9001/rustfs/admin/v3/scanner/usage-state/recovery-intents/a%2Fb"
+        );
     }
 
     #[test]
@@ -1277,6 +1323,8 @@ mod tests {
         assert!(matches!(outcome, super::HealStopOutcome::PathStopped(_)));
         let request = server.recorded();
         assert!(request.query.contains("forceStop=true"));
+        assert_eq!(request.body, "{}");
+        assert_eq!(request.header("content-type").as_deref(), Some("application/json"));
         assert!(!request.query.contains("clientToken"));
     }
 
@@ -1295,6 +1343,7 @@ mod tests {
         };
         assert_eq!(status.summary, "stopped");
         let request = server.recorded();
+        assert!(request.body.is_empty());
         assert!(request.query.contains("forceStop=true"));
         assert!(request.query.contains("clientToken=token-1"));
     }
