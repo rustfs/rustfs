@@ -28,11 +28,11 @@ EXAMPLES = {
 READY = b'{"status":"ok","ready":true}'
 
 
-def services(path):
+def services(path, **overrides):
     result = subprocess.check_output(
         ["docker", "compose", "--profile", "*", "-f", path, "config", "--format", "json"],
         cwd=ROOT,
-        env=dict(os.environ, RUSTFS_SITE_REPL_IMAGE="rustfs/rustfs:test", RUSTFS_SITE_REPL_RC_IMAGE="rustfs/rc:test"),
+        env=dict(os.environ, RUSTFS_SITE_REPL_IMAGE="rustfs/rustfs:test", RUSTFS_SITE_REPL_RC_IMAGE="rustfs/rc:test", **overrides),
     )
     return json.loads(result)["services"]
 
@@ -54,6 +54,19 @@ class ComposeReadiness(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.examples = {path: services(path) for path in [*EXAMPLES, CLUSTER]}
+
+    def test_browser_endpoints(self):
+        public = {
+            "RUSTFS_CONSOLE_S3_ENDPOINT": "https://objects.example:9443/data",
+            "RUSTFS_CONSOLE_STS_ENDPOINT": "https://sts.example/session",
+            "RUSTFS_CORS_ALLOWED_ORIGINS": "https://console.example",
+        }
+        for path in (MAIN, SIMPLE):
+            rendered = services(path, **public)
+            for name in EXAMPLES[path]:
+                with self.subTest(path=path, service=name):
+                    env = rendered[name]["environment"]
+                    self.assertEqual({key: env.get(key) for key in public}, public)
 
     def test_startup_dependencies(self):
         self.assertEqual(self.examples[MAIN]["nginx"]["depends_on"]["rustfs"]["condition"], "service_healthy")

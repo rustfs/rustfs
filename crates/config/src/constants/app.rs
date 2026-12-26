@@ -241,6 +241,10 @@ pub const ENV_RUSTFS_ADMIN_V5_DISABLED_METHODS: &str = "RUSTFS_ADMIN_V5_DISABLED
 pub const ENV_RUSTFS_CONSOLE_PREFIX: &str = "RUSTFS_CONSOLE_PREFIX";
 /// Optional URL path prefix for the embedded console's admin, STS and S3 requests.
 pub const ENV_RUSTFS_CONSOLE_API_PREFIX: &str = "RUSTFS_CONSOLE_API_PREFIX";
+/// Public S3 endpoint for browsers loading the embedded console.
+pub const ENV_RUSTFS_CONSOLE_S3_ENDPOINT: &str = "RUSTFS_CONSOLE_S3_ENDPOINT";
+/// Public STS endpoint for browsers loading the embedded console.
+pub const ENV_RUSTFS_CONSOLE_STS_ENDPOINT: &str = "RUSTFS_CONSOLE_STS_ENDPOINT";
 /// Default embedded console URL path prefix.
 pub const DEFAULT_CONSOLE_PREFIX: &str = "/rustfs/console";
 

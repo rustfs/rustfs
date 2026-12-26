@@ -1962,14 +1962,18 @@ struct NativeConsoleEdgeService {
 impl crate::server::stack::StatelessReadyService for NativeConsoleEdgeService {}
 
 impl NativeConsoleEdgeService {
-    fn for_config(config: &config::Config, server_ctx: Arc<ServerContextSlot>) -> Option<Self> {
-        config.console_enable.then(|| {
-            let mut router = admin::console::make_console_server();
-            if config.admin_legacy_on_s3.is_some() {
-                router = router.layer(axum::Extension(admin::console::ExportedConsoleRoutes));
-            }
-            Self { router, server_ctx }
-        })
+    fn for_config(config: &config::Config, server_ctx: Arc<ServerContextSlot>) -> Result<Option<Self>> {
+        if !config.console_enable {
+            return Ok(None);
+        }
+        let mut router = admin::console::make_console_server();
+        if let Some(endpoints) = admin::console::ConsoleEndpoints::from_env()? {
+            router = router.layer(axum::Extension(endpoints));
+        }
+        if config.admin_legacy_on_s3.is_some() {
+            router = router.layer(axum::Extension(admin::console::ExportedConsoleRoutes));
+        }
+        Ok(Some(Self { router, server_ctx }))
     }
 }
 
@@ -2080,7 +2084,7 @@ fn assemble_s3_stack(
         )
     };
     Ok(S3StackService::new(s3)
-        .with_native_console(NativeConsoleEdgeService::for_config(config, server_ctx))
+        .with_native_console(NativeConsoleEdgeService::for_config(config, server_ctx)?)
         .with_reserved_console(reserved_console)
         .with_native_website(NativeWebsiteEdgeService::claiming(website))
         .with_native_admin(Some(native_admin))
@@ -4656,7 +4660,9 @@ mod tests {
         let slot = ServerContextSlot::new();
         let mut cfg = config::Config::new("127.0.0.1:9001", Vec::new());
         cfg.console_enable = true;
-        let mut service = NativeConsoleEdgeService::for_config(&cfg, slot.clone()).expect("console service enabled");
+        let mut service = NativeConsoleEdgeService::for_config(&cfg, slot.clone())
+            .expect("console endpoints")
+            .expect("console service enabled");
         service.router = axum::Router::new().route(
             "/",
             axum::routing::get(move |axum::Extension(bound): axum::Extension<Arc<ServerContextSlot>>| async move {
@@ -7392,6 +7398,7 @@ mod tests {
             let control_plane = counted(answering(StatusCode::ACCEPTED), calls[0].clone());
             let gateway = counted(answering(StatusCode::IM_A_TEAPOT), calls[1].clone());
             let console = NativeConsoleEdgeService::for_config(&config, ServerContextSlot::new())
+                .expect("console endpoints")
                 .map(|service| counted(service, calls[2].clone()));
             let edge = S3StackService::new(gateway)
                 .with_native_console(console)

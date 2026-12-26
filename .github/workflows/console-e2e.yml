@@ -105,6 +105,9 @@ jobs:
               image: ${RUSTFS_IMAGE}
               environment:
                 RUSTFS_ADMIN_LEGACY_ON_S3: "false"
+                RUSTFS_CONSOLE_S3_ENDPOINT: "http://127.0.0.1:9000"
+                RUSTFS_CONSOLE_STS_ENDPOINT: "http://127.0.0.1:9000"
+                RUSTFS_CORS_ALLOWED_ORIGINS: "http://127.0.0.1:9001"
           YAML
 
       - name: Wait for S3, management and Console
@@ -126,7 +129,7 @@ jobs:
         run: |
           npm test || {
             status=$?
-            echo "::notice::For login or STS routing failures, check the deployed Console's NEXT_PUBLIC_S3_ENDPOINT and NEXT_PUBLIC_STS_ENDPOINT against S3_URL. These are build-time settings."
+            echo "::notice::For login or STS routing failures, check RUSTFS_CONSOLE_S3_ENDPOINT and RUSTFS_CONSOLE_STS_ENDPOINT or the Console build settings NEXT_PUBLIC_S3_ENDPOINT and NEXT_PUBLIC_STS_ENDPOINT."
             exit "$status"
           }
 
