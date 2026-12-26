@@ -194,7 +194,12 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
             | ops::post_v5_buckets_migrate_quota_protocol::NAME
             | ops::post_v5_buckets_provision::NAME
+            | ops::post_v5_cluster_start_rebalance::NAME
+            | ops::post_v5_decommissions::NAME
+            | ops::post_v5_decommissions_by_decommission_cancel::NAME
+            | ops::post_v5_decommissions_by_decommission_clear::NAME
             | ops::post_v5_delete_residues_by_residue_discard::NAME
+            | ops::post_v5_diagnostic_reports::NAME
             | ops::post_v5_groups::NAME
             | ops::post_v5_groups_batch_modify_members::NAME
             | ops::post_v5_groups_by_group_add_members::NAME
@@ -563,8 +568,23 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::SetBucketQuotaAdminAction),
         )),
         ops::post_v5_buckets_provision::NAME => Some((ops::post_v5_buckets_provision::AUTH, None)),
+        ops::post_v5_cluster_start_rebalance::NAME => {
+            Some((ops::post_v5_cluster_start_rebalance::AUTH, Some(AdminAction::RebalanceAdminAction)))
+        }
+        ops::post_v5_decommissions::NAME => Some((ops::post_v5_decommissions::AUTH, Some(AdminAction::DecommissionAdminAction))),
+        ops::post_v5_decommissions_by_decommission_cancel::NAME => Some((
+            ops::post_v5_decommissions_by_decommission_cancel::AUTH,
+            Some(AdminAction::DecommissionAdminAction),
+        )),
+        ops::post_v5_decommissions_by_decommission_clear::NAME => Some((
+            ops::post_v5_decommissions_by_decommission_clear::AUTH,
+            Some(AdminAction::DecommissionAdminAction),
+        )),
         ops::post_v5_delete_residues_by_residue_discard::NAME => {
             Some((ops::post_v5_delete_residues_by_residue_discard::AUTH, Some(AdminAction::HealAdminAction)))
+        }
+        ops::post_v5_diagnostic_reports::NAME => {
+            Some((ops::post_v5_diagnostic_reports::AUTH, Some(AdminAction::HealthInfoAdminAction)))
         }
         ops::post_v5_groups::NAME => Some((ops::post_v5_groups::AUTH, Some(AdminAction::AddUserToGroupAdminAction))),
         ops::post_v5_groups_batch_modify_members::NAME => Some((ops::post_v5_groups_batch_modify_members::AUTH, None)),
