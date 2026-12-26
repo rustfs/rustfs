@@ -138,8 +138,9 @@ COPY bootstrap/ /etc/rustfs/bootstrap/
 RUN chmod +x /usr/bin/rustfs /usr/bin/rc /etc/rustfs/entrypoint.sh && \
     ln -s /etc/rustfs/entrypoint.sh /entrypoint.sh
 
+# RustFS runs with a fixed identity and needs no subordinate ID ranges.
 RUN groupadd -g 10001 rustfs && \
-    useradd -u 10001 -g rustfs -m -s /sbin/nologin rustfs && \
+    useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 -u 10001 -g rustfs -m -s /sbin/nologin rustfs && \
     mkdir -p /data/.rustfs/events /data/.rustfs/audit /logs /opt/rustfs && \
     ln -s /data/.rustfs/events /opt/rustfs/events && \
     ln -s /data/.rustfs/audit /opt/rustfs/audit && \

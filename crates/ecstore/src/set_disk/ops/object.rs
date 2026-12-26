@@ -5849,6 +5849,38 @@ impl SetDisks {
         false
     }
 
+    /// A truncated single-drive index has no version records left to order.
+    /// Never discard a nonempty index: even unreadable metadata can hold inline data.
+    pub(super) async fn recover_empty_single_drive_put_head(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        head: Result<SinglePoolPutHead>,
+        disks: &[Option<DiskStore>],
+    ) -> Result<SinglePoolPutHead> {
+        match head {
+            Err(Error::FileCorrupt)
+                if self.set_drive_count == 1
+                    && opts.versioned
+                    && !opts.version_suspended
+                    && opts.http_preconditions.is_none()
+                    && opts.expected_current_version_id.is_none()
+                    && opts
+                        .object_lock_config_snapshot
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.state(), ObjectLockConfigState::ConfirmedAbsent))
+                    && Self::empty_local_index(disks, bucket, object).await =>
+            {
+                Ok(SinglePoolPutHead {
+                    previous: None,
+                    version_id: None,
+                })
+            }
+            result => result,
+        }
+    }
+
     /// Under the namespace write lock, use one uncached head for both the
     /// condition and the clock floor. A delete marker is absent for If-None-Match
     /// but still orders the next write.
@@ -6915,22 +6947,10 @@ impl SetDisks {
                     disks: &mut shuffle_disks,
                     write_quorum,
                 });
-                let head = match self.single_pool_put_predecessor(bucket, object, opts, targets).boxed().await {
-                    // A truncated single-drive index has no version records left to order.
-                    // Never discard a nonempty index: even unreadable metadata can hold inline data.
-                    Err(Error::FileCorrupt)
-                        if self.set_drive_count == 1
-                            && opts.versioned
-                            && !opts.version_suspended
-                            && opts.http_preconditions.is_none()
-                            && opts.expected_current_version_id.is_none()
-                            && opts.object_lock_config_snapshot.as_ref().is_some_and(|s| matches!(s.state(), ObjectLockConfigState::ConfirmedAbsent))
-                            && Self::empty_local_index(&shuffle_disks, bucket, object).await =>
-                    {
-                        SinglePoolPutHead { previous: None, version_id: None }
-                    }
-                    result => result?,
-                };
+                let predecessor = self.single_pool_put_predecessor(bucket, object, opts, targets).boxed().await;
+                let head = self
+                    .recover_empty_single_drive_put_head(bucket, object, opts, predecessor, &shuffle_disks)
+                    .await?;
                 if shuffle_disks.iter().flatten().count() < write_quorum {
                     return Err(Error::ErasureWriteQuorum);
                 }

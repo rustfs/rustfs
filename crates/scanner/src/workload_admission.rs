@@ -39,6 +39,14 @@ pub(crate) fn scanner_node_operation_cancellation() -> Option<CancellationToken>
     SCANNER_NODE_OPERATION_CANCEL.try_with(Clone::clone).ok()
 }
 
+#[cfg(test)]
+pub(crate) async fn scope_scanner_node_operation_cancellation_for_test<T>(
+    cancel: CancellationToken,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    SCANNER_NODE_OPERATION_CANCEL.scope(cancel, fut).await
+}
+
 pub(crate) struct ScannerNodeRequest {
     pub(crate) owner: Arc<NodeAdmission>,
     pub(crate) physical: Option<Arc<PhysicalDiskPlan>>,

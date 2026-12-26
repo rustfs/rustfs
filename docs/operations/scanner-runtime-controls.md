@@ -551,6 +551,9 @@ Durable partial-write responsibilities also have node-local MRF metrics:
 | `rustfs_heal_mrf_admission_log_replayed_records_total` | Admission records replayed from committed segments. |
 | `rustfs_heal_mrf_admission_log_gc_failures_total` | Covered-segment cleanup failures; segments remain until retry or replay cleanup. |
 | `rustfs_heal_mrf_admission_log_checkpoint_deferred_total` | Periodic checkpoint ticks deferred while durable admissions were recently appended. |
+| `rustfs_heal_mrf_checkpoint_readable` | `1` when this node's committed MRF replay checkpoint and management history are readable and authorized to persist durable responsibilities; `0` while startup replay or history inspection is deferred on backoff retry or blocked by an unreadable/corrupt checkpoint. |
+| `rustfs_heal_mrf_replay_retry_total` | Background startup-replay retry attempts by `result` (`recovered` or `failed`) after an initial checkpoint inspection failure. |
+| `rustfs_heal_mrf_durable_admission_failed_total` | Durable partial-write admissions rejected by the local MRF consumer (for example while the replay checkpoint is unreadable, during persistence failures, or when capacity is exhausted). |
 
 Compare `rustfs_heal_mrf_durable_flush_seconds` with the phase timings and component sizes to locate degraded-PUT latency. Use the journal write counter for confirmed write volume. Multiplying payload size by the disk gauge overestimates it during cooldowns and write failures.
 

@@ -151,6 +151,28 @@ pub fn fuzz_usage_observation(data: &[u8]) {
     let mut root = pending(pools, cycle, objects, size);
     check(&root, Some((objects, size)));
 
+    // Partial observation-only companion snapshots keep full-source bucket
+    // observations verifiable while never qualifying as a completed baseline.
+    let mut obs_only = root.clone();
+    obs_only.usage_snapshot_complete = false;
+    obs_only.usage_snapshot_partial = true;
+    obs_only.usage_snapshot_observational = true;
+    obs_only.buckets_usage.clear();
+    obs_only.bucket_sizes.clear();
+    obs_only.buckets_count = 0;
+    obs_only.calculate_totals();
+    for state in &mut obs_only.usage_snapshot_set_states {
+        state.complete = false;
+        state.observation_only = true;
+    }
+    assert!(!obs_only.is_completed_usage_baseline());
+    assert!(obs_only.is_valid_partial_snapshot());
+    let ids = HashMap::from([(HOT.into(), ID.into())]);
+    assert_eq!(obs_only.verified_bucket_observations(&ids, None).count(), 1);
+    let mut broken_obs = obs_only.clone();
+    broken_obs.usage_snapshot_bucket_observations.get_mut(HOT).unwrap().sources.pop();
+    assert_eq!(broken_obs.verified_bucket_observations(&ids, None).count(), 0);
+
     // A new leader can rebind a complete observation to the fenced root.
     // Old source timestamps remain valid, but stale root identity does not.
     root.scanner_epoch = Some(2);

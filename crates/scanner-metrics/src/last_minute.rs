@@ -90,16 +90,20 @@ impl LastMinuteLatency {
     pub fn add(&mut self, t: &Duration) {
         let sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         self.forward_to(sec);
+        // A wall-clock step backwards must not move the ring window back or
+        // write into a slot owned by another second.
+        let sec = sec.max(self.last_sec);
         let win_idx = sec % 60;
         self.totals[win_idx as usize].add(t);
-        self.last_sec = sec;
     }
 
     pub fn add_all(&mut self, sec: u64, a: &AccElem) {
         self.forward_to(sec);
+        if sec < self.last_sec && self.last_sec - sec >= 60 {
+            return;
+        }
         let win_idx = sec % 60;
         self.totals[win_idx as usize].merge(a);
-        self.last_sec = sec;
     }
 
     pub fn get_total(&mut self) -> AccElem {
@@ -552,5 +556,44 @@ mod tests {
         assert_eq!(total.total, 60);
         assert_eq!(total.size, 600);
         assert_eq!(total.n, 6);
+    }
+
+    #[test]
+    fn test_last_minute_latency_add_all_backwards_clock_does_not_alias_or_regress() {
+        let mut latency = LastMinuteLatency::default();
+        latency.forward_to(200);
+        let current = AccElem {
+            total: 10,
+            size: 1,
+            n: 1,
+        };
+        latency.add_all(200, &current);
+        assert_eq!(latency.last_sec, 200);
+
+        // More than a window behind: ignored, and the recent slot is untouched.
+        latency.add_all(
+            100,
+            &AccElem {
+                total: 999,
+                size: 999,
+                n: 999,
+            },
+        );
+        assert_eq!(latency.last_sec, 200);
+        assert_eq!(latency.totals[200 % 60].total, current.total);
+        assert_eq!(latency.totals[200 % 60].size, current.size);
+        assert_eq!(latency.totals[200 % 60].n, current.n);
+        assert_eq!(latency.totals[100 % 60].n, 0);
+
+        // Within the window: merged into that past second without regressing last_sec.
+        let past = AccElem { total: 5, size: 2, n: 1 };
+        latency.add_all(170, &past);
+        assert_eq!(latency.last_sec, 200);
+        assert_eq!(latency.totals[170 % 60].total, past.total);
+        assert_eq!(latency.totals[170 % 60].size, past.size);
+        assert_eq!(latency.totals[170 % 60].n, past.n);
+        assert_eq!(latency.totals[200 % 60].total, current.total);
+        assert_eq!(latency.totals[200 % 60].size, current.size);
+        assert_eq!(latency.totals[200 % 60].n, current.n);
     }
 }

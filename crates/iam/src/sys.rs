@@ -10475,6 +10475,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bucket_user_listing_includes_group_only_policy_holders() {
+        let store = StsTestMockStore::new(false);
+        let cache_manager = IamCache::new(store).await.expect("initialize IAM cache");
+        let iam_sys = IamSys::new(cache_manager);
+        let now = OffsetDateTime::now_utc();
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::group-bucket"]}]}"#,
+        )
+        .expect("parse group policy");
+        iam_sys
+            .store
+            .cache
+            .add_or_update_policy_doc("group-reader", &PolicyDoc::new(policy), now);
+        iam_sys
+            .store
+            .cache
+            .add_or_update_group_policy("dev-group", &MappedPolicy::new("group-reader"), now);
+        let user = UserIdentity::new(Credentials {
+            access_key: "group-only-user".to_string(),
+            secret_key: "group-only-secret".to_string(),
+            status: ACCOUNT_ON.to_string(),
+            ..Default::default()
+        });
+        iam_sys.store.cache.add_or_update_user("group-only-user", &user, now);
+        iam_sys.store.cache.add_or_update_user_group_membership(
+            "group-only-user",
+            &HashSet::from(["dev-group".to_string()]),
+            now,
+        );
+
+        let mut disabled_group = GroupInfo::new(Vec::new());
+        disabled_group.status = STATUS_DISABLED.to_owned();
+        iam_sys
+            .store
+            .cache
+            .add_or_update_group("disabled-group", &disabled_group, now);
+        iam_sys
+            .store
+            .cache
+            .add_or_update_group_policy("disabled-group", &MappedPolicy::new("group-reader"), now);
+        let disabled_user = UserIdentity::new(Credentials {
+            access_key: "disabled-group-user".to_string(),
+            secret_key: "disabled-group-secret".to_string(),
+            status: ACCOUNT_ON.to_string(),
+            ..Default::default()
+        });
+        iam_sys
+            .store
+            .cache
+            .add_or_update_user("disabled-group-user", &disabled_user, now);
+        iam_sys.store.cache.add_or_update_user_group_membership(
+            "disabled-group-user",
+            &HashSet::from(["disabled-group".to_string()]),
+            now,
+        );
+
+        let mut listed = iam_sys.list_bucket_users("group-bucket").await.expect("list bucket users");
+        assert!(
+            !listed.contains_key("disabled-group-user"),
+            "a policy from a disabled group must not make a user a bucket policy holder: {listed:?}"
+        );
+        let listed = listed
+            .remove("group-only-user")
+            .expect("group-only policy holder must appear in bucket-scoped user listing");
+        assert_eq!(listed.policy_name.as_deref(), Some("group-reader"));
+        assert_eq!(listed.member_of, Some(vec!["dev-group".to_string()]));
+        let other = iam_sys
+            .list_bucket_users("other-bucket")
+            .await
+            .expect("list other bucket users");
+        assert!(
+            !other.contains_key("group-only-user"),
+            "group policy scoped to another bucket must not match: {other:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_group_notification_populates_new_membership_entry() {
         let store = StsTestMockStore::new(false);
         let cache_manager = IamCache::new(store).await.unwrap();
