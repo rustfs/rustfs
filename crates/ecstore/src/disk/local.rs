@@ -1203,6 +1203,8 @@ fn read_listing_metadata_entry_std(
     root: &os::PublicationRoot,
     object_dir: &Path,
 ) -> core::result::Result<ListingMetadataRead, ReadAllError> {
+    #[cfg(all(test, not(windows)))]
+    os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::NativeReadOpen, object_dir);
     #[cfg(target_os = "linux")]
     {
         let (dir_fd, meta_file) = root
@@ -16754,8 +16756,16 @@ impl LocalDisk {
             !opts.recursive && !opts.incl_deleted && !opts.skip_hidden_prefix_check && opts.hidden_entry_budget > 0;
         let stall = opts.stall_timeout_duration();
         let may_read_ahead = !current_disk_io_context().is_some_and(|context| context.class == DiskIoClass::Background);
-        let plain_dir_prefetch =
-            (opts.recursive && opts.identifier_tree_leaf.is_none()).then(|| PlainDirPrefetch::for_recursive_walk(may_read_ahead));
+        let plain_dir_prefetch = (opts.recursive && opts.identifier_tree_leaf.is_none()).then(|| {
+            let mut prefetch = PlainDirPrefetch::for_recursive_walk(may_read_ahead);
+            // RPC readers observe stream bytes, not the producer's local progress.
+            // Flush the prefix before reading multiple children on timed streams.
+            // A single-entry directory still gets the fused small-object path.
+            if opts.local_walk_progress.is_none() && stall.is_some_and(|timeout| !timeout.is_zero()) {
+                prefetch.max_children = 1;
+            }
+            prefetch
+        });
         // Only the most recent suspended batch survives. Its stack depth identifies
         // the owning frame without scanning ancestors on every descent.
         let mut suspended_batch: Option<(usize, ListingMetadataBatch)> = None;
