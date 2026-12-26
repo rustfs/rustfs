@@ -454,6 +454,7 @@ pub(crate) struct ListenerBoundaryService<S> {
 }
 
 type BoundaryBody = tower_http::body::UnsyncBoxBody<Bytes, tower::BoxError>;
+type BoundaryDispatch<F, E> = Either<F, BoxFuture<'static, Result<Response<BoundaryBody>, E>>>;
 
 pin_project! {
     pub(crate) struct ListenerBoundaryFuture<F> {
@@ -492,7 +493,7 @@ where
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = ListenerBoundaryFuture<Either<S::Future, BoxFuture<'static, Result<Self::Response, S::Error>>>>;
+    type Future = ListenerBoundaryFuture<BoundaryDispatch<S::Future, S::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -505,7 +506,7 @@ where
         let route = self.boundary.metric_route(&request, permitted, v5);
         let role = self.boundary.role;
         let start = Instant::now();
-        let observe = |inner: Either<S::Future, BoxFuture<'static, Result<Self::Response, S::Error>>>| ListenerBoundaryFuture {
+        let observe = |inner: BoundaryDispatch<S::Future, S::Error>| ListenerBoundaryFuture {
             inner,
             role,
             route,
