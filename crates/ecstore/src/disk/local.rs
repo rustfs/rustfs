@@ -657,6 +657,12 @@ thread_local! {
     static LISTING_READ_AHEAD_MOST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Most in-flight metadata batches retained by suspended ancestors.
     static LISTING_SUSPENDED_BATCHES_MOST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Most prefetched-child metadata bytes present just before a frame is suspended.
+    static LISTING_PREFETCHED_CHILD_BYTES_BEFORE_SUSPEND_MOST: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Most prefetched-child metadata bytes retained by suspended ancestors.
+    static LISTING_PREFETCHED_CHILD_BYTES_SUSPENDED_MOST: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// The right of one walk on a disk to read ahead, released on drop. Only one
@@ -1060,6 +1066,7 @@ where
         progress: Option<&tokio::sync::watch::Sender<()>>,
     ) -> Option<PrefetchedPlainDir> {
         let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled)?;
+        notify_local_walk_progress(progress);
         let mut children = Vec::new();
         if complete && entries.len() <= prefetch.max_children {
             for entry in &entries {
@@ -1078,7 +1085,9 @@ where
                 if !(self.validate_child)(&child_bucket, &child_dir) {
                     continue;
                 }
-                if let Ok(read) = self.read(&child_dir) {
+                let read = self.read(&child_dir);
+                notify_local_walk_progress(progress);
+                if let Ok(read) = read {
                     children.push(PrefetchedChild {
                         object_name: child_object,
                         read,
@@ -1086,7 +1095,6 @@ where
                 }
             }
         }
-        notify_local_walk_progress(progress);
         Some(PrefetchedPlainDir {
             entries,
             complete,
@@ -5880,6 +5888,42 @@ async fn await_walk_stall_progress<T>(
 fn notify_local_walk_progress(progress: Option<&tokio::sync::watch::Sender<()>>) {
     if let Some(progress) = progress {
         progress.send_replace(());
+    }
+}
+
+async fn recv_listing_metadata_batch_with_walk_stall(
+    stall: Option<Duration>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ListingMetadataItem>,
+    progress: Option<&tokio::sync::watch::Sender<()>>,
+) -> Result<Option<ListingMetadataItem>> {
+    let Some(stall) = stall.filter(|stall| !stall.is_zero()) else {
+        return Ok(rx.recv().await);
+    };
+    let mut progress = progress.map(tokio::sync::watch::Sender::subscribe);
+    if let Some(progress) = progress.as_mut() {
+        progress.borrow_and_update();
+    }
+    let mut progress_open = progress.is_some();
+    let mut deadline = Box::pin(tokio::time::sleep(stall));
+    loop {
+        tokio::select! {
+            biased;
+            item = rx.recv() => return Ok(item),
+            update = async {
+                if let Some(progress) = progress.as_mut() {
+                    progress.changed().await
+                } else {
+                    std::future::pending().await
+                }
+            }, if progress_open => {
+                if update.is_err() {
+                    progress_open = false;
+                } else {
+                    deadline.as_mut().reset(tokio::time::Instant::now() + stall);
+                }
+            }
+            _ = &mut deadline => return Err(DiskError::Timeout),
+        }
     }
 }
 
@@ -17102,6 +17146,23 @@ impl LocalDisk {
                         if entry.is_some() || !dir_stack.is_empty() {
                             // A suspended directory keeps no batches read ahead.
                             read_ahead.clear();
+                            #[cfg(test)]
+                            {
+                                let before = ancestors
+                                    .iter()
+                                    .flat_map(|ancestor| &ancestor.prefetched_children)
+                                    .map(|child| child.read.bytes.len())
+                                    .sum::<usize>()
+                                    + prefetched_children.iter().map(|child| child.read.bytes.len()).sum::<usize>();
+                                LISTING_PREFETCHED_CHILD_BYTES_BEFORE_SUSPEND_MOST.with(|most| most.set(most.get().max(before)));
+                            }
+                            // A suspended frame must not pin child metadata while the walk
+                            // can grow by another directory level. Re-read it later if that
+                            // object child is still in range.
+                            prefetched_children.clear();
+                            for ancestor in &mut ancestors {
+                                ancestor.prefetched_children.clear();
+                            }
                             if let Some(batch) = prefetched_batch.take()
                                 && may_read_ahead
                             {
@@ -17117,6 +17178,14 @@ impl LocalDisk {
                                     + read_ahead.len()
                                     + usize::from(prefetched_batch.is_some());
                                 LISTING_SUSPENDED_BATCHES_MOST_HELD.with(|most| most.set(most.get().max(held)));
+                                let held_child_bytes = ancestors
+                                    .iter()
+                                    .flat_map(|ancestor| &ancestor.prefetched_children)
+                                    .map(|child| child.read.bytes.len())
+                                    .sum::<usize>()
+                                    + prefetched_children.iter().map(|child| child.read.bytes.len()).sum::<usize>();
+                                LISTING_PREFETCHED_CHILD_BYTES_SUSPENDED_MOST
+                                    .with(|most| most.set(most.get().max(held_child_bytes)));
                             }
                             ancestors.push(frame);
                         }
@@ -17199,7 +17268,12 @@ impl LocalDisk {
                                 let next_res = match batch.rx.try_recv() {
                                     Ok(res) => Some(res),
                                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                                        with_walk_stall_deadline(stall, batch.rx.recv()).await?
+                                        recv_listing_metadata_batch_with_walk_stall(
+                                            stall,
+                                            &mut batch.rx,
+                                            opts.local_walk_progress.as_ref(),
+                                        )
+                                        .await?
                                     }
                                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
                                 };
