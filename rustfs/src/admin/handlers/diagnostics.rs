@@ -46,6 +46,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
+#[cfg(test)]
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -787,7 +788,7 @@ impl Operation for ConsoleLogHandler {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_NDJSON));
         Ok(AdminResponse::with_headers(
             StatusCode::OK,
-            Body::from_stream(ReceiverStream::new(rx)),
+            super::observation_stream::body(req, AdminAction::ConsoleLogAdminAction, rx),
             headers,
         ))
     }

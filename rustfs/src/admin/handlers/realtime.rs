@@ -40,7 +40,6 @@ use std::time::Duration as StdDuration;
 use tokio::select;
 use tokio::sync::mpsc;
 use tokio::time::interval;
-use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, warn};
 
 const DEFAULT_METRICS_SAMPLES: u64 = 1;
@@ -276,7 +275,7 @@ impl Operation for MetricsHandler {
             dep_id: mp.by_dep_id,
         };
         let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(10);
-        let body = Body::from_stream(ReceiverStream::new(rx));
+        let body = super::observation_stream::body(req, AdminAction::GetMetricsAction, rx);
 
         spawn_traced(async move {
             while n > 0 {

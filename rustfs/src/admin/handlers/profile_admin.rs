@@ -35,7 +35,6 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tracing::error;
 use url::form_urlencoded;
 
@@ -427,7 +426,7 @@ impl Operation for TraceHandler {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
         Ok(AdminResponse::with_headers(
             StatusCode::OK,
-            Body::from_stream(ReceiverStream::new(rx)),
+            super::observation_stream::body(req, AdminAction::TraceAdminAction, rx),
             headers,
         ))
     }
