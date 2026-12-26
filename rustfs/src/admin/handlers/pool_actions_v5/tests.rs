@@ -100,9 +100,10 @@ fn pool_exit_cannot_apply_force_abandon_pending_or_target_another_window() {
 
 #[tokio::test]
 async fn pool_actions_require_authenticated_admin_context_before_reading_config() {
-    let operations: [&dyn Operation; 4] = [
+    let operations: [&dyn Operation; 5] = [
         &CheckPoolConfigV5Handler,
         &PreflightPoolReloadV5Handler,
+        &ReloadPoolsV5Handler,
         &EnterPoolMaintenanceV5Handler,
         &ExitPoolMaintenanceV5Handler,
     ];

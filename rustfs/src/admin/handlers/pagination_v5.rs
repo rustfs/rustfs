@@ -132,8 +132,11 @@ impl PageScope {
     }
 
     pub(super) fn decode<T: DeserializeOwned>(&self, token: Option<&str>) -> S3Result<Option<T>> {
-        let Some(token) = token else { return Ok(None) };
-        if token.is_empty() || token.len() > MAX_TOKEN_LEN {
+        token.map(|token| self.decode_with_limit(token, MAX_TOKEN_LEN)).transpose()
+    }
+
+    pub(super) fn decode_with_limit<T: DeserializeOwned>(&self, token: &str, limit: usize) -> S3Result<T> {
+        if token.is_empty() || token.len() > limit {
             return Err(invalid_page_token());
         }
         let sealed = base64_decode_url_safe_no_pad(token.as_bytes()).map_err(|_| invalid_page_token())?;
@@ -142,7 +145,7 @@ impl PageScope {
             .0
             .decrypt(&Nonce::from(*nonce), ciphertext)
             .map_err(|_| invalid_page_token())?;
-        serde_json::from_slice(&plain).map(Some).map_err(|_| invalid_page_token())
+        serde_json::from_slice(&plain).map_err(|_| invalid_page_token())
     }
 }
 
@@ -271,6 +274,8 @@ mod tests {
         let sealed = scope.encode_with_limit(&volumes, 384 * 1024).unwrap();
         assert!(sealed.len() > MAX_TOKEN_LEN);
         assert!(scope.decode::<String>(Some(&sealed)).is_err());
+        assert_eq!(scope.decode_with_limit::<String>(&sealed, 384 * 1024).unwrap(), volumes);
+        assert!(scope.decode_with_limit::<String>(&sealed, sealed.len() - 1).is_err());
         assert!(scope.encode_with_limit(&volumes, sealed.len() - 1).is_err());
     }
 

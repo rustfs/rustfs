@@ -15,11 +15,12 @@
 //! Read projections shared by the authorized operations view and singleton routes.
 
 use super::operation_cancel_v5::rebalance_operation_name;
+use crate::admin::operation::AdminRequest;
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::rebalance::{
     RebalStatus, RebalanceMeta, RebalanceStats, RebalanceStopPropagationRecord, decode_rebalance_stop_propagation_record,
 };
-use crate::pool_reload::{PoolMaintenanceState, read_maintenance_snapshot};
+use crate::pool_reload::{PoolMaintenanceState, read_reloads};
 use rustfs_s3_types::{S3Result, s3_error};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,13 +31,17 @@ use uuid::Uuid;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) async fn maintenance(app: &AppContext, names: &[String]) -> S3Result<Value> {
+pub(super) async fn maintenance(req: &AdminRequest, app: &AppContext, names: &[String]) -> S3Result<Value> {
     let store = app.object_store();
-    let record = timeout(STATUS_TIMEOUT, read_maintenance_snapshot(store.clone()))
+    let record = timeout(STATUS_TIMEOUT, read_reloads(store.clone()))
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))?
         .map_err(|_| s3_error!(ServiceUnavailable))?;
-    Ok(maintenance_view(store.id, names, record.as_ref()))
+    let mut view = maintenance_view(store.id, names, record.as_ref().map(|snap| &snap.window));
+    if let Some(receipt) = record.and_then(|snap| snap.receipts.into_iter().find(|row| row.pending.is_some())) {
+        super::pool_actions_v5::attach_recovery(req, &mut view, receipt).await;
+    }
+    Ok(view)
 }
 
 pub(super) fn maintenance_view(deployment: Uuid, names: &[String], record: Option<&(PoolMaintenanceState, Uuid)>) -> Value {
