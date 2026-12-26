@@ -17902,6 +17902,7 @@ async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
 
     LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
     LISTING_READ_AHEAD_MOST_HELD.with(|most| most.set(0));
+    LISTING_SUSPENDED_BATCHES_MOST_HELD.with(|most| most.set(0));
     let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
     let mut objects: Vec<String> = listed
         .into_iter()
@@ -17918,6 +17919,37 @@ async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
     assert!(
         most_held <= LISTING_READ_AHEAD_BATCHES,
         "{most_held} batches read ahead at once over {DEPTH} levels, bound is {LISTING_READ_AHEAD_BATCHES}"
+    );
+    let most_suspended = LISTING_SUSPENDED_BATCHES_MOST_HELD.with(std::cell::Cell::get);
+    assert!(
+        most_suspended > 0 && most_suspended <= MAX_SUSPENDED_LISTING_BATCHES,
+        "{most_suspended} metadata batches were live over suspended {} ancestors, bound is {MAX_SUSPENDED_LISTING_BATCHES}",
+        DEPTH - 1
+    );
+
+    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+    LISTING_SUSPENDED_BATCHES_MOST_HELD.with(|most| most.set(0));
+    let background_listed = crate::disk::with_background_disk_io(
+        tokio_util::sync::CancellationToken::new(),
+        scan_entries_with(&disk, bucket, None, 0, true),
+    )
+    .await;
+    let mut background_objects: Vec<String> = background_listed
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !name.ends_with('/'))
+        .collect();
+    background_objects.sort();
+    assert_eq!(background_objects, expected);
+    assert_eq!(
+        LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get),
+        0,
+        "background walks must not start read-ahead batches"
+    );
+    assert_eq!(
+        LISTING_SUSPENDED_BATCHES_MOST_HELD.with(std::cell::Cell::get),
+        0,
+        "background walks must drop the parent batch before acquiring a child directory's sole admission"
     );
 }
 
@@ -30758,4 +30790,84 @@ fn recursive_scan_skips_read_dir_metrics_for_prefetched_plain_directory() {
         0,
         "reusing a prefetched listing is not another read_dir call"
     );
+}
+
+#[tokio::test]
+async fn walk_dir_reuses_prefetched_children_without_desynchronizing_batches() {
+    use rustfs_filemeta::MetacacheReader;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "prefetched-child-alignment";
+    let bucket_dir = dir.path().join(bucket);
+    let expected_objects = ["dir/a/one", "dir/b", "dir/c/two"];
+    for name in expected_objects {
+        let object_dir = bucket_dir.join(name);
+        std::fs::create_dir_all(&object_dir).expect("object dir");
+        std::fs::write(object_dir.join(STORAGE_FORMAT_FILE), format!("metadata for {name}")).expect("object metadata");
+    }
+
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    settle_directory().await;
+
+    let (reader, mut writer) = tokio::io::duplex(1 << 20);
+    disk.walk_dir(
+        WalkDirOptions {
+            bucket: bucket.to_owned(),
+            recursive: true,
+            ..Default::default()
+        },
+        &mut writer,
+    )
+    .await
+    .expect("walk_dir should succeed");
+    drop(writer);
+
+    let mut listed: Vec<(String, Vec<u8>)> = MetacacheReader::new(reader)
+        .read_all()
+        .await
+        .expect("read walk output")
+        .into_iter()
+        .filter(|entry| !entry.metadata.is_empty())
+        .map(|entry| (entry.name, entry.metadata))
+        .collect();
+    listed.sort_by(|left, right| left.0.cmp(&right.0));
+
+    assert_eq!(
+        listed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        expected_objects,
+        "a prefetched child must not shift the next positional batch item onto another entry"
+    );
+    for (name, metadata) in listed {
+        assert_eq!(
+            metadata,
+            format!("metadata for {name}").into_bytes(),
+            "each listed entry must retain its own metadata"
+        );
+    }
+}
+
+#[test]
+fn recursive_plain_dir_fallback_propagates_timeout_and_io_errors() {
+    let timeout = probed_plain_dir_from_recursive_fallback(Err(DiskError::Timeout), 64);
+    assert!(matches!(timeout, Err(DiskError::Timeout)));
+
+    let io_error = probed_plain_dir_from_recursive_fallback(
+        Err(DiskError::Io(std::io::Error::other("simulated directory read failure"))),
+        64,
+    );
+    assert!(matches!(io_error, Err(DiskError::Io(_))));
+
+    let missing = probed_plain_dir_from_recursive_fallback(Err(Error::FileNotFound), 64);
+    assert!(matches!(missing, Ok(None)), "a directory that vanished may be skipped");
+
+    let complete = probed_plain_dir_from_recursive_fallback(Ok(vec!["child/".to_owned()]), 2);
+    assert!(matches!(
+        complete,
+        Ok(Some(ProbedPlainDir::Complete(PrefetchedPlainDir { entries, complete: true, .. })))
+            if entries == vec!["child/".to_owned()]
+    ));
+
+    let truncated = probed_plain_dir_from_recursive_fallback(Ok(vec!["a/".to_owned(), "b/".to_owned()]), 2);
+    assert!(matches!(truncated, Ok(Some(ProbedPlainDir::NonEmpty))));
 }

@@ -610,9 +610,25 @@ enum ProbedPlainDir {
     Unknown,
 }
 
+fn probed_plain_dir_from_recursive_fallback(result: Result<Vec<String>>, max_entries: usize) -> Result<Option<ProbedPlainDir>> {
+    match result {
+        Ok(entries) if entries.len() < max_entries => Ok(Some(ProbedPlainDir::Complete(PrefetchedPlainDir {
+            entries,
+            complete: true,
+            children: Vec::new(),
+        }))),
+        Ok(_) => Ok(Some(ProbedPlainDir::NonEmpty)),
+        Err(err) if err == Error::FileNotFound || err == DiskError::VolumeNotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 struct ListingMetadataBatch {
     volume_dir: PathBuf,
     rx: tokio::sync::mpsc::UnboundedReceiver<ListingMetadataItem>,
+    /// Index in the frame's `entries` for the next item this batch is expected
+    /// to yield. Positional consumption validates this before taking an item.
+    next_entry_idx: usize,
     remaining: usize,
 }
 
@@ -620,6 +636,11 @@ struct ListingMetadataBatch {
 /// blocking thread. One batch reads its objects one after the other while the
 /// walk waits for each of them, so a single listing is bound to one core.
 const LISTING_READ_AHEAD_BATCHES: usize = 3;
+
+/// Maximum number of in-flight listing metadata batches retained by suspended
+/// ancestor frames. Each batch owns a blocking I/O worker, so this bound does
+/// not grow with tree depth.
+const MAX_SUSPENDED_LISTING_BATCHES: usize = 1;
 
 /// Objects per batch while a walk reads ahead: a 1,000-key page is spread over
 /// all the batches in flight, which together read no further ahead than one
@@ -636,6 +657,8 @@ thread_local! {
     /// Most batches read ahead that this thread's walks held at once, over the
     /// directory being read and every directory suspended above it.
     static LISTING_READ_AHEAD_MOST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Most in-flight metadata batches retained by suspended ancestors.
+    static LISTING_SUSPENDED_BATCHES_MOST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The right of one walk on a disk to read ahead, released on drop. Only one
@@ -15089,7 +15112,7 @@ impl LocalDisk {
 
     async fn read_listing_metadata(&self, volume: &str, object_name: &str) -> Result<ListingMetadataRead> {
         let mut batch = self
-            .spawn_listing_metadata_batch(volume, vec![object_name.to_owned()], None, None, None)
+            .spawn_listing_metadata_batch(volume, vec![object_name.to_owned()], 0, None, None, None)
             .await?;
         let raw = batch
             .rx
@@ -15109,6 +15132,7 @@ impl LocalDisk {
         &self,
         volume: &str,
         object_names: Vec<String>,
+        next_entry_idx: usize,
         stall: Option<Duration>,
         plain_dir_prefetch: Option<PlainDirPrefetch>,
         local_walk_progress: Option<tokio::sync::watch::Sender<()>>,
@@ -15206,6 +15230,7 @@ impl LocalDisk {
         Ok(ListingMetadataBatch {
             volume_dir,
             rx,
+            next_entry_idx,
             remaining,
         })
     }
@@ -16649,8 +16674,8 @@ impl LocalDisk {
             dir_stack: Vec<PendingDirectory>,
             remaining_hidden: usize,
             prefetched_batch: Option<ListingMetadataBatch>,
-            /// Batches read ahead, each with the index in `entries` of its first object.
-            read_ahead: std::collections::VecDeque<(usize, ListingMetadataBatch)>,
+            /// Batches read ahead; each carries the index of its next expected entry.
+            read_ahead: std::collections::VecDeque<ListingMetadataBatch>,
             adaptive_batch_cap: usize,
             cached_tail: Option<CachedDirTail>,
             /// Child object metadata that came with this frame's prefetched listing.
@@ -17066,10 +17091,51 @@ impl LocalDisk {
                         next_dir = Some((prefix.name, skip_object, dir_to_skip));
                         // The final child needs no continuation for this directory.
                         if entry.is_some() || !dir_stack.is_empty() {
-                            // A suspended directory keeps no batches read ahead: the
-                            // walk's bound on them holds across the whole tree, and
-                            // the dropped receivers stop their threads.
+                            // A suspended directory keeps no batches read ahead.
                             read_ahead.clear();
+                            if may_read_ahead {
+                                let mut held = ancestors
+                                    .iter()
+                                    .map(|ancestor| ancestor.read_ahead.len() + usize::from(ancestor.prefetched_batch.is_some()))
+                                    .sum::<usize>()
+                                    + usize::from(prefetched_batch.is_some());
+                                while held > MAX_SUSPENDED_LISTING_BATCHES {
+                                    if let Some(ancestor) = ancestors.iter_mut().find(|ancestor| !ancestor.read_ahead.is_empty())
+                                    {
+                                        held -= ancestor.read_ahead.len();
+                                        ancestor.read_ahead.clear();
+                                    } else if let Some(ancestor) =
+                                        ancestors.iter_mut().find(|ancestor| ancestor.prefetched_batch.is_some())
+                                    {
+                                        ancestor.prefetched_batch = None;
+                                        held -= 1;
+                                    } else if prefetched_batch.is_some() {
+                                        *prefetched_batch = None;
+                                        held -= 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                // Background walks own the disk's sole background
+                                // admission. Dropping the batch before descent stops
+                                // its worker and releases the permit for the child.
+                                *prefetched_batch = None;
+                                for ancestor in &mut ancestors {
+                                    ancestor.read_ahead.clear();
+                                    ancestor.prefetched_batch = None;
+                                }
+                            }
+                            #[cfg(test)]
+                            {
+                                let held = ancestors
+                                    .iter()
+                                    .map(|ancestor| ancestor.read_ahead.len() + usize::from(ancestor.prefetched_batch.is_some()))
+                                    .sum::<usize>()
+                                    + read_ahead.len()
+                                    + usize::from(prefetched_batch.is_some());
+                                LISTING_SUSPENDED_BATCHES_MOST_HELD.with(|most| most.set(most.get().max(held)));
+                            }
                             ancestors.push(frame);
                         }
                         continue 'walk;
@@ -17132,11 +17198,23 @@ impl LocalDisk {
                 let prefetched_child = prefetched_children.iter().position(|child| child.object_name == meta.name);
                 let prefetched_child = prefetched_child.map(|index| prefetched_children.swap_remove(index));
                 let metadata_read = if let Some(child) = prefetched_child {
+                    debug_assert!(
+                        prefetched_batch.is_none(),
+                        "prefetched children must not overlap a positional metadata batch"
+                    );
                     Ok(child.read)
                 } else if !is_dir_obj {
                     async {
                         let mut spawned = false;
                         let (volume_dir, raw_res) = loop {
+                            if prefetched_batch
+                                .as_ref()
+                                .is_some_and(|batch| batch.next_entry_idx != batch_start)
+                            {
+                                *prefetched_batch = None;
+                                read_ahead.clear();
+                                continue;
+                            }
                             if let Some(batch) = prefetched_batch.as_mut() {
                                 let next_res = match batch.rx.try_recv() {
                                     Ok(res) => Some(res),
@@ -17146,6 +17224,7 @@ impl LocalDisk {
                                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
                                 };
                                 if let Some(raw_res) = next_res {
+                                    batch.next_entry_idx += 1;
                                     batch.remaining -= 1;
                                     let stop = batch.remaining == 0 || raw_res.ends_batch();
                                     let volume_dir = batch.volume_dir.clone();
@@ -17168,6 +17247,7 @@ impl LocalDisk {
                             let batch_limit = limit_left.min(*adaptive_batch_cap);
                             let batchable = opts.identifier_tree_leaf.is_none()
                                 && batch_limit > 1
+                                && prefetched_children.is_empty()
                                 && dir_objes.is_empty()
                                 && dir_stack.iter().all(|directory| !directory.scan_required);
                             if !batchable {
@@ -17176,6 +17256,7 @@ impl LocalDisk {
                                     self.spawn_listing_metadata_batch(
                                         &opts.bucket,
                                         vec![meta.name.clone()],
+                                        batch_start,
                                         stall,
                                         plain_dir_prefetch,
                                         opts.local_walk_progress.clone(),
@@ -17193,8 +17274,8 @@ impl LocalDisk {
                                 batch_limit
                             };
                             // A batch read ahead serves this entry only if it starts here.
-                            if read_ahead.front().is_some_and(|(first, _)| *first == batch_start) {
-                                *prefetched_batch = read_ahead.pop_front().map(|(_, batch)| batch);
+                            if read_ahead.front().is_some_and(|batch| batch.next_entry_idx == batch_start) {
+                                *prefetched_batch = read_ahead.pop_front();
                             } else {
                                 read_ahead.clear();
                                 let batch_names: Vec<String> = entries[batch_start..]
@@ -17207,6 +17288,7 @@ impl LocalDisk {
                                     self.spawn_listing_metadata_batch(
                                         &opts.bucket,
                                         batch_names,
+                                        batch_start,
                                         stall,
                                         plain_dir_prefetch,
                                         opts.local_walk_progress.clone(),
@@ -17219,7 +17301,7 @@ impl LocalDisk {
                                 // page can still count, as the batch itself.
                                 let mut next = read_ahead.back().map_or_else(
                                     || batch_start + prefetched_batch.as_ref().map_or(0, |batch| batch.remaining),
-                                    |(first, batch)| first + batch.remaining,
+                                    |batch| batch.next_entry_idx + batch.remaining,
                                 );
                                 let mut budget = limit_left.saturating_sub(next - batch_start);
                                 while read_ahead.len() < LISTING_READ_AHEAD_BATCHES && budget > 0 {
@@ -17235,17 +17317,17 @@ impl LocalDisk {
                                         break;
                                     }
                                     let len = batch_names.len();
-                                    read_ahead.push_back((
-                                        next,
+                                    read_ahead.push_back(
                                         self.spawn_listing_metadata_batch(
                                             &opts.bucket,
                                             batch_names,
+                                            next,
                                             stall,
                                             plain_dir_prefetch,
                                             opts.local_walk_progress.clone(),
                                         )
                                         .await?,
-                                    ));
+                                    );
                                     #[cfg(test)]
                                     LISTING_READ_AHEAD_STARTED.with(|started| started.set(started.get() + 1));
                                     next += len;
@@ -17408,23 +17490,16 @@ impl LocalDisk {
                                         self.io_get_object_path(&opts.bucket, meta.name.trim_start_matches(SLASH_SEPARATOR))?;
                                     let prefetch = plain_dir_prefetch.unwrap_or_else(PlainDirPrefetch::for_recursive_walk);
                                     let limit = i32::try_from(prefetch.max_entries).unwrap_or(i32::MAX);
-                                    match read_dir_entries_with_walk_stall(
+                                    let listing = read_dir_entries_with_walk_stall(
                                         &dir_path,
                                         limit,
                                         stall,
                                         opts.local_walk_progress.as_ref(),
                                     )
-                                    .await
-                                    {
-                                        Ok(entries) if entries.len() < prefetch.max_entries => {
-                                            ProbedPlainDir::Complete(PrefetchedPlainDir {
-                                                entries,
-                                                complete: true,
-                                                children: Vec::new(),
-                                            })
-                                        }
-                                        Ok(_) => ProbedPlainDir::NonEmpty,
-                                        Err(_) => ProbedPlainDir::Unknown,
+                                    .await;
+                                    match probed_plain_dir_from_recursive_fallback(listing, prefetch.max_entries)? {
+                                        Some(probed) => probed,
+                                        None => continue,
                                     }
                                 }
                                 None => ProbedPlainDir::Unknown,
