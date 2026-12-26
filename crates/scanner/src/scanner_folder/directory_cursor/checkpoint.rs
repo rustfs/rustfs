@@ -499,6 +499,7 @@ impl DirectoryCheckpoint {
         let listed = self.physical.as_ref()?;
         (self.sealed
             && self.scope.mode == 0
+            && (self.pivot.is_none() || self.aggregate.is_some())
             && self.birth.is_some()
             && self.birth == birth
             && listed != current
