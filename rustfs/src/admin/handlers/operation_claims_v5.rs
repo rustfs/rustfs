@@ -164,8 +164,20 @@ pub(super) async fn write_operation_record(
     record: &impl Serialize,
     preconditions: HTTPPreconditions,
 ) -> Result<(), StorageError> {
+    write_bounded_operation_record(store, path, record, preconditions, MAX_RECORD_BYTES).await
+}
+
+/// Batch receipts may need a larger, method-specific bound. The reader
+/// must use the same limit and the write must retain the caller's CAS.
+pub(super) async fn write_bounded_operation_record(
+    store: Arc<ECStore>,
+    path: &str,
+    record: &impl Serialize,
+    preconditions: HTTPPreconditions,
+    limit: usize,
+) -> Result<(), StorageError> {
     let data = serde_json::to_vec(record).map_err(StorageError::other)?;
-    if data.len() > MAX_RECORD_BYTES {
+    if data.len() > limit {
         return Err(StorageError::other("Admin operation admission record exceeds its size limit"));
     }
     let options = StorageObjectOptions {
@@ -884,6 +896,41 @@ mod tests {
             claim_operation(store, request, &binding, false).await.unwrap(),
             Admission::Replayed(record.receipt)
         );
+    }
+
+    #[tokio::test]
+    async fn larger_operation_records_keep_the_original_default_bound_and_compare_and_swap() {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let path = "admin-v5/operations/test/batched.json";
+        let value = "x".repeat(MAX_RECORD_BYTES);
+        let bytes = serde_json::to_vec(&value).expect("serialized payload");
+        let create = || HTTPPreconditions {
+            if_none_match: Some("*".into()),
+            ..Default::default()
+        };
+        assert!(write_operation_record(store.clone(), path, &value, create()).await.is_err());
+        assert!(
+            write_bounded_operation_record(store.clone(), path, &value, create(), bytes.len() - 1)
+                .await
+                .is_err()
+        );
+        write_bounded_operation_record(store.clone(), path, &value, create(), bytes.len())
+            .await
+            .expect("exact limit");
+        assert!(
+            write_bounded_operation_record(store.clone(), path, &"other", create(), bytes.len())
+                .await
+                .is_err()
+        );
+        let (actual, _) = com::read_config_limited_preserve_empty_with_metadata_opts(
+            store,
+            path,
+            &StorageObjectOptions::default(),
+            bytes.len(),
+        )
+        .await
+        .expect("read stored payload");
+        assert_eq!(actual, bytes);
     }
 
     #[tokio::test]
