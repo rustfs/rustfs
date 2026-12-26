@@ -26,8 +26,17 @@ use uuid::Uuid;
 
 pub(super) struct GetKmsV5Handler;
 pub(super) struct GetKmsStatusV5Handler;
+pub(super) struct GetKmsConfigV5Handler;
+pub(super) struct GetKmsBackupStatusV5Handler;
 
-async fn authorize(req: &mut AdminRequest, overview: bool) -> S3Result<(Arc<AppContext>, bool)> {
+enum Read {
+    Overview,
+    Diagnostics,
+    Configuration,
+    BackupStatus,
+}
+
+async fn authorize(req: &mut AdminRequest, read: Read) -> S3Result<(Arc<AppContext>, bool, KmsAdminAudit)> {
     authenticate_settings_request(req).await?;
     if !req.body_is_known_empty() || req.uri().query().is_some_and(|query| !query.is_empty()) {
         return Err(s3_error!(InvalidArgument));
@@ -44,13 +53,15 @@ async fn authorize(req: &mut AdminRequest, overview: bool) -> S3Result<(Arc<AppC
             AdminResourceScope::bucket_object("", ""),
         )
     };
-    KmsAdminAudit::from_envelope(req.envelope(), caller).gate_admin(
-        check(KmsAction::ServiceControlAction).await,
-        KmsAdminOperation::Status,
-        None,
-    )?;
+    let (required, operation) = match read {
+        Read::Overview | Read::Diagnostics => (KmsAction::ServiceControlAction, KmsAdminOperation::Status),
+        Read::Configuration => (KmsAction::ConfigureAction, KmsAdminOperation::Status),
+        Read::BackupStatus => (KmsAction::BackupAction, KmsAdminOperation::BackupStatus),
+    };
+    let audit = KmsAdminAudit::from_envelope(req.envelope(), caller);
+    audit.gate_admin(check(required).await, operation, None)?;
     // A denied optional section is absent. Never turn a failed policy lookup into a successful read.
-    let include_configuration = if overview {
+    let include_configuration = if matches!(read, Read::Overview) {
         match check(KmsAction::ConfigureAction).await {
             Ok(()) => true,
             Err(error) if error.code() == &S3ErrorCode::AccessDenied => false,
@@ -59,7 +70,7 @@ async fn authorize(req: &mut AdminRequest, overview: bool) -> S3Result<(Arc<AppC
     } else {
         false
     };
-    Ok((app, include_configuration))
+    Ok((app, include_configuration, audit))
 }
 
 fn etag(revision: Uuid) -> String {
@@ -210,13 +221,70 @@ fn overview(snapshot: &KmsAdminSnapshot, healthy: Option<bool>) -> Value {
 #[async_trait::async_trait]
 impl Operation for GetKmsV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let (app, include_configuration) = authorize(&mut req, true).await?;
+        let (app, include_configuration, _) = authorize(&mut req, Read::Overview).await?;
         let snapshot = app.kms().handle().admin_snapshot(include_configuration);
         let healthy = match &snapshot.service {
             Some(service) => Some(service.health_check().await.unwrap_or(false)),
             None => None,
         };
         owned_json_response(StatusCode::OK, &overview(&snapshot, healthy))
+    }
+}
+
+// Configure alone does not grant the service overview's backend addresses,
+// file paths or credential sources. Project only the existing cache settings.
+fn config_view(summary: &KmsConfigSummary, revision: Uuid, default_key: Option<&str>) -> Value {
+    let credentials_configured = match &summary.backend_summary {
+        BackendSummary::Local { has_master_key, .. } => *has_master_key,
+        BackendSummary::VaultKv2 {
+            has_stored_credentials, ..
+        }
+        | BackendSummary::VaultTransit {
+            has_stored_credentials, ..
+        } => *has_stored_credentials,
+        BackendSummary::Static { .. } => true,
+        // The AWS SDK uses its ambient credential chain, never a stored secret.
+        BackendSummary::Aws { .. } => false,
+    };
+    let mut value = json!({
+        "name": "kms/config",
+        "provider": summary.backend_type.as_str(),
+        "settings": {
+            "cacheEnabled": summary.enable_cache,
+            "cacheMaxKeys": summary.max_cached_keys.to_string(),
+            "cacheTtlSeconds": summary.cache_ttl_seconds.to_string(),
+        },
+        "credentialsConfigured": credentials_configured,
+        "etag": etag(revision),
+    });
+    if let Some(key) = default_key {
+        value["defaultKey"] = json!(key);
+    }
+    value
+}
+
+#[async_trait::async_trait]
+impl Operation for GetKmsConfigV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let (app, _, _) = authorize(&mut req, Read::Configuration).await?;
+        let snapshot = app.kms().handle().admin_snapshot(true);
+        // Match the existing configuration read, which requires a running service.
+        let service = snapshot.service.as_ref().ok_or_else(|| s3_error!(InternalError))?;
+        let summary = snapshot.configuration.as_ref().ok_or_else(|| s3_error!(InternalError))?;
+        let value = config_view(summary, snapshot.config_revision, service.get_default_key_id().map(String::as_str));
+        owned_json_response(StatusCode::OK, &value)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for GetKmsBackupStatusV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let (app, _, audit) = authorize(&mut req, Read::BackupStatus).await?;
+        let manager = app.kms().handle();
+        let deployment = app.deployment_id().get();
+        let state = super::kms_backup::export_readiness(&manager, deployment.as_deref()).await?;
+        audit.finish(KmsAdminOperation::BackupStatus, None, None);
+        owned_json_response(StatusCode::OK, &json!({"name":"kms/backupStatus","state":state}))
     }
 }
 
@@ -286,7 +354,7 @@ fn diagnostics(
 #[async_trait::async_trait]
 impl Operation for GetKmsStatusV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let (app, _) = authorize(&mut req, false).await?;
+        let (app, _, _) = authorize(&mut req, Read::Diagnostics).await?;
         let manager = app.kms().handle();
         let snapshot = manager.admin_snapshot(false);
         let service = snapshot.service.as_ref().ok_or_else(|| s3_error!(InternalError))?;
@@ -334,6 +402,28 @@ mod tests {
         assert_eq!(response["configuration"]["backendSummary"]["hasClientIdentity"], true);
         assert_eq!(response["configuration"]["cacheTtlSeconds"], "600");
         super::super::assert_v5_golden("kms_status.json", &response);
+    }
+
+    #[test]
+    fn configure_only_view_has_the_same_revision_without_backend_details() {
+        let snapshot = vault_overview();
+        let mut summary = snapshot.configuration.clone().unwrap();
+        summary.max_cached_keys = usize::MAX;
+        let value = config_view(&summary, snapshot.config_revision, None);
+        assert_eq!(
+            value,
+            json!({
+                "name": "kms/config",
+                "provider": "vault-kv2",
+                "credentialsConfigured": true,
+                "etag": overview(&snapshot, None)["configEtag"],
+                "settings": {
+                    "cacheEnabled": summary.enable_cache,
+                    "cacheMaxKeys": usize::MAX.to_string(),
+                    "cacheTtlSeconds": summary.cache_ttl_seconds.to_string(),
+                }
+            })
+        );
     }
 
     #[test]

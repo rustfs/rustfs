@@ -257,6 +257,19 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         KMS_SERVICE_CONTROL,
         RouteRiskLevel::Sensitive,
     ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/kms/backupStatus",
+        KMS_BACKUP,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/tlsCertificate",
+        TLS_CERTIFICATE_STATUS,
+        RouteRiskLevel::Sensitive,
+    ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms/rekeyStatus", KMS_REKEY, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/storage", STORAGE_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/healthReport", HEALTH_INFO, RouteRiskLevel::Sensitive),
@@ -3001,6 +3014,9 @@ mod tests {
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/kms/keys/{key_id}", KMS_DESCRIBE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/backup", KMS_BACKUP);
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/kms/backup", KMS_BACKUP);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/kms/backupStatus", KMS_BACKUP);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_SERVICE_CONTROL);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/restore", KMS_RESTORE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/restore/dry-run", KMS_RESTORE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/restore/abort", KMS_RESTORE);
@@ -3026,6 +3042,8 @@ mod tests {
     #[test]
     fn route_policy_records_dedicated_tls_actions() {
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/tls/certificate-state", TLS_CERTIFICATE_STATUS);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/tlsCertificate", TLS_CERTIFICATE_STATUS);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/tlsCertificate", TLS_CERTIFICATE_PUBLISH);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/tls/certificate", TLS_CERTIFICATE_PUBLISH);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v3/tls/certificate", CONFIG_UPDATE);
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v3/tls/certificate-state", TLS_CERTIFICATE_PUBLISH);

@@ -70,6 +70,9 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
     crate::app::gating_test_env::run_large_stack_test("admin-v5-kms-reads", || async {
         const OVERVIEW: &str = "/rustfs/admin/v5/kms";
         const STATUS: &str = "/rustfs/admin/v5/kms/status";
+        const CONFIG: &str = "/rustfs/admin/v5/kms/config";
+        const BACKUP: &str = "/rustfs/admin/v5/kms/backupStatus";
+        const TLS: &str = "/rustfs/admin/v5/tlsCertificate";
         let (_env, slot, _legacy) = admin_fixture().await;
         let app = slot.installed_app_context().unwrap();
         let iam = app.iam().handle();
@@ -77,6 +80,8 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
         for (user, statements) in [
             (READER, json!([{"Effect":"Allow","Action":"kms:ServiceControl"}])),
             ("info-unrelated", json!([{"Effect":"Allow","Action":"kms:Configure"}])),
+            ("storage-allowed", json!([{"Effect":"Allow","Action":"kms:Backup"}])),
+            ("usage-allowed", json!([{"Effect":"Allow","Action":"admin:TLSCertificateStatus"}])),
             (
                 "info-allowed",
                 json!([{"Effect":"Allow","Action":["kms:ServiceControl","kms:Configure"]}]),
@@ -100,6 +105,13 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
         assert_eq!(empty["state"], "NOT_CONFIGURED");
         assert_eq!(empty["provider"], "unknown");
         v5_json(get(READER, STATUS, "").await, StatusCode::INTERNAL_SERVER_ERROR);
+        v5_json(get("info-unrelated", CONFIG, "").await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            v5_json(get("storage-allowed", BACKUP, "").await, StatusCode::OK),
+            json!({"name":"kms/backupStatus","state":"NOT_CONFIGURED"})
+        );
+        // A signed, authorized request still needs native TLS at the serving listener.
+        v5_json(get("usage-allowed", TLS, "").await, StatusCode::FORBIDDEN);
         let material = base64_simd::STANDARD.encode_to_string([0x41u8; 32]);
         kms.configure(rustfs_kms::KmsConfig::static_kms("private-key-id".into(), material.clone()))
             .await
@@ -132,7 +144,31 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
         assert_eq!(configured["configEtag"], allowed["configEtag"]);
         assert_ne!(configured["etag"], allowed["etag"]);
         assert!(!allowed.to_string().contains(&material));
+        for key in [READER, "info-denied", "storage-allowed", "quota-writer"] {
+            v5_json(get(key, CONFIG, "").await, StatusCode::FORBIDDEN);
+        }
+        for key in [READER, "info-unrelated", "info-allowed", "quota-writer"] {
+            v5_json(get(key, BACKUP, "").await, StatusCode::FORBIDDEN);
+        }
+        for (key, path) in [
+            ("info-unrelated", CONFIG),
+            ("storage-allowed", BACKUP),
+            ("usage-allowed", TLS),
+        ] {
+            v5_json(get(key, path, "debug=1").await, StatusCode::BAD_REQUEST);
+        }
+        let config = v5_json(get("info-unrelated", CONFIG, "").await, StatusCode::OK);
+        assert_eq!(config["provider"], "static");
+        assert_eq!(config["credentialsConfigured"], true);
+        assert_eq!(config["defaultKey"], "private-key-id");
+        assert_eq!(config["etag"], allowed["configEtag"]);
+        assert!(!config.to_string().contains(&material));
+        assert_eq!(
+            v5_json(get("storage-allowed", BACKUP, "").await, StatusCode::OK),
+            json!({"name":"kms/backupStatus","state":"UNSUPPORTED"})
+        );
         kms.stop().await.unwrap();
+        v5_json(get("info-unrelated", CONFIG, "").await, StatusCode::INTERNAL_SERVER_ERROR);
     });
 }
 

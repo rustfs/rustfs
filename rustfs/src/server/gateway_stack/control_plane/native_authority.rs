@@ -80,6 +80,8 @@ pub(super) async fn authorize(
             | ops::get_v5_identity_providers::NAME
             | ops::get_v5_identity_providers_by_provider::NAME
             | ops::get_v5_kms::NAME
+            | ops::get_v5_kms_backup_status::NAME
+            | ops::get_v5_kms_config::NAME
             | ops::get_v5_kms_rekey_status::NAME
             | ops::get_v5_kms_status::NAME
             | ops::get_v5_module_switches::NAME
@@ -103,6 +105,7 @@ pub(super) async fn authorize(
             | ops::get_v5_temporary_accounts_by_temporary_account::NAME
             | ops::get_v5_tiers::NAME
             | ops::get_v5_tiers_by_tier_deletion_check::NAME
+            | ops::get_v5_tls_certificate::NAME
             | ops::get_v5_uploads_by_upload::NAME
             | ops::get_v5_users::NAME
             | ops::get_v5_users_by_user::NAME
@@ -324,6 +327,8 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::get_v5_identity_providers_by_provider::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
         ops::get_v5_kms::NAME => Some((ops::get_v5_kms::AUTH, None)),
+        ops::get_v5_kms_backup_status::NAME => Some((ops::get_v5_kms_backup_status::AUTH, None)),
+        ops::get_v5_kms_config::NAME => Some((ops::get_v5_kms_config::AUTH, None)),
         ops::get_v5_kms_rekey_status::NAME => Some((ops::get_v5_kms_rekey_status::AUTH, None)),
         ops::get_v5_kms_status::NAME => Some((ops::get_v5_kms_status::AUTH, None)),
         ops::get_v5_module_switches::NAME => Some((ops::get_v5_module_switches::AUTH, Some(AdminAction::ServerInfoAdminAction))),
@@ -363,6 +368,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_tiers::NAME => Some((ops::get_v5_tiers::AUTH, Some(AdminAction::ListTierAction))),
         ops::get_v5_tiers_by_tier_deletion_check::NAME => {
             Some((ops::get_v5_tiers_by_tier_deletion_check::AUTH, Some(AdminAction::ListTierAction)))
+        }
+        ops::get_v5_tls_certificate::NAME => {
+            Some((ops::get_v5_tls_certificate::AUTH, Some(AdminAction::TLSCertificateStatusAdminAction)))
         }
         ops::get_v5_uploads_by_upload::NAME => Some((ops::get_v5_uploads_by_upload::AUTH, Some(AdminAction::ImportIAMAction))),
         ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
@@ -983,6 +991,44 @@ mod tests {
             read.route_bucket = Some(&bucket);
             assert!(permission(&read).is_err());
             read.route_bucket = None;
+            read.subject = Some(&Subject::Caller);
+            assert!(permission(&read).is_err());
+        }
+    }
+
+    #[test]
+    fn v5_configuration_backup_and_certificate_status_do_not_share_permissions() {
+        use ops::{get_v5_kms_backup_status as backup, get_v5_kms_config as config, get_v5_tls_certificate as tls};
+
+        for (name, auth, action, permission_expected) in [
+            (config::NAME, config::AUTH, "kms:Configure", Permission::SectionRead),
+            (backup::NAME, backup::AUTH, "kms:Backup", Permission::SectionRead),
+            (
+                tls::NAME,
+                tls::AUTH,
+                "admin:TLSCertificateStatus",
+                Permission::Admin {
+                    action: Action::AdminAction(AdminAction::TLSCertificateStatusAdminAction),
+                    bucket: None,
+                },
+            ),
+        ] {
+            assert_eq!(auth.actions(), &[action]);
+            let mut read = route(name, auth, None);
+            assert_eq!(permission(&read).unwrap(), permission_expected);
+            for other in [
+                "kms:ServiceControl",
+                "kms:Configure",
+                "kms:Backup",
+                "admin:TLSCertificatePublish",
+                "admin:TLSCertificateStatus",
+            ] {
+                if other != action {
+                    read.action = other;
+                    assert!(permission(&read).is_err());
+                }
+            }
+            read.action = action;
             read.subject = Some(&Subject::Caller);
             assert!(permission(&read).is_err());
         }
