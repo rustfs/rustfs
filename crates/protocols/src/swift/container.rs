@@ -632,28 +632,39 @@ pub async fn list_objects(
     })?;
 
     // Prepare list parameters
-    let max_keys = limit.unwrap_or(10000).max(0);
+    let max_keys = usize::try_from(limit.unwrap_or(10_000).max(0)).unwrap_or(usize::MAX);
     let prefix_str = prefix.unwrap_or_default();
     let delimiter_opt = delimiter.filter(|d| !d.is_empty());
 
-    // List objects from storage
-    let object_infos = store
-        .list_objects_v2(
-            &bucket,
-            &prefix_str,
-            marker,
-            delimiter_opt,
-            max_keys,
-            false, // fetch_owner
-            None,  // start_after
-            false, // include_deleted
-        )
-        .await
-        .map_err(|e| sanitize_storage_error("Object listing", e))?;
+    // List objects from storage, following continuation tokens until the
+    // requested limit or the end of the listing.
+    let object_infos = collect_paged_objects(marker, max_keys, |continuation_token, page_max_keys| {
+        let store = std::sync::Arc::clone(&store);
+        let bucket = bucket.clone();
+        let prefix_str = prefix_str.clone();
+        let delimiter_opt = delimiter_opt.clone();
+        async move {
+            let infos = store
+                .list_objects_v2(
+                    &bucket,
+                    &prefix_str,
+                    continuation_token,
+                    delimiter_opt,
+                    page_max_keys,
+                    false, // fetch_owner
+                    None,  // start_after
+                    false, // include_deleted
+                )
+                .await
+                .map_err(|e| sanitize_storage_error("Object listing", e))?;
+            Ok((infos.objects, infos.is_truncated, infos.next_continuation_token))
+        }
+    })
+    .await?;
 
     // Convert ObjectInfo to Swift Object format
     let mut swift_objects = Vec::new();
-    for obj_info in object_infos.objects {
+    for obj_info in object_infos {
         // Skip empty names
         if obj_info.name.is_empty() {
             continue;
@@ -681,6 +692,47 @@ pub async fn list_objects(
     }
 
     Ok(swift_objects)
+}
+
+const SWIFT_LIST_PAGE_MAX_KEYS: usize = 1000;
+
+async fn collect_paged_objects<T, F, Fut>(
+    initial_token: Option<String>,
+    max_keys: usize,
+    mut fetch_page: F,
+) -> SwiftResult<Vec<T>>
+where
+    F: FnMut(Option<String>, i32) -> Fut,
+    Fut: std::future::Future<Output = SwiftResult<(Vec<T>, bool, Option<String>)>>,
+{
+    let mut collected = Vec::new();
+    let mut token = initial_token.filter(|token| !token.is_empty());
+    let mut seen_tokens = std::collections::HashSet::new();
+    if let Some(initial) = token.clone() {
+        seen_tokens.insert(initial);
+    }
+    while collected.len() < max_keys {
+        let remaining = max_keys - collected.len();
+        let page_max_keys = i32::try_from(remaining.min(SWIFT_LIST_PAGE_MAX_KEYS)).unwrap_or(i32::MAX);
+        let (mut page, is_truncated, next_token) = fetch_page(token.clone(), page_max_keys).await?;
+        let take = remaining.min(page.len());
+        collected.extend(page.drain(..take));
+        if collected.len() >= max_keys || !is_truncated {
+            break;
+        }
+        let Some(next) = next_token.filter(|next| !next.is_empty()) else {
+            return Err(SwiftError::InternalServerError(
+                "Object listing was truncated without a continuation token".to_string(),
+            ));
+        };
+        if !seen_tokens.insert(next.clone()) {
+            return Err(SwiftError::InternalServerError(
+                "Object listing returned a repeated continuation token".to_string(),
+            ));
+        }
+        token = Some(next);
+    }
+    Ok(collected)
 }
 
 /// Enable object versioning for a container
@@ -1769,5 +1821,80 @@ mod tests {
             required_bucket_usage(&usage, "tenant-container"),
             Err(SwiftError::ServiceUnavailable(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn collect_paged_objects_follows_continuation_tokens() {
+        let pages = [
+            (vec!["a".to_string(), "b".to_string()], true, Some("t1".to_string())),
+            (vec!["c".to_string()], true, Some("t2".to_string())),
+            (vec!["d".to_string()], false, None),
+        ];
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&calls);
+        let mut index = 0;
+        let objects = collect_paged_objects(None, 10_000, move |token, page_max| {
+            recorded.lock().expect("calls lock").push((token, page_max));
+            let page = pages[index].clone();
+            index += 1;
+            async move { Ok::<_, SwiftError>(page) }
+        })
+        .await
+        .expect("all pages collected");
+
+        assert_eq!(objects, vec!["a", "b", "c", "d"]);
+        assert_eq!(
+            *calls.lock().expect("calls lock"),
+            vec![(None, 1000), (Some("t1".to_string()), 1000), (Some("t2".to_string()), 1000),]
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_paged_objects_honors_limit_and_zero() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = std::sync::Arc::clone(&calls);
+        let objects = collect_paged_objects(None, 3, move |_token, page_max| {
+            recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(page_max, 3);
+            async move {
+                Ok::<_, SwiftError>((
+                    vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()],
+                    true,
+                    Some("t1".to_string()),
+                ))
+            }
+        })
+        .await
+        .expect("limited objects");
+        assert_eq!(objects, vec!["a", "b", "c"]);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let zero_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = std::sync::Arc::clone(&zero_calls);
+        let empty = collect_paged_objects::<String, _, _>(None, 0, move |_, _| {
+            recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { Ok::<_, SwiftError>((Vec::new(), false, None)) }
+        })
+        .await
+        .expect("zero limit");
+        assert!(empty.is_empty());
+        assert_eq!(zero_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn collect_paged_objects_rejects_truncated_or_repeated_tokens() {
+        let err = collect_paged_objects::<String, _, _>(None, 10, |_, _| async {
+            Ok::<_, SwiftError>((vec!["a".to_string()], true, None))
+        })
+        .await
+        .expect_err("truncated listing without a token must fail");
+        assert!(matches!(err, SwiftError::InternalServerError(_)));
+
+        let err = collect_paged_objects::<String, _, _>(None, 10, |_, _| async {
+            Ok::<_, SwiftError>((vec!["a".to_string()], true, Some("same".to_string())))
+        })
+        .await
+        .expect_err("repeated continuation token must fail");
+        assert!(matches!(err, SwiftError::InternalServerError(_)));
     }
 }
