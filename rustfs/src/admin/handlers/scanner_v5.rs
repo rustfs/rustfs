@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn scanner_observations_distinguish_missing_idle_and_the_first_cycle() {
-        let deployment = Uuid::new_v4();
+        let deployment = Uuid::from_u128(1);
         let mut report = ScannerMetricsReport::default();
         let disabled = scanner_status(deployment, false, &report).unwrap();
         let missing = scanner_status(deployment, true, &report).unwrap();
@@ -167,16 +167,12 @@ mod tests {
         assert_eq!(idle["state"], "IDLE");
         assert!(idle.get("cycleId").is_none());
         report.current_cycle_active = true;
+        report.current_started = "2026-01-02T00:00:00Z".parse().unwrap();
         report.active_paths.push("private/object".into());
         let first = scanner_status(deployment, true, &report).unwrap();
         assert!(valid_etag(first["etag"].as_str().unwrap()));
         assert_ne!(idle["etag"], first["etag"]);
-        assert_eq!(
-            first,
-            json!({
-                "name":"scanner", "state":"RUNNING", "cycleId":"0", "sampleTime":"2026-01-03T00:00:00Z", "etag":first["etag"]
-            })
-        );
+        super::super::assert_v5_golden("scanner_first_cycle.json", &first);
         report.collected_at = "2026-01-03T00:00:01Z".parse().unwrap();
         assert_eq!(scanner_status(deployment, true, &report).unwrap()["etag"], first["etag"]);
         assert_ne!(scanner_status(Uuid::new_v4(), true, &report).unwrap()["etag"], first["etag"]);
@@ -196,10 +192,7 @@ mod tests {
         report.collected_at = "2026-01-03T00:00:00Z".parse().unwrap();
         assert_eq!(expiry_status(&report), missing);
         report.lifecycle_expiry.current_queue_capacity = 64;
-        assert_eq!(
-            expiry_status(&report),
-            json!({"name":"expiryStatus","pending":"0","sampleTime":"2026-01-03T00:00:00Z"})
-        );
+        super::super::assert_v5_golden("expiry_empty_queue.json", &expiry_status(&report));
         report.lifecycle_expiry.current_active = 2;
         report.lifecycle_expiry.current_queued = 7;
         assert_eq!(expiry_status(&report)["pending"], "9");
@@ -230,6 +223,7 @@ mod tests {
                 })
             );
         }
+        super::super::assert_v5_golden("usage_recovery_failed.json", &recovery_intent(&id, &record).unwrap());
         assert!(recovery_intent(&"e".repeat(64), &record).is_err());
         assert!(validate_intent_id(&id).is_ok());
         for invalid in [
