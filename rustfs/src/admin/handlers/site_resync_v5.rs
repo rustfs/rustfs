@@ -46,7 +46,7 @@ fn resource_id(raw: &str) -> S3Result<&str> {
 
 // The site replication host still resolves its store from the process context.
 // A request attached to another instance must never read that host's jobs.
-fn check_context(req: &AdminRequest, app: &Arc<AppContext>) -> S3Result<()> {
+pub(super) fn check_context(req: &AdminRequest, app: &Arc<AppContext>) -> S3Result<()> {
     let store = app.object_store();
     if req.envelope().server_context().is_none()
         || !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, app))
