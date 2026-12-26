@@ -121,6 +121,7 @@ pub(super) async fn authorize(
             | ops::get_v5_users::NAME
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
+            | ops::patch_v5_buckets_by_bucket_migration::NAME
             | ops::patch_v5_buckets_by_bucket_quota::NAME
             | ops::patch_v5_buckets_by_bucket_settings::NAME
             | ops::post_v5_access_keys_search::NAME
@@ -128,11 +129,14 @@ pub(super) async fn authorize(
             | ops::post_v5_account_check_permissions::NAME
             | ops::post_v5_bucket_setups_by_setup_resume::NAME
             | ops::post_v5_buckets_by_bucket_backfill_cancel::NAME
+            | ops::post_v5_buckets_by_bucket_backfill_start::NAME
             | ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_save_rule::NAME
+            | ops::post_v5_buckets_by_bucket_migration_reset::NAME
             | ops::post_v5_buckets_by_bucket_notifications_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_notifications_save_rule::NAME
+            | ops::post_v5_buckets_by_bucket_object_deletions::NAME
             | ops::post_v5_buckets_by_bucket_object_versions_search::NAME
             | ops::post_v5_buckets_by_bucket_objects_inspect::NAME
             | ops::post_v5_buckets_by_bucket_objects_modify_tags::NAME
@@ -148,6 +152,7 @@ pub(super) async fn authorize(
             | ops::post_v5_groups_by_group_enable::NAME
             | ops::post_v5_groups_by_group_remove_members::NAME
             | ops::post_v5_iam_exports::NAME
+            | ops::post_v5_object_transfers::NAME
             | ops::post_v5_object_zip_downloads::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
             | ops::post_v5_uploads::NAME
@@ -434,6 +439,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::RemoveUserFromGroupAdminAction),
         )),
         ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
+        ops::post_v5_object_transfers::NAME => Some((ops::post_v5_object_transfers::AUTH, None)),
         ops::post_v5_object_zip_downloads::NAME => Some((ops::post_v5_object_zip_downloads::AUTH, None)),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
         ops::post_v5_uploads::NAME => Some((ops::post_v5_uploads::AUTH, Some(AdminAction::ImportIAMAction))),
@@ -491,9 +497,11 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_buckets_by_bucket_replication::NAME => Some(ops::get_v5_buckets_by_bucket_replication::AUTH),
         ops::get_v5_buckets_by_bucket_replication_targets::NAME => Some(ops::get_v5_buckets_by_bucket_replication_targets::AUTH),
         ops::get_v5_buckets_by_bucket_settings::NAME => Some(ops::get_v5_buckets_by_bucket_settings::AUTH),
+        ops::patch_v5_buckets_by_bucket_migration::NAME => Some(ops::patch_v5_buckets_by_bucket_migration::AUTH),
         ops::patch_v5_buckets_by_bucket_quota::NAME => Some(ops::patch_v5_buckets_by_bucket_quota::AUTH),
         ops::patch_v5_buckets_by_bucket_settings::NAME => Some(ops::patch_v5_buckets_by_bucket_settings::AUTH),
         ops::post_v5_buckets_by_bucket_backfill_cancel::NAME => Some(ops::post_v5_buckets_by_bucket_backfill_cancel::AUTH),
+        ops::post_v5_buckets_by_bucket_backfill_start::NAME => Some(ops::post_v5_buckets_by_bucket_backfill_start::AUTH),
         ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME => {
             Some(ops::post_v5_buckets_by_bucket_kv_entries_verify_read::AUTH)
         }
@@ -503,12 +511,14 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_buckets_by_bucket_lifecycle_save_rule::NAME => {
             Some(ops::post_v5_buckets_by_bucket_lifecycle_save_rule::AUTH)
         }
+        ops::post_v5_buckets_by_bucket_migration_reset::NAME => Some(ops::post_v5_buckets_by_bucket_migration_reset::AUTH),
         ops::post_v5_buckets_by_bucket_notifications_remove_rule::NAME => {
             Some(ops::post_v5_buckets_by_bucket_notifications_remove_rule::AUTH)
         }
         ops::post_v5_buckets_by_bucket_notifications_save_rule::NAME => {
             Some(ops::post_v5_buckets_by_bucket_notifications_save_rule::AUTH)
         }
+        ops::post_v5_buckets_by_bucket_object_deletions::NAME => Some(ops::post_v5_buckets_by_bucket_object_deletions::AUTH),
         ops::post_v5_buckets_by_bucket_object_versions_search::NAME => {
             Some(ops::post_v5_buckets_by_bucket_object_versions_search::AUTH)
         }
@@ -957,6 +967,44 @@ mod tests {
     }
 
     #[test]
+    fn v5_object_actions_and_migration_changes_reject_scope_and_action_mismatches() {
+        use ops::{
+            patch_v5_buckets_by_bucket_migration as edit, post_v5_buckets_by_bucket_backfill_start as start,
+            post_v5_buckets_by_bucket_migration_reset as reset, post_v5_buckets_by_bucket_object_deletions as deletion,
+            post_v5_object_transfers as transfer,
+        };
+        let bucket = BucketName::new("photos").unwrap();
+        let other = BucketName::new("different").unwrap();
+        for (name, auth) in [
+            (start::NAME, start::AUTH),
+            (edit::NAME, edit::AUTH),
+            (reset::NAME, reset::AUTH),
+            (deletion::NAME, deletion::AUTH),
+        ] {
+            let mut request = route(name, auth, Some(&bucket));
+            for &action in auth.actions() {
+                request.action = action;
+                assert_eq!(permission(&request).unwrap(), Permission::BucketRead);
+            }
+            request.route_bucket = Some(&other);
+            assert!(permission(&request).is_err());
+            request.route_bucket = Some(&bucket);
+            request.action = "s3:PutObject";
+            assert!(permission(&request).is_err());
+        }
+        let mut request = route(transfer::NAME, transfer::AUTH, None);
+        for &action in transfer::AUTH.actions() {
+            request.action = action;
+            assert_eq!(permission(&request).unwrap(), Permission::SectionRead);
+        }
+        request.route_bucket = Some(&bucket);
+        assert!(permission(&request).is_err());
+        request.route_bucket = None;
+        request.action = "s3:ForceDeleteObject";
+        assert!(permission(&request).is_err());
+    }
+
+    #[test]
     fn v5_backfill_cancel_requires_the_existing_global_write_action_and_bound_bucket() {
         use ops::post_v5_buckets_by_bucket_backfill_cancel as cancel;
         let bucket = BucketName::new("photos").unwrap();
@@ -1035,6 +1083,10 @@ mod tests {
             "kms:Rekey",
             "admin:AddUserToGroup",
             "admin:RemoveUserFromGroup",
+            "s3:ListBucket",
+            "s3:ListBucketVersions",
+            "s3:DeleteObject",
+            "s3:DeleteObjectVersion",
         ] {
             request.action = action;
             assert_eq!(permission(&request).unwrap(), Permission::SectionRead);
