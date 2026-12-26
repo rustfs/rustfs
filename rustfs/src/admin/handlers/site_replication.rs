@@ -113,6 +113,7 @@ mod removal;
 #[cfg(test)]
 mod removal_tests;
 pub(super) mod resync_v5;
+pub(super) mod rotation_v5;
 mod update_v5;
 pub(super) use health_v5::{GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler};
 pub(super) use network_v5::TestSiteNetworkV5Handler;
@@ -4554,26 +4555,28 @@ fn mark_pending_remove_peer_acked(remove_id: &str, deployment_id: &str) -> BoxFu
     })
 }
 
+fn finish_rotation(state: &mut SiteReplicationState, rotation_id: &str, local_peer: &PeerInfo) -> StateCommit<bool> {
+    let Some(pending) = state.pending_rotation.as_ref() else {
+        return StateCommit::Unchanged(true);
+    };
+    if pending.id != rotation_id {
+        return StateCommit::Unchanged(false);
+    }
+    if !pending_all_remote_peers_acked(&pending.peers, local_peer, &pending.acked_deployment_ids) {
+        return StateCommit::Unchanged(false);
+    }
+
+    if let Some(receipt) = state.rotation_receipts.get_mut(rotation_id) {
+        receipt.completed_at = Some(OffsetDateTime::now_utc().max(receipt.admitted_at));
+    }
+    state.pending_rotation = None;
+    StateCommit::Changed(true)
+}
+
 fn finalize_pending_rotation_if_complete(rotation_id: &str, local_peer: &PeerInfo) -> BoxFuture<'static, S3Result<bool>> {
     let rotation_id = rotation_id.to_string();
     let local_peer = local_peer.clone();
-    Box::pin(async move {
-        update_site_replication_state_when_changed(move |state| {
-            let Some(pending) = state.pending_rotation.as_ref() else {
-                return Ok(StateCommit::Unchanged(true));
-            };
-            if pending.id != rotation_id {
-                return Ok(StateCommit::Unchanged(false));
-            }
-            if !pending_all_remote_peers_acked(&pending.peers, &local_peer, &pending.acked_deployment_ids) {
-                return Ok(StateCommit::Unchanged(false));
-            }
-
-            state.pending_rotation = None;
-            Ok(StateCommit::Changed(true))
-        })
-        .await
-    })
+    update_site_replication_state_when_changed(move |state| Ok(finish_rotation(state, &rotation_id, &local_peer)))
 }
 
 /// The candidate secrets a rotation push may sign with, in trial order: the
@@ -4605,6 +4608,7 @@ fn rotation_secret_candidates(pending: &PendingRotation, current_secret: Option<
 fn drive_pending_rotation<'a>(
     pending: &'a PendingRotation,
     local_peer: &'a PeerInfo,
+    require_confirmation: bool,
 ) -> BoxFuture<'a, S3Result<(Vec<String>, bool)>> {
     Box::pin(async move {
         // Capture the still-installed secret BEFORE the overwrite below: on the
@@ -4649,9 +4653,11 @@ fn drive_pending_rotation<'a>(
                      was sent); the new service account secret was not installed",
                         peer.endpoint
                     ))),
-                    // Unparseable bodies keep the pre-existing behaviour: the
-                    // transport succeeded, and MinIO peers answer with an empty
-                    // body this helper already tolerates.
+                    Ok(response) if require_confirmation && !rotation_v5::confirmed(&response, peer) => {
+                        Some("peer did not confirm the requested rotation".to_owned())
+                    }
+                    Err(_) if require_confirmation => Some("peer returned an invalid rotation acknowledgement".to_owned()),
+                    // Preserve legacy rotation's handling of empty MinIO replies.
                     Ok(_) | Err(_) => None,
                 },
             };
@@ -4683,7 +4689,7 @@ fn drive_pending_rotation<'a>(
 fn resume_pending_rotation<'a>(state: &'a SiteReplicationState, pending: &'a PendingRotation) -> BoxFuture<'a, ()> {
     Box::pin(async move {
         let local_peer = current_local_runtime_peer(state);
-        match drive_pending_rotation(pending, &local_peer).await {
+        match drive_pending_rotation(pending, &local_peer, state.rotation_receipts.contains_key(&pending.id)).await {
             Ok((peer_errors, complete)) => {
                 if complete && peer_errors.is_empty() {
                     info!(
@@ -7620,6 +7626,7 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         updated_at,
         resync_status: _,
         pending_rotation: _,
+        rotation_receipts: _,
         pending_remove: _,
         pending_remove_v2: _,
         remove_v2_receipts: _,
@@ -9544,45 +9551,48 @@ impl Operation for SRRotateServiceAccountHandler {
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
         let rotation_parent = cred.access_key.clone();
-        let (pending_rotation, local_peer, previous_access_key) = update_site_replication_state_when_changed(move |state| {
-            if !state.enabled() {
-                return Err(s3_error!(InvalidRequest, "site replication is not configured"));
-            }
-            if pending_endpoint_refresh(state).is_some() {
-                return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
-            }
-            if state.removal_pending() {
-                return Err(s3_error!(InvalidRequest, "site replication remove is pending"));
-            }
-            let local_peer = local_peer_at_endpoint(local_endpoint, state);
-            let previous_access_key = state.service_account_access_key.clone();
+        let (pending_rotation, local_peer, previous_access_key, require_confirmation) =
+            update_site_replication_state_when_changed(move |state| {
+                if !state.enabled() {
+                    return Err(s3_error!(InvalidRequest, "site replication is not configured"));
+                }
+                if pending_endpoint_refresh(state).is_some() {
+                    return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
+                }
+                if state.removal_pending() {
+                    return Err(s3_error!(InvalidRequest, "site replication remove is pending"));
+                }
+                let local_peer = local_peer_at_endpoint(local_endpoint, state);
+                let previous_access_key = state.service_account_access_key.clone();
 
-            // Resuming a rotation another attempt already recorded must
-            // not rewrite the state: the pending record is the contract
-            // the peers were told about.
-            if let Some(pending) = state.pending_rotation.clone() {
-                return Ok(StateCommit::Unchanged((pending, local_peer, previous_access_key)));
-            }
+                // Resuming a rotation another attempt already recorded must
+                // not rewrite the state: the pending record is the contract
+                // the peers were told about.
+                if let Some(pending) = state.pending_rotation.clone() {
+                    let strict = state.rotation_receipts.contains_key(&pending.id);
+                    return Ok(StateCommit::Unchanged((pending, local_peer, previous_access_key, strict)));
+                }
 
-            let new_secret_key = rustfs_credentials::gen_secret_key(40)
-                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("generate secret key failed: {e}")))?;
-            state.service_account_access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
-            state.service_account_parent = rotation_parent.clone();
-            state.updated_at = Some(OffsetDateTime::now_utc());
-            let pending = PendingRotation {
-                id: Uuid::new_v4().to_string(),
-                access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
-                parent: rotation_parent,
-                new_secret_key,
-                secret_candidates: legacy_site_replicator_state_secret(state).into_iter().collect(),
-                peers: state.peers.clone(),
-                acked_deployment_ids: BTreeSet::new(),
-                updated_at: state.updated_at,
-            };
-            state.pending_rotation = Some(pending.clone());
-            Ok(StateCommit::Changed((pending, local_peer, previous_access_key)))
-        })
-        .await?;
+                let new_secret_key = rustfs_credentials::gen_secret_key(40)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("generate secret key failed: {e}")))?;
+                state.service_account_access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
+                state.service_account_parent = rotation_parent.clone();
+                state.updated_at = Some(OffsetDateTime::now_utc());
+                let pending = PendingRotation {
+                    id: Uuid::new_v4().to_string(),
+                    access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+                    parent: rotation_parent,
+                    new_secret_key,
+                    secret_candidates: legacy_site_replicator_state_secret(state).into_iter().collect(),
+                    peers: state.peers.clone(),
+                    acked_deployment_ids: BTreeSet::new(),
+                    updated_at: state.updated_at,
+                };
+                state.pending_rotation = Some(pending.clone());
+                next_peer_edit_generation(state);
+                Ok(StateCommit::Changed((pending, local_peer, previous_access_key, false)))
+            })
+            .await?;
 
         // Record the pre-rotation secret before drive_pending_rotation
         // overwrites the local one: the join push must still be able to sign
@@ -9598,7 +9608,7 @@ impl Operation for SRRotateServiceAccountHandler {
             push_unique_secret_candidate(&mut pending_rotation.secret_candidates, previous_iam_secret);
         }
 
-        let (mut peer_errors, complete) = drive_pending_rotation(&pending_rotation, &local_peer).await?;
+        let (mut peer_errors, complete) = drive_pending_rotation(&pending_rotation, &local_peer, require_confirmation).await?;
         if !complete && peer_errors.is_empty() {
             peer_errors.push("service account rotation is still pending".to_string());
         }

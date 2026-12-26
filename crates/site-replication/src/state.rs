@@ -40,6 +40,10 @@ pub struct SiteReplicationState {
     pub resync_status: BTreeMap<String, SRResyncOpStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_rotation: Option<PendingRotation>,
+    /// v5 attribution and completion are committed with the rotation itself.
+    /// Neither this ledger nor public operation responses contain credentials.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rotation_receipts: BTreeMap<String, SiteRotationReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_remove: Option<PendingRemove>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +188,17 @@ pub struct PendingEndpointRefresh {
     pub acked_deployment_ids: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteRotationReceipt {
+    pub deployment: Uuid,
+    pub owner: [u8; 32],
+    pub request_id: Uuid,
+    pub digest: [u8; 32],
+    pub admitted_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<OffsetDateTime>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PendingRotation {
     pub id: String,
@@ -242,6 +257,18 @@ pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationStat
                 && (!pending.local_cleanup_complete || !required_removal_peers(&pending.plan).is_subset(&pending.cleaned_peers)))
         {
             return Err(s3_error!(InternalError, "inconsistent persisted decommission progress"));
+        }
+    }
+    let mut requests = BTreeSet::new();
+    for (id, receipt) in &state.rotation_receipts {
+        if !Uuid::try_parse(id).is_ok_and(|value| !value.is_nil() && value.to_string() == *id)
+            || receipt.deployment.is_nil()
+            || receipt.request_id.is_nil()
+            || !requests.insert((receipt.deployment, receipt.owner, receipt.request_id))
+            || receipt.completed_at.is_some_and(|finished| finished < receipt.admitted_at)
+            || (receipt.completed_at.is_some() && state.pending_rotation.as_ref().is_some_and(|pending| pending.id == *id))
+        {
+            return Err(s3_error!(InternalError, "invalid persisted rotation receipt"));
         }
     }
     for (id, receipt) in &state.remove_v2_receipts {
@@ -520,6 +547,7 @@ fn persist_state_with_origins(
         if state.peers.len() <= 1
             && state.pending_rotation.is_none()
             && !state.removal_pending()
+            && state.rotation_receipts.is_empty()
             && state.remove_v2_receipts.is_empty()
             && state.removal_v2_fence.is_none()
         {
