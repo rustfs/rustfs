@@ -73,6 +73,7 @@ enum Failure {
     Invalid,
     Exists,
     InUse,
+    Cancelled,
     Unavailable,
 }
 
@@ -84,6 +85,7 @@ impl Failure {
             "InvalidArgument" => Self::Invalid,
             "TierAlreadyExists" => Self::Exists,
             "TierInUse" => Self::InUse,
+            "TierMutationCancelled" => Self::Cancelled,
             _ => Self::Unavailable,
         }
     }
@@ -94,16 +96,9 @@ impl Failure {
             Self::Stale => etag_mismatch(),
             Self::Invalid => invalid(),
             Self::Unavailable => unavailable(),
-            Self::Exists | Self::InUse => {
-                let code = if self == Self::Exists {
-                    "TierAlreadyExists"
-                } else {
-                    "TierInUse"
-                };
-                let mut error = S3Error::new(S3ErrorCode::Custom(code.into()));
-                error.set_status_code(StatusCode::CONFLICT);
-                error
-            }
+            Self::Exists => conflict("TierAlreadyExists"),
+            Self::InUse => conflict("TierInUse"),
+            Self::Cancelled => conflict("TierMutationCancelled"),
         }
     }
 }
@@ -197,6 +192,10 @@ impl Record {
     fn render(&self) -> S3Result<Value> {
         let state = match &self.outcome {
             Some(outcome) if outcome.result.is_ok() => "SUCCEEDED",
+            Some(Outcome {
+                result: Err(Failure::Cancelled),
+                ..
+            }) => "CANCELLED",
             Some(_) => "FAILED",
             None if OffsetDateTime::now_utc() - self.created > time::Duration::minutes(2) => "UNKNOWN",
             None => "RUNNING",
@@ -213,6 +212,7 @@ impl Record {
                 Ok(value) => operation["response"] = value.clone(),
                 Err(failure) => {
                     let code = match failure {
+                        Failure::Cancelled => 1,
                         Failure::Missing => 5,
                         Failure::Invalid => 3,
                         Failure::Stale => 10,
@@ -220,8 +220,12 @@ impl Record {
                         Failure::Exists => 6,
                         Failure::Unavailable => 14,
                     };
-                    operation["error"] =
-                        json!({"code":code,"message":"Tier configuration change was not confirmed.","details":[]});
+                    let message = match failure {
+                        Failure::Cancelled => "The tier mutation was cancelled.",
+                        Failure::InUse => "The tier is still in use.",
+                        _ => "Tier configuration change was not confirmed.",
+                    };
+                    operation["error"] = json!({"code":code,"message":message,"details":[]});
                 }
             }
         }
@@ -263,4 +267,65 @@ pub(in crate::admin::handlers) async fn list_ids(
 ) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
     let path = prefix(store.id, owner);
     list_operation_ids(store, path, after, continuation).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::handlers::admin_v5::{handler_error, response};
+    use http_body_util::BodyExt as _;
+
+    #[tokio::test]
+    async fn tier_proof_decisions_survive_receipt_replay() {
+        for (code, state, rpc_code, status, reason) in [
+            (ERR_TIER_BACKEND_IN_USE.code.as_str(), "FAILED", 9, "FAILED_PRECONDITION", "TIER_IN_USE"),
+            (
+                ERR_TIER_BACKEND_NOT_EMPTY.code.as_str(),
+                "FAILED",
+                9,
+                "FAILED_PRECONDITION",
+                "TIER_IN_USE",
+            ),
+            ("TierMutationCancelled", "CANCELLED", 1, "ABORTED", "TIER_MUTATION_CANCELLED"),
+        ] {
+            let failure = AdminError::new(code, "private backend diagnostic", StatusCode::CONFLICT);
+            let error = update_error(TierConfigUpdateError::Publish(failure));
+            assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+            for kind in [MethodKind::Delete, MethodKind::Clear] {
+                let key = Key::new(Uuid::new_v4(), [4; 32], Uuid::new_v4());
+                let mut record = Record::new(key, kind, [3; 32]);
+                record.outcome = Some(Outcome {
+                    finished: record.created,
+                    result: Err(Failure::capture(&error)),
+                });
+                let bytes = serde_json::to_string(&record).unwrap();
+                assert!(!bytes.contains("private backend diagnostic"));
+                let saved: Record = serde_json::from_str(&bytes).unwrap();
+                let replay = saved.replay(kind, [3; 32]).unwrap_err();
+                assert_eq!(replay.code(), error.code());
+                let (http, _, body) = response(handler_error(replay)).into_parts();
+                assert_eq!(http, StatusCode::CONFLICT);
+                let wire: Value = serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+                assert_eq!(wire["error"]["status"], status);
+                assert_eq!(wire["error"]["details"][0]["reason"], reason);
+                let operation = saved.render().unwrap();
+                assert_eq!(operation["done"], true);
+                assert_eq!(operation["metadata"]["state"], state);
+                assert_eq!(operation["error"]["code"], rpc_code);
+                assert!(operation.get("response").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn tier_pending_proof_cleanup_is_not_a_confirmed_cancellation() {
+        for (code, status) in [
+            ("TierProofStalled", StatusCode::GATEWAY_TIMEOUT),
+            ("TierMutationCleanupPending", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let failure = AdminError::new(code, "private backend diagnostic", status);
+            let error = update_error(TierConfigUpdateError::Publish(failure));
+            assert_eq!(Failure::capture(&error).error().status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        }
+    }
 }
