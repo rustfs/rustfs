@@ -5230,7 +5230,7 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
             continue;
         }
 
-        let mut next_values = smallvec::SmallVec::<[(&str, &str); 2]>::new();
+        let mut next_values = smallvec::SmallVec::<(&str, &str), 2>::new();
         for &canonical_key in value_keys {
             if let Some(value) = inbound.get(canonical_key) {
                 if canonical_key == AMZ_OBJECT_TAGGING && value.is_empty() {
@@ -7491,7 +7491,17 @@ impl SetDisks {
             let commit_object_lock_guard = object_lock_guard.take();
             let commit_decommission_object_lock_guard = std::mem::take(&mut decommission_object_lock_guard);
             let commit_publication_guard = publication_commit_guard.take();
-            let commit_bucket_lifecycle_guard = bucket_lifecycle_guard.take();
+            // A caller that fences another bucket's lifecycle, such as a write below
+            // that bucket's metadata prefix, lends its guard until the last drive ends.
+            // The tail alone would drop it with a slow drive still able to publish.
+            let commit_lent_fence = opts
+                .bucket_lifecycle_lock_owner
+                .clone()
+                .map(|owner| owner as Arc<dyn Send + Sync>);
+            let commit_bucket_lifecycle_guard = bucket_lifecycle_guard
+                .take()
+                .map(Arc::new)
+                .or_else(|| opts.bucket_lifecycle_lock_owner.clone());
             let commit_decommission_capacity_guard = decommission_capacity_guard.take();
             let commit_scanner_publication_scope = opts.scanner_publication_commit_scope.clone();
             // A scanner publication scope owns the movement permit until the
@@ -7850,6 +7860,7 @@ impl SetDisks {
                     .with_quorum_bounded_dispatch(bound_rename_dispatch)
                     .with_required_tail_drain(commit_write_completion != crate::object_api::WriteCompletion::Quorum)
                     .with_rollback_receipt(commit_rollback_receipt.clone())
+                    .with_lent_fence(commit_lent_fence)
                     .with_namespace_commit_guard(
                         (!is_meta_bucketname(&commit_bucket))
                             .then(|| commit_set.ctx.begin_namespace_commit_for_bucket(&commit_bucket)),
@@ -13838,7 +13849,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 if let Some(t) = &mut timing {
                     t.transaction = transaction_summary.started.elapsed();
                 }
-                let mut failures = smallvec::SmallVec::<[(&str, Error); 1]>::new();
+                let mut failures = smallvec::SmallVec::<(&str, Error), 1>::new();
                 for (key, result) in keys.into_iter().zip(acquired) {
                     match result {
                         Ok(guard) => {

@@ -23,7 +23,9 @@
 //! backing infrastructure (in-process log ring buffer, cross-node object
 //! speedtest harness).
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{
+    AdminResourceScope, authenticate_envelope_credentials, authorize_admin_envelope, validate_admin_request_with_bucket_object,
+};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::storage_api::access::spawn_traced;
@@ -490,7 +492,10 @@ pub struct ForceUnlockHandler {}
 #[async_trait::async_trait]
 impl Operation for ForceUnlockHandler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authorize(&req, AdminAction::ForceUnlockAdminAction).await?;
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(AccessDenied, "Signature is required"));
+        };
+        let (cred, owner) = authenticate_envelope_credentials(input_cred).await?;
 
         // Resources may arrive as a JSON body or as repeated `resource` query params.
         let mut resources: Vec<String> = query_values(req.uri(), "resource");
@@ -506,6 +511,31 @@ impl Operation for ForceUnlockHandler {
             return Err(s3_error!(InvalidRequest, "at least one resource is required"));
         }
 
+        let mut targets = Vec::with_capacity(resources.len());
+        for raw in resources {
+            let Some(key) = parse_resource(&raw) else {
+                return Err(s3_error!(InvalidRequest, "invalid resource: {}", raw));
+            };
+            let trimmed = raw.trim().trim_start_matches('/');
+            let scope = match trimmed.split_once('/') {
+                Some((bucket, object)) if !bucket.is_empty() && !object.is_empty() => {
+                    AdminResourceScope::bucket_object(bucket, object)
+                }
+                _ => AdminResourceScope::bucket(trimmed),
+            };
+            validate_admin_request_with_bucket_object(
+                req.headers(),
+                &cred,
+                owner,
+                false,
+                vec![Action::AdminAction(AdminAction::ForceUnlockAdminAction)],
+                req.envelope(),
+                scope,
+            )
+            .await?;
+            targets.push((raw, key));
+        }
+
         let manager = get_global_lock_manager();
         let Some(fast) = manager.as_fast_lock_manager() else {
             let response = ForceUnlockResponse {
@@ -518,12 +548,9 @@ impl Operation for ForceUnlockHandler {
             return owned_json_response(StatusCode::OK, &response);
         };
 
-        let mut results = Vec::with_capacity(resources.len());
+        let mut results = Vec::with_capacity(targets.len());
         let mut total_released = 0usize;
-        for raw in resources {
-            let Some(key) = parse_resource(&raw) else {
-                return Err(s3_error!(InvalidRequest, "invalid resource: {}", raw));
-            };
+        for (raw, key) in targets {
             let released = fast.force_unlock(&key);
             total_released += released;
             results.push(ForceUnlockResult {
@@ -978,7 +1005,7 @@ fn run_network_speedtest() -> BoxFuture<'static, SpeedtestResponse> {
         }
         let elapsed = started.elapsed().min(NETWORK_PROBE_MAX_DURATION);
         let successful = peers.iter().filter(|peer| peer.outcome == "SUCCEEDED").count();
-        let throughput = (successful > 0 && !elapsed.is_zero()).then(|| transferred_bytes as f64 / elapsed.as_secs_f64());
+        let throughput = (successful > 0 && !elapsed.is_zero()).then_some(transferred_bytes as f64 / elapsed.as_secs_f64());
         SpeedtestResponse {
             kind: "net",
             measured: successful > 0,
@@ -1251,6 +1278,17 @@ mod tests {
             .await
             .expect_err("must reject anonymous requests");
         assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn ghsa_cq6h_force_unlock_scopes_each_requested_resource() {
+        let production = include_str!("diagnostics.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("validate_admin_request_with_bucket_object("));
+        assert!(production.contains("AdminResourceScope::bucket_object(bucket, object)"));
+        assert!(production.contains("AdminResourceScope::bucket(trimmed)"));
     }
 
     #[tokio::test]

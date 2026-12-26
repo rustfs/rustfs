@@ -108,13 +108,13 @@ impl StagedRollbackBackup {
 
 impl RenameCommitContext<'_> {
     fn rollback_metadata_std(&self, rollback_data_dir: Option<Uuid>) -> std::io::Result<()> {
-        rollback_metadata_std(self.destination_metadata, rollback_data_dir)
+        rollback_metadata_std(self.destination_metadata, rollback_data_dir, self.publication_root.path())
     }
 
     fn rollback_non_inline_std(&self, rollback_data_dir: Option<Uuid>) -> std::io::Result<()> {
         self.rollback_metadata_std(rollback_data_dir)?;
         if let Some((_, new_data_path)) = self.data_paths {
-            remove_dir_all_if_exists(new_data_path)?;
+            remove_new_data_dir_std(new_data_path, self.publication_root)?;
         }
         Ok(())
     }
@@ -124,7 +124,7 @@ impl RenameCommitContext<'_> {
         rollback_data_dir: Option<Uuid>,
         local_backup: Option<&StagedRollbackBackup>,
     ) -> std::io::Result<()> {
-        rollback_inline_metadata_std(self.destination_metadata, rollback_data_dir, local_backup)
+        rollback_inline_metadata_std(self.destination_metadata, rollback_data_dir, local_backup, self.publication_root.path())
     }
 
     async fn restore_published_data_source(&self) -> Result<()> {
@@ -137,6 +137,36 @@ impl RenameCommitContext<'_> {
         if fs::symlink_metadata(src_data_path).await.is_ok() {
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        let result = if dst_data_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+            super::macos_rollback::restore_data_dir_to_source(
+                dst_data_path,
+                src_data_path,
+                src_volume_dir,
+                publication_root,
+                mutation_lease,
+            )
+            .await
+        } else {
+            match os::rename_all_with_lease(dst_data_path, src_data_path, src_volume_dir, publication_root, mutation_lease).await
+            {
+                Ok(()) => Ok(()),
+                Err(DiskError::FileNotFound) => {
+                    let source_exists = fs::symlink_metadata(src_data_path).await.is_ok();
+                    let destination_missing = matches!(
+                        fs::symlink_metadata(dst_data_path).await,
+                        Err(err) if err.kind() == ErrorKind::NotFound
+                    );
+                    if source_exists && destination_missing {
+                        Ok(())
+                    } else {
+                        Err(DiskError::FileNotFound)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
         let result =
             match os::rename_all_with_lease(dst_data_path, src_data_path, src_volume_dir, publication_root, mutation_lease).await
             {
@@ -228,13 +258,33 @@ pub(super) fn create_local_inline_rollback_backup(
     Ok(backup_path)
 }
 
-fn rollback_metadata_std(destination_metadata: &Path, rollback_data_dir: Option<Uuid>) -> std::io::Result<()> {
+fn remove_new_data_dir_std(new_data_path: &Path, publication_root: &os::PublicationRoot) -> std::io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = publication_root;
+    #[cfg(target_os = "macos")]
+    if new_data_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+        return super::macos_rollback::remove_dir_all_if_exists(new_data_path, publication_root)
+            .map_err(|err| std::io::Error::from(super::macos_rollback::map_io_error(err)));
+    }
+    remove_dir_all_if_exists(new_data_path)
+}
+
+fn rollback_metadata_std(destination_metadata: &Path, rollback_data_dir: Option<Uuid>, base: &Path) -> std::io::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = base;
     if let Some(old_data_dir) = rollback_data_dir {
         let Some(dst_parent) = destination_metadata.parent() else {
             return Err(std::io::Error::new(ErrorKind::InvalidInput, "missing object metadata parent"));
         };
         let rollback_parent = dst_parent.join(old_data_dir.to_string());
         let backup_path = rollback_parent.join(STORAGE_FORMAT_FILE_BACKUP);
+        #[cfg(target_os = "macos")]
+        if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+            return super::dir_listing_cache::with_namespace_change([backup_path.as_path(), destination_metadata], || {
+                super::macos_rollback::restore(&rollback_parent, base)
+            })
+            .map_err(|err| std::io::Error::from(super::macos_rollback::map_io_error(err)));
+        }
         std::fs::rename(&backup_path, destination_metadata)?;
         let _ = remove_file_if_exists(&backup_path);
         let _ = std::fs::remove_dir(rollback_parent);
@@ -257,6 +307,7 @@ fn rollback_inline_metadata_std(
     destination_metadata: &Path,
     rollback_data_dir: Option<Uuid>,
     local_backup: Option<&StagedRollbackBackup>,
+    base: &Path,
 ) -> std::io::Result<()> {
     #[cfg(all(test, not(windows)))]
     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Rollback, destination_metadata);
@@ -266,13 +317,15 @@ fn rollback_inline_metadata_std(
         std::fs::rename(backup.path(), destination_metadata)?;
         Ok(())
     } else {
-        rollback_metadata_std(destination_metadata, rollback_data_dir)
+        rollback_metadata_std(destination_metadata, rollback_data_dir, base)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fsync_inline_commit_std(
     dst: &Path,
     dst_volume_dir: &Path,
+    publication_root: &os::PublicationRoot,
     destination_was_absent: bool,
     rollback_data_dir: Option<Uuid>,
     local_backup: Option<&StagedRollbackBackup>,
@@ -286,9 +339,9 @@ pub(super) fn fsync_inline_commit_std(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_DST_DIR_FSYNC,
                 fsync_started,
             );
-            rollback_inline_metadata_std(dst, rollback_data_dir, local_backup)?;
+            rollback_inline_metadata_std(dst, rollback_data_dir, local_backup, publication_root.path())?;
             if let Some(new_data_path) = new_data_dir {
-                remove_dir_all_if_exists(new_data_path)?;
+                remove_new_data_dir_std(new_data_path, publication_root)?;
             }
             return Err(err);
         }
@@ -313,9 +366,9 @@ pub(super) fn fsync_inline_commit_std(
                     rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_ANCESTOR_DIR_FSYNC,
                     fsync_started,
                 );
-                rollback_inline_metadata_std(dst, rollback_data_dir, local_backup)?;
+                rollback_inline_metadata_std(dst, rollback_data_dir, local_backup, publication_root.path())?;
                 if let Some(new_data_path) = new_data_dir {
-                    remove_dir_all_if_exists(new_data_path)?;
+                    remove_new_data_dir_std(new_data_path, publication_root)?;
                 }
                 return Err(err);
             }
@@ -900,13 +953,27 @@ impl LocalDisk {
             && let Some((_, dst_data_path)) = &has_data_dir_path
         {
             let path = dst_data_path.clone();
-            os::run_blocking_namespace_operation(mutation_lease.clone(), move || match super::orphan_data_dir_parts(&path) {
-                Ok(_) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => Ok(()),
-                Err(err) => Err(err),
+            #[cfg(target_os = "macos")]
+            let pub_root = self.publication_root.clone();
+            os::run_blocking_namespace_operation(mutation_lease.clone(), move || {
+                #[cfg(target_os = "macos")]
+                if path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                    return super::macos_rollback::validate_plain_orphan_or_missing_data_dir_std(&path, &pub_root);
+                }
+                match super::orphan_data_dir_parts(&path) {
+                    Ok(_) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.try_exists()? => Ok(()),
+                    Err(err) => Err(err),
+                }
             })
             .await
-            .map_err(to_file_error)?;
+            .map_err(|err| {
+                #[cfg(target_os = "macos")]
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return DiskError::InvalidPath;
+                }
+                DiskError::from(to_file_error(err))
+            })?;
         }
         // Healing a transitioned object stages no data dir, so nothing has created its tmp source parent.
         let remote_metadata_source = no_inline
@@ -995,6 +1062,11 @@ impl LocalDisk {
             #[cfg(test)]
             let root_owned = self.root.clone();
 
+            let inline_sync = self
+                .inline_sync
+                .as_ref()
+                .filter(|_| flat_inline_tmp && !no_inline && sync_metadata_files && sync_commit_directories)
+                .cloned();
             let fused_attempt = move |is_cancelled: &dyn Fn() -> bool| -> std::io::Result<FusedCommitAttempt> {
                 if let Some((source_directory, _)) = has_data_dir_path_owned.as_ref()
                     && let Err(err) = Self::reject_imported_multipart_anchor_std(source_directory)
@@ -1119,6 +1191,11 @@ impl LocalDisk {
                 }
                 .map_err(std::io::Error::other)?;
                 let destination_was_absent = old_destination_file.is_none();
+                // Register before preparing the file so a lone write never
+                // waits for potential future arrivals. Early returns drop both tickets.
+                let sync = inline_sync.as_ref().filter(|_| destination_was_absent);
+                let file_sync = sync.map(|stages| stages.file.enter());
+                let directory_sync = sync.map(|stages| stages.directory.enter());
                 let skip_parent = if destination_was_absent {
                     dst_volume_dir_owned.as_path()
                 } else {
@@ -1164,6 +1241,9 @@ impl LocalDisk {
                     staged_rollback_path = Some(StagedRollbackBackup(backup_path));
                 }
 
+                if let Some(pending) = file_sync {
+                    pending.arrive();
+                }
                 if no_inline {
                     let presynced_data_dir = sync_data_shards
                         && !probe_active
@@ -1353,16 +1433,25 @@ impl LocalDisk {
 
                 if should_fail_after_metadata_commit(&dst_path_str) {
                     if no_inline {
-                        rollback_inline_metadata_std(&dst_file_path_owned, rollback_data_dir, staged_rollback_path.as_ref())?;
+                        rollback_inline_metadata_std(
+                            &dst_file_path_owned,
+                            rollback_data_dir,
+                            staged_rollback_path.as_ref(),
+                            publication_root_owned.path(),
+                        )?;
                         if let Some((_, new_data_path)) = has_data_dir_path_owned.as_ref() {
                             remove_dir_all_if_exists(new_data_path)?;
                         }
                         return Ok(FusedCommitAttempt::CommitErr(DiskError::Unexpected));
                     }
-                    let err =
-                        rollback_inline_metadata_std(&dst_file_path_owned, rollback_data_dir, staged_rollback_path.as_ref())
-                            .err()
-                            .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
+                    let err = rollback_inline_metadata_std(
+                        &dst_file_path_owned,
+                        rollback_data_dir,
+                        staged_rollback_path.as_ref(),
+                        publication_root_owned.path(),
+                    )
+                    .err()
+                    .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
                     return Ok(FusedCommitAttempt::CommitErr(DiskError::from(err)));
                 }
 
@@ -1370,6 +1459,9 @@ impl LocalDisk {
                     return Ok(FusedCommitAttempt::CommitErr(DiskError::Unexpected));
                 }
 
+                if let Some(pending) = directory_sync {
+                    pending.arrive();
+                }
                 if durability.syncs_metadata_commit_directory(rollback_data_dir.is_some()) {
                     if staged_rollback_path.is_none()
                         && rollback_data_dir.is_none()
@@ -1387,8 +1479,12 @@ impl LocalDisk {
                                 write_local_inline_rollback_backup_from_bytes(&src_file_path_owned, &old_file.bytes, true)
                                     .and_then(|backup_path| {
                                         let backup = StagedRollbackBackup(backup_path);
-                                        let res =
-                                            rollback_inline_metadata_std(&dst_file_path_owned, rollback_data_dir, Some(&backup));
+                                        let res = rollback_inline_metadata_std(
+                                            &dst_file_path_owned,
+                                            rollback_data_dir,
+                                            Some(&backup),
+                                            publication_root_owned.path(),
+                                        );
                                         let _ = remove_file_if_exists(backup.path());
                                         res
                                     })
@@ -1404,6 +1500,7 @@ impl LocalDisk {
                     } else if let Err(err) = fsync_inline_commit_std(
                         &dst_file_path_owned,
                         &dst_volume_dir_owned,
+                        &publication_root_owned,
                         destination_was_absent,
                         rollback_data_dir,
                         staged_rollback_path.as_ref(),
@@ -2126,49 +2223,90 @@ impl LocalDisk {
             let recovery_backup = rollback_data_dir.zip(has_dst_buf.as_ref());
             if let Some((old_data_dir, dst_buf)) = recovery_backup {
                 let backup_parent = dst_file_parent.join(old_data_dir.to_string());
-                #[cfg(not(windows))]
-                if let Err(err) = os::make_dir_all(&backup_parent, skip_parent).await {
-                    commit.restore_published_data_source().await?;
-                    return Err(err);
-                }
-                let backup_path_guard = match commit
-                    .directory_guard
-                    .create_destination_directory_for_path_access(&backup_parent)
-                {
-                    Ok(guard) => guard,
-                    Err(err) => {
-                        commit.restore_published_data_source().await?;
-                        return Err(DiskError::from(to_file_error(err)));
-                    }
-                };
                 let backup_path = backup_parent.join(STORAGE_FORMAT_FILE_BACKUP);
-                if let Err(err) = check_path_length(backup_path.to_string_lossy().as_ref()) {
-                    #[cfg(windows)]
-                    drop(backup_path_guard);
-                    commit.restore_published_data_source().await?;
-                    return Err(err);
-                }
                 let backup_bytes = dst_buf.clone();
-                // Keep the volume, commit-tree, and exact destination-path
-                // guards in this task until the backup write and durability
-                // sync finish. A detached spawn_blocking writer could survive
-                // cancellation and later truncate a newer transaction's
-                // deterministic rollback backup.
                 let lease = commit.mutation_lease.clone();
                 let sync = backup_sync != SyncMode::None;
-                let write_result = os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
-                    #[cfg(test)]
-                    run_owned_file_before_open(&backup_path);
-                    backup_path_guard.write_file_for_path_access(
+                let sync_parent = backup_sync == SyncMode::FileAndDir;
+                #[cfg(target_os = "macos")]
+                let write_result = if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    super::macos_rollback::write_backup(
+                        &backup_parent,
                         &backup_path,
-                        backup_bytes.as_ref(),
+                        backup_bytes,
                         sync,
-                        backup_sync == SyncMode::FileAndDir,
+                        sync_parent,
+                        commit.publication_root,
+                        lease,
+                        sync_parent.then(|| self.file_sync_permits.clone()),
                     )
-                })
-                .await
-                .map_err(to_file_error)
-                .map_err(DiskError::from);
+                    .await
+                    .map_err(super::macos_rollback::map_io_error)
+                } else {
+                    if let Err(err) = os::make_dir_all(&backup_parent, skip_parent).await {
+                        commit.restore_published_data_source().await?;
+                        return Err(err);
+                    }
+                    let backup_path_guard = match commit
+                        .directory_guard
+                        .create_destination_directory_for_path_access(&backup_parent)
+                    {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            commit.restore_published_data_source().await?;
+                            return Err(DiskError::from(to_file_error(err)));
+                        }
+                    };
+                    if let Err(err) = check_path_length(backup_path.to_string_lossy().as_ref()) {
+                        commit.restore_published_data_source().await?;
+                        return Err(err);
+                    }
+                    os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                        #[cfg(test)]
+                        run_owned_file_before_open(&backup_path);
+                        backup_path_guard.write_file_for_path_access(&backup_path, backup_bytes.as_ref(), sync, sync_parent)
+                    })
+                    .await
+                    .map_err(to_file_error)
+                    .map_err(DiskError::from)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let write_result = {
+                    #[cfg(not(windows))]
+                    if let Err(err) = os::make_dir_all(&backup_parent, skip_parent).await {
+                        commit.restore_published_data_source().await?;
+                        return Err(err);
+                    }
+                    let backup_path_guard = match commit
+                        .directory_guard
+                        .create_destination_directory_for_path_access(&backup_parent)
+                    {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            commit.restore_published_data_source().await?;
+                            return Err(DiskError::from(to_file_error(err)));
+                        }
+                    };
+                    if let Err(err) = check_path_length(backup_path.to_string_lossy().as_ref()) {
+                        #[cfg(windows)]
+                        drop(backup_path_guard);
+                        commit.restore_published_data_source().await?;
+                        return Err(err);
+                    }
+                    // Keep the volume, commit-tree, and exact destination-path
+                    // guards in this task until the backup write and durability
+                    // sync finish. A detached spawn_blocking writer could survive
+                    // cancellation and later truncate a newer transaction's
+                    // deterministic rollback backup.
+                    os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                        #[cfg(test)]
+                        run_owned_file_before_open(&backup_path);
+                        backup_path_guard.write_file_for_path_access(&backup_path, backup_bytes.as_ref(), sync, sync_parent)
+                    })
+                    .await
+                    .map_err(to_file_error)
+                    .map_err(DiskError::from)
+                };
                 if let Err(err) = write_result {
                     info!(
                         target: "rustfs_ecstore::disk::local",
@@ -2221,9 +2359,26 @@ impl LocalDisk {
                     {
                         let backup_parent = dst_file_parent.join(old_data_dir.to_string());
                         let backup_path = backup_parent.join(STORAGE_FORMAT_FILE_BACKUP);
-                        let _ = remove_file_if_exists(&backup_path);
-                        if has_old_data_dir.is_none() {
-                            let _ = std::fs::remove_dir(&backup_parent);
+                        #[cfg(target_os = "macos")]
+                        if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                            let _ = super::macos_rollback::discard_backup(
+                                &backup_parent,
+                                has_old_data_dir.is_none(),
+                                false,
+                                commit.publication_root,
+                            );
+                        } else {
+                            let _ = remove_file_if_exists(&backup_path);
+                            if has_old_data_dir.is_none() {
+                                let _ = std::fs::remove_dir(&backup_parent);
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = remove_file_if_exists(&backup_path);
+                            if has_old_data_dir.is_none() {
+                                let _ = std::fs::remove_dir(&backup_parent);
+                            }
                         }
                     }
                 }
@@ -2614,9 +2769,14 @@ impl LocalDisk {
                     }
 
                     if should_fail_after_metadata_commit(&dst_object) {
-                        let err = rollback_inline_metadata_std(&dst, None, staged_rollback_path.as_ref())
-                            .err()
-                            .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
+                        let err = rollback_inline_metadata_std(
+                            &dst,
+                            None,
+                            staged_rollback_path.as_ref(),
+                            publication_root_for_commit.path(),
+                        )
+                        .err()
+                        .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
                         return Ok(InlinePreparationOutcome::CommitErr(DiskError::from(err)));
                     }
 
@@ -2624,6 +2784,7 @@ impl LocalDisk {
                         && let Err(err) = fsync_inline_commit_std(
                             &dst,
                             &dst_volume_dir_for_commit,
+                            &publication_root_for_commit,
                             destination_was_absent,
                             rollback_data_dir,
                             staged_rollback_path.as_ref(),
@@ -2791,6 +2952,8 @@ impl LocalDisk {
             #[cfg(not(unix))]
             let _ = owned_backup;
 
+            #[cfg(target_os = "macos")]
+            let mut published_long_rollback_dir: Option<PathBuf> = None;
             if let (Some(rollback_data_dir), Some(staged_backup)) =
                 (rollback_data_dir, local_rollback_path.as_ref().map(StagedRollbackBackup::path))
             {
@@ -2817,30 +2980,65 @@ impl LocalDisk {
                     let _ = remove_file_if_exists(staged_backup);
                     return Err(err);
                 }
+                #[cfg(target_os = "macos")]
+                if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    published_long_rollback_dir = backup_path.parent().map(Path::to_path_buf);
+                }
                 #[cfg(test)]
                 run_rename_data_after_first_publication(&self.root, dst_volume, dst_path);
                 if sync_commit_directories || sync_recovery_protocol {
                     let _admission = os::StageTimer::new(native_timing, "pool_meta_native_file_sync_readmission");
-                    file_sync_admission = Some(
-                        os::acquire_file_sync_admission(self.file_sync_permits.clone())
-                            .await
-                            .map_err(to_file_error)
-                            .map_err(DiskError::from)?,
-                    );
+                    file_sync_admission = match os::acquire_file_sync_admission(self.file_sync_permits.clone()).await {
+                        Ok(admission) => Some(admission),
+                        Err(err) => {
+                            #[cfg(target_os = "macos")]
+                            if let Some(backup_parent) = published_long_rollback_dir.as_deref() {
+                                let _ = super::macos_rollback::discard_backup(
+                                    backup_parent,
+                                    cleanup_data_dir.is_none(),
+                                    false,
+                                    commit.publication_root,
+                                );
+                            }
+                            return Err(DiskError::from(to_file_error(err)));
+                        }
+                    };
                 }
                 if let Some(admission) = file_sync_admission.as_ref()
                     && let Some(backup_parent) = backup_path.parent()
                 {
                     let _backup_dir = os::StageTimer::new(native_timing, "pool_meta_native_backup_dir_sync");
                     let fsync_started = rustfs_io_metrics::put_stage_timer();
-                    if let Err(err) =
+                    #[cfg(target_os = "macos")]
+                    let backup_dir_sync = super::macos_rollback::sync_backup_dir(
+                        backup_parent,
+                        commit.publication_root,
+                        commit.mutation_lease.clone(),
+                        admission,
+                    )
+                    .await;
+                    #[cfg(not(target_os = "macos"))]
+                    let backup_dir_sync =
                         os::fsync_dir_with_namespace_file_sync_limit(backup_parent, commit.mutation_lease.clone(), admission)
-                            .await
-                    {
+                            .await;
+                    if let Err(err) = backup_dir_sync {
                         rustfs_io_metrics::record_put_object_stage_duration_from(
                             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_BACKUP_DIR_FSYNC,
                             fsync_started,
                         );
+                        #[cfg(target_os = "macos")]
+                        {
+                            if let Some(backup_parent) = published_long_rollback_dir.as_deref() {
+                                let _ = super::macos_rollback::discard_backup(
+                                    backup_parent,
+                                    cleanup_data_dir.is_none(),
+                                    false,
+                                    commit.publication_root,
+                                );
+                            }
+                            return Err(super::macos_rollback::map_io_error(err));
+                        }
+                        #[cfg(not(target_os = "macos"))]
                         return Err(DiskError::from(to_file_error(err)));
                     }
                     rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -2874,6 +3072,15 @@ impl LocalDisk {
                 }
                 if let Some(backup_path) = local_rollback_path.as_ref().map(StagedRollbackBackup::path) {
                     let _ = remove_file_if_exists(backup_path);
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(backup_parent) = published_long_rollback_dir.as_deref() {
+                    let _ = super::macos_rollback::discard_backup(
+                        backup_parent,
+                        cleanup_data_dir.is_none(),
+                        false,
+                        commit.publication_root,
+                    );
                 }
                 for part_path in &invalidate_part_paths {
                     self.io_backend.invalidate_cached_fd(dst_volume, part_path).await;
@@ -3325,6 +3532,797 @@ mod native_multipart_rollback_tests {
             assert!(!backup_path.exists(), "owned undo must clean synthetic xl.meta.bkp");
             assert!(!synthetic_dir_path.exists(), "owned undo must prune empty synthetic rollback dir");
             assert!(!object_dir.join(v2_data_dir.to_string()).exists(), "owned undo must reclaim V2 data dir");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_multipart_long_macos_overwrite_rollback_and_undo_reclaim() {
+        use rustix::fs::{AtFlags, Mode, OFlags, open, openat, statat, unlinkat};
+        use std::io::Write as _;
+
+        let bucket = "bucket";
+        let make_long_key = |temp_root: &Path, prefix: &str, target_backup_bytes: usize| -> String {
+            let base = temp_root.canonicalize().expect("canonical tempdir").join("0").join(bucket);
+            let template = base.join(Uuid::nil().to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+            let segment = format!("{}/", "é".repeat(48));
+            let key_size = target_backup_bytes - template.as_os_str().len() - 1;
+            let mut key = format!("{prefix}/");
+            let remaining = key_size - key.len();
+            key.push_str(&segment.repeat((remaining - 1) / segment.len()));
+            key.push_str(&"k".repeat(key_size - key.len()));
+            assert_eq!(
+                base.join(&key)
+                    .join(Uuid::nil().to_string())
+                    .join(STORAGE_FORMAT_FILE_BACKUP)
+                    .as_os_str()
+                    .len(),
+                target_backup_bytes
+            );
+            key
+        };
+
+        // Case 1: Inline V1 -> native multipart overwrite at >PATH_MAX backup & final_data_dir.
+        // 1a: Post-commit failure invokes restore_target_after_error -> restore_exact_target_with_lease.
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let key = make_long_key(root.path(), "mp-postfail", libc::PATH_MAX as usize + 24);
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, &key).await;
+            let v1_stage = format!("v1-inline-{}", Uuid::new_v4());
+            let mut v1 = super::super::test::test_file_info(&key, Uuid::nil(), None, Some(Bytes::from_static(b"v1-inline")));
+            v1.volume = bucket.to_owned();
+            v1.erasure.data_blocks = 2;
+            v1.erasure.parity_blocks = 2;
+            v1.erasure.distribution = vec![1, 2, 3, 4];
+            v1.erasure.index = 1;
+            disk.rename_data(RUSTFS_META_TMP_BUCKET, &v1_stage, v1, bucket, &key)
+                .await
+                .expect("commit inline V1");
+
+            let object_dir = disk.root.join(bucket).join(&key);
+            let v1_xl_meta = std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("read inline V1 xl.meta");
+            let v1_fm = FileMeta::load(&v1_xl_meta).expect("parse inline V1 xl.meta");
+            let expected_synthetic_dir = inline_metadata_rollback_dir(Uuid::nil(), &v1_fm);
+            assert!(
+                object_dir
+                    .join(expected_synthetic_dir.to_string())
+                    .join(STORAGE_FORMAT_FILE_BACKUP)
+                    .as_os_str()
+                    .len()
+                    > libc::PATH_MAX as usize
+            );
+            assert!(object_dir.join(v2_data_dir.to_string()).as_os_str().len() > libc::PATH_MAX as usize);
+
+            crate::disk::local::set_rename_data_fail_after_metadata_commit(&key);
+            disk.rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, &key)
+                .await
+                .expect_err("injected post-commit failure");
+            assert_eq!(
+                std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("restored inline V1 xl.meta"),
+                v1_xl_meta
+            );
+            let names = std::fs::read_dir(&object_dir)
+                .expect("list object dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert!(
+                !names.contains(&expected_synthetic_dir.to_string()),
+                "post-commit rollback must not leak synthetic rollback dir or xl.meta.bkp: {names:?}"
+            );
+        }
+
+        // 1b: Successful commit followed by UndoAndClaim (with barrier retry + clean reclaim).
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let key = make_long_key(root.path(), "mp-inline-undo", libc::PATH_MAX as usize + 24);
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, &key).await;
+            let v1_stage = format!("v1-inline-{}", Uuid::new_v4());
+            let mut v1 = super::super::test::test_file_info(&key, Uuid::nil(), None, Some(Bytes::from_static(b"v1-inline")));
+            v1.volume = bucket.to_owned();
+            v1.erasure.data_blocks = 2;
+            v1.erasure.parity_blocks = 2;
+            v1.erasure.distribution = vec![1, 2, 3, 4];
+            v1.erasure.index = 1;
+            disk.rename_data(RUSTFS_META_TMP_BUCKET, &v1_stage, v1, bucket, &key)
+                .await
+                .expect("commit inline V1");
+
+            let object_dir = disk.root.join(bucket).join(&key);
+            let v1_xl_meta = std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("read inline V1 xl.meta");
+            let v1_fm = FileMeta::load(&v1_xl_meta).expect("parse inline V1 xl.meta");
+            let expected_synthetic_dir = inline_metadata_rollback_dir(Uuid::nil(), &v1_fm);
+
+            let resp = disk
+                .rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, &key)
+                .await
+                .expect("native multipart overwrite of >PATH_MAX inline V1 commits");
+            assert_eq!(resp.rollback_data_dir, Some(expected_synthetic_dir));
+            assert_eq!(
+                disk.read_all(bucket, &format!("{key}/{expected_synthetic_dir}/{STORAGE_FORMAT_FILE_BACKUP}"))
+                    .await
+                    .expect("read >PATH_MAX xl.meta.bkp")
+                    .as_ref(),
+                v1_xl_meta.as_slice()
+            );
+            let pre_undo_page = disk
+                .discover_delete_transactions(bucket, Some(&key), None, 16)
+                .await
+                .expect("discovery handles >PATH_MAX rollback dir before UndoAndClaim");
+            assert_eq!(
+                pre_undo_page.transactions,
+                vec![crate::disk::DeleteTransactionId {
+                    object: key.clone(),
+                    transaction: expected_synthetic_dir,
+                }]
+            );
+
+            let pub_res = *resp.multipart_source.expect("multipart publication result");
+            let capability_wire = rmp_serde::to_vec_named(&pub_res.undo_capability).expect("serialize capability");
+            let round = MultipartRecoveryRound {
+                lineage: pub_res.publication.lineage.clone(),
+                from_generation: pub_res.publication.source_generation,
+                old_attempt: pub_res.publication.attempt,
+                generation: SourceGeneration {
+                    epoch: pub_res.publication.source_generation.epoch + 1,
+                    nonce: Uuid::new_v4(),
+                },
+                round: Uuid::new_v4(),
+            };
+
+            // Inject a directory fsync failure on the >PATH_MAX V2 data dir during payload barrier:
+            // xl.meta + synthetic rollback dir must already be restored/cleaned, RETIREMENT_ANCHOR
+            // must survive for retry, and replaying UndoAndClaim must finish reclaiming V2.
+            let v2_dir = object_dir.join(v2_data_dir.to_string());
+            os::fsync_dir_recorder::set_failure(&v2_dir, std::io::ErrorKind::Other);
+            disk.recover_multipart_source(MultipartSourceRequest {
+                protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                path: upload_path.clone(),
+                operation: MultipartSourceOperation::UndoAndClaim {
+                    expected: Box::new(pub_res.proof.snapshot.clone()),
+                    publication: pub_res.publication.clone(),
+                    capability: pub_res.undo_capability,
+                    round: round.clone(),
+                },
+            })
+            .await
+            .expect_err("payload barrier fsync failure must abort first UndoAndClaim");
+            assert!(os::fsync_dir_recorder::take_failure(&v2_dir).is_none());
+            assert_eq!(
+                std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("restored inline V1 xl.meta"),
+                v1_xl_meta
+            );
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                assert!(
+                    statat(&obj_fd, expected_synthetic_dir.to_string(), AtFlags::SYMLINK_NOFOLLOW).is_err(),
+                    "synthetic rollback dir must already be removed"
+                );
+                let v2_fd = openat(
+                    &obj_fd,
+                    v2_data_dir.to_string(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open >PATH_MAX V2 dir after barrier failure");
+                assert!(statat(&v2_fd, "part.1", AtFlags::SYMLINK_NOFOLLOW).is_err());
+                assert!(
+                    statat(&v2_fd, super::super::multipart_source_state::RETIREMENT_ANCHOR, AtFlags::SYMLINK_NOFOLLOW,).is_ok(),
+                    "retirement anchor must survive payload barrier failure for retry"
+                );
+            }
+
+            let capability = rmp_serde::from_slice(&capability_wire).expect("deserialize capability for replay");
+            let undo_resp = disk
+                .recover_multipart_source(MultipartSourceRequest {
+                    protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                    path: upload_path,
+                    operation: MultipartSourceOperation::UndoAndClaim {
+                        expected: Box::new(pub_res.proof.snapshot),
+                        publication: pub_res.publication,
+                        capability,
+                        round,
+                    },
+                })
+                .await
+                .expect("replayed UndoAndClaim reclaims >PATH_MAX V2 dir");
+            assert!(matches!(undo_resp, MultipartSourceResponse::Claimed(_)));
+            let entries = std::fs::read_dir(&object_dir)
+                .expect("list object dir after UndoAndClaim")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                entries,
+                vec![STORAGE_FORMAT_FILE.to_owned()],
+                "UndoAndClaim must leave zero leaked xl.meta.bkp, synthetic rollback dir, or V2 data dir"
+            );
+            assert!(
+                !disk
+                    .has_delete_transaction_evidence(bucket, &key)
+                    .await
+                    .expect("no delete evidence remains after UndoAndClaim")
+            );
+        }
+
+        // Case 2: Non-inline V1 at MACOS_PATH_LIMIT (part.1 == 1016, xl.meta.bkp == 1021 > 1016,
+        // V2/.mpu-source-retirement == 1032 > PATH_MAX): UndoAndClaim must clean xl.meta.bkp,
+        // preserve V1 part.1, and reclaim V2 data dir.
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let key = make_long_key(root.path(), "mp-noninline-undo", os::MACOS_PATH_LIMIT + 5);
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, &key).await;
+            let v1_data_dir = Uuid::new_v4();
+            let v1_stage = format!("v1-noninline-{}", Uuid::new_v4());
+            let v1_stage_data = disk
+                .root
+                .join(RUSTFS_META_TMP_BUCKET)
+                .join(&v1_stage)
+                .join(v1_data_dir.to_string());
+            std::fs::create_dir_all(&v1_stage_data).expect("stage v1 data dir");
+            std::fs::write(v1_stage_data.join("part.1"), b"v1-shard").expect("write v1 part");
+
+            let mut v1 = super::super::test::test_file_info(&key, Uuid::nil(), Some(v1_data_dir), None);
+            v1.volume = bucket.to_owned();
+            v1.size = 8;
+            v1.parts[0].size = 8;
+            v1.parts[0].actual_size = 8;
+            v1.erasure.data_blocks = 2;
+            v1.erasure.parity_blocks = 2;
+            v1.erasure.distribution = vec![1, 2, 3, 4];
+            v1.erasure.index = 1;
+            disk.rename_data(RUSTFS_META_TMP_BUCKET, &v1_stage, v1, bucket, &key)
+                .await
+                .expect("commit non-inline V1");
+
+            let object_dir = disk.root.join(bucket).join(&key);
+            assert_eq!(
+                object_dir.join(v1_data_dir.to_string()).join("part.1").as_os_str().len(),
+                os::MACOS_PATH_LIMIT
+            );
+            assert!(
+                object_dir
+                    .join(v2_data_dir.to_string())
+                    .join(super::super::multipart_source_state::RETIREMENT_ANCHOR)
+                    .as_os_str()
+                    .len()
+                    > libc::PATH_MAX as usize
+            );
+            let v1_xl_meta = std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("read V1 xl.meta");
+
+            let resp = disk
+                .rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, &key)
+                .await
+                .expect("native multipart overwrite of non-inline V1 commits");
+            assert_eq!(resp.rollback_data_dir, Some(v1_data_dir));
+
+            let pub_res = *resp.multipart_source.expect("multipart publication result");
+            let round = MultipartRecoveryRound {
+                lineage: pub_res.publication.lineage.clone(),
+                from_generation: pub_res.publication.source_generation,
+                old_attempt: pub_res.publication.attempt,
+                generation: SourceGeneration {
+                    epoch: pub_res.publication.source_generation.epoch + 1,
+                    nonce: Uuid::new_v4(),
+                },
+                round: Uuid::new_v4(),
+            };
+            let undo_resp = disk
+                .recover_multipart_source(MultipartSourceRequest {
+                    protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                    path: upload_path,
+                    operation: MultipartSourceOperation::UndoAndClaim {
+                        expected: Box::new(pub_res.proof.snapshot),
+                        publication: pub_res.publication,
+                        capability: pub_res.undo_capability,
+                        round,
+                    },
+                })
+                .await
+                .expect("owned undo succeeds for non-inline V1 at MACOS_PATH_LIMIT");
+            assert!(matches!(undo_resp, MultipartSourceResponse::Claimed(_)));
+            assert_eq!(
+                std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("restored V1 xl.meta"),
+                v1_xl_meta
+            );
+            assert!(
+                !object_dir
+                    .join(v1_data_dir.to_string())
+                    .join(STORAGE_FORMAT_FILE_BACKUP)
+                    .exists(),
+                "owned undo must remove >MACOS_PATH_LIMIT xl.meta.bkp"
+            );
+            assert_eq!(
+                std::fs::read(object_dir.join(v1_data_dir.to_string()).join("part.1")).expect("preserved V1 shard"),
+                b"v1-shard"
+            );
+            assert!(
+                !object_dir.join(v2_data_dir.to_string()).exists(),
+                "owned undo must reclaim V2 data dir with >PATH_MAX retirement anchor"
+            );
+        }
+
+        // Case 3: Protected unknown entry inside >PATH_MAX V2 data dir must fail closed
+        // without deleting payload or anchor until removed.
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let key = make_long_key(root.path(), "mp-protected", libc::PATH_MAX as usize + 24);
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, &key).await;
+            let resp = disk
+                .rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, &key)
+                .await
+                .expect("initial >PATH_MAX native multipart commit");
+            let object_dir = disk.root.join(bucket).join(&key);
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                let v2_fd = openat(
+                    &obj_fd,
+                    v2_data_dir.to_string(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open >PATH_MAX V2 dir");
+                let mut f = std::fs::File::from(
+                    openat(
+                        &v2_fd,
+                        "unknown",
+                        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::from_raw_mode(0o600),
+                    )
+                    .expect("create protected entry"),
+                );
+                f.write_all(b"protected").expect("write protected entry");
+            }
+            let pub_res = *resp.multipart_source.expect("multipart publication result");
+            let capability_wire = rmp_serde::to_vec_named(&pub_res.undo_capability).expect("serialize capability");
+            let round = MultipartRecoveryRound {
+                lineage: pub_res.publication.lineage.clone(),
+                from_generation: pub_res.publication.source_generation,
+                old_attempt: pub_res.publication.attempt,
+                generation: SourceGeneration {
+                    epoch: pub_res.publication.source_generation.epoch + 1,
+                    nonce: Uuid::new_v4(),
+                },
+                round: Uuid::new_v4(),
+            };
+            let undo_resp = disk
+                .recover_multipart_source(MultipartSourceRequest {
+                    protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                    path: upload_path.clone(),
+                    operation: MultipartSourceOperation::UndoAndClaim {
+                        expected: Box::new(pub_res.proof.snapshot.clone()),
+                        publication: pub_res.publication.clone(),
+                        capability: pub_res.undo_capability,
+                        round: round.clone(),
+                    },
+                })
+                .await
+                .expect("UndoAndClaim succeeds while preserving protected >PATH_MAX V2 dir");
+            assert!(matches!(undo_resp, MultipartSourceResponse::Claimed(_)));
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                let v2_fd = openat(
+                    &obj_fd,
+                    v2_data_dir.to_string(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("protected >PATH_MAX V2 dir must remain intact");
+                assert!(statat(&v2_fd, "part.1", AtFlags::SYMLINK_NOFOLLOW).is_ok());
+                assert!(statat(&v2_fd, "unknown", AtFlags::SYMLINK_NOFOLLOW).is_ok());
+                assert!(
+                    statat(&v2_fd, super::super::multipart_source_state::RETIREMENT_ANCHOR, AtFlags::SYMLINK_NOFOLLOW,).is_ok()
+                );
+                unlinkat(&v2_fd, "unknown", AtFlags::empty()).expect("remove protected entry");
+            }
+            let capability = rmp_serde::from_slice(&capability_wire).expect("deserialize capability");
+            disk.recover_multipart_source(MultipartSourceRequest {
+                protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                path: upload_path,
+                operation: MultipartSourceOperation::UndoAndClaim {
+                    expected: Box::new(pub_res.proof.snapshot),
+                    publication: pub_res.publication,
+                    capability,
+                    round,
+                },
+            })
+            .await
+            .expect("replay after removing protected entry cleanly reclaims >PATH_MAX V2 dir");
+            let entries = std::fs::read_dir(&object_dir)
+                .expect("list object dir after protected cleanup")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert!(entries.is_empty(), "object dir must be empty after V2 reclaim: {entries:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn long_rollback_native_multipart_post_overwrite_retirement_and_orphan_reclaim() {
+        use crate::disk::DeleteOptions;
+        use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, statat, symlinkat, unlinkat};
+        use std::io::Write as _;
+
+        let bucket = "bucket";
+        let make_long_key = |temp_root: &Path, prefix: &str, target_backup_bytes: usize| -> String {
+            let base = temp_root.canonicalize().expect("canonical tempdir").join("0").join(bucket);
+            let template = base.join(Uuid::nil().to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+            let segment = format!("{}/", "é".repeat(48));
+            let key_size = target_backup_bytes - template.as_os_str().len() - 1;
+            let mut key = format!("{prefix}/");
+            let remaining = key_size - key.len();
+            key.push_str(&segment.repeat((remaining - 1) / segment.len()));
+            key.push_str(&"k".repeat(key_size - key.len()));
+            key
+        };
+
+        // Case 1: Valid readable MACOS_PATH_LIMIT native multipart V2 (part.1 == 1016 B,
+        // .mpu-source-retirement == 1032 B > PATH_MAX, integrity sidecar == 1063 B > PATH_MAX,
+        // OLD_DATA_CLEANUP_RECEIPT_FILE == 1047 B > PATH_MAX) overwritten by V3, then retired
+        // via delete_data_dir_with_namespace_owner -> reclaim_data_dir_unleased -> remove_user_data_dir.
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let key = make_long_key(root.path(), "mp-retire", os::MACOS_PATH_LIMIT + 5);
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, &key).await;
+            disk.rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, &key)
+                .await
+                .expect("commit native multipart V2 at MACOS_PATH_LIMIT");
+
+            let object_dir = disk.root.join(bucket).join(&key);
+            let v2_name = v2_data_dir.to_string();
+            let v2_dir = object_dir.join(&v2_name);
+            let integrity_name = format!("part.1.integrity.{}", Uuid::new_v4());
+            let receipt_name = crate::disk::cleanup_runtime::OLD_DATA_CLEANUP_RECEIPT_FILE;
+            assert_eq!(v2_dir.join("part.1").as_os_str().len(), os::MACOS_PATH_LIMIT);
+            assert!(
+                v2_dir
+                    .join(super::super::multipart_source_state::RETIREMENT_ANCHOR)
+                    .as_os_str()
+                    .len()
+                    > libc::PATH_MAX as usize
+            );
+            assert!(v2_dir.join(&integrity_name).as_os_str().len() > libc::PATH_MAX as usize);
+            assert!(v2_dir.join(receipt_name).as_os_str().len() > libc::PATH_MAX as usize);
+
+            // Add >PATH_MAX integrity sidecar and old-data cleanup receipt into V2 data dir.
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                let v2_fd = openat(
+                    &obj_fd,
+                    v2_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open V2 data dir");
+                for (name, bytes) in [(integrity_name.as_str(), &b"idx"[..]), (receipt_name, &b"{}"[..])] {
+                    let mut f = std::fs::File::from(
+                        openat(
+                            &v2_fd,
+                            name,
+                            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::from_raw_mode(0o600),
+                        )
+                        .expect("create >PATH_MAX child in V2 dir"),
+                    );
+                    f.write_all(bytes).expect("write child");
+                }
+            }
+
+            // Overwrite V2 with V3 (inline) so V2 is now retired.
+            let v3_stage = format!("v3-inline-{}", Uuid::new_v4());
+            let mut v3 = super::super::test::test_file_info(&key, Uuid::nil(), None, Some(Bytes::from_static(b"v3-inline")));
+            v3.volume = bucket.to_owned();
+            v3.erasure.data_blocks = 2;
+            v3.erasure.parity_blocks = 2;
+            v3.erasure.distribution = vec![1, 2, 3, 4];
+            v3.erasure.index = 1;
+            let v3_commit = disk
+                .rename_data(RUSTFS_META_TMP_BUCKET, &v3_stage, v3, bucket, &key)
+                .await
+                .expect("overwrite V2 with V3");
+            assert_eq!(v3_commit.old_data_dir, Some(v2_data_dir));
+            let v3_meta = std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("read V3 xl.meta");
+
+            let rel_v2 = format!("{key}/{v2_data_dir}");
+            // Cleanup receipt is not part of a plain orphan dir.
+            assert!(
+                !disk
+                    .is_plain_orphan_data_dir(bucket, &rel_v2)
+                    .await
+                    .expect("is_plain_orphan_data_dir with >PATH_MAX receipt")
+            );
+            // Post-overwrite retirement via delete_data_dir_with_namespace_owner must succeed
+            // without ENAMETOOLONG and leave zero leaked payloads or dirs.
+            let status = disk
+                .delete_data_dir_with_namespace_owner(
+                    bucket,
+                    &rel_v2,
+                    DeleteOptions {
+                        recursive: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("retire >PATH_MAX native multipart V2 data dir");
+            assert_eq!(status, super::super::DataDirDeleteStatus::Deleted);
+            assert!(!v2_dir.exists(), "retired V2 data dir must be completely removed");
+            assert_eq!(std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("V3 xl.meta intact"), v3_meta);
+        }
+
+        // Case 2: >PATH_MAX data dir (<object>/<v2_dd> > PATH_MAX):
+        // - is_plain_orphan_data_dir + orphan_data_dir reclaim succeeds
+        // - symlink entry inside V2 fails closed without deleting payloads or external target
+        // - symlink AT >PATH_MAX data dir itself fails closed with InvalidPath
+        // - opt.old_data_dir reclaim with >PATH_MAX delete-data marker succeeds
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let key = make_long_key(root.path(), "mp-over-max", libc::PATH_MAX as usize + 24);
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, &key).await;
+            disk.rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, &key)
+                .await
+                .expect("commit >PATH_MAX native multipart V2");
+
+            let v3_stage = format!("v3-inline-{}", Uuid::new_v4());
+            let mut v3 = super::super::test::test_file_info(&key, Uuid::nil(), None, Some(Bytes::from_static(b"v3-inline")));
+            v3.volume = bucket.to_owned();
+            v3.erasure.data_blocks = 2;
+            v3.erasure.parity_blocks = 2;
+            v3.erasure.distribution = vec![1, 2, 3, 4];
+            v3.erasure.index = 1;
+            let v3_commit = disk
+                .rename_data(RUSTFS_META_TMP_BUCKET, &v3_stage, v3, bucket, &key)
+                .await
+                .expect("overwrite with V3");
+            let rollback_dir = v3_commit.rollback_data_dir.expect("rollback dir");
+            // Remove V3's overwrite backup so no delete evidence blocks orphan_data_dir reclaim.
+            disk.delete(
+                bucket,
+                &format!("{key}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}"),
+                DeleteOptions::default(),
+            )
+            .await
+            .expect("reclaim overwrite backup");
+
+            let object_dir = disk.root.join(bucket).join(&key);
+            let v2_name = v2_data_dir.to_string();
+            let v2_dir = object_dir.join(&v2_name);
+            assert!(v2_dir.as_os_str().len() > libc::PATH_MAX as usize);
+            let rel_v2 = format!("{key}/{v2_data_dir}");
+            let outside = tempfile::tempdir().expect("outside dir");
+            let outside_file = outside.path().join("external");
+            std::fs::write(&outside_file, b"keep-me").expect("write external");
+
+            // 2a: Symlink entry inside >PATH_MAX V2 data dir must fail closed.
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                let v2_fd = openat(
+                    &obj_fd,
+                    v2_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open >PATH_MAX V2 dir");
+                symlinkat(&outside_file, &v2_fd, "part.2").expect("symlink part.2 inside V2");
+            }
+            assert!(
+                !disk
+                    .is_plain_orphan_data_dir(bucket, &rel_v2)
+                    .await
+                    .expect("is_plain_orphan_data_dir rejects symlink entry")
+            );
+            assert_eq!(
+                disk.delete_data_dir_with_namespace_owner(
+                    bucket,
+                    &rel_v2,
+                    DeleteOptions {
+                        recursive: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect_err("retired reclaim must reject symlink entry in >PATH_MAX V2 dir"),
+                DiskError::ConditionalDeleteConflict
+            );
+            assert_eq!(
+                disk.delete(
+                    bucket,
+                    &rel_v2,
+                    DeleteOptions {
+                        orphan_data_dir: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("orphan reclaim must reject symlink entry in >PATH_MAX V2 dir"),
+                DiskError::FileCorrupt
+            );
+            assert_eq!(std::fs::read(&outside_file).expect("external untouched"), b"keep-me");
+
+            // Remove symlink entry and add an integrity sidecar; now plain orphan reclaim succeeds!
+            let integrity_name = format!("part.1.integrity.{}", Uuid::new_v4());
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                let v2_fd = openat(
+                    &obj_fd,
+                    v2_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open >PATH_MAX V2 dir");
+                assert!(
+                    statat(&v2_fd, "part.1", AtFlags::SYMLINK_NOFOLLOW).is_ok(),
+                    "part.1 must survive rejected reclaim"
+                );
+                unlinkat(&v2_fd, "part.2", AtFlags::empty()).expect("unlink symlink part.2");
+                let mut f = std::fs::File::from(
+                    openat(
+                        &v2_fd,
+                        integrity_name.as_str(),
+                        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::from_raw_mode(0o600),
+                    )
+                    .expect("create integrity sidecar"),
+                );
+                f.write_all(b"idx").expect("write integrity sidecar");
+            }
+            assert!(
+                disk.is_plain_orphan_data_dir(bucket, &rel_v2)
+                    .await
+                    .expect("is_plain_orphan_data_dir on >PATH_MAX V2 dir")
+            );
+            disk.delete(
+                bucket,
+                &rel_v2,
+                DeleteOptions {
+                    orphan_data_dir: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("orphan_data_dir reclaim on >PATH_MAX V2 dir");
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                assert!(statat(&obj_fd, v2_name.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_err());
+            }
+
+            // 2b: Symlink at >PATH_MAX data dir itself fails closed with InvalidPath.
+            let sym_dd = Uuid::new_v4();
+            let sym_rel = format!("{key}/{sym_dd}");
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                symlinkat(outside.path(), &obj_fd, sym_dd.to_string()).expect("symlink data dir");
+            }
+            assert_eq!(
+                disk.is_plain_orphan_data_dir(bucket, &sym_rel)
+                    .await
+                    .expect_err("symlink >PATH_MAX data dir must fail closed"),
+                DiskError::InvalidPath
+            );
+            assert_eq!(
+                disk.delete_data_dir_with_namespace_owner(
+                    bucket,
+                    &sym_rel,
+                    DeleteOptions {
+                        recursive: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect_err("reclaim of symlink >PATH_MAX data dir must fail closed"),
+                DiskError::InvalidPath
+            );
+            assert_eq!(std::fs::read(&outside_file).expect("external untouched"), b"keep-me");
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                unlinkat(&obj_fd, sym_dd.to_string(), AtFlags::empty()).expect("unlink symlink data dir");
+            }
+
+            // 2c: opt.old_data_dir reclaim on >PATH_MAX data dir with delete-data marker succeeds.
+            let old_dd = Uuid::new_v4();
+            let old_tx = Uuid::new_v4();
+            let old_dd_name = old_dd.to_string();
+            let committed_marker = format!("{}{old_tx}", super::super::DELETE_DATA_DIR_MARKER_PREFIX);
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                mkdirat(&obj_fd, old_dd_name.as_str(), Mode::RWXU).expect("mkdir >PATH_MAX old_dd");
+                let dd_fd = openat(
+                    &obj_fd,
+                    old_dd_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open >PATH_MAX old_dd");
+                for (name, bytes) in [
+                    ("part.1", &b"shard"[..]),
+                    (super::super::multipart_source_state::RETIREMENT_ANCHOR, &b"anchor"[..]),
+                    (committed_marker.as_str(), &b""[..]),
+                ] {
+                    let mut f = std::fs::File::from(
+                        openat(
+                            &dd_fd,
+                            name,
+                            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::from_raw_mode(0o600),
+                        )
+                        .expect("create entry in old_dd"),
+                    );
+                    f.write_all(bytes).expect("write entry");
+                }
+            }
+            let status = disk
+                .delete_data_dir_with_namespace_owner(
+                    bucket,
+                    &format!("{key}/{old_dd}"),
+                    DeleteOptions {
+                        recursive: true,
+                        old_data_dir: Some(old_tx),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("old_data_dir reclaim on >PATH_MAX dir");
+            assert_eq!(status, super::super::DataDirDeleteStatus::Deleted);
+            {
+                let obj_fd = open(
+                    &object_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("open object dir");
+                assert!(statat(&obj_fd, old_dd_name.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_err());
+            }
         }
     }
 }

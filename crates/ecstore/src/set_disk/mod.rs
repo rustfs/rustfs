@@ -6493,6 +6493,24 @@ impl SetDisks {
         crate::bucket::retirement::is_retired(store, bucket, incarnation).await
     }
 
+    /// Exclude deletion of `bucket` while this set writes below its metadata
+    /// prefix; see [`ECStore::acquire_bucket_metadata_write_fence`].
+    ///
+    /// # Errors
+    /// Returns an error when the instance owner is unavailable, and
+    /// `BucketNotFound` once the expected generation is gone.
+    pub async fn acquire_bucket_metadata_write_fence(
+        &self,
+        bucket: &str,
+        expected: Option<Uuid>,
+    ) -> Result<crate::store::BucketIncarnationFenceGuard> {
+        let store = metadata_sys::object_store_in(&self.ctx).await?;
+        if !Arc::ptr_eq(&store.ctx, &self.ctx) {
+            return Err(Error::other("bucket metadata fence belongs to another instance"));
+        }
+        store.acquire_bucket_metadata_write_fence(bucket, expected).await
+    }
+
     /// Shared durable movement generation used for display-only scan samples.
     pub async fn scanner_durable_data_movement_generation(&self) -> Option<u64> {
         let owner = runtime_sources::object_store_handle().filter(|owner| Arc::ptr_eq(&owner.ctx, &self.ctx))?;
@@ -7401,7 +7419,7 @@ fn inline_erasure_shard_file_size(total_length: usize, block_size: usize, data_s
     num_shards * shard_size + last_shard_size
 }
 
-type InlineDataShardFiles<'a> = smallvec::SmallVec<[&'a FileInfo; shard_source::INLINE_SHARD_SLOTS]>;
+type InlineDataShardFiles<'a> = smallvec::SmallVec<&'a FileInfo, { shard_source::INLINE_SHARD_SLOTS }>;
 
 fn collect_inline_data_shard_fileinfos_by_index<'a>(
     parts_metadata: &'a [FileInfo],
@@ -7439,8 +7457,8 @@ fn collect_inline_data_shard_fileinfos_from_observations<'a>(
     if data_shards == 0 || data_shards != fi.erasure.data_blocks || data_shards > distribution.len() {
         return Err(GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_GEOMETRY);
     }
-    let mut data_files: smallvec::SmallVec<[Option<&FileInfo>; shard_source::INLINE_SHARD_SLOTS]> =
-        smallvec::smallvec![None; data_shards];
+    let mut data_files: smallvec::SmallVec<Option<&FileInfo>, { shard_source::INLINE_SHARD_SLOTS }> =
+        std::iter::repeat_n(None, data_shards).collect();
     let mut geometry_validated = false;
 
     for (disk_index, file_info) in observations {

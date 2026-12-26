@@ -118,6 +118,7 @@ pub(crate) mod contract {
     }
 }
 
+pub(crate) use rustfs_ecstore::api::object::CurrentObjectSnapshot;
 pub(crate) type StorageDeletedObject = contract::object::DeletedObject;
 pub(crate) type StorageObjectInfo = super::ObjectInfo;
 pub(crate) type StorageObjectLockDeleteOptions = contract::object::ObjectLockDeleteOptions;
@@ -198,6 +199,18 @@ pub(crate) mod access_consumer {
         RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
     };
     pub(crate) use super::ecstore_bucket::utils::check_object_args;
+}
+
+#[cfg(test)]
+pub(crate) mod auth_test {
+    pub(crate) use super::super::authorization::tests::fixture::request;
+    pub(crate) use super::super::authorization::{
+        AuthorizationRequest, authorization_conditions, authorize_bucket_request, authorize_object_request, request_authz_facts,
+    };
+    pub(crate) use super::super::request_markers::{PostObjectPolicyHeaders, PostObjectRequestMarker};
+    pub(crate) use super::contract::bucket::{BucketOperations, MakeBucketOptions};
+    pub(crate) use super::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG;
+    pub(crate) use super::runtime_sources_consumer::ServerContextSlot;
 }
 
 #[cfg(test)]
@@ -637,7 +650,7 @@ pub(crate) mod ecstore_disk {
         QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo, RenameDataResp, SnapshotLeaseToken,
         UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path,
-        require_source_condition, validate_batch_read_version_item_count, validate_format_control_path,
+        require_source_condition, validate_batch_read_version_item_count, validate_delete_volume, validate_format_control_path,
         with_background_resource_unit, with_remote_background_io,
     };
     #[cfg(test)]
@@ -772,7 +785,7 @@ pub(crate) mod ecstore_rpc {
         NetworkPeerProbeClient, NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
         PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN,
         PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
-        PeerDriveAdmissionView, PeerRestClient, PeerS3Client, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
+        PeerDriveAdmissionView, PeerLiveEventsFilter, PeerRestClient, PeerS3Client, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
         SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamAuthVersion, StreamResponseAuthDomain,
         StreamResponseAuthSealer, StreamResponseAuthVersion, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer,
         decode_heal_bucket_rpc_options, hash_canonical_body, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted,
