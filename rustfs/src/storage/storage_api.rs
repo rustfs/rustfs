@@ -450,7 +450,7 @@ pub(crate) mod runtime_sources_consumer {
     pub(crate) type ServerContextSlot = super::ServerContextSlot;
     pub(crate) use crate::storage::runtime_sources;
     #[cfg(test)]
-    pub(crate) use crate::storage::runtime_sources::{AppContext, IamInterface, KmsInterface};
+    pub(crate) use crate::storage::runtime_sources::{AppContext, IamInterface, KmsInterface, NotificationSystemInterface};
 }
 
 pub(crate) mod heal_control_startup_consumer {

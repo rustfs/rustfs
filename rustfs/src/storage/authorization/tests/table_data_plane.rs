@@ -1225,8 +1225,8 @@ async fn enablement_stays_pending_until_the_owning_servers_peers_confirm() {
 #[tokio::test]
 #[serial]
 async fn enablement_retries_resolve_the_replaced_notification_handle() {
-    use crate::app::context::{AppContext, NotificationSystemInterface};
     use crate::storage::storage_api::NotificationSys;
+    use crate::storage::storage_api::runtime_sources_consumer::{AppContext, NotificationSystemInterface};
 
     #[derive(Default)]
     struct Peers(parking_lot::Mutex<Option<Arc<NotificationSys>>>);
