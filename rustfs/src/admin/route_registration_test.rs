@@ -1210,8 +1210,16 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
                 "application/json"
             };
             let responses = operation["responses"].as_object().unwrap();
-            let status = if name == "SaveBucketReplicationRule" { "202" } else { "200" };
-            check_media(name, &responses[status], media);
+            let status = match name {
+                "SaveBucketReplicationRule" | "StartBucketBackfill" => "202",
+                _ => "200",
+            };
+            assert!(responses.contains_key(status), "{name} must declare HTTP {status}");
+            for (code, response) in responses {
+                if code.starts_with('2') {
+                    check_media(name, response, media);
+                }
+            }
             assert_eq!(responses["default"]["$ref"], "#/components/responses/Error", "{name}");
         }
     }
