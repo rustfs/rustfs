@@ -3,23 +3,28 @@
 
 use super::admin_v5::v5_json;
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const GROUPS: &str = "/rustfs/admin/v5/groups";
 const TEAM: &str = "/rustfs/admin/v5/groups/team-alpha";
 const READER: &str = "info-no-policy";
 const LISTER: &str = "info-unrelated";
+const GROUP_WRITES: [&str; 5] = [
+    "CreateGroup",
+    "AddGroupMembers",
+    "RemoveGroupMembers",
+    "EnableGroup",
+    "DisableGroup",
+];
 
 fn create_group(key: &str, query: &str, body: &'static [u8]) -> HttpRequest<http_body_util::Full<Bytes>> {
+    group_write(key, GROUPS, query, Bytes::from_static(body))
+}
+
+fn group_write(key: &str, path: &str, query: &str, body: Bytes) -> HttpRequest<http_body_util::Full<Bytes>> {
     let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
-    let mut request = crate::server::gateway_handlers::test_support::signed_body_request(
-        Method::POST,
-        GROUPS,
-        query,
-        key,
-        secret,
-        Bytes::from_static(body),
-    );
+    let mut request =
+        crate::server::gateway_handlers::test_support::signed_body_request(Method::POST, path, query, key, secret, body);
     request
         .headers_mut()
         .insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
@@ -121,7 +126,9 @@ fn admin_v5_create_group_requires_a_confirmed_standalone_site() {
             let caps = v5_json(answer(edge.clone(), discovery).await, StatusCode::OK);
             let methods = caps["methods"].as_array().unwrap();
             assert!(methods.iter().any(|method| method == "ListGroups"));
-            assert_eq!(methods.iter().any(|method| method == "CreateGroup"), offered);
+            for name in GROUP_WRITES {
+                assert_eq!(methods.iter().any(|method| method == name), offered, "{name}");
+            }
             let result = answer(edge.clone(), create_group(ROOT, "groupId=local", b"{}")).await;
             v5_json(
                 result,
@@ -133,6 +140,92 @@ fn admin_v5_create_group_requires_a_confirmed_standalone_site() {
             );
             assert_eq!(iam.get_group_description("local").await.is_ok(), offered);
         }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_group_writes_are_conditional_and_action_specific() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-group-writes", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, actions) in [
+            (LISTER, ["admin:AddUserToGroup", "admin:DisableGroup"]),
+            (READER, ["admin:RemoveUserFromGroup", "admin:EnableGroup"]),
+        ] {
+            let doc = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":actions}]});
+            iam.set_policy(key, Policy::parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap())
+                .await
+                .unwrap();
+            iam.policy_db_set(key, UserType::Reg, false, key).await.unwrap();
+        }
+        iam.add_users_to_group("team-alpha", Vec::new()).await.unwrap();
+        let config = config::Config::new("127.0.0.1:9001", Vec::new());
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get = || answer(edge.clone(), signed(TEAM, "", "localhost:9001", ROOT, ROOT_SECRET, Signed::Header));
+        let edit = |key: &str, verb: &str, body: Value| {
+            answer(
+                edge.clone(),
+                group_write(key, &format!("{TEAM}:{verb}"), "", Bytes::from(body.to_string())),
+            )
+        };
+        let initial = v5_json(get().await, StatusCode::OK);
+        let revision = json!({"etag":initial["etag"]});
+        let oversized = format!("/rustfs/admin/v5/groups/{}", "a".repeat(256));
+        let lookup = signed(&oversized, "", "localhost:9001", ROOT, ROOT_SECRET, Signed::Header);
+        v5_json(answer(edge.clone(), lookup).await, StatusCode::BAD_REQUEST);
+        for verb in ["addMembers", "removeMembers", "enable", "disable"] {
+            let req = group_write(ROOT, &format!("{oversized}:{verb}"), "", Bytes::from(revision.to_string()));
+            v5_json(answer(edge.clone(), req).await, StatusCode::BAD_REQUEST);
+        }
+        for (actor, action) in [
+            (READER, "disable"),
+            (LISTER, "enable"),
+            (READER, "addMembers"),
+            (LISTER, "removeMembers"),
+        ] {
+            v5_json(edit(actor, action, json!({})).await, StatusCode::FORBIDDEN);
+        }
+        for body in [json!({}), json!({"etag":"bad"}), json!({"etag":initial["etag"],"members":[]})] {
+            v5_json(edit(LISTER, "disable", body).await, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(v5_json(get().await, StatusCode::OK), initial);
+        let result = v5_json(edit(LISTER, "disable", revision.clone()).await, StatusCode::OK);
+        assert_eq!(result, json!({"name":"groups/team-alpha","status":"DISABLED"}));
+        let conflict = v5_json(edit(READER, "enable", revision).await, StatusCode::CONFLICT);
+        assert_eq!(conflict["error"]["status"], "ABORTED");
+        assert_eq!(conflict["error"]["details"][0]["reason"], "ETAG_MISMATCH");
+        let disabled = v5_json(get().await, StatusCode::OK);
+        assert_ne!(disabled["etag"], initial["etag"]);
+        for (members, status) in [
+            (json!([]), StatusCode::BAD_REQUEST),
+            (json!(["users/info-allowed", "other"]), StatusCode::BAD_REQUEST),
+            (json!(["users/info-allowed", "users/missing"]), StatusCode::NOT_FOUND),
+        ] {
+            v5_json(
+                edit(LISTER, "addMembers", json!({"etag":disabled["etag"],"members":members})).await,
+                status,
+            );
+        }
+        assert_eq!(v5_json(get().await, StatusCode::OK), disabled);
+        let add = json!({"etag":disabled["etag"],"members":["users/info-allowed","users/info-allowed"]});
+        let result = v5_json(edit(LISTER, "addMembers", add).await, StatusCode::OK);
+        assert_eq!(result, json!({"name":"groups/team-alpha","status":"DISABLED"}));
+        let added = v5_json(get().await, StatusCode::OK);
+        assert_eq!(added["members"], json!(["users/info-allowed"]));
+        let remove = json!({"etag":added["etag"],"members":["users/info-allowed"]});
+        v5_json(edit(READER, "removeMembers", remove).await, StatusCode::OK);
+        let empty = v5_json(get().await, StatusCode::OK);
+        assert_eq!(empty["members"], json!([]));
+        assert_eq!(empty["status"], "DISABLED");
+        v5_json(edit(READER, "enable", json!({"etag":empty["etag"]})).await, StatusCode::OK);
+        let enabled = v5_json(get().await, StatusCode::OK);
+        assert_eq!(enabled["status"], "ENABLED");
+        // A legacy writer can restore the exact status without restoring the previous generation.
+        iam.set_group_status("team-alpha", false).await.unwrap();
+        iam.set_group_status("team-alpha", true).await.unwrap();
+        v5_json(edit(LISTER, "disable", json!({"etag":enabled["etag"]})).await, StatusCode::CONFLICT);
+        assert_eq!(v5_json(get().await, StatusCode::OK)["status"], "ENABLED");
     });
 }
 
@@ -173,7 +266,9 @@ fn admin_v5_groups_separate_directory_and_membership_permissions() {
         v5_json(get(READER, GROUPS, "").await, StatusCode::FORBIDDEN);
         v5_json(get(READER, "/rustfs/admin/v5/groups/absent", "").await, StatusCode::NOT_FOUND);
         v5_json(get(READER, TEAM, "view=FULL").await, StatusCode::BAD_REQUEST);
-        let detail = v5_json(get(READER, TEAM, "").await, StatusCode::OK);
+        let mut detail = v5_json(get(READER, TEAM, "").await, StatusCode::OK);
+        let tag = detail.as_object_mut().unwrap().remove("etag").unwrap();
+        assert_eq!(tag.as_str().unwrap().len(), 66);
         assert_eq!(
             detail,
             json!({
@@ -181,7 +276,9 @@ fn admin_v5_groups_separate_directory_and_membership_permissions() {
                 "members":["users/info-allowed","users/quota-allowed"],"policies":["policies/readonly","policies/writeonly"]
             })
         );
-        let special = v5_json(get(READER, "/rustfs/admin/v5/groups/team%20%2B%25%E7%BB%84", "").await, StatusCode::OK);
+        let mut special = v5_json(get(READER, "/rustfs/admin/v5/groups/team%20%2B%25%E7%BB%84", "").await, StatusCode::OK);
+        let other = special.as_object_mut().unwrap().remove("etag").unwrap();
+        assert_ne!(tag, other);
         assert_eq!(
             special,
             json!({

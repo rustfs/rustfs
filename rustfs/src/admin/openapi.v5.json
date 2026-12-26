@@ -380,7 +380,7 @@
             "name": "group",
             "in": "path",
             "required": true,
-            "description": "Encode the original ID once as a single UTF-8 path segment.",
+            "description": "Encode the original ID once as a single UTF-8 path segment (at most 255 bytes after decoding).",
             "schema": {"type": "string", "minLength": 1}
           }
         ],
@@ -395,7 +395,7 @@
         "operationId": "AddGroupMembers",
         "description": "Add existing regular users without enabling a disabled group. Requires admin:AddUserToGroup and the current membership and status etag from GetGroup. Only offered on a single node without site replication. No requestId or automatic retry is supported.",
         "parameters": [
-          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment.", "schema": {"type": "string", "minLength": 1}}
+          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}}
         ],
         "requestBody": {
           "required": true,
@@ -414,7 +414,7 @@
         "operationId": "RemoveGroupMembers",
         "description": "Remove only the listed users. An empty group is kept. Requires admin:RemoveUserFromGroup and the current membership and status etag from GetGroup. Only offered on a single node without site replication. No requestId or automatic retry is supported.",
         "parameters": [
-          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment.", "schema": {"type": "string", "minLength": 1}}
+          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}}
         ],
         "requestBody": {
           "required": true,
@@ -433,7 +433,7 @@
         "operationId": "EnableGroup",
         "description": "Enable the group without changing its membership. Requires admin:EnableGroup and the current membership and status etag from GetGroup. Only offered on a single node without site replication. No requestId or automatic retry is supported.",
         "parameters": [
-          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment.", "schema": {"type": "string", "minLength": 1}}
+          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}}
         ],
         "requestBody": {
           "required": true,
@@ -452,7 +452,7 @@
         "operationId": "DisableGroup",
         "description": "Disable the group without changing its membership. Requires admin:DisableGroup and the current membership and status etag from GetGroup. Only offered on a single node without site replication. No requestId or automatic retry is supported.",
         "parameters": [
-          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment.", "schema": {"type": "string", "minLength": 1}}
+          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}}
         ],
         "requestBody": {
           "required": true,

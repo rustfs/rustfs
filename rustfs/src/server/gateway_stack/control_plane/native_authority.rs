@@ -121,6 +121,10 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_replication_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
             | ops::post_v5_groups::NAME
+            | ops::post_v5_groups_by_group_add_members::NAME
+            | ops::post_v5_groups_by_group_disable::NAME
+            | ops::post_v5_groups_by_group_enable::NAME
+            | ops::post_v5_groups_by_group_remove_members::NAME
             | ops::post_v5_iam_exports::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
             | ops::post_v5_uploads::NAME
@@ -357,6 +361,20 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
         ops::post_v5_groups::NAME => Some((ops::post_v5_groups::AUTH, Some(AdminAction::AddUserToGroupAdminAction))),
+        ops::post_v5_groups_by_group_add_members::NAME => Some((
+            ops::post_v5_groups_by_group_add_members::AUTH,
+            Some(AdminAction::AddUserToGroupAdminAction),
+        )),
+        ops::post_v5_groups_by_group_disable::NAME => {
+            Some((ops::post_v5_groups_by_group_disable::AUTH, Some(AdminAction::DisableGroupAdminAction)))
+        }
+        ops::post_v5_groups_by_group_enable::NAME => {
+            Some((ops::post_v5_groups_by_group_enable::AUTH, Some(AdminAction::EnableGroupAdminAction)))
+        }
+        ops::post_v5_groups_by_group_remove_members::NAME => Some((
+            ops::post_v5_groups_by_group_remove_members::AUTH,
+            Some(AdminAction::RemoveUserFromGroupAdminAction),
+        )),
         ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
         ops::post_v5_uploads::NAME => Some((ops::post_v5_uploads::AUTH, Some(AdminAction::ImportIAMAction))),
@@ -668,6 +686,26 @@ mod tests {
                 ops::post_v5_groups::NAME,
                 ops::post_v5_groups::AUTH,
                 AdminAction::AddUserToGroupAdminAction,
+            ),
+            (
+                ops::post_v5_groups_by_group_add_members::NAME,
+                ops::post_v5_groups_by_group_add_members::AUTH,
+                AdminAction::AddUserToGroupAdminAction,
+            ),
+            (
+                ops::post_v5_groups_by_group_disable::NAME,
+                ops::post_v5_groups_by_group_disable::AUTH,
+                AdminAction::DisableGroupAdminAction,
+            ),
+            (
+                ops::post_v5_groups_by_group_enable::NAME,
+                ops::post_v5_groups_by_group_enable::AUTH,
+                AdminAction::EnableGroupAdminAction,
+            ),
+            (
+                ops::post_v5_groups_by_group_remove_members::NAME,
+                ops::post_v5_groups_by_group_remove_members::AUTH,
+                AdminAction::RemoveUserFromGroupAdminAction,
             ),
             (
                 ops::get_v5_groups_by_group::NAME,

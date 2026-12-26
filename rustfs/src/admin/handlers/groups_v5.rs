@@ -6,7 +6,7 @@
 use super::admin_v5::{
     etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, single_node_deployment, valid_etag,
 };
-use super::iam_directory_v5::{authorize, group_action_id, member, name, page};
+use super::iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, authorize, group_action_id, member, name, page};
 use super::iam_error::iam_error_to_s3_error;
 use super::pagination_v5::{parse_query, valid_id};
 use super::site_replication::SiteReplicationLifecycleGuard;
@@ -47,7 +47,6 @@ pub(super) fn is_group_write(method: &str) -> bool {
 }
 
 // The policy mapping stores "{id}.json" in a single 255-byte path component.
-const MAX_IAM_PATH_SEGMENT_BYTES: usize = 255;
 const MAX_NEW_GROUP_ID_BYTES: usize = MAX_IAM_PATH_SEGMENT_BYTES - ".json".len();
 
 #[derive(Deserialize)]
@@ -118,16 +117,20 @@ fn checked_members(req: &AdminRequest, members: Vec<String>) -> S3Result<Vec<Str
     group_members(members, &root.access_key)
 }
 
-async fn standalone_write(store: Arc<ECStore>) -> S3Result<SiteReplicationLifecycleGuard> {
-    // The peer protocol merges membership and status. Exclude site changes through commit.
+async fn standalone_write(
+    store: Arc<ECStore>,
+) -> S3Result<(SiteReplicationLifecycleGuard, tokio::sync::OwnedRwLockReadGuard<()>)> {
+    // Take the site lifecycle lock, then pin the pool topology before any IAM
+    // locks. A cutover can rebind the IAM store while a member lock is pending.
     if !single_node_deployment(&store) {
         return Err(s3_error!(ServiceUnavailable));
     }
     let guard = SiteReplicationLifecycleGuard::acquire().await?;
+    let topology = store.try_pin_topology().ok_or_else(|| s3_error!(ServiceUnavailable))?;
     if !single_node_deployment(&store) || !crate::site_replication::site_replication_inactive_on(store).await? {
         return Err(s3_error!(ServiceUnavailable));
     }
-    Ok(guard)
+    Ok((guard, topology))
 }
 
 fn write_error(error: IamError) -> S3Error {
@@ -152,7 +155,7 @@ impl Operation for CreateGroupV5Handler {
         let id = create_group_id(req.uri().query())?;
         let request: CreateGroupRequest = read_json_body_with_validated_query(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
         let members = checked_members(&req, request.members)?;
-        let _lifecycle = standalone_write(store).await?;
+        let _guards = standalone_write(store).await?;
         let created = iam.create_group(&id, members).await.map_err(write_error)?;
         // Creating a group does not grant GetGroup or access to its policy bindings.
         owned_json_response(StatusCode::OK, &Group::from_status(&id, &created.status)?)
@@ -194,7 +197,7 @@ impl Operation for GroupMutationV5Handler {
             return Err(s3_error!(InvalidArgument));
         }
         let deployment = store.id;
-        let _lifecycle = standalone_write(store).await?;
+        let _guards = standalone_write(store).await?;
         let updated = iam
             .update_group_if_revision(&id, |revision| group_etag(deployment, &id, revision) == etag, change)
             .await
@@ -342,6 +345,9 @@ mod tests {
         let prefix = "/rustfs/admin/v5/groups/";
         let id = group_action_id(&format!("{prefix}team%3Aenable+%252F:disable"), ":disable").unwrap();
         assert_eq!(id, "team:enable+%2F");
+        let encoded = "%E7%BB%84".repeat(85);
+        assert!(group_action_id(&format!("{prefix}{encoded}:disable"), ":disable").is_ok());
+        assert!(group_action_id(&format!("{prefix}{encoded}a:disable"), ":disable").is_err());
         for raw in [
             "team%3Adisable",
             "team:enable",
@@ -380,7 +386,7 @@ mod tests {
             let encoded = percent_encoding::utf8_percent_encode(&id, percent_encoding::NON_ALPHANUMERIC);
             let path = format!("/rustfs/admin/v5/groups/{encoded}");
             let result = group_action_id(&format!("{path}:addMembers"), ":addMembers");
-            if valid_id(&id) {
+            if valid_id(&id) && id.len() <= MAX_IAM_PATH_SEGMENT_BYTES {
                 prop_assert_eq!(result.unwrap(), id);
             } else {
                 prop_assert!(result.is_err());

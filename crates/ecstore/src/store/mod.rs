@@ -929,6 +929,12 @@ impl ECStore {
         self.ctx.endpoint_snapshot()
     }
 
+    /// Exclude a pool cutover from a topology-dependent operation. Check the
+    /// instance endpoints after acquiring the guard, and hold it through commit.
+    pub fn try_pin_topology(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.ctx.bucket_topology_gate().try_read_owned().ok()
+    }
+
     /// Get this store instance's configured region.
     pub fn region(&self) -> Option<rustfs_s3_types::Region> {
         self.ctx.region()
@@ -3463,6 +3469,24 @@ mod tests {
         assert_eq!(endpoints_b.as_ref()[0].set_count, 2);
         assert!(!endpoints_a.as_ref()[0].legacy);
         assert!(endpoints_b.as_ref()[0].legacy);
+    }
+
+    #[tokio::test]
+    async fn topology_pin_excludes_cutover_for_the_serving_instance() {
+        let ctx = Arc::new(InstanceContext::new());
+        let gate = ctx.bucket_topology_gate();
+        let store = build_store_with_ctx(ctx.clone());
+        let rebound = build_store_with_ctx(ctx);
+        let independent = build_store_with_ctx(Arc::new(InstanceContext::new()));
+        let pin = store.try_pin_topology().expect("stable topology");
+        assert!(gate.try_write().is_err());
+        drop(pin);
+        let cutover = gate.try_write().expect("no readers");
+        assert!(store.try_pin_topology().is_none());
+        assert!(rebound.try_pin_topology().is_none());
+        assert!(independent.try_pin_topology().is_some());
+        drop(cutover);
+        assert!(rebound.try_pin_topology().is_some());
     }
 
     #[tokio::test]

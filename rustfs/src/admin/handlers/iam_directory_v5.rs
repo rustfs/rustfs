@@ -140,6 +140,8 @@ struct Detail {
     view: Option<UserView>,
 }
 
+pub(super) const MAX_IAM_PATH_SEGMENT_BYTES: usize = 255;
+
 fn parse_member(path: &str, query: Option<&str>, collection: &str) -> S3Result<(String, UserView)> {
     let invalid = || s3_error!(InvalidArgument, "invalid directory resource");
     let detail: Detail = parse_query(query)?;
@@ -157,7 +159,7 @@ fn parse_member(path: &str, query: Option<&str>, collection: &str) -> S3Result<(
         .ok_or_else(invalid)?;
     // A path is not a form: preserve '+' and decode exactly one UTF-8 segment.
     let id = percent_decode_str(raw).decode_utf8().map_err(|_| invalid())?;
-    if !valid_id(&id) {
+    if !valid_id(&id) || (collection == "groups" && id.len() > MAX_IAM_PATH_SEGMENT_BYTES) {
         return Err(invalid());
     }
     Ok((id.into_owned(), detail.view.unwrap_or_default()))
