@@ -165,12 +165,15 @@ fn unknown_or_inconsistent_repairs_never_report_success() {
 
 #[test]
 fn removal_requires_the_compatible_contract_at_every_site() {
-    let ok = br#"{"contractVersion":2,"durableCleanup":true,"extra":true}"#;
+    let ok = br#"{"contractVersion":2,"durableCleanup":true,"allPeers":true,"extra":true}"#;
     assert_eq!(unsupported(StatusCode::OK, ok), None);
     assert_eq!(unsupported(StatusCode::NOT_FOUND, ok), Some("UNSUPPORTED"));
     assert_eq!(unsupported(StatusCode::FORBIDDEN, ok), Some("UNAVAILABLE"));
     for raw in [
-        r#"{"contractVersion":1,"durableCleanup":true}"#,
+        r#"{"contractVersion":2,"durableCleanup":true}"#,
+        r#"{"contractVersion":2,"durableCleanup":true,"allPeers":false}"#,
+        r#"{"contractVersion":2,"durableCleanup":true,"allPeers":true,"allPeers":false}"#,
+        r#"{"contractVersion":1,"durableCleanup":true,"allPeers":true}"#,
         r#"{"contractVersion":2,"durableCleanup":false}"#,
         r#"{"contractVersion":2,"durableCleanup":"true"}"#,
         r#"{"contractVersion":2,"contractVersion":2,"durableCleanup":true}"#,

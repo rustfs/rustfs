@@ -24,7 +24,7 @@ pub(super) struct SiteRemovalV2PeerHandler;
 #[cfg(test)]
 pub(super) static FAIL_NEXT_LOCAL_REMOVAL_CLEANUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn with_removal_admission<T, F, Fut>(
+pub(super) fn with_removal_admission<T, F, Fut>(
     store: std::sync::Arc<crate::storage_api::site_replication::ECStore>,
     operation: F,
 ) -> BoxFuture<'static, S3Result<T>>
@@ -55,6 +55,17 @@ where
 impl Operation for SiteRemovalV2CapabilitiesHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
+        // Legacy capability requests retain their exact response. An ordinary
+        // removal needs a cleanup acknowledgement from the departing peer too.
+        if req.uri().query() == Some("all-peers=true") {
+            let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            let state = load_site_replication_state().await?;
+            let ready = super::removal_v5::participant_ready(&store, &state).await;
+            return owned_json_response(
+                StatusCode::OK,
+                &serde_json::json!({"contractVersion":2,"durableCleanup":true,"allPeers":ready}),
+            );
+        }
         if !req
             .uri()
             .query()
@@ -198,8 +209,25 @@ fn probe_removal_peers<'a>(plan: &'a SiteRemovalPlan, state: &'a SiteReplication
 #[async_trait::async_trait]
 impl Operation for SiteRemovalV2PeerHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
+        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
+        let expected = req
+            .uri()
+            .query()
+            .and_then(|raw| raw.strip_prefix("expectedDeploymentId="))
+            .map(str::to_owned);
+        let store = object_store_from_envelope(req.envelope());
         let input: SiteRemovalPeerRequest = read_site_replication_json(req, "", false).await?;
+        if input.plan.decommissioned.is_empty() {
+            let store = store.ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            if !crate::admin::handlers::admin_v5::single_node_deployment(&store)
+                || current_deployment_id() != Some(store.id.to_string())
+            {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            super::removal_v5::validate_participant(&cred.access_key, expected.as_deref(), current_deployment_id().as_deref())?;
+        } else if expected.is_some() {
+            return Err(s3_error!(InvalidRequest));
+        }
         if !matches!(input.phase.as_str(), "prepare" | "commit") {
             return Err(s3_error!(InvalidRequest, "phase must be prepare or commit"));
         }
@@ -322,7 +350,15 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
                 };
                 let result = async {
                     let connection = runtime_peer_admin_connection(peer).await?;
-                    let body = PeerAdminRequest::put(&connection, SITE_PEER_REMOVE_V2_PATH, &pending.access_key)
+                    let path = if pending.plan.decommissioned.is_empty() {
+                        let query = form_urlencoded::Serializer::new(String::new())
+                            .append_pair("expectedDeploymentId", peer_id)
+                            .finish();
+                        format!("{SITE_PEER_REMOVE_V2_PATH}?{query}")
+                    } else {
+                        SITE_PEER_REMOVE_V2_PATH.to_owned()
+                    };
+                    let body = PeerAdminRequest::put(&connection, &path, &pending.access_key)
                         .send_with_secret_candidates(&candidates, &request)
                         .await?;
                     let response: SiteRemovalPeerResponse = serde_json::from_slice(&body)

@@ -44,6 +44,10 @@ pub struct SiteReplicationState {
     /// Neither this ledger nor public operation responses contain credentials.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rotation_receipts: BTreeMap<String, SiteRotationReceipt>,
+    /// Ordinary removals carry the caller's public result independently of
+    /// the bounded v2 protocol receipts shared with peer participants.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ordinary_removals: BTreeMap<String, OrdinaryRemovalReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_remove: Option<PendingRemove>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

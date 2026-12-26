@@ -334,6 +334,8 @@ pub(in crate::admin::handlers) async fn repair_operation(req: &AdminRequest, nam
 struct Capability {
     contract_version: u64,
     durable_cleanup: bool,
+    #[serde(default)]
+    all_peers: bool,
 }
 
 fn unsupported(status: StatusCode, body: &[u8]) -> Option<&'static str> {
@@ -342,6 +344,7 @@ fn unsupported(status: StatusCode, body: &[u8]) -> Option<&'static str> {
             Ok(Capability {
                 contract_version: 2,
                 durable_cleanup: true,
+                all_peers: true,
             }) => None,
             Ok(_) => Some("UNSUPPORTED"),
             Err(_) => Some("UNAVAILABLE"),
@@ -362,7 +365,8 @@ async fn peer_blocker(peer: &PeerInfo, access_key: &str, secret: &str) -> S3Resu
     if info.deployment_id != peer.deployment_id {
         return Ok(Some("IDENTITY_MISMATCH"));
     }
-    let (status, body) = PeerAdminRequest::get(&connection, SITE_REMOVE_V2_CAPABILITY_PATH, access_key)
+    let path = format!("{SITE_REMOVE_V2_CAPABILITY_PATH}?all-peers=true");
+    let (status, body) = PeerAdminRequest::get(&connection, &path, access_key)
         .send_raw::<()>(secret, None)
         .await?;
     Ok(unsupported(status, &body))
@@ -387,7 +391,7 @@ async fn registered_topology(state: &SiteReplicationState) -> S3Result<Value> {
     super::health_v5::topology(state, &admin_endpoint::registered_peers().await?)
 }
 
-async fn removal_capabilities(req: &AdminRequest, context: &AppContext) -> S3Result<Value> {
+pub(super) async fn removal_capabilities(req: &AdminRequest, context: &AppContext, method: &str) -> S3Result<Value> {
     let state = load_site_replication_state().await?;
     if state.removal_pending() {
         return Ok(capabilities(["REMOVAL_PENDING"]));
@@ -399,11 +403,13 @@ async fn removal_capabilities(req: &AdminRequest, context: &AppContext) -> S3Res
         return Ok(capabilities(["LOCAL_IDENTITY_UNAVAILABLE"]));
     };
     // Consult the cluster's capability intersection via RPC, not S3 origins.
-    if !deployment_methods(req, &context.object_store())
-        .await
-        .contains(&"GetSiteRemovalCapabilities")
+    if !crate::admin::handlers::admin_v5::single_node_deployment(&context.object_store())
+        || !deployment_methods(req, &context.object_store()).await.contains(&method)
     {
         return Ok(capabilities(["LOCAL_SUPPORT_UNCONFIRMED"]));
+    }
+    if state.pending_rotation.is_some() || super::pending_endpoint_refresh(&state).is_some() {
+        return Ok(capabilities(["TOPOLOGY_CHANGED"]));
     }
     let Ok(snapshot) = registered_topology(&state).await else {
         return Ok(capabilities(["REGISTRATION_UNAVAILABLE"]));
@@ -446,7 +452,7 @@ impl Operation for GetSiteRemovalCapabilitiesV5Handler {
             return Err(s3_error!(InvalidArgument));
         }
         let context = authorize(&req, AdminAction::SiteReplicationRemoveAction).await?;
-        let result = removal_capabilities(&req, &context).await?;
+        let result = removal_capabilities(&req, &context, "GetSiteRemovalCapabilities").await?;
         check_context(&req, &context)?;
         owned_json_response(StatusCode::OK, &result)
     }
