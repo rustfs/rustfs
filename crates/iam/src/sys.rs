@@ -6676,6 +6676,62 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn create_group_publishes_membership_before_user_deletion_scans_groups() {
+        let store = StsTestMockStore::new(true);
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("empty IAM directory"));
+        let member = "sts-empty-parent-policy-test";
+        let group = "create-before-delete";
+        store.block_group_save.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut create = iam.create_group(group, vec![member.to_owned(), member.to_owned()]);
+        assert!(futures::poll!(&mut create).is_pending());
+        assert!(futures::poll!(std::pin::pin!(store.group_save_started.notified())).is_ready());
+        let mut delete = iam.delete_user(member, false);
+        assert!(futures::poll!(&mut delete).is_pending(), "deletion passed an uncommitted membership");
+        store.block_group_save.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.group_save_release.notify_one();
+        assert_eq!(create.await.expect("commit membership").members, [member]);
+        delete.await.expect("delete newly added member");
+        assert!(!store.saved_sts_users.lock().expect("identities").contains_key(member));
+        assert!(store.saved_groups.lock().expect("durable groups")[group].members.is_empty());
+        assert!(iam.get_group_info(group).await.expect("group retained").members.is_empty());
+        assert!(!iam.store.cache.snapshot().user_group_memberships.contains_key(member));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_group_locks_members_in_name_order_before_the_group_and_observes_a_prior_delete() {
+        let iam = test_iam_sys().await;
+        let store = &iam.store.api;
+        let member = "sts-fallback-test-parent";
+        let first = "another-member";
+        let group = "delete-before-create";
+        store.saved_sts_users.lock().expect("identities").insert(
+            first.to_owned(),
+            UserIdentity::new(Credentials {
+                access_key: first.to_owned(),
+                status: ACCOUNT_ON.into(),
+                ..Default::default()
+            }),
+        );
+        store.block_delete.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut delete = iam.delete_user(member, false);
+        assert!(futures::poll!(&mut delete).is_pending());
+        assert!(futures::poll!(std::pin::pin!(store.delete_started.notified())).is_ready());
+        let mut create = iam.create_group(group, vec![member.to_owned(), first.to_owned()]);
+        assert!(futures::poll!(&mut create).is_pending(), "creation passed an in-flight deletion");
+        assert!(iam.store.cache.parent_mutation_lock(first).try_lock().is_err());
+        assert!(!store.group_locks.lock().expect("group locks").contains_key(group));
+        store.block_delete.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.release_delete.notify_one();
+        delete.await.expect("delete before membership validation");
+        assert!(matches!(create.await, Err(Error::NoSuchUser(name)) if name == member));
+        assert!(!store.saved_groups.lock().expect("durable groups").contains_key(group));
+        assert!(iam.get_group_info(group).await.is_none());
+        assert!(iam.store.cache.parent_mutation_lock(first).try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn group_edit_status_and_removal_survive_shared_backend_reload() {
         let (store, first, second) = shared_iam_caches().await;
         let group = "testgroup";

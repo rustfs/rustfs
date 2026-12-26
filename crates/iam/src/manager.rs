@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU8, AtomicU64};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -2144,14 +2144,21 @@ where
     }
 
     pub(crate) async fn create_group(&self, group: &str, mut members: Vec<String>) -> Result<GroupInfo> {
+        // Deletion reads the membership index while holding the parent lock, then edits groups.
+        // Lock unique parents in the same name order as delegated issuance and keep them through publication.
+        let mut parents = BTreeSet::new();
+        members.retain(|member| parents.insert(member.clone()));
+        let mut parent_guards = Vec::with_capacity(parents.len());
+        for parent in parents {
+            parent_guards.push(self.cache.parent_mutation_lock(&parent).lock_owned().await);
+        }
+
         let (edit, current) = self.api.begin_group_edit(group).await?;
         if current.is_some() {
             return Err(Error::GroupAlreadyExists);
         }
 
         // A peer may have created or deleted a user since the last cache refresh.
-        let mut seen = HashSet::new();
-        members.retain(|member| seen.insert(member.clone()));
         for member in &members {
             let Some((user, _)) = self.api.regular_user_revision(member).await? else {
                 return Err(Error::NoSuchUser(member.clone()));
