@@ -21,7 +21,9 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{DirectoryStream, Disk, FolderScanMode, ScannerBucketPrefixScanScope, native_io};
-use crate::data_usage_define::{DataUsageCacheInfo, DataUsageCacheSource, DataUsageScanIdentity, DataUsageScanProgress};
+use crate::data_usage_define::{
+    DataUsageCacheInfo, DataUsageCacheSource, DataUsageScanIdentity, DataUsageScanPlanDigest, DataUsageScanProgress,
+};
 use crate::scanner_budget::ScannerCycleBudget;
 
 pub(super) const PARKED_DIRECTORIES_PER_DISK: usize = 32;
@@ -87,6 +89,7 @@ pub(super) struct DirectoryScope {
     source: DataUsageCacheSource,
     identity: DataUsageScanIdentity,
     progress: DataUsageScanProgress,
+    mutation_origin: Option<DataUsageScanPlanDigest>,
     mode: FolderScanMode,
     prefix_scope: Option<ScannerBucketPrefixScanScope>,
     owner: (u64, u64),
@@ -110,6 +113,7 @@ impl DirectoryScope {
             source: info.source?,
             identity: info.scan_identity.filter(DataUsageScanIdentity::is_valid)?,
             progress: info.scan_progress?,
+            mutation_origin: info.scan_mutation_origin,
             mode,
             prefix_scope,
             owner: (info.leader_epoch, info.next_cycle),
@@ -132,6 +136,9 @@ impl DirectoryScope {
         &self.endpoint
     }
     fn matches(&self, other: &Self) -> bool {
+        let same_sweep = self.progress.started_plan == other.progress.started_plan
+            || (other.mutation_origin == Some(self.progress.started_plan)
+                && other.progress.started_plan == self.progress.started_plan.unverified_after_mutation());
         self.endpoint == other.endpoint
             && self.disk.ptr_eq(&other.disk)
             && self.bucket == other.bucket
@@ -139,7 +146,7 @@ impl DirectoryScope {
             && self.identity == other.identity
             && self.mode == other.mode
             && self.prefix_scope == other.prefix_scope
-            && self.progress.started_plan == other.progress.started_plan
+            && same_sweep
             && self.watch == other.watch
             && (self.progress == other.progress || other.progress.started_plan != other.progress.requested_plan)
             && (other.continuing || self.owner == other.owner)
@@ -215,6 +222,14 @@ impl DirectoryStamp {
             None
         }
     }
+    fn same_instance(&self, current: &Self) -> bool {
+        self == current
+            || self
+                .volume_generation()
+                .zip(current.volume_generation())
+                .is_some_and(|(previous, current)| previous == current)
+    }
+
     async fn at(path: &str) -> io::Result<Self> {
         let path = PathBuf::from(path);
         crate::storage_api::ecstore_spawn_blocking_with_resource_ownership(move || {
@@ -402,7 +417,7 @@ async fn reclaim_retired(scope: &DirectoryScope, path: &Path) {
     let stale = slots.get(&candidate.0).is_some_and(|parked| {
         parked.serial == candidate.1
             && match &current {
-                Ok(stamp) => stamp != &parked.stamp,
+                Ok(stamp) => !parked.stamp.same_instance(stamp),
                 Err(error) => matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
             }
     });
@@ -432,6 +447,7 @@ pub(super) struct ScannerDirectory {
     pub(super) enumeration_only: bool,
     resumed: bool,
     pub(super) directory_replaced: bool,
+    pub(super) resumed_after_mutation: bool,
     pub(super) batch_entries: usize,
 }
 
@@ -466,6 +482,7 @@ impl ScannerDirectory {
                 enumeration_only: false,
                 resumed: false,
                 directory_replaced: false,
+                resumed_after_mutation: false,
                 batch_entries: 0,
             });
         }
@@ -481,7 +498,7 @@ impl ScannerDirectory {
     ) -> io::Result<Self> {
         // A different physical directory must never inherit old names. Directory
         // timestamps supplement (and cannot replace) the scanner's plan fences.
-        let stamp = if scope.is_some() {
+        let mut stamp = if scope.is_some() {
             Some(DirectoryStamp::at(path).await?)
         } else {
             None
@@ -500,7 +517,10 @@ impl ScannerDirectory {
             }
             slots.remove(key)
         });
-        let directory_replaced = parked.as_ref().is_some_and(|entry| Some(&entry.stamp) != stamp.as_ref());
+        let directory_replaced = parked
+            .as_ref()
+            .zip(stamp.as_ref())
+            .is_some_and(|(entry, current)| !entry.stamp.same_instance(current));
         let parked =
             parked.filter(|entry| !directory_replaced && scope.as_ref().is_some_and(|current| entry.scope.matches(current)));
         let mut resumed = parked.is_some();
@@ -509,20 +529,42 @@ impl ScannerDirectory {
             .and_then(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).clone());
         let durable_scope = scope.as_ref().map(Scope::new);
         let endpoint = scope.as_ref().map(|s| s.endpoint.clone()).unwrap_or_default();
-        let physical = scope
+        let mut physical = scope
             .as_ref()
             .zip(stamp.as_ref())
             .and_then(|(scope, stamp)| Physical::of(&scope.endpoint, stamp));
+        // Completed membership does not depend on a native read position. Keep
+        // it, and the counts it validates, for the rest of this sweep when only
+        // the directory's contents changed. Retain the times it was listed at,
+        // so every later turn still observes the change.
+        let mut restored_after_mutation = false;
+        if parked.is_none()
+            && let (Some(old), Some(current), Some(source), Some(stamp)) = (&previous, &durable_scope, &physical, &mut stamp)
+            && let Some(listed) = old.listed_before_mutation(directory_name, current, source, stamp.birth)
+        {
+            listed.apply_times(stamp);
+            physical = Some(listed.clone());
+            restored_after_mutation = true;
+        }
+        let birth = stamp.as_ref().and_then(|stamp| stamp.birth);
         let mut replaced = directory_replaced
-            || previous
-                .as_ref()
-                .is_some_and(|old| old.endpoint() == endpoint && old.physical.is_some() && old.physical != physical);
+            || (parked.is_none()
+                && previous.as_ref().is_some_and(|old| {
+                    old.endpoint() == endpoint
+                        && old.physical.is_some()
+                        && (old.physical != physical || old.birth_conflicts(birth))
+                }));
         previous = previous.filter(|old| {
             durable_scope
                 .as_ref()
-                .is_some_and(|current| old.restore_allowed(directory_name, current, &physical))
+                .is_some_and(|current| old.restore_allowed(directory_name, current, &physical, birth))
         });
+        let resumed_after_mutation =
+            restored_after_mutation || parked.as_ref().is_some_and(|entry| Some(&entry.stamp) != stamp.as_ref());
         let mut listing = if let Some(parked) = parked {
+            // The accepted names and anchor belong to the original stamp, not
+            // the re-open time. A cold reader must still reject that anchor.
+            stamp = Some(parked.stamp);
             parked.listing
         } else {
             let mut reader = None;
@@ -613,7 +655,20 @@ impl ScannerDirectory {
                 recorder.slot = slot;
                 recorder.scope = durable_scope;
             } else {
-                let recorder = Recorder::new(slot, directory_name, durable_scope, endpoint, physical, previous.as_ref());
+                let physical = if resumed_after_mutation {
+                    stamp.as_ref().and_then(|stamp| Physical::of(&endpoint, stamp))
+                } else {
+                    physical
+                };
+                let recorder = Recorder::new(
+                    slot,
+                    directory_name,
+                    durable_scope,
+                    endpoint,
+                    physical,
+                    stamp.as_ref().and_then(|stamp| stamp.birth),
+                    previous.as_ref(),
+                );
 
                 listing.work.recorder = Some(recorder);
             }
@@ -628,6 +683,7 @@ impl ScannerDirectory {
             enumeration_only: false,
             resumed,
             directory_replaced: replaced,
+            resumed_after_mutation,
             batch_entries: 0,
         })
     }

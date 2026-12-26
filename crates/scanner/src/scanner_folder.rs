@@ -1302,6 +1302,28 @@ impl FolderScanner {
                 .is_some_and(|parent| self.should_reuse_clean_root_child(folder, into, name, hash, &parent.children))
     }
 
+    fn mark_directory_mutation(&mut self) -> bool {
+        let Some(progress) = self.old_cache.info.scan_progress else {
+            return false;
+        };
+        // Bind the downgrade before a checkpoint or parent acknowledges the
+        // affected child. Older readers also reject a mixed sweep for certification.
+        let downgraded = progress.downgrade_after_mutation(self.old_cache.info.scan_mutation_origin);
+        if self.new_cache.info.scan_progress != Some(downgraded) {
+            self.new_cache.info.scan_progress = Some(downgraded);
+            self.new_cache.info.scan_mutation_origin = Some(progress.started_plan);
+            self.new_cache.info.scan_source_trees = std::mem::take(&mut self.new_cache.info.scan_source_trees)
+                .into_iter()
+                .filter_map(|(source, tree)| {
+                    Arc::unwrap_or_clone(tree)
+                        .downgrade_after_mutation(&self.old_cache.info)
+                        .map(|tree| (source, Arc::new(tree)))
+                })
+                .collect();
+        }
+        true
+    }
+
     fn can_restore_linked_child(&self, folder: &CachedFolder, into: &DataUsageEntry, name: &str) -> bool {
         self.can_reuse_covered_namespace(name, false)
             || (self.prefix_scan_scope.is_some()
@@ -2637,6 +2659,11 @@ impl FolderScanner {
             self.coverage_gap = true;
             self.resume_frontier = None;
         }
+        if dir_reader.as_ref().is_some_and(|reader| reader.resumed_after_mutation) && !self.mark_directory_mutation() {
+            return Err(ScannerError::Io(directory_cursor::directory_changed_io_error(
+                "scanner cannot observe a changed directory without a scan plan",
+            )));
+        }
         let mut pending_entry_progress = 0_u64;
         let mut last_entry_progress = self.sleeper.runtime().now_instant();
         if let Some(reader) = &mut dir_reader {
@@ -3431,23 +3458,8 @@ impl FolderScanner {
                         folder = %folder.name,
                         "Scanner directory changed after enumeration"
                     );
-                    // Bind the downgrade to the existing plan before a parent acknowledges
-                    // this child. Older readers also reject a mixed sweep for certification.
-                    let Some(progress) = self.old_cache.info.scan_progress else {
+                    if !self.mark_directory_mutation() {
                         return Err(ScannerError::Io(err));
-                    };
-                    let downgraded = progress.downgrade_after_mutation(self.old_cache.info.scan_mutation_origin);
-                    if self.new_cache.info.scan_progress != Some(downgraded) {
-                        self.new_cache.info.scan_progress = Some(downgraded);
-                        self.new_cache.info.scan_mutation_origin = Some(progress.started_plan);
-                        self.new_cache.info.scan_source_trees = std::mem::take(&mut self.new_cache.info.scan_source_trees)
-                            .into_iter()
-                            .filter_map(|(source, tree)| {
-                                Arc::unwrap_or_clone(tree)
-                                    .downgrade_after_mutation(&self.old_cache.info)
-                                    .map(|tree| (source, Arc::new(tree)))
-                            })
-                            .collect();
                     }
                     listing.abandoned_children.clear();
                     return Ok(false);
