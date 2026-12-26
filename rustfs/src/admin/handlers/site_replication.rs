@@ -5134,6 +5134,11 @@ fn apply_site_resync_target_status(bucket: &mut ResyncBucketStatus, target: &rep
 }
 
 fn summarize_site_resync_status(status: &mut SRResyncOpStatus, now: OffsetDateTime) {
+    status.updated_at = Some(now);
+    summarize_site_resync_progress(status);
+}
+
+fn summarize_site_resync_progress(status: &mut SRResyncOpStatus) {
     status.total_buckets = status.buckets.len() as u64;
     status.pending_buckets = 0;
     status.running_buckets = 0;
@@ -5159,7 +5164,6 @@ fn summarize_site_resync_status(status: &mut SRResyncOpStatus, now: OffsetDateTi
         status.failed_bytes = status.failed_bytes.saturating_add(bucket.failed_bytes);
     }
 
-    status.updated_at = Some(now);
     status.status = if status.failed_buckets > 0 { "failed" } else { "success" }.to_string();
     let has_active_buckets = status.pending_buckets > 0
         || status.running_buckets > 0
@@ -5181,7 +5185,7 @@ fn summarize_site_resync_status(status: &mut SRResyncOpStatus, now: OffsetDateTi
     }
     .to_string();
     if matches!(status.state.as_str(), "completed" | "canceled" | "failed") && status.completed_at.is_none() {
-        status.completed_at = Some(now);
+        status.completed_at = status.updated_at;
     }
     status.err_detail = if status.failed_buckets > 0 {
         format!("{} of {} buckets failed", status.failed_buckets, status.total_buckets)
@@ -6380,6 +6384,99 @@ fn cancel_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id
 
         bucket_status
     })
+}
+
+fn recorded_site_resync_status(
+    state: SiteReplicationState,
+    local_id: &str,
+    resync_id: &str,
+) -> S3Result<(String, SRResyncOpStatus)> {
+    let mut matches = state
+        .resync_status
+        .into_iter()
+        .filter(|(_, status)| !resync_id.is_empty() && status.resync_id == resync_id);
+    let (peer_id, status) = matches.next().ok_or_else(|| s3_error!(NoSuchKey, "site resync not found"))?;
+    if matches.next().is_some()
+        || local_id.is_empty()
+        || !state.peers.contains_key(local_id)
+        || peer_id.is_empty()
+        || peer_id == local_id
+        || state.peers.get(&peer_id).is_none_or(|peer| peer.deployment_id != peer_id)
+        || status.truncated
+        || !status.next_continuation_token.is_empty()
+    {
+        return Err(s3_error!(ServiceUnavailable, "site resync identity is unavailable"));
+    }
+    for bucket in &status.buckets {
+        // A v3 manifest can contain unstarted or failed buckets before a
+        // generation has been assigned to their individual target.
+        if (bucket.generation != 0 && bucket.generation != status.generation)
+            || replication_target_arn_deployment_id(&bucket.target_arn).is_some_and(|id| id != peer_id)
+        {
+            return Err(s3_error!(ServiceUnavailable, "site resync target is inconsistent"));
+        }
+    }
+    Ok((peer_id, status))
+}
+
+fn observe_site_resync_bucket(
+    bucket: &mut ResyncBucketStatus,
+    resync_id: &str,
+    live: &replication::BucketReplicationResyncStatus,
+) -> bool {
+    let Some(target) = live.targets_map.get(&bucket.target_arn) else {
+        return false;
+    };
+    if target.resync_id != resync_id
+        || (!target.bucket.is_empty() && target.bucket != bucket.bucket)
+        || target.resync_status == replication::ResyncStatusType::NoResync
+        || (site_bucket_resync_is_active(target.resync_status) && target.last_update < bucket.updated_at)
+    {
+        return false;
+    }
+    let (started, updated) = (bucket.started_at, bucket.updated_at);
+    apply_site_resync_target_status(bucket, target);
+    bucket.started_at = bucket.started_at.or(started);
+    bucket.updated_at = bucket.updated_at.max(updated);
+    true
+}
+
+/// Read one site run without admitting, recovering or persisting bucket work.
+/// Only recorded progress timestamps contribute to the returned snapshot.
+pub(super) async fn read_site_resync_status(resync_id: &str) -> S3Result<(String, SRResyncOpStatus)> {
+    let local_id = current_deployment_id().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let (peer_id, mut status) = recorded_site_resync_status(load_site_replication_state().await?, &local_id, resync_id)?;
+    let Some(pool) = current_replication_pool_handle() else {
+        return Ok((peer_id, status));
+    };
+    let recorded_update = status.updated_at;
+    let mut read_progress = false;
+    let mut changed = false;
+    for bucket in &mut status.buckets {
+        if bucket.target_arn.is_empty() || !matches!(bucket.status.as_str(), "pending" | "running" | "started" | "conflict") {
+            continue;
+        }
+        read_progress = true;
+        let live = pool
+            .get_bucket_resync_status(&bucket.bucket)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable, "site resync progress is unavailable"))?;
+        if observe_site_resync_bucket(bucket, resync_id, &live) {
+            status.updated_at = status.updated_at.max(bucket.updated_at);
+            changed = true;
+        }
+    }
+    if read_progress {
+        // A cancel or replacement can race the independent per-bucket reads.
+        let (current_peer, current) = recorded_site_resync_status(load_site_replication_state().await?, &local_id, resync_id)?;
+        if current_peer != peer_id || current.generation != status.generation || current.updated_at != recorded_update {
+            return Err(s3_error!(ServiceUnavailable, "site resync changed during the read"));
+        }
+    }
+    if changed {
+        summarize_site_resync_progress(&mut status);
+    }
+    Ok((peer_id, status))
 }
 
 fn refresh_site_resync_status<'a>(mut status: SRResyncOpStatus, peer: &'a PeerInfo) -> BoxFuture<'a, SRResyncOpStatus> {

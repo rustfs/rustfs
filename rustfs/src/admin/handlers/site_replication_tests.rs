@@ -8627,6 +8627,158 @@ fn test_remove_all_purges_local_state_unconditionally() {
     );
 }
 
+fn site_resync_read_fixture() -> SiteReplicationState {
+    let mut state = state_with_peer("remote", "http://data.example:9000");
+    state
+        .peers
+        .extend(state_with_peer("local", "http://local.example:9000").peers);
+    state.resync_status.insert(
+        "remote".into(),
+        SRResyncOpStatus {
+            resync_id: "run-1".into(),
+            op_type: SITE_REPL_RESYNC_START.into(),
+            state: "running".into(),
+            generation: 7,
+            updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+            buckets: vec![
+                ResyncBucketStatus {
+                    bucket: "photos".into(),
+                    target_arn: "arn:minio:replication::remote:photos".into(),
+                    generation: 7,
+                    status: "running".into(),
+                    updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+                    ..Default::default()
+                },
+                ResyncBucketStatus {
+                    bucket: "pending".into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    state
+}
+
+#[test]
+fn site_resync_read_matches_only_the_exact_run_and_returns_the_full_manifest() {
+    let state = site_resync_read_fixture();
+    for id in ["", "run", "run-1 ", "RUN-1", "remote", "http://data.example:9000"] {
+        let error = recorded_site_resync_status(state.clone(), "local", id).expect_err("unknown run");
+        assert_eq!(error.code(), &S3ErrorCode::NoSuchKey);
+    }
+    let (peer_id, status) = recorded_site_resync_status(state, "local", "run-1").expect("recorded run");
+    assert_eq!(peer_id, "remote");
+    assert_eq!(status.generation, 7);
+    assert_eq!(status.buckets.len(), 2);
+    assert_eq!(status.buckets[1].status, "pending");
+    assert_eq!(status.buckets[1].generation, 0);
+    assert!(status.buckets[1].target_arn.is_empty());
+}
+
+#[test]
+fn site_resync_read_rejects_ambiguous_local_or_reassigned_runs() {
+    let rejected = |state| {
+        let error = recorded_site_resync_status(state, "local", "run-1").expect_err("unsafe identity");
+        assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+    };
+    let mut duplicate = site_resync_read_fixture();
+    duplicate
+        .peers
+        .extend(state_with_peer("other", "http://other.example:9000").peers);
+    duplicate
+        .resync_status
+        .insert("other".into(), duplicate.resync_status["remote"].clone());
+    rejected(duplicate);
+
+    let mut orphan = site_resync_read_fixture();
+    orphan.peers.remove("remote");
+    orphan
+        .peers
+        .extend(state_with_peer("replacement", "http://data.example:9000").peers);
+    rejected(orphan);
+
+    let mut local = site_resync_read_fixture();
+    let mut run = local.resync_status.remove("remote").expect("run");
+    run.buckets.clear();
+    local.resync_status.insert("local".into(), run);
+    rejected(local);
+
+    let mut wrong_generation = site_resync_read_fixture();
+    wrong_generation.resync_status.get_mut("remote").expect("run").buckets[0].generation = 6;
+    rejected(wrong_generation);
+    let mut wrong_target = site_resync_read_fixture();
+    wrong_target.resync_status.get_mut("remote").expect("run").buckets[0].target_arn =
+        "arn:rustfs:replication::other:photos".into();
+    rejected(wrong_target);
+}
+
+#[test]
+fn site_resync_read_ignores_progress_for_another_target_bucket_or_run() {
+    let (_, status) = recorded_site_resync_status(site_resync_read_fixture(), "local", "run-1").expect("run");
+    let mut bucket = status.buckets[0].clone();
+    let original = serde_json::to_value(&bucket).expect("bucket");
+    for (arn, name, id) in [
+        ("other", "photos", "run-1"),
+        (bucket.target_arn.as_str(), "other", "run-1"),
+        (bucket.target_arn.as_str(), "photos", "run-2"),
+    ] {
+        let mut live = replication::BucketReplicationResyncStatus::default();
+        live.targets_map.insert(
+            arn.into(),
+            replication::TargetReplicationResyncStatus {
+                resync_id: id.into(),
+                bucket: name.into(),
+                replicated_count: 999,
+                resync_status: replication::ResyncStatusType::ResyncCompleted,
+                ..Default::default()
+            },
+        );
+        let mut observed = bucket.clone();
+        assert!(!observe_site_resync_bucket(&mut observed, "run-1", &live));
+        assert_eq!(serde_json::to_value(&observed).expect("bucket"), original);
+    }
+    assert!(!observe_site_resync_bucket(
+        &mut bucket,
+        "run-1",
+        &replication::BucketReplicationResyncStatus::default()
+    ));
+}
+
+#[test]
+fn site_resync_read_uses_observed_progress_without_changing_the_snapshot_clock() {
+    let (_, mut status) = recorded_site_resync_status(site_resync_read_fixture(), "local", "run-1").expect("run");
+    status.buckets.pop();
+    let timestamp = OffsetDateTime::from_unix_timestamp(123).expect("observation time");
+    let mut live = replication::BucketReplicationResyncStatus::default();
+    live.targets_map.insert(
+        status.buckets[0].target_arn.clone(),
+        replication::TargetReplicationResyncStatus {
+            resync_id: "run-1".into(),
+            bucket: "photos".into(),
+            replicated_count: 9,
+            replicated_size: 72,
+            last_update: Some(timestamp),
+            resync_status: replication::ResyncStatusType::ResyncCompleted,
+            ..Default::default()
+        },
+    );
+    let mut snapshot = None;
+    for _ in 0..2 {
+        assert!(observe_site_resync_bucket(&mut status.buckets[0], "run-1", &live));
+        status.updated_at = status.updated_at.max(status.buckets[0].updated_at);
+        summarize_site_resync_progress(&mut status);
+        assert_eq!((status.completed_buckets, status.replicated_objects, status.replicated_bytes), (1, 9, 72));
+        assert_eq!(status.updated_at, Some(timestamp));
+        assert_eq!(status.completed_at, Some(timestamp));
+        let encoded = serde_json::to_vec(&status).expect("snapshot");
+        if let Some(previous) = snapshot.replace(encoded.clone()) {
+            assert_eq!(previous, encoded);
+        }
+    }
+}
+
 #[test]
 fn site_resync_summary_reports_partial_failure_and_clamps_counters() {
     let now = OffsetDateTime::now_utc();
