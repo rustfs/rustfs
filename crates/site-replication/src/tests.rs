@@ -45,6 +45,43 @@ pub(crate) struct StubSiteReplicationHost;
 
 pub(crate) static TEST_HOST: StubSiteReplicationHost = StubSiteReplicationHost;
 
+struct StubStateLockProbe {
+    lock: tokio::sync::RwLock<()>,
+    state_json: Vec<u8>,
+}
+
+static STUB_STATE_LOCK_PROBE: std::sync::Mutex<Option<Arc<StubStateLockProbe>>> = std::sync::Mutex::new(None);
+
+struct StubConfigReadTx {
+    state_json: Vec<u8>,
+}
+
+#[async_trait]
+impl ConfigObjectReadTx for StubConfigReadTx {
+    async fn read_no_lock(&self, _path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(Some(self.state_json.clone()))
+    }
+}
+
+struct StubConfigWriteTx {
+    state_json: Vec<u8>,
+}
+
+#[async_trait]
+impl ConfigObjectWriteTx for StubConfigWriteTx {
+    async fn read_no_lock(&self, _path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(Some(self.state_json.clone()))
+    }
+
+    async fn save_no_lock(&self, _path: &str, _data: Vec<u8>) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn delete_no_lock(&self, _path: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl SiteReplicationHost for StubSiteReplicationHost {
     fn current_region(&self) -> Option<String> {
@@ -88,23 +125,40 @@ impl SiteReplicationHost for StubSiteReplicationHost {
     }
 
     async fn read_config(&self, _path: &str) -> Result<Option<Vec<u8>>, ConfigLockError> {
-        Err(ConfigLockError::NotInit)
+        match STUB_STATE_LOCK_PROBE.lock().expect("state lock probe").clone() {
+            Some(probe) => Ok(Some(probe.state_json.clone())),
+            None => Err(ConfigLockError::NotInit),
+        }
     }
 
     async fn with_config_write_lock(
         &self,
         _path: String,
-        _operation: ConfigWriteLockOp,
+        operation: ConfigWriteLockOp,
     ) -> Result<S3Result<BoxedAny>, ConfigLockError> {
-        Err(ConfigLockError::NotInit)
+        let Some(probe) = STUB_STATE_LOCK_PROBE.lock().expect("state lock probe").clone() else {
+            return Err(ConfigLockError::NotInit);
+        };
+        let _guard = probe.lock.write().await;
+        let tx: Box<dyn ConfigObjectWriteTx> = Box::new(StubConfigWriteTx {
+            state_json: probe.state_json.clone(),
+        });
+        Ok(operation(tx).await)
     }
 
     async fn with_config_read_lock(
         &self,
         _path: String,
-        _operation: ConfigReadLockOp,
+        operation: ConfigReadLockOp,
     ) -> Result<S3Result<BoxedAny>, ConfigLockError> {
-        Err(ConfigLockError::NotInit)
+        let Some(probe) = STUB_STATE_LOCK_PROBE.lock().expect("state lock probe").clone() else {
+            return Err(ConfigLockError::NotInit);
+        };
+        let _guard = probe.lock.read().await;
+        let tx: Box<dyn ConfigObjectReadTx> = Box::new(StubConfigReadTx {
+            state_json: probe.state_json.clone(),
+        });
+        Ok(operation(tx).await)
     }
 
     async fn get_site_replicator_service_account_secret(&self, _access_key: &str) -> S3Result<String> {
@@ -4218,6 +4272,92 @@ async fn spawn_reached_probe_peer() -> (String, Arc<AtomicBool>, tokio::task::Jo
             .await;
     });
     (endpoint, reached, server)
+}
+
+#[tokio::test]
+#[serial]
+async fn test_retry_delivery_releases_state_read_lock_before_sending() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind receiver peer");
+    let endpoint = format!("http://{}", listener.local_addr().expect("receiver peer address"));
+    let mut peer_info = peer("remote", &endpoint);
+    peer_info.deployment_id = "remote".to_string();
+    let mut state = SiteReplicationState {
+        name: "local".to_string(),
+        service_account_access_key: "site-replicator-0".to_string(),
+        ..Default::default()
+    };
+    state.peers.insert("remote".to_string(), peer_info.clone());
+    let probe = Arc::new(StubStateLockProbe {
+        lock: tokio::sync::RwLock::new(()),
+        state_json: serde_json::to_vec(&state).expect("serialize test state"),
+    });
+    *STUB_STATE_LOCK_PROBE.lock().expect("state lock probe") = Some(probe);
+    let receiver_write_acquired = Arc::new(AtomicBool::new(false));
+    let acquired_by_server = receiver_write_acquired.clone();
+    let server = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let Ok(read) = stream.read(&mut buffer).await else {
+                return;
+            };
+            if read == 0 {
+                return;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let write_result = TEST_HOST
+            .with_config_write_lock(
+                "test-state".to_string(),
+                Box::new(|_tx: Box<dyn ConfigObjectWriteTx>| -> BoxFuture<'static, S3Result<BoxedAny>> {
+                    Box::pin(async move { Ok(Box::new(()) as BoxedAny) })
+                }),
+            )
+            .await;
+        if write_result.is_ok() {
+            acquired_by_server.store(true, Ordering::SeqCst);
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await;
+    });
+    let result = temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &peer_info)
+            .await
+            .expect("build loopback peer transport");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            send_retry_request_if_peer_current(
+                &TEST_HOST,
+                &peer_info,
+                &transport,
+                "/rustfs/admin/v3/site-replication/peer/iam-item",
+                "site-replicator-0",
+                "site-replicator-secret",
+                serde_json::json!({"type": "policy", "name": "p"}),
+            ),
+        )
+        .await
+    })
+    .await;
+    *STUB_STATE_LOCK_PROBE.lock().expect("state lock probe") = None;
+    server.abort();
+    assert!(
+        result
+            .expect("retry delivery must finish without waiting on its own state read lock")
+            .expect("retry delivery result"),
+        "the current peer must receive the retry request"
+    );
+    assert!(
+        receiver_write_acquired.load(Ordering::SeqCst),
+        "the receiver must take its state write transaction while the sender delivers"
+    );
 }
 
 /// Three-peer runtime whose local peer is `local`; BTreeMap order visits the
