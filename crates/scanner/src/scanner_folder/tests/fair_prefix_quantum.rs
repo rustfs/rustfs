@@ -65,6 +65,192 @@ async fn open_fixture_disk(disk_root: &std::path::Path) -> Arc<Disk> {
 
 #[tokio::test(start_paused = true)]
 #[serial]
+async fn completing_a_sweep_retires_its_parked_work_on_the_previous_replica() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    let cache = seed_flat_bucket(&first, 40).await;
+    seed_flat_bucket(&second, 40).await;
+    let a = open_fixture_disk(&first).await;
+    let b = open_fixture_disk(&second).await;
+    let disks = vec![a.clone(), b.clone()];
+    let parent = CancellationToken::new();
+    let budget = ScannerCycleBudget::new_with_progress_tracking(
+        &parent,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(6),
+            ..Default::default()
+        },
+    );
+    let Err(ScannerError::PartialCache(partial)) = scan_data_folder(
+        budget.token(),
+        budget,
+        disks.clone(),
+        a.clone(),
+        cache,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+    )
+    .await
+    else {
+        panic!("the first replica must stop on its budget");
+    };
+    let first_bucket = first.join("bucket");
+    let first_bucket = first_bucket.to_str().expect("fixture path");
+    assert!(super::super::directory_cursor::is_parked(first_bucket));
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
+    let finished = scan_data_folder(
+        budget.token(),
+        budget,
+        disks,
+        b,
+        *partial,
+        None,
+        HealScanMode::Normal,
+        SCANNER_SLEEPER.clone(),
+    )
+    .await
+    .expect("the second replica completes the sweep");
+    assert!(finished.info.snapshot_complete);
+    assert!(
+        !super::super::directory_cursor::is_parked(first_bucket),
+        "a completed sweep may not leave another replica's work eligible for future adoption"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial]
+async fn parked_directory_cannot_cross_a_sweep_completed_in_another_process() {
+    const CHILD_ROOT: &str = "RUSTFS_TEST_PARKED_SWEEP_CHILD_ROOT";
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    let walk = async {
+        if let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) {
+            let first = tokio::fs::read(root.join("first.cache"))
+                .await
+                .expect("read first sweep checkpoint");
+            let cache = DataUsageCache::unmarshal(&first).expect("decode first sweep checkpoint");
+            let plan = cache.info.scan_progress.expect("first sweep plan").started_plan;
+            let a = root.join("a");
+            let b = root.join("b");
+            let finished = scan_one_replica_round(&b, Some(&a), cache, Default::default()).await;
+            assert!(finished.finished, "the second process must complete the first sweep");
+            let mut next = finished.outcome;
+            let identity = next.info.scan_identity.expect("bucket identity");
+            let source = next.info.source.expect("logical source");
+            // A different reuse plan requires a new walk without changing the traversal plan.
+            next.prepare_bucket_checkpoint_with_coverage(
+                "bucket",
+                2,
+                next.info.leader_epoch,
+                source,
+                crate::DataUsageScanPlanDigest([99; 32]),
+                plan,
+                identity,
+            );
+            assert!(!next.has_scan_position(), "the old sweep's positions were retired");
+            let second = scan_one_replica_round(&b, Some(&a), next, config).await;
+            assert!(!second.finished && second.outcome.has_scan_position());
+            tokio::fs::write(
+                root.join("second.cache"),
+                second.outcome.marshal_msg().expect("encode second sweep checkpoint"),
+            )
+            .await
+            .expect("pass the second sweep checkpoint to the first process");
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("fixture directory");
+        let root = temp.path();
+        let a = root.join("a");
+        let b = root.join("b");
+        let initial = seed_flat_bucket(&a, 40).await;
+        seed_flat_bucket(&b, 40).await;
+        let bucket = a.join("bucket");
+        if !directory_fixture_has_birth(&bucket) {
+            return;
+        }
+        set_directory_fixture_time(&bucket, 0);
+        let disk = open_fixture_disk(&a).await;
+        let peer = open_fixture_disk(&b).await;
+        let disks = vec![disk.clone(), peer];
+        let parent = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, config);
+        let Err(ScannerError::PartialCache(first)) = scan_data_folder(
+            budget.token(),
+            budget,
+            disks.clone(),
+            disk.clone(),
+            initial,
+            None,
+            HealScanMode::Normal,
+            SCANNER_SLEEPER.clone(),
+        )
+        .await
+        else {
+            panic!("the first process must park a partial sweep");
+        };
+        let bucket_path = bucket.to_str().expect("fixture path");
+        assert!(super::super::directory_cursor::is_parked(bucket_path));
+        tokio::fs::write(root.join("first.cache"), first.marshal_msg().expect("encode first sweep checkpoint"))
+            .await
+            .expect("pass the first sweep checkpoint to the second process");
+
+        let name = format!(
+            "{}::parked_directory_cannot_cross_a_sweep_completed_in_another_process",
+            module_path!().split_once("::").expect("crate-qualified module").1,
+        );
+        let mut child = tokio::process::Command::new(std::env::current_exe().expect("current libtest binary"));
+        child.arg("--exact").arg(name).env(CHILD_ROOT, root).kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(30), child.output())
+            .await
+            .expect("bounded child process")
+            .expect("launch second scanner process");
+        assert!(
+            output.status.success(),
+            "second scanner process: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            super::super::directory_cursor::is_parked(bucket_path),
+            "another process cannot retire this slot"
+        );
+
+        let bytes = tokio::fs::read(root.join("second.cache"))
+            .await
+            .expect("read second sweep checkpoint");
+        let second = DataUsageCache::unmarshal(&bytes).expect("decode second sweep checkpoint");
+        super::checkpoint_fixture::write_checkpoint_object(&a, "object-new", &[(Some(Uuid::from_u128(100)), 9)]).await;
+        set_directory_fixture_time(&bucket, 1);
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
+        let observed = match scan_data_folder(
+            budget.token(),
+            budget,
+            disks,
+            disk,
+            second,
+            None,
+            HealScanMode::Normal,
+            SCANNER_SLEEPER.clone(),
+        )
+        .await
+        {
+            Ok(cache) => cache,
+            Err(ScannerError::PartialCache(cache)) => *cache,
+            Err(error) => panic!("the second sweep must return an observation: {error}"),
+        };
+        let usage = observed.checked_flatten("bucket").expect("second sweep usage");
+        assert_eq!((usage.objects, usage.size), (41, 49), "the second sweep must read the new child");
+    };
+    super::super::TEST_FORCE_COMPACTION_WIDTH.scope(16, walk).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[serial]
 async fn wide_directory_runtime_budget_reaches_eof() {
     const WIDTH: usize = 48;
     const ROUNDS: usize = 16;
@@ -128,6 +314,353 @@ async fn wide_directory_runtime_budget_reaches_eof() {
         );
     };
     SLOW_DIRECTORY.scope((disk.path().join("bucket"), Cell::new(0)), scan).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn changed_parked_directory_reaches_eof_across_runtime_deadlines() {
+    assert_changed_parked_directory_converges(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn changed_parked_directory_keeps_compacted_child_progress() {
+    assert_changed_parked_directory_converges(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial]
+async fn changed_parked_directory_reclassifies_erasure_candidates() {
+    use super::super::FolderScanMode;
+    use super::super::directory_cursor::{DirectoryScope, ScannerDirectory, is_parked};
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let cache = seed_flat_bucket(&disk_root, 2).await;
+    let disk = open_fixture_disk(&disk_root).await;
+    let name = "bucket/01234567-89ab-cdef-0123-456789abcdef";
+    let path = disk_root.join(name);
+    std::fs::create_dir(&path).expect("candidate directory");
+    if !directory_fixture_has_birth(&path) {
+        return;
+    }
+    set_directory_fixture_time(&path, 0);
+    let mode = FolderScanMode::ErasureCandidate {
+        reuse_namespace: false,
+        parent_has_metadata: false,
+    };
+    let scope = || DirectoryScope::new(&disk, &cache, mode, None).expect("candidate scope");
+    let path_str = path.to_str().expect("candidate path");
+    let parent = CancellationToken::new();
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
+    let mut initial = ScannerDirectory::open(path_str, name, Some(scope()), budget.clone(), None)
+        .await
+        .expect("open before mutation");
+    assert!(initial.peek_entry().await.expect("read empty candidate").is_none());
+    assert!(initial.finished_listing());
+    budget.cancel_for_runtime();
+    drop(initial);
+    assert!(is_parked(path_str));
+
+    std::fs::write(path.join("part.1"), b"fixture").expect("add a part between scanner turns");
+    set_directory_fixture_time(&path, 1);
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
+    let mut reopened = ScannerDirectory::open(path_str, name, Some(scope()), budget, None)
+        .await
+        .expect("open after mutation");
+    let part = reopened
+        .peek_entry()
+        .await
+        .expect("read part")
+        .expect("new part must be detected");
+    assert_eq!(part.file_name(), "part.1");
+    assert!(!reopened.continues_stream());
+}
+
+#[cfg(target_os = "linux")]
+fn set_directory_fixture_time(path: &std::path::Path, turn: u64) {
+    let modified = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + turn * 2);
+    std::fs::File::open(path)
+        .expect("open fixture directory")
+        .set_modified(modified)
+        .expect("set fixture directory modification time");
+}
+
+#[cfg(target_os = "linux")]
+fn directory_fixture_has_birth(path: &std::path::Path) -> bool {
+    let available = std::fs::metadata(path).expect("fixture directory metadata").created().is_ok();
+    if !available {
+        eprintln!("skipping creation-time-dependent assertions on this filesystem");
+    }
+    available
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_changed_parked_directory_converges(compact: bool) {
+    const WIDTH: usize = 40;
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let mut cache = seed_flat_bucket(&disk_root, WIDTH).await;
+    let disk = open_fixture_disk(&disk_root).await;
+    let bucket = disk_root.join("bucket");
+    if !directory_fixture_has_birth(&bucket) {
+        return;
+    }
+    let marker = bucket.join("transient-empty-directory");
+    let parent = CancellationToken::new();
+    let config = ScannerCycleBudgetConfig {
+        max_duration: (!compact).then_some(8 * PHYSICAL_READ_COST),
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    let walk = async {
+        for turn in 0..24 {
+            if turn % 2 == 1 {
+                std::fs::create_dir(&marker).expect("add a direct child between turns");
+            } else if turn != 0 {
+                std::fs::remove_dir(&marker).expect("delete a direct child between turns");
+            }
+            set_directory_fixture_time(&bucket, turn);
+            let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, config);
+            let result = scan_data_folder(
+                budget.token(),
+                budget,
+                vec![disk.clone()],
+                disk.clone(),
+                cache,
+                None,
+                HealScanMode::Normal,
+                SCANNER_SLEEPER.clone(),
+            )
+            .await;
+            let Err(ScannerError::PartialCache(partial)) = result else {
+                panic!("turn {turn} must stay uncertified while the directory changes: {result:?}");
+            };
+            assert!(!partial.info.snapshot_complete);
+            assert!(!partial.info.lkg_snapshot_complete);
+            if let Some(observation) = partial.completed_bucket_observation() {
+                assert!(turn >= 2, "the test must cross multiple budget boundaries");
+                assert_eq!((observation.entry.objects, observation.entry.size), (WIDTH, WIDTH));
+                let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
+                let complete = scan_data_folder(
+                    budget.token(),
+                    budget,
+                    vec![disk.clone()],
+                    disk.clone(),
+                    *partial,
+                    None,
+                    HealScanMode::Normal,
+                    SCANNER_SLEEPER.clone(),
+                )
+                .await
+                .expect("verify usage after changes stop");
+                assert!(complete.info.snapshot_complete);
+                let total = complete
+                    .checked_flatten_complete_scope("bucket")
+                    .expect("verified bucket usage");
+                assert_eq!((total.objects, total.size), (WIDTH, WIDTH));
+                return;
+            }
+            cache = DataUsageCache::unmarshal(&partial.marshal_msg().expect("persist partial progress"))
+                .expect("reload partial progress");
+        }
+        panic!("directory mutation prevented an observation across 24 bounded turns (compacted: {compact})");
+    };
+    if compact {
+        super::super::TEST_FORCE_COMPACTION_WIDTH.scope(16, walk).await;
+    } else {
+        SLOW_DIRECTORY.scope((bucket.clone(), Cell::new(0)), walk).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn restart_after_mutation_keeps_linked_child_progress() {
+    assert_restart_after_mutation_converges(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn restart_after_mutation_keeps_compacted_child_progress() {
+    assert_restart_after_mutation_converges(true).await;
+}
+
+/// One process lifetime, and how many native reads it spent on the bucket.
+#[cfg(target_os = "linux")]
+async fn restart_and_count_reads(
+    disk_root: &std::path::Path,
+    cache: DataUsageCache,
+    config: ScannerCycleBudgetConfig,
+) -> (RestartRound, usize) {
+    let bucket = disk_root.join("bucket").canonicalize().expect("physical bucket path");
+    SLOW_DIRECTORY
+        .scope((bucket, Cell::new(0)), async {
+            let round = scan_one_restart_round(disk_root, cache, config).await;
+            (round, SLOW_DIRECTORY.with(|(_, reads)| reads.get()))
+        })
+        .await
+}
+
+/// Every round uses a new disk handle and a decoded cache, so no in-memory
+/// listing can help. A direct child changes before each of them.
+#[cfg(target_os = "linux")]
+async fn assert_restart_after_mutation_converges(compact: bool) {
+    use super::checkpoint_fixture::write_checkpoint_object;
+    const WIDTH: usize = 40;
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let initial = seed_flat_bucket(&disk_root, WIDTH).await;
+    let bucket = disk_root.join("bucket");
+    if !directory_fixture_has_birth(&bucket) {
+        return;
+    }
+    set_directory_fixture_time(&bucket, 0);
+    let marker = bucket.join("transient-empty-directory");
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    let walk = async {
+        let first = scan_one_restart_round(&disk_root, initial.clone(), config).await;
+        assert!(!first.finished);
+        assert!(
+            first.outcome.info.scan_directory_work[0].listing_position().1,
+            "the listing must be complete"
+        );
+        let mut cache = first.outcome;
+        // This key sorts inside the counted range and belongs to the next sweep.
+        write_checkpoint_object(&disk_root, "object-0000-late", &[(Some(Uuid::from_u128(900)), 11)]).await;
+        let mut observed = None;
+        for round in 1..12 {
+            if round % 2 == 1 {
+                std::fs::create_dir(&marker).expect("add a direct child between processes");
+            } else {
+                std::fs::remove_dir(&marker).expect("delete a direct child between processes");
+            }
+            set_directory_fixture_time(&bucket, round);
+            let before = cache.durable_scan_progress();
+            let (step, reads) = restart_and_count_reads(&disk_root, cache, config).await;
+            assert!(!step.finished, "a sweep that spans a change must stay uncertified");
+            assert!(!step.outcome.info.snapshot_complete && !step.outcome.info.lkg_snapshot_complete);
+            assert_eq!(reads, 0, "round {round} listed the completed directory again");
+            cache = step.outcome;
+            if let Some(observation) = cache.completed_bucket_observation() {
+                observed = Some((observation.entry.objects, observation.entry.size));
+                break;
+            }
+            assert!(
+                cache.durable_scan_progress().advanced_from(&before),
+                "round {round} lost its counted children"
+            );
+            let progress = cache.info.scan_progress.expect("active sweep");
+            assert_ne!(progress.started_plan, progress.requested_plan, "round {round} saved a clean partial");
+        }
+        assert_eq!(observed, Some((WIDTH, WIDTH)), "the sweep must count its original membership");
+        let settled = run_until_finished(&disk_root, cache, config, 12).await;
+        let fresh = run_until_finished(&disk_root, initial, Default::default(), 1).await;
+        let total = |cache: &DataUsageCache| {
+            let total = cache.checked_flatten("bucket").expect("verified bucket usage");
+            (total.objects, total.size)
+        };
+        assert_eq!(total(&settled), (WIDTH + 1, WIDTH + 11));
+        assert_eq!(total(&settled), total(&fresh));
+    };
+    if compact {
+        super::super::TEST_FORCE_COMPACTION_WIDTH.scope(16, walk).await;
+    } else {
+        walk.await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn restart_after_mutation_rejects_counts_from_an_unproven_directory() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    super::super::TEST_FORCE_COMPACTION_WIDTH
+        .scope(16, async {
+            for case in ["same", "legacy", "reused-inode", "different-birth-only", "replaced"] {
+                let disk_root = temp.path().join(case);
+                let mut cache = seed_flat_bucket(&disk_root, 40).await;
+                let bucket = disk_root.join("bucket");
+                if matches!(case, "same" | "reused-inode" | "different-birth-only") && !directory_fixture_has_birth(&bucket) {
+                    continue;
+                }
+                set_directory_fixture_time(&bucket, 0);
+                for _ in 0..2 {
+                    cache = scan_one_restart_round(&disk_root, cache, config).await.outcome;
+                }
+                let counted = cache.checked_flatten("bucket").expect("partial bucket").objects;
+                assert!(counted > 6, "{case}: the fixture must hold counted children");
+                match case {
+                    "legacy" => cache.info.scan_directory_work[0].replace_birth(None),
+                    "reused-inode" | "different-birth-only" => {
+                        cache.info.scan_directory_work[0].replace_birth(Some(std::time::SystemTime::UNIX_EPOCH));
+                    }
+                    "replaced" => {
+                        std::fs::rename(&bucket, disk_root.join("previous")).expect("move the listed directory away");
+                        std::fs::create_dir(&bucket).expect("create its successor");
+                        for entry in std::fs::read_dir(disk_root.join("previous")).expect("previous children") {
+                            let entry = entry.expect("previous child");
+                            std::fs::rename(entry.path(), bucket.join(entry.file_name())).expect("move child");
+                        }
+                    }
+                    _ => {}
+                }
+                if case != "different-birth-only" {
+                    std::fs::create_dir(bucket.join("transient-empty-directory")).expect("change the directory");
+                    set_directory_fixture_time(&bucket, 1);
+                }
+                let (next, reads) = restart_and_count_reads(&disk_root, cache, config).await;
+                let total = next.outcome.checked_flatten("bucket").expect("resumed bucket").objects;
+                if case == "same" {
+                    assert_eq!(reads, 0);
+                    assert!(total > counted);
+                } else {
+                    assert!(reads > 40, "{case}: the directory must be listed again, not read {reads} times");
+                    assert!(total <= 6, "{case}: kept {total} objects counted for another directory");
+                }
+            }
+        })
+        .await;
+}
+
+/// A native read position is only valid for unchanged contents.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn restart_resumes_an_unfinished_listing_only_without_a_mutation() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let config = ScannerCycleBudgetConfig {
+        max_entries: Some(8),
+        ..Default::default()
+    };
+    let mut reads = Vec::new();
+    for changed in [false, true] {
+        let disk_root = temp.path().join(changed.to_string());
+        let cache = seed_flat_bucket(&disk_root, 40).await;
+        set_directory_fixture_time(&disk_root.join("bucket"), 0);
+        let first = scan_one_restart_round(&disk_root, cache, config).await.outcome;
+        let position = |cache: &DataUsageCache| cache.info.scan_directory_work[0].listing_position();
+        assert_eq!(position(&first), (8, false));
+        if changed {
+            std::fs::create_dir(disk_root.join("bucket/transient-empty-directory")).expect("change the directory");
+            set_directory_fixture_time(&disk_root.join("bucket"), 1);
+        }
+        let (next, count) = restart_and_count_reads(&disk_root, first, config).await;
+        assert!(!position(&next.outcome).1);
+        reads.push(count);
+    }
+    assert!(reads[0] <= 10, "an unchanged listing must continue from its position: {reads:?}");
+    assert!(reads[1] >= reads[0] + 8, "a changed listing must start over: {reads:?}");
 }
 
 /// A count budget is the operator's total work limit. It must also stop the
@@ -1214,7 +1747,115 @@ async fn wide_directory_deleted_bucket_releases_a_slot_under_pressure() {
         .expect("admit after retirement");
     drop(directory);
     assert!(is_parked(next), "an obsolete source must not indefinitely exclude new work");
-    super::super::directory_cursor::forget_bucket(&disk, &cache.info);
+    super::super::directory_cursor::forget_bucket(&cache.info);
+}
+
+#[tokio::test]
+#[serial]
+async fn parked_directory_pressure_evicts_superseded_sweeps_but_not_other_owners() {
+    use super::super::directory_cursor::{DirectoryScope, PARKED_DIRECTORIES_PER_DISK, ScannerDirectory, is_parked};
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let root = temp.path().join("disk");
+    let current = seed_flat_bucket(&root, 0).await;
+    let disk = open_fixture_disk(&root).await;
+    let mut old = current.clone();
+    old.info.next_cycle -= 1;
+    old.info.scan_sweep_id = Some(Uuid::new_v4());
+    let mut newer = current.clone();
+    newer.info.next_cycle += 1;
+    newer.info.scan_sweep_id = Some(Uuid::new_v4());
+    let mut other_bucket = old.clone();
+    other_bucket.info.name = "other-bucket".to_owned();
+    let mut same_owner = old.clone();
+    same_owner.info.next_cycle = current.info.next_cycle;
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&CancellationToken::new(), ScannerCycleBudgetConfig::default());
+    budget.cancel_for_runtime();
+    let mut protected = Vec::new();
+    for i in 0..PARKED_DIRECTORIES_PER_DISK {
+        let cache = match i {
+            0 => &newer,
+            1 => &other_bucket,
+            2 => &same_owner,
+            _ => &old,
+        };
+        let path = root.join(format!("parked-{i}"));
+        tokio::fs::create_dir(&path).await.expect("create directory");
+        let scope = DirectoryScope::new(&disk, cache, FolderScanMode::Namespace, None).expect("parked scope");
+        let directory =
+            ScannerDirectory::open(path.to_str().expect("fixture path"), &cache.info.name, Some(scope), budget.clone(), None)
+                .await
+                .expect("open directory");
+        drop(directory);
+        assert!(is_parked(path.to_str().expect("fixture path")));
+        if i < 3 {
+            protected.push(path);
+        }
+    }
+
+    let path = root.join("current");
+    tokio::fs::create_dir(&path)
+        .await
+        .expect("create directory for the current sweep");
+    let path = path.to_str().expect("fixture path");
+    let scope = DirectoryScope::new(&disk, &current, FolderScanMode::Namespace, None).expect("current scope");
+    let directory = ScannerDirectory::open(path, "bucket", Some(scope), budget, None)
+        .await
+        .expect("open new directory");
+    drop(directory);
+    assert!(is_parked(path), "a live directory from an older sweep must release its slot");
+    for path in protected {
+        assert!(is_parked(path.to_str().expect("fixture path")), "{path:?} is not superseded");
+    }
+    super::super::directory_cursor::forget_bucket(&newer.info);
+    super::super::directory_cursor::forget_bucket(&other_bucket.info);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial]
+async fn parked_directory_pressure_reclaims_changed_erasure_candidates() {
+    use super::super::directory_cursor::{DirectoryScope, PARKED_DIRECTORIES_PER_DISK, ScannerDirectory, is_parked};
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let root = temp.path().join("disk");
+    let cache = seed_flat_bucket(&root, 0).await;
+    let disk = open_fixture_disk(&root).await;
+    let mode = FolderScanMode::ErasureCandidate {
+        reuse_namespace: false,
+        parent_has_metadata: false,
+    };
+    let scope = DirectoryScope::new(&disk, &cache, mode, None).expect("candidate scope");
+    let budget = ScannerCycleBudget::new_with_progress_tracking(&CancellationToken::new(), ScannerCycleBudgetConfig::default());
+    budget.cancel_for_runtime();
+    let mut candidates = Vec::new();
+    for i in 0..PARKED_DIRECTORIES_PER_DISK {
+        let path = root.join(format!("candidate-{i}"));
+        tokio::fs::create_dir(&path).await.expect("create candidate directory");
+        set_directory_fixture_time(&path, 0);
+        let directory =
+            ScannerDirectory::open(path.to_str().expect("fixture path"), "bucket", Some(scope.clone()), budget.clone(), None)
+                .await
+                .expect("open candidate");
+        drop(directory);
+        candidates.push(path);
+    }
+    for path in candidates {
+        assert!(is_parked(path.to_str().expect("fixture path")));
+        tokio::fs::write(path.join("part.2"), b"fixture")
+            .await
+            .expect("change candidate");
+        set_directory_fixture_time(&path, 1);
+    }
+    let path = root.join("current");
+    tokio::fs::create_dir(&path).await.expect("create directory for current work");
+    let path = path.to_str().expect("fixture path");
+    let directory = ScannerDirectory::open(path, "bucket", Some(scope), budget, None)
+        .await
+        .expect("open new directory");
+    drop(directory);
+    assert!(is_parked(path), "a candidate that must be reclassified cannot retain its slot");
+    super::super::directory_cursor::forget_bucket(&cache.info);
 }
 
 #[tokio::test]
@@ -1427,6 +2068,102 @@ async fn changed_directory_listing_clears_its_physical_receipt() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial]
+async fn parked_directory_relists_changed_circular_work_without_a_subtotal() {
+    use super::super::directory_cursor::{DirectoryScope, ScannerDirectory, is_parked};
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    for counted in [false, true] {
+        let root = temp.path().join(if counted { "counted" } else { "uncounted" });
+        let mut cache = seed_flat_bucket(&root, 3).await;
+        let bucket = root.join("bucket");
+        if !directory_fixture_has_birth(&bucket) {
+            return;
+        }
+        set_directory_fixture_time(&bucket, 0);
+        let disk = open_fixture_disk(&root).await;
+        let source = directory_cursor::physical_source(&disk, &cache.info)
+            .await
+            .expect("physical source");
+        cache.info.scan_directory_source = Some(source.clone());
+        let mut scope = DirectoryScope::new(&disk, &cache, FolderScanMode::Namespace, None).expect("directory scope");
+        scope.bind_source(Some(&source));
+        let parent = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, ScannerCycleBudgetConfig::default());
+        let path = bucket.to_str().expect("bucket path");
+        let saved = Arc::new(std::sync::Mutex::new(None));
+        let mut directory = ScannerDirectory::open(path, "bucket", Some(scope), budget, Some(saved.clone()))
+            .await
+            .expect("open the first sweep");
+        while directory.peek_entry().await.expect("enumerate directory").is_some() {
+            directory.accept_entry();
+        }
+        let work = directory.work().expect("indexed directory");
+        let name = work.next_name().expect("first child");
+        work.compacted_total.objects = 1;
+        work.acknowledge(&name, false, true);
+        drop(directory);
+
+        let plan = crate::DataUsageScanPlanDigest([99; 32]);
+        let progress = crate::DataUsageScanProgress {
+            started_plan: plan,
+            requested_plan: plan,
+        };
+        {
+            let mut receipt = saved.lock().expect("first receipt");
+            *receipt = Some(
+                receipt
+                    .as_ref()
+                    .expect("sealed directory checkpoint")
+                    .restart_at_counted_child(&cache.info, progress, None)
+                    .expect("start circular revalidation from the counted child"),
+            );
+        }
+        cache.info.scan_progress = Some(progress);
+        cache.info.scan_sweep_id = Some(Uuid::new_v4());
+        let mut scope = DirectoryScope::new(&disk, &cache, FolderScanMode::Namespace, None).expect("revalidation scope");
+        scope.bind_source(Some(&source));
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, ScannerCycleBudgetConfig::default());
+        let mut directory = ScannerDirectory::open(path, "bucket", Some(scope.clone()), budget.clone(), Some(saved.clone()))
+            .await
+            .expect("open saved circular work");
+        assert!(directory.continues_stream() && directory.finished_listing());
+        let work = directory.work().expect("indexed directory");
+        let name = work.next_name().expect("first child in circular order");
+        if counted {
+            work.compacted_total.objects = 1;
+            work.acknowledge(&name, false, true);
+        }
+        budget.cancel_for_runtime();
+        drop(directory);
+        assert!(is_parked(path));
+
+        let added = "late-object";
+        tokio::fs::create_dir(bucket.join(added))
+            .await
+            .expect("change directory membership");
+        set_directory_fixture_time(&bucket, 1);
+        let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, ScannerCycleBudgetConfig::default());
+        let mut reopened = ScannerDirectory::open(path, "bucket", Some(scope), budget, Some(saved))
+            .await
+            .expect("resume with changed membership");
+        assert_eq!(reopened.continues_stream(), counted);
+        assert_eq!(reopened.resumed_after_mutation, counted);
+        if counted {
+            assert_eq!(reopened.work().expect("resumed work").compacted_total.objects, 1);
+        } else {
+            let mut found = false;
+            while let Some(entry) = reopened.peek_entry().await.expect("read fresh membership") {
+                found |= entry.file_name() == added;
+                reopened.accept_entry();
+            }
+            assert!(found, "the new member must be seen before any old subtotal was counted");
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[serial]
@@ -1591,6 +2328,8 @@ async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpo
     });
     mixed_cache.info.scan_usage_watch = Some(watch_1.clone());
     mixed_cache.info.scan_directory_work = vec![cp_1b.clone()];
+    let mixed_cache = DataUsageCache::unmarshal(&mixed_cache.marshal_msg().expect("encode handoff cache"))
+        .expect("decode handoff cache with its sweep identity");
     let scope_2 = DirectoryScope::new(&disk, &mixed_cache, FolderScanMode::Namespace, None).expect("scope 2");
     let parent_2 = CancellationToken::new();
     let budget_2 = ScannerCycleBudget::new_with_progress_tracking(&parent_2, ScannerCycleBudgetConfig::default());
@@ -1634,7 +2373,7 @@ async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpo
     cross_cold_cache.info.next_cycle = 3;
     cross_cold_cache.info.scan_usage_watch = Some(watch_2);
     cross_cold_cache.info.scan_directory_work = vec![cp_2.clone()];
-    forget_bucket(&disk, &mixed_cache.info);
+    forget_bucket(&mixed_cache.info);
     assert!(!is_parked(path_str));
     let cross_cold_scope =
         DirectoryScope::new(&disk, &cross_cold_cache, FolderScanMode::Namespace, None).expect("cross cold scope");
@@ -1662,7 +2401,7 @@ async fn parked_directory_listing_reuses_across_mixed_plan_and_refreshes_checkpo
     cycle_3_cache.info.next_cycle = 3;
     cycle_3_cache.info.scan_usage_watch = Some(watch_1);
     cycle_3_cache.info.scan_directory_work = vec![cp_2.clone()];
-    forget_bucket(&disk, &cycle_3_cache.info);
+    forget_bucket(&cycle_3_cache.info);
     assert!(!is_parked(path_str));
     let scope_3 = DirectoryScope::new(&disk, &cycle_3_cache, FolderScanMode::Namespace, None).expect("scope 3");
     let parent_3 = CancellationToken::new();
@@ -1827,6 +2566,23 @@ async fn compacted_child_directory_mutation_isolates_without_hard_bucket_failure
 #[tokio::test]
 #[serial]
 async fn multi_quantum_resume_preserves_live_directory_mutation_taint_across_budget_split() {
+    assert_live_directory_mutation_across_budget_split(false).await;
+    super::super::TEST_FORCE_COMPACTION_WIDTH
+        .scope(2, assert_live_directory_mutation_across_budget_split(false))
+        .await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+#[serial]
+async fn failed_partial_save_cannot_certify_a_parked_compacted_subtotal() {
+    super::super::TEST_FORCE_COMPACTION_WIDTH
+        .scope(2, assert_live_directory_mutation_across_budget_split(true))
+        .await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn assert_live_directory_mutation_across_budget_split(discard_partial: bool) {
     let temp = tempfile::tempdir().expect("fixture directory");
     let disk_root = temp.path().join("disk");
     let cache = seed_flat_bucket(&disk_root, 0).await;
@@ -1885,6 +2641,7 @@ async fn multi_quantum_resume_preserves_live_directory_mutation_taint_across_bud
         q2_input.prepare_bucket_checkpoint("bucket", 1, 0, source, plan, identity),
         crate::data_usage_define::DataUsageCachePrepareOutcome::Reused
     );
+    let clean_retry = discard_partial.then(|| q2_input.clone());
     let live_meta = metadata_for_object_version("bucket", "a/live-obj-99", Some(Uuid::from_u128(1999)));
     let disk_root_for_hook = disk_root.clone();
     let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -1934,6 +2691,62 @@ async fn multi_quantum_resume_preserves_live_directory_mutation_taint_across_bud
         .expect("legacy checkpoint info");
     assert_ne!(legacy.scan_progress.started_plan, plan);
     assert_eq!(legacy.scan_progress.requested_plan, plan);
+
+    if let Some(retry) = clean_retry {
+        use super::super::directory_cursor::{DirectoryScope, ScannerDirectory, is_parked};
+
+        let root = disk_root.join("bucket");
+        let path = root.to_str().expect("bucket path");
+        assert!(is_parked(path));
+        assert!(
+            q2_partial
+                .info
+                .scan_directory_work
+                .iter()
+                .any(|work| work.covers_bound_path(&q2_partial.info, "bucket/a")),
+            "the compacted ancestor must have accepted the changed child before stopping"
+        );
+        // Q2 was not published: the only durable state authorized for this
+        // retry is the clean Q1 receipt. Test the memory gate without a cold
+        // fallback, which otherwise can mask adoption of the stale subtotal.
+        let mut scope = DirectoryScope::new(&disk, &retry, FolderScanMode::Namespace, None).expect("clean retry scope");
+        scope.bind_source(retry.info.scan_directory_source.as_deref());
+        let budget =
+            ScannerCycleBudget::new_with_progress_tracking(&CancellationToken::new(), ScannerCycleBudgetConfig::default());
+        let directory = ScannerDirectory::open(path, "bucket", Some(scope), budget, None)
+            .await
+            .expect("open ancestor against the prior cache");
+        assert!(!directory.continues_stream(), "a clean retry must not adopt Q2's parked subtotal");
+        drop(directory);
+
+        let scan = |input| {
+            let budget =
+                ScannerCycleBudget::new_with_progress_tracking(&CancellationToken::new(), ScannerCycleBudgetConfig::default());
+            scan_data_folder(
+                budget.token(),
+                budget,
+                vec![disk.clone()],
+                disk.clone(),
+                input,
+                None,
+                HealScanMode::Normal,
+                SCANNER_SLEEPER.clone(),
+            )
+        };
+        let complete = match scan(retry).await {
+            Ok(complete) => complete,
+            Err(ScannerError::PartialCache(mut partial)) => {
+                assert!(!partial.info.snapshot_complete);
+                partial.prepare_bucket_checkpoint("bucket", 2, 0, source, plan, identity);
+                scan(*partial).await.expect("quiet verification after the retry")
+            }
+            Err(error) => panic!("retry from clean cache failed: {error}"),
+        };
+        assert!(complete.info.snapshot_complete);
+        let total = complete.checked_flatten("bucket").expect("certified root");
+        assert_eq!((total.objects, total.size), (17, 17));
+        return;
+    }
 
     // Quantum 3 round-trips through on-disk MessagePack serialization and resumes in the
     // SAME cycle with ZERO further mutations; it reuses cached `bucket/a` and finishes `bucket/b`.

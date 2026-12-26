@@ -27,7 +27,7 @@ impl DirectoryCheckpoint {
             changed: (123, 0),
             modified: SystemTime::UNIX_EPOCH,
         };
-        let mut recorder = Recorder::new(slot.clone(), &info.name, scope, endpoint, Some(physical), None);
+        let mut recorder = Recorder::new(slot.clone(), &info.name, scope, endpoint, Some(physical), None, None);
         recorder.entries_read = u64::try_from(width).expect("fixture width");
         let mut work = DirectoryWork {
             compacted: true,
@@ -142,6 +142,88 @@ async fn display_progress_measurement_metadata_keeps_version_one_checkpoint_comp
     assert!(
         damaged.downgrade_after_mutation(&info).is_none(),
         "a mutation must not re-sign a damaged receipt"
+    );
+}
+
+#[tokio::test]
+async fn directory_birth_keeps_version_one_checkpoint_compatibility() {
+    let info = checkpoint_info();
+    let [mut checkpoint, _] = DirectoryCheckpoint::storage_fixture(&info, 4, [2, 3]).await;
+    checkpoint.birth = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(1_234_567_891));
+    let bytes = rmp_serde::to_vec(&checkpoint).expect("encode listing with its creation time");
+    let current: DirectoryCheckpoint = rmp_serde::from_slice(&bytes).expect("current reader");
+    assert_eq!(current.birth, checkpoint.birth);
+    assert!(current.is_bound_to(&info));
+
+    // An older reader keeps the receipt but still requires identical times.
+    let legacy: LegacyCheckpoint = rmp_serde::from_slice(&bytes).expect("version-one reader ignores the creation time");
+    let old_bytes = rmp_serde::to_vec(&legacy).expect("encode legacy checkpoint");
+    let recovered: DirectoryCheckpoint = rmp_serde::from_slice(&old_bytes).expect("current reader accepts a legacy receipt");
+    assert!(recovered.is_bound_to(&info), "the creation time must not change the coverage checksum");
+
+    let mut current = checkpoint.physical.clone().expect("fixture source");
+    current.changed.0 += 1;
+    let birth = checkpoint.birth;
+    let adopt = |receipt: &DirectoryCheckpoint, current: &Physical, birth| {
+        receipt
+            .listed_before_mutation("bucket", &checkpoint.scope, current, birth)
+            .is_some()
+    };
+    assert!(adopt(&checkpoint, &current, birth));
+    assert!(
+        !adopt(&recovered, &current, birth),
+        "a legacy receipt cannot identify a changed directory"
+    );
+    assert!(!adopt(&recovered, &current, None), "two unknown creation times are not a match");
+    assert!(!adopt(&checkpoint, &current, None));
+    assert!(
+        !adopt(&checkpoint, &current, Some(SystemTime::UNIX_EPOCH)),
+        "a reused inode has another creation time"
+    );
+    let mut other = checkpoint.scope.clone();
+    other.watch = Some([1; 32]);
+    assert!(
+        checkpoint.listed_before_mutation("bucket", &other, &current, birth).is_none(),
+        "another writer watch cannot adopt the counts"
+    );
+    current.inode += 1;
+    assert!(!adopt(&checkpoint, &current, birth));
+}
+
+#[tokio::test]
+async fn fresh_circular_revalidation_cannot_reuse_a_changed_listing() {
+    let info = checkpoint_info();
+    let [mut previous, _] = DirectoryCheckpoint::storage_fixture(&info, 4, [2, 3]).await;
+    let birth = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2));
+    previous.birth = birth;
+    let plan = crate::DataUsageScanPlanDigest([2; 32]);
+    let progress = DataUsageScanProgress {
+        started_plan: plan,
+        requested_plan: plan,
+    };
+    let mut fresh = previous
+        .restart_at_counted_child(&info, progress, None)
+        .expect("a clean sweep may retain an unchanged listing");
+    assert!(fresh.is_circular());
+    assert!(fresh.aggregate.is_none(), "a clean sweep must not carry the old subtotal");
+    assert!(
+        fresh.restore_allowed("bucket", &fresh.scope, &previous.physical, birth),
+        "unchanged membership may still be reused"
+    );
+    let mut changed = previous.physical.expect("fixture physical directory");
+    changed.modified += std::time::Duration::from_secs(2);
+    assert!(
+        fresh
+            .listed_before_mutation("bucket", &fresh.scope, &changed, birth)
+            .is_none(),
+        "a directory already changed at entry must be listed again by the clean sweep"
+    );
+    fresh.birth = birth;
+    assert!(
+        fresh
+            .listed_before_mutation("bucket", &fresh.scope, &changed, birth)
+            .is_none(),
+        "recording the directory birth during the first turn cannot make an empty circular subtotal resumable after mutation"
     );
 }
 
