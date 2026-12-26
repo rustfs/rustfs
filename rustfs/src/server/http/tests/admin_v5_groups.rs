@@ -412,6 +412,9 @@ fn admin_v5_group_batch_replays_the_receipt_and_checks_both_directions() {
         let page = v5_json(read(ROOT, &results, &next).await, StatusCode::OK);
         assert_eq!(page["results"][0]["inputIndex"], 1);
         assert_eq!(page["results"][0]["state"], "FAILED");
+        let filtered = v5_json(read(ROOT, &results, "filter=state%3D%22FAILED%22").await, StatusCode::OK);
+        assert_eq!(filtered["results"], page["results"]);
+        assert_eq!(filtered["results"][0]["sequence"], "2");
         let visible = v5_json(read(ROOT, "/rustfs/admin/v5/operations", "target=groups").await, StatusCode::OK);
         assert_eq!(visible["operations"], json!([final_op]));
         assert_eq!(v5_json(submit(ROOT, &batch).await, StatusCode::OK), final_op);

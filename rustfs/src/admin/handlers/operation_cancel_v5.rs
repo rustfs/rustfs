@@ -80,6 +80,13 @@ async fn authorize(req: &AdminRequest, action: Action) -> S3Result<()> {
     .await
 }
 
+async fn cancellation_owner(req: &AdminRequest, target: CancelTarget) -> S3Result<[u8; 32]> {
+    match target {
+        CancelTarget::GroupBatch(_) => batch::owner(req).await,
+        CancelTarget::Rebalance(_) | CancelTarget::KmsRekey(_) => caller_digest(req),
+    }
+}
+
 async fn reauthorize(
     req: &mut AdminRequest,
     app: &Arc<AppContext>,
@@ -91,7 +98,7 @@ async fn reauthorize(
     if !Arc::ptr_eq(&current_store, store) {
         return Err(s3_error!(ServiceUnavailable));
     }
-    if caller_digest(req)? != original_caller {
+    if cancellation_owner(req, target).await? != original_caller {
         return Err(s3_error!(AccessDenied));
     }
     authorize_target(req, store, target).await?;
@@ -304,7 +311,7 @@ impl Operation for CancelOperationV5Handler {
         } else {
             read_json_body::<CancelRequest>(&mut req).await?.request_id
         };
-        let caller = caller_digest(&req)?;
+        let caller = cancellation_owner(&req, target).await?;
         if let Some(request_id) = request_id {
             if !uuid_v4(request_id) {
                 return Err(s3_error!(InvalidArgument, "requestId must be a UUIDv4"));

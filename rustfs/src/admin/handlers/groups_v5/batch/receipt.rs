@@ -329,6 +329,8 @@ impl Receipt {
         if self.done() {
             if succeeded > 0 {
                 result["response"] = json!({});
+            } else if let Some(index) = self.results.iter().position(|outcome| *outcome == Outcome::Unconfirmed) {
+                result["error"] = result["metadata"]["failedRequests"][index.to_string()].clone();
             } else if self.total == 1 || state == "CANCELLED" {
                 result["error"] = result["metadata"]["failedRequests"]["0"].clone();
             } else {
@@ -348,11 +350,10 @@ impl Receipt {
             .take(upper)
             .enumerate()
             .filter(|(_, outcome)| state.is_none_or(|state| outcome.state() == state))
-            .enumerate()
-            .map(|(position, (index, &outcome))| {
+            .map(|(index, &outcome)| {
                 let mut result = json!({
                     "name": format!("{}/results/{index}", self.name()), "inputIndex": index,
-                    "sequence": (position + 1).to_string(), "state": outcome.state(),
+                    "sequence": (index + 1).to_string(), "state": outcome.state(),
                     "retryable": matches!(outcome, Outcome::Unavailable | Outcome::Cancelled),
                 });
                 if let Some(error) = outcome.error() {
@@ -406,7 +407,8 @@ mod tests {
         assert_eq!(receipt.results(upper, None).len(), 1);
         let cancelled = receipt.results(4, Some("CANCELLED"));
         assert_eq!(cancelled.len(), 2);
-        assert_eq!(cancelled[0]["sequence"], "1");
+        assert_eq!(cancelled[0]["sequence"], "3");
+        assert_eq!(cancelled[0], receipt.results(4, None)[2]);
         assert_eq!(cancelled[0]["inputIndex"], 2);
         assert!(!receipt.advance(Transition::Start(worker, 2)).unwrap());
     }
@@ -423,7 +425,8 @@ mod tests {
         let outcome = receipt.render().unwrap();
         assert_eq!(outcome["metadata"]["state"], "FAILED");
         assert!(outcome.get("response").is_none());
-        assert!(outcome.get("error").is_some());
+        assert_eq!(outcome["error"]["code"], 2);
+        assert_eq!(outcome["error"], outcome["metadata"]["failedRequests"]["1"]);
         assert_eq!(receipt.results(3, None)[1]["retryable"], false);
         assert!(!receipt.advance(Transition::Recover).unwrap());
         assert!(!receipt.advance(Transition::Finish(worker, 1, Outcome::Succeeded)).unwrap());
@@ -449,5 +452,82 @@ mod tests {
         cancelled.advance(Transition::Cancel).unwrap();
         assert_eq!(cancelled.render().unwrap()["error"]["code"], 1);
         assert!(cancelled.done());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn interrupted_group_commit_is_never_reapplied_after_losing_its_receipt() {
+        use rustfs_iam::store::{GroupChange, Store as _, object::IAM_CONFIG_PREFIX, object::ObjectStore};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+
+        crate::app::gating_test_env::run_large_stack_test("group-batch-recovery", || async {
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .unwrap();
+            let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
+            let group = "receipt-test";
+            let user = "receipt-user";
+            iam.create_user(
+                user,
+                &AddOrUpdateUserReq {
+                    secret_key: Uuid::new_v4().simple().to_string(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .unwrap();
+            iam.create_group(group, Vec::new()).await.unwrap();
+            let (_, original) = iam.get_group_description_with_revision(group).await.unwrap();
+            let key = Key::new(&store, [7; 32], Uuid::new_v4());
+            let worker = Worker::reserve().unwrap();
+            let receipt = Receipt::new(
+                key,
+                [3; 32],
+                worker.id(),
+                Actions {
+                    add: true,
+                    remove: false,
+                },
+                2,
+            );
+            receipt.create(store.clone()).await.unwrap();
+            assert!(matches!(receipt.create(store.clone()).await, Err(StorageError::PreconditionFailed)));
+            let stale = key.read(&store).await.unwrap().unwrap();
+            key.transition(&store, Transition::Start(worker.id(), 0)).await.unwrap();
+            iam.update_group_if_revision(
+                group,
+                |revision| Some(revision) == original,
+                GroupChange::ModifyMembers {
+                    add: vec![user.to_owned()],
+                    remove: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let (after, version) = iam.get_group_description_with_revision(group).await.unwrap();
+            assert_ne!(version, original);
+            assert_eq!(after.members, [user]);
+            // Cut between the durable membership change and Finish. Even an earlier
+            // observation must recover the locked revision, not its stale pending view.
+            drop(worker);
+            let recovered = stale.observe(&store).await.unwrap();
+            assert_eq!(recovered.results, [Outcome::Unconfirmed, Outcome::Unavailable]);
+            let stored = key.read(&store).await.unwrap().unwrap();
+            assert_eq!(stored.render().unwrap(), recovered.render().unwrap());
+            assert_eq!(stored.render().unwrap()["error"]["code"], 2);
+            assert!(!stored.results(2, None)[0]["retryable"].as_bool().unwrap());
+            assert!(
+                key.transition(&store, Transition::Start(receipt.worker, 0))
+                    .await
+                    .unwrap()
+                    .done()
+            );
+            assert_eq!(iam.get_group_description_with_revision(group).await.unwrap().1, version);
+            let other_key = Key::new(&store, [8; 32], key.id);
+            assert!(other_key.read(&store).await.unwrap().is_none());
+        });
     }
 }

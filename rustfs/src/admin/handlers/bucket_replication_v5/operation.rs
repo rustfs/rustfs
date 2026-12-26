@@ -351,10 +351,19 @@ impl Operation for ListOperationsV5Handler {
         let state = query.filter.as_deref().map(filter_state).transpose()?;
         let size = page_size(query.page_size.as_deref())?;
         let caller_digest = caller_digest(&req)?;
-        let scope = if groups_only {
-            PageScope::new(&req, "ListOperations", &(caller_digest, "groups", &state, "batch"))?
+        let group_owner = if bucket.is_none() {
+            match batch::owner(&req).await {
+                Ok(owner) => Some(owner),
+                Err(error) if error.code() == &S3ErrorCode::AccessDenied => None,
+                Err(error) => return Err(error),
+            }
         } else {
+            None
+        };
+        let scope = if bucket.is_some() {
             PageScope::new(&req, "ListOperations", &(caller_digest, bucket, &state))?
+        } else {
+            PageScope::new(&req, "ListOperations", &(caller_digest, group_owner, groups_only, &state))?
         };
         let cursor = scope.decode::<ListCursor>(query.page_token.as_deref())?;
         let now = OffsetDateTime::now_utc();
@@ -372,14 +381,8 @@ impl Operation for ListOperationsV5Handler {
             if (groups && (bucket.is_some() || cursor.as_ref().is_some_and(|c| !c.groups))) || (!groups && groups_only) {
                 continue;
             }
-            let owner = if groups {
-                match batch::owner(&req).await {
-                    Ok(caller) => caller,
-                    Err(error) if error.code() == &S3ErrorCode::AccessDenied => continue,
-                    Err(error) => return Err(error),
-                }
-            } else {
-                caller_digest
+            let Some(owner) = (if groups { group_owner } else { Some(caller_digest) }) else {
+                continue;
             };
             let start = cursor.as_ref().filter(|c| c.groups == groups).map(|c| c.after);
             let mut continuation = None;
@@ -730,7 +733,8 @@ mod tests {
             assert_eq!(listed_operations(list("").build()).await.unwrap_err().code(), &S3ErrorCode::AccessDenied);
             let selected = format!("?target=buckets/{bucket}/replication&filter=state%3D%22SUCCEEDED%22");
             assert_eq!(listed_operations(list_caller(&selected)).await.unwrap(), json!({"operations": [receipt]}));
-            let scope = PageScope::new(&authenticated, "ListOperations", &(owner, None::<&str>, None::<String>)).unwrap();
+            let group_owner = batch::owner(&authenticated).await.ok();
+            let scope = PageScope::new(&authenticated, "ListOperations", &(owner, group_owner, false, None::<String>)).unwrap();
             let expired = scope
                 .encode(&ListCursor {
                     after: id,
