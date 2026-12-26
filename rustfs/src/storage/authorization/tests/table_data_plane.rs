@@ -1224,6 +1224,51 @@ async fn enablement_stays_pending_until_the_owning_servers_peers_confirm() {
 
 #[tokio::test]
 #[serial]
+async fn enablement_retries_resolve_the_replaced_notification_handle() {
+    use crate::app::context::{AppContext, NotificationSystemInterface};
+    use crate::storage::storage_api::NotificationSys;
+
+    #[derive(Default)]
+    struct Peers(parking_lot::Mutex<Option<Arc<NotificationSys>>>);
+    impl NotificationSystemInterface for Peers {
+        fn handle(&self) -> Option<Arc<NotificationSys>> {
+            self.0.lock().clone()
+        }
+    }
+
+    let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+    let (_dir, _paths, store, instance) = crate::app::gating_test_env::isolated_multi_pool_ecstore_with_context().await;
+    let bucket = anonymous_writable_bucket(&store, "enable-new-peers").await;
+    leave_enabling(&store, &bucket).await;
+    let (catalog, _) = table_catalog_for(&store);
+    let peers = Arc::new(Peers::default());
+    let app = AppContext::new(store.clone(), ambient.iam(), ambient.kms()).with_test_notification_system_interface(peers.clone());
+    let local = store.instance_endpoints().expect("store topology");
+    let mut remote = local.clone();
+    remote.0[0]
+        .endpoints
+        .as_mut()
+        .push("http://192.0.2.1:9000/disk".try_into().expect("remote endpoint"));
+    instance.replace_endpoints(remote);
+    let context = TableBucketEnablementContext::for_request(store.clone(), Some(&app));
+    let attempt = || enablement::complete_table_bucket_enablement(&context, &catalog, &bucket);
+    assert!(matches!(attempt().await, enablement::TableBucketEnablement::Pending(_)));
+
+    // The replacement topology has no remote members. The old handle is
+    // inconsistent and must never authorize activation.
+    instance.replace_endpoints(local);
+    let mut stale = NotificationSys::new(Default::default()).await;
+    stale.peer_clients.push(None);
+    *peers.0.lock() = Some(Arc::new(stale));
+    assert!(matches!(attempt().await, enablement::TableBucketEnablement::Pending(_)));
+    let current = NotificationSys::new(Default::default()).await;
+    *peers.0.lock() = Some(Arc::new(current));
+    assert!(matches!(attempt().await, enablement::TableBucketEnablement::Active));
+    assert_eq!(entry_state(&catalog, &bucket).await, Some(Active));
+}
+
+#[tokio::test]
+#[serial]
 async fn failed_delete_restore_does_not_wait_for_ordinary_bucket_writes() {
     let store = crate::app::gating_test_env::shared_gating_ecstore().await;
     let server_ctx = server_context(Arc::clone(&store));

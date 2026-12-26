@@ -637,26 +637,14 @@ pub(crate) fn spawn_pending_table_bucket_enablement_resume(context: TableBucketE
         let store = crate::table_catalog::ObjectTableCatalogStore::new(
             crate::table_catalog::EcStoreTableCatalogObjectBackend::new(object_store),
         );
-        let (mut cursor, mut failures) = (None, 0u32);
+        let mut cursor = None;
         loop {
-            let before = cursor.clone();
-            let next = store.next_table_bucket_for_rename_recovery(&mut cursor).await;
-            let advanced = cursor != before;
-            match next {
+            match next_table_bucket_for_resume(&store, &mut cursor).await {
                 Ok(Some(entry)) if entry.state == crate::table_catalog::TableCatalogEntryState::Enabling => {
                     spawn_table_bucket_enablement_completer(context.clone(), entry.table_bucket);
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => return,
-                Err(_) if failures < 10 => {
-                    // Read the entry or the listing page again rather than skip it.
-                    cursor = before;
-                    failures += 1;
-                    tokio::time::sleep(std::time::Duration::from_secs(1 << failures.min(5))).await;
-                    continue;
-                }
-                // An entry that stays unreadable is skipped, so later ones still resume.
-                Err(_) if advanced => {}
                 Err(_) => {
                     tracing::warn!(
                         event = "table_bucket_enablement",
@@ -667,9 +655,29 @@ pub(crate) fn spawn_pending_table_bucket_enablement_resume(context: TableBucketE
                     return;
                 }
             }
-            failures = 0;
         }
     }));
+}
+
+/// Retry the same page or entry on a transient failure. After the retry
+/// budget, skip only an entry the scanner actually advanced past.
+pub(super) async fn next_table_bucket_for_resume<B: crate::table_catalog::TableCatalogObjectBackend>(
+    store: &crate::table_catalog::ObjectTableCatalogStore<B>,
+    cursor: &mut Option<String>,
+) -> crate::table_catalog::TableCatalogStoreResult<Option<crate::table_catalog::TableBucketEntry>> {
+    let mut failures = 0u32;
+    loop {
+        let before = cursor.clone();
+        match store.next_table_bucket_for_rename_recovery(cursor).await {
+            Err(_) if failures < 10 => {
+                *cursor = before;
+                failures += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(1 << failures.min(5))).await;
+            }
+            Err(_) if *cursor != before => failures = 0,
+            result => return result,
+        }
+    }
 }
 
 /// Enables `bucket` as a table bucket: publishes the marker and an `Enabling` entry under the

@@ -1660,6 +1660,29 @@ fn table_maintenance_heartbeat_request_requires_lease_id() {
 }
 
 #[tokio::test]
+async fn table_bucket_activation_requires_a_versioned_store() {
+    let store = crate::table_catalog::test_support::NoopTableCatalogStore;
+    let result = store.activate_enabling_table_bucket("analytics", None, None).await;
+    assert!(matches!(result, Err(crate::table_catalog::TableCatalogStoreError::Unsupported(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn table_bucket_resume_retries_a_transient_entry_read_before_advancing() {
+    let backend = TestTableCatalogObjectBackend::default();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let mut entry = table_bucket_entry_from_metadata_marker("analytics");
+    entry.state = crate::table_catalog::TableCatalogEntryState::Enabling;
+    store.put_table_bucket(entry.clone()).await.expect("seed pending entry");
+    let path = crate::table_catalog::TableCatalogObjectPaths::default().table_bucket_entry_path("analytics");
+    backend.fail_next_read(store.catalog_bucket(), &path).await;
+    let start = tokio::time::Instant::now();
+    let mut cursor = None;
+    assert_eq!(next_table_bucket_for_resume(&store, &mut cursor).await.unwrap(), Some(entry));
+    assert!(start.elapsed() >= std::time::Duration::from_secs(2));
+    assert!(next_table_bucket_for_resume(&store, &mut cursor).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn table_bucket_response_reports_catalog_discovery_without_credentials() {
     let store = TestTableCatalogStore::default();
     ensure_table_bucket_entry(&store, "warehouse", true)
