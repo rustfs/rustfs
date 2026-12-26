@@ -295,6 +295,7 @@ async fn sse_kms_write_without_a_key_id_is_refused_like_the_keyed_form() {
                     &HOST,
                     ManagedEncryptionRequest {
                         bucket_key_enabled: false,
+                        bucket_key_required: false,
                         bucket: "finance",
                         key: "ledger.csv",
                         server_side_encryption: String::from(AMZ_ENCRYPTION_KMS),
@@ -626,6 +627,7 @@ fn test_validate_sse_headers_for_write_rejects_algorithm_without_key() {
         None,
         None,
         true, // PutObject requires all three
+        None,
     );
     assert!(result.is_err());
     let err = result.unwrap_err();
@@ -644,6 +646,7 @@ fn test_validate_sse_headers_for_write_rejects_algorithm_and_key_without_md5() {
         Some(&key),
         None,
         true, // PutObject requires all three
+        None,
     );
     assert!(result.is_err());
     let err = result.unwrap_err();
@@ -653,7 +656,7 @@ fn test_validate_sse_headers_for_write_rejects_algorithm_and_key_without_md5() {
 #[test]
 fn test_validate_sse_headers_for_write_rejects_invalid_sse_algorithm() {
     let bad_sse = String::from("aes:kms");
-    let result = validate_sse_headers_for_write(Some(&bad_sse), None, None, None, None, None, true);
+    let result = validate_sse_headers_for_write(Some(&bad_sse), None, None, None, None, None, true, None);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.code, S3ErrorCode::InvalidArgument);
@@ -673,10 +676,46 @@ fn test_validate_sse_headers_for_write_rejects_ssec_with_managed_sse() {
         Some(&key),
         Some(&key_md5),
         true,
+        None,
     );
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.code, S3ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn test_validate_sse_headers_for_write_bounds_bucket_key_enabled_to_aws_kms() {
+    let kms = String::from(AMZ_ENCRYPTION_KMS);
+    let aes = String::from(AMZ_ENCRYPTION_AES);
+    for bucket_key in [true, false] {
+        assert!(
+            validate_sse_headers_for_write(Some(&kms), None, None, None, None, None, true, Some(bucket_key)).is_ok(),
+            "aws:kms with bucket_key_enabled={bucket_key} must be accepted"
+        );
+        for algorithm in [None, Some(aes.as_str())] {
+            let error = validate_sse_headers_for_write(algorithm, None, None, None, None, None, true, Some(bucket_key))
+                .expect_err("bucket_key_enabled requires aws:kms");
+            assert_eq!(error.code, S3ErrorCode::InvalidArgument, "algorithm={algorithm:?}");
+        }
+    }
+
+    let ssec_algorithm = String::from("AES256");
+    let ssec_key = String::from("pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=");
+    let ssec_md5 = String::from("DWygnHRtgiJ77HCm+1rvHw==");
+    for algorithm in [None, Some(kms.as_str())] {
+        let error = validate_sse_headers_for_write(
+            algorithm,
+            None,
+            None,
+            Some(&ssec_algorithm),
+            Some(&ssec_key),
+            Some(&ssec_md5),
+            true,
+            Some(true),
+        )
+        .expect_err("SSE-C and bucket_key_enabled cannot be combined");
+        assert_eq!(error.code, S3ErrorCode::InvalidArgument, "algorithm={algorithm:?}");
+    }
 }
 
 #[test]
@@ -873,7 +912,7 @@ async fn test_sse_prepare_encryption_rejects_partial_ssec_headers() {
 fn test_validate_sse_headers_for_write_allows_aws_kms_without_key_id() {
     let server_side_encryption: String = "aws:kms".to_string();
 
-    let result = validate_sse_headers_for_write(Some(&server_side_encryption), None, None, None, None, None, true);
+    let result = validate_sse_headers_for_write(Some(&server_side_encryption), None, None, None, None, None, true, None);
 
     assert!(result.is_ok());
 }
@@ -2863,6 +2902,7 @@ async fn test_managed_encryption_preserves_provider_unavailable_error() {
         &HOST,
         ManagedEncryptionRequest {
             bucket_key_enabled: false,
+            bucket_key_required: false,
             bucket: "bucket",
             key: "object",
             server_side_encryption: String::from(AMZ_ENCRYPTION_AES),
@@ -3870,6 +3910,7 @@ async fn sse_kms_objects_stored_with_a_bucket_keyed_context_stay_readable() {
         &HOST,
         ManagedEncryptionRequest {
             bucket_key_enabled: false,
+            bucket_key_required: false,
             bucket: "finance",
             key: "ledger.csv",
             server_side_encryption: String::from(AMZ_ENCRYPTION_KMS),

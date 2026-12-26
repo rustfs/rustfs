@@ -1937,6 +1937,21 @@ impl DefaultObjectUsecase {
             "Bucket SSE configuration lookup completed"
         );
 
+        // Validate the request's own SSE headers before a bucket default can fill in
+        // the algorithm, matching the gateway's wire-header validation for presigned
+        // requests whose headers were hoisted from the query string.
+        let ssekms_context = extract_ssekms_context_from_headers(headers)?;
+        validate_sse_headers_for_write(
+            server_side_encryption.as_deref(),
+            ssekms_key_id.as_ref(),
+            ssekms_context.as_ref(),
+            sse_customer_algorithm.as_ref(),
+            sse_customer_key.as_ref(),
+            sse_customer_key_md5.as_ref(),
+            true, // PutObject requires all three: algorithm, key, key_md5
+            bucket_key_enabled,
+        )?;
+
         let original_sse = server_side_encryption.clone();
         let (mut effective_sse, mut effective_kms_key_id) = match &origin {
             PutObjectOrigin::Managed { .. } => (server_side_encryption, ssekms_key_id),
@@ -1994,17 +2009,6 @@ impl DefaultObjectUsecase {
                 use_large_put_concurrency_tuning,
             );
         }
-
-        // Validate SSE-C headers early: reject partial/invalid combinations per S3 spec
-        validate_sse_headers_for_write(
-            effective_sse.as_deref(),
-            effective_kms_key_id.as_ref(),
-            extract_ssekms_context_from_headers(headers)?.as_ref(),
-            sse_customer_algorithm.as_ref(),
-            sse_customer_key.as_ref(),
-            sse_customer_key_md5.as_ref(),
-            true, // PutObject requires all three: algorithm, key, key_md5
-        )?;
 
         let mut metadata = user_metadata;
         let has_explicit_object_lock_retention = object_lock.mode.is_some()
@@ -2401,8 +2405,6 @@ impl DefaultObjectUsecase {
                 (PutObjectCompletion::Internal(event.flatten().map(Box::new)), Some(request_context))
             }
         };
-        let ssekms_context = extract_ssekms_context_from_headers(headers)?;
-
         // Apply encryption using unified SSE API.
         let encryption_stage_start = put_stage_metrics_enabled.then(Instant::now);
         let write_principal = origin.sse_principal();

@@ -129,6 +129,7 @@ fn bucket_policy_with_conditional_put(principal: Option<&str>, bucket: &str, pre
 fn bucket_policy_with_sse_kms_conditions(bucket: &str, prefix: &str, kms_key_id: &str) -> String {
     let resource = format!("arn:aws:s3:::{bucket}/{prefix}*");
     let direct_resource = format!("arn:aws:s3:::{bucket}/direct/*");
+    let bucket_key_only_resource = format!("arn:aws:s3:::{bucket}/bucket-key-only/*");
     serde_json::json!({
         "Version": "2012-10-17",
         "Statement": [
@@ -158,12 +159,55 @@ fn bucket_policy_with_sse_kms_conditions(bucket: &str, prefix: &str, kms_key_id:
             },
             {
                 "Effect": "Allow",
+                "Action": ["s3:PutObject"],
+                "Resource": [bucket_key_only_resource],
+                "Condition": {
+                    "StringEquals": {
+                        "s3:x-amz-server-side-encryption-bucket-key-enabled": "true"
+                    }
+                }
+            },
+            {
+                "Effect": "Allow",
                 "Action": ["s3:GetObject"],
                 "Resource": [resource]
             }
         ]
     })
     .to_string()
+}
+
+async fn send_presigned_put(
+    base_url: &str,
+    bucket: &str,
+    key: &str,
+    query: &str,
+    access_key: &str,
+    secret_key: &str,
+) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
+    let presign_uri: http::Uri = format!("{}/{bucket}/{key}?{query}", base_url.trim_end_matches('/')).parse()?;
+    let authority = presign_uri.authority().ok_or("presigned URI authority")?.as_str().to_owned();
+    let presign_template = http::Request::builder()
+        .method(http::Method::PUT)
+        .uri(&presign_uri)
+        .header(http::header::HOST, authority)
+        .body(())
+        .map_err(|err| format!("build presign template: {err}"))?;
+    let presigned = rustfs_signer::try_pre_sign_v4(
+        presign_template,
+        access_key,
+        secret_key,
+        "",
+        "us-east-1",
+        600,
+        time::OffsetDateTime::now_utc(),
+    )
+    .map_err(|err| format!("presign PUT: {err}"))?;
+    Ok(crate::common::local_http_client()
+        .put(presigned.uri().to_string())
+        .body("presigned bucket key")
+        .send()
+        .await?)
 }
 
 async fn create_encrypted_bucket(admin: &Client, bucket: &str) -> TestResult {
@@ -432,9 +476,18 @@ async fn test_sse_s3_put_object_condition_allows_encrypted_multipart_after_initi
 
     // SSE-KMS bucket keys: later multipart requests evaluate both SSE-KMS condition keys
     // from the upload metadata, and a presigned request hoisted into the query applies them.
-    let mut kms_env = crate::kms::common::LocalKMSTestEnvironment::new().await?;
-    let kms_key_id = kms_env.start_rustfs_for_local_kms().await?;
-    kms_env.wait_for_kms_ready().await?;
+    // Bucket Keys are only honored by the Vault Transit backend with the write switch on.
+    let mut kms_env = crate::kms::common::VaultTestEnvironment::new().await?;
+    kms_env.start_vault().await?;
+    kms_env.setup_vault_transit().await?;
+    kms_env
+        .base_env
+        .start_rustfs_server_with_env(vec![], &[("RUSTFS_SSE_KMS_BUCKET_KEYS_ENABLE", "true")])
+        .await?;
+    kms_env.configure_vault_transit_kms().await?;
+    crate::kms::common::start_kms(&kms_env.base_env).await?;
+    crate::kms::common::wait_for_kms_ready(&kms_env.base_env).await?;
+    let kms_key_id = crate::kms::common::VAULT_KEY_NAME.to_string();
     let kms_admin = kms_env.base_env.create_s3_client();
     let kms_user = format!("e2emmpssekms-{suffix}");
     let kms_user_secret = "longSecretKeyForMpuSseKmsConditions1!";
@@ -603,34 +656,18 @@ async fn test_sse_s3_put_object_condition_allows_encrypted_multipart_after_initi
     );
 
     let presigned_key = "tasks/presigned-bucket-key.bin";
-    let presign_uri: http::Uri = format!(
-        "{}/{kms_bucket}/{presigned_key}?X-Amz-Server-Side-Encryption=aws%3Akms&X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id={kms_key_id}&X-Amz-Server-Side-Encryption-Bucket-Key-Enabled=true",
-        kms_env.base_env.url.trim_end_matches('/')
-    )
-    .parse()?;
-    let authority = presign_uri.authority().ok_or("presigned URI authority")?.as_str().to_owned();
-    let presign_template = http::Request::builder()
-        .method(http::Method::PUT)
-        .uri(&presign_uri)
-        .header(http::header::HOST, authority)
-        .body(())
-        .map_err(|err| format!("build presign template: {err}"))?;
-    let presigned = rustfs_signer::try_pre_sign_v4(
-        presign_template,
+    let presigned_query = format!(
+        "X-Amz-Server-Side-Encryption=aws%3Akms&X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id={kms_key_id}&X-Amz-Server-Side-Encryption-Bucket-Key-Enabled=true"
+    );
+    let response = send_presigned_put(
+        &kms_env.base_env.url,
+        &kms_bucket,
+        presigned_key,
+        &presigned_query,
         &kms_user,
         kms_user_secret,
-        "",
-        "us-east-1",
-        600,
-        time::OffsetDateTime::now_utc(),
     )
-    .map_err(|err| format!("presign hoisted bucket-key PUT: {err}"))?;
-    let presigned_url = format!("{}{}", kms_env.base_env.url.trim_end_matches('/'), presigned.uri());
-    let response = crate::common::local_http_client()
-        .put(&presigned_url)
-        .body("presigned bucket key")
-        .send()
-        .await?;
+    .await?;
     let presigned_status = response.status();
     assert_eq!(
         presigned_status,
@@ -645,6 +682,40 @@ async fn test_sse_s3_put_object_condition_allows_encrypted_multipart_after_initi
         "a presigned request hoisting bucket-key-enabled into the query must store the bucket key"
     );
     assert_eq!(presigned_head.ssekms_key_id(), Some(kms_key_id.as_str()));
+
+    for (key, query, context) in [
+        (
+            "bucket-key-only/missing-algorithm.bin",
+            "X-Amz-Server-Side-Encryption-Bucket-Key-Enabled=true",
+            "missing an explicit SSE algorithm",
+        ),
+        (
+            "bucket-key-only/aes256.bin",
+            "X-Amz-Server-Side-Encryption=AES256&X-Amz-Server-Side-Encryption-Bucket-Key-Enabled=true",
+            "paired with SSE-S3",
+        ),
+    ] {
+        let response = send_presigned_put(&kms_env.base_env.url, &kms_bucket, key, query, &kms_user, kms_user_secret).await?;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "hoisted bucket-key-enabled {context} must be rejected: {}",
+            response.text().await?
+        );
+        let head_status = kms_admin
+            .head_object()
+            .bucket(&kms_bucket)
+            .key(key)
+            .send()
+            .await
+            .err()
+            .and_then(|err| err.raw_response().map(|response| response.status().as_u16()));
+        assert_eq!(
+            head_status,
+            Some(404),
+            "a rejected presigned bucket-key PUT ({context}) must not create an object"
+        );
+    }
 
     info!("test_sse_s3_put_object_condition_allows_encrypted_multipart_after_initiation passed");
     Ok(())

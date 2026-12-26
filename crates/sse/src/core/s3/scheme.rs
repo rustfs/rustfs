@@ -210,6 +210,8 @@ pub(crate) enum WriteScheme {
     SseKms {
         key_id: Option<String>,
         bucket_key_enabled: bool,
+        /// The caller explicitly requested a Bucket Key, so an unsupported backend must fail closed.
+        bucket_key_required: bool,
     },
     /// A key the client supplies; only its MD5 is ever stored.
     SseC {
@@ -239,6 +241,7 @@ pub(crate) async fn resolve_write_scheme(
     bucket: &str,
     headers: WriteSchemeHeaders<'_>,
 ) -> Result<Option<WriteScheme>, SseError> {
+    let bucket_key_required = headers.bucket_key_override == Some(true);
     validate_sse_headers_for_write(
         headers.server_side_encryption.as_deref(),
         headers.ssekms_key_id.as_ref(),
@@ -247,6 +250,7 @@ pub(crate) async fn resolve_write_scheme(
         headers.sse_customer_key.as_ref(),
         headers.sse_customer_key_md5.as_ref(),
         true,
+        headers.bucket_key_override,
     )?;
 
     // Validation admits SSE-C headers only as a complete set, and never beside the
@@ -279,6 +283,7 @@ pub(crate) async fn resolve_write_scheme(
         AMZ_ENCRYPTION_KMS => Some(WriteScheme::SseKms {
             key_id: config.effective_kms_key_id,
             bucket_key_enabled: config.bucket_key_enabled,
+            bucket_key_required,
         }),
         _ => None,
     })

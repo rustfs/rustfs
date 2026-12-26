@@ -483,6 +483,7 @@ impl DefaultObjectUsecase {
             sse_customer_key.as_ref(),
             sse_customer_key_md5.as_ref(),
             true,
+            bucket_key_enabled,
         )?;
         let has_explicit_ssec = sse_customer_algorithm.is_some() || sse_customer_key.is_some() || sse_customer_key_md5.is_some();
 

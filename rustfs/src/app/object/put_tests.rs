@@ -4031,3 +4031,39 @@ fn hoisted_bucket_key_enabled_header_reaches_put_input() {
         .expect_err("an invalid boolean header must be rejected");
     assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidArgument);
 }
+
+#[test]
+fn hoisted_bucket_key_header_requires_requested_kms_algorithm() {
+    for (algorithm, expected_error) in [
+        (None, OwnedS3ErrorCode::InvalidArgument),
+        (Some("AES256"), OwnedS3ErrorCode::InvalidArgument),
+        (Some("aws:kms"), OwnedS3ErrorCode::InvalidArgument),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("true"));
+        if let Some(algorithm) = algorithm {
+            headers.insert("x-amz-server-side-encryption", HeaderValue::from_static(algorithm));
+        }
+        let mut input = PutObjectWriteInput::default();
+        apply_hoisted_put_headers(&mut input, &headers).expect("hoisted bucket-key header must apply");
+        let requested_sse =
+            crate::storage::sse::extract_server_side_encryption_from_headers(&headers).expect("hoisted algorithm header parse");
+        let validation = crate::storage::sse::validate_sse_headers_for_write(
+            requested_sse.as_deref(),
+            input.ssekms_key_id.as_ref(),
+            None,
+            input.sse_customer_algorithm.as_ref(),
+            input.sse_customer_key.as_ref(),
+            input.sse_customer_key_md5.as_ref(),
+            true,
+            input.bucket_key_enabled,
+        );
+        match algorithm {
+            Some("aws:kms") => assert!(validation.is_ok(), "aws:kms bucket-key header must validate"),
+            _ => {
+                let error = validation.expect_err("bucket-key header without aws:kms must be rejected");
+                assert_eq!(&error.code, &expected_error, "algorithm={algorithm:?}");
+            }
+        }
+    }
+}
