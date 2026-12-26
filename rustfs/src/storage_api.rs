@@ -588,7 +588,7 @@ pub(crate) mod table {
 
 pub(crate) mod pool_reload {
     pub(crate) use crate::storage::storage_api::ecstore_config::com::{
-        read_config, read_config_limited_preserve_empty_with_metadata_opts, save_config,
+        read_config, read_config_limited_preserve_empty_with_metadata_opts,
     };
     pub(crate) use crate::storage::storage_api::ecstore_config::storageclass;
     pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
@@ -602,7 +602,9 @@ pub(crate) mod pool_reload {
         TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,
     };
     pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::compute_heal_topology_fingerprint;
-    pub(crate) use crate::storage::storage_api::{StorageError, StorageObjectOptions, get_global_notification_sys};
+    pub(crate) use crate::storage::storage_api::{
+        StorageError, StorageObjectOptions, get_global_notification_sys, save_config_no_lock, with_config_object_write_lock,
+    };
 }
 
 pub(crate) mod bucket_engine {
