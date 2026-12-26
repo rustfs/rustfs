@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::FileType;
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -962,6 +963,7 @@ pub struct FolderScanner {
     coverage_gap: bool,
     raw_enumeration_progress: Vec<RawEnumerationProgress>,
     directory_checkpoints: HashMap<String, HashMap<String, directory_cursor::Saved>>,
+    directory_turn_mutated: Arc<AtomicBool>,
     pending_size_reconciliation_keys: HashSet<String>,
     pending_size_reconciliation_scopes: HashSet<String>,
     pending_size_reconciliation_truncated: bool,
@@ -1319,6 +1321,7 @@ impl FolderScanner {
         let Some(progress) = self.old_cache.info.scan_progress else {
             return false;
         };
+        self.directory_turn_mutated.store(true, Ordering::Relaxed);
         // Bind the downgrade before a checkpoint or parent acknowledges the
         // affected child. Older readers also reject a mixed sweep for certification.
         let downgraded = progress.downgrade_after_mutation(self.old_cache.info.scan_mutation_origin);
@@ -2630,6 +2633,7 @@ impl FolderScanner {
         .flatten();
         if let Some(scope) = &mut directory_scope {
             scope.bind_source(self.old_cache.info.scan_directory_source.as_deref());
+            scope.track_mutations(&self.directory_turn_mutated);
         }
         let saved = directory_scope.as_ref().map(|owner| {
             self.directory_checkpoints
@@ -3848,6 +3852,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         coverage_gap: false,
         raw_enumeration_progress: Vec::new(),
         directory_checkpoints,
+        directory_turn_mutated: Arc::default(),
         pending_size_reconciliation_keys: HashSet::new(),
         pending_size_reconciliation_scopes: HashSet::new(),
         pending_size_reconciliation_truncated: false,
@@ -4306,6 +4311,7 @@ mod size_reconciliation_reconcile_tests {
             coverage_gap: false,
             raw_enumeration_progress: Vec::new(),
             directory_checkpoints: HashMap::new(),
+            directory_turn_mutated: Arc::default(),
             pending_size_reconciliation_keys: HashSet::new(),
             pending_size_reconciliation_scopes: HashSet::new(),
             pending_size_reconciliation_truncated: false,

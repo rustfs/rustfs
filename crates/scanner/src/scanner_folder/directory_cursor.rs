@@ -16,7 +16,7 @@ use checkpoint::{Physical, Recorder, Scope};
 use pages::NamePages;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -97,6 +97,7 @@ pub(super) struct DirectoryScope {
     endpoint: String,
     watch: Option<[u8; 32]>,
     continuing: bool,
+    turn_mutated: Option<Arc<AtomicBool>>,
 }
 
 impl DirectoryScope {
@@ -126,6 +127,7 @@ impl DirectoryScope {
                 .filter(|proof| proof.is_well_formed())
                 .map(|proof| proof.digest().0),
             continuing: cache.has_scan_position(),
+            turn_mutated: None,
         })
     }
 
@@ -137,6 +139,27 @@ impl DirectoryScope {
     pub(super) fn endpoint(&self) -> &str {
         &self.endpoint
     }
+    pub(super) fn track_mutations(&mut self, turn_mutated: &Arc<AtomicBool>) {
+        self.turn_mutated = Some(Arc::clone(turn_mutated));
+    }
+
+    fn freeze_for_parking(&mut self) {
+        // A descendant can downgrade the turn after this reader opened. Its
+        // subtotal must not be restored by a retry of the prior clean cache.
+        if self.turn_mutated.take().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            self.progress = self.progress.downgrade_after_mutation(self.mutation_origin);
+        }
+    }
+
+    fn supersedes(&self, parked: &Self) -> bool {
+        self.owner > parked.owner
+            && self.disk.ptr_eq(&parked.disk)
+            && self.bucket == parked.bucket
+            && self.source == parked.source
+            && self.endpoint == parked.endpoint
+            && self.sweep_id.is_some_and(|id| !id.is_nil() && Some(id) != parked.sweep_id)
+    }
+
     fn matches(&self, other: &Self) -> bool {
         let compatible_plan = self.progress.started_plan == other.progress.started_plan
             || (other.mutation_origin == Some(self.progress.started_plan)
@@ -308,6 +331,13 @@ impl DirectoryWork {
             recorder.save(self);
         }
     }
+    fn counted_through(&self) -> Option<&str> {
+        if self.compacted && !self.gap {
+            self.names.through()
+        } else {
+            None
+        }
+    }
     pub(super) fn next_name(&mut self) -> Option<String> {
         self.names.next()
     }
@@ -350,6 +380,20 @@ struct Parked {
     serial: u64,
     stamp: DirectoryStamp,
     listing: Box<Listing>,
+}
+
+impl Parked {
+    fn replaced_or_reclassified(&self, current: &DirectoryStamp) -> bool {
+        !self.stamp.same_instance(current)
+            || (self.stamp != *current && matches!(self.scope.mode, FolderScanMode::ErasureCandidate { .. }))
+    }
+
+    fn needs_relisting(&self, current: &DirectoryStamp) -> bool {
+        self.replaced_or_reclassified(current)
+            || (self.stamp != *current
+                && self.listing.work.names.pivot.is_some()
+                && self.listing.work.counted_through().is_none())
+    }
 }
 
 static PARKED: LazyLock<Mutex<HashMap<PathBuf, Parked>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -395,11 +439,11 @@ pub(super) fn forget_bucket(info: &DataUsageCacheInfo) {
 }
 
 // Prefer existing active work over cyclic LRU eviction. Under pressure, a
-// deleted or replaced directory must not monopolize one of the physical slots.
+// retired sweep or unusable directory must not monopolize a physical slot.
 async fn reclaim_retired(scope: &DirectoryScope, path: &Path) {
     static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
     let candidate = {
-        let slots = PARKED.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slots = PARKED.lock().unwrap_or_else(|p| p.into_inner());
         if slots.contains_key(path) {
             return;
         }
@@ -408,6 +452,13 @@ async fn reclaim_retired(scope: &DirectoryScope, path: &Path) {
             .filter(|(_, parked)| parked.scope.disk.ptr_eq(&scope.disk))
             .collect();
         if disk_slots.len() < PARKED_DIRECTORIES_PER_DISK {
+            return;
+        }
+        if let Some((retired, _)) = disk_slots.iter().find(|(_, parked)| scope.supersedes(&parked.scope)) {
+            let retired = (*retired).clone();
+            let removed = slots.remove(&retired);
+            drop(slots);
+            drop(removed);
             return;
         }
         let (path, parked) = disk_slots[NEXT_PROBE.fetch_add(1, Ordering::Relaxed) % disk_slots.len()];
@@ -419,7 +470,7 @@ async fn reclaim_retired(scope: &DirectoryScope, path: &Path) {
     let stale = slots.get(&candidate.0).is_some_and(|parked| {
         parked.serial == candidate.1
             && match &current {
-                Ok(stamp) => !parked.stamp.same_instance(stamp),
+                Ok(stamp) => parked.needs_relisting(stamp),
                 Err(error) => matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
             }
     });
@@ -522,11 +573,11 @@ impl ScannerDirectory {
                 slots.remove(key)
             })
             .filter(|entry| scope.as_ref().is_some_and(|current| entry.scope.matches(current)));
-        let directory_replaced = parked.as_ref().zip(stamp.as_ref()).is_some_and(|(entry, current)| {
-            !entry.stamp.same_instance(current)
-                || (entry.stamp != *current && matches!(entry.scope.mode, FolderScanMode::ErasureCandidate { .. }))
-        });
-        let parked = parked.filter(|_| !directory_replaced);
+        let directory_replaced = parked
+            .as_ref()
+            .zip(stamp.as_ref())
+            .is_some_and(|(entry, current)| entry.replaced_or_reclassified(current));
+        let parked = parked.filter(|entry| stamp.as_ref().is_some_and(|current| !entry.needs_relisting(current)));
         let mut resumed = parked.is_some();
         let mut previous = saved
             .as_ref()
@@ -862,7 +913,7 @@ impl ScannerDirectory {
 
 impl Drop for ScannerDirectory {
     fn drop(&mut self) {
-        let Some((scope, stamp)) = self.scope.take() else { return };
+        let Some((mut scope, stamp)) = self.scope.take() else { return };
         let Some(listing) = self.listing.take() else { return };
         if listing.failed {
             if let Some(recorder) = &listing.work.recorder {
@@ -876,6 +927,7 @@ impl Drop for ScannerDirectory {
         if self.budget.reason().is_none() {
             return;
         }
+        scope.freeze_for_parking();
         let mut slots = PARKED.lock().unwrap_or_else(|p| p.into_inner());
         let expired = expired_slots(&mut slots);
         let key = self.path.to_path_buf();
