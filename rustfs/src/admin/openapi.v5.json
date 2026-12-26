@@ -98,9 +98,9 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, bucket provisioning and replication rule saves. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves and backfill starts. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
-          {"name": "target", "in": "query", "schema": {"type": "string", "pattern": "^(groups|buckets/[^/]+/replication)$"}},
+          {"name": "target", "in": "query", "schema": {"type": "string", "pattern": "^(groups|buckets/[^/]+(/replication|/backfill)?)$"}},
           {"name": "filter", "in": "query", "description": "A single state equality, such as state = \"SUCCEEDED\".", "schema": {"type": "string"}},
           {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
           {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
@@ -117,9 +117,9 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read a group membership batch, bucket provisioning, replication rule save or IAM export receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
+        "description": "Read a group membership batch, object deletion or transfer, bucket provisioning, backfill start, replication rule save or IAM export receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|provision-bucket|resume-bucket-provisioning|save-replication-rule|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
         ],
         "responses": {
           "200": {
@@ -133,9 +133,9 @@
     "/operations/{operation}:cancel": {
       "post": {
         "operationId": "CancelOperation",
-        "description": "Request cancellation of the identified generation. Group membership batches require the original caller and applicable membership permissions. Only unstarted changes are cancelled. Rebalance requires admin:Rebalance, and a KMS rekey sweep requires kms:Rekey. Success acknowledges the request. Poll the operation for its outcome.",
+        "description": "Request cancellation of the identified generation. Group membership batches and object deletions require the original caller and current permission on the selected resources. Only unstarted changes are cancelled. Rebalance requires admin:Rebalance, and a KMS rekey sweep requires kms:Rekey. Success acknowledges the request. Poll the operation for its outcome.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|rebalance|kms-rekey)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|object-deletion|rebalance|kms-rekey)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
         ],
         "requestBody": {
           "content": {
@@ -167,10 +167,10 @@
     "/operations/{operation}/results": {
       "get": {
         "operationId": "ListOperationResults",
-        "description": "Page through recorded results of a replication rule save or a group membership batch. Requires ownership and current read permission on the original resource. Group results are limited to those completed at the first page. Tokens expire after 15 minutes.",
+        "description": "Page through recorded results of a replication rule save, object deletion or group membership batch. Requires ownership and current read permission on the original resource. Group and deletion results are limited to those completed at the first page. Tokens expire after 15 minutes.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|save-replication-rule)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
-          {"name": "filter", "in": "query", "description": "A single equality on state. Supported states are SUCCEEDED, FAILED, UNCONFIRMED and, for group batches, CANCELLED.", "schema": {"type": "string"}},
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|object-deletion|save-replication-rule)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
+          {"name": "filter", "in": "query", "description": "A single equality on state. SUCCEEDED and FAILED apply to all results. Deletions also support SKIPPED and CANCELLED. Group batches support UNCONFIRMED and CANCELLED. Replication supports UNCONFIRMED.", "schema": {"type": "string"}},
           {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
           {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
         ],
@@ -1098,6 +1098,77 @@
                   }
                 }
               }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        },
+        "patch": {
+          "operationId": "UpdateBucketMigration",
+          "description": "Apply a conditional migration configuration change with admin:SetBucketOnDemandMigration. The initial change requires source. Read the configuration etag first. validateOnly probes the candidate without writing or reserving a requestId. Omit requestId for this preview. An active backfill prevents changes.",
+          "parameters": [
+            {
+              "name": "bucket",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[^/]+$"
+              }
+            },
+            {
+              "name": "updateMask",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^(enabled|source|credentials|filter|policy)(,(enabled|source|credentials|filter|policy))*$",
+                "description": "Nonempty comma-separated field names. Select each supplied mutable field once."
+              }
+            },
+            {
+              "name": "validateOnly",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "boolean"
+              }
+            },
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateBucketMigrationRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Apply a conditional migration configuration change with admin:SetBucketOnDemandMigration. The initial change requires source. Read the configuration etag first. validateOnly probes the candidate without writing or reserving a requestId. Omit requestId for this preview. An active backfill prevents changes.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/BucketMigration"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
             },
             "default": {
               "$ref": "#/components/responses/Error"
@@ -2505,6 +2576,218 @@
         }
       }
     },
+    "/buckets/{bucket}/objectDeletions": {
+      "post": {
+        "operationId": "CreateObjectDeletion",
+        "description": "Plan an exact key, a directory prefix or up to 1000 individually selected keys in one ordinary bucket. Requires a signed JSON body of at most 1 MiB. Check list permissions on the actual prefix and delete permissions, retention and legal holds for each version. All versions includes delete markers. Skip replacements. Retrying a request ID only reads its original operation. Cancellation stops outstanding work and never restores deleted items. Available on a single node. KV keys require conditional engine deletion and are not accepted.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateObjectDeletionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The original operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The admitted deletion.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/objectTransfers": {
+      "post": {
+        "operationId": "CreateObjectTransfer",
+        "description": "Copy or move one file between buckets in this deployment. A signed JSON body of up to 64 KiB is required. Existing destination objects are never overwritten. Supply the same requestId and identical input to resume an interrupted upload or recover its receipt. Poll GetOperation for the result. Read, write, version, tag, KMS and MOVE delete permissions are checked on the selected resources. Files over 64 MiB also require s3:AbortMultipartUpload on the destination. A MOVE without a version uses normal S3 delete-marker semantics. COPIED_SOURCE_RETAINED means the confirmed copy remains and the source could not be removed. If a delete acknowledgement was lost, COPIED_DELETE_UNCONFIRMED requires verification before further action. Neither outcome retries the copy.",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateObjectTransferRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Completed transfer receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted transfer. Poll the returned operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/migration:reset": {
+      "post": {
+        "operationId": "ResetBucketMigration",
+        "description": "Remove the current configuration with admin:SetBucketOnDemandMigration and its configuration etag. Reject active backfills. Existing objects remain in the bucket.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetBucketMigrationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Remove the current configuration with admin:SetBucketOnDemandMigration and its configuration etag. Reject active backfills. Existing objects remain in the bucket.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/buckets/{bucket}/backfill:start": {
+      "post": {
+        "operationId": "StartBucketBackfill",
+        "description": "Acquire the backfill lease for the current migration status etag with admin:SetBucketOnDemandMigration. Poll the returned operation under admin:GetBucketOnDemandMigration or read the current backfill. Cancellation requires the matching runId.",
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartBucketBackfillRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Acquire the backfill lease for the current migration status etag with admin:SetBucketOnDemandMigration. Poll the returned operation under admin:GetBucketOnDemandMigration or read the current backfill. Cancellation requires the matching runId.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/objectZipDownloads": {
       "post": {
         "operationId": "CreateObjectZipDownload",
@@ -3905,8 +4188,93 @@
       "BucketMigration": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "bucketIncarnationId", "configured", "config", "updatedAt"],
-        "properties": {"name": {"type": "string"}, "bucketIncarnationId": {"type": "string", "format": "uuid"}, "configured": {"type": "boolean"}, "config": {"oneOf": [{"$ref": "#/components/schemas/BucketMigrationConfig"}, {"type": "null"}]}, "updatedAt": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}}
+        "required": [
+          "name",
+          "bucketIncarnationId",
+          "configured",
+          "config",
+          "updatedAt",
+          "enabled",
+          "credentialsConfigured",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "bucketIncarnationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "config": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BucketMigrationConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updatedAt": {
+            "oneOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "credentialsConfigured": {
+            "type": "boolean"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "source": {
+            "$ref": "#/components/schemas/MigrationSource"
+          },
+          "filter": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [],
+            "properties": {
+              "prefix": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source_prefix": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "policy": {
+            "type": "object",
+            "description": "The existing migration policy JSON document. Replaces the selected policy as a whole. Omitted fields take migration policy defaults."
+          }
+        }
       },
       "BucketMigrationConfig": {
         "type": "object",
@@ -3917,8 +4285,162 @@
       "MigrationStatus": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "bucketIncarnationId", "configured", "enabled", "moduleEnabled", "provider", "endpointHost", "breaker", "counters", "lastSourceError", "inflightPulls", "queueDepth", "updatedAt", "backfill"],
-        "properties": {"name": {"type": "string"}, "bucketIncarnationId": {"type": "string", "format": "uuid"}, "configured": {"type": "boolean"}, "enabled": {"type": "boolean"}, "moduleEnabled": {"type": "boolean"}, "provider": {"oneOf": [{"type": "string"}, {"type": "null"}]}, "endpointHost": {"oneOf": [{"type": "string"}, {"type": "null"}]}, "breaker": {"oneOf": [{"type": "object", "additionalProperties": false, "required": ["state", "openedAt"], "properties": {"state": {"type": "string"}, "openedAt": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}}}, {"type": "null"}]}, "counters": {"oneOf": [{"$ref": "#/components/schemas/MigrationCounters"}, {"type": "null"}]}, "lastSourceError": {"oneOf": [{"type": "object", "additionalProperties": false, "required": ["class", "at"], "properties": {"class": {"type": "string"}, "at": {"type": "string", "format": "date-time"}}}, {"type": "null"}]}, "inflightPulls": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "queueDepth": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "updatedAt": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]}, "backfill": {"oneOf": [{"$ref": "#/components/schemas/MigrationBackfillJob"}, {"type": "null"}]}, "migration": {"$ref": "#/components/schemas/BucketMigration"}}
+        "required": [
+          "name",
+          "bucketIncarnationId",
+          "configured",
+          "enabled",
+          "moduleEnabled",
+          "provider",
+          "endpointHost",
+          "breaker",
+          "counters",
+          "lastSourceError",
+          "inflightPulls",
+          "queueDepth",
+          "updatedAt",
+          "backfill",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "bucketIncarnationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "moduleEnabled": {
+            "type": "boolean"
+          },
+          "provider": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "endpointHost": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "breaker": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "state",
+                  "openedAt"
+                ],
+                "properties": {
+                  "state": {
+                    "type": "string"
+                  },
+                  "openedAt": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "counters": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MigrationCounters"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastSourceError": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "class",
+                  "at"
+                ],
+                "properties": {
+                  "class": {
+                    "type": "string"
+                  },
+                  "at": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "inflightPulls": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "queueDepth": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "updatedAt": {
+            "oneOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "backfill": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MigrationBackfillJob"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "migration": {
+            "$ref": "#/components/schemas/BucketMigration"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          }
+        }
       },
       "MigrationCounters": {
         "type": "object",
@@ -3971,7 +4493,7 @@
           "sequence": {"type": "string", "pattern": "^[1-9][0-9]*$"},
           "inputIndex": {"type": "integer", "minimum": 0},
           "target": {"type": "string"},
-          "state": {"type": "string", "enum": ["SUCCEEDED", "FAILED", "UNCONFIRMED", "CANCELLED"]},
+          "state": {"type": "string", "enum": ["SUCCEEDED", "FAILED", "UNCONFIRMED", "SKIPPED", "CANCELLED"]},
           "retryable": {"type": "boolean"},
           "error": {"$ref": "#/components/schemas/RpcStatus"},
           "updateTime": {"type": "string", "format": "date-time"}
@@ -3987,6 +4509,9 @@
           "response": {"oneOf": [
             {"$ref": "#/components/schemas/BucketSetup"},
             {"$ref": "#/components/schemas/SavedReplicationRule"},
+            {"$ref": "#/components/schemas/DeletionResult"},
+            {"$ref": "#/components/schemas/TransferResult"},
+            {"$ref": "#/components/schemas/BucketBackfill"},
             {"$ref": "#/components/schemas/Rebalance"},
             {"$ref": "#/components/schemas/RekeyStatus"},
             {"$ref": "#/components/schemas/Artifact"},
@@ -6164,6 +6689,556 @@
         "properties": {
           "object": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding." },
           "versionId": { "type": "string", "minLength": 1, "description": "Omit for the current version, or supply a version UUID or the literal string null." }
+        }
+      },
+      "CreateObjectDeletionRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "object",
+              "allVersions",
+              "confirm"
+            ],
+            "properties": {
+              "scope": {
+                "const": "EXACT"
+              },
+              "object": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+              },
+              "allVersions": {
+                "type": "boolean"
+              },
+              "confirm": {
+                "const": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "object",
+              "versionId",
+              "allVersions",
+              "confirm"
+            ],
+            "properties": {
+              "scope": {
+                "const": "EXACT"
+              },
+              "object": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+              },
+              "versionId": {
+                "type": "string",
+                "pattern": "^(?:null|(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              },
+              "allVersions": {
+                "const": false
+              },
+              "confirm": {
+                "const": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "prefix",
+              "allVersions",
+              "confirm"
+            ],
+            "properties": {
+              "scope": {
+                "const": "PREFIX"
+              },
+              "prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "A non-root directory prefix ending in a slash.",
+                "pattern": "^.*[^/].*/$"
+              },
+              "allVersions": {
+                "type": "boolean"
+              },
+              "confirm": {
+                "const": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "objects",
+              "allVersions",
+              "confirm"
+            ],
+            "properties": {
+              "scope": {
+                "const": "SELECTION"
+              },
+              "objects": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1000,
+                "uniqueItems": true,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "object"
+                  ],
+                  "properties": {
+                    "object": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024,
+                      "description": "Full key of up to 1024 UTF-8 bytes, transmitted literally in JSON without URL encoding."
+                    },
+                    "versionId": {
+                      "type": "string",
+                      "pattern": "^(?:null|(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+                    }
+                  }
+                }
+              },
+              "allVersions": {
+                "const": false
+              },
+              "confirm": {
+                "const": true
+              }
+            }
+          }
+        ]
+      },
+      "DeletionResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "@type",
+          "state",
+          "deletedCount",
+          "failedCount",
+          "skippedCount"
+        ],
+        "properties": {
+          "@type": {
+            "const": "type.googleapis.com/rustfs.admin.v5.DeletionResult"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "SUCCEEDED",
+              "PARTIAL"
+            ]
+          },
+          "deletedCount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "failedCount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "skippedCount": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          }
+        }
+      },
+      "ObjectRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "object"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63
+          },
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Exact file key up to 1024 UTF-8 bytes. Supply the literal key in JSON without URL encoding. Leading and trailing slashes are not accepted."
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Omit for the current version, or supply a version UUID or the literal string null."
+          }
+        }
+      },
+      "DestinationRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "object"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63
+          },
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Exact file key up to 1024 UTF-8 bytes. Supply the literal key in JSON without URL encoding. Leading and trailing slashes are not accepted."
+          }
+        }
+      },
+      "CreateObjectTransferRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "destination",
+          "mode"
+        ],
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/ObjectRef"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/DestinationRef"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "COPY",
+              "MOVE"
+            ]
+          },
+          "expectedSourceContentEtag": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[!-~]+$",
+            "description": "The exact contentEtag from InspectObject. This is separate from the object settings revision."
+          }
+        }
+      },
+      "TransferResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "@type",
+          "state",
+          "source",
+          "steps"
+        ],
+        "properties": {
+          "@type": {
+            "const": "type.googleapis.com/rustfs.admin.v5.TransferResult"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "COPIED",
+              "MOVED",
+              "COPIED_SOURCE_RETAINED",
+              "COPIED_DELETE_UNCONFIRMED"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/ObjectRef"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/ObjectRef"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SetupStep"
+            },
+            "minItems": 1,
+            "maxItems": 2
+          }
+        }
+      },
+      "MigrationSource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "bucket"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "S3",
+              "AWS",
+              "MINIO",
+              "RUSTFS",
+              "R2",
+              "GCS",
+              "GCS_NATIVE",
+              "AZURE"
+            ]
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "endpoint": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "region": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pathStyle": {
+            "type": "string",
+            "enum": [
+              "AUTO",
+              "PATH",
+              "VIRTUAL"
+            ],
+            "default": "AUTO"
+          },
+          "options": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [],
+            "properties": {
+              "skipTlsVerify": {
+                "type": "boolean"
+              },
+              "caCertPem": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "account": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "UpdateBucketMigrationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^buckets/[^/]+/migration$"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/MigrationSource"
+          },
+          "filter": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [],
+            "properties": {
+              "prefix": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source_prefix": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "policy": {
+            "type": "object",
+            "description": "The existing migration policy JSON document. Replaces the selected policy as a whole. Omitted fields take migration policy defaults."
+          },
+          "credentials": {
+            "writeOnly": true,
+            "description": "Send source credentials explicitly when replacing a credentialed endpoint. Null clears the credential for an anonymous source. The server never forwards retained credentials to a different endpoint.",
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "accessKey",
+                  "secretKey"
+                ],
+                "properties": {
+                  "accessKey": {
+                    "type": "string"
+                  },
+                  "secretKey": {
+                    "type": "string"
+                  },
+                  "sessionToken": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "accountKey"
+                ],
+                "properties": {
+                  "accountKey": {
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sasToken"
+                ],
+                "properties": {
+                  "sasToken": {
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "serviceAccountJson"
+                ],
+                "properties": {
+                  "serviceAccountJson": {
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "ResetBucketMigrationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag"
+        ],
+        "properties": {
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "StartBucketBackfillRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag"
+        ],
+        "properties": {
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "prefix": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "At most 1024 UTF-8 bytes."
+          },
+          "skipExisting": {
+            "type": "boolean",
+            "default": true,
+            "description": "True skips every existing key. False rechecks the source ETag or size before queuing a pull."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false,
+            "description": "Create a checkpoint and count listed objects without copying them."
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
         }
       },
       "SelectionItem": {

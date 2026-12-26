@@ -165,6 +165,11 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::DELETE, "/v5/buckets/{bucket}"),
         admin_route(Method::POST, "/v5/buckets/{bucket}/objects:modifyTags"),
         admin_route(Method::POST, "/v5/objectZipDownloads"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/objectDeletions"),
+        admin_route(Method::POST, "/v5/objectTransfers"),
+        admin_route(Method::PATCH, "/v5/buckets/{bucket}/migration"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/migration:reset"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/backfill:start"),
         admin_route_sample(
             Method::POST,
             "/v5/bucketSetups/{setup}:resume",

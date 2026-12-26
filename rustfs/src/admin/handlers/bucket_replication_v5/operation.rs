@@ -15,6 +15,9 @@ use crate::admin::handlers::operation_claims_v5::{
     read_replication_operation, replication_operation_resource,
 };
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
+use crate::admin::handlers::{
+    object_deletion_v5 as deletions, object_transfer_v5 as transfers, on_demand_migration as migrations,
+};
 use crate::admin::storage_api::runtime::ECStore;
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleRequest;
 use rustfs_policy::policy::action::AdminAction;
@@ -46,33 +49,26 @@ struct ListCursor {
     admitted_by: OffsetDateTime,
     #[serde(default)]
     groups: bool,
-    #[serde(default)]
-    setup: Option<SetupKind>,
+    #[serde(default, alias = "setup")]
+    family: Option<Family>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-enum SetupKind {
-    Provision,
-    Resume,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 enum Family {
     Groups,
+    Deletion,
+    Transfer,
     Provision,
     Resume,
     Replication,
+    Backfill,
 }
 
 impl ListCursor {
     fn family(&self) -> Family {
-        // Old tokens only distinguished group and replication receipts.
-        match self.setup {
-            Some(SetupKind::Provision) => Family::Provision,
-            Some(SetupKind::Resume) => Family::Resume,
-            None if self.groups => Family::Groups,
-            None => Family::Replication,
-        }
+        // Earlier tokens carried a group flag and optionally a setup kind.
+        self.family
+            .unwrap_or(if self.groups { Family::Groups } else { Family::Replication })
     }
 }
 
@@ -108,7 +104,11 @@ fn target_bucket(target: &str) -> S3Result<&str> {
     let invalid = || s3_error!(InvalidArgument, "invalid operation target");
     let bucket = target
         .strip_prefix("buckets/")
-        .and_then(|rest| rest.strip_suffix("/replication"))
+        .map(|rest| {
+            rest.strip_suffix("/replication")
+                .or_else(|| rest.strip_suffix("/backfill"))
+                .unwrap_or(rest)
+        })
         .ok_or_else(invalid)?;
     valid_bucket(bucket).map_err(|_| invalid())?;
     Ok(bucket)
@@ -275,6 +275,12 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = read_export_operation(&mut req, store.clone(), name).await? {
             return Ok(operation);
         }
+        if let Some(operation) = transfers::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
+        if let Some(operation) = migrations::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = provisioning::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
@@ -301,6 +307,14 @@ impl Operation for ListOperationResultsV5Handler {
         let caller = caller_digest(&req)?;
         let query: ResultsQuery = parse_query(req.uri().query())?;
         let size = page_size(query.page_size.as_deref())?;
+        if let Some(id) = deletions::operation_id(name) {
+            let state = query
+                .filter
+                .as_deref()
+                .map(|expr| parse_state_filter(expr, &["SUCCEEDED", "FAILED", "SKIPPED", "CANCELLED"]))
+                .transpose()?;
+            return deletions::results(&req, &store, id, size, state, query.page_token.as_deref()).await;
+        }
         if let Some(id) = batch::operation_id(name) {
             let receipt = batch::get(&req, &store, id).await?;
             authorize(&req, AdminAction::GetGroupAdminAction).await?;
@@ -380,6 +394,8 @@ impl Operation for ListOperationsV5Handler {
             .filter(|_| !groups_only)
             .map(target_bucket)
             .transpose()?;
+        let replication_only = query.target.as_deref().is_some_and(|target| target.ends_with("/replication"));
+        let backfill_only = query.target.as_deref().is_some_and(|target| target.ends_with("/backfill"));
         let state = query.filter.as_deref().map(filter_state).transpose()?;
         let size = page_size(query.page_size.as_deref())?;
         let caller_digest = caller_digest(&req)?;
@@ -392,7 +408,9 @@ impl Operation for ListOperationsV5Handler {
         } else {
             None
         };
-        let scope = if bucket.is_some() {
+        let scope = if bucket.is_some() && !replication_only {
+            PageScope::new(&req, "ListOperations", &(caller_digest, &query.target, &state))?
+        } else if bucket.is_some() {
             PageScope::new(&req, "ListOperations", &(caller_digest, bucket, &state))?
         } else {
             PageScope::new(&req, "ListOperations", &(caller_digest, group_owner, groups_only, &state))?
@@ -409,59 +427,81 @@ impl Operation for ListOperationsV5Handler {
         let mut operations = Vec::with_capacity(size);
         let mut last = None;
         let mut more = false;
-        'kinds: for family in [Family::Groups, Family::Provision, Family::Resume, Family::Replication] {
+        'kinds: for family in [
+            Family::Groups,
+            Family::Deletion,
+            Family::Transfer,
+            Family::Provision,
+            Family::Resume,
+            Family::Replication,
+            Family::Backfill,
+        ] {
             let groups = family == Family::Groups;
-            if (bucket.is_some() && family != Family::Replication)
+            if (replication_only && family != Family::Replication)
+                || (backfill_only && family != Family::Backfill)
+                || (bucket.is_some() && groups)
                 || (groups_only && !groups)
                 || cursor.as_ref().is_some_and(|c| c.family() > family)
             {
                 continue;
             }
-            let setup = match family {
-                Family::Provision => Some(SetupKind::Provision),
-                Family::Resume => Some(SetupKind::Resume),
-                _ => None,
-            };
             let Some(owner) = (if groups { group_owner } else { Some(caller_digest) }) else {
                 continue;
             };
             let start = cursor.as_ref().filter(|c| c.family() == family).map(|c| c.after);
             let mut continuation = None;
             loop {
-                let (ids, next) = if groups {
-                    batch::list_ids(store.clone(), &owner, start, continuation).await
-                } else if let Some(kind) = setup {
-                    provisioning::list_ids(store.clone(), &owner, kind == SetupKind::Resume, start, continuation).await
-                } else {
-                    list_replication_operation_ids(store.clone(), &owner, start, continuation).await
+                let (ids, next) = match family {
+                    Family::Groups => batch::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Deletion => deletions::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Transfer => transfers::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Backfill => migrations::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Provision | Family::Resume => {
+                        provisioning::list_ids(store.clone(), &owner, family == Family::Resume, start, continuation).await
+                    }
+                    Family::Replication => list_replication_operation_ids(store.clone(), &owner, start, continuation).await,
                 }
                 .map_err(|_| s3_error!(ServiceUnavailable))?;
                 for id in ids {
-                    let operation = if groups {
-                        match batch::get(&req, &store, id).await {
-                            Ok(receipt) if receipt.created <= admitted_by => receipt.render()?,
-                            Ok(_) => continue,
-                            Err(error) if matches!(error.code(), S3ErrorCode::AccessDenied | S3ErrorCode::NoSuchKey) => continue,
-                            Err(error) => return Err(error),
+                    let visible = match family {
+                        Family::Groups => match batch::get(&req, &store, id).await {
+                            Ok(receipt) if receipt.created <= admitted_by => receipt.render().map(Some),
+                            Ok(_) => Ok(None),
+                            Err(error) => Err(error),
+                        },
+                        Family::Deletion => deletions::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Transfer => transfers::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Backfill => migrations::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Provision | Family::Resume => {
+                            provisioning::visible(&req, &store, id, family == Family::Resume, Some(admitted_by)).await
                         }
-                    } else if let Some(kind) = setup {
-                        match provisioning::visible(&req, &store, id, kind == SetupKind::Resume, Some(admitted_by)).await {
-                            Ok(Some(operation)) => operation,
-                            Ok(None) => continue,
-                            Err(error) if error.code() == &S3ErrorCode::AccessDenied => continue,
-                            Err(error) => return Err(error),
-                        }
-                    } else {
-                        let request = ReplicationRuleRequest { id, caller_digest };
-                        match read_operation(store.clone(), &mut req, request, bucket).await {
-                            Ok(Some((name, receipt))) if receipt.admitted_at <= admitted_by => {
-                                render_operation(&name, id, receipt)?
+                        Family::Replication => {
+                            let request = ReplicationRuleRequest { id, caller_digest };
+                            match read_operation(store.clone(), &mut req, request, bucket).await {
+                                Ok(Some((name, receipt))) if receipt.admitted_at <= admitted_by => {
+                                    render_operation(&name, id, receipt).map(Some)
+                                }
+                                Ok(_) => Ok(None),
+                                Err(error) => Err(error),
                             }
-                            Ok(_) => continue,
-                            Err(error) if error.code() == &S3ErrorCode::AccessDenied => continue,
-                            Err(error) => return Err(error),
                         }
                     };
+                    let operation = match visible {
+                        Ok(Some(operation)) => operation,
+                        Ok(None) => continue,
+                        Err(error)
+                            if matches!(
+                                error.code(),
+                                S3ErrorCode::AccessDenied | S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchBucket
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if bucket.is_some() && query.target.as_deref() != operation["metadata"]["target"].as_str() {
+                        continue;
+                    }
                     if state.as_deref().is_some_and(|state| operation["metadata"]["state"] != state) {
                         continue;
                     }
@@ -474,7 +514,7 @@ impl Operation for ListOperationsV5Handler {
                         after: id,
                         admitted_by,
                         groups,
-                        setup,
+                        family: Some(family),
                     });
                 }
                 if next.is_none() {
@@ -790,7 +830,7 @@ mod tests {
                 .encode(&ListCursor {
                     after: id,
                     groups: false,
-                    setup: None,
+                    family: None,
                     admitted_by: OffsetDateTime::now_utc() - Duration::minutes(16),
                 })
                 .unwrap();

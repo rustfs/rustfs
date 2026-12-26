@@ -38,11 +38,16 @@ use super::{
     kv_verify_v5::VerifyKvEntryReadV5Handler,
     mfa::BeginMfaChallengeV5Handler,
     module_switch::GetModuleSwitchesV5Handler,
+    object_deletion_v5::CreateObjectDeletionV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
     object_tags_v5::ModifyObjectTagsV5Handler,
+    object_transfer_v5::CreateObjectTransferV5Handler,
     object_versions_v5::SearchObjectVersionsV5Handler,
     object_zip_download::CreateObjectZipDownloadV5Handler,
-    on_demand_migration::{BucketMigrationRead, CancelBucketBackfillV5Handler},
+    on_demand_migration::{
+        BucketMigrationRead, CancelBucketBackfillV5Handler, ResetBucketMigrationV5Handler, StartBucketBackfillV5Handler,
+        UpdateBucketMigrationV5Handler,
+    },
     operation_cancel_v5::{CancelOperationV5Handler, GetKmsRekeyStatusV5Handler},
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pools_v5::PoolRead,
@@ -110,6 +115,31 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/objectZipDownloads",
         AdminOperation(&CreateObjectZipDownloadV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/objectDeletions",
+        AdminOperation(&CreateObjectDeletionV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/objectTransfers",
+        AdminOperation(&CreateObjectTransferV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/buckets/{bucket}/migration",
+        AdminOperation(&UpdateBucketMigrationV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/migration:reset",
+        AdminOperation(&ResetBucketMigrationV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/backfill:start",
+        AdminOperation(&StartBucketBackfillV5Handler),
     )?;
     router.insert(
         Method::POST,
@@ -637,6 +667,24 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "OnDemandMigrationBackfillRunning" {
+        let body = error_details(
+            status,
+            "FAILED_PRECONDITION",
+            "BACKFILL_RUNNING",
+            "A backfill is already running for this bucket.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "OnDemandMigrationNotReady" {
+        let body = error_details(
+            status,
+            "FAILED_PRECONDITION",
+            "MIGRATION_NOT_READY",
+            "On-demand migration must be enabled and configured for this bucket.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "VersioningPrecondition" {
         let body = error_details(
             status,
@@ -843,6 +891,11 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "InspectObject",
         "ModifyObjectTags",
         "CreateObjectZipDownload",
+        "CreateObjectDeletion",
+        "CreateObjectTransfer",
+        "UpdateBucketMigration",
+        "ResetBucketMigration",
+        "StartBucketBackfill",
         "CheckVectorKeys",
         "QueryVectorsByKey",
     ];
@@ -860,8 +913,17 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "CreateIamExport"
                     | "BatchModifyGroupMembers"
                     | "ProvisionBucket"
+                    | "CreateObjectDeletion"
+                    | "CreateObjectTransfer"
+                    | "StartBucketBackfill"
                     | "ResumeBucketProvisioning"
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
+        })
+        .filter(|name| {
+            *name != "CreateObjectDeletion"
+                || !disabled
+                    .iter()
+                    .any(|disabled| matches!(disabled.as_str(), "ListOperationResults" | "CancelOperation"))
         })
         .filter(|name| *name != "ProvisionBucket" || !disabled.iter().any(|disabled| disabled == "ResumeBucketProvisioning"))
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
@@ -1089,6 +1151,22 @@ mod tests {
         assert!(requires_inactive_site_replication("ProvisionBucket"));
         assert!(requires_inactive_site_replication("CreateGroup"));
         assert!(!requires_inactive_site_replication("ResumeBucketProvisioning"));
+    }
+
+    #[test]
+    fn background_actions_require_their_receipt_methods() {
+        let actions = ["CreateObjectDeletion", "CreateObjectTransfer", "StartBucketBackfill"];
+        let all = local_methods(&[]);
+        let no_read = local_methods(&["GetOperation".to_owned()]);
+        for action in actions {
+            assert!(all.contains(&action));
+            assert!(!no_read.contains(&action));
+        }
+        for disabled in ["CancelOperation", "ListOperationResults"] {
+            let methods = local_methods(&[disabled.to_owned()]);
+            assert!(!methods.contains(&"CreateObjectDeletion"));
+            assert!(methods.contains(&"CreateObjectTransfer"));
+        }
     }
 
     #[test]

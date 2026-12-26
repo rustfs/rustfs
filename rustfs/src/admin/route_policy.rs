@@ -750,6 +750,24 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(
+        HttpMethod::Patch,
+        "/rustfs/admin/v5/buckets/{bucket}/migration",
+        SET_BUCKET_ON_DEMAND_MIGRATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/buckets/{bucket}/migration:reset",
+        SET_BUCKET_ON_DEMAND_MIGRATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/buckets/{bucket}/backfill:start",
+        SET_BUCKET_ON_DEMAND_MIGRATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
         HttpMethod::Get,
         "/rustfs/admin/export-bucket-metadata",
         EXPORT_BUCKET_METADATA,
@@ -2269,6 +2287,16 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     deferred(
         HttpMethod::Post,
         "/rustfs/admin/v5/objectZipDownloads",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/buckets/{bucket}/objectDeletions",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/objectTransfers",
         DeferredRoutePolicyReason::MultipleActions,
     ),
     deferred(

@@ -204,6 +204,7 @@ pub(super) enum CancelTarget {
     Rebalance(Uuid),
     KmsRekey(Uuid),
     GroupBatch(Uuid),
+    ObjectDeletion(Uuid),
 }
 
 #[derive(Debug, Deserialize, Serialize)]

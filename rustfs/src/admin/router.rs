@@ -1046,6 +1046,14 @@ impl<T> S3Router<T> {
             disabled.push("ResumeBucketProvisioning".into());
             disabled.push("CreateIamExport".into());
             disabled.push("BatchModifyGroupMembers".into());
+            disabled.push("CreateObjectTransfer".into());
+            disabled.push("StartBucketBackfill".into());
+        }
+        if methods
+            .iter()
+            .any(|method| matches!(method.as_str(), "GetOperation" | "CancelOperation" | "ListOperationResults"))
+        {
+            disabled.push("CreateObjectDeletion".into());
         }
         if disabled.iter().any(|method| method == "ResumeBucketProvisioning") {
             disabled.push("ProvisionBucket".into());

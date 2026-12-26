@@ -4,6 +4,7 @@
 use super::admin_v5::{read_json_body, single_node_deployment};
 use super::bucket_settings_v5::{authenticate_settings_request, present_value};
 use super::groups_v5::batch;
+use super::object_deletion_v5 as deletions;
 use super::operation_claims_v5::{
     CancelAdmission, CancelRequestKey, CancelTarget, caller_digest, finish_cancel_claim, lookup_cancel_claim, start_cancel_claim,
 };
@@ -41,6 +42,9 @@ pub(super) fn uuid_v4(id: Uuid) -> bool {
 }
 
 pub(super) fn parse_target(name: &str) -> Option<CancelTarget> {
+    if let Some(id) = deletions::operation_id(name) {
+        return Some(CancelTarget::ObjectDeletion(id));
+    }
     if let Some(id) = batch::operation_id(name) {
         return Some(CancelTarget::GroupBatch(id));
     }
@@ -64,6 +68,7 @@ async fn authorize_target(req: &AdminRequest, store: &Arc<ECStore>, target: Canc
         CancelTarget::Rebalance(_) => authorize(req, Action::AdminAction(AdminAction::RebalanceAdminAction)).await,
         CancelTarget::KmsRekey(_) => authorize(req, KMS_REKEY_ACTION).await,
         CancelTarget::GroupBatch(id) => batch::get(req, store, id).await.map(|_| ()),
+        CancelTarget::ObjectDeletion(id) => deletions::get(req, store, id).await.map(|_| ()),
     }
 }
 
@@ -83,7 +88,7 @@ async fn authorize(req: &AdminRequest, action: Action) -> S3Result<()> {
 async fn cancellation_owner(req: &AdminRequest, target: CancelTarget) -> S3Result<[u8; 32]> {
     match target {
         CancelTarget::GroupBatch(_) => batch::owner(req).await,
-        CancelTarget::Rebalance(_) | CancelTarget::KmsRekey(_) => caller_digest(req),
+        CancelTarget::Rebalance(_) | CancelTarget::KmsRekey(_) | CancelTarget::ObjectDeletion(_) => caller_digest(req),
     }
 }
 
@@ -156,6 +161,7 @@ pub(super) async fn read_managed_operation(
     let name = format!("operations/{name}");
     let (resource, view, state, cancelable) = match target {
         CancelTarget::GroupBatch(id) => return batch::get(req, store, id).await?.render(),
+        CancelTarget::ObjectDeletion(id) => return deletions::get(req, store, id).await?.render(),
         CancelTarget::Rebalance(_) => {
             authorize_target(req, store, target).await?;
             let app = app_context_from_envelope(req.envelope())
@@ -204,6 +210,7 @@ fn managed_operation(name: &str, resource: &str, view: Value, state: &str, cance
 async fn ensure_target(req: &AdminRequest, store: &Arc<ECStore>, target: CancelTarget) -> S3Result<()> {
     let exists = match target {
         CancelTarget::GroupBatch(id) => return batch::get(req, store, id).await.map(|_| ()),
+        CancelTarget::ObjectDeletion(id) => return deletions::get(req, store, id).await.map(|_| ()),
         CancelTarget::Rebalance(id) => store
             .current_rebalance_id()
             .await
@@ -222,6 +229,7 @@ async fn dispatch(
 ) -> S3Result<()> {
     let id = match target {
         CancelTarget::GroupBatch(id) => return batch::cancel(req, store, id).await,
+        CancelTarget::ObjectDeletion(id) => return deletions::cancel(req, store, id).await,
         CancelTarget::Rebalance(id) => id.to_string(),
         CancelTarget::KmsRekey(id) => {
             return kms_rekey::cancel(store, Some(&id.to_string()))
