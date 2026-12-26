@@ -29,7 +29,7 @@
 //! the `redacted()` config, probe failures name only the error class, and no
 //! log line carries the config.
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_scope};
 use crate::admin::handlers::owned_admin_json_response;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
@@ -391,10 +391,15 @@ fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
     Ok(bucket)
 }
 
-/// Authorize with `action` and confirm the bucket exists (404 otherwise).
+/// Authorize with `action` scoped to `bucket` and confirm the bucket exists (404 otherwise).
 fn authorize_for_bucket<'a>(req: &'a AdminRequest, action: AdminAction, bucket: &'a str) -> BoxFuture<'a, S3Result<Credentials>> {
     Box::pin(async move {
-        let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        let cred = authorize_admin_envelope_with_scope(
+            req.envelope(),
+            vec![Action::AdminAction(action)],
+            AdminResourceScope::bucket(bucket),
+        )
+        .await?;
 
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"));
@@ -1435,6 +1440,10 @@ mod store_tests {
     const ROOT_SECRET_KEY: &str = "odmAdminRootSecret123";
     const READER_ACCESS_KEY: &str = "odmreader";
     const READER_SECRET_KEY: &str = "odmReaderSecret123";
+    const SCOPED_READER_ACCESS_KEY: &str = "odmscopedreader";
+    const SCOPED_READER_SECRET_KEY: &str = "odmScopedReaderSecret123";
+    const DENY_READER_ACCESS_KEY: &str = "odmdenyreader";
+    const DENY_READER_SECRET_KEY: &str = "odmDenyReaderSecret123";
     const BUCKET: &str = "photos";
     const SOURCE_BUCKET: &str = "legacy-photos";
 
@@ -1593,6 +1602,31 @@ mod store_tests {
         iam.policy_db_set(READER_ACCESS_KEY, UserType::Reg, false, "odm-reader")
             .await
             .expect("attach reader policy");
+
+        let scoped_doc = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["admin:GetBucketOnDemandMigration","admin:SetBucketOnDemandMigration"],"Resource":["arn:aws:s3:::{BUCKET}"]}}]}}"#
+        );
+        let deny_doc = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:GetBucketOnDemandMigration","admin:SetBucketOnDemandMigration"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:GetBucketOnDemandMigration","admin:SetBucketOnDemandMigration"],"Resource":["arn:aws:s3:::victim-bucket"]}]}"#;
+        for (user, secret, doc) in [
+            (SCOPED_READER_ACCESS_KEY, SCOPED_READER_SECRET_KEY, scoped_doc.as_str()),
+            (DENY_READER_ACCESS_KEY, DENY_READER_SECRET_KEY, deny_doc),
+        ] {
+            let policy = Policy::parse_config(doc.as_bytes()).expect("scoped reader policy parses");
+            iam.set_policy(user, policy).await.expect("store scoped reader policy");
+            iam.create_user(
+                user,
+                &AddOrUpdateUserReq {
+                    secret_key: secret.to_string(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create scoped reader");
+            iam.policy_db_set(user, UserType::Reg, false, user)
+                .await
+                .expect("attach scoped reader policy");
+        }
     }
 
     async fn build_env(temp: &std::path::Path) -> Arc<ECStore> {
@@ -1817,6 +1851,84 @@ mod store_tests {
                     .expect_err("reader must not DELETE");
                 assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
                 assert!(get_config().await.is_ok(), "denied writes must not change the config");
+
+                // A bucket-scoped Allow reaches the configured bucket but not a
+                // victim bucket; a broad Allow plus a Deny on the victim ARN also
+                // returns AccessDenied before reading bucket metadata.
+                let scoped_get = GetBucketOnDemandMigrationHandler {}
+                    .call(
+                        admin_request(
+                            Method::GET,
+                            config_uri(""),
+                            Vec::new(),
+                            SCOPED_READER_ACCESS_KEY,
+                            SCOPED_READER_SECRET_KEY,
+                        ),
+                        bucket_params(&router),
+                    )
+                    .await
+                    .expect("bucket-scoped reader may GET its bucket");
+                assert_eq!(scoped_get.into_parts().0, StatusCode::OK);
+                let victim_params = router.at("/victim-bucket").expect("victim route matches").params;
+                let err = GetBucketOnDemandMigrationHandler {}
+                    .call(
+                        admin_request(
+                            Method::GET,
+                            "/rustfs/admin/v3/on-demand-migration/victim-bucket".to_string(),
+                            Vec::new(),
+                            SCOPED_READER_ACCESS_KEY,
+                            SCOPED_READER_SECRET_KEY,
+                        ),
+                        victim_params,
+                    )
+                    .await
+                    .expect_err("bucket-scoped reader must not read a victim bucket");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+                let deny_get = GetBucketOnDemandMigrationHandler {}
+                    .call(
+                        admin_request(Method::GET, config_uri(""), Vec::new(), DENY_READER_ACCESS_KEY, DENY_READER_SECRET_KEY),
+                        bucket_params(&router),
+                    )
+                    .await
+                    .expect("broad allow still reaches the non-denied bucket");
+                assert_eq!(deny_get.into_parts().0, StatusCode::OK);
+                let victim_params = router.at("/victim-bucket").expect("victim route matches").params;
+                let err = GetBucketOnDemandMigrationHandler {}
+                    .call(
+                        admin_request(
+                            Method::GET,
+                            "/rustfs/admin/v3/on-demand-migration/victim-bucket".to_string(),
+                            Vec::new(),
+                            DENY_READER_ACCESS_KEY,
+                            DENY_READER_SECRET_KEY,
+                        ),
+                        victim_params,
+                    )
+                    .await
+                    .expect_err("Deny on the victim bucket ARN must override the broad Allow");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+                for (caller, secret) in [
+                    (SCOPED_READER_ACCESS_KEY, SCOPED_READER_SECRET_KEY),
+                    (DENY_READER_ACCESS_KEY, DENY_READER_SECRET_KEY),
+                ] {
+                    let victim_params = router.at("/victim-bucket").expect("victim route matches").params;
+                    let err = DeleteBucketOnDemandMigrationHandler {}
+                        .call(
+                            admin_request(
+                                Method::DELETE,
+                                "/rustfs/admin/v3/on-demand-migration/victim-bucket".to_string(),
+                                Vec::new(),
+                                caller,
+                                secret,
+                            ),
+                            victim_params,
+                        )
+                        .await
+                        .expect_err("scoped or denied SetBucketOnDemandMigration must not mutate victim-bucket");
+                    assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+                }
 
                 // DELETE clears, answers 204, and is idempotent.
                 let response = DeleteBucketOnDemandMigrationHandler {}

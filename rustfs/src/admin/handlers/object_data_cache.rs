@@ -21,7 +21,7 @@
 //! that bucket, and with `bucket`+`object` it flushes that one identity — the
 //! only remediation for a poisoned entry short of a node restart.
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::current_object_data_cache;
@@ -155,13 +155,26 @@ pub struct ObjectDataCacheFlushHandler {}
 #[async_trait::async_trait]
 impl Operation for ObjectDataCacheFlushHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authorize(&req, AdminAction::ConfigUpdateAdminAction).await?;
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "missing credentials"));
+        }
 
         let bucket = query_value(&req, "bucket");
         let object = query_value(&req, "object");
         if object.is_some() && bucket.is_none() {
             return Err(s3_error!(InvalidRequest, "object flush requires a bucket query parameter"));
         }
+        let resource = match (bucket.as_deref(), object.as_deref()) {
+            (Some(bucket), Some(object)) => AdminResourceScope::bucket_object(bucket, object),
+            (Some(bucket), None) => AdminResourceScope::bucket(bucket),
+            (None, _) => AdminResourceScope::bucket(""),
+        };
+        authorize_admin_envelope_with_scope(
+            req.envelope(),
+            vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)],
+            resource,
+        )
+        .await?;
 
         let adapter: Arc<ObjectDataCacheAdapter> =
             current_object_data_cache().ok_or_else(|| s3_error!(InternalError, "object data cache is not initialized"))?;
@@ -229,6 +242,9 @@ mod tests {
         // endpoint mutates, so they must not share one action.
         let src = include_str!("object_data_cache.rs");
         assert!(src.contains("authorize(&req, AdminAction::ServerInfoAdminAction).await?;"));
-        assert!(src.contains("authorize(&req, AdminAction::ConfigUpdateAdminAction).await?;"));
+        assert!(src.contains("AdminAction::ConfigUpdateAdminAction"));
+        assert!(src.contains("authorize_admin_envelope_with_scope("));
+        assert!(src.contains("AdminResourceScope::bucket_object(bucket, object)"));
+        assert!(src.contains("AdminResourceScope::bucket(bucket)"));
     }
 }
