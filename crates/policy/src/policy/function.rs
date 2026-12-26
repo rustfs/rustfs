@@ -97,20 +97,29 @@ impl Functions {
         values: &HashMap<String, Vec<String>>,
         resolver: Option<&dyn PolicyVariableResolver>,
     ) -> bool {
+        self.evaluate_for_effect(values, resolver, false).await
+    }
+
+    pub(crate) async fn evaluate_for_effect(
+        &self,
+        values: &HashMap<String, Vec<String>>,
+        resolver: Option<&dyn PolicyVariableResolver>,
+        deny: bool,
+    ) -> bool {
         for c in self.for_any_value.iter() {
-            if !c.evaluate_with_resolver(Quantifier::ForAnyValue, values, resolver).await {
+            if !c.evaluate_for_effect(Quantifier::ForAnyValue, values, resolver, deny).await {
                 return false;
             }
         }
 
         for c in self.for_all_values.iter() {
-            if !c.evaluate_with_resolver(Quantifier::ForAllValues, values, resolver).await {
+            if !c.evaluate_for_effect(Quantifier::ForAllValues, values, resolver, deny).await {
                 return false;
             }
         }
 
         for c in self.for_normal.iter() {
-            if !c.evaluate_with_resolver(Quantifier::None, values, resolver).await {
+            if !c.evaluate_for_effect(Quantifier::None, values, resolver, deny).await {
                 return false;
             }
         }
