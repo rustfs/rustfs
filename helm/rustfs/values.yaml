@@ -281,7 +281,8 @@ extraVolumeMounts: []
 # Extra containers (sidecars) added to each RustFS pod, after the rustfs container,
 # in both standalone (Deployment) and distributed (StatefulSet) modes. To expose a
 # sidecar port, add it to service.extraPorts and point an ingress path at it with
-# servicePort. Example: an oauth2-proxy in front of the console.
+# servicePort. Example: an oauth2-proxy in front of the console. Match its
+# loopback upstream to service.console.port and leave publishViaProxy off.
 extraContainers: []
 # extraContainers:
 #   - name: oauth2-proxy
@@ -385,6 +386,8 @@ ingress:
   annotations: {}
   customAnnotations: # Deprecated: use ingress.annotations instead
     {}
+  # Select endpoint, console, or a named service.extraPorts entry explicitly.
+  # Publishing management routes requires a host and servicePort.
   hosts:
     - host: console.rustfs.com
       paths:
@@ -430,7 +433,8 @@ gatewayApi:
       enabled: false
       name: tls
       port: 443
-      # Service port that terminates TLS on the backend; defaults to the console port.
+      # Defaults to the private console port. Set service.endpoint.port's value
+      # and gatewayApi.endpointHostname for S3 passthrough.
       backendPort: null
   hostname: example.rustfs.com # Console hostname.
   endpointHostname: "" # Optional separate hostname for the S3 endpoint.

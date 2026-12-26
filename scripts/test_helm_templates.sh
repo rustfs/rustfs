@@ -122,6 +122,7 @@ for gateway_class in traefik contour istio; do
       --set gatewayApi.enabled=true \
       --set service.console.publishViaProxy=true \
       --set "gatewayApi.gatewayClass=$gateway_class" \
+      --set clusterDomain=cluster.corp. \
       --set fullnameOverride=gateway-test \
       --set service.console.port=19001 \
       --set service.endpoint.port=19000 \
@@ -160,6 +161,10 @@ for gateway_class in traefik contour istio; do
           (.spec.rules[0].backendRefs[0].kind // "Service") == "Service" and
           (.spec.rules[0].backendRefs[0].group // "") == ""' - <<<"$gateway_output" >/dev/null
     done
+    if [[ "$gateway_class" == istio ]]; then
+      yq eval -e 'select(.kind == "DestinationRule") |
+        .spec.host == "gateway-test-management.rustfs.svc.cluster.corp"' - <<<"$gateway_output" >/dev/null
+    fi
     if grep -q 'kind: TraefikService' <<<"$gateway_output"; then
       echo "Gateway API must not require a TraefikService CRD" >&2
       exit 1
@@ -1171,8 +1176,10 @@ fi
 # extraContainers + service.extraPorts + ingress servicePort put a sidecar (e.g. an
 # oauth2-proxy gatekeeper) in front of the console.
 sidecar_args=(
+  --set service.console.port=9755
   --set 'extraContainers[0].name=gatekeeper'
   --set 'extraContainers[0].image=quay.io/oauth2-proxy/oauth2-proxy:v7.15.6'
+  --set-string 'extraContainers[0].args[0]=--upstream=http://127.0.0.1:9755/'
   --set 'extraContainers[0].ports[0].name=oauth2-proxy'
   --set 'extraContainers[0].ports[0].containerPort=4180'
   --set 'service.extraPorts[0].name=gatekeeper'
@@ -1191,6 +1198,7 @@ assert_sidecar_container() {
     echo "extraContainers must follow the rustfs container in $label, got '$names'" >&2
     exit 1
   fi
+  yq eval -e '.spec.template.spec.containers[1].args[0] == "--upstream=http://127.0.0.1:9755/"' - <<<"$output" >/dev/null
 }
 
 assert_sidecar_container "$(render_standalone_deployment "${sidecar_args[@]}")" "standalone Deployment"
@@ -1202,9 +1210,14 @@ if [[ "$sidecar_service_ports" != "endpoint:endpoint gatekeeper:oauth2-proxy" ]]
   echo "service.extraPorts must be appended to rustfs-svc, got '$sidecar_service_ports'" >&2
   exit 1
 fi
-sidecar_ingress_port=$(yq eval 'select(.kind == "Ingress") | .spec.rules[0].http.paths[0].backend.service.port.name' - <<<"$sidecar_output" | sed '/^$/d')
-if [[ "$sidecar_ingress_port" != "gatekeeper" ]]; then
-  echo "ingress servicePort must select the extra Service port, got '$sidecar_ingress_port'" >&2
+yq eval -e 'select(.kind == "Ingress") | .spec.rules[0].http.paths[0].backend.service |
+  (.name == "rustfs-svc" and .port.name == "gatekeeper")' - <<<"$sidecar_output" >/dev/null
+sidecar_contour=$(render_chart "${sidecar_args[@]}" --set ingress.className=contour)
+yq eval -e 'select(.kind == "HTTPProxy") | .spec.routes[0].services[0] |
+  (.name == "rustfs-svc" and .port == 4180)' - <<<"$sidecar_contour" >/dev/null
+if error=$(render_chart "${sidecar_args[@]}" --set 'service.extraPorts[0].name=endpoint' 2>&1) ||
+  [[ "$error" != *"unique port names"* ]]; then
+  echo "Sidecar ports must not shadow the S3 port" >&2
   exit 1
 fi
 
@@ -1274,6 +1287,29 @@ yq eval -e 'select(.kind == "Ingress") |
   .spec.rules[0].http.paths[0].backend.service.name == "rustfs-management"' - <<<"$trusted_ingress" >/dev/null
 yq eval-all -e '[select(.kind == "HTTPProxy")] | length == 0' - <<<"$trusted_ingress" >/dev/null
 
+for controller in nginx contour; do
+  legacy_host=(--set "ingress.className=$controller" --set 'ingress.hosts[0].host=unknown.example.test' \
+    --set 'ingress.hosts[0].paths[0].path=/')
+  private_host=$(render_chart "${legacy_host[@]}")
+  yq eval-all -e '[select(.kind == "Ingress" or .kind == "HTTPProxy")] | length == 0' - <<<"$private_host" >/dev/null
+  if error=$(render_chart "${legacy_host[@]}" --set service.console.publishViaProxy=true 2>&1) ||
+    [[ "$error" != *"servicePort explicitly"* ]]; then
+    echo "$controller must not publish an implicit management route" >&2
+    exit 1
+  fi
+  if error=$(render_chart "${legacy_host[@]}" --set 'ingress.hosts[0].paths[0].servicePort=typo' 2>&1) ||
+    [[ "$error" != *"unknown service port typo"* ]]; then
+    echo "$controller must reject undeclared Service ports" >&2
+    exit 1
+  fi
+  if error=$(render_chart "${legacy_host[@]}" --set service.console.publishViaProxy=true \
+    --set 'ingress.hosts[0].host=' --set 'ingress.hosts[0].paths[0].servicePort=console' 2>&1) ||
+    [[ "$error" != *"require a host"* ]]; then
+    echo "$controller must not render a catch-all management route" >&2
+    exit 1
+  fi
+done
+
 trusted_contour=$(render_chart --set service.console.publishViaProxy=true --set ingress.className=contour \
   --set service.console.port=19001 --set service.endpoint.port=19000 \
   --set ingress.tls.enabled=true --set ingress.tls.existingSecret.enabled=true \
@@ -1303,10 +1339,47 @@ if duplicate_contour=$(render_chart --set ingress.className=contour --set servic
   exit 1
 fi
 
-trusted_gateway=$(render_chart --set service.console.publishViaProxy=true --set ingress.enabled=false \
-  --set gatewayApi.enabled=true --set gatewayApi.listeners.tls.enabled=true)
+tls_args=(--set ingress.enabled=false --set gatewayApi.enabled=true --set gatewayApi.gatewayClass=istio \
+  --set gatewayApi.listeners.tls.enabled=true --set service.console.port=9755 --set service.endpoint.port=9105 \
+  --set gatewayApi.hostname=admin.example.test)
+trusted_gateway=$(render_chart "${tls_args[@]}" --set service.console.publishViaProxy=true)
 yq eval -e 'select(.kind == "TLSRoute") |
-  .spec.rules[0].backendRefs[0].name == "rustfs-management"' - <<<"$trusted_gateway" >/dev/null
+  (.spec.hostnames | length) == 1 and .spec.hostnames[0] == "admin.example.test" and
+  .spec.rules[0].backendRefs[0].name == "rustfs-management" and
+  .spec.rules[0].backendRefs[0].port == 9755' - <<<"$trusted_gateway" >/dev/null
+
+s3_gateway=$(render_chart "${tls_args[@]}" --set gatewayApi.endpointHostname=s3.example.test \
+  --set gatewayApi.listeners.tls.backendPort=9105)
+yq eval -e 'select(.kind == "TLSRoute") |
+  (.spec.hostnames | length) == 1 and .spec.hostnames[0] == "s3.example.test" and
+  .spec.rules[0].backendRefs[0].name == "rustfs-svc" and
+  .spec.rules[0].backendRefs[0].port == 9105' - <<<"$s3_gateway" >/dev/null
+yq eval-all -e '[select(.kind == "DestinationRule" or .kind == "ServersTransport" or .kind == "HTTPProxy" or .kind == "Ingress")] |
+  length == 0' - <<<"$s3_gateway" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPRoute" or .kind == "TLSRoute") |
+  .spec.hostnames[] | select(. != "s3.example.test")] | length == 0' - <<<"$s3_gateway" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPRoute" or .kind == "TLSRoute") |
+  .spec.rules[].backendRefs[]? | select(.name != "rustfs-svc" or .port != 9105)] | length == 0' - <<<"$s3_gateway" >/dev/null
+sidecar_gateway=$(render_chart "${tls_args[@]}" "${sidecar_args[@]}" --set gatewayApi.listeners.tls.backendPort=4180)
+yq eval -e 'select(.kind == "TLSRoute") | .spec.hostnames[0] == "admin.example.test" and
+  .spec.rules[0].backendRefs[0].name == "rustfs-svc" and .spec.rules[0].backendRefs[0].port == 4180' - <<<"$sidecar_gateway" >/dev/null
+if error=$(render_chart "${tls_args[@]}" --set service.console.publishViaProxy=true --set gatewayApi.hostname= 2>&1) ||
+  [[ "$error" != *"require"*"gatewayApi.hostname"* ]]; then
+  echo "Management routes must have a hostname" >&2
+  exit 1
+fi
+if error=$(render_chart "${tls_args[@]}" --set gatewayApi.listeners.tls.backendPort=9105 2>&1) ||
+  [[ "$error" != *"requires gatewayApi.endpointHostname"* ]]; then
+  echo "S3 TLS passthrough must not fall back to the management hostname" >&2
+  exit 1
+fi
+for port in 0 3333 invalid; do
+  if error=$(render_chart "${tls_args[@]}" --set service.console.publishViaProxy=true \
+    --set "gatewayApi.listeners.tls.backendPort=$port" 2>&1) || [[ "$error" != *"must match a declared Service port"* ]]; then
+    echo "TLSRoute must reject undeclared backend port $port" >&2
+    exit 1
+  fi
+done
 
 distributed_management=$(helm template rustfs "$CHART_DIR" --set secret.allowInsecureDefaults=true)
 for service in rustfs-svc rustfs-management; do

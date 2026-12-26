@@ -5,7 +5,7 @@ metadata:
   name: {{ include "rustfs.fullname" . }}-sticky
   namespace: {{ .Release.Namespace }}
 spec:
-  host: {{ include "rustfs.managementServiceName" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}
+  host: {{ include "rustfs.managementServiceName" . }}.{{ .Release.Namespace }}.svc.{{ include "rustfs.clusterDomain" . }}
   trafficPolicy:
     loadBalancer:
       consistentHash:

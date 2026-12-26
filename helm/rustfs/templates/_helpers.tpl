@@ -500,18 +500,42 @@ readinessProbe:
 {{- end -}}
 {{- end -}}
 
+{{- define "rustfs.proxyServicePorts" -}}
+{{- $ports := dict "endpoint" .Values.service.endpoint.port "console" .Values.service.console.port -}}
+{{- range .Values.service.extraPorts -}}
+  {{- if hasKey $ports .name -}}
+    {{- fail (printf "service.extraPorts must use unique port names, got %s" .name) -}}
+  {{- end -}}
+  {{- $_ := set $ports .name .port -}}
+{{- end -}}
+{{- toJson $ports -}}
+{{- end -}}
+
 {{- define "rustfs.ingressHosts" -}}
 {{- $hosts := list -}}
-{{- range .Values.ingress.hosts -}}
+{{- if .Values.ingress.enabled -}}
+{{- $published := eq (toString .Values.service.console.publishViaProxy) "true" -}}
+{{- $ports := include "rustfs.proxyServicePorts" . | fromJson -}}
+{{- range $host := .Values.ingress.hosts -}}
   {{- $paths := list -}}
   {{- range .paths -}}
-    {{- if or (eq (toString $.Values.service.console.publishViaProxy) "true") (ne (default "console" .servicePort) "console") -}}
-      {{- $paths = append $paths . -}}
+    {{- /* Legacy paths without a servicePort selected the console. Keep them private. */ -}}
+    {{- if or $published (and .servicePort (ne .servicePort "console")) -}}
+      {{- $name := required "Set ingress path servicePort explicitly before publishing management routes" .servicePort -}}
+      {{- $port := get $ports $name -}}
+      {{- if not $port -}}
+        {{- fail (printf "Ingress route for %s refers to unknown service port %s" $host.host $name) -}}
+      {{- end -}}
+      {{- if and (eq $name "console") (not $host.host) -}}
+        {{- fail "Management ingress routes require a host" -}}
+      {{- end -}}
+      {{- $paths = append $paths (dict "path" .path "pathType" .pathType "servicePort" $name "port" $port) -}}
     {{- end -}}
   {{- end -}}
   {{- if $paths -}}
     {{- $hosts = append $hosts (dict "host" .host "paths" $paths) -}}
   {{- end -}}
+{{- end -}}
 {{- end -}}
 {{- toJson $hosts -}}
 {{- end -}}

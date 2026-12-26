@@ -1,6 +1,17 @@
-{{- $port := int (.Values.gatewayApi.listeners.tls.backendPort | default .Values.service.console.port) }}
-{{- $management := eq $port (int .Values.service.console.port) }}
-{{- if and .Values.gatewayApi.enabled .Values.gatewayApi.listeners.tls.enabled (or (not $management) (eq (toString .Values.service.console.publishViaProxy) "true")) }}
+{{- if and .Values.gatewayApi.enabled .Values.gatewayApi.listeners.tls.enabled }}
+{{- $ports := include "rustfs.proxyServicePorts" . | fromJson }}
+{{- $port := .Values.gatewayApi.listeners.tls.backendPort }}
+{{- if eq $port nil }}
+{{- $port = $ports.console }}
+{{- else if not (has (toString $port) (values $ports | toStrings)) }}
+{{- fail "gatewayApi.listeners.tls.backendPort must match a declared Service port" }}
+{{- end }}
+{{- $management := eq (toString $port) (toString $ports.console) }}
+{{- if or (not $management) (eq (toString .Values.service.console.publishViaProxy) "true") }}
+{{- $hostname := .Values.gatewayApi.hostname }}
+{{- if eq (toString $port) (toString $ports.endpoint) }}
+{{- $hostname = required "S3 TLS passthrough requires gatewayApi.endpointHostname" .Values.gatewayApi.endpointHostname }}
+{{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: TLSRoute
 metadata:
@@ -19,9 +30,10 @@ spec:
       sectionName: {{ .Values.gatewayApi.listeners.tls.name }}
     {{- end }}
   hostnames:
-    - {{ .Values.gatewayApi.hostname }}
+    - {{ required "TLS passthrough requires gatewayApi.hostname" $hostname | quote }}
   rules:
     - backendRefs:
         - name: {{ if $management }}{{ include "rustfs.managementServiceName" . }}{{ else }}{{ include "rustfs.fullname" . }}-svc{{ end }}
           port: {{ $port }}
+{{- end }}
 {{- end }}

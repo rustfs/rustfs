@@ -1,7 +1,8 @@
 {{- if .Values.gatewayApi.enabled }}
 {{- $routes := list }}
 {{- if (eq (toString .Values.service.console.publishViaProxy) "true") }}
-{{- $routes = append $routes (dict "name" "route" "hostname" .Values.gatewayApi.hostname "port" .Values.service.console.port "service" "management") }}
+{{- $hostname := required "Management routes require gatewayApi.hostname" .Values.gatewayApi.hostname }}
+{{- $routes = append $routes (dict "name" "route" "hostname" $hostname "port" .Values.service.console.port "service" "management") }}
 {{- end }}
 {{- with .Values.gatewayApi.endpointHostname }}
 {{- if and (eq (toString $.Values.service.console.publishViaProxy) "true") (eq . $.Values.gatewayApi.hostname) }}

@@ -42,9 +42,9 @@ spec:
             {{- end }}
             backend:
               service:
-                name: {{ if eq (default "console" .servicePort) "console" }}{{ include "rustfs.managementServiceName" $ }}{{ else }}{{ include "rustfs.fullname" $ }}-svc{{ end }}
+                name: {{ if eq .servicePort "console" }}{{ include "rustfs.managementServiceName" $ }}{{ else }}{{ include "rustfs.fullname" $ }}-svc{{ end }}
                 port:
-                  name: {{ .servicePort | default "console" }}
+                  name: {{ .servicePort }}
           {{- end }}
     {{- end }}
 {{- end }}

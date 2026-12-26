@@ -31,27 +31,11 @@ spec:
     {{- end }}
   routes:
     {{- range $host.paths }}
-    {{- $name := default "console" .servicePort }}
-    {{- $port := 0 }}
-    {{- if eq $name "console" }}
-      {{- $port = $.Values.service.console.port }}
-    {{- else if eq $name "endpoint" }}
-      {{- $port = $.Values.service.endpoint.port }}
-    {{- else }}
-      {{- range $.Values.service.extraPorts }}
-        {{- if eq .name $name }}
-          {{- $port = .port }}
-        {{- end }}
-      {{- end }}
-    {{- end }}
-    {{- if not $port }}
-      {{- fail (printf "Contour route for %s refers to unknown service port %s" $host.host $name) }}
-    {{- end }}
     - conditions:
         - prefix: {{ .path }}
       services:
-        - name: {{ if eq $name "console" }}{{ include "rustfs.managementServiceName" $ }}{{ else }}{{ include "rustfs.fullname" $ }}-svc{{ end }}
-          port: {{ $port }}
+        - name: {{ if eq .servicePort "console" }}{{ include "rustfs.managementServiceName" $ }}{{ else }}{{ include "rustfs.fullname" $ }}-svc{{ end }}
+          port: {{ .port }}
       loadBalancerPolicy:
         strategy: Cookie
       timeoutPolicy:
