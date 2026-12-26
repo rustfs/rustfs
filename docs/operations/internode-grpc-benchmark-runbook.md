@@ -3,7 +3,9 @@
 **Use this when:** collecting before/after evidence for an env-gated internode gRPC transport stage (P0 transport tuning, P1 channel isolation, P2 msgpack-only codec, P3 prewarm/offline bypass) on a real multi-node cluster.
 **Source of truth:** `scripts/run_internode_grpc_ab_bench.sh` (stage/phase driver), `crates/config/src/constants/internode.rs` (`ENV_INTERNODE_*` / `DEFAULT_INTERNODE_*`), `crates/io-metrics/src/internode_metrics.rs` (metric names), [internode-msgpack-json-convergence-runbook.md](internode-msgpack-json-convergence-runbook.md) (the P2 gate).
 
-Every stage is env-gated, so "before" and "after" run the *same binary* with different server env; no rebuild between runs. Live runs need a multi-node cluster (Docker compose or two or more endpoints), a load tool (`warp` or `s3bench`), and a metrics sink; they are not runnable in a single-process sandbox.
+The stage names in the A/B driver refer to tuning presets. For the separate P0 ReadVersion, P1 RenameData and P2 external shard decisions, see the [stream architecture](../architecture/internode-bidirectional-rpc-streaming.md) and [step-by-step field guide in Chinese](internode-rpc-validation-zh.md). The driver's P1 and P2 presets cannot enable bidirectional rename or file transfer.
+
+Each tuning preset uses the same binary with different server settings before and after the change. Live runs need a multi-node cluster (Docker compose or two or more endpoints), a load tool (`warp` or `s3bench`), and a metrics sink.
 
 ## Prerequisites
 
@@ -294,6 +296,8 @@ target/bench/internode-transport/
 Every stage rolls back by restoring the baseline column and restarting. P2 rollback and its wire-format guarantees are in the [convergence runbook's rollback matrix](internode-msgpack-json-convergence-runbook.md#rollback-matrix); do not remove or reuse JSON proto fields as part of any benchmark stage.
 
 ## Bidirectional GET experiment
+
+The [P0 field procedure](internode-rpc-validation-zh.md#p0-readversionstream) includes a dry run, cross-node content checks, independent PUT controls and a fault matrix.
 
 Use the [stream contract](../architecture/internode-bidirectional-rpc-streaming.md) and keep the historical transport tuning presets separate. Use isolated TLS peers with identical binaries, topology, cache warmup, inline policy, codec, HTTP/2 windows, drive budgets and load generators. Record effective settings after each restart. Leave both GET switches unset for A. Compare A against B with only `RUSTFS_GET_METADATA_READ_VERSION_COALESCE=auto`, then separately against C with only `RUSTFS_GET_READ_VERSION_STREAM=on`. Test `auto` against unsupported peers separately. Verify actual method coverage from counters and reject a candidate that only exercised fallback.
 
