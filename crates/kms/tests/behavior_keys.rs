@@ -41,9 +41,10 @@ use common::{
     BackendCase, BackendKind, TestKms, assert_invalid_operation, assert_key_already_exists, assert_key_not_found,
     assert_unsupported_capability, ctx, for_each_backend, schedule_deletion, without_probe_key,
 };
+use rustfs_kms::backends::KeyListAccess;
 use rustfs_kms::{
     CancelKeyDeletionRequest, CreateKeyRequest, DecryptRequest, DeleteKeyRequest, DescribeKeyRequest, EncryptRequest,
-    GenerateDataKeyRequest, KeySpec, KeyState, KeyStatus, KeyUsage, KmsError, KmsManager, ListKeysRequest,
+    GenerateDataKeyRequest, KeySpec, KeyState, KeyStatus, KeyUsage, KmsError, KmsManager, ListKeysRequest, OperationContext,
 };
 
 async fn describe_state(kms: &KmsManager, key_id: &str) -> KeyState {
@@ -216,6 +217,75 @@ async fn describing_an_unknown_key_reports_key_not_found() {
         assert_key_not_found(manager.encrypt(encrypt_request("no-such-key")).await, "no-such-key");
     })
     .await;
+}
+
+struct VisibleKeys<'a>(&'a [&'a str]);
+
+#[async_trait::async_trait]
+impl KeyListAccess for VisibleKeys<'_> {
+    async fn allows(&self, key_id: &str) -> rustfs_kms::Result<bool> {
+        Ok(self.0.contains(&key_id))
+    }
+}
+
+#[tokio::test]
+async fn list_keys_restricts_inventory_to_the_authorized_identifiers() {
+    for_each_backend(|case| async move {
+        let manager = case.kms.kms().await;
+        let context = OperationContext::new("reader".to_string());
+        let reader = VisibleKeys(&[&case.key_id]);
+        let visible = manager
+            .list_keys_with_access(ListKeysRequest::default(), &context, Some(&reader))
+            .await
+            .expect("scoped list");
+        assert_eq!(visible.keys.len(), 1);
+        assert_eq!(visible.keys[0].key_id, case.key_id);
+        assert!(!visible.truncated && visible.next_marker.is_none() && visible.unreadable_key_ids.is_empty());
+
+        let empty = manager
+            .list_keys_with_access(ListKeysRequest::default(), &context, Some(&VisibleKeys(&[])))
+            .await
+            .expect("no visible keys");
+        assert!(empty.keys.is_empty() && empty.unreadable_key_ids.is_empty());
+        assert!(!empty.truncated && empty.next_marker.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn list_keys_applies_visibility_before_paging_and_rechecks_each_request() {
+    let kms = TestKms::local().await;
+    for name in ["scope-a", "scope-b", "scope-c", "scope-d", "scope-e"] {
+        kms.create_key(name).await;
+    }
+    let manager = kms.kms().await;
+    let context = OperationContext::new("reader".to_string());
+    let reader = VisibleKeys(&["scope-b", "scope-d"]);
+    let mut request = ListKeysRequest {
+        limit: Some(1),
+        ..Default::default()
+    };
+    let first = manager
+        .list_keys_with_access(request.clone(), &context, Some(&reader))
+        .await
+        .expect("first");
+    assert_eq!(first.keys.len(), 1);
+    assert_eq!(first.keys[0].key_id, "scope-b");
+    assert!(first.truncated);
+    assert_eq!(first.next_marker.as_deref(), Some("scope-b"));
+    request.marker = first.next_marker;
+    let second = manager
+        .list_keys_with_access(request.clone(), &context, Some(&reader))
+        .await
+        .expect("second");
+    assert_eq!(second.keys.len(), 1);
+    assert_eq!(second.keys[0].key_id, "scope-d");
+    assert!(!second.truncated && second.next_marker.is_none());
+    let revoked = manager
+        .list_keys_with_access(request, &context, Some(&VisibleKeys(&["scope-b"])))
+        .await
+        .expect("revoked");
+    assert!(revoked.keys.is_empty() && !revoked.truncated && revoked.next_marker.is_none());
 }
 
 #[tokio::test]

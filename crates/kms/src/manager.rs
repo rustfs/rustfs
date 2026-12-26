@@ -15,7 +15,7 @@
 //! KMS manager for handling key operations and backend coordination
 
 use crate::audit::{KmsAuditOperation, KmsAuditRecord, KmsAuditSink};
-use crate::backends::KmsBackend;
+use crate::backends::{KeyListAccess, KmsBackend};
 use crate::bucket_key::BucketKeyCache;
 use crate::cache::{KmsCache, KmsCacheStats};
 use crate::config::{ENV_KMS_ALLOW_IMMEDIATE_DELETION, ENV_KMS_ROTATION_MAX_AGE_SECS, ENV_KMS_ROTATION_MAX_WRAPS, KmsConfig};
@@ -342,8 +342,18 @@ impl KmsManager {
 
     /// List keys on behalf of `context`'s principal
     pub async fn list_keys_with_context(&self, request: ListKeysRequest, context: &OperationContext) -> Result<ListKeysResponse> {
+        self.list_keys_with_access(request, context, None).await
+    }
+
+    /// List keys with the caller's per-key authorization and a single audit record.
+    pub async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        context: &OperationContext,
+        access: Option<&dyn KeyListAccess>,
+    ) -> Result<ListKeysResponse> {
         let started = Instant::now();
-        let mut result = self.backend.list_keys(request).await;
+        let mut result = self.backend.list_keys_with_access(request, access).await;
         if let Ok(response) = result.as_mut() {
             let rotates = self.backend.capabilities().rotate;
             let now = ZonedDateTime::now();

@@ -1407,7 +1407,7 @@ impl VaultTransitKmsClient {
     pub(crate) async fn list_keys(
         &self,
         request: &ListKeysRequest,
-        _context: Option<&OperationContext>,
+        access: Option<&dyn super::KeyListAccess>,
     ) -> Result<ListKeysResponse> {
         // A caller asking for no keys is answered without reaching Vault.
         if list_keys_page_size(request.limit).is_none() {
@@ -1431,6 +1431,7 @@ impl VaultTransitKmsClient {
         // Vault's own LIST ordering is not part of its contract, so the sort is
         // what makes the marker a stable cursor across calls.
         all_keys.sort_unstable();
+        let all_keys = super::visible_key_ids(all_keys, request, access).await?;
         let page = paginate_keys(&all_keys, request, String::as_str);
 
         // Reading metadata only for the page keeps a list bounded by the
@@ -1794,6 +1795,14 @@ impl KmsBackend for VaultTransitKmsBackend {
 
     async fn list_keys(&self, request: ListKeysRequest) -> Result<ListKeysResponse> {
         self.client.list_keys(&request, None).await
+    }
+
+    async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        access: Option<&dyn super::KeyListAccess>,
+    ) -> Result<ListKeysResponse> {
+        self.client.list_keys(&request, access).await
     }
 
     async fn delete_key(&self, request: DeleteKeyRequest) -> Result<DeleteKeyResponse> {

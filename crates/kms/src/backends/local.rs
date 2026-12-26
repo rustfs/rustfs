@@ -1732,11 +1732,12 @@ impl LocalKmsClient {
     pub(crate) async fn list_keys(
         &self,
         request: &ListKeysRequest,
-        _context: Option<&OperationContext>,
+        access: Option<&dyn super::KeyListAccess>,
     ) -> Result<ListKeysResponse> {
         debug!("Listing keys");
 
         let key_ids = self.sorted_key_ids().await?;
+        let key_ids = super::visible_key_ids(key_ids, request, access).await?;
         let page = paginate_keys(&key_ids, request, String::as_str);
 
         // Only the page is read from disk, so the cost of a list stays bounded
@@ -2082,6 +2083,14 @@ impl KmsBackend for LocalKmsBackend {
     async fn list_keys(&self, request: ListKeysRequest) -> Result<ListKeysResponse> {
         let response = self.client.list_keys(&request, None).await?;
         Ok(response)
+    }
+
+    async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        access: Option<&dyn super::KeyListAccess>,
+    ) -> Result<ListKeysResponse> {
+        self.client.list_keys(&request, access).await
     }
 
     async fn delete_key(&self, request: DeleteKeyRequest) -> Result<DeleteKeyResponse> {
@@ -4001,6 +4010,27 @@ mod tests {
             vec!["beta".to_string()],
             "a key this build cannot read must be named, not quietly omitted"
         );
+
+        struct AlphaOnly;
+        #[async_trait::async_trait]
+        impl crate::backends::KeyListAccess for AlphaOnly {
+            async fn allows(&self, key_id: &str) -> crate::Result<bool> {
+                Ok(key_id == "alpha")
+            }
+        }
+        let visible = client
+            .list_keys(
+                &ListKeysRequest {
+                    limit: Some(1),
+                    ..Default::default()
+                },
+                Some(&AlphaOnly),
+            )
+            .await
+            .expect("the excluded record cannot affect a scoped listing");
+        assert_eq!(visible.keys.len(), 1);
+        assert_eq!(visible.keys[0].key_id, "alpha");
+        assert!(visible.unreadable_key_ids.is_empty() && !visible.truncated && visible.next_marker.is_none());
 
         // Describing it directly still fails closed with the typed error, and
         // the raw marker value stays out of the message.

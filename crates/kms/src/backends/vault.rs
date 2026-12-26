@@ -1775,7 +1775,7 @@ impl VaultKmsClient {
     pub(crate) async fn list_keys(
         &self,
         request: &ListKeysRequest,
-        _context: Option<&OperationContext>,
+        access: Option<&dyn super::KeyListAccess>,
     ) -> Result<ListKeysResponse> {
         debug!("Listing keys with limit: {:?}", request.limit);
 
@@ -1788,6 +1788,7 @@ impl VaultKmsClient {
         // Vault's own LIST ordering is not part of its contract, so the sort is
         // what makes the marker a stable cursor across calls.
         all_keys.sort_unstable();
+        let all_keys = super::visible_key_ids(all_keys, request, access).await?;
         let page = paginate_keys(&all_keys, request, String::as_str);
 
         let mut key_infos = Vec::with_capacity(page.items.len());
@@ -2241,6 +2242,14 @@ impl KmsBackend for VaultKmsBackend {
     async fn list_keys(&self, request: ListKeysRequest) -> Result<ListKeysResponse> {
         let response = self.client.list_keys(&request, None).await?;
         Ok(response)
+    }
+
+    async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        access: Option<&dyn super::KeyListAccess>,
+    ) -> Result<ListKeysResponse> {
+        self.client.list_keys(&request, access).await
     }
 
     async fn delete_key(&self, request: DeleteKeyRequest) -> Result<DeleteKeyResponse> {

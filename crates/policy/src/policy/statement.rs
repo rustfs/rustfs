@@ -412,7 +412,7 @@ impl Statement {
     /// key identifier travels in `args.object`, as the request spelled it, with `args.bucket`
     /// left empty; [`RequestedKmsKey`] reduces it to the key id the patterns are written
     /// against. An empty `args.object` means the caller did not scope the request to a
-    /// key, which preserves the legacy match-every-key behaviour.
+    /// key. For ListKeys this is only the preflight, before checking each key.
     async fn kms_key_scope_matches(&self, args: &Args<'_>, resolver: Option<&VariableResolver>) -> bool {
         if self
             .resources
@@ -458,6 +458,16 @@ impl Statement {
         }
 
         if args.object.is_empty() {
+            // ListKeys checks the action first, then evaluates each actual key
+            // before pagination. Only an unconditional resource scope can deny
+            // the whole listing. A partial Deny still wins on every key it names.
+            if matches!(args.action, Action::KmsAction(KmsAction::ListKeysAction)) && matches!(self.effect, Effect::Deny) {
+                return kms_not_resources.is_empty()
+                    && kms_resources.iter().any(|resource| {
+                        matches!(resource, Resource::All)
+                            || matches!(resource, Resource::Kms(pattern) if matches!(pattern.as_str(), "*" | "key/*"))
+                    });
+            }
             // Call sites that do not pass a key resource keep the pre-resource-scoping
             // behaviour where any key matches.
             return true;

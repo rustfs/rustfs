@@ -217,6 +217,44 @@ pub(crate) const DEFAULT_LIST_KEYS_PAGE_SIZE: u32 = 100;
 /// each caller, so no backend can opt out of it.
 pub(crate) const MAX_LIST_KEYS_PAGE_SIZE: u32 = 1_000;
 
+/// Request-bound authorization for a key inventory. This is deliberately
+/// separate from the serializable list request and from the audit identity.
+#[async_trait]
+pub trait KeyListAccess: Send + Sync {
+    /// Evaluate the original listing principal's permission on this identifier.
+    async fn allows(&self, key_id: &str) -> Result<bool>;
+}
+
+/// Local and Vault cursors contain the last key ID. Select the visible page
+/// plus one lookahead before describing keys, so a cursor or an unreadable
+/// record cannot disclose an excluded ID. Stop once truncation is known.
+async fn visible_key_ids(
+    sorted: Vec<String>,
+    request: &ListKeysRequest,
+    access: Option<&dyn KeyListAccess>,
+) -> Result<Vec<String>> {
+    let Some(access) = access else {
+        return Ok(sorted);
+    };
+    let Some(limit) = list_keys_page_size(request.limit) else {
+        return Ok(Vec::new());
+    };
+    let start = request
+        .marker
+        .as_ref()
+        .map_or(0, |marker| sorted.partition_point(|key| key <= marker));
+    let mut visible = Vec::with_capacity(limit + 1);
+    for key in sorted.into_iter().skip(start) {
+        if !key.is_empty() && access.allows(&key).await? {
+            visible.push(key);
+            if visible.len() > limit {
+                break;
+            }
+        }
+    }
+    Ok(visible)
+}
+
 /// One page of a key set the backend has to slice itself.
 pub(crate) struct KeyPage<'a, T> {
     /// The identifiers this page covers, in listing order.
@@ -446,6 +484,19 @@ pub trait KmsBackend: Send + Sync {
     /// which fixes the ordering and the marker semantics; a backend paging
     /// through a remote API passes that API's own cursor through instead.
     async fn list_keys(&self, request: ListKeysRequest) -> Result<ListKeysResponse>;
+
+    /// Restrict a listing before returning IDs, unreadable entries or markers.
+    /// Backends without this capability may only serve internal listings.
+    async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        access: Option<&dyn KeyListAccess>,
+    ) -> Result<ListKeysResponse> {
+        if access.is_some() {
+            return Err(KmsError::unsupported_capability("backend", "list_keys_with_access"));
+        }
+        self.list_keys(request).await
+    }
 
     /// Delete a key
     async fn delete_key(&self, request: DeleteKeyRequest) -> Result<DeleteKeyResponse>;

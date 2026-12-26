@@ -21,6 +21,7 @@ use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{current_kms_runtime_service_manager, current_or_init_kms_runtime_service_manager};
 use crate::admin::storage_api::s3;
 use crate::admin::utils::extract_query_params;
+use crate::app::RequestEnvelope;
 use crate::auth::{check_key_valid, get_session_token};
 use crate::kms_deletion_gate::current_key_impact;
 use crate::server::ADMIN_PREFIX;
@@ -30,6 +31,9 @@ use hyper::{HeaderMap, Method, StatusCode};
 use matchit::Params;
 use percent_encoding::percent_decode_str;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
+use rustfs_credentials::Credentials;
+use rustfs_kms::audit::error_class;
+use rustfs_kms::backends::KeyListAccess;
 use rustfs_kms::{KeyImpactReport, KmsAuditOperation, KmsError, types::*};
 use rustfs_policy::policy::action::{Action, KmsAction};
 use rustfs_s3_types::{Body, S3Result, s3_error};
@@ -264,6 +268,36 @@ fn kms_describe_key_actions() -> Vec<Action> {
 
 fn kms_list_keys_actions() -> Vec<Action> {
     vec![Action::KmsAction(KmsAction::ListKeysAction)]
+}
+
+struct ListKeyAccess<'a> {
+    envelope: &'a RequestEnvelope,
+    cred: &'a Credentials,
+    owner: bool,
+}
+
+#[async_trait::async_trait]
+impl KeyListAccess for ListKeyAccess<'_> {
+    async fn allows(&self, key_id: &str) -> rustfs_kms::Result<bool> {
+        if key_id.is_empty() {
+            return Ok(false);
+        }
+        match validate_admin_request_with_kms_key(
+            self.envelope.headers(),
+            self.cred,
+            self.owner,
+            false,
+            kms_list_keys_actions(),
+            self.envelope,
+            key_id,
+        )
+        .await
+        {
+            Ok(()) => Ok(true),
+            Err(error) if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied => Ok(false),
+            Err(_) => Err(KmsError::backend_error("KMS list authorization unavailable")),
+        }
+    }
 }
 
 fn kms_generate_data_key_actions() -> Vec<Action> {
@@ -1036,9 +1070,8 @@ mod tests {
         }
     }
 
-    /// The single-key handlers must reach the gate through the KMS-scoped entry
-    /// point; the endpoints that have no target key must not (passing an empty
-    /// scope there would be a no-op, but the unscoped call documents intent).
+    /// Single-key handlers scope their gate directly. Lists check the action
+    /// first and pass the original principal into the per-key gate.
     #[test]
     fn single_key_handlers_authorize_through_the_kms_scoped_gate() {
         let src = include_str!("kms_keys.rs");
@@ -1469,6 +1502,10 @@ mod tests {
                 "{handler} must read the requested filters"
             );
             assert!(
+                block.contains("ListKeyAccess {") && block.contains(".list_keys_with_access("),
+                "{handler} must apply key authorization to the inventory"
+            );
+            assert!(
                 block.contains("status_filter: filters.status") && block.contains("usage_filter: filters.usage"),
                 "{handler} must pass the requested filters to the KMS"
             );
@@ -1568,7 +1605,12 @@ impl Operation for ListKeysHandler {
             usage_filter: filters.usage,
         };
 
-        match service.list_keys_with_context(request, audit.context()).await {
+        let access = ListKeyAccess {
+            envelope: req.envelope(),
+            cred: &cred,
+            owner,
+        };
+        match service.list_keys_with_access(request, audit.context(), &access).await {
             Ok(response) => {
                 let api_response = ListKeysApiResponse {
                     keys: response.keys,
@@ -1592,10 +1634,10 @@ impl Operation for ListKeysHandler {
                     subsystem = LOG_SUBSYSTEM_KMS_KEYS,
                     action = "list_keys",
                     result = "failed",
-                    error = %e,
+                    error = error_class(&e),
                     "admin kms keys state"
                 );
-                Err(s3_error!(InternalError, "failed to list keys: {}", e))
+                Err(s3_error!(InternalError, "failed to list keys: {}", error_class(&e)))
             }
         }
     }
@@ -2381,7 +2423,15 @@ impl Operation for ListKmsKeysHandler {
             usage_filter: filters.usage,
         };
 
-        match manager.list_keys_with_context(kms_request, audit.context()).await {
+        let access = ListKeyAccess {
+            envelope: req.envelope(),
+            cred: &cred,
+            owner,
+        };
+        match manager
+            .list_keys_with_access(kms_request, audit.context(), Some(&access))
+            .await
+        {
             Ok(kms_response) => {
                 info!(
                     event = EVENT_ADMIN_KMS_KEYS_STATE,
@@ -2416,12 +2466,12 @@ impl Operation for ListKmsKeysHandler {
                     subsystem = LOG_SUBSYSTEM_KMS_KEYS,
                     action = "list_keys",
                     result = "failed",
-                    error = %e,
+                    error = error_class(&e),
                     "admin kms keys state"
                 );
                 let response = ListKmsKeysResponse {
                     success: false,
-                    message: format!("failed to list keys: {e}"),
+                    message: format!("failed to list keys: {}", error_class(&e)),
                     keys: vec![],
                     truncated: false,
                     next_marker: None,

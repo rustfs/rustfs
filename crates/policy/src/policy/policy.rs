@@ -1028,6 +1028,40 @@ mod test {
             .await
     }
 
+    #[tokio::test]
+    async fn kms_list_preflight_defers_partial_denies_only_to_the_per_key_gate() {
+        let list = KmsAction::ListKeysAction;
+        for (scope, preflight, a, b) in [
+            (r#""Resource":"arn:aws:kms:::key/b""#, true, true, false),
+            (r#""NotResource":"arn:aws:kms:::key/a""#, true, true, false),
+            (r#""Resource":"arn:aws:kms:::key/*""#, false, false, false),
+            (r#""Resource":"*""#, false, false, false),
+            (r#""Resource":"arn:aws:s3:::legacy""#, false, false, false),
+        ] {
+            let policy = Policy::parse_config(
+                format!(
+                    r#"{{
+                "Version":"2012-10-17","Statement":[
+                    {{"Effect":"Allow","Action":"kms:*","Resource":"*"}},
+                    {{"Effect":"Deny","Action":"kms:*",{scope}}}
+                ]}}"#
+                )
+                .as_bytes(),
+            )
+            .expect("valid KMS policy");
+            for (key, expected) in [("", preflight), ("a", a), ("b", b)] {
+                assert_eq!(kms_allows(&policy, "reader", list, key).await, expected, "{scope}, {key}");
+            }
+            for action in [
+                KmsAction::BackupAction,
+                KmsAction::RestoreAction,
+                KmsAction::DescribeKeyAction,
+            ] {
+                assert!(!kms_allows(&policy, "reader", action, "").await, "{scope}, {action:?}");
+            }
+        }
+    }
+
     const KMS_LIFECYCLE_ACTIONS: [KmsAction; 4] = [
         KmsAction::EnableKeyAction,
         KmsAction::DisableKeyAction,

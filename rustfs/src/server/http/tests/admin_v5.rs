@@ -174,6 +174,69 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
 
 #[test]
 #[serial_test::serial]
+fn kms_signed_list_endpoints_filter_each_key_after_the_action_check() {
+    use super::admin_v5_users::{policy, request};
+
+    crate::app::gating_test_env::run_large_stack_test("kms-list-keys", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let app = slot.installed_app_context().unwrap();
+        let iam = app.iam().handle();
+        let kms = app.kms().handle();
+        let key = "scope-b";
+        let key_arn = "arn:aws:kms:::key/scope-b";
+        for (actor, statements) in [
+            (READER, json!([{"Effect":"Allow","Action":"kms:ListKeys","Resource":key_arn}])),
+            (
+                "info-unrelated",
+                json!([{"Effect":"Allow","Action":"kms:ListKeys","Resource":"arn:aws:kms:::key/scope-a"}]),
+            ),
+            (
+                "info-allowed",
+                json!([
+                    {"Effect":"Allow","Action":"kms:ListKeys","Resource":"*"},
+                    {"Effect":"Deny","Action":"kms:ListKeys","Resource":key_arn}
+                ]),
+            ),
+            ("info-denied", json!([{"Effect":"Allow","Action":"kms:ListKeys","NotResource":key_arn}])),
+            ("quota-writer", json!([{"Effect":"Allow","Action":"admin:*"}])),
+        ] {
+            iam.set_policy(actor, policy(statements)).await.unwrap();
+        }
+        kms.configure(rustfs_kms::KmsConfig::static_kms(
+            key.into(),
+            base64_simd::STANDARD.encode_to_string([0x42u8; 32]),
+        ))
+        .await
+        .unwrap();
+        kms.start().await.unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        for path in ["/rustfs/admin/v3/kms/keys", "/rustfs/admin/v3/kms/list-keys"] {
+            for actor in [READER, "info-unrelated", "info-allowed", "info-denied", "quota-writer"] {
+                let (code, _, body) = answer(edge.clone(), request(actor, path, "limit=1")).await;
+                if actor == "quota-writer" {
+                    assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
+                    continue;
+                }
+                assert_eq!(code, StatusCode::OK, "{actor} on {path}");
+                let page: Value = serde_json::from_slice(&body).unwrap();
+                if actor == READER {
+                    assert_eq!(page["keys"][0]["key_id"], key);
+                } else {
+                    assert_eq!(page["keys"], json!([]));
+                    assert!(!page.to_string().contains(key));
+                }
+                assert_eq!(page["truncated"], false);
+                assert!(page["next_marker"].is_null());
+            }
+        }
+        kms.stop().await.unwrap();
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
     use super::admin_v5_users::{policy, request};
 

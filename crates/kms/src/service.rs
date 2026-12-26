@@ -195,6 +195,16 @@ impl ObjectEncryptionService {
         self.kms_manager.list_keys_with_context(request, context).await
     }
 
+    /// List only the keys the requesting principal can see.
+    pub async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        context: &OperationContext,
+        access: &dyn crate::backends::KeyListAccess,
+    ) -> Result<ListKeysResponse> {
+        self.kms_manager.list_keys_with_access(request, context, Some(access)).await
+    }
+
     /// Replace a master key's description (delegates to KMS manager)
     ///
     /// # Arguments
