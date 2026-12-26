@@ -2017,7 +2017,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn rebalance_rollover_preserves_cold_replays_and_rejects_a_stale_start_after_an_immediate_completion() {
-        let (_dirs, store, peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let (_dirs, store, peer) = crate::services::rebalance::test_rebalance_history_stores().await;
         let original = Uuid::new_v4();
         next_noop(&store);
         let first = store
@@ -2041,7 +2041,10 @@ mod tests {
         let second = peer.init_rebalance_start(Vec::new()).await.unwrap();
         assert_ne!(first, second);
         *store.rebalance_meta.write().await = None;
-        let (archived, _) = RebalanceMeta::read_admin_history(&store, original).await.unwrap().unwrap();
+        let (archived, _) = RebalanceMeta::read_admin_history(&store, original)
+            .await
+            .expect("read retired rebalance history from the first node")
+            .expect("the second node must archive the original generation");
         assert_eq!(archived.id, first);
         assert!(archived.stopped_at.is_some());
         assert!(archived.pool_stats.iter().all(|pool| !pool.participating));
@@ -2056,7 +2059,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn rebalance_upgrade_never_reuses_an_id_replaced_by_a_pre_history_writer() {
-        let (_dirs, store, peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let (_dirs, store, peer) = crate::services::rebalance::test_rebalance_history_stores().await;
         let id = Uuid::new_v4();
         next_noop(&store);
         store
