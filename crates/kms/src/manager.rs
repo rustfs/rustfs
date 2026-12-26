@@ -178,6 +178,12 @@ impl KmsManager {
         self.default_key_id.as_ref()
     }
 
+    /// Keep the running backend, audit sink and caches pinned to this service.
+    pub(crate) fn with_default_key_id(mut self, key_id: String) -> Self {
+        self.default_key_id = Some(key_id);
+        self
+    }
+
     /// Emit an audit record for a completed management operation.
     ///
     /// Called after the operation resolved, so nothing here can change its
@@ -216,15 +222,24 @@ impl KmsManager {
         request: CreateKeyRequest,
         context: &OperationContext,
     ) -> Result<CreateKeyResponse> {
+        self.create_key_audited(request, context, false).await
+    }
+
+    pub(crate) async fn create_key_audited(
+        &self,
+        request: CreateKeyRequest,
+        context: &OperationContext,
+        require_unused_name: bool,
+    ) -> Result<CreateKeyResponse> {
         let started = Instant::now();
         let key_name = request.key_name.clone();
-        let result = self.create_key_inner(request).await;
+        let result = self.create_key_inner(request, require_unused_name).await;
         let key_id = result.as_ref().ok().map(|r| r.key_id.as_str()).or(key_name.as_deref());
         self.audit(KmsAuditOperation::CreateKey, context, key_id, started, &result);
         result
     }
 
-    async fn create_key_inner(&self, request: CreateKeyRequest) -> Result<CreateKeyResponse> {
+    async fn create_key_inner(&self, request: CreateKeyRequest, require_unused_name: bool) -> Result<CreateKeyResponse> {
         if request.key_name.as_deref() == Some(crate::probe::PROBE_KEY_ID) {
             return Err(KmsError::invalid_operation("the KMS probe key is reserved for internal health checks"));
         }
@@ -234,6 +249,15 @@ impl KmsManager {
         // a different backend-specific error.
         if request.key_name.as_deref().is_some_and(|name| name.trim().is_empty()) {
             return Err(KmsError::validation_error("key name must not be empty or whitespace"));
+        }
+        // Some backends recover a repeated create from identical metadata. A
+        // new administrative request must reject an existing name, even then.
+        if require_unused_name && let Some(name) = request.key_name.as_ref() {
+            match self.backend.describe_key(DescribeKeyRequest { key_id: name.clone() }).await {
+                Ok(_) => return Err(KmsError::key_already_exists(name)),
+                Err(KmsError::KeyNotFound { key_id }) if &key_id == name => {}
+                Err(error) => return Err(error),
+            }
         }
         let response = self.backend.create_key(request).await?;
 
@@ -892,6 +916,34 @@ mod tests {
             .with_source_ip("192.0.2.10".to_string())
             .with_user_agent("rustfs-admin/1".to_string())
             .with_context("requestID".to_string(), "req-42".to_string())
+    }
+
+    #[tokio::test]
+    async fn strict_named_create_does_not_adopt_an_existing_key_or_change_legacy_recovery() {
+        // This backend would accept returning an existing key as a create.
+        let (manager, sink) = scripted_manager(ScriptedBackend::succeeding());
+        let context = request_context();
+        let named = CreateKeyRequest {
+            key_name: Some(AUDITED_KEY_ID.to_owned()),
+            ..Default::default()
+        };
+        let strict = manager.create_key_audited(named.clone(), &context, true).await;
+        assert!(matches!(strict, Err(KmsError::KeyAlreadyExists { key_id }) if key_id == AUDITED_KEY_ID));
+        let records = sink.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].operation, KmsAuditOperation::CreateKey);
+        assert_eq!(records[0].outcome, KmsAuditOutcome::Failure);
+        assert_eq!(records[0].principal, context.principal);
+        let legacy = manager
+            .create_key_with_context(named, &context)
+            .await
+            .expect("preserve legacy recovery");
+        assert_eq!(legacy.key_id, AUDITED_KEY_ID);
+        let unnamed = manager
+            .create_key_audited(CreateKeyRequest::default(), &context, true)
+            .await
+            .expect("the backend assigns an unnamed ID");
+        assert_eq!(unnamed.key_id, "scripted-key");
     }
 
     /// Drive one management operation and return the single record it emitted.

@@ -1971,8 +1971,8 @@ impl KmsBackend for LocalKmsBackend {
                 Some("local-kms".to_string()),
                 request.description.clone(),
             );
-            // Persist the caller's tags: the response below reports them, and
-            // describe_key reads them back out of this record.
+            // Describe reads the persisted usage and tags after a cache miss or restart.
+            master_key.usage = request.key_usage.clone();
             master_key.metadata = request.tags.clone();
 
             // Save to disk

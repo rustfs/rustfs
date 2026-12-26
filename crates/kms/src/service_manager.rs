@@ -14,6 +14,10 @@
 
 //! KMS service manager for dynamic configuration and runtime management
 
+mod admin_write;
+
+pub use admin_write::KmsAdminWriteGuard;
+
 use crate::audit::KmsAuditSink;
 #[cfg(feature = "vault")]
 use crate::backends::vault_credentials::CredentialTaskHandle;

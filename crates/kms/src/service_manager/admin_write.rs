@@ -1,0 +1,126 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{KmsAdminSnapshot, KmsServiceManager, KmsServiceStatus, RuntimeState, ServiceVersion};
+use crate::backends::{StateGatedOperation, ensure_key_state_permits};
+use crate::config::{KmsBackend, KmsConfig};
+use crate::error::{KmsError, Result};
+use crate::service::ObjectEncryptionService;
+use crate::types::{CreateKeyRequest, CreateKeyResponse, DescribeKeyRequest, KeyUsage, OperationContext};
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use tokio::sync::MutexGuard;
+use uuid::Uuid;
+
+/// Serializes a caller's revision check and key changes with the KMS lifecycle.
+/// Do not acquire another lifecycle guard or reconfigure while holding it.
+pub struct KmsAdminWriteGuard<'a> {
+    owner: &'a KmsServiceManager,
+    _lifecycle: MutexGuard<'a, ()>,
+}
+
+impl KmsServiceManager {
+    /// Hold the same lock as configure, start, stop and reconfigure.
+    pub async fn admin_write(&self) -> KmsAdminWriteGuard<'_> {
+        KmsAdminWriteGuard {
+            owner: self,
+            _lifecycle: self.lifecycle_mutex.lock().await,
+        }
+    }
+}
+
+fn running(state: &RuntimeState) -> Result<&ServiceVersion> {
+    state
+        .current_service
+        .as_ref()
+        .filter(|_| state.status == KmsServiceStatus::Running)
+        .ok_or_else(|| KmsError::configuration_error("KMS service is not running"))
+}
+
+impl KmsAdminWriteGuard<'_> {
+    /// Compare the expected provider and revision against this locked publication.
+    pub fn admin_snapshot(&self, include_configuration: bool) -> KmsAdminSnapshot {
+        self.owner.admin_snapshot(include_configuration)
+    }
+
+    /// Create through the published backend, retaining the caller's audit context.
+    pub async fn create_key_with_context(
+        &mut self,
+        request: CreateKeyRequest,
+        context: &OperationContext,
+    ) -> Result<CreateKeyResponse> {
+        let state = self.owner.state.load_full();
+        let version = running(&state)?;
+        // Static and AWS reject named creation without a backend lookup.
+        let named = matches!(
+            state.config.as_ref().map(|config| &config.backend),
+            Some(KmsBackend::Local | KmsBackend::VaultKv2 | KmsBackend::VaultTransit)
+        );
+        version.manager.create_key_audited(request, context, named).await
+    }
+
+    /// Validate even a no-op against the backend. For a change, persist the
+    /// candidate and its exact revision before publishing either to readers.
+    /// The callback runs under the lifecycle lock and must not re-enter it.
+    pub async fn set_default_key_with_persistence<Persist, PersistFuture>(
+        &mut self,
+        key_id: &str,
+        persist: Persist,
+    ) -> Result<Uuid>
+    where
+        Persist: FnOnce(KmsConfig, Uuid) -> PersistFuture,
+        PersistFuture: Future<Output = Result<()>>,
+    {
+        let state = self.owner.state.load_full();
+        let version = running(&state)?;
+        let config = state
+            .config
+            .as_ref()
+            .ok_or_else(|| KmsError::configuration_error("KMS is not configured"))?;
+        if key_id.trim().is_empty() {
+            return Err(KmsError::validation_error("default key ID must not be empty"));
+        }
+        if key_id == crate::probe::PROBE_KEY_ID {
+            return Err(KmsError::invalid_key_state("the KMS probe key is reserved for internal health checks"));
+        }
+        // A cached description can predate a disable or a scheduled deletion.
+        let metadata = version
+            .manager
+            .backend()
+            .describe_key(DescribeKeyRequest {
+                key_id: key_id.to_owned(),
+            })
+            .await?
+            .key_metadata;
+        if metadata.key_id != key_id && config.backend != KmsBackend::Aws {
+            return Err(KmsError::invalid_key_state("KMS returned a different key"));
+        }
+        ensure_key_state_permits(key_id, &metadata.key_state, StateGatedOperation::GenerateDataKey)?;
+        if metadata.deletion_date.is_some() || metadata.key_usage != KeyUsage::EncryptDecrypt {
+            return Err(KmsError::invalid_key_state("default key cannot be used for encryption"));
+        }
+        if config.default_key_id.as_deref() == Some(key_id) {
+            return Ok(state.config_revision);
+        }
+
+        let mut candidate = config.clone();
+        candidate.default_key_id = Some(key_id.to_owned());
+        candidate.validate()?;
+        let revision = Uuid::new_v4();
+        persist(candidate.clone(), revision).await?;
+
+        // Keep the backend and its credential renewal task. Existing readers
+        // retain their previous default until they release that publication.
+        let mut next = version.clone();
+        let manager = (*version.manager).clone().with_default_key_id(key_id.to_owned());
+        next.manager = Arc::new(manager.clone());
+        next.service = Arc::new(ObjectEncryptionService::new(manager));
+        next.version = self.owner.version_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        self.owner.publish_running(candidate, revision, next);
+        Ok(revision)
+    }
+}
+
+#[cfg(test)]
+mod tests;
