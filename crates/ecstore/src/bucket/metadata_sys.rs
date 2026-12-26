@@ -60,6 +60,7 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 mod hourly_lifecycle;
+mod quota_migration;
 
 pub(crate) use hourly_lifecycle::{HOURLY_LIFECYCLE_CONFIG_PREFIX, get_hourly_lifecycle_config_in};
 pub use hourly_lifecycle::{
