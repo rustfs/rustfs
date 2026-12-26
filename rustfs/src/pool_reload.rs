@@ -5218,6 +5218,16 @@ fn execute_locked_reload<'a>(
         // coordinator's already-switched topology as a `Noop` (`@overtrue` #1).
         if let Some(mut pending) = maintenance_state.pending_commit.clone() {
             if approval.is_some() {
+                // Admission precedes fence propagation. A crash between those
+                // writes leaves a valid receipt but no proof that every live
+                // writer has stopped accepting conflicting generations.
+                set_cutover_write_fence(runtime, true);
+                let current = resolve_active_endpoints(&store);
+                let replies = sync_maintenance_to_peers(&current, &maintenance_state).await;
+                if !operations::all_writers_fenced(&current, &replies) {
+                    return Err(PoolReloadError::Internal("pending cutover fence not confirmed".into()));
+                }
+                attempt.check_lock()?;
                 // All files were already verified before admission. Never
                 // overwrite a subsequently replaced file during recovery.
                 pending.persist_config = false;
@@ -5595,11 +5605,12 @@ fn execute_locked_reload<'a>(
             return Err(err);
         }
         let sync_results = sync_maintenance_to_peers(&current_endpoints, &intent_state).await;
+        let all_fenced = approval.is_none() || operations::all_writers_fenced(&current_endpoints, &sync_results);
         let failed_fence_peers: Vec<String> = sync_results
             .into_iter()
             .filter_map(|(host, res)| res.err().map(|e| format!("{host}: {e}")))
             .collect();
-        if !failed_fence_peers.is_empty() {
+        if !all_fenced || !failed_fence_peers.is_empty() {
             let mut rollback_state = maintenance_state.clone();
             rollback_state.epoch = commit_epoch.saturating_add(1);
             rollback_state.pending_commit = None;
@@ -6096,6 +6107,9 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
                     let current = runtime.maintenance.read();
                     req.state.epoch >= current.epoch
                 };
+                if req.state.pending_commit.is_some() && (!should_apply || test_fault_enabled("fail_pending_fence")) {
+                    return err_resp("pending cutover fence not installed".into());
+                }
                 if should_apply {
                     let active = req.state.active;
                     let has_pending_commit = req.state.pending_commit.is_some();

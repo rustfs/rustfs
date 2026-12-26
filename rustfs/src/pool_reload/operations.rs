@@ -198,6 +198,27 @@ pub(crate) async fn read_reloads(store: Arc<ECStore>) -> Result<Option<ReloadSna
     }))
 }
 
+/// A successful subset cannot prove that every live writer is fenced.
+fn fence_confirmed<'a>(expected: impl Iterator<Item = String>, acks: impl Iterator<Item = (&'a str, bool)>) -> bool {
+    let mut waiting: HashSet<_> = expected.collect();
+    for (peer, ok) in acks {
+        if !ok || peer.is_empty() || !waiting.remove(peer) {
+            return false;
+        }
+    }
+    waiting.is_empty()
+}
+
+pub(super) fn all_writers_fenced(endpoints: &EndpointServerPools, results: &[(String, Result<(), String>)]) -> bool {
+    let expected = endpoints
+        .as_ref()
+        .iter()
+        .flat_map(|pool| pool.endpoints.as_ref().iter())
+        .filter(|endpoint| !endpoint.is_local)
+        .map(|endpoint| endpoint.host_port());
+    fence_confirmed(expected, results.iter().map(|(peer, result)| (peer.as_str(), result.is_ok())))
+}
+
 pub(super) struct Attempt {
     pub approval: Option<Approval>,
     pub lock: WriteCommitGuard,
@@ -323,6 +344,17 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn pool_reload_requires_fence_confirmation_from_every_current_remote_writer() {
+        let expected = || ["a", "a", "b", "b"].into_iter().map(str::to_string);
+        assert!(fence_confirmed(expected(), [("b", true), ("a", true)].into_iter()));
+        assert!(!fence_confirmed(expected(), [("a", true)].into_iter()));
+        assert!(!fence_confirmed(expected(), [("a", true), ("a", true)].into_iter()));
+        assert!(!fence_confirmed(expected(), [("a", true), ("b", false)].into_iter()));
+        assert!(!fence_confirmed(expected(), [("c", true), ("b", true)].into_iter()));
+        assert!(fence_confirmed(std::iter::empty(), std::iter::empty()));
     }
 
     #[test]
