@@ -2197,6 +2197,39 @@ fn resolve_runtime(slot: Option<&Arc<ServerContextSlot>>) -> Result<Arc<PoolRelo
     Err(PoolReloadError::NotInitialized("pool hot-reload runtime is not initialized".to_string()))
 }
 
+/// The single-host decommission owner holds this gate through publication.
+/// Lock order matches reload: orchestration, reload gate, movement start, store start.
+/// In particular, taking a bucket topology read lock here would invert cutover.
+pub(crate) async fn run_local_decommission<F: std::future::Future>(
+    slot: Option<&Arc<ServerContextSlot>>,
+    store: &Arc<ECStore>,
+    starting: bool,
+    mutation: F,
+) -> Result<F::Output, PoolReloadError> {
+    let slot = slot.ok_or_else(|| PoolReloadError::NotInitialized("missing decommission server slot".into()))?;
+    let runtime = resolve_runtime(Some(slot))?;
+    let _orchestration = OrchestrationGuard::try_acquire(&runtime)?;
+    let _gate = runtime.reload_gate.lock().await;
+    if !Arc::ptr_eq(&runtime, &resolve_runtime(Some(slot))?)
+        || !slot
+            .installed_object_store()
+            .is_some_and(|active| Arc::ptr_eq(&active, store))
+        || runtime.shutdown_token.is_cancelled()
+    {
+        return Err(PoolReloadError::PreconditionFailed("pool runtime changed".into()));
+    }
+    let persisted = read_maintenance_snapshot(store.clone())
+        .await
+        .map_err(|_| PoolReloadError::Internal("cannot verify the maintenance window".into()))?;
+    let blocks = |state: &PoolMaintenanceState| {
+        state.pending_commit.is_some() || (starting && state.active && state.mode != Some(TopologyReloadMode::Decommission))
+    };
+    if blocks(&runtime.maintenance.read()) || persisted.as_ref().is_some_and(|(state, _)| blocks(state)) {
+        return Err(PoolReloadError::Conflict("conflicting pool maintenance window".into()));
+    }
+    Ok(mutation.await)
+}
+
 /// Fast synchronous check of in-memory maintenance mode for the given server slot.
 #[allow(dead_code)]
 pub(crate) fn active_maintenance_mode_for_slot(slot: Option<&Arc<ServerContextSlot>>) -> Option<TopologyReloadMode> {
@@ -7318,6 +7351,61 @@ RUSTFS_REGION="us-west-2"
             reg.by_slot.insert(slot_key, runtime.clone());
         }
         (disk_dirs, cfg_dir, slot, runtime, store)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn local_decommission_serializes_with_maintenance_and_rechecks_the_durable_window() {
+        let (_disks, _config, slot, runtime, store) = setup_isolated_pool_reload_fixture().await;
+        let concurrent = OrchestrationGuard::try_acquire(&runtime).expect("other orchestration");
+        assert!(matches!(
+            run_local_decommission(Some(&slot), &store, true, async {}).await,
+            Err(PoolReloadError::Conflict(_))
+        ));
+        drop(concurrent);
+        run_local_decommission(Some(&slot), &store, true, async {
+            assert!(runtime.reload_gate.try_lock().is_err());
+            assert!(OrchestrationGuard::try_acquire(&runtime).is_err());
+        })
+        .await
+        .expect("admit");
+        let gate = runtime.reload_gate.lock().await;
+        let enter = enter_maintenance(
+            Some(&slot),
+            EnterMaintenanceRequest {
+                mode: TopologyReloadMode::Expand,
+                reason: Some("expansion test".to_owned()),
+                config_file_path: None,
+            },
+            "test".to_owned(),
+        );
+        tokio::pin!(enter);
+        assert!(futures::poll!(&mut enter).is_pending());
+        let waiting = run_local_decommission(Some(&slot), &store, true, async { panic!("stale admission") });
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert!(OrchestrationGuard::try_acquire(&runtime).is_err());
+        drop(gate);
+        enter.await.expect("publish expansion window");
+        assert!(matches!(waiting.await, Err(PoolReloadError::Conflict(_))));
+        *runtime.maintenance.write() = PoolMaintenanceState::default();
+        assert!(matches!(
+            run_local_decommission(Some(&slot), &store, true, async {}).await,
+            Err(PoolReloadError::Conflict(_))
+        ));
+        // A stop remains available even while admission of new work is blocked.
+        run_local_decommission(Some(&slot), &store, false, async {})
+            .await
+            .expect("cancel");
+        let gate = runtime.reload_gate.lock().await;
+        let waiting = run_local_decommission(Some(&slot), &store, false, async {});
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        unregister_runtime(&slot);
+        drop(gate);
+        assert!(waiting.await.is_err());
+        assert!(runtime.reload_gate.try_lock().is_ok());
+        assert!(OrchestrationGuard::try_acquire(&runtime).is_ok());
     }
 
     #[tokio::test]
