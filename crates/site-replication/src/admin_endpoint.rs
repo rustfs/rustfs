@@ -214,8 +214,12 @@ impl RegisteredDataOrigins {
     /// # Errors
     /// Invalid registrations or conflicting owners make the snapshot unusable.
     pub fn from_config(bytes: Option<&[u8]>) -> S3Result<Self> {
+        Self::from_bindings(&decode_endpoints(bytes)?)
+    }
+
+    fn from_bindings(bindings: &BTreeMap<Uuid, SiteAdminEndpoint>) -> S3Result<Self> {
         let mut owners = BTreeMap::new();
-        for (id, binding) in decode_endpoints(bytes)? {
+        for (&id, binding) in bindings {
             let address = site_identity_key(binding.data_origin());
             if address.is_empty() || owners.insert(address, id).is_some() {
                 return Err(s3_error!(InternalError, "invalid or conflicting registered site data endpoints"));
@@ -392,17 +396,10 @@ async fn save_endpoint_under_lock(
     if current != expected_revision {
         return Err(s3_error!(PreconditionFailed, "site replication management endpoint revision changed"));
     }
-    if bindings
-        .values()
-        .any(|binding| binding.deployment_id != endpoint.deployment_id && binding.data_origin == endpoint.data_origin)
-    {
-        return Err(s3_error!(
-            PreconditionFailed,
-            "site replication data origin is registered to another deployment"
-        ));
-    }
     required.insert(endpoint.deployment_id, endpoint.revision);
     bindings.insert(endpoint.deployment_id, endpoint);
+    RegisteredDataOrigins::from_bindings(&bindings)
+        .map_err(|_| s3_error!(PreconditionFailed, "site replication data origin is registered to another deployment"))?;
     let bytes = serde_json::to_vec(&bindings)
         .map_err(|_| s3_error!(InternalError, "failed to serialize site replication management endpoint"))?;
     // A crash after reserving the revision blocks fallback. A fresh, verified
@@ -611,6 +608,40 @@ mod tests {
                 .expect("no prior registration")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn registered_identity_reserves_the_data_address_across_tls_changes() {
+        let tx = ConfigTx::default();
+        let revisions = ConfigTx::default();
+        let owner = Uuid::new_v4();
+        let endpoint = |deployment_id, revision, scheme: &str| SiteAdminEndpoint {
+            deployment_id,
+            revision: NonZeroU64::new(revision).expect("nonzero revision"),
+            data_origin: format!("{scheme}://data.example.com:9000"),
+            admin_origin: "https://admin.example.com:9001".into(),
+            admin_ca_cert_pem: String::new(),
+        };
+        save_endpoint_under_lock(&tx, &revisions, 0, endpoint(owner, 1, "http"))
+            .await
+            .expect("initial registration");
+        let original = tx.read_no_lock(ENDPOINTS_PATH).await.expect("registration");
+        let floors = stored_revisions(&revisions).await.expect("revisions");
+        let conflict = save_endpoint_under_lock(&tx, &revisions, 0, endpoint(Uuid::new_v4(), 1, "https"))
+            .await
+            .expect_err("a TLS alias does not prove a new owner");
+        assert_eq!(conflict.code(), &S3ErrorCode::PreconditionFailed);
+        assert_eq!(tx.read_no_lock(ENDPOINTS_PATH).await.expect("unchanged"), original);
+        assert_eq!(stored_revisions(&revisions).await.expect("unchanged revisions"), floors);
+
+        save_endpoint_under_lock(&tx, &revisions, 1, endpoint(owner, 2, "https"))
+            .await
+            .expect("the original owner can upgrade to TLS");
+        let bytes = tx.read_no_lock(ENDPOINTS_PATH).await.expect("updated registration");
+        RegisteredDataOrigins::from_config(bytes.as_deref()).expect("registry is still readable");
+        let updated = decode_endpoints(bytes.as_deref()).expect("verified origins");
+        assert_eq!(updated[&owner].revision(), 2);
+        assert_eq!(updated[&owner].data_origin(), "https://data.example.com:9000");
     }
 
     #[tokio::test]
