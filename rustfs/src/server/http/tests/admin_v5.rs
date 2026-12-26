@@ -160,7 +160,10 @@ fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
         assert!(background["coverage"]["expected"].is_string());
         v5_json(get(READER, BACKGROUND, "pageSize=1").await, StatusCode::BAD_REQUEST);
         v5_json(get("info-unrelated", RESYNC, "").await, StatusCode::NOT_FOUND);
-        v5_json(get("info-unrelated", RESYNC, "pageSize=1&pageSize=2").await, StatusCode::BAD_REQUEST);
+        v5_json(get("info-unrelated", RESYNC, "pageSize=-1").await, StatusCode::BAD_REQUEST);
+        let mut repeated = request("info-unrelated", RESYNC, "pageSize=1");
+        *repeated.uri_mut() = format!("{RESYNC}?pageSize=1&pageSize=2").parse().unwrap();
+        v5_json(answer(edge.clone(), repeated).await, StatusCode::BAD_REQUEST);
         for (actor, path) in [
             ("info-allowed", RESYNC),
             ("info-allowed", BACKGROUND),
