@@ -63,7 +63,7 @@ path = "tests/embedded_gateway_stack_test/main.rs"
 
 [features]
 internode-transport = ["rustfs-ecstore/internode-transport", "rustfs-rio/internode-transport"]
-default = ["ftps", "webdav", "gcs"]
+default = ["ftps", "webdav", "gcs", "bucket-engines"]
 fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-on-demand-migration/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-site-replication/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips", "rustfs-connect/fips", "rustfs-s3vectors-protocol/fips", "rustfs-s3tables-protocol/fips"]
 gcs = ["rustfs-ecstore/gcs", "rustfs-on-demand-migration/gcs"]
 metrics-gpu = ["rustfs-obs/gpu"]
@@ -74,7 +74,7 @@ sftp = ["rustfs-protocols/sftp"]
 license = []
 io-scheduler-debug = []  # Enable debug information in I/O scheduler
 tracing-chunk-debug = []  # Enable per-chunk tracing in data plane (high noise, for debugging only)
-full = ["metrics-gpu", "ftps", "swift", "webdav", "sftp", "pyroscope", "gcs"]
+full = ["metrics-gpu", "ftps", "swift", "webdav", "sftp", "pyroscope", "gcs", "bucket-engines"]
 # Test-server capture only. The build script rejects release profiles.
 corpus-record = ["dep:rustfs-gateway-corpus-recorder"]
 e2e-test-hooks = ["rustfs-ecstore/e2e-test-hooks", "rustfs-scanner/e2e-test-hooks"]
@@ -86,7 +86,8 @@ m-compatible = ["rustfs-ecstore/m-compatible", "rustfs-sse/m-compatible"]
 # Registers the node-local, non-durable `memory` bucket engine (tests and
 # benchmarks of the bucket engine framework; single-node deployments only).
 bucket-engine-memory = []
-# Registers the `kv-cache` bucket engine (rustfs-kvcache store core).
+# Registers the `kv-cache` bucket engine in default and full builds.
+# With --no-default-features, omit both bucket-engines and full to exclude it.
 bucket-engines = ["dep:rustfs-kvcache"]
 # Linux-only cuObject S3-over-RDMA GET into client (GPU) memory; needs libcuobjserver.
 cuobject = ["dep:rustfs-cuobject", "rustfs-cuobject/server"]

@@ -347,14 +347,48 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: CopyObjectWriteInput,
     ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
-        self.execute_copy_object_body(envelope, input)
+        self.execute_copy_object_body(envelope, input, None)
     }
-    #[inline(never)]
-    fn execute_copy_object_body(
+
+    #[cfg(feature = "ftps")]
+    pub(crate) async fn execute_rename_object(
         &self,
+        copy: RequestEnvelope,
+        input: CopyObjectWriteInput,
+        delete: RequestEnvelope,
+    ) -> S3Result<()> {
+        let Some(CopySourceValue::Bucket {
+            bucket,
+            key,
+            version_id: None,
+        }) = &input.copy_source
+        else {
+            return Err(s3_error!(InvalidRequest, "Rename requires a current source object"));
+        };
+        let (bucket, key) = (bucket.clone(), key.clone());
+        let mut observed = None;
+        self.execute_copy_object_body(copy, input, Some(&mut observed)).await?;
+        let source = observed.ok_or_else(|| s3_error!(PreconditionFailed))?;
+        // Release the copy's source reader and bucket fences before acquiring
+        // delete locks. The snapshot is revalidated under the write lock.
+        let owner = self.clone();
+        rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::DeleteObject);
+        run_owned_mutation(async move {
+            owner
+                .execute_delete_object_owned(delete, bucket, key, None, Some(source))
+                .await
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn execute_copy_object_body<'a>(
+        &'a self,
         mut envelope: RequestEnvelope,
         mut input: CopyObjectWriteInput,
-    ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
+        rename_source: Option<&'a mut Option<RenameSource>>,
+    ) -> futures::future::BoxFuture<'a, S3Result<CopyObjectWriteOutput>> {
         async move {
         reject_presigned_put_max_content_length_for_other_operation(
             envelope.headers(),
@@ -560,6 +594,9 @@ impl DefaultObjectUsecase {
         let dst_lock_object = copy_namespace_lock_object(&key, backslash_is_separator);
         let self_copy_lock = cp_src_dst_same
             || (src_bucket == bucket && copy_namespace_lock_object(&src_key, backslash_is_separator) == dst_lock_object);
+        if rename_source.is_some() && self_copy_lock {
+            return Err(s3_error!(InvalidRequest, "Rename requires distinct objects"));
+        }
         let expected_current_version_id = expected_current_version_id(envelope.headers())?;
         if expected_current_version_id.is_some()
             && (!cp_src_dst_same || version_id.is_none() || dest_version_id.is_some() || !dst_opts.versioned)
@@ -746,6 +783,12 @@ impl DefaultObjectUsecase {
         .await?;
 
         let mut src_info = gr.object_info;
+        if let Some(receipt) = rename_source {
+            *receipt = Some(RenameSource {
+                bucket_incarnation: current_source_incarnation_id,
+                snapshot: store.capture_rename_source(&src_info).map_err(ApiError::from)?,
+            });
+        }
 
         // Capture the version actually read from the source before src_info is mutated/consumed
         // below. This is the exact source version copied (issue #4976): the response must echo it
@@ -970,10 +1013,10 @@ impl DefaultObjectUsecase {
         }
 
         // The source object's replication bookkeeping (internal status/timestamp,
-        // replica state, and the surfaced x-amz-replication-status) describes the
-        // SOURCE's replication history; carried onto the destination it fakes a
-        // COMPLETED/REPLICA state for an object that never replicated (MinIO
-        // filterReplicationStatusMetadata parity). Inbound replica writes are
+        // replica state, per-target records, and the surfaced
+        // x-amz-replication-status) describes the SOURCE's replication history;
+        // carried onto the destination it fakes a COMPLETED/REPLICA state for an
+        // object that never replicated. Inbound replica writes are
         // exempt: the authorized replication request owns these keys (see
         // copy_dst_opts_with_replication_authorization above).
         if !dst_opts.replication_request {
@@ -1036,8 +1079,11 @@ impl DefaultObjectUsecase {
         let cache_adapter = self.object_data_cache();
         let _ = invalidate_object_data_cache_before_mutation(&cache_adapter, &bucket, &key).await;
         let table_data_plane_publication_guards = retained_table_data_plane_publication_guards(&envelope);
+        helper = helper.with_detached_mutation_owner(DetachedMutationOwnerGuard::acquire());
+        #[cfg(test)]
+        let pause_bucket = bucket.clone();
 
-        let copy_commit = spawn_traced_join({
+        let copy_commit = spawn_detached_mutation_owner({
             let store = Arc::clone(&store);
             let table_data_plane_publication_guards = table_data_plane_publication_guards;
             Box::pin(async move {
@@ -1104,6 +1150,9 @@ impl DefaultObjectUsecase {
         let (oi, dest_versioned) = copy_commit.await.map_err(|err| {
             S3Error::with_message(S3ErrorCode::InternalError, format!("copy object commit owner task failed: {err}"))
         })??;
+
+        #[cfg(test)]
+        super::super::storage_api::object_usecase::helper::pause_committed_mutation_for_test(&pause_bucket).await;
 
         let raw_dest_version = s3_response_version_id(oi.version_id);
         let dest_version = if dest_versioned { raw_dest_version } else { None };
@@ -1235,37 +1284,6 @@ mod tests {
         assert_ne!(copy_namespace_lock_object("a/b/", true), copy_namespace_lock_object("a/b", true));
         assert_eq!(copy_namespace_lock_object("bucket", true), "bucket");
         assert_eq!(copy_namespace_lock_object("\\bucket", true), "bucket");
-    }
-
-    #[test]
-    fn local_copy_does_not_inherit_source_replication_generation() {
-        let mut metadata = HashMap::from([
-            (AMZ_BUCKET_REPLICATION_STATUS.to_string(), "COMPLETED".to_string()),
-            ("x-amz-meta-owner".to_string(), "source".to_string()),
-        ]);
-        for suffix in [
-            SUFFIX_REPLICATION_GENERATION,
-            SUFFIX_REPLICATION_STATUS,
-            SUFFIX_REPLICATION_TIMESTAMP,
-            SUFFIX_REPLICA_STATUS,
-            SUFFIX_REPLICA_TIMESTAMP,
-        ] {
-            insert_str(&mut metadata, suffix, format!("source-{suffix}"));
-        }
-
-        remove_source_replication_bookkeeping(&mut metadata);
-
-        assert_eq!(metadata.get("x-amz-meta-owner").map(String::as_str), Some("source"));
-        assert!(!metadata.contains_key(AMZ_BUCKET_REPLICATION_STATUS));
-        for suffix in [
-            SUFFIX_REPLICATION_GENERATION,
-            SUFFIX_REPLICATION_STATUS,
-            SUFFIX_REPLICATION_TIMESTAMP,
-            SUFFIX_REPLICA_STATUS,
-            SUFFIX_REPLICA_TIMESTAMP,
-        ] {
-            assert!(!rustfs_utils::http::contains_key_str(&metadata, suffix));
-        }
     }
 
     // A malformed bucket-default algorithm reaches this resolution only through
@@ -1666,6 +1684,93 @@ mod tests {
             )
             .await
             .expect("expected-current copy test bucket should be removed");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn copy_commit_guard_keeps_shutdown_waiting_until_delivery_is_enqueued() {
+        use crate::app::storage_api::object_usecase::helper::MutationCompletionProbe;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+        use crate::storage_api::startup::shutdown::{drain_background_deliveries, wait_for_detached_mutations};
+
+        assert!(
+            drain_background_deliveries(Duration::from_secs(5)).await,
+            "prior serial deliveries must drain before the test starts"
+        );
+        assert!(
+            wait_for_detached_mutations(Duration::from_secs(5)).await,
+            "prior serial mutation owners must drain before the test starts"
+        );
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        if current_app_context().is_none() {
+            crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+        }
+        let ambient = current_app_context().expect("copy shutdown test requires an AppContext");
+        let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+        let bucket = format!("copy-shutdown-drain-{}", Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("copy shutdown test bucket should be created");
+        let mut source = PutObjReader::from_vec(b"committed copy payload".to_vec());
+        store
+            .put_object(&bucket, "source.bin", &mut source, &ObjectOptions::default())
+            .await
+            .expect("copy shutdown source object should be written");
+
+        let probe = MutationCompletionProbe::install(&bucket);
+        let (entered, resume) = probe.pause_after_commit();
+        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        let mut envelope = copy_envelope(HeaderMap::new());
+        *envelope.uri_mut() = format!("/{bucket}/destination.bin")
+            .parse()
+            .expect("copy destination URI should parse");
+        envelope.install_req_info(crate::storage::req_info::ReqInfo {
+            bucket: Some(bucket.clone()),
+            object: Some("destination.bin".to_owned()),
+            ..Default::default()
+        });
+        let input = copy_input(&bucket, "source.bin", "destination.bin", None);
+        let copy = tokio::spawn(async move { usecase.execute_copy_object_owned(envelope, input).await });
+        tokio::time::timeout(Duration::from_secs(10), entered.wait())
+            .await
+            .expect("copy storage commit should reach the post-commit pause");
+        assert!(
+            !wait_for_detached_mutations(Duration::from_millis(50)).await,
+            "shutdown must wait while the committed copy can still enqueue its completion delivery"
+        );
+
+        let mut shutdown = tokio::spawn(async move {
+            let mutations = wait_for_detached_mutations(Duration::from_secs(5)).await;
+            let deliveries = drain_background_deliveries(Duration::from_secs(5)).await;
+            (mutations, deliveries)
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut shutdown).await.is_err(),
+            "shutdown must wait for the paused copy owner"
+        );
+        resume.wait().await;
+        let output = copy.await.expect("copy task should join").expect("copy should succeed");
+        assert!(output.e_tag.is_some());
+        let (mutations, deliveries) = tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown waiter should finish after the copy completes")
+            .expect("shutdown waiter should not panic");
+        assert!(mutations, "the detached mutation drain must complete before targets close");
+        assert!(deliveries, "the completion delivery must drain after the mutation enqueues it");
+        probe.wait_for(1, 1).await;
+
+        store
+            .delete_bucket(
+                &bucket,
+                &DeleteBucketOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("copy shutdown test bucket should be removed");
     }
 
     #[tokio::test]
@@ -2946,6 +3051,110 @@ mod tests {
             )
             .await
             .expect("clean up hoisted copy precondition bucket");
+    }
+
+    /// Every record below describes deliveries of the seeded version. A local
+    /// copy is a version no target has seen, on the same key or another one;
+    /// an inbound replication copy updates the stored version, which keeps them.
+    #[test]
+    #[serial_test::serial]
+    fn copy_object_carries_target_records_only_for_inbound_replication() {
+        crate::app::gating_test_env::run_large_stack_test("copy-target-records", || async {
+            use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+
+            const ARN: &str = "arn:rustfs:replication::Target-1:bucket";
+
+            let (store, context) = real_store_test_context().await;
+            let bucket = format!("copy-target-records-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(
+                    &bucket,
+                    &MakeBucketOptions {
+                        versioning_enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create versioned bucket");
+            let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+
+            let record_suffixes = [
+                format!("{}{ARN}", rustfs_utils::http::SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX),
+                format!(
+                    "{}{}-{ARN}",
+                    rustfs_utils::http::SUFFIX_REPLICATION_TARGET_BEFORE_WRITE_PREFIX,
+                    Uuid::new_v4()
+                ),
+                format!("{}{ARN}", rustfs_utils::http::SUFFIX_REPLICATION_RESET_ARN_PREFIX),
+                format!("{}{ARN}", rustfs_utils::http::SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX),
+            ];
+            let mut user_defined = HashMap::from([("x-amz-meta-owner".to_owned(), "source".to_owned())]);
+            for suffix in &record_suffixes {
+                insert_str(&mut user_defined, suffix, "recorded".to_owned());
+            }
+            let key = "source.bin";
+            let seeded = store
+                .put_object(
+                    &bucket,
+                    key,
+                    &mut PutObjReader::from_vec(b"replicated generation".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        user_defined,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed replicated version");
+            let seeded_version = seeded.version_id.expect("seeded version id").to_string();
+            let recorded = |info: &ObjectInfo| {
+                record_suffixes
+                    .iter()
+                    .filter(|suffix| rustfs_utils::http::contains_key_str(&info.user_defined, suffix))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                recorded(&locked_replica_info(&store, &bucket, key, &seeded_version).await),
+                record_suffixes
+            );
+
+            for destination in [key, "elsewhere.bin"] {
+                let copied = Box::pin(usecase.execute_copy_object_owned(
+                    copy_envelope(HeaderMap::new()),
+                    copy_input(&bucket, key, destination, Some(seeded_version.clone())),
+                ))
+                .await
+                .expect("copy the replicated version");
+                let copied_version = copied.version_id.expect("copied version id");
+                assert_ne!(copied_version, seeded_version);
+                let copied = locked_replica_info(&store, &bucket, destination, &copied_version).await;
+                assert_eq!(copied.user_defined.get("x-amz-meta-owner").map(String::as_str), Some("source"));
+                assert_eq!(recorded(&copied), Vec::<String>::new(), "{destination} inherited target records");
+            }
+
+            set_policy(&bucket, ALLOW_ALL).await;
+            replication_copy(
+                &usecase,
+                &bucket,
+                ReplicationCopy {
+                    key,
+                    version_id: &seeded_version,
+                    authorized: true,
+                    headers: source_headers(true, None, None),
+                    retention: None,
+                    legal_hold: None,
+                    rewrites_object: false,
+                },
+            )
+            .await
+            .expect("inbound replication copy");
+            assert_eq!(
+                recorded(&locked_replica_info(&store, &bucket, key, &seeded_version).await),
+                record_suffixes,
+                "an inbound replication copy must keep the version's own records"
+            );
+        });
     }
 
     const LOCK_T_OLD: &str = "2026-01-01T00:00:00Z";

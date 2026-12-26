@@ -289,6 +289,10 @@ impl ObjectKeyMapper {
             return Err(SwiftError::BadRequest("Object name cannot contain control characters".to_string()));
         }
 
+        if rustfs_utils::path::contains_dir_marker(object) {
+            return Err(SwiftError::BadRequest("Object name contains a reserved directory marker".to_string()));
+        }
+
         if object.starts_with('/') {
             return Err(SwiftError::BadRequest("Object name cannot start with '/'".to_string()));
         }
@@ -1459,6 +1463,7 @@ async fn copy_object_internal(
         new_metadata.retain(|key, _| !key.eq_ignore_ascii_case(SWIFT_DELETE_AT_METADATA));
     }
     sse::strip_source_encryption_metadata(&mut new_metadata);
+    rustfs_utils::http::metadata_compat::remove_source_replication_bookkeeping(&mut new_metadata);
     validate_metadata(&new_metadata)?;
 
     // A copied DLO resolves its segment container in the destination account.
@@ -1998,6 +2003,119 @@ mod tests {
         assert!(ObjectKeyMapper::validate_object_name("unicode-文件.txt").is_ok());
     }
 
+    #[test]
+    fn ghsa_3fmq_validate_object_name_rejects_reserved_directory_marker() {
+        for object in [
+            "__XLDIR__",
+            "__XLDIR__/",
+            "prefix/__XLDIR__",
+            "dir/__XLDIR__/child",
+            "file__XLDIR__",
+            "file__XLDIR__/",
+            "prefix__XLDIR__/object",
+            "a__XLDIR__b",
+        ] {
+            let error = ObjectKeyMapper::validate_object_name(object)
+                .expect_err("a key containing the storage directory marker must be rejected");
+            assert!(matches!(error, SwiftError::BadRequest(_)), "{object}: {error:?}");
+        }
+
+        for encoded in ["%5F%5FXLDIR%5F%5F", "prefix/%5f%5fXLDIR%5f%5f", "dir/__XL%44IR__/child"] {
+            let error = ObjectKeyMapper::decode_object_from_url(encoded)
+                .expect_err("percent-encoded directory marker must be rejected after URL decoding");
+            assert!(matches!(error, SwiftError::BadRequest(_)), "{encoded}: {error:?}");
+        }
+
+        for valid in ["myfile.txt", "folder/", "prefix/folder/", "__XLDIR", "XLDIR"] {
+            assert!(
+                ObjectKeyMapper::validate_object_name(valid).is_ok(),
+                "ordinary or partial-marker name {valid} must remain valid"
+            );
+        }
+
+        assert_eq!(
+            ObjectKeyMapper::validate_object_name("dir/__xldir__").is_ok(),
+            !cfg!(target_os = "windows"),
+            "case variants are reserved only where storage decodes the marker case-insensitively"
+        );
+    }
+
+    #[tokio::test]
+    async fn ghsa_3fmq_swift_put_rejects_reserved_directory_marker() {
+        let mut claims = HashMap::new();
+        claims.insert("keystone_project_id".to_string(), serde_json::json!("proj1"));
+        let creds = Credentials {
+            access_key: "keystone:proj1".to_string(),
+            claims: Some(claims),
+            ..Default::default()
+        };
+        for object in [
+            "__XLDIR__",
+            "__XLDIR__/",
+            "prefix/__XLDIR__",
+            "dir/__XLDIR__/child",
+            "file__XLDIR__",
+        ] {
+            let error = put_object(
+                "AUTH_proj1",
+                "container",
+                object,
+                &creds,
+                std::io::Cursor::new(Vec::new()),
+                &HeaderMap::new(),
+            )
+            .await
+            .expect_err("Swift PUT must reject a reserved directory marker");
+            assert!(matches!(error, SwiftError::BadRequest(_)), "{object}: {error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ghsa_3fmq_swift_copy_rejects_reserved_directory_marker() {
+        let mut claims = HashMap::new();
+        claims.insert("keystone_project_id".to_string(), serde_json::json!("proj1"));
+        let creds = Credentials {
+            access_key: "keystone:proj1".to_string(),
+            claims: Some(claims),
+            ..Default::default()
+        };
+        for marker in [
+            "__XLDIR__",
+            "__XLDIR__/",
+            "prefix/__XLDIR__",
+            "dir/__XLDIR__/child",
+            "file__XLDIR__",
+        ] {
+            let dst_err = copy_object(
+                "AUTH_proj1",
+                "src-container",
+                "source.txt",
+                "AUTH_proj1",
+                "dst-container",
+                marker,
+                &creds,
+                &HeaderMap::new(),
+            )
+            .await
+            .expect_err("Swift COPY must reject destination carrying a reserved directory marker");
+            assert!(matches!(dst_err, SwiftError::BadRequest(_)), "dst {marker}: {dst_err:?}");
+
+            let src_err = copy_object(
+                "AUTH_proj1",
+                "src-container",
+                marker,
+                "AUTH_proj1",
+                "dst-container",
+                "dest.txt",
+                &creds,
+                &HeaderMap::new(),
+            )
+            .await
+            .expect_err("Swift COPY must reject source carrying a reserved directory marker");
+            assert!(matches!(src_err, SwiftError::BadRequest(_)), "src {marker}: {src_err:?}");
+        }
+    }
+
     /// GHSA-5vv7-r7jv-3rx3: user metadata must never set a Swift control field.
     #[test]
     fn ghsa_5vv7_swift_control_keys_round_trip_as_user_metadata() {
@@ -2295,6 +2413,7 @@ mod tests {
                 prop_assert!(!input.starts_with('/'));
                 prop_assert!(!input.chars().any(char::is_control));
                 prop_assert!(!input.split('/').any(|segment| segment == ".."));
+                prop_assert!(!rustfs_utils::path::contains_dir_marker(&input));
             }
         }
 

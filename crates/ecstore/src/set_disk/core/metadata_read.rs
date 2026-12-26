@@ -19,7 +19,7 @@
 use super::io_primitives::{disk_call_counters, rename_fanout_barrier};
 use super::metadata_quorum::{
     MetadataAbsenceTally, MetadataDiskObservation, MetadataQuorumAccumulator, is_metadata_fanout_ignored_error,
-    metadata_early_stop_candidate_matches,
+    metadata_early_stop_candidate_matches, versioned_put_absence,
 };
 use crate::diagnostics::get::{
     GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_BODY_VERIFY, GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_DELETED,
@@ -264,6 +264,37 @@ impl From<&BatchReadVersionItem> for ExpectedBatchReadVersionItem {
             path: item.path.clone(),
             version_id: item.version_id.clone(),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::set_disk) enum AbsencePolicy<'a> {
+    Wait,
+    ReturnWhenDecided,
+    VersionedPutHead {
+        staged: &'a [Option<DiskStore>],
+        write_quorum: usize,
+    },
+}
+
+impl AbsencePolicy<'_> {
+    fn can_commit_absence(self, slots: &[MetadataDiskObservation], disks: &[Option<DiskStore>], parity: usize) -> bool {
+        let Self::VersionedPutHead { staged, write_quorum } = self else {
+            return false;
+        };
+        // The storage class used for this write can require more shards than
+        // the default read policy. Failed staging slots cannot publish either.
+        versioned_put_absence(slots, parity)
+            && slots
+                .iter()
+                .filter(|slot| {
+                    matches!(slot.result, Some(Err(DiskError::FileNotFound)))
+                        && disks[slot.disk_index]
+                            .as_ref()
+                            .is_some_and(|disk| staged.iter().flatten().any(|target| Arc::ptr_eq(disk, target)))
+                })
+                .count()
+                >= write_quorum
     }
 }
 
@@ -517,7 +548,7 @@ async fn flush_read_version_coalescer_pending(
         }
     }
 
-    let mut senders: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> = smallvec::SmallVec::with_capacity(pending.len());
+    let mut senders: smallvec::SmallVec<_, INLINE_READ_VERSION_BATCH_ITEMS> = smallvec::SmallVec::with_capacity(pending.len());
     let mut items = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostic-read-version-caller")]
     let mut contexts = Vec::with_capacity(pending.len());
@@ -528,7 +559,7 @@ async fn flush_read_version_coalescer_pending(
         contexts.push(request.context);
     }
 
-    let expected_items: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> =
+    let expected_items: smallvec::SmallVec<_, INLINE_READ_VERSION_BATCH_ITEMS> =
         items.iter().map(ExpectedBatchReadVersionItem::from).collect();
     record_read_version_coalescer_event("attempted_batch", items.len());
     let batch = async {
@@ -720,7 +751,7 @@ pub(in crate::set_disk) fn bounded_metadata_fanout_order(
     object: &str,
     total_disks: usize,
     default_parity_count: usize,
-) -> smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> {
+) -> smallvec::SmallVec<usize, MAX_ERASURE_SET_DRIVE_COUNT> {
     let mut order = smallvec::SmallVec::with_capacity(total_disks);
     if default_parity_count == 0 || default_parity_count >= total_disks {
         order.extend(0..total_disks);
@@ -862,7 +893,7 @@ impl MetadataFanoutDiagnostics {
             return Some(Duration::ZERO);
         }
 
-        let mut valid_latencies: smallvec::SmallVec<[Duration; MAX_ERASURE_SET_DRIVE_COUNT]> = self
+        let mut valid_latencies: smallvec::SmallVec<Duration, MAX_ERASURE_SET_DRIVE_COUNT> = self
             .observations
             .iter()
             .filter(|observation| observation.valid)
@@ -1053,8 +1084,8 @@ fn data_read_inline_missing_shards_are_pending(
         return false;
     }
     let distribution = &candidate.erasure.distribution;
-    let mut data_shards_seen_or_pending: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> =
-        smallvec::smallvec![false; data_shards];
+    let mut data_shards_seen_or_pending: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> =
+        std::iter::repeat_n(false, data_shards).collect();
     let mut missing_pending_data_shards = 0usize;
 
     for slot in slots {
@@ -1163,7 +1194,7 @@ impl SetDisks {
             true,
             0,
             MetadataBatching::Disabled,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
     }
@@ -1238,16 +1269,16 @@ impl SetDisks {
             caller_allows_early_stop,
             default_parity_count,
             MetadataBatching::Disabled,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
     }
 
     /// The metadata fan-out behind an object lookup (`get_object_fileinfo*`).
     ///
-    /// With `allow_absence_cutoff` it stops waiting for slower drives once a
-    /// strict majority reports the key absent (see `MetadataAbsenceTally`).
-    /// Only callers that report that not-found answer unchanged may set it.
+    /// Ordinary lookups may return a decided absence immediately. A versioned
+    /// PUT instead dispatches every drive and gives outstanding reads the same
+    /// grace as a matching head before validating the final observations.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::set_disk) async fn read_metadata_for_object_lookup(
         disks: &[Option<DiskStore>],
@@ -1259,7 +1290,7 @@ impl SetDisks {
         caller_allows_early_stop: bool,
         default_parity_count: usize,
         batching: MetadataBatching,
-        allow_absence_cutoff: bool,
+        absence_policy: AbsencePolicy<'_>,
     ) -> disk::error::Result<MetadataReadResult> {
         Self::read_metadata_inner(
             disks,
@@ -1274,7 +1305,7 @@ impl SetDisks {
             caller_allows_early_stop,
             default_parity_count,
             batching,
-            allow_absence_cutoff,
+            absence_policy,
         )
         .await
     }
@@ -1305,7 +1336,7 @@ impl SetDisks {
             MetadataBatching::Disabled,
             false,
             0,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
     }
@@ -1329,11 +1360,7 @@ impl SetDisks {
         caller_allows_early_stop: bool,
         default_parity_count: usize,
         batching: MetadataBatching,
-        // Stop waiting once the not-found answer is decided. Only callers that
-        // report that answer unchanged may set this; absence proofs that need
-        // every drive (versioned PUT heads, clean-absence checks, replication
-        // proxy fallbacks) keep waiting.
-        allow_absence_cutoff: bool,
+        absence_policy: AbsencePolicy<'_>,
     ) -> disk::error::Result<MetadataReadResult> {
         let early_stop_enabled =
             caller_allows_early_stop && observe && (is_get_metadata_early_stop_enabled() || is_version_early_stop_enabled());
@@ -1352,7 +1379,7 @@ impl SetDisks {
                 non_inline_data_read_early_stop_allowed(read_data, bucket, object),
                 default_parity_count,
                 batching,
-                allow_absence_cutoff,
+                matches!(absence_policy, AbsencePolicy::ReturnWhenDecided),
             )
             .await;
         }
@@ -1378,7 +1405,7 @@ impl SetDisks {
             batching,
             true,
             default_parity_count,
-            allow_absence_cutoff,
+            absence_policy,
         )
         .await
     }
@@ -1397,7 +1424,7 @@ impl SetDisks {
         batching: MetadataBatching,
         allow_straggler_cutoff: bool,
         default_parity_count: usize,
-        allow_absence_cutoff: bool,
+        absence_policy: AbsencePolicy<'_>,
     ) -> disk::error::Result<MetadataReadResult> {
         let timing_enabled = observe && rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = timing_enabled.then(Instant::now);
@@ -1482,7 +1509,7 @@ impl SetDisks {
         if bound_stragglers {
             use futures::stream::{FuturesUnordered, StreamExt};
 
-            let fanout_host_progress: smallvec::SmallVec<[u64; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
+            let fanout_host_progress: smallvec::SmallVec<u64, MAX_ERASURE_SET_DRIVE_COUNT> = disks
                 .iter()
                 .map(|disk| match disk.as_deref() {
                     Some(Disk::Remote(remote)) => remote.host_completed_ops(),
@@ -1563,7 +1590,7 @@ impl SetDisks {
                         slots[index].result = Some(Err(DiskError::Unexpected));
                     }
                 }
-                if allow_absence_cutoff
+                if matches!(absence_policy, AbsencePolicy::ReturnWhenDecided)
                     && !pending.is_empty()
                     && absence.is_decided(disks.len(), default_parity_count, !version_id.is_empty())
                 {
@@ -1575,9 +1602,10 @@ impl SetDisks {
                     break;
                 }
                 if grace_sleep.is_none()
-                    && !conflicting
                     && !pending.is_empty()
-                    && required_quorum.is_some_and(|quorum| matching_votes >= quorum)
+                    && ((!conflicting && required_quorum.is_some_and(|quorum| matching_votes >= quorum))
+                        || (absence.is_decided(disks.len(), default_parity_count, false)
+                            && absence_policy.can_commit_absence(&slots, disks, default_parity_count)))
                 {
                     grace_sleep.set(Some(tokio::time::sleep(FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE)));
                 }
@@ -1674,7 +1702,7 @@ impl SetDisks {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = stage_metrics_enabled.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
-        let mut tasks = smallvec::SmallVec::<[_; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(disks.len());
+        let mut tasks = smallvec::SmallVec::<_, MAX_ERASURE_SET_DRIVE_COUNT>::with_capacity(disks.len());
         tasks.resize(disks.len(), None);
         let mut observations = Vec::with_capacity(disks.len());
         let mut accumulator =
@@ -2428,7 +2456,7 @@ mod tests {
             };
 
             let before_fill = tokio::time::Instant::now();
-            let mut last = Box::pin(enqueue_coalesced_read_version(disk, item(), &opts, MetadataBatching::Get));
+            let mut last = std::pin::pin!(enqueue_coalesced_read_version(disk, item(), &opts, MetadataBatching::Get));
             let _ = futures::poll!(last.as_mut());
             for _ in 0..4 {
                 if delayed_flush.is_finished() {

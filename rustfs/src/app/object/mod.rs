@@ -71,7 +71,7 @@ pub(crate) use super::storage_api::object_usecase::concurrency::{
 use super::storage_api::object_usecase::contract::http::HTTPPreconditions;
 use super::storage_api::object_usecase::contract::namespace::NamespaceLocking;
 use super::storage_api::object_usecase::contract::object::{ListOperations as _, ObjectIO as _, ObjectOperations as _};
-use super::storage_api::object_usecase::contract::range::HTTPRangeSpec;
+use super::storage_api::object_usecase::contract::range::{HTTPRangeSpec, PartSlice};
 use super::storage_api::object_usecase::data_usage::{
     quota_object_size, record_bucket_delete_marker_memory, record_bucket_object_delete_memory,
     record_bucket_object_version_write_memory, record_bucket_object_write_memory,
@@ -83,7 +83,8 @@ use super::storage_api::object_usecase::error::{
 };
 use super::storage_api::object_usecase::head_prefix::{head_prefix_not_found_message, probe_prefix_has_children};
 use super::storage_api::object_usecase::helper::{
-    OperationHelper, build_owned_event_resp_elements, run_owned_mutation, spawn_background_with_context,
+    DetachedMutationOwnerGuard, OperationHelper, build_owned_event_resp_elements, run_owned_mutation,
+    spawn_background_with_context, spawn_delivery_with_context, spawn_detached_mutation_owner,
 };
 use super::storage_api::object_usecase::io::{
     DynReader, EtagAlgorithm, HashReader, WritePlan, compression_metadata_value, wrap_reader,
@@ -121,11 +122,11 @@ use super::storage_api::object_usecase::sse::{
 };
 use super::storage_api::object_usecase::storage_class as storageclass;
 use super::storage_api::object_usecase::timeout_wrapper::{GetObjectTimeoutPolicy, RequestTimeoutWrapper};
+use super::storage_api::object_usecase::{CurrentObjectSnapshot, ECStore, OldCurrentSize};
 pub(crate) use super::storage_api::object_usecase::{
     DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER,
     EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
 };
-use super::storage_api::object_usecase::{ECStore, OldCurrentSize};
 use super::storage_api::object_usecase::{
     RFC1123, check_preconditions, check_preconditions_with_etag, parse_object_lock_legal_hold_native,
     parse_object_lock_retention_native, parse_part_number_i32_to_usize, remove_object_lock_metadata_for_copy,
@@ -164,14 +165,12 @@ use rustfs_targets::{EventName, get_request_host, get_request_port, get_request_
 use rustfs_utils::CompressionAlgorithm;
 #[cfg(test)]
 use rustfs_utils::http::headers::{SSEC_ALGORITHM_HEADER, SSEC_KEY_HEADER, SSEC_KEY_MD5_HEADER};
-#[cfg(test)]
-use rustfs_utils::http::insert_header;
 use rustfs_utils::http::{
     AMZ_BUCKET_REPLICATION_STATUS, AMZ_CHECKSUM_MODE, AMZ_CHECKSUM_TYPE, AMZ_WEBSITE_REDIRECT_LOCATION, CONTENT_TYPE,
     RESTORE_WORKER_LOCK_PROTOCOL_V1, SUFFIX_ACTUAL_SIZE, SUFFIX_COMPRESSION, SUFFIX_COMPRESSION_SIZE, SUFFIX_PLAINTEXT_CHECKSUM,
-    SUFFIX_REPLICA_STATUS, SUFFIX_REPLICA_TIMESTAMP, SUFFIX_REPLICATION_GENERATION, SUFFIX_REPLICATION_STATUS,
-    SUFFIX_REPLICATION_TIMESTAMP, SUFFIX_RESTORE_OPERATION_ID, SUFFIX_RESTORE_WORKER_LOCK, SUFFIX_SOURCE_REPLICATION_CHECK,
-    SUFFIX_SOURCE_REPLICATION_REQUEST, contains_key_str, get_consistent_str, get_header,
+    SUFFIX_REPLICATION_GENERATION, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TIMESTAMP, SUFFIX_RESTORE_OPERATION_ID,
+    SUFFIX_RESTORE_WORKER_LOCK, SUFFIX_SOURCE_REPLICATION_CHECK, SUFFIX_SOURCE_REPLICATION_REQUEST, contains_key_str,
+    get_consistent_str, get_header,
     headers::{
         AMZ_CONTENT_SHA256, AMZ_DECODED_CONTENT_LENGTH, AMZ_MINIO_SNOWBALL_IGNORE_DIRS, AMZ_MINIO_SNOWBALL_IGNORE_ERRORS,
         AMZ_MINIO_SNOWBALL_PREFIX, AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, AMZ_OBJECT_LOCK_MODE,
@@ -181,27 +180,13 @@ use rustfs_utils::http::{
         AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM, AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID, AMZ_SNOWBALL_EXTRACT,
         AMZ_SNOWBALL_IGNORE_DIRS, AMZ_SNOWBALL_IGNORE_ERRORS, AMZ_SNOWBALL_PREFIX, AMZ_STORAGE_CLASS, AMZ_TAG_COUNT,
     },
-    insert_str, project_ssec_transport_headers, remove_str,
+    insert_str, project_ssec_transport_headers, remove_source_replication_bookkeeping, remove_str,
 };
+#[cfg(test)]
+use rustfs_utils::http::{SUFFIX_REPLICA_STATUS, SUFFIX_REPLICA_TIMESTAMP, insert_header};
 use rustfs_utils::path::{encode_dir_object, is_dir_object, path_join_buf};
 use rustfs_utils::retry::{DEFAULT_RETRY_CAP, DEFAULT_RETRY_UNIT, MAX_JITTER, RetryTimer};
 use rustfs_zip::{ArchiveLimits, CompressionFormat, ZipError};
-
-/// Remove replication history owned by another source object before a local
-/// object-creation decision is made. Compatibility keys are case-insensitive,
-/// so use the shared removers rather than deleting only canonical spellings.
-fn remove_source_replication_bookkeeping(user_defined: &mut HashMap<String, String>) {
-    user_defined.retain(|key, _| !key.eq_ignore_ascii_case(AMZ_BUCKET_REPLICATION_STATUS));
-    for suffix in [
-        SUFFIX_REPLICATION_GENERATION,
-        SUFFIX_REPLICATION_STATUS,
-        SUFFIX_REPLICATION_TIMESTAMP,
-        SUFFIX_REPLICA_STATUS,
-        SUFFIX_REPLICA_TIMESTAMP,
-    ] {
-        remove_str(user_defined, suffix);
-    }
-}
 
 mod attributes;
 #[cfg(test)]
@@ -312,6 +297,11 @@ use crate::app::object_data_cache::{
 #[cfg(test)]
 use crate::app::object_data_cache::{ColdFillRole, ColdFillWaitOutcome, scope_cold_fill_disk_permit_owner_for_test};
 use crate::app::object_traffic_health::ObjectTrafficHealth;
+
+struct RenameSource {
+    bucket_incarnation: Uuid,
+    snapshot: Arc<CurrentObjectSnapshot>,
+}
 
 #[derive(Clone, Default)]
 pub struct DefaultObjectUsecase {

@@ -39,9 +39,15 @@ const EVENT_FTPS_STREAM_READ_FAILED: &str = "ftps_stream_read_failed";
 const EVENT_FTPS_OBJECT_GET_FAILED: &str = "ftps_object_get_failed";
 const EVENT_FTPS_OBJECT_PUT_FAILED: &str = "ftps_object_put_failed";
 const EVENT_FTPS_OBJECT_DELETE_STATE: &str = "ftps_object_delete_state";
+fn is_missing_ftps_object_error(error: &impl std::fmt::Display) -> bool {
+    let lower = error.to_string().to_ascii_lowercase();
+    lower.contains("nosuchkey") || lower.contains("notfound") || lower.contains("not found") || lower.contains("status code: 404")
+}
+
 const EVENT_FTPS_DIRECTORY_STATE: &str = "ftps_directory_state";
 const EVENT_FTPS_CWD_FAILED: &str = "ftps_cwd_failed";
 const EVENT_FTPS_RENAME_STATE: &str = "ftps_rename_state";
+const FTPS_MAX_COPY_OBJECT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 fn parse_s3_path(path_input: &str) -> std::result::Result<(String, Option<String>), String> {
     if path_input.chars().any(char::is_control) {
@@ -51,7 +57,7 @@ fn parse_s3_path(path_input: &str) -> std::result::Result<(String, Option<String
     let cleaned_path = path::clean(path_input);
     let (bucket, object) = path::path_to_bucket_object(&cleaned_path);
 
-    if object.contains(path::GLOBAL_DIR_SUFFIX) {
+    if path::contains_dir_marker(&object) {
         return Err("internal directory marker is not allowed in FTPS paths".to_string());
     }
 
@@ -679,6 +685,26 @@ where
                 .await
                 .map_err(|_| Error::new(ErrorKind::PermanentFileNotAvailable, "Access denied"))?;
 
+            // DELE of a missing file must report 550 instead of succeeding
+            // through S3's idempotent delete. Callers without HeadObject
+            // permission keep the idempotent delete without an existence probe.
+            if self
+                .storage
+                .authorize_operation(session_context, &S3Action::HeadObject, &bucket, Some(&key))
+                .await
+                .is_ok()
+            {
+                match self.storage.head_object(&bucket, &key, session_context.credentials()).await {
+                    Ok(_) => {}
+                    Err(e) if is_missing_ftps_object_error(&e) => {
+                        return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "No such file or directory"));
+                    }
+                    Err(e) => {
+                        return Err(Error::new(ErrorKind::PermanentFileNotAvailable, format!("Head failed: {}", e)));
+                    }
+                }
+            }
+
             // Delete file
             match self.storage.delete_object(&bucket, &key, session_context.credentials()).await {
                 Ok(_) => Ok(()),
@@ -872,6 +898,10 @@ where
                 Error::new(ErrorKind::PermanentFileNotAvailable, format!("List failed: {e}"))
             })?;
 
+            let has_marker = output
+                .contents
+                .iter()
+                .any(|obj| obj.key.as_str() == prefix_with_slash.as_str());
             let has_content = output
                 .contents
                 .iter()
@@ -879,6 +909,9 @@ where
             let has_subdirs = !output.common_prefixes.is_empty();
             if has_content || has_subdirs || output.is_truncated {
                 return Err(Error::new(ErrorKind::PermanentDirectoryNotEmpty, "Directory not empty"));
+            }
+            if !has_marker {
+                return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "No such directory"));
             }
 
             self.storage
@@ -1001,21 +1034,159 @@ where
     async fn rename<P: AsRef<Path> + Send>(&self, user: &super::server::FtpsUser, from: P, to: P) -> Result<()> {
         let from_str = from.as_ref().to_string_lossy();
         let to_str = to.as_ref().to_string_lossy();
+        let session_context = &user.session_context;
+        let masked_username = MaskedAccessKey(&user.username);
+
+        if from_str.ends_with('/') || to_str.ends_with('/') {
+            return Err(Error::new(
+                ErrorKind::CommandNotImplemented,
+                "Directory rename is not supported in S3 backend",
+            ));
+        }
+
+        let (src_bucket, src_key) = parse_s3_path(&from_str)
+            .map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, format!("{}: {}", "Invalid path", e)))?;
+        let (dst_bucket, dst_key) = parse_s3_path(&to_str)
+            .map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, format!("{}: {}", "Invalid path", e)))?;
+
+        let (Some(src_object), Some(dst_object)) = (src_key, dst_key) else {
+            return Err(Error::new(
+                ErrorKind::CommandNotImplemented,
+                "Directory rename is not supported in S3 backend",
+            ));
+        };
+        if src_bucket.is_empty() || dst_bucket.is_empty() {
+            return Err(Error::new(
+                ErrorKind::CommandNotImplemented,
+                "Directory rename is not supported in S3 backend",
+            ));
+        }
+        if src_object.ends_with('/') || dst_object.ends_with('/') {
+            return Err(Error::new(
+                ErrorKind::CommandNotImplemented,
+                "Directory rename is not supported in S3 backend",
+            ));
+        }
+
+        // POSIX rename on the same path is a no-op. Short-circuit before any
+        // backend call because copy-then-delete would otherwise delete the
+        // object after copying it onto itself.
+        if src_bucket == dst_bucket && src_object == dst_object {
+            debug!(
+                event = EVENT_FTPS_RENAME_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_FTPS_DRIVER,
+                state = "noop",
+                username = %masked_username,
+                from = %from_str,
+                to = %to_str,
+                "FTPS rename same path"
+            );
+            return Ok(());
+        }
+
+        // Authorize source read before learning any metadata or mutating state.
+        self.storage
+            .authorize_operation(session_context, &S3Action::HeadObject, &src_bucket, Some(&src_object))
+            .await
+            .map_err(|_| Error::new(ErrorKind::PermanentFileNotAvailable, "Access denied"))?;
+
+        let head = match self
+            .storage
+            .head_object(&src_bucket, &src_object, session_context.credentials())
+            .await
+        {
+            Ok(head) => head,
+            Err(e) => {
+                error!(
+                    event = EVENT_FTPS_RENAME_STATE,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_FTPS_DRIVER,
+                    state = "head_failed",
+                    username = %masked_username,
+                    from = %from_str,
+                    to = %to_str,
+                    bucket = %src_bucket,
+                    object = %src_object,
+                    error = %e,
+                    "FTPS rename source metadata failed"
+                );
+                return Err(Error::new(
+                    ErrorKind::PermanentFileNotAvailable,
+                    format!("Rename source metadata failed: {e}"),
+                ));
+            }
+        };
+        let content_length = u64::try_from(head.content_length.unwrap_or(0)).unwrap_or(0);
+        if content_length > FTPS_MAX_COPY_OBJECT_BYTES {
+            error!(
+                event = EVENT_FTPS_RENAME_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_FTPS_DRIVER,
+                state = "source_too_large",
+                username = %masked_username,
+                from = %from_str,
+                to = %to_str,
+                bucket = %src_bucket,
+                object = %src_object,
+                content_length,
+                "FTPS rename source exceeds single-copy limit"
+            );
+            return Err(Error::new(
+                ErrorKind::PermanentFileNotAvailable,
+                "Rename source exceeds the 5 GiB CopyObject limit",
+            ));
+        }
+
+        // Authorize every mutation before copying so a missing destination
+        // write or source delete grant cannot leave a partial rename behind.
+        self.storage
+            .authorize_operation(session_context, &S3Action::CopyObject, &dst_bucket, Some(&dst_object))
+            .await
+            .map_err(|_| Error::new(ErrorKind::PermanentFileNotAvailable, "Access denied"))?;
+        self.storage
+            .authorize_operation(session_context, &S3Action::DeleteObject, &src_bucket, Some(&src_object))
+            .await
+            .map_err(|_| Error::new(ErrorKind::PermanentFileNotAvailable, "Access denied"))?;
+
+        let copy_source = rustfs_gateway_types::CopySourceValue::Bucket {
+            bucket: src_bucket.clone(),
+            key: src_object.clone(),
+            version_id: None,
+        };
+        let input =
+            CopyObjectInput::builder(copy_source)
+                .bucket(BucketName::new(dst_bucket.clone()).map_err(|e| {
+                    Error::new(ErrorKind::PermanentFileNotAvailable, format!("Failed to build CopyObjectInput: {e}"))
+                })?)
+                .key(ObjectKey::new(dst_object.clone()).map_err(|e| {
+                    Error::new(ErrorKind::PermanentFileNotAvailable, format!("Failed to build CopyObjectInput: {e}"))
+                })?)
+                .build();
+        if let Err(e) = self.storage.rename_object(input, session_context.credentials()).await {
+            error!(
+                event = EVENT_FTPS_RENAME_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_FTPS_DRIVER,
+                state = "failed",
+                username = %masked_username,
+                code = ?e.code(),
+                "FTPS rename failed"
+            );
+            return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "Rename failed"));
+        }
+
         debug!(
             event = EVENT_FTPS_RENAME_STATE,
             component = LOG_COMPONENT_PROTOCOLS,
             subsystem = LOG_SUBSYSTEM_FTPS_DRIVER,
-            state = "unsupported",
-            username = %MaskedAccessKey(&user.username),
+            state = "completed",
+            username = %masked_username,
             from = %from_str,
             to = %to_str,
-            "FTPS rename unsupported"
+            "FTPS rename completed"
         );
-
-        Err(Error::new(
-            ErrorKind::CommandNotImplemented,
-            "Rename operation not supported in S3 backend",
-        ))
+        Ok(())
     }
 }
 
@@ -1389,6 +1560,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn ftps_dele_missing_file_and_rmd_missing_directory_fail() {
+        use super::FtpsDriver;
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::with_test_auth_override;
+        use crate::common::session::{Protocol, test_session};
+        use unftp_core::storage::{ErrorKind, StorageBackend as _};
+
+        let backend = DummyBackend::new();
+        backend.queue_list_objects_v2_ok_empty();
+        let driver = FtpsDriver::new(backend.clone());
+        let user = super::super::server::FtpsUser {
+            username: "member".to_string(),
+            name: None,
+            session_context: test_session(Protocol::Ftps),
+        };
+
+        let error = with_test_auth_override(|_, _, _| true, driver.del(&user, "/bucket/missing.txt"))
+            .await
+            .expect_err("DELE of a missing file must fail with 550");
+        assert_eq!(error.kind(), ErrorKind::PermanentFileNotAvailable);
+        assert!(backend.delete_object_calls().is_empty());
+
+        let error = with_test_auth_override(|_, _, _| true, driver.rmd(&user, "/bucket/missing-dir"))
+            .await
+            .expect_err("RMD of a missing directory must fail with 550");
+        assert_eq!(error.kind(), ErrorKind::PermanentFileNotAvailable);
+        assert!(backend.delete_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ftps_dele_without_read_permission_remains_idempotent() {
+        use super::FtpsDriver;
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::{S3Action, with_test_auth_override};
+        use crate::common::session::{Protocol, test_session};
+        use unftp_core::storage::StorageBackend as _;
+
+        let backend = DummyBackend::new();
+        backend.queue_delete_object_ok();
+        let driver = FtpsDriver::new(backend.clone());
+        let user = super::super::server::FtpsUser {
+            username: "member".to_string(),
+            name: None,
+            session_context: test_session(Protocol::Ftps),
+        };
+
+        with_test_auth_override(
+            |action, _, _| !matches!(action, S3Action::HeadObject),
+            driver.del(&user, "/bucket/delete-only.txt"),
+        )
+        .await
+        .expect("delete-only caller keeps idempotent DELE");
+        assert!(backend.head_object_calls().is_empty());
+        assert_eq!(backend.delete_object_calls().len(), 1);
+    }
+
     /// MKD on a path below a bucket creates a zero-byte directory marker object
     /// under `s3:PutObject` instead of creating a bucket, and LIST hides that
     /// marker inside the directory.
@@ -1475,6 +1703,175 @@ mod tests {
         assert!(backend.delete_bucket_calls().is_empty());
     }
 
+    #[tokio::test]
+    async fn ftps_rename_copies_then_deletes_source() {
+        use super::FtpsDriver;
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::with_test_auth_override;
+        use crate::common::session::{Protocol, test_session};
+        use rustfs_gateway_types::CopySourceValue;
+        use unftp_core::storage::StorageBackend as _;
+
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(42, None);
+        backend.queue_copy_object_ok();
+        backend.queue_delete_object_ok();
+        let driver = FtpsDriver::new(backend.clone());
+        let user = super::super::server::FtpsUser {
+            username: "member".to_string(),
+            name: None,
+            session_context: test_session(Protocol::Ftps),
+        };
+
+        with_test_auth_override(
+            |_, _, _| true,
+            driver.rename(&user, "/src-bucket/reports/q3.pdf", "/dst-bucket/archive/q3.pdf"),
+        )
+        .await
+        .expect("rename copies then deletes the source");
+
+        let heads = backend.head_object_calls();
+        assert_eq!(heads.len(), 1);
+        assert_eq!((heads[0].bucket.as_str(), heads[0].key.as_str()), ("src-bucket", "reports/q3.pdf"));
+        let copies = backend.copy_object_calls();
+        assert_eq!(copies.len(), 1);
+        assert_eq!((copies[0].bucket.as_str(), copies[0].key.as_str()), ("dst-bucket", "archive/q3.pdf"));
+        assert_eq!(
+            copies[0].copy_source,
+            CopySourceValue::Bucket {
+                bucket: "src-bucket".to_string(),
+                key: "reports/q3.pdf".to_string(),
+                version_id: None,
+            }
+        );
+        let deletes = backend.delete_object_calls();
+        assert_eq!(deletes.len(), 1);
+        assert_eq!((deletes[0].bucket.as_str(), deletes[0].key.as_str()), ("src-bucket", "reports/q3.pdf"));
+    }
+
+    #[tokio::test]
+    async fn ftps_rename_authorizes_mutations_before_copying() {
+        use super::FtpsDriver;
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::{S3Action, with_test_auth_override};
+        use crate::common::session::{Protocol, test_session};
+        use unftp_core::storage::{ErrorKind, StorageBackend as _};
+
+        for denied in [S3Action::HeadObject, S3Action::CopyObject, S3Action::DeleteObject] {
+            let backend = DummyBackend::new();
+            backend.queue_head_object_ok(10, None);
+            backend.queue_copy_object_ok();
+            backend.queue_delete_object_ok();
+            let driver = FtpsDriver::new(backend.clone());
+            let user = super::super::server::FtpsUser {
+                username: "member".to_string(),
+                name: None,
+                session_context: test_session(Protocol::Ftps),
+            };
+            let denied_action = denied.clone();
+            let result = with_test_auth_override(
+                move |action, _, _| action != &denied_action,
+                driver.rename(&user, "/src-bucket/source.txt", "/dst-bucket/destination.txt"),
+            )
+            .await;
+
+            let err = result.expect_err("denied rename must fail");
+            assert_eq!(err.kind(), ErrorKind::PermanentFileNotAvailable, "{denied:?}");
+            assert!(backend.copy_object_calls().is_empty(), "{denied:?} denial must happen before copying");
+            assert!(
+                backend.delete_object_calls().is_empty(),
+                "{denied:?} denial must happen before deleting the source"
+            );
+            let expected_heads = usize::from(denied != S3Action::HeadObject);
+            assert_eq!(backend.head_object_calls().len(), expected_heads, "{denied:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ftps_rename_rejects_directories_same_path_and_oversized_sources() {
+        use super::{FTPS_MAX_COPY_OBJECT_BYTES, FtpsDriver};
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::with_test_auth_override;
+        use crate::common::session::{Protocol, test_session};
+        use unftp_core::storage::{ErrorKind, StorageBackend as _};
+
+        let backend = DummyBackend::new();
+        let driver = FtpsDriver::new(backend.clone());
+        let user = super::super::server::FtpsUser {
+            username: "member".to_string(),
+            name: None,
+            session_context: test_session(Protocol::Ftps),
+        };
+
+        with_test_auth_override(|_, _, _| true, driver.rename(&user, "/bucket/same.txt", "/bucket/same.txt"))
+            .await
+            .expect("renaming a path to itself is a no-op");
+        for (from, to) in [
+            ("/src-bucket", "/dst-bucket/key.txt"),
+            ("/src-bucket/", "/dst-bucket/key.txt"),
+            ("/src-bucket/key.txt", "/dst-bucket"),
+            ("/src-bucket/key.txt", "/dst-bucket/"),
+        ] {
+            let err = with_test_auth_override(|_, _, _| true, driver.rename(&user, from, to))
+                .await
+                .expect_err("directory rename must be refused");
+            assert_eq!(err.kind(), ErrorKind::CommandNotImplemented, "{from} -> {to}");
+        }
+        assert!(backend.head_object_calls().is_empty());
+        assert!(backend.copy_object_calls().is_empty());
+        assert!(backend.delete_object_calls().is_empty());
+
+        backend.queue_head_object_ok(FTPS_MAX_COPY_OBJECT_BYTES + 1, None);
+        let err = with_test_auth_override(|_, _, _| true, driver.rename(&user, "/src-bucket/big.bin", "/dst-bucket/big.bin"))
+            .await
+            .expect_err("sources above the single-copy limit must be refused");
+        assert_eq!(err.kind(), ErrorKind::PermanentFileNotAvailable);
+        assert_eq!(backend.head_object_calls().len(), 1);
+        assert!(backend.copy_object_calls().is_empty());
+        assert!(backend.delete_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ftps_rename_preserves_source_when_copy_or_delete_fails() {
+        use super::FtpsDriver;
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::with_test_auth_override;
+        use crate::common::session::{Protocol, test_session};
+        use unftp_core::storage::{ErrorKind, StorageBackend as _};
+
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(10, None);
+        let driver = FtpsDriver::new(backend.clone());
+        let user = super::super::server::FtpsUser {
+            username: "member".to_string(),
+            name: None,
+            session_context: test_session(Protocol::Ftps),
+        };
+        let err = with_test_auth_override(
+            |_, _, _| true,
+            driver.rename(&user, "/src-bucket/source.txt", "/dst-bucket/destination.txt"),
+        )
+        .await
+        .expect_err("copy failure must fail the rename");
+        assert_eq!(err.kind(), ErrorKind::PermanentFileNotAvailable);
+        assert_eq!(backend.copy_object_calls().len(), 1);
+        assert!(backend.delete_object_calls().is_empty(), "a failed copy must not delete the source");
+
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(10, None);
+        backend.queue_copy_object_ok();
+        let driver = FtpsDriver::new(backend.clone());
+        let err = with_test_auth_override(
+            |_, _, _| true,
+            driver.rename(&user, "/src-bucket/source.txt", "/dst-bucket/destination.txt"),
+        )
+        .await
+        .expect_err("delete failure must fail the rename");
+        assert_eq!(err.kind(), ErrorKind::PermanentFileNotAvailable);
+        assert_eq!(backend.copy_object_calls().len(), 1);
+        assert_eq!(backend.delete_object_calls().len(), 1);
+    }
+
     proptest::proptest! {
         #[test]
         fn parse_s3_path_never_leaks_control_bytes_or_traversal_in_ok_output(
@@ -1490,7 +1887,7 @@ mod tests {
                         proptest::prop_assert!(!k.chars().any(char::is_control));
                         proptest::prop_assert!(!k.starts_with('/'));
                         proptest::prop_assert!(!k.split('/').any(|segment| segment == ".."));
-                        proptest::prop_assert!(!k.contains(path::GLOBAL_DIR_SUFFIX));
+                        proptest::prop_assert!(!path::contains_dir_marker(k));
                     }
                 }
             }
@@ -1506,7 +1903,16 @@ mod tests {
 
     #[test]
     fn parse_s3_path_rejects_internal_directory_marker() {
-        assert!(parse_s3_path("/bucket/__XLDIR__").is_err());
+        for marker_path in [
+            "/bucket/__XLDIR__",
+            "/bucket/__XLDIR__/",
+            "/bucket/prefix__XLDIR__/file",
+            "/bucket/dir/__XLDIR__/child",
+        ] {
+            assert!(parse_s3_path(marker_path).is_err(), "{marker_path}");
+        }
+        #[cfg(target_os = "windows")]
+        assert!(parse_s3_path("/bucket/__xldir__").is_err());
     }
 }
 

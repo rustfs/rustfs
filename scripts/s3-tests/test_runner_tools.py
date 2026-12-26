@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 SOURCE = Path(__file__).with_name("run.sh").read_text()
@@ -19,12 +22,50 @@ TOX_SETUP = SOURCE[
 PLUGIN_SETUP = SOURCE[SOURCE.index('XDIST_ARGS=""') : SOURCE.index("# Resolve config path (absolute path for tox)")]
 PATH_SETUP = SOURCE[SOURCE.index("# Ensure user-level Python scripts") : SOURCE.index("# Configuration")]
 INSTALLER = SOURCE[SOURCE.index("ensure_python_pip() {") : SOURCE.index('if ! command -v awscurl')]
+TLS_SETUP = SOURCE[SOURCE.index("# SSE-C requires HTTPS") : SOURCE.index("# Start RustFS based on deployment mode")]
 ALT_USER_PROVISIONING = SOURCE[
+    SOURCE.index("s3_awscurl() {") : SOURCE.index("# Test S3 API readiness")
+] + SOURCE[
     SOURCE.index("# Provision alt user (required by suite)") : SOURCE.index("# Step 8: Prepare s3-tests")
 ]
 
 
 class RunnerToolsTests(unittest.TestCase):
+    def test_tls_is_limited_to_local_processes(self) -> None:
+        for mode, host, secure in (
+            ("binary", "127.0.0.1", True),
+            ("build", "localhost", True),
+            ("existing", "127.0.0.1", False),
+            ("docker", "127.0.0.1", False),
+            ("binary", "192.0.2.1", False),
+        ):
+            with self.subTest(mode=mode, host=host), tempfile.TemporaryDirectory() as root:
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", TLS_SETUP + 'echo "$S3_ENDPOINT"'],
+                    env={
+                        **os.environ,
+                        "DEPLOY_MODE": mode,
+                        "TMPDIR": root,
+                        "S3_HOST": host,
+                        "S3_PORT": "9000",
+                        "S3_ENDPOINT": f"http://{host}:9000",
+                    },
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                scheme = "https" if secure else "http"
+                self.assertEqual(result.stdout.strip(), f"{scheme}://{host}:9000")
+                if not secure:
+                    self.assertEqual(list(Path(root).iterdir()), [])
+                    continue
+                cert, = Path(root).glob("*/rustfs_cert.pem")
+                subprocess.run(
+                    ["openssl", "verify", "-CAfile", str(cert), "-verify_ip", "127.0.0.1", str(cert)],
+                    check=True,
+                    capture_output=True,
+                )
+
     def test_reporter_write_failure_reaches_the_runner_as_infrastructure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -168,13 +209,33 @@ log_error() { printf '%s\n' "$*" >&2; }
                 self.assertEqual(dependencies.count("tox==4.60.0"), 1)
                 self.assertEqual(dependencies.count("pytest-timeout==2.4.0"), 1)
                 self.assertEqual(dependencies.count("pytest-xdist==3.8.0"), int(workers != "0"))
-                self.assertEqual(result.stdout, "" if workers == "0" else "-n 2 --dist=loadgroup")
+                expected = "" if workers == "0" else (
+                    "-n 2 --dist=loadgroup -o pythonpath=../scripts/s3-tests -p rustfs_s3_scheduler"
+                )
+                self.assertEqual(result.stdout, expected)
+
+    def test_only_form_posts_share_a_scope(self) -> None:
+        # Exercise the scheduler without installing tox dependencies in the host Python.
+        class DefaultScheduler:
+            def _split_scope(self, nodeid: str) -> str:
+                return "default:" + nodeid
+
+        module = SimpleNamespace(LoadGroupScheduling=DefaultScheduler)
+        with patch.dict("sys.modules", {"xdist.scheduler": module}):
+            plugin = runpy.run_path(str(Path(__file__).with_name("rustfs_s3_scheduler.py")))
+        scope = plugin["RustFSGroupScheduling"]()._split_scope
+        prefix = "s3tests/functional/test_s3.py::"
+        post = scope(prefix + "test_post_object_authenticated_request")
+        self.assertEqual(post, scope(prefix + "test_post_object_upload_size_below_minimum"))
+        for nodeid in (prefix + "test_put_object", prefix + "test_post_bucket", "other.py::test_post_object_a"):
+            self.assertEqual(scope(nodeid), "default:" + nodeid)
 
     def test_alt_user_provisioning_encodes_credentials_and_stops_on_errors(self) -> None:
         stubs = r'''
 log_info() { printf 'INFO %s\n' "$*"; }
 log_error() { printf 'ERROR %s\n' "$*" >&2; }
 awscurl() {
+    [[ "$REQUESTS_CA_BUNDLE" == "$S3_TLS_DIR/rustfs_cert.pem" ]] || return 1
     printf 'CALL %s\n' "$*" >> "$PROVISION_LOG"
     if [[ "$FAIL_STAGE" == "add-user" && "$*" == *"/rustfs/admin/v3/add-user"* ]]; then
         printf '<Error xmlns="urn:s3"><Message>private-response</Message></Error>'
@@ -196,6 +257,8 @@ awscurl() {
         base_env = {
             **os.environ,
             "S3_HOST": "127.0.0.1",
+            "S3_TLS_DIR": "/fixture",
+            "S3_ENDPOINT": "https://127.0.0.1:9000",
             "S3_PORT": "9000",
             "S3_REGION": "us-east-1",
             "S3_ACCESS_KEY": "rustfsadmin",
@@ -215,6 +278,8 @@ awscurl() {
             self.assertIn("Alt user provisioned successfully", ok.stdout)
             calls = call_log.read_text().splitlines()
             self.assertEqual(len(calls), 3)
+            for call in calls:
+                self.assertIn("https://127.0.0.1:9000/", call)
             self.assertIn('/rustfs/admin/v3/add-user?accessKey=alt%2Buser%26x', calls[0])
             payload, _ = json.JSONDecoder().raw_decode(calls[0].split(" -d ", 1)[1])
             self.assertEqual(payload, {"secretKey": base_env["S3_ALT_SECRET_KEY"], "status": "enabled"})

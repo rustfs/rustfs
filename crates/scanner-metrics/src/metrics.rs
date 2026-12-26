@@ -632,7 +632,7 @@ impl LockedLastMinuteLatency {
 
         let elem = AccElem {
             n: 1,
-            total: duration.as_secs(),
+            total: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
             size,
         };
 
@@ -6560,5 +6560,17 @@ mod tests {
         let rows = metrics.usage_candidate_counts();
         assert_eq!(rows.iter().map(|row| row.count).sum::<u64>(), 4000);
         assert_eq!(rows.iter().find(|row| row.kind == ScannerUsageCandidateKind::Completed && row.outcome == ScannerUsageCandidateOutcome::Merge).expect("merge bucket").count, 4000);
+    }
+
+    #[test]
+    fn test_locked_last_minute_latency_records_nanoseconds() {
+        let latency = LockedLastMinuteLatency::new();
+        latency.add_size(Duration::from_micros(250), 1024);
+
+        let total = latency.total();
+        assert_eq!(total.n, 1);
+        assert_eq!(total.size, 1024);
+        assert_eq!(total.total, 250_000);
+        assert_eq!(total.avg(), Duration::from_micros(250));
     }
 }

@@ -190,7 +190,7 @@ behavior.
 | config.rustfs.obs_environment | string | `"development"` |  |
 | config.rustfs.obs_log_directory | string | `"/logs"` | Log directory inside the RustFS container. Set to `""` to disable log PVCs and mounts. |
 | config.rustfs.region | string | `"us-east-1"` |  |
-| config.rustfs.replication.max_uploads_per_endpoint | string | `""` | Object versions each node uploads at once to one remote replication endpoint, set as `RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT`. Empty or `0` leaves uploads bounded only by the replication workers; set it for targets behind a slow link (see `docs/operations/replication-outbound-transport.md`). |
+| config.rustfs.replication.max_uploads_per_endpoint | string | `""` | Most object versions each node uploads at once to one remote replication endpoint, set as `RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT`. The number adapts to the link, up to this bound; empty keeps the built-in bound and `0` turns the limit off (see `docs/operations/replication-outbound-transport.md`). |
 | config.rustfs.target_store_dir | string | `""` | Absolute root for notify and audit target queues that keep the default `queue_dir`, set as `RUSTFS_TARGET_STORE_DIR`; queues move to `<root>/events` and `<root>/audit`. Empty keeps the image layout, where `/opt/rustfs/events` and `/opt/rustfs/audit` link into `/data/.rustfs`. |
 | config.rustfs.volumes | string | `""` | Explicit distributed volume topology. When empty, the chart generates the topology and normally injects `RUSTFS_LOCAL_ENDPOINT_HOST`; custom topologies must configure local endpoint identity explicitly when needed. |
 | config.rustfs.log_rotation.size | int | `"100"` | Default log rotation size mb for rustfs. |
@@ -360,6 +360,12 @@ uer. `ClusterIssuer` or `Issuer`. |
 | gatewayApi.secretName | string | Secret tls to via RustFS using HTTPS. |
 | gatewayApi.existingGateway.name | string | `""` |  The existing gateway name, instead of creating a new one. |
 | gatewayApi.existingGateway.namespace | string | `""` |  The namespace of the existing gateway, if not the local namespace. |
+| gatewayApi.labels | object | `{}` | Extra labels for every Gateway API resource the chart renders (Gateway, HTTPRoutes, TLSRoute). Merged over `commonLabels`. |
+| gatewayApi.annotations | object | `{}` | Extra annotations for every Gateway API resource the chart renders. |
+| gatewayApi.route.labels | object | `{}` | Labels for the console HTTPRoute; override `gatewayApi.labels`. |
+| gatewayApi.route.annotations | object | `{}` | Annotations for the console HTTPRoute; override `gatewayApi.annotations`. |
+| gatewayApi.endpointRoute.labels | object | `{}` | Labels for the S3 endpoint HTTPRoute; override `gatewayApi.labels`. |
+| gatewayApi.endpointRoute.annotations | object | `{}` | Annotations for the S3 endpoint HTTPRoute; override `gatewayApi.annotations`. |
 
 Scanner values map directly to scanner environment variables. For tuning
 workflow and `/v3/scanner/status` interpretation, see

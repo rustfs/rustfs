@@ -29,7 +29,7 @@
 //! the `redacted()` config, probe failures name only the error class, and no
 //! log line carries the config.
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_scope};
 use crate::admin::handlers::owned_admin_json_response;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
@@ -391,10 +391,15 @@ fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
     Ok(bucket)
 }
 
-/// Authorize with `action` and confirm the bucket exists (404 otherwise).
+/// Authorize with `action` scoped to `bucket` and confirm the bucket exists (404 otherwise).
 fn authorize_for_bucket<'a>(req: &'a AdminRequest, action: AdminAction, bucket: &'a str) -> BoxFuture<'a, S3Result<Credentials>> {
     Box::pin(async move {
-        let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        let cred = authorize_admin_envelope_with_scope(
+            req.envelope(),
+            vec![Action::AdminAction(action)],
+            AdminResourceScope::bucket(bucket),
+        )
+        .await?;
 
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"));
@@ -867,13 +872,13 @@ impl Operation for GetBucketOnDemandMigrationStatusHandler {
         let runtime = OnDemandMigrationSys::get().bucket_snapshot(&bucket);
 
         let backfill = match global_backfill_runner() {
-            Some(runner) => runner
+            Some(runner) if config.is_some() || runner.is_running_locally(&bucket) => runner
                 .status(&bucket)
                 .await
                 .map_err(|err| backfill_error(&bucket, err))?
                 .map(|checkpoint| BackfillSummary::from_checkpoint(&checkpoint))
                 .transpose()?,
-            None => None,
+            _ => None,
         };
 
         let mut status = bucket_status(
@@ -1435,6 +1440,10 @@ mod store_tests {
     const ROOT_SECRET_KEY: &str = "odmAdminRootSecret123";
     const READER_ACCESS_KEY: &str = "odmreader";
     const READER_SECRET_KEY: &str = "odmReaderSecret123";
+    const SCOPED_READER_ACCESS_KEY: &str = "odmscopedreader";
+    const SCOPED_READER_SECRET_KEY: &str = "odmScopedReaderSecret123";
+    const DENY_READER_ACCESS_KEY: &str = "odmdenyreader";
+    const DENY_READER_SECRET_KEY: &str = "odmDenyReaderSecret123";
     const BUCKET: &str = "photos";
     const SOURCE_BUCKET: &str = "legacy-photos";
 
@@ -1593,6 +1602,31 @@ mod store_tests {
         iam.policy_db_set(READER_ACCESS_KEY, UserType::Reg, false, "odm-reader")
             .await
             .expect("attach reader policy");
+
+        let scoped_doc = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["admin:GetBucketOnDemandMigration","admin:SetBucketOnDemandMigration"],"Resource":["arn:aws:s3:::{BUCKET}"]}}]}}"#
+        );
+        let deny_doc = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:GetBucketOnDemandMigration","admin:SetBucketOnDemandMigration"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:GetBucketOnDemandMigration","admin:SetBucketOnDemandMigration"],"Resource":["arn:aws:s3:::victim-bucket"]}]}"#;
+        for (user, secret, doc) in [
+            (SCOPED_READER_ACCESS_KEY, SCOPED_READER_SECRET_KEY, scoped_doc.as_str()),
+            (DENY_READER_ACCESS_KEY, DENY_READER_SECRET_KEY, deny_doc),
+        ] {
+            let policy = Policy::parse_config(doc.as_bytes()).expect("scoped reader policy parses");
+            iam.set_policy(user, policy).await.expect("store scoped reader policy");
+            iam.create_user(
+                user,
+                &AddOrUpdateUserReq {
+                    secret_key: secret.to_string(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create scoped reader");
+            iam.policy_db_set(user, UserType::Reg, false, user)
+                .await
+                .expect("attach scoped reader policy");
+        }
     }
 
     async fn build_env(temp: &std::path::Path) -> Arc<ECStore> {
@@ -1818,6 +1852,84 @@ mod store_tests {
                 assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
                 assert!(get_config().await.is_ok(), "denied writes must not change the config");
 
+                // A bucket-scoped Allow reaches the configured bucket but not a
+                // victim bucket; a broad Allow plus a Deny on the victim ARN also
+                // returns AccessDenied before reading bucket metadata.
+                let scoped_get = GetBucketOnDemandMigrationHandler {}
+                    .call(
+                        admin_request(
+                            Method::GET,
+                            config_uri(""),
+                            Vec::new(),
+                            SCOPED_READER_ACCESS_KEY,
+                            SCOPED_READER_SECRET_KEY,
+                        ),
+                        bucket_params(&router),
+                    )
+                    .await
+                    .expect("bucket-scoped reader may GET its bucket");
+                assert_eq!(scoped_get.into_parts().0, StatusCode::OK);
+                let victim_params = router.at("/victim-bucket").expect("victim route matches").params;
+                let err = GetBucketOnDemandMigrationHandler {}
+                    .call(
+                        admin_request(
+                            Method::GET,
+                            "/rustfs/admin/v3/on-demand-migration/victim-bucket".to_string(),
+                            Vec::new(),
+                            SCOPED_READER_ACCESS_KEY,
+                            SCOPED_READER_SECRET_KEY,
+                        ),
+                        victim_params,
+                    )
+                    .await
+                    .expect_err("bucket-scoped reader must not read a victim bucket");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+                let deny_get = GetBucketOnDemandMigrationHandler {}
+                    .call(
+                        admin_request(Method::GET, config_uri(""), Vec::new(), DENY_READER_ACCESS_KEY, DENY_READER_SECRET_KEY),
+                        bucket_params(&router),
+                    )
+                    .await
+                    .expect("broad allow still reaches the non-denied bucket");
+                assert_eq!(deny_get.into_parts().0, StatusCode::OK);
+                let victim_params = router.at("/victim-bucket").expect("victim route matches").params;
+                let err = GetBucketOnDemandMigrationHandler {}
+                    .call(
+                        admin_request(
+                            Method::GET,
+                            "/rustfs/admin/v3/on-demand-migration/victim-bucket".to_string(),
+                            Vec::new(),
+                            DENY_READER_ACCESS_KEY,
+                            DENY_READER_SECRET_KEY,
+                        ),
+                        victim_params,
+                    )
+                    .await
+                    .expect_err("Deny on the victim bucket ARN must override the broad Allow");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+                for (caller, secret) in [
+                    (SCOPED_READER_ACCESS_KEY, SCOPED_READER_SECRET_KEY),
+                    (DENY_READER_ACCESS_KEY, DENY_READER_SECRET_KEY),
+                ] {
+                    let victim_params = router.at("/victim-bucket").expect("victim route matches").params;
+                    let err = DeleteBucketOnDemandMigrationHandler {}
+                        .call(
+                            admin_request(
+                                Method::DELETE,
+                                "/rustfs/admin/v3/on-demand-migration/victim-bucket".to_string(),
+                                Vec::new(),
+                                caller,
+                                secret,
+                            ),
+                            victim_params,
+                        )
+                        .await
+                        .expect_err("scoped or denied SetBucketOnDemandMigration must not mutate victim-bucket");
+                    assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+                }
+
                 // DELETE clears, answers 204, and is idempotent.
                 let response = DeleteBucketOnDemandMigrationHandler {}
                     .call(root_request(Method::DELETE, config_uri(""), Vec::new()), bucket_params(&router))
@@ -1843,5 +1955,137 @@ mod store_tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn unconfigured_bucket_status_skips_stale_backfill_checkpoint() {
+        use futures::future::BoxFuture;
+        use rustfs_on_demand_migration::backfill::{
+            BackfillContext, BackfillContextFactory, BackfillRunner, LocalBackfillObject, install_global_backfill_runner,
+        };
+        use rustfs_on_demand_migration::{
+            BackfillLeaseGuard, BackfillStorage, FencedCheckpointAccess, OdmStorageError, RawCheckpointBytes, StoredConfigBytes,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        struct StaleCheckpointStorage {
+            reads: Arc<AtomicUsize>,
+            checkpoint_bytes: Vec<u8>,
+        }
+
+        impl BackfillStorage for StaleCheckpointStorage {
+            fn local_object<'a>(
+                &'a self,
+                _bucket: &'a str,
+                _key: &'a str,
+            ) -> BoxFuture<'a, Result<Option<LocalBackfillObject>, OdmStorageError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn config_bytes<'a>(&'a self, _bucket: &'a str) -> BoxFuture<'a, Result<Option<StoredConfigBytes>, OdmStorageError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn read_checkpoint_raw<'a>(
+                &'a self,
+                bucket: &'a str,
+            ) -> BoxFuture<'a, Result<Option<RawCheckpointBytes>, OdmStorageError>> {
+                let bucket = bucket.to_string();
+                let reads = Arc::clone(&self.reads);
+                let bytes = self.checkpoint_bytes.clone();
+                Box::pin(async move {
+                    if bucket == BUCKET {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        return Ok(Some((bytes, Some("stale-etag".to_string()))));
+                    }
+                    Ok(None)
+                })
+            }
+
+            fn acquire_lease_lock<'a>(
+                &'a self,
+                bucket: &'a str,
+                _timeout: Option<Duration>,
+            ) -> BoxFuture<'a, Result<BackfillLeaseGuard, BackfillError>> {
+                let bucket = bucket.to_string();
+                Box::pin(async move { Err(BackfillError::LeaseBusy(bucket)) })
+            }
+
+            fn bucket_incarnation_id_from_disk<'a>(
+                &'a self,
+                _bucket: &'a str,
+            ) -> BoxFuture<'a, Result<uuid::Uuid, OdmStorageError>> {
+                Box::pin(async { Ok(uuid::Uuid::new_v4()) })
+            }
+
+            fn acquire_bucket_incarnation_fence<'a>(
+                &'a self,
+                _bucket: &'a str,
+                _incarnation_id: uuid::Uuid,
+            ) -> BoxFuture<'a, Result<Box<dyn FencedCheckpointAccess>, OdmStorageError>> {
+                Box::pin(async { Err(OdmStorageError::other("unused in status test")) })
+            }
+
+            fn background_cancel_token(&self) -> Option<CancellationToken> {
+                None
+            }
+
+            fn local_node_name(&self) -> BoxFuture<'static, String> {
+                Box::pin(async { "node-test".to_string() })
+            }
+        }
+
+        struct EmptyContextFactory;
+
+        impl BackfillContextFactory for EmptyContextFactory {
+            fn context(&self, _bucket: &str) -> Option<Arc<dyn BackfillContext>> {
+                None
+            }
+
+            fn buckets(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("odm stale status test root");
+        let _store = build_env(temp.path()).await;
+
+        let now_rfc3339 = OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format rfc3339");
+        let stale_checkpoint_bytes = serde_json::to_vec(&serde_json::json!({
+            "format_version": 1,
+            "job_id": uuid::Uuid::new_v4(),
+            "state": "completed",
+            "config_updated_at": now_rfc3339,
+            "started_at": now_rfc3339,
+            "updated_at": now_rfc3339,
+        }))
+        .expect("serialize stale checkpoint");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let storage = Arc::new(StaleCheckpointStorage {
+            reads: Arc::clone(&reads),
+            checkpoint_bytes: stale_checkpoint_bytes,
+        });
+        let runner = BackfillRunner::new(storage, "node-test", Arc::new(EmptyContextFactory));
+        assert!(
+            install_global_backfill_runner(runner),
+            "test expects fresh process without preinstalled global backfill runner"
+        );
+
+        let body = status().await;
+        assert_eq!(body["configured"], Value::Bool(false));
+        assert_eq!(
+            body["backfill"],
+            Value::Null,
+            "unconfigured bucket status must not expose a stale checkpoint from a prior incarnation"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "unconfigured bucket status must skip reading backfill checkpoints from disk"
+        );
     }
 }

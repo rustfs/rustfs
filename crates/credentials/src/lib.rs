@@ -14,7 +14,9 @@
 
 mod constants;
 mod credentials;
+mod rpc_secret_file;
 mod serde_datetime;
 
 pub use constants::*;
 pub use credentials::*;
+pub use rpc_secret_file::{RpcSecretFileError, RpcSecretFileErrorKind, RpcSecretFileLoadError};

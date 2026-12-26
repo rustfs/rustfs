@@ -179,9 +179,10 @@ impl WritePlan {
         let delegate_inner_etag = self.compression.is_none() && reader.is_etag_reader();
         let encrypted = self.encryption.is_some();
         let s3_content_etag = self.encryption.is_some_and(|enc| enc.s3_content_etag);
-        if s3_content_etag {
-            // The incoming hash may be disabled or use a bucket-specific algorithm.
-            // Hash the original stream so every SSE-S3 write has the same MD5 contract.
+        // The incoming hash may be disabled or use a bucket-specific algorithm.
+        // Hash the original stream so every SSE-S3 write has the same MD5 contract,
+        // unless the incoming reader already yields the plaintext MD5.
+        if s3_content_etag && !reader.is_content_md5_reader() {
             reader = HashReader::from_reader(
                 rustfs_rio::EtagReader::new(reader, None),
                 HashReader::SIZE_PRESERVE_LAYER,
@@ -283,6 +284,74 @@ mod tests {
                 assert!(!reader.encrypted_etag, "a plaintext MD5 cannot attest an opaque ETag");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sse_s3_content_etag_stays_md5_when_the_bucket_etag_is_xxh3() {
+        let data: &[u8] = b"xxh3 bucket, md5 object";
+        let size = i64::try_from(data.len()).expect("test data size");
+        let md5 = plaintext_md5(data).await;
+        for compress in [false, true] {
+            let source = HashReader::from_stream_with_etag(
+                Cursor::new(data),
+                size,
+                size,
+                None,
+                None,
+                false,
+                rustfs_rio::EtagAlgorithm::Xxh3,
+            )
+            .expect("xxh3 reader");
+            let mut plan =
+                WritePlan::new().with_encryption(WriteEncryption::singlepart([1; 32], [2; 12]).for_sse_type(SSEType::SseS3));
+            if compress {
+                plan = plan.with_compression(CompressionAlgorithm::default());
+            }
+            let mut reader = plan.apply(source, size).expect("apply write plan");
+            reader.read_to_end(&mut Vec::new()).await.expect("drain stored object");
+            assert_eq!(reader.try_resolve_etag().as_ref(), Some(&md5), "compression = {compress}");
+            assert!(!reader.encrypted_etag, "a plaintext MD5 cannot attest an opaque ETag");
+        }
+    }
+
+    /// The MD5 of `data`, as the ETag a plaintext reader of these bytes yields.
+    async fn plaintext_md5(data: &'static [u8]) -> String {
+        let size = i64::try_from(data.len()).expect("test data size");
+        let mut control = HashReader::from_stream(Cursor::new(data), size, size, None, None, false).expect("control reader");
+        control.read_to_end(&mut Vec::new()).await.expect("read control");
+        control.try_resolve_etag().expect("control MD5")
+    }
+
+    #[tokio::test]
+    async fn sse_s3_content_etag_keeps_the_client_content_md5_check() {
+        let data: &[u8] = b"client supplied md5";
+        let size = i64::try_from(data.len()).expect("test data size");
+        let md5 = plaintext_md5(data).await;
+        let plan = WritePlan::new().with_encryption(WriteEncryption::singlepart([1; 32], [2; 12]).for_sse_type(SSEType::SseS3));
+
+        let matching =
+            HashReader::from_stream(Cursor::new(data), size, size, Some(md5.clone()), None, false).expect("reader with MD5");
+        let mut reader = plan.clone().apply(matching, size).expect("apply write plan");
+        reader
+            .read_to_end(&mut Vec::new())
+            .await
+            .expect("matching Content-MD5 is accepted");
+        assert_eq!(reader.try_resolve_etag().as_ref(), Some(&md5));
+
+        let wrong = HashReader::from_stream(
+            Cursor::new(data),
+            size,
+            size,
+            Some("00000000000000000000000000000000".to_owned()),
+            None,
+            false,
+        )
+        .expect("reader with wrong MD5");
+        let mut reader = plan.apply(wrong, size).expect("apply write plan");
+        assert!(
+            reader.read_to_end(&mut Vec::new()).await.is_err(),
+            "a mismatching Content-MD5 must fail the write"
+        );
     }
 
     #[tokio::test]
@@ -475,5 +544,105 @@ mod tests {
             .expect("decrypt and decompress transformed stream");
 
         assert_eq!(actual, plaintext);
+    }
+
+    #[tokio::test]
+    async fn ghsa_pmvm_write_plan_multipart_direct_and_object_key_never_reuse_nonce() {
+        let first: Vec<u8> = (0..70_000).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        let second: Vec<u8> = (0..70_000).map(|i| ((i * 29 + 11) % 241) as u8).collect();
+        let part_two: Vec<u8> = (0..20_000).map(|i| ((i * 13 + 7) % 239) as u8).collect();
+        let key_bytes = [0x42u8; 32];
+        let base_nonce = [0x99u8; 12];
+
+        async fn encrypt_via_plan(data: &[u8], encryption: WriteEncryption) -> Vec<u8> {
+            let size = i64::try_from(data.len()).expect("part size fits i64");
+            let source =
+                HashReader::from_stream(Cursor::new(data.to_vec()), size, size, None, None, false).expect("part hash reader");
+            let mut reader = WritePlan::new()
+                .with_encryption(encryption)
+                .apply(source, size)
+                .expect("apply multipart write plan");
+            let mut ciphertext = Vec::new();
+            reader.read_to_end(&mut ciphertext).await.expect("encrypt part");
+            ciphertext
+        }
+
+        temp_env::async_with_vars([(rustfs_config::ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE, None::<&str>)], async {
+            #[cfg(not(feature = "m-compatible"))]
+            for object_key_mode in [false, true] {
+                let enc_part1 = || {
+                    if object_key_mode {
+                        WriteEncryption::multipart_object_key(key_bytes, 1)
+                    } else {
+                        WriteEncryption::multipart(key_bytes, base_nonce, 1)
+                    }
+                };
+                let enc_part2 = if object_key_mode {
+                    WriteEncryption::multipart_object_key(key_bytes, 2)
+                } else {
+                    WriteEncryption::multipart(key_bytes, base_nonce, 2)
+                };
+
+                let ct_first = encrypt_via_plan(&first, enc_part1()).await;
+                let ct_second = encrypt_via_plan(&second, enc_part1()).await;
+                let ct_part_two = encrypt_via_plan(&part_two, enc_part2).await;
+
+                // Both direct-key and object-key multipart writes must open with an
+                // authenticated 37-byte 0x03 segment-nonce frame carrying a fresh 12-byte nonce.
+                assert_eq!(ct_first[0], 0x03, "object_key_mode={object_key_mode}");
+                assert_eq!(ct_second[0], 0x03, "object_key_mode={object_key_mode}");
+                assert_ne!(
+                    &ct_first[9..21],
+                    &ct_second[9..21],
+                    "re-uploading part 1 must draw a distinct 12-byte segment nonce (object_key_mode={object_key_mode})"
+                );
+
+                let mut combined = ct_second;
+                combined.extend_from_slice(&ct_part_two);
+                let mut decrypt = if object_key_mode {
+                    decrypt_multipart_reader_with_object_key(Cursor::new(combined), key_bytes, vec![1, 2], 0)
+                } else {
+                    decrypt_multipart_reader(
+                        Cursor::new(combined),
+                        key_bytes,
+                        base_nonce,
+                        vec![1, 2],
+                        ReadEncryptionBackend::Legacy,
+                        0,
+                    )
+                };
+                let mut decoded = Vec::new();
+                decrypt
+                    .read_to_end(&mut decoded)
+                    .await
+                    .expect("multi-frame multipart object decrypts");
+                let mut expected = second.clone();
+                expected.extend_from_slice(&part_two);
+                assert_eq!(decoded, expected, "object_key_mode={object_key_mode}");
+            }
+
+            #[cfg(feature = "m-compatible")]
+            {
+                let ct_first = encrypt_via_plan(&first, WriteEncryption::multipart_object_key(key_bytes, 1)).await;
+                let ct_second = encrypt_via_plan(&second, WriteEncryption::multipart_object_key(key_bytes, 1)).await;
+                let ct_part_two = encrypt_via_plan(&part_two, WriteEncryption::multipart_object_key(key_bytes, 2)).await;
+
+                // DARE 2.0 header bytes [4..16] carry the per-upload random 12-byte stream nonce.
+                assert_ne!(&ct_first[4..16], &ct_second[4..16]);
+
+                let mut combined = ct_second;
+                combined.extend_from_slice(&ct_part_two);
+                let mut decrypt = decrypt_multipart_reader_with_object_key(Cursor::new(combined), key_bytes, vec![1, 2], 0);
+                let mut decoded = Vec::new();
+                decrypt
+                    .read_to_end(&mut decoded)
+                    .await
+                    .expect("multi-package object-key multipart object decrypts");
+                let mut expected = second.clone();
+                expected.extend_from_slice(&part_two);
+                assert_eq!(decoded, expected);
+            }
+        })
+        .await;
     }
 }

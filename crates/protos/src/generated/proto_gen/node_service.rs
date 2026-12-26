@@ -2185,12 +2185,41 @@ pub struct TierMutationControlResponse {
     pub owner_lock_proof: ::prost::bytes::Bytes,
 }
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetLiveEventsRequest {
     #[prost(uint64, tag = "1")]
     pub after_sequence: u64,
     #[prost(uint32, tag = "2")]
     pub limit: u32,
+    /// Caller capability: true only for listeners that can consume a reset replay
+    /// (a response whose next_sequence moves back to the start of a new history
+    /// with gap = true). Pre-change listeners omit this field and keep monotonic
+    /// max cursors, so responders must not reset their cursor for them.
+    #[prost(bool, tag = "3")]
+    pub supports_reset_replay: bool,
+    /// Per-process incarnation last reported by the responder for this caller's
+    /// cursor. A non-empty mismatch restarts from the current history even when
+    /// after_sequence does not exceed the new head. Empty means unknown.
+    #[prost(string, tag = "4")]
+    pub incarnation_id: ::prost::alloc::string::String,
+    /// Return only the current head (next_sequence) and incarnation_id with an
+    /// empty event payload so a fresh stream can start at its subscription point
+    /// instead of replaying retained pre-subscription history.
+    #[prost(bool, tag = "5")]
+    pub head_only: bool,
+    /// Optional listener filter. Responders skip retained events that do not
+    /// match before counting them toward limit; empty fields and zero masks match
+    /// everything so older callers and responders remain compatible.
+    #[prost(string, tag = "6")]
+    pub filter_bucket: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub filter_prefix: ::prost::alloc::string::String,
+    #[prost(string, tag = "8")]
+    pub filter_suffix: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "9")]
+    pub event_mask_lo: u64,
+    #[prost(uint64, tag = "10")]
+    pub event_mask_hi: u64,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -2205,6 +2234,17 @@ pub struct GetLiveEventsResponse {
     pub truncated: bool,
     #[prost(string, optional, tag = "5")]
     pub error_info: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, tag = "6")]
+    pub gap: bool,
+    /// Per-process incarnation of the responder's live-event history. Empty from
+    /// responders that predate this field.
+    #[prost(string, tag = "7")]
+    pub incarnation_id: ::prost::alloc::string::String,
+    /// Responder capability: true when the responder implements reset replay,
+    /// incarnation tracking, and head_only. Callers must ignore reset/gap cursor
+    /// semantics for responders that leave this false.
+    #[prost(bool, tag = "8")]
+    pub supports_reset_replay: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

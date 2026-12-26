@@ -2704,6 +2704,28 @@ async fn durable_iam_state_reconcile_grants_object_lock_configuration_read_to_a_
 }
 
 #[test]
+fn peer_idp_settings_requires_owner_replicator_or_server_info_access() {
+    assert!(
+        peer_idp_settings_caller_allowed(false, SITE_REPLICATOR_SERVICE_ACCOUNT),
+        "the site replicator service account must remain able to read peer IDP settings"
+    );
+    assert!(peer_idp_settings_caller_allowed(true, "owner-or-admin"));
+    assert!(
+        !peer_idp_settings_caller_allowed(false, "delegated-site-replication-add"),
+        "a delegated SiteReplicationAdd principal must not read IDP settings without an IDP/admin read grant"
+    );
+
+    let src = include_str!("site_replication.rs");
+    let handler_block = src
+        .split("impl Operation for SRPeerGetIDPSettingsHandler")
+        .nth(1)
+        .and_then(|rest| rest.split("pub struct SiteReplicationEditHandler").next())
+        .expect("SRPeerGetIDPSettingsHandler block should exist");
+    assert!(handler_block.contains("authorize_peer_idp_settings_request(&req, &cred).await?;"));
+    assert!(src.contains("validate_site_replication_admin_request(req, AdminAction::ServerInfoAdminAction).await?;"));
+}
+
+#[test]
 fn test_sr_peer_edit_handler_uses_site_replication_operation_action() {
     let src = include_str!("site_replication.rs");
     let handler_block = src
@@ -2989,6 +3011,7 @@ fn test_peer_handlers_reject_non_replicator_site_replication_operation_holder() 
             .expect("seed IAM format");
 
         let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+        let iam_probe = Arc::clone(&iam);
         let operator_key = "sr-operator";
         let operator_secret = "sr-operator-secret";
         iam.create_user(
@@ -3013,6 +3036,30 @@ fn test_peer_handlers_reject_non_replicator_site_replication_operation_holder() 
         iam.policy_db_set(operator_key, UserType::Reg, false, "sr-op-only")
             .await
             .expect("attach policy");
+        let add_only_key = "sr-add-only";
+        let add_only_secret = "sr-add-only-secret";
+        iam.create_user(
+            add_only_key,
+            &AddOrUpdateUserReq {
+                secret_key: add_only_secret.to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create add-only user");
+        iam.set_policy(
+            "sr-add-only-policy",
+            Policy::parse_config(
+                br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:SiteReplicationAdd"]}]}"#,
+            )
+            .expect("parse policy"),
+        )
+        .await
+        .expect("store add-only policy");
+        iam.policy_db_set(add_only_key, UserType::Reg, false, "sr-add-only-policy")
+            .await
+            .expect("attach add-only policy");
 
         let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
         assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
@@ -3139,6 +3186,518 @@ fn test_peer_handlers_reject_non_replicator_site_replication_operation_holder() 
             .await
             .expect("peer/edit-capabilities must remain accessible for add preflight");
         assert_eq!(caps_resp.into_parts().0, StatusCode::OK);
+
+        // GHSA-99r2-jqqj-84wg: a delegated SiteReplicationAdd-only caller cannot
+        // bootstrap peer credentials on either peer/join or /join, including a
+        // forged root-parent join or initial-sync pass.
+        let peer_join_body = r#"{"svcAcctAccessKey":"site-replicator-0","svcAcctSecretKey":"attacker-owned-secret-12345678901234567890","svcAcctParent":"sr-test-root","peers":{},"updatedAt":"2099-01-01T00:00:00Z"}"#;
+        for join_uri in [
+            "/rustfs/admin/v3/site-replication/peer/join",
+            "/rustfs/admin/v3/site-replication/join",
+            "/rustfs/admin/v3/site-replication/peer/join?initial-sync=true",
+        ] {
+            let err = SRPeerJoinHandler {}
+                .call(
+                    TestRequest::new(Method::PUT, join_uri)
+                        .credentials(add_only_key, add_only_secret, None)
+                        .body(peer_join_body.to_owned())
+                        .build(),
+                    Params::new(),
+                )
+                .await
+                .expect_err("join route must reject a SiteReplicationAdd-only caller");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "unexpected error on {join_uri}");
+        }
+        assert!(
+            iam_probe.get_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT).await.is_err(),
+            "rejected peer/join must not create or update the replicator account"
+        );
+
+        if let Some(previous) = previous {
+            publish_test_app_context(previous);
+        }
+    });
+}
+
+#[test]
+fn ghsa_99r2_peer_join_rejects_foreign_parent_and_non_replicator_accounts() {
+    let enabled = SiteReplicationState {
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        peers: BTreeMap::from([
+            (
+                "local".to_string(),
+                PeerInfo {
+                    deployment_id: "local".to_string(),
+                    ..peer("local", "http://local:9000")
+                },
+            ),
+            (
+                "remote".to_string(),
+                PeerInfo {
+                    deployment_id: "remote".to_string(),
+                    ..peer("remote", "http://remote:9000")
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    let root = PeerJoinCaller {
+        access_key: "root-key".to_string(),
+        owner_parent: Some("root-key".to_string()),
+        is_service_account: false,
+    };
+    let delegated = PeerJoinCaller {
+        access_key: "delegated-key".to_string(),
+        owner_parent: None,
+        is_service_account: false,
+    };
+    let replicator_sa = PeerJoinCaller {
+        access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        owner_parent: None,
+        is_service_account: true,
+    };
+    let regular_user_named_replicator = PeerJoinCaller {
+        access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        owner_parent: None,
+        is_service_account: false,
+    };
+
+    // Bounded root-derived credentials must never be treated as an unrestricted owner.
+    let bounded_root_cred = rustfs_credentials::Credentials {
+        access_key: "bounded-root-sa".to_string(),
+        parent_user: "root-key".to_string(),
+        claims: Some(HashMap::from([(
+            rustfs_iam::sys::SESSION_POLICY_NAME_EXTRACTED.to_string(),
+            serde_json::json!(r#"{"Version":"2012-10-17","Statement":[]}"#),
+        )])),
+        ..Default::default()
+    };
+    let bounded_caller = PeerJoinCaller::from_authenticated(&bounded_root_cred, true);
+    assert!(!bounded_caller.is_owner(), "policy-bounded root credentials are not unrestricted owners");
+
+    // Unrestricted root-derived credentials resolve to their verified durable root parent.
+    let root_sts_cred = rustfs_credentials::Credentials {
+        access_key: "STSROOTTEMPKEY".to_string(),
+        parent_user: "root-key".to_string(),
+        ..Default::default()
+    };
+    let root_sts_caller = PeerJoinCaller::from_authenticated(&root_sts_cred, true);
+    assert_eq!(root_sts_caller.owner_parent.as_deref(), Some("root-key"));
+
+    assert_eq!(
+        authorize_peer_join_caller(&delegated, &enabled)
+            .expect_err("a delegated principal is not a peer identity")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+    assert_eq!(
+        authorize_peer_join_caller(&regular_user_named_replicator, &enabled)
+            .expect_err("a regular IAM user named site-replicator-0 is not the replicator service account")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+    assert_eq!(
+        authorize_peer_join_caller(&replicator_sa, &SiteReplicationState::default())
+            .expect_err("replicator account cannot bootstrap an unconfigured site")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+    assert!(
+        authorize_peer_join_caller(&replicator_sa, &enabled).is_ok(),
+        "the configured replicator service account may rotate its own credential"
+    );
+    assert!(
+        authorize_peer_join_caller(&root, &SiteReplicationState::default()).is_ok(),
+        "the owner may bootstrap site replication"
+    );
+
+    let mut join = SRPeerJoinReq {
+        svc_acct_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        svc_acct_secret_key: "chosen-secret-123456789012345678901234567890".to_string(),
+        svc_acct_parent: "root-key".to_string(),
+        ..Default::default()
+    };
+    validate_peer_join_service_account(&join, &root, None).expect("owner bootstrap with its own parent");
+    validate_peer_join_service_account(&join, &root_sts_caller, None)
+        .expect("unrestricted root session naming verified root parent");
+
+    join.svc_acct_parent = String::new();
+    assert_eq!(
+        validate_peer_join_service_account(&join, &root, None)
+            .expect_err("owner bootstrap requires service-account parent")
+            .code(),
+        &S3ErrorCode::InvalidRequest
+    );
+
+    join.svc_acct_parent = "another-admin".to_string();
+    assert_eq!(
+        validate_peer_join_service_account(&join, &root, None)
+            .expect_err("root singleton cannot forge a foreign service-account parent")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+    join.svc_acct_parent = "root-key".to_string();
+    assert_eq!(
+        validate_peer_join_service_account(&join, &root, Some("another-admin"))
+            .expect_err("join must not reset an existing account owned by another parent")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+    assert_eq!(
+        validate_peer_join_service_account(&join, &replicator_sa, None)
+            .expect_err("replicator peer cannot create a new service account without owner")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+    validate_peer_join_service_account(&join, &replicator_sa, Some("root-key"))
+        .expect("replicator peer may rotate an already-existing replicator service account");
+
+    join.svc_acct_access_key = "attacker-sa".to_string();
+    assert_eq!(
+        validate_peer_join_service_account(&join, &root, None)
+            .expect_err("join may only provision the fixed site replicator account")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+    join.svc_acct_secret_key.clear();
+    assert_eq!(
+        validate_peer_join_service_account(&join, &root, None)
+            .expect_err("empty secret must not smuggle a non-replicator access key into state")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+
+    join.svc_acct_access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
+    assert_eq!(
+        validate_peer_join_service_account(&join, &root, None)
+            .expect_err("half-populated credentials with empty secret must be rejected")
+            .code(),
+        &S3ErrorCode::InvalidRequest
+    );
+
+    join.svc_acct_access_key.clear();
+    join.svc_acct_parent = "another-admin".to_string();
+    assert_eq!(
+        validate_peer_join_service_account(&join, &root, None)
+            .expect_err("credential-less join must not forge a foreign service-account parent")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+}
+
+#[test]
+#[serial]
+fn ghsa_99r2_peer_join_handler_enforces_owner_bootstrap_and_replicator_rotation() {
+    crate::app::gating_test_env::run_large_stack_test("sr-ghsa-99r2-handler", || async {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+        use rustfs_iam::store::{Store as _, UserType};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use rustfs_policy::policy::Policy;
+        use std::sync::Arc;
+
+        struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        struct TestKms;
+        impl KmsInterface for TestKms {
+            fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                Arc::new(rustfs_kms::KmsServiceManager::new())
+            }
+        }
+
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("sr-test-root".to_owned()),
+            Some("sr-test-root-secret-1234567890".to_owned()),
+        );
+        let global_root = rustfs_credentials::get_global_action_cred().expect("global root credentials");
+        let root_key = global_root.access_key.as_str();
+        let root_secret = global_root.secret_key.as_str();
+
+        let previous = crate::runtime_sources::current_app_context();
+        let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+        let iam_probe = Arc::clone(&iam);
+
+        let add_only_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:SiteReplicationAdd"]}]}"#,
+        )
+        .expect("parse add-only policy");
+        iam.set_policy("sr-add-only-policy", add_only_policy.clone())
+            .await
+            .expect("store add-only policy");
+
+        let add_only_key = "sr-add-only";
+        let add_only_secret = "sr-add-only-secret-1234567890";
+        iam.create_user(
+            add_only_key,
+            &AddOrUpdateUserReq {
+                secret_key: add_only_secret.to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create add-only user");
+        iam.policy_db_set(add_only_key, UserType::Reg, false, "sr-add-only-policy")
+            .await
+            .expect("attach add-only policy");
+
+        // Bounded service account parented to root holding ONLY admin:SiteReplicationAdd.
+        let bounded_root_sa_key = "bounded-root-sa";
+        let bounded_root_sa_secret = "bounded-root-sa-secret-1234567890";
+        iam.new_service_account(
+            root_key,
+            None,
+            NewServiceAccountOpts {
+                session_policy: Some(add_only_policy),
+                access_key: bounded_root_sa_key.to_owned(),
+                secret_key: bounded_root_sa_secret.to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create bounded root service account");
+
+        // Existing service account that an attacker must never be able to overwrite.
+        let victim_sa_key = "victim-existing-sa";
+        let victim_sa_secret = "victim-original-secret-1234567890";
+        iam.new_service_account(
+            add_only_key,
+            None,
+            NewServiceAccountOpts {
+                session_policy: None,
+                access_key: victim_sa_key.to_owned(),
+                secret_key: victim_sa_secret.to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create victim service account");
+
+        let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+        assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: root_key.to_owned(),
+            secret_key: root_secret.to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        publish_test_app_context(context);
+
+        let peers_json = serde_json::json!({
+            "local-dep": {
+                "name": "local",
+                "endpoint": "https://local.example:9000",
+                "deploymentID": "local-dep"
+            },
+            "remote-dep": {
+                "name": "remote",
+                "endpoint": "https://remote.example:9000",
+                "deploymentID": "remote-dep"
+            }
+        });
+
+        // 1. Advisory PoC: delegated user & bounded root-parented SA cannot mint an
+        // inherited root-parented service account on either /peer/join or /join.
+        let escalate_body = serde_json::json!({
+            "svcAcctAccessKey": "attacker-owned-key",
+            "svcAcctSecretKey": "attacker-owned-secret-value-1234567890",
+            "svcAcctParent": root_key,
+            "peers": peers_json,
+            "updatedAt": "2099-01-01T00:00:00Z"
+        })
+        .to_string();
+        for (caller_ak, caller_sk) in [(add_only_key, add_only_secret), (bounded_root_sa_key, bounded_root_sa_secret)] {
+            for uri in [
+                "/rustfs/admin/v3/site-replication/peer/join",
+                "/rustfs/admin/v3/site-replication/join",
+            ] {
+                let err = SRPeerJoinHandler {}
+                    .call(
+                        TestRequest::new(Method::PUT, uri)
+                            .credentials(caller_ak, caller_sk, None)
+                            .body(escalate_body.clone())
+                            .build(),
+                        Params::new(),
+                    )
+                    .await
+                    .expect_err("non-owner caller must be denied on join");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            }
+        }
+        assert!(
+            iam_probe.get_service_account("attacker-owned-key").await.is_err(),
+            "escalated root service account must never be created"
+        );
+
+        // 2. Even the owner cannot mint a non-replicator service account, overwrite an
+        // arbitrary existing service account, or forge a foreign parent through peer/join.
+        for bad_owner_body in [
+            serde_json::json!({
+                "svcAcctAccessKey": "attacker-owned-key",
+                "svcAcctSecretKey": "attacker-owned-secret-value-1234567890",
+                "svcAcctParent": root_key,
+                "peers": peers_json,
+                "updatedAt": "2026-06-01T00:00:00Z",
+                "deferInitialSync": true
+            }),
+            serde_json::json!({
+                "svcAcctAccessKey": victim_sa_key,
+                "svcAcctSecretKey": "overwritten-victim-secret-1234567890",
+                "svcAcctParent": root_key,
+                "peers": peers_json,
+                "updatedAt": "2026-06-01T00:00:00Z",
+                "deferInitialSync": true
+            }),
+            serde_json::json!({
+                "svcAcctAccessKey": SITE_REPLICATOR_SERVICE_ACCOUNT,
+                "svcAcctSecretKey": "initial-replicator-secret-1234567890",
+                "svcAcctParent": add_only_key,
+                "peers": peers_json,
+                "updatedAt": "2026-06-01T00:00:00Z",
+                "deferInitialSync": true
+            }),
+        ] {
+            let err = SRPeerJoinHandler {}
+                .call(
+                    TestRequest::new(Method::PUT, "/rustfs/admin/v3/site-replication/peer/join")
+                        .credentials(root_key, root_secret, None)
+                        .body(bad_owner_body.to_string())
+                        .build(),
+                    Params::new(),
+                )
+                .await
+                .expect_err("owner join must reject non-replicator key or foreign parent");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        }
+        let (victim_loaded, _) = iam_probe.check_key(victim_sa_key).await.expect("check victim key");
+        assert_eq!(
+            victim_loaded.expect("victim exists").credentials.secret_key,
+            victim_sa_secret,
+            "victim service account secret must remain untouched"
+        );
+
+        // 3. Legitimate owner bootstrap join succeeds, provisions ONLY site-replicator-0
+        // with its embedded replication policy (never inherited owner!), and records root parent.
+        let initial_replicator_secret = "initial-replicator-secret-1234567890123456";
+        let bootstrap_timestamp = "2026-06-01T00:00:00Z";
+        let bootstrap_body = serde_json::json!({
+            "svcAcctAccessKey": SITE_REPLICATOR_SERVICE_ACCOUNT,
+            "svcAcctSecretKey": initial_replicator_secret,
+            "svcAcctParent": root_key,
+            "peers": peers_json,
+            "updatedAt": bootstrap_timestamp,
+            "deferSyncStateEnable": true,
+            "deferInitialSync": true
+        })
+        .to_string();
+        let resp = SRPeerJoinHandler {}
+            .call(
+                TestRequest::new(Method::PUT, "/rustfs/admin/v3/site-replication/peer/join")
+                    .credentials(root_key, root_secret, None)
+                    .body(bootstrap_body)
+                    .build(),
+                Params::new(),
+            )
+            .await
+            .expect("legitimate owner bootstrap join must succeed");
+        assert_eq!(resp.into_parts().0, StatusCode::OK);
+
+        let (replicator_creds, replicator_policy) = iam_probe
+            .get_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT)
+            .await
+            .expect("site-replicator-0 created");
+        assert_eq!(replicator_creds.parent_user, root_key);
+        assert!(
+            replicator_policy.is_some(),
+            "site-replicator-0 must always carry its embedded policy, never inherited owner access"
+        );
+        let (_, replicator_is_owner) = crate::auth::check_key_valid("", SITE_REPLICATOR_SERVICE_ACCOUNT)
+            .await
+            .expect("authenticate site-replicator-0");
+        assert!(!replicator_is_owner, "site-replicator-0 must never be evaluated as root owner");
+
+        // 4. After bootstrap, a far-future updatedAt from a delegated SiteReplicationAdd
+        // caller cannot hijack site-replicator-0 or trigger initial-sync.
+        let takeover_body = serde_json::json!({
+            "svcAcctAccessKey": SITE_REPLICATOR_SERVICE_ACCOUNT,
+            "svcAcctSecretKey": "hijacked-replicator-secret-12345678901234",
+            "svcAcctParent": root_key,
+            "peers": peers_json,
+            "updatedAt": "2099-01-01T00:00:00Z",
+            "deferInitialSync": true
+        })
+        .to_string();
+        let err = SRPeerJoinHandler {}
+            .call(
+                TestRequest::new(Method::PUT, "/rustfs/admin/v3/site-replication/peer/join")
+                    .credentials(add_only_key, add_only_secret, None)
+                    .body(takeover_body)
+                    .build(),
+                Params::new(),
+            )
+            .await
+            .expect_err("post-bootstrap takeover by SiteReplicationAdd caller must be denied");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(
+            iam_probe
+                .get_site_replicator_service_account_secret(SITE_REPLICATOR_SERVICE_ACCOUNT)
+                .await
+                .expect("read replicator secret"),
+            initial_replicator_secret
+        );
+
+        // 5. Legitimate steady-state rotation signed by site-replicator-0 succeeds and
+        // preserves this site's persisted service_account_parent even when the initiating
+        // remote site carries its own local parent name.
+        let rotated_replicator_secret = "rotated-replicator-secret-1234567890123456";
+        let rotation_body = serde_json::json!({
+            "svcAcctAccessKey": SITE_REPLICATOR_SERVICE_ACCOUNT,
+            "svcAcctSecretKey": rotated_replicator_secret,
+            "svcAcctParent": "remote-site-operator",
+            "peers": peers_json,
+            "updatedAt": "2026-06-01T00:05:00Z",
+            "deferInitialSync": true
+        })
+        .to_string();
+        let rotate_resp = SRPeerJoinHandler {}
+            .call(
+                TestRequest::new(Method::PUT, "/rustfs/admin/v3/site-replication/peer/join")
+                    .credentials(SITE_REPLICATOR_SERVICE_ACCOUNT, initial_replicator_secret, None)
+                    .body(rotation_body)
+                    .build(),
+                Params::new(),
+            )
+            .await
+            .expect("configured site-replicator-0 must be allowed to rotate its secret");
+        assert_eq!(rotate_resp.into_parts().0, StatusCode::OK);
+        assert_eq!(
+            iam_probe
+                .get_site_replicator_service_account_secret(SITE_REPLICATOR_SERVICE_ACCOUNT)
+                .await
+                .expect("read rotated replicator secret"),
+            rotated_replicator_secret
+        );
+        let committed_state = load_site_replication_state().await.expect("load state after rotation");
+        assert_eq!(
+            committed_state.service_account_parent, root_key,
+            "steady-state rotation from a remote peer must preserve this site's local service-account parent"
+        );
+        assert_eq!(committed_state.service_account_access_key, SITE_REPLICATOR_SERVICE_ACCOUNT);
 
         if let Some(previous) = previous {
             publish_test_app_context(previous);
@@ -3361,6 +3920,21 @@ fn test_purge_deleted_bucket_result_tolerates_only_missing_bucket() {
     assert_ne!(*err.code(), S3ErrorCode::NoSuchBucket);
 }
 
+#[tokio::test]
+async fn test_finalize_site_replication_bucket_delete_records_maintenance_change() {
+    let req = crate::admin::operation::test_support::TestRequest::new(
+        Method::PUT,
+        "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=sr-deleted&operation=delete-bucket",
+    )
+    .build();
+    let generation_before = rustfs_scanner::scanner_maintenance_generation();
+    finalize_site_replication_bucket_delete("sr-deleted", req.envelope()).await;
+    assert!(
+        rustfs_scanner::scanner_maintenance_generation() > generation_before,
+        "site-replication bucket delete must advance scanner maintenance generation"
+    );
+}
+
 /// C5 red-light: the site-replication devnull drain must accept bodies
 /// beyond the 1MB admin body cap — MinIO's link check streams large
 /// probe bodies and treats a 400 as a broken link.
@@ -3497,6 +4071,30 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
         .await
         .expect("acquire after release must not wait")
         .expect("acquire after release");
+}
+
+/// The 30-second retry drain holds the lifecycle lock for its admission check
+/// at every instant the 600-second reconciler fires. The reconciler must wait
+/// that out; giving up skipped every pass after startup, so IAM and
+/// bucket-metadata changes made while a peer was down never reached it.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn heavyweight_reconcile_waits_out_a_concurrent_retry_drain() {
+    let drain = SiteReplicationLifecycleGuard::try_acquire().expect("the retry drain takes the lock first");
+    let mut reconcile = reconcile_site_replication_wiring();
+    assert!(
+        futures::poll!(reconcile.as_mut()).is_pending(),
+        "a held lifecycle lock must delay the heavyweight pass, not cancel it"
+    );
+
+    drop(drain);
+    tokio::time::timeout(SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT, reconcile)
+        .await
+        .expect("the pass proceeds once the drain released the lock");
+    assert!(
+        SiteReplicationLifecycleGuard::try_acquire().is_some(),
+        "the finished pass released the lock"
+    );
 }
 
 #[derive(Clone)]
@@ -8720,7 +9318,7 @@ async fn durable_iam_state_test_peer_join_admission_serializes_iam_apply_against
     let endpoint_a = "https://local.example:9000".to_string();
     let req_a = join_req(now - Duration::from_secs(30), "secret-a");
     let join_a = tokio::spawn(async move {
-        admit_peer_join(endpoint_a, req_a, true, move |_req| async move {
+        admit_peer_join(endpoint_a, req_a, true, move |_req, _state| async move {
             let _ = a_entered_tx.send(());
             let _ = a_gate_rx.await;
             log_a.lock().expect("iam log").push("iam-a");
@@ -8736,7 +9334,7 @@ async fn durable_iam_state_test_peer_join_admission_serializes_iam_apply_against
     let endpoint_b = "https://local.example:9000".to_string();
     let req_b = join_req(now, "secret-b");
     let join_b = tokio::spawn(async move {
-        admit_peer_join(endpoint_b, req_b, true, move |_req| async move {
+        admit_peer_join(endpoint_b, req_b, true, move |_req, _state| async move {
             log_b.lock().expect("iam log").push("iam-b");
             Ok(())
         })
@@ -8822,7 +9420,7 @@ async fn durable_iam_state_test_peer_join_admission_serializes_across_separate_n
     let log_a = iam_log.clone();
     let req_a = join_req(now - Duration::from_secs(30), "secret-a");
     let join_a = tokio::spawn(async move {
-        admit_peer_join_across_nodes("https://local.example:9000".to_string(), req_a, true, move |_req| async move {
+        admit_peer_join_across_nodes("https://local.example:9000".to_string(), req_a, true, move |_req, _state| async move {
             let _ = a_entered_tx.send(());
             let _ = a_gate_rx.await;
             log_a.lock().expect("iam log").push("iam-a");
@@ -8837,7 +9435,7 @@ async fn durable_iam_state_test_peer_join_admission_serializes_across_separate_n
     let log_b = iam_log.clone();
     let req_b = join_req(now, "secret-b");
     let join_b = tokio::spawn(async move {
-        admit_peer_join_across_nodes("https://local.example:9000".to_string(), req_b, true, move |_req| async move {
+        admit_peer_join_across_nodes("https://local.example:9000".to_string(), req_b, true, move |_req, _state| async move {
             log_b.lock().expect("iam log").push("iam-b");
             Ok(())
         })
@@ -9313,4 +9911,60 @@ fn pending_notifications_skip_the_local_site_by_deployment_id() {
         .map(|peer| peer.deployment_id.as_str())
         .collect();
     assert_eq!(to_notify, vec!["site-a"]);
+}
+
+#[tokio::test]
+#[serial]
+async fn ghsa_v9wq_site_replication_rejects_traversal_policy_names() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let readwrite_before = iam.get_policy_doc("readwrite").await.expect("built-in readwrite");
+    let updated_at = OffsetDateTime::now_utc();
+
+    for bad_name in [
+        "",
+        ".",
+        "..",
+        "../policies/readwrite",
+        "./readwrite",
+        "readwrite/",
+        r"..\policies\readwrite",
+        "policy,name",
+        "policy name",
+    ] {
+        let upsert = sr_policy_item(bad_name, allow_actions_policy(&["s3:GetObject"]), updated_at);
+        let upsert_err = apply_iam_item(upsert)
+            .await
+            .expect_err("replicated policy upsert must reject traversal or invalid name");
+        assert_eq!(upsert_err.code(), &S3ErrorCode::InvalidArgument, "upsert {bad_name:?}");
+
+        let mut delete = sr_item("policy", updated_at);
+        delete.name = bad_name.to_string();
+        let delete_err = apply_iam_item(delete)
+            .await
+            .expect_err("replicated policy delete must reject traversal or invalid name");
+        assert_eq!(delete_err.code(), &S3ErrorCode::InvalidArgument, "delete {bad_name:?}");
+    }
+
+    let state = load_site_replication_state().await.expect("load state");
+    assert!(
+        state.iam_deletion_marks.is_empty(),
+        "rejected traversal policy items must not record deletion marks"
+    );
+    apply_iam_item(sr_policy_item(
+        "v9wq-replicated-valid",
+        allow_actions_policy(&["s3:GetObject"]),
+        updated_at,
+    ))
+    .await
+    .expect("valid replicated policy with the same body must succeed");
+
+    let reloaded = iam.list_policy_docs("").await.expect("reload policy docs");
+    assert!(reloaded.contains_key("v9wq-replicated-valid"));
+    assert_eq!(
+        serde_json::to_value(&reloaded.get("readwrite").expect("readwrite").policy).expect("reloaded"),
+        serde_json::to_value(&readwrite_before.policy).expect("before")
+    );
+    clear_seeded_state().await;
 }

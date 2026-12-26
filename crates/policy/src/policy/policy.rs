@@ -1666,6 +1666,361 @@ mod test {
     }
 
     #[tokio::test]
+    async fn ghsa_x93v_condition_variable_wildcards_are_literal() -> Result<()> {
+        let account_policy = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:username}/*"]}}
+  }]
+}"#,
+        )?;
+        let claims = HashMap::new();
+        fn list_args<'a>(
+            account: &'a str,
+            claims: &'a HashMap<String, Value>,
+            conditions: &'a HashMap<String, Vec<String>>,
+        ) -> Args<'a> {
+            Args {
+                account,
+                groups: &None,
+                action: Action::S3Action(crate::policy::action::S3Action::ListBucketAction),
+                bucket: "homes",
+                conditions,
+                is_owner: false,
+                object: "",
+                claims,
+                deny_only: false,
+            }
+        }
+        let prefix_conditions = |prefix: &str| HashMap::from([("prefix".to_string(), vec![prefix.to_string()])]);
+
+        let star_denied = prefix_conditions("tenant-b/secret");
+        let star_account = list_args("*", &claims, &star_denied);
+        assert!(
+            !account_policy.is_allowed(&star_account).await,
+            "a wildcard access key must not widen the StringLike condition"
+        );
+        let star_literal = prefix_conditions("*/*");
+        let literal_star = list_args("*", &claims, &star_literal);
+        assert!(account_policy.is_allowed(&literal_star).await);
+        let question_conditions = prefix_conditions("tenant-b/secret");
+        let question_account = list_args("?", &claims, &question_conditions);
+        assert!(
+            !account_policy.is_allowed(&question_account).await,
+            "a question mark access key must not widen the StringLike condition"
+        );
+        let backslash_denied = prefix_conditions("tenantb/secret");
+        assert!(
+            !account_policy
+                .is_allowed(&list_args("tenant\\b", &claims, &backslash_denied))
+                .await
+        );
+        let backslash_literal = prefix_conditions("tenant\\b/secret");
+        assert!(
+            account_policy
+                .is_allowed(&list_args("tenant\\b", &claims, &backslash_literal))
+                .await
+        );
+
+        let claim_policy = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:userid}/*"]}}
+  }]
+}"#,
+        )?;
+        let question_claims = HashMap::from([("sub".to_string(), Value::String("?".to_string()))]);
+        let claim_denied = prefix_conditions("tenant-b/secret");
+        let denied = list_args("sts-access-key", &question_claims, &claim_denied);
+        assert!(
+            !claim_policy.is_allowed(&denied).await,
+            "a wildcard claim must not widen the StringLike condition"
+        );
+        let claim_literal = prefix_conditions("?/secret");
+        let literal = list_args("sts-access-key", &question_claims, &claim_literal);
+        assert!(claim_policy.is_allowed(&literal).await);
+
+        // ArnLike and ArnNotLike must also keep variable wildcards literal.
+        let arn_like_policy = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:GetObject"],
+    "Resource": ["arn:aws:s3:::homes/*"],
+    "Condition": {"ArnLike": {"aws:SourceArn": ["arn:aws:s3:::${aws:username}-bucket/*"]}}
+  }]
+}"#,
+        )?;
+        let arn_cond = |arn: &str| HashMap::from([("SourceArn".to_string(), vec![arn.to_string()])]);
+        fn arn_get_args<'a>(
+            account: &'a str,
+            claims: &'a HashMap<String, Value>,
+            conditions: &'a HashMap<String, Vec<String>>,
+        ) -> Args<'a> {
+            Args {
+                account,
+                groups: &None,
+                action: Action::S3Action(crate::policy::action::S3Action::GetObjectAction),
+                bucket: "homes",
+                conditions,
+                is_owner: false,
+                object: "doc.txt",
+                claims,
+                deny_only: false,
+            }
+        }
+        let other_arn = arn_cond("arn:aws:s3:::tenant-b-bucket/secret");
+        assert!(
+            !arn_like_policy.is_allowed(&arn_get_args("*", &claims, &other_arn)).await,
+            "wildcard username must not widen ArnLike condition"
+        );
+        let literal_star_arn = arn_cond("arn:aws:s3:::*-bucket/secret");
+        assert!(
+            arn_like_policy
+                .is_allowed(&arn_get_args("*", &claims, &literal_star_arn))
+                .await
+        );
+        let other_single_char_arn = arn_cond("arn:aws:s3:::a-bucket/secret");
+        assert!(
+            !arn_like_policy
+                .is_allowed(&arn_get_args("?", &claims, &other_single_char_arn))
+                .await,
+            "question-mark username must not widen ArnLike condition"
+        );
+        let literal_q_arn = arn_cond("arn:aws:s3:::?-bucket/secret");
+        assert!(arn_like_policy.is_allowed(&arn_get_args("?", &claims, &literal_q_arn)).await);
+
+        let arn_not_like_deny = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::homes/*"]
+    },
+    {
+      "Effect": "Deny",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::homes/*"],
+      "Condition": {"ArnNotLike": {"aws:SourceArn": ["arn:aws:s3:::${aws:username}-bucket/*"]}}
+    }
+  ]
+}"#,
+        )?;
+        assert!(
+            !arn_not_like_deny.is_allowed(&arn_get_args("*", &claims, &other_arn)).await,
+            "wildcard username must not widen ArnNotLike exception on Deny"
+        );
+        assert!(
+            arn_not_like_deny
+                .is_allowed(&arn_get_args("*", &claims, &literal_star_arn))
+                .await
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ghsa_x93v_unresolved_like_variables_fail_closed() -> Result<()> {
+        let claims = HashMap::new();
+        fn list_args<'a>(
+            account: &'a str,
+            claims: &'a HashMap<String, Value>,
+            conditions: &'a HashMap<String, Vec<String>>,
+        ) -> Args<'a> {
+            Args {
+                account,
+                groups: &None,
+                action: Action::S3Action(crate::policy::action::S3Action::ListBucketAction),
+                bucket: "homes",
+                conditions,
+                is_owner: false,
+                object: "",
+                claims,
+                deny_only: false,
+            }
+        }
+
+        // 1. Allow + StringLike/ArnLike with unresolved variable, unclosed placeholder, or
+        //    excessive nesting depth must never match literal `${...}` or empty anonymous `${aws:username}*`.
+        let allow_like = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:userid}/*", "${aws:userid/*"]}}
+  }]
+}"#,
+        )?;
+        for raw_prefix in ["${aws:userid}/secret", "${aws:userid/secret"] {
+            let cond = HashMap::from([("prefix".to_string(), vec![raw_prefix.to_string()])]);
+            assert!(
+                !allow_like.is_allowed(&list_args("alice", &claims, &cond)).await,
+                "unresolved or malformed variable must never match as literal {raw_prefix} to grant access"
+            );
+            assert_eq!(
+                crate::policy::probe::policy_probe_decision(&allow_like, &list_args("alice", &claims, &cond)).await,
+                Some(false)
+            );
+        }
+
+        let mut deep_var = "${aws:username}".to_owned();
+        for _ in 0..10 {
+            deep_var = format!("${{{deep_var}}}");
+        }
+        let deep_policy = Policy::parse_config(
+            format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::homes"],"Condition":{{"StringLike":{{"s3:prefix":["{deep_var}/*"]}}}}}}]}}"#
+            )
+            .as_bytes(),
+        )?;
+        for candidate in ["alice/secret", &format!("{deep_var}/secret")] {
+            let cond = HashMap::from([("prefix".to_string(), vec![candidate.to_string()])]);
+            assert!(
+                !deep_policy.is_allowed(&list_args("alice", &claims, &cond)).await,
+                "variables exceeding recursion limit must fail closed rather than matching {candidate}"
+            );
+        }
+
+        let allow_empty_username = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:username}*"]}}
+  }]
+}"#,
+        )?;
+        let any_prefix = HashMap::from([("prefix".to_string(), vec!["tenant-b/secret".to_string()])]);
+        assert!(
+            !allow_empty_username.is_allowed(&list_args("", &claims, &any_prefix)).await,
+            "empty anonymous username must not turn ${{aws:username}}* into *"
+        );
+
+        // A sibling resolved pattern in the same StringLike list still grants its own scope.
+        let allow_mixed = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringLike": {"s3:prefix": ["${aws:userid}/*", "public/*"]}}
+  }]
+}"#,
+        )?;
+        let public_prefix = HashMap::from([("prefix".to_string(), vec!["public/readme".to_string()])]);
+        assert!(allow_mixed.is_allowed(&list_args("alice", &claims, &public_prefix)).await);
+        assert!(!allow_mixed.is_allowed(&list_args("alice", &claims, &any_prefix)).await);
+
+        // 2. Allow + StringNotLike/ArnNotLike with unresolved variable must fail closed (never grant).
+        let allow_not_like = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:ListBucket"],
+    "Resource": ["arn:aws:s3:::homes"],
+    "Condition": {"StringNotLike": {"s3:prefix": ["${aws:userid}/*"]}}
+  }]
+}"#,
+        )?;
+        assert!(
+            !allow_not_like.is_allowed(&list_args("alice", &claims, &any_prefix)).await,
+            "unresolved StringNotLike on Allow must not broaden access"
+        );
+
+        // 3. Deny + StringLike and Deny + StringNotLike with unresolved variable must fail closed
+        //    (never suppress Deny or match literal `${...}` on Deny to fail open).
+        let deny_like = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::homes"]},
+    {
+      "Effect": "Deny",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::homes"],
+      "Condition": {"StringLike": {"s3:prefix": ["${aws:userid}/*"]}}
+    }
+  ]
+}"#,
+        )?;
+        assert!(
+            !deny_like.is_allowed(&list_args("alice", &claims, &any_prefix)).await,
+            "unresolved StringLike on Deny must fail closed"
+        );
+
+        let deny_not_like = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::homes"]},
+    {
+      "Effect": "Deny",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::homes"],
+      "Condition": {"StringNotLike": {"s3:prefix": ["${aws:userid}/*"]}}
+    }
+  ]
+}"#,
+        )?;
+        let literal_placeholder_prefix = HashMap::from([("prefix".to_string(), vec!["${aws:userid}/secret".to_string()])]);
+        assert!(
+            !deny_not_like
+                .is_allowed(&list_args("alice", &claims, &literal_placeholder_prefix))
+                .await,
+            "unresolved StringNotLike on Deny must not match literal ${{...}} and fail open"
+        );
+        assert!(!deny_not_like.is_allowed(&list_args("alice", &claims, &any_prefix)).await);
+
+        // 4. BucketPolicy Allow/Deny parity when common-key variables are unresolved.
+        let bp_deny: BucketPolicy = serde_json::from_str(
+            r#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::homes"},
+    {
+      "Effect": "Deny",
+      "Principal": {"AWS": "*"},
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::homes",
+      "Condition": {"StringNotLike": {"s3:prefix": ["${aws:username}/*"]}}
+    }
+  ]
+}"#,
+        )?;
+        let bp_literal_cond = HashMap::from([("prefix".to_string(), vec!["${aws:username}/secret".to_string()])]);
+        let bp_args = BucketPolicyArgs {
+            account: "",
+            groups: &None,
+            action: Action::S3Action(crate::policy::action::S3Action::ListBucketAction),
+            bucket: "homes",
+            conditions: &bp_literal_cond,
+            is_owner: false,
+            object: "",
+        };
+        assert!(!bp_deny.is_allowed(&bp_args).await);
+        assert_eq!(crate::policy::probe::bucket_policy_probe_decision(&bp_deny, &bp_args).await, Some(false));
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_aws_policy_variables_concatenation() -> Result<()> {
         let data = r#"
 {
@@ -2192,7 +2547,46 @@ mod test {
                 ("warehouse-b", AdminAction::MigrateTableCatalogAction, false),
                 ("", AdminAction::MigrateTableCatalogAction, false),
                 ("warehouse-b", AdminAction::ServerInfoAdminAction, true),
-                ("", AdminAction::GetTableCatalogAction, true),
+                ("", AdminAction::GetTableCatalogAction, false),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn get_table_catalog_allow_resource_is_limited_to_the_requested_warehouse() -> Result<()> {
+        assert_catalog_migration_policy_matrix(
+            br#"{
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": "admin:GetTableCatalog",
+                    "Resource": "arn:aws:s3:::warehouse-a"
+                }]
+            }"#,
+            &[
+                ("warehouse-a", AdminAction::GetTableCatalogAction, true),
+                ("warehouse-b", AdminAction::GetTableCatalogAction, false),
+                ("", AdminAction::GetTableCatalogAction, false),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn get_table_catalog_explicit_deny_resource_blocks_only_that_warehouse() -> Result<()> {
+        assert_catalog_migration_policy_matrix(
+            br#"{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "admin:GetTableCatalog", "Resource": "*"},
+                    {"Effect": "Deny", "Action": "admin:GetTableCatalog", "Resource": "arn:aws:s3:::warehouse-b"}
+                ]
+            }"#,
+            &[
+                ("warehouse-a", AdminAction::GetTableCatalogAction, true),
+                ("warehouse-b", AdminAction::GetTableCatalogAction, false),
+                ("warehouse-c", AdminAction::GetTableCatalogAction, true),
             ],
         )
         .await
@@ -2443,7 +2837,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_bucket_and_object_scoped_admin_actions_enforce_resource_bounds() -> Result<()> {
+    async fn ghsa_cq6h_bucket_scoped_admin_actions_enforce_resource_bounds() -> Result<()> {
         use crate::policy::action::{Action, AdminAction};
 
         let conditions = HashMap::new();
@@ -2454,6 +2848,23 @@ mod test {
             ("admin:SetBucketQuota", AdminAction::SetBucketQuotaAdminAction),
             ("admin:GetBucketTarget", AdminAction::GetBucketTargetAction),
             ("admin:SetBucketTarget", AdminAction::SetBucketTargetAction),
+            ("admin:SetBucketOnDemandMigration", AdminAction::SetBucketOnDemandMigrationAction),
+            ("admin:GetBucketOnDemandMigration", AdminAction::GetBucketOnDemandMigrationAction),
+            ("admin:ReplicationDiff", AdminAction::ReplicationDiff),
+            ("admin:RepairReplicationMetadata", AdminAction::RepairReplicationMetadata),
+            ("admin:GetReplicationMetrics", AdminAction::GetReplicationMetricsAction),
+            ("admin:ImportBucketMetadata", AdminAction::ImportBucketMetadataAction),
+            ("admin:ExportBucketMetadata", AdminAction::ExportBucketMetadataAction),
+            ("admin:RecoverOrphanedBucket", AdminAction::RecoverOrphanedBucketAction),
+            ("admin:ConfigUpdate", AdminAction::ConfigUpdateAdminAction),
+            ("admin:DescribeBatchJob", AdminAction::DescribeBatchJobAction),
+            ("admin:StartBatchJob", AdminAction::StartBatchJobAction),
+            ("admin:CancelBatchJob", AdminAction::CancelBatchJobAction),
+            ("admin:ListBatchJobs", AdminAction::ListBatchJobsAction),
+            ("admin:ForceUnlock", AdminAction::ForceUnlockAdminAction),
+            ("admin:Heal", AdminAction::HealAdminAction),
+            ("admin:SetTier", AdminAction::SetTierAction),
+            ("admin:ListTier", AdminAction::ListTierAction),
         ] {
             let scoped_doc = format!(
                 r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["arn:aws:s3:::allowed-bucket"]}}]}}"#
@@ -2486,15 +2897,178 @@ mod test {
                 );
             }
 
+            let denied_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["*"]}},{{"Effect":"Deny","Action":["{action_name}"],"Resource":["arn:aws:s3:::victim-bucket/*"]}}]}}"#
+            );
+            let denied_policy = Policy::parse_config(denied_doc.as_bytes())?;
+            assert!(
+                denied_policy.is_allowed(&allowed_args).await,
+                "{action_name} broad allow must keep allowed-bucket"
+            );
+            let victim = Args {
+                bucket: "victim-bucket",
+                object: "secret",
+                ..allowed_args
+            };
+            assert!(
+                !denied_policy.is_allowed(&victim).await,
+                "{action_name} must honor a Deny on the victim bucket ARN"
+            );
+            let victim_bucket = Args {
+                bucket: "victim-bucket",
+                object: "",
+                ..allowed_args
+            };
+            assert!(
+                !denied_policy.is_allowed(&victim_bucket).await,
+                "{action_name} must honor a bucket wildcard Deny for a bucket-scoped request"
+            );
+
+            let scoped_wildcard_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["arn:aws:s3:::allowed-bucket/*"]}}]}}"#
+            );
+            let scoped_wildcard = Policy::parse_config(scoped_wildcard_doc.as_bytes())?;
+            assert!(
+                scoped_wildcard.is_allowed(&allowed_args).await,
+                "{action_name} bucket wildcard Resource must allow the bucket-scoped request"
+            );
+            let other = Args {
+                bucket: "other-bucket",
+                ..allowed_args
+            };
+            assert!(
+                !scoped_wildcard.is_allowed(&other).await,
+                "{action_name} bucket wildcard Resource must deny another bucket"
+            );
+
+            let not_resource_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"NotResource":["arn:aws:s3:::victim-bucket/*"]}}]}}"#
+            );
+            let not_resource = Policy::parse_config(not_resource_doc.as_bytes())?;
+            assert!(
+                not_resource.is_allowed(&allowed_args).await,
+                "{action_name} NotResource grant must keep allowed-bucket"
+            );
+            assert!(
+                !not_resource.is_allowed(&victim).await,
+                "{action_name} must exclude a victim bucket named in NotResource"
+            );
+            assert!(
+                !not_resource.is_allowed(&victim_bucket).await,
+                "{action_name} bucket wildcard NotResource must exclude the victim bucket"
+            );
+
+            // Bare-bucket Deny (`arn:aws:s3:::victim-bucket`) and bare-bucket
+            // NotResource must also block/exclude both bucket-only and
+            // object/prefix-scoped admin requests on `victim-bucket`.
+            let bare_denied_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["*"]}},{{"Effect":"Deny","Action":["{action_name}"],"Resource":["arn:aws:s3:::victim-bucket"]}}]}}"#
+            );
+            let bare_denied = Policy::parse_config(bare_denied_doc.as_bytes())?;
+            assert!(
+                bare_denied.is_allowed(&allowed_args).await,
+                "{action_name} bare-bucket Deny must keep allowed-bucket"
+            );
+            assert!(
+                !bare_denied.is_allowed(&victim_bucket).await,
+                "{action_name} bare-bucket Deny must block bucket-scoped request"
+            );
+            assert!(
+                !bare_denied.is_allowed(&victim).await,
+                "{action_name} bare-bucket Deny must block object/prefix-scoped request"
+            );
+
+            let bare_not_resource_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"NotResource":["arn:aws:s3:::victim-bucket"]}}]}}"#
+            );
+            let bare_not_resource = Policy::parse_config(bare_not_resource_doc.as_bytes())?;
+            assert!(
+                bare_not_resource.is_allowed(&allowed_args).await,
+                "{action_name} bare-bucket NotResource must keep allowed-bucket"
+            );
+            assert!(
+                !bare_not_resource.is_allowed(&victim_bucket).await,
+                "{action_name} bare-bucket NotResource must exclude victim-bucket"
+            );
+            assert!(
+                !bare_not_resource.is_allowed(&victim).await,
+                "{action_name} bare-bucket NotResource must exclude objects/prefixes in victim-bucket"
+            );
+
+            // Red-Team path-cleaning escape attempts (`../allowed-bucket/secret`, `a/..`, `.`)
+            // must never cross into `allowed-bucket` or evade a `victim-bucket` Deny / NotResource.
+            let deny_except_allowed_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["*"]}},{{"Effect":"Deny","Action":["{action_name}"],"NotResource":["arn:aws:s3:::allowed-bucket/*"]}}]}}"#
+            );
+            let deny_except_allowed = Policy::parse_config(deny_except_allowed_doc.as_bytes())?;
+            for traversal_object in ["../allowed-bucket/secret", "sub/../../allowed-bucket/secret", "a/..", "."] {
+                let escaped = Args {
+                    bucket: "victim-bucket",
+                    object: traversal_object,
+                    ..allowed_args
+                };
+                assert!(
+                    !scoped_wildcard.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not match allowed-bucket/*"
+                );
+                assert!(
+                    !denied_policy.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not evade victim-bucket/* Deny"
+                );
+                assert!(
+                    !bare_denied.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not evade victim-bucket Deny"
+                );
+                assert!(
+                    !not_resource.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not evade victim-bucket/* NotResource"
+                );
+                assert!(
+                    !deny_except_allowed.is_allowed(&escaped).await,
+                    "{action_name} traversal `{traversal_object}` must not jump into NotResource exemption"
+                );
+            }
+
+            // Built-in `consoleAdmin` plus `Resource: ["arn:aws:s3:::*"]` and `Resource: ["*"]`
+            // must keep authorizing global (`bucket == ""`) and scoped admin calls.
+            let console_admin = &crate::policy::default::DEFAULT_POLICIES
+                .iter()
+                .find(|(name, _)| *name == "consoleAdmin")
+                .expect("built-in consoleAdmin policy")
+                .1;
+            let s3_wildcard_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["arn:aws:s3:::*"]}}]}}"#
+            );
+            let s3_wildcard = Policy::parse_config(s3_wildcard_doc.as_bytes())?;
+            let star_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["*"]}}]}}"#
+            );
+            let star = Policy::parse_config(star_doc.as_bytes())?;
             let unscoped_doc =
                 format!(r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"]}}]}}"#);
             let unscoped = Policy::parse_config(unscoped_doc.as_bytes())?;
-            for bucket in ["allowed-bucket", "other-bucket", ""] {
-                let args = Args { bucket, ..allowed_args };
-                assert!(
-                    unscoped.is_allowed(&args).await,
-                    "resource-less {action_name} statement must keep authorizing `{bucket}`"
-                );
+            for (bucket, object) in [
+                ("allowed-bucket", ""),
+                ("allowed-bucket", "key"),
+                ("other-bucket", ""),
+                ("", ""),
+            ] {
+                let args = Args {
+                    bucket,
+                    object,
+                    ..allowed_args
+                };
+                for (label, policy) in [
+                    ("consoleAdmin", console_admin),
+                    ("arn:aws:s3:::*", &s3_wildcard),
+                    ("*", &star),
+                    ("resource-less", &unscoped),
+                ] {
+                    assert!(
+                        policy.is_allowed(&args).await,
+                        "{label} {action_name} must keep authorizing `{bucket}/{object}`"
+                    );
+                }
             }
         }
 
@@ -2539,6 +3113,97 @@ mod test {
                 "InspectData must deny `{bucket}/{object}` outside the granted resource"
             );
         }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ghsa_6277_bucket_scoped_inspect_data_honors_bucket_wildcard_resources() -> Result<()> {
+        use crate::policy::action::{Action, AdminAction};
+
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let groups = None;
+        let bucket_scope = Args {
+            account: "testuser",
+            groups: &groups,
+            action: Action::AdminAction(AdminAction::InspectDataAction),
+            bucket: "allowed-bucket",
+            conditions: &conditions,
+            is_owner: false,
+            object: "",
+            claims: &claims,
+            deny_only: false,
+        };
+
+        let wildcard_allow_doc = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["arn:aws:s3:::allowed-bucket/*"]}]}"#;
+        let wildcard_allow = Policy::parse_config(wildcard_allow_doc.as_bytes())?;
+        assert!(
+            wildcard_allow.is_allowed(&bucket_scope).await,
+            "InspectData bucket scope must match a bucket wildcard Allow"
+        );
+        let other = Args {
+            bucket: "other-bucket",
+            ..bucket_scope
+        };
+        assert!(
+            !wildcard_allow.is_allowed(&other).await,
+            "InspectData bucket wildcard Allow must not match another bucket"
+        );
+
+        let deny_doc = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:InspectData"],"Resource":["arn:aws:s3:::restricted/*"]}]}"#;
+        let deny = Policy::parse_config(deny_doc.as_bytes())?;
+        let restricted_bucket = Args {
+            bucket: "restricted",
+            ..bucket_scope
+        };
+        assert!(
+            !deny.is_allowed(&restricted_bucket).await,
+            "InspectData bucket scope must honor a bucket wildcard Deny"
+        );
+        let restricted_object = Args {
+            object: "secret.bin",
+            ..restricted_bucket
+        };
+        assert!(
+            !deny.is_allowed(&restricted_object).await,
+            "InspectData object scope must honor a bucket wildcard Deny"
+        );
+        assert!(
+            deny.is_allowed(&bucket_scope).await,
+            "InspectData broad Allow must keep the non-denied bucket"
+        );
+
+        for narrow_pattern in ["arn:aws:s3:::allowed-bucket/?", "arn:aws:s3:::allowed-bucket/prefix/*"] {
+            let narrow_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["{narrow_pattern}"]}}]}}"#
+            );
+            let narrow = Policy::parse_config(narrow_doc.as_bytes())?;
+            assert!(
+                !narrow.is_allowed(&bucket_scope).await,
+                "narrow object pattern `{narrow_pattern}` must not widen to bucket-wide InspectData"
+            );
+        }
+
+        let not_resource_allow = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"NotResource":["arn:aws:s3:::restricted/*"]}]}"#,
+        )?;
+        assert!(
+            !not_resource_allow.is_allowed(&restricted_bucket).await,
+            "NotResource bucket wildcard on Allow must exclude the restricted bucket"
+        );
+        assert!(
+            not_resource_allow.is_allowed(&bucket_scope).await,
+            "NotResource bucket wildcard on Allow must allow other buckets"
+        );
+
+        let not_resource_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:InspectData"],"NotResource":["arn:aws:s3:::restricted/?"]}]}"#,
+        )?;
+        assert!(
+            !not_resource_deny.is_allowed(&restricted_bucket).await,
+            "narrow NotResource exception on Deny must not suppress bucket-wide denial"
+        );
 
         Ok(())
     }
@@ -4826,6 +5491,85 @@ mod test {
         assert!(!existing_allow_alias_deny.is_allowed(&put).await);
     }
 
+    #[tokio::test]
+    async fn ghsa_67gh_builtin_and_bucket_policy_grants_isolate_website_accelerate_and_payment() {
+        let subresource_actions = [
+            S3Action::GetBucketAccelerateConfigurationAction,
+            S3Action::PutBucketAccelerateConfigurationAction,
+            S3Action::GetBucketRequestPaymentAction,
+            S3Action::PutBucketRequestPaymentAction,
+            S3Action::GetBucketWebsiteAction,
+            S3Action::PutBucketWebsiteAction,
+            S3Action::DeleteBucketWebsiteAction,
+        ];
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args_for = |action: S3Action| Args {
+            account: "user",
+            groups: &None,
+            action: Action::S3Action(action),
+            bucket: "bucket",
+            conditions: &conditions,
+            is_owner: false,
+            object: "",
+            claims: &claims,
+            deny_only: false,
+        };
+
+        let policy_admin_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketPolicy","s3:PutBucketPolicy","s3:DeleteBucketPolicy"],"Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("bucket-policy-only policy parses");
+        for action in subresource_actions {
+            assert!(
+                !policy_admin_only.is_allowed(&args_for(action)).await,
+                "bucket-policy grant must not authorize {action:?}"
+            );
+        }
+
+        for (builtin, expected) in [
+            ("readwrite", true),
+            ("consoleAdmin", true),
+            ("readonly", false),
+            ("writeonly", false),
+            ("diagnostics", false),
+        ] {
+            let (_, policy) = crate::policy::default::DEFAULT_POLICIES
+                .iter()
+                .find(|(name, _)| *name == builtin)
+                .unwrap_or_else(|| panic!("builtin policy {builtin}"));
+            for action in subresource_actions {
+                assert_eq!(policy.is_allowed(&args_for(action)).await, expected, "builtin {builtin} for {action:?}");
+            }
+        }
+
+        let aws_accelerate = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetAccelerateConfiguration","s3:PutAccelerateConfiguration"],"Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"s3:PutBucketAccelerateConfiguration","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("AWS accelerate policy parses");
+        assert!(
+            aws_accelerate
+                .is_allowed(&args_for(S3Action::GetBucketAccelerateConfigurationAction))
+                .await
+        );
+        assert!(
+            !aws_accelerate
+                .is_allowed(&args_for(S3Action::PutBucketAccelerateConfigurationAction))
+                .await,
+            "explicit Deny under either accelerate spelling must win"
+        );
+        assert!(
+            !aws_accelerate
+                .is_allowed(&args_for(S3Action::GetBucketRequestPaymentAction))
+                .await
+        );
+    }
+
     #[test]
     fn cors_normalization_only_changes_action_values_and_is_idempotent() {
         let mut policy = serde_json::json!({
@@ -5416,6 +6160,54 @@ mod test {
                 mfa_policy.is_allowed(&args).await,
                 expected,
                 "Bool aws:MultiFactorAuthPresent == true must agree with variable resolution for {values:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ghsa_mrjp_engine_operation_object_denies_override_bucket_allow() -> Result<()> {
+        let policy = Policy::parse_config(
+            br#"{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": ["s3:GetObject", "s3:PutObject"],
+                        "Resource": ["arn:aws:s3:::kv/*"]
+                    },
+                    {
+                        "Effect": "Deny",
+                        "Action": ["s3:GetObject", "s3:PutObject"],
+                        "Resource": ["arn:aws:s3:::kv/secret/*"]
+                    }
+                ]
+            }"#,
+        )?;
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let groups = None;
+        for (action, key, expected) in [
+            (S3Action::GetObjectAction, "page", true),
+            (S3Action::PutObjectAction, "page", true),
+            (S3Action::GetObjectAction, "secret/page", false),
+            (S3Action::PutObjectAction, "secret/page", false),
+        ] {
+            let args = Args {
+                account: "user",
+                groups: &groups,
+                action: Action::S3Action(action),
+                bucket: "kv",
+                conditions: &conditions,
+                is_owner: false,
+                object: key,
+                claims: &claims,
+                deny_only: false,
+            };
+            assert_eq!(
+                policy.is_allowed(&args).await,
+                expected,
+                "{action:?} on kv/{key} must honor the object deny over the bucket allow"
             );
         }
         Ok(())

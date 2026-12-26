@@ -129,8 +129,18 @@ async fn send_raw<'a>(
     headers: impl Iterator<Item = (&'a str, &'a str)>,
     body: Option<Vec<u8>>,
 ) -> reqwest::Result<reqwest::Response> {
+    send_raw_with(local_http_client(), method, uri, headers, body).await
+}
+
+async fn send_raw_with<'a>(
+    client: reqwest::Client,
+    method: &str,
+    uri: &str,
+    headers: impl Iterator<Item = (&'a str, &'a str)>,
+    body: Option<Vec<u8>>,
+) -> reqwest::Result<reqwest::Response> {
     let method = reqwest::Method::from_bytes(method.as_bytes()).expect("valid HTTP method");
-    let mut builder = local_http_client().request(method, uri);
+    let mut builder = client.request(method, uri);
     for (k, v) in headers {
         builder = builder.header(k, v);
     }
@@ -479,7 +489,8 @@ async fn ghsa_g8w9_presigned_put_accepts_signed_x_amz_headers() -> Result<(), Bo
 #[tokio::test]
 async fn ghsa_g8w9_presigned_get_rejects_unsigned_x_amz_headers() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    // Plaintext SSE-C would be stopped by the transport check before authorization.
+    let mut env = RustFSTestEnvironment::new_https().await?;
     setup(&mut env).await?;
 
     let pr = env
@@ -492,7 +503,7 @@ async fn ghsa_g8w9_presigned_get_rejects_unsigned_x_amz_headers() -> Result<(), 
 
     let unsigned: Vec<(&str, &str)> = vec![("x-amz-server-side-encryption-customer-algorithm", "AES256")];
     let headers = pr.headers().chain(unsigned.iter().copied());
-    let resp = send_raw(pr.method(), pr.uri(), headers, None).await?;
+    let resp = send_raw_with(env.http_client_builder().build()?, pr.method(), pr.uri(), headers, None).await?;
     let status = resp.status();
     let body = resp.text().await?;
     assert_eq!(

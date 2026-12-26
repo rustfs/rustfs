@@ -448,9 +448,18 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             self.verify_retirement_intent_copy(current, evidence.delete_intent_ref.as_ref())
                 .await?;
             let history = self.verify_retirement_history_evidence(current, &evidence).await?;
+            let bucket_committed_for_retirement = match prepared.resource.vector_bucket() {
+                Some(bucket) => is_committed_pending_vector_bucket_retirement(&self.backend, bucket).await?,
+                None => false,
+            };
             let retirement_now = OffsetDateTime::now_utc();
             for target in &prepared.targets {
-                if !vector_retirement_target_is_old_enough(target, evidence.retention.clone(), retirement_now)? {
+                if !vector_retirement_target_is_old_enough_for_bucket(
+                    target,
+                    evidence.retention.clone(),
+                    retirement_now,
+                    bucket_committed_for_retirement,
+                )? {
                     return Err(TableCatalogStoreError::Conflict(
                         "retirement target is inside its safety window or lacks modification time".into(),
                     ));
@@ -1293,6 +1302,193 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
+    /// Determine whether a logically deleted Vector resource inside a committed
+    /// retiring bucket has actionable due work (physical objects, due maintenance
+    /// jobs, pending resource/authority recovery, or uncommitted/failed commit logs)
+    /// right now, avoiding redundant re-queuing of already-retired sibling indexes
+    /// or resources blocked on `ManualReview` / future `RetryScheduled` backoffs.
+    pub fn vector_deleted_resource_has_due_retirement_work<'a>(
+        &'a self,
+        resource: &'a VectorMaintenanceResourceV1,
+        still_has_objects: bool,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<bool>> {
+        Box::pin(async move {
+            let identity = resource.identity()?;
+            let namespace =
+                Namespace::parse(resource.namespace()).map_err(|err| TableCatalogStoreError::Invalid(err.to_string()))?;
+            let name = CatalogName::parse(resource.name()).map_err(|err| TableCatalogStoreError::Invalid(err.to_string()))?;
+            let observed = match self.read_vector_maintenance_resource(&identity, &namespace, &name).await {
+                Ok(observed) => observed,
+                Err(TableCatalogStoreError::NotFound(_)) => return Ok(still_has_objects),
+                Err(err) => return Err(err),
+            };
+
+            let budget = VectorMaintenanceDiscoveryBudget::new(
+                tokio_util::sync::CancellationToken::new(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                NonZeroUsize::new(256).ok_or_else(|| maintenance_error("invalid discovery budget"))?,
+            );
+            let page_size = NonZeroU16::new(32).ok_or_else(|| maintenance_error("invalid discovery page size"))?;
+            let mut job_cursor = None;
+            let mut has_succeeded_delete_intent_recovery = false;
+            let mut has_blocked_unfinished_job = false;
+            loop {
+                let (jobs, next) = self
+                    .list_vector_maintenance_jobs(&identity, job_cursor.as_ref(), page_size, &budget)
+                    .await?
+                    .into_parts();
+                for snapshot in jobs {
+                    let job = snapshot.job();
+                    match job.state() {
+                        VectorMaintenanceJobState::Succeeded => {
+                            if *job.kind() == VectorMaintenanceKind::DeleteRecovery
+                                && job
+                                    .input()
+                                    .source()
+                                    .as_ref()
+                                    .is_some_and(|source| *source.kind() == VectorMaintenanceSourceKind::DeleteIntent)
+                            {
+                                has_succeeded_delete_intent_recovery = true;
+                            }
+                        }
+                        VectorMaintenanceJobState::PartialRecovered => {}
+                        VectorMaintenanceJobState::Queued => return Ok(true),
+                        VectorMaintenanceJobState::Running => {
+                            let lease_expired = job
+                                .lease()
+                                .as_ref()
+                                .and_then(|lease| vector_maintenance_timestamp(lease.expires_at()).ok())
+                                .is_none_or(|expires_at| expires_at <= now);
+                            if lease_expired {
+                                return Ok(true);
+                            }
+                            has_blocked_unfinished_job = true;
+                        }
+                        VectorMaintenanceJobState::RetryScheduled => {
+                            let require_exact_base_head = !matches!(
+                                job.kind(),
+                                VectorMaintenanceKind::DeleteRecovery
+                                    | VectorMaintenanceKind::HistoryGc
+                                    | VectorMaintenanceKind::OrphanGc
+                            );
+                            let superseded = require_exact_base_head
+                                && job
+                                    .input()
+                                    .base_head()
+                                    .as_ref()
+                                    .is_some_and(|expected| observed.head() != Some(expected));
+                            let due = job
+                                .next_retry_at()
+                                .as_ref()
+                                .and_then(|ts| vector_maintenance_timestamp(ts).ok())
+                                .is_none_or(|retry_after| retry_after <= now);
+                            if due || superseded {
+                                return Ok(true);
+                            }
+                            has_blocked_unfinished_job = true;
+                        }
+                        VectorMaintenanceJobState::RecoveryRequired => {
+                            let retry_due = job
+                                .next_retry_at()
+                                .as_ref()
+                                .and_then(|ts| vector_maintenance_timestamp(ts).ok())
+                                .is_none_or(|retry_after| retry_after <= now)
+                                && (!job.is_catalog_only_recovery()
+                                    || job.text_retry_at().is_ok_and(|retry_after| retry_after <= now));
+                            let gc_job = matches!(job.kind(), VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc);
+                            let can_advance = retry_due
+                                && (!gc_job
+                                    || job.attempt() < job.policy().max_attempts()
+                                    || observed.maintenance().is_some_and(|binding| *binding.retirement_count() > 0))
+                                && (!job.is_catalog_only_recovery() || job.attempt() < job.policy().max_attempts());
+                            if can_advance {
+                                return Ok(true);
+                            }
+                            has_blocked_unfinished_job = true;
+                        }
+                        VectorMaintenanceJobState::ManualReview | VectorMaintenanceJobState::Failed => {
+                            has_blocked_unfinished_job = true;
+                        }
+                    }
+                }
+                if next.is_none() || budget.stopped() {
+                    break;
+                }
+                job_cursor = next;
+            }
+
+            if has_blocked_unfinished_job {
+                return Ok(false);
+            }
+            if observed.state() != VectorMaintenanceResourceState::Deleted || !has_succeeded_delete_intent_recovery {
+                return Ok(true);
+            }
+            if still_has_objects {
+                return Ok(true);
+            }
+            if observed.maintenance().is_some() {
+                let mut retirement_cursor = None;
+                loop {
+                    let (authorities, next) = self
+                        .list_vector_retirement_authorities(
+                            &identity,
+                            &namespace,
+                            &name,
+                            retirement_cursor.as_ref(),
+                            page_size,
+                            &budget,
+                        )
+                        .await?
+                        .into_parts();
+                    if authorities
+                        .iter()
+                        .any(|authority| *authority.state() != Some(VectorRetirementProgressState::Completed))
+                    {
+                        return Ok(true);
+                    }
+                    if next.is_none() || budget.stopped() {
+                        break;
+                    }
+                    retirement_cursor = next;
+                }
+            }
+
+            let commits_prefix = self
+                .paths
+                .commit_log_entries_prefix(identity.storage_bucket_id(), identity.table_id().as_str());
+            let list_limit = NonZeroUsize::new(64).ok_or_else(|| maintenance_error("invalid commit scan limit"))?;
+            let mut commit_cursor = None;
+            loop {
+                let page = self
+                    .backend
+                    .list_catalog_objects_page(self.catalog_bucket(), &commits_prefix, commit_cursor.as_deref(), list_limit)
+                    .await?;
+                for item in page.objects {
+                    commit_cursor = Some(item.key.clone());
+                    if !item.key.ends_with(".json") {
+                        continue;
+                    }
+                    if let Some(stored) = self
+                        .backend
+                        .read_object_limited(self.catalog_bucket(), &item.key, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
+                        .await?
+                    {
+                        let log: CommitLogEntry =
+                            serde_json::from_slice(&stored.data).map_err(|err| maintenance_error(&err.to_string()))?;
+                        if log.status != CommitLogStatus::Committed {
+                            return Ok(true);
+                        }
+                    }
+                }
+                if !page.is_truncated {
+                    break;
+                }
+            }
+            Ok(false)
+        })
+    }
+
     pub fn reclaim_expired_failed_vector_commit_logs_with_guard<'a>(
         &'a self,
         guard: &'a VectorCatalogOperationGuard,
@@ -1386,12 +1582,22 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 }
             }
 
-            let cutoff_seconds = if snapshot.state == VectorMaintenanceResourceState::Deleted {
-                TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS
+            let now = OffsetDateTime::now_utc();
+            let cutoff = if snapshot.state == VectorMaintenanceResourceState::Deleted {
+                let bucket_retiring = match guard.resource_identity().vector_bucket() {
+                    Some(bucket) => is_committed_pending_vector_bucket_retirement(&self.backend, bucket).await?,
+                    None => false,
+                };
+                if bucket_retiring {
+                    // Match the +60s NTP clock-skew allowance used by retiring-bucket
+                    // target age checks and retirement receipt verification.
+                    now + Duration::seconds(60)
+                } else {
+                    now - Duration::seconds(TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS)
+                }
             } else {
-                VECTOR_EXPIRED_FAILED_COMMIT_RETENTION_SECONDS
+                now - Duration::seconds(VECTOR_EXPIRED_FAILED_COMMIT_RETENTION_SECONDS)
             };
-            let cutoff = OffsetDateTime::now_utc() - Duration::seconds(cutoff_seconds);
             let mut reclaimed = 0usize;
             for id in failed_logs {
                 let path = self
@@ -2404,6 +2610,21 @@ pub fn vector_retirement_target_is_old_enough(
     retention: VectorHistoryRetentionV1,
     now: OffsetDateTime,
 ) -> TableCatalogStoreResult<bool> {
+    vector_retirement_target_is_old_enough_for_bucket(target, retention, now, false)
+}
+
+pub fn vector_retirement_target_is_old_enough_for_bucket(
+    target: &VectorRetirementTargetV1,
+    retention: VectorHistoryRetentionV1,
+    now: OffsetDateTime,
+    bucket_committed_for_retirement: bool,
+) -> TableCatalogStoreResult<bool> {
+    let Some(time) = &target.mod_time else {
+        return Ok(false);
+    };
+    if bucket_committed_for_retirement && retention == VectorHistoryRetentionV1::All {
+        return Ok(time.to_time()? <= now + Duration::seconds(60));
+    }
     let minimum = match retention {
         VectorHistoryRetentionV1::All => TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS,
         VectorHistoryRetentionV1::Last { min_age_seconds, .. } => i64::try_from(min_age_seconds)
@@ -2416,9 +2637,6 @@ pub fn vector_retirement_target_is_old_enough(
         minimum.max(VECTOR_QUERY_RESULTS_RETENTION_SECONDS)
     } else {
         minimum
-    };
-    let Some(time) = &target.mod_time else {
-        return Ok(false);
     };
     Ok(time.to_time()? <= now - Duration::seconds(minimum))
 }

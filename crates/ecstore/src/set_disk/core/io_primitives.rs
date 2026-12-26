@@ -58,9 +58,9 @@ pub(in crate::set_disk) use super::metadata_quorum::MetadataEarlyStopDecision;
 #[cfg(test)]
 use super::metadata_quorum::MetadataQuorumAccumulator;
 pub(in crate::set_disk) use super::metadata_quorum::metadata_early_stop_candidate_matches;
-use super::metadata_read::MetadataBatching;
 #[cfg(test)]
 use super::metadata_read::MetadataReadResult;
+use super::metadata_read::{AbsencePolicy, MetadataBatching};
 #[cfg(test)]
 use super::metadata_read::{
     ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE, ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS,
@@ -343,10 +343,30 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
         }
     }
 
-    let max_part = part_quorum.values().max_by_key(|(count, _, _)| count);
-    let max_quorum = max_part.map_or(0, |(count, _, _)| *count).max(missing_count);
-    if let Some(&(count, protected_count, disk_idx)) = max_part
+    let mut best_part: Option<(usize, usize, usize)> = None;
+    let mut best_part_ties = false;
+    for &(count, protected_count, disk_idx) in part_quorum.values() {
+        match best_part {
+            Some((best_count, _, _)) if count > best_count => {
+                best_part = Some((count, protected_count, disk_idx));
+                best_part_ties = false;
+            }
+            Some((best_count, _, _)) if count == best_count => {
+                best_part_ties = true;
+            }
+            None => {
+                best_part = Some((count, protected_count, disk_idx));
+                best_part_ties = false;
+            }
+            _ => {}
+        }
+    }
+    let max_present = best_part.map_or(0, |(count, _, _)| count);
+    let max_quorum = max_present.max(missing_count);
+    if !best_part_ties
+        && let Some((count, protected_count, disk_idx)) = best_part
         && count >= read_quorum
+        && count > (present_count - count).max(missing_count)
         && let Some(parts) = &mut responses[disk_idx]
     {
         let mut part = std::mem::take(&mut parts[part_idx]);
@@ -356,7 +376,7 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
         return Ok(part);
     }
 
-    if missing_count >= read_quorum {
+    if missing_count >= read_quorum && missing_count > present_count && max_present < read_quorum {
         return Ok(ObjectPartInfo {
             number: part_number,
             error: Some(format!("part.{part_number} not found")),
@@ -748,9 +768,9 @@ pub(in crate::set_disk) struct BitrotReaderSetup {
     /// when another disk subsequently fails.
     pub(in crate::set_disk) deferred_reopeners: Vec<Option<DeferredReaderReopener>>,
     pub(in crate::set_disk) errors: Vec<Option<DiskError>>,
-    pub(in crate::set_disk) scheduled: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
-    pub(in crate::set_disk) attempted: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
-    pub(in crate::set_disk) ready: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    pub(in crate::set_disk) scheduled: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT>,
+    pub(in crate::set_disk) attempted: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT>,
+    pub(in crate::set_disk) ready: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT>,
     pub(in crate::set_disk) scheduled_count: usize,
     pub(in crate::set_disk) attempted_count: usize,
     pub(in crate::set_disk) ready_count: usize,
@@ -913,9 +933,9 @@ impl BitrotReaderSetup {
             deferred_stripe_handles: (0..shards).map(|_| None).collect(),
             deferred_reopeners: (0..shards).map(|_| None).collect(),
             errors: vec![Some(DiskError::DiskNotFound); shards],
-            scheduled: smallvec::smallvec![false; shards],
-            attempted: smallvec::smallvec![false; shards],
-            ready: smallvec::smallvec![false; shards],
+            scheduled: std::iter::repeat_n(false, shards).collect(),
+            attempted: std::iter::repeat_n(false, shards).collect(),
+            ready: std::iter::repeat_n(false, shards).collect(),
             scheduled_count: 0,
             attempted_count: 0,
             ready_count: 0,
@@ -1628,7 +1648,7 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
                 record_decision(LocalBatchReadDecision::Selected);
                 selected_recorded = true;
             }
-            let mut indices = smallvec::SmallVec::<[usize; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(count);
+            let mut indices = smallvec::SmallVec::<usize, MAX_ERASURE_SET_DRIVE_COUNT>::with_capacity(count);
             let mut requests = Vec::with_capacity(count);
             for ((idx, path), permit) in pending.by_ref().take(count).zip(permits) {
                 setup.mark_scheduled(idx);
@@ -1814,7 +1834,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
 
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
-    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
+    let deprioritized: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> = disks
         .iter()
         .enumerate()
         .map(|(idx, disk)| {
@@ -2173,7 +2193,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
     let schedule_stage_start = stage_metrics.map(|_| Instant::now());
-    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
+    let deprioritized: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> = disks
         .iter()
         .enumerate()
         .map(|(idx, disk)| {
@@ -2182,7 +2202,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         .collect();
     let initial_target = setup.setup_target(data_shards, parity_shards, mode);
     let data_end = data_shards.min(total_shards);
-    let initial_indices: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = if deprioritized.iter().any(|flag| *flag) {
+    let initial_indices: smallvec::SmallVec<usize, MAX_ERASURE_SET_DRIVE_COUNT> = if deprioritized.iter().any(|flag| *flag) {
         (0..data_end)
             .filter(|&idx| !deprioritized[idx])
             .chain((data_shards..total_shards).filter(|&idx| !deprioritized[idx]))
@@ -2705,7 +2725,7 @@ impl SetDisks {
             true,
             0,
             MetadataBatching::Disabled,
-            false,
+            AbsencePolicy::Wait,
         )
         .await?;
         let (metadata, errors, _) = result.into_legacy();
@@ -2739,7 +2759,7 @@ impl SetDisks {
             caller_allows_early_stop,
             default_parity_count,
             MetadataBatching::Disabled,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
         .map(MetadataReadResult::into_legacy)
@@ -2771,7 +2791,7 @@ impl SetDisks {
             caller_allows_early_stop,
             default_parity_count,
             MetadataBatching::Get,
-            false,
+            AbsencePolicy::Wait,
         )
         .await
         .map(MetadataReadResult::into_legacy)
@@ -4485,7 +4505,7 @@ async fn rollback_failed_rename(
     disks: Arc<Vec<Option<DiskStore>>>,
     file_infos: Arc<Vec<FileInfo>>,
     errs: Vec<Option<DiskError>>,
-    dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    dispatch_states: smallvec::SmallVec<RenameDispatchState, MAX_ERASURE_SET_DRIVE_COUNT>,
     rollback_dirs: Vec<Option<Uuid>>,
     paths: Arc<RenameSlotPaths>,
     ownership: RenameRollbackOwnership,
@@ -4507,7 +4527,7 @@ async fn rollback_failed_rename(
         let mut file_infos = Arc::try_unwrap(file_infos);
 
         let mut outcomes = Vec::with_capacity(disks.len());
-        let mut tasks: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::with_capacity(disks.len());
+        let mut tasks: smallvec::SmallVec<_, MAX_ERASURE_SET_DRIVE_COUNT> = smallvec::SmallVec::with_capacity(disks.len());
         for (disk_index, disk) in disks.iter().enumerate() {
             let rollback_dir = rollback_dirs.get(disk_index).copied().flatten();
             let outcome = match &errs[disk_index] {
@@ -4680,6 +4700,9 @@ pub(in crate::set_disk) struct RenameDataFenceOptions<'a> {
     scanner_publication_lease_tokens: Option<&'a HashMap<String, Uuid>>,
     scanner_publication_commit_scope: Option<crate::object_api::ScannerPublicationCommitScope>,
     namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
+    /// A fence the caller lends to every drive's rename. Each drive keeps it until
+    /// its own rename ends, even if the coordinator stops waiting for that drive.
+    lent_fence: Option<Arc<dyn Send + Sync>>,
     rollback_receipt: Option<RenameRollbackReceipt>,
     multipart_proof_authority: Option<crate::disk::multipart_source::ProofVerificationContext>,
     multipart_commit_owner: Option<Arc<MultipartLogicalGuards>>,
@@ -4698,6 +4721,7 @@ impl<'a> RenameDataFenceOptions<'a> {
             scanner_publication_lease_tokens,
             scanner_publication_commit_scope: None,
             namespace_commit_guard: None,
+            lent_fence: None,
             rollback_receipt: None,
             multipart_proof_authority: None,
             multipart_commit_owner: None,
@@ -4754,6 +4778,22 @@ impl<'a> RenameDataFenceOptions<'a> {
     ) -> Self {
         self.namespace_commit_guard = namespace_commit_guard;
         self
+    }
+
+    pub(in crate::set_disk) fn with_lent_fence(mut self, lent_fence: Option<Arc<dyn Send + Sync>>) -> Self {
+        self.lent_fence = lent_fence;
+        self
+    }
+}
+
+/// Everything one drive's rename must keep alive until it has ended.
+fn rename_slot_owner(
+    owner: Option<Arc<dyn Send + Sync>>,
+    lent_fence: Option<Arc<dyn Send + Sync>>,
+) -> Option<Arc<dyn Send + Sync>> {
+    match (owner, lent_fence) {
+        (Some(owner), Some(lent_fence)) => Some(Arc::new((owner, lent_fence))),
+        (owner, lent_fence) => owner.or(lent_fence),
     }
 }
 
@@ -5469,9 +5509,9 @@ impl SetDisks {
         struct BatchCandidate<'a> {
             addr: &'a str,
             representative: &'a DiskStore,
-            slots: smallvec::SmallVec<[usize; 4]>,
+            slots: smallvec::SmallVec<usize, 4>,
         }
-        let mut candidates = smallvec::SmallVec::<[BatchCandidate<'_>; MAX_ERASURE_SET_DRIVE_COUNT]>::new();
+        let mut candidates = smallvec::SmallVec::<BatchCandidate<'_>, MAX_ERASURE_SET_DRIVE_COUNT>::new();
         for (slot, disk, remote, file_info) in remote_slots {
             let scanner_lease = scanner_publication_lease_tokens.and_then(|tokens| tokens[slot]);
             if !Self::ordinary_rename_batch_eligible(file_info, scanner_lease, multipart, incarnation_bound) {
@@ -5483,7 +5523,7 @@ impl SetDisks {
                 candidates.push(BatchCandidate {
                     addr: &remote.addr,
                     representative: disk,
-                    slots: smallvec::smallvec![slot],
+                    slots: smallvec::SmallVec::from([slot]),
                 });
             }
         }
@@ -5773,6 +5813,7 @@ impl SetDisks {
             scanner_publication_lease_tokens,
             scanner_publication_commit_scope,
             namespace_commit_guard,
+            lent_fence,
             rollback_receipt,
             multipart_proof_authority: _,
             multipart_commit_owner: _,
@@ -5820,7 +5861,10 @@ impl SetDisks {
                     file_infos: file_infos.clone(),
                     fence_tokens: fanout_fence_tokens,
                     paths: paths.clone(),
-                    namespace_owner: namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>),
+                    namespace_owner: rename_slot_owner(
+                        namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>),
+                        lent_fence,
+                    ),
                     publication_scope: scanner_publication_commit_scope,
                     write_quorum,
                     allow_batch,
@@ -5837,21 +5881,21 @@ impl SetDisks {
                 let mut success_count = 0usize;
                 let mut fanout_panic = 0usize;
                 let mut results_seen = 0usize;
-                let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> =
-                    smallvec::smallvec![false; disk_count];
+                let mut seen_slots: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> =
+                    std::iter::repeat_n(false, disk_count).collect();
                 let mut errs = vec![Some(DiskError::Unexpected); disk_count];
                 // Missing task results cannot prove that a disk mutation never ran.
-                let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
-                    smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
+                let mut dispatch_states: smallvec::SmallVec<RenameDispatchState, MAX_ERASURE_SET_DRIVE_COUNT> =
+                    std::iter::repeat_n(RenameDispatchState::MayHavePublished, disk_count).collect();
                 let mut signatures = RenameSignatureAgreement::default();
                 let mut data_dirs = Vec::new();
                 let mut cleanup_data_dirs = Vec::new();
-                let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
-                    smallvec::smallvec![None; disk_count];
+                let mut old_current_sizes: smallvec::SmallVec<Option<OldCurrentSize>, MAX_ERASURE_SET_DRIVE_COUNT> =
+                    std::iter::repeat_n(None, disk_count).collect();
                 let mut old_current_source_checked_count = 0usize;
                 let mut old_current_sources = Vec::new();
                 let mut capacity_scope_generation = None;
-                let mut cleanup_at_snapshot: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+                let mut cleanup_at_snapshot: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> = smallvec::SmallVec::new();
 
                 let mut tail_after_quorum_started = None;
                 let mut post_quorum_tail_deadline: Option<tokio::time::Instant> = None;
@@ -6056,7 +6100,7 @@ impl SetDisks {
                         .collect()
                 });
 
-                let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+                let mut backup_reclaims: smallvec::SmallVec<_, MAX_ERASURE_SET_DRIVE_COUNT> = smallvec::SmallVec::new();
                 let mut first_backup_path = None;
                 for (idx, disk) in coordinator_disks.iter().enumerate() {
                     if errs[idx].is_some() {
@@ -6110,10 +6154,12 @@ impl SetDisks {
                 }
 
                 let old_current_source_all_successful_checked = old_current_source_checked_count == success_count;
-                let all_online_local_succeeded = coordinator_disks.iter().zip(errs.iter()).all(|(disk, err)| match disk {
-                    Some(d) => d.is_local() && err.is_none(),
-                    None => true,
-                });
+                // A slot excluded after staging can still own a temporary shard.
+                // Only successful local renames on every slot prove the workspace is gone.
+                let all_online_local_succeeded = coordinator_disks
+                    .iter()
+                    .zip(errs.iter())
+                    .all(|(disk, err)| disk.as_ref().is_some_and(|disk| disk.is_local()) && err.is_none());
 
                 Some(RenameTailOutcome {
                     convergence: final_convergence,
@@ -6228,6 +6274,7 @@ impl SetDisks {
             scanner_publication_lease_tokens,
             scanner_publication_commit_scope,
             namespace_commit_guard,
+            lent_fence,
             rollback_receipt,
             multipart_proof_authority,
             multipart_commit_owner,
@@ -6284,9 +6331,12 @@ impl SetDisks {
         let multipart_commit_owner = logical_guards
             .as_ref()
             .map(|owner| Arc::new((namespace_commit_guard.clone(), owner.clone())) as Arc<dyn Send + Sync>);
-        let fanout_namespace_owner = multipart_commit_owner
-            .clone()
-            .or_else(|| namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>));
+        let fanout_namespace_owner = rename_slot_owner(
+            multipart_commit_owner
+                .clone()
+                .or_else(|| namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>)),
+            lent_fence,
+        );
         let fanout_namespace_commit_guard = namespace_commit_guard.clone();
         let is_meta_bucket = crate::bucket::utils::is_meta_bucketname(dst_bucket);
         let is_periodic_usage_snapshot = is_meta_bucket && Self::is_periodic_usage_snapshot_rename_target(dst_object);
@@ -6461,8 +6511,8 @@ impl SetDisks {
         let mut signatures = RenameSignatureAgreement::default();
         let mut data_dirs = Vec::new();
         let mut cleanup_data_dirs = Vec::new();
-        let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
-            smallvec::smallvec![None; disk_count];
+        let mut old_current_sizes: smallvec::SmallVec<Option<OldCurrentSize>, MAX_ERASURE_SET_DRIVE_COUNT> =
+            std::iter::repeat_n(None, disk_count).collect();
         let mut old_current_source_checked_count = 0usize;
         let mut old_current_source_all_successful_checked = true;
         let mut old_current_sources = Vec::new();
@@ -6518,9 +6568,10 @@ impl SetDisks {
                 namespace_commit_guard.clone(),
             )
         });
-        let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
-            smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
-        let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![false; disk_count];
+        let mut dispatch_states: smallvec::SmallVec<RenameDispatchState, MAX_ERASURE_SET_DRIVE_COUNT> =
+            std::iter::repeat_n(RenameDispatchState::MayHavePublished, disk_count).collect();
+        let mut seen_slots: smallvec::SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT> =
+            std::iter::repeat_n(false, disk_count).collect();
         let mut success_count = 0;
         for outcome in results {
             let idx = outcome.slot;
@@ -6695,7 +6746,7 @@ impl SetDisks {
         // `commit_rename_data_dir`, this must never negate the already-durable
         // ACK.
         let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
-        let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+        let mut backup_reclaims: smallvec::SmallVec<_, MAX_ERASURE_SET_DRIVE_COUNT> = smallvec::SmallVec::new();
         let mut first_backup_path = None;
         for (idx, disk) in disks.iter().enumerate() {
             if errs[idx].is_some() {
@@ -8172,7 +8223,7 @@ impl SetDisks {
 
     #[cfg(test)]
     pub(in crate::set_disk) async fn delete_prefix(&self, bucket: &str, prefix: &str) -> disk::error::Result<()> {
-        self.delete_prefix_with_scanner_publication_lease(bucket, prefix, None, None)
+        Self::delete_prefix_with_scanner_publication_lease(&self.get_disks_internal().await, bucket, prefix, None, None, false)
             .await
     }
 
@@ -8180,15 +8231,15 @@ impl SetDisks {
     /// lease fence. The fence is transient and never reaches disk metadata;
     /// remote deletes without a matching token fail closed before the RPC.
     pub(in crate::set_disk) async fn delete_prefix_with_scanner_publication_lease(
-        &self,
+        disks: &[Option<DiskStore>],
         bucket: &str,
         prefix: &str,
         scanner_publication_lease_tokens: Option<&HashMap<String, Uuid>>,
         scanner_publication_commit_scope: Option<crate::object_api::ScannerPublicationCommitScope>,
+        require_all_disks: bool,
     ) -> disk::error::Result<()> {
-        let disks = self.get_disks_internal().await;
-        let write_quorum = disks.len() / 2 + 1;
-        let fanout_fence_tokens = Self::scanner_publication_lease_tokens_for_disks(&disks, scanner_publication_lease_tokens)?;
+        let write_quorum = if require_all_disks { disks.len() } else { disks.len() / 2 + 1 };
+        let fanout_fence_tokens = Self::scanner_publication_lease_tokens_for_disks(disks, scanner_publication_lease_tokens)?;
 
         let mut futures = Vec::with_capacity(disks.len());
 
@@ -12145,7 +12196,7 @@ mod tests {
                             allow_early_stop,
                             PARITY,
                             MetadataBatching::Disabled,
-                            true,
+                            AbsencePolicy::ReturnWhenDecided,
                         ),
                     )
                     .await
@@ -12188,7 +12239,7 @@ mod tests {
         drop(dirs);
     }
 
-    /// Without the cutoff (absence proofs such as versioned PUT heads), the
+    /// Without the cutoff (for example, replication proxy lookups), the
     /// full-wait fan-out keeps waiting for a hung drive and records its answer,
     /// and the early-stop fan-out keeps its post-quorum straggler grace.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12213,7 +12264,7 @@ mod tests {
                 false,
                 PARITY,
                 MetadataBatching::Disabled,
-                false,
+                AbsencePolicy::Wait,
             )
             .await
         });
@@ -12259,7 +12310,7 @@ mod tests {
                         true,
                         PARITY,
                         MetadataBatching::Disabled,
-                        false,
+                        AbsencePolicy::Wait,
                     ),
                 )
                 .await
@@ -12314,7 +12365,7 @@ mod tests {
                         false,
                         PARITY,
                         MetadataBatching::Disabled,
-                        true,
+                        AbsencePolicy::ReturnWhenDecided,
                     ),
                 )
                 .await
@@ -15297,6 +15348,7 @@ mod tests {
                 .expect("a committed early-ACK tail must return final convergence");
             assert!(tail_outcome.cleanup.is_empty(), "a fresh tail has no old data directory to reclaim");
             assert!(tail_outcome.old_current_source_all_successful_checked);
+            assert!(tail_outcome.all_online_local_succeeded, "all local slots finished their renames");
             let final_convergence = tail_outcome.convergence;
             assert_eq!(
                 final_convergence,
@@ -15317,6 +15369,88 @@ mod tests {
                     "disk {idx} must expose the same committed metadata after background tail success and reopen"
                 );
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn versioned_put_early_ack_cleans_staged_shard_on_skipped_predecessor_disk() {
+        use crate::object_api::PutObjReader;
+        use crate::storage_api_contracts::{bucket::BUCKET_LIFECYCLE_LOCK_OBJECT, namespace::NamespaceLocking, object::ObjectIO};
+
+        async fn staged_directory(parent: &std::path::Path) -> std::path::PathBuf {
+            let mut entries = tokio::fs::read_dir(parent).await.expect("list staging directory");
+            while let Some(entry) = entries.next_entry().await.expect("read staging entry") {
+                if Uuid::parse_str(&entry.file_name().to_string_lossy()).is_ok() {
+                    return entry.path();
+                }
+            }
+            panic!("no staged directory under {parent:?}");
+        }
+
+        temp_env::async_with_vars([(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, Some("true"))], async {
+            let (dirs, disks, set) = crate::set_disk::hermetic_set_disks_isolated(4).await;
+            let bucket = "versioned-put-tail-cleanup";
+            let object = "skip-predecessor-disk";
+            for disk in &disks {
+                disk.make_volume(bucket).await.expect("create bucket volume");
+            }
+            let mut heals = set.capture_test_rename_tail_heals();
+            let incarnation = Uuid::new_v4();
+            // The isolated set has no ECStore to acquire a lifecycle fence for
+            // our fixture's incarnation. Hold the bucket read lock as its caller.
+            let lifecycle = set
+                .new_ns_lock(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT)
+                .await
+                .expect("create bucket lifecycle lock")
+                .get_read_lock(BARRIER_PAUSE_GUARD)
+                .await
+                .expect("hold the bucket lifecycle lock through tail repair");
+            let mut opts = ObjectOptions {
+                versioned: true,
+                expected_bucket_incarnation_id: Some(incarnation),
+                ..Default::default()
+            };
+            opts.add_bucket_lifecycle_lock_guard(&lifecycle);
+            let mut reader = PutObjReader::from_vec(vec![0x53; 1 << 20]);
+            // Hold two reads so the three-disk write quorum cannot finish while
+            // inspecting the staged part on the disk that will remain excluded.
+            let skipped = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_READ_VERSION);
+            let late = rename_fanout_barrier::arm(object, 1, rename_fanout_barrier::PHASE_READ_VERSION);
+            let mut put = Box::pin(set.put_object(bucket, object, &mut reader, &opts));
+            let deadline = tokio::time::Instant::now() + BARRIER_PAUSE_GUARD;
+            tokio::select! {
+                () = async {
+                    skipped.wait_until_paused_before(deadline).await;
+                    late.wait_until_paused_before(deadline).await;
+                } => {}
+                result = put.as_mut() => panic!("PUT must check the predecessor after staging: {result:?}"),
+            }
+            let staging = staged_directory(&dirs[0].path().join(RUSTFS_META_TMP_BUCKET)).await;
+            let part = staged_directory(&staging).await.join("part.1");
+            assert!(tokio::fs::metadata(&part).await.expect("external shard must be staged").len() > 0);
+
+            late.release();
+            let created = tokio::time::timeout(BARRIER_PAUSE_GUARD, put)
+                .await
+                .expect("the fourth predecessor read must not block quorum")
+                .expect("three healthy disks must commit");
+            let version = created.version_id.expect("versioned PUT").to_string();
+            let heal = tokio::time::timeout(BARRIER_PAUSE_GUARD, heals.recv())
+                .await
+                .expect("the missing replica needs repair")
+                .expect("receive partial-write repair");
+            assert_eq!(heal.object_version_id.as_deref(), Some(version.as_str()));
+            assert_eq!(heal.expected_bucket_incarnation_id, Some(incarnation));
+            assert!(!dirs[0].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE).exists());
+            tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
+                while tokio::fs::try_exists(&staging).await.expect("stat temporary workspace") {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the rename tail must reclaim the excluded disk's staging directory");
         })
         .await;
     }
@@ -17293,6 +17427,47 @@ mod tests {
 
             assert_eq!(err, DiskError::ErasureReadQuorum);
         });
+    }
+
+    #[test]
+    fn resolve_read_part_rejects_split_ties_and_missing_majority_in_slow_path() {
+        let part_a = read_part_test_part(1, "etag-a");
+        let part_b = read_part_test_part(1, "etag-b");
+        let missing = read_part_test_error(1, "file not found");
+
+        // 2 vs 2 split tie between two distinct part generations must fail closed.
+        let mut present_tie = vec![
+            Some(vec![part_a.clone()]),
+            Some(vec![part_b.clone()]),
+            Some(vec![part_a.clone()]),
+            Some(vec![part_b]),
+        ];
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut present_tie, 2)
+            .expect_err("2 vs 2 present tie must fail closed with ErasureReadQuorum");
+        assert_eq!(err, DiskError::ErasureReadQuorum);
+
+        // 2 vs 2 split tie between present and confirmed missing must fail closed.
+        let mut present_missing_tie = vec![
+            Some(vec![part_a.clone()]),
+            Some(vec![part_a.clone()]),
+            Some(vec![missing.clone()]),
+            Some(vec![missing.clone()]),
+        ];
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut present_missing_tie, 2)
+            .expect_err("2 vs 2 present/missing tie must fail closed with ErasureReadQuorum");
+        assert_eq!(err, DiskError::ErasureReadQuorum);
+
+        // When missing_count > max_present and both meet read_quorum, fail closed instead of returning present part.
+        let mut missing_beats_present = vec![
+            Some(vec![part_a.clone()]),
+            Some(vec![part_a]),
+            Some(vec![missing.clone()]),
+            Some(vec![missing.clone()]),
+            Some(vec![missing]),
+        ];
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut missing_beats_present, 2)
+            .expect_err("missing_count > max_present with competing present quorum must fail closed");
+        assert_eq!(err, DiskError::ErasureReadQuorum);
     }
 
     // Runs under a Tokio runtime like the sibling reservation tests:

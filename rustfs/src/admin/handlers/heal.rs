@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::admin::auth::{AdminRequestOrigin, authenticate_envelope_credentials_with_context, validate_admin_request};
+use crate::admin::auth::{
+    AdminRequestOrigin, AdminResourceScope, authenticate_envelope_credentials_with_context, validate_admin_request,
+    validate_admin_request_with_bucket_object,
+};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::app_context_from_envelope;
@@ -84,7 +87,7 @@ struct HealInitParams {
     since_seq: Option<u64>,
 }
 
-fn decode_heal_target(params: Params<'_, '_>) -> S3Result<(String, String)> {
+fn decode_heal_target(params: &Params<'_, '_>) -> S3Result<(String, String)> {
     // Decode captured URI bytes exactly once so a literal %2F does not alias a path separator.
     let bucket = percent_decode_str(params.get("bucket").unwrap_or_default())
         .decode_utf8()
@@ -99,7 +102,7 @@ fn decode_heal_target(params: Params<'_, '_>) -> S3Result<(String, String)> {
 }
 
 fn extract_heal_init_params(body: &Bytes, uri: &Uri, params: Params<'_, '_>) -> S3Result<HealInitParams> {
-    let (bucket, obj_prefix) = decode_heal_target(params)?;
+    let (bucket, obj_prefix) = decode_heal_target(&params)?;
     let mut hip = HealInitParams {
         bucket,
         obj_prefix,
@@ -349,7 +352,7 @@ struct BackgroundHealStatus<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum HealRuntimeState {
+pub enum HealRuntimeState {
     Disabled,
     Uninitialized,
     Idle,
@@ -380,19 +383,19 @@ fn background_heal_runtime_state(
     }
 }
 
-type BackgroundHealProgress = rustfs_heal::HealProgress;
+pub type BackgroundHealProgress = rustfs_heal::HealProgress;
 
 #[derive(Debug, Serialize)]
-struct BackgroundHealCoverage {
-    expected: usize,
-    responded: usize,
-    unknown: usize,
-    reasons: BTreeSet<BackgroundHealCoverageReason>,
+pub struct BackgroundHealCoverage {
+    pub expected: usize,
+    pub responded: usize,
+    pub unknown: usize,
+    pub reasons: BTreeSet<BackgroundHealCoverageReason>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum BackgroundHealCoverageReason {
+pub enum BackgroundHealCoverageReason {
     NotificationSystemUnavailable,
     PeerTopologyIncomplete,
     PeerStatusUnsupported,
@@ -405,6 +408,7 @@ struct ClusterHealStatusSnapshot {
     state: HealRuntimeState,
     operations: rustfs_heal::HealOperationsSnapshot,
     progress: Option<BackgroundHealProgress>,
+    completed_healed_objects: u64,
     complete: bool,
     coverage: BackgroundHealCoverage,
 }
@@ -456,6 +460,7 @@ fn aggregate_cluster_heal_status(snapshots: Vec<NodeHealStatusSnapshot>) -> Clus
     let mut info = BackgroundHealInfo::default();
     let mut operations = rustfs_heal::HealOperationsSnapshot::default();
     let mut progress = Vec::new();
+    let mut completed_healed_objects = 0u64;
     let mut any_services_enabled = false;
     let mut any_initialized = false;
 
@@ -471,6 +476,7 @@ fn aggregate_cluster_heal_status(snapshots: Vec<NodeHealStatusSnapshot>) -> Clus
             info.current_scan_mode = snapshot_info.current_scan_mode;
         }
         add_operations(&mut operations, snapshot.operations);
+        completed_healed_objects = completed_healed_objects.saturating_add(snapshot.completed_healed_objects);
         if let Some(next) = snapshot.progress {
             progress.push(next);
         }
@@ -493,6 +499,7 @@ fn aggregate_cluster_heal_status(snapshots: Vec<NodeHealStatusSnapshot>) -> Clus
         state,
         operations,
         progress,
+        completed_healed_objects,
         complete: true,
         coverage: BackgroundHealCoverage {
             expected: responded,
@@ -1450,7 +1457,7 @@ fn heal_channel_response_progress(
     heal_channel_response_status(response).expect("valid status fixture").progress
 }
 
-fn encode_background_heal_status(
+pub fn encode_background_heal_status(
     info: &BackgroundHealInfo,
     state: HealRuntimeState,
     heal_operations: rustfs_heal::HealOperationsSnapshot,
@@ -1464,7 +1471,8 @@ fn encode_background_heal_status(
     let read_repair_count = heal_operations
         .queued_by_source
         .read_repair
-        .saturating_add(heal_operations.active_by_source.read_repair);
+        .saturating_add(heal_operations.active_by_source.read_repair)
+        .saturating_add(heal_operations.retrying_by_source.read_repair);
     let status = BackgroundHealStatus {
         info,
         state,
@@ -1608,6 +1616,38 @@ fn validate_heal_admin_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>
     Box::pin(async move { authenticate_heal_admin_request(req).await.map(|_| ()) })
 }
 
+fn authenticate_heal_admin_request_with_scope<'a>(
+    req: &'a AdminRequest,
+    scope: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<String>> {
+    Box::pin(async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
+
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
+
+        validate_admin_request_with_bucket_object(
+            req.headers(),
+            &cred,
+            owner,
+            false,
+            vec![Action::AdminAction(AdminAction::HealAdminAction)],
+            AdminRequestOrigin::with_server_context(req.envelope()),
+            scope,
+        )
+        .await?;
+        Ok(cred.access_key)
+    })
+}
+
+pub(super) fn validate_heal_admin_request_with_scope<'a>(
+    req: &'a AdminRequest,
+    scope: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move { authenticate_heal_admin_request_with_scope(req, scope).await.map(|_| ()) })
+}
+
 const HISTORICAL_MARKER_RECOVERY_QUERY: &str = "historicalMarkerRecovery";
 
 fn historical_marker_recovery_requested(uri: &Uri) -> S3Result<bool> {
@@ -1642,7 +1682,7 @@ fn validate_historical_marker_target(bucket: &str, object: &str, request_bucket:
 }
 
 async fn recover_historical_markers(mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-    let (bucket, object) = decode_heal_target(params)?;
+    let (bucket, object) = decode_heal_target(&params)?;
     let store = crate::admin::runtime_sources::object_store_from_envelope(req.envelope())
         .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is not ready"))?;
     let body = req
@@ -1666,7 +1706,16 @@ pub struct HealHandler {}
 #[async_trait::async_trait]
 impl Operation for HealHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_heal_admin_request(&req).await?;
+        // A malformed target still authenticates first and is then rejected by
+        // the existing query/body parsers below; a valid target is scoped so
+        // bucket- or prefix-restricted Heal grants cannot reach another target.
+        let target = decode_heal_target(&params);
+        let scope = match target.as_ref() {
+            Ok((bucket, prefix)) if !bucket.is_empty() && !prefix.is_empty() => AdminResourceScope::bucket_object(bucket, prefix),
+            Ok((bucket, _)) => AdminResourceScope::bucket(bucket),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        authenticate_heal_admin_request_with_scope(&req, scope).await?;
         if historical_marker_recovery_requested(req.uri())? {
             return recover_historical_markers(req, params).await;
         }
@@ -1985,19 +2034,13 @@ impl Operation for BackgroundHealStatusHandler {
         let notification_system = context.notification_system().handle();
 
         let local_info = read_background_heal_info(store).await;
-        // Sample verified completed heal statistics before active progress so a task
-        // completing mid-poll cannot be counted in both snapshots.
-        let completed_healed_objects = match rustfs_heal::get_heal_manager() {
-            Some(manager) => manager.get_statistics().await.total_objects_healed,
-            None => 0,
-        };
         let cluster_status = read_cluster_heal_status(local_info, notification_system.as_deref(), expected_nodes).await?;
         let body = encode_background_heal_status(
             &cluster_status.info,
             cluster_status.state,
             cluster_status.operations,
             cluster_status.progress,
-            completed_healed_objects,
+            cluster_status.completed_healed_objects,
             cluster_status.complete,
             &cluster_status.coverage,
         )?;
@@ -3873,6 +3916,29 @@ mod tests {
     }
 
     #[test]
+    fn test_background_heal_status_counts_retrying_read_repair_items() {
+        let info = BackgroundHealInfo::default();
+        let coverage = BackgroundHealCoverage {
+            expected: 1,
+            responded: 1,
+            unknown: 0,
+            reasons: std::collections::BTreeSet::new(),
+        };
+        let mut operations = rustfs_heal::HealOperationsSnapshot::default();
+        operations.queued_by_source.read_repair = 1;
+        operations.active_by_source.read_repair = 2;
+        operations.retrying_by_source.read_repair = 3;
+
+        let encoded = encode_background_heal_status(&info, HealRuntimeState::Active, operations, None, 0, true, &coverage)
+            .expect("background heal status should serialize");
+        let json: serde_json::Value = serde_json::from_slice(&encoded).expect("valid json");
+        assert_eq!(
+            json["read_repair_count"], 6,
+            "read_repair_count must include queued + active + retrying read repairs"
+        );
+    }
+
+    #[test]
     fn test_cluster_heal_status_aggregates_active_peer_independent_of_request_node() {
         let local = NodeHealStatusSnapshot::for_test(
             true,
@@ -4019,16 +4085,84 @@ mod tests {
             BackgroundHealInfo::default(),
             operations(u64::MAX),
             Some(progress(u64::MAX)),
-        );
-        let one = NodeHealStatusSnapshot::for_test(true, true, BackgroundHealInfo::default(), operations(1), Some(progress(1)));
+        )
+        .with_completed_healed_objects(u64::MAX);
+        let one = NodeHealStatusSnapshot::for_test(true, true, BackgroundHealInfo::default(), operations(1), Some(progress(1)))
+            .with_completed_healed_objects(1);
 
         let status = aggregate_cluster_heal_status(vec![saturated, one]);
         assert_eq!(status.operations, operations(u64::MAX));
+        assert_eq!(status.completed_healed_objects, u64::MAX);
         let progress = status.progress.expect("progress");
         assert_eq!(progress.objects_scanned, u64::MAX);
         assert_eq!(progress.objects_healed, u64::MAX);
         assert_eq!(progress.objects_failed, u64::MAX);
         assert_eq!(progress.bytes_processed, u64::MAX);
+    }
+
+    #[test]
+    fn test_cluster_heal_status_keeps_healed_items_monotonic_when_peer_completes() {
+        let local_idle = NodeHealStatusSnapshot::for_test(
+            true,
+            true,
+            BackgroundHealInfo::default(),
+            rustfs_heal::HealOperationsSnapshot::default(),
+            None,
+        );
+        let peer_active = NodeHealStatusSnapshot::for_test(
+            true,
+            true,
+            BackgroundHealInfo::default(),
+            rustfs_heal::HealOperationsSnapshot {
+                active_tasks: 1,
+                ..Default::default()
+            },
+            Some(NodeHealProgress {
+                objects_scanned: 7,
+                objects_healed: 5,
+                progress_state: rustfs_heal::heal::progress::HealProgressState::Running,
+                ..Default::default()
+            }),
+        );
+        let during = aggregate_cluster_heal_status(vec![local_idle.clone(), peer_active]);
+        let during_body = encode_background_heal_status(
+            &during.info,
+            during.state,
+            during.operations,
+            during.progress,
+            during.completed_healed_objects,
+            during.complete,
+            &during.coverage,
+        )
+        .expect("encode during-heal status");
+        let during_json: serde_json::Value = serde_json::from_slice(&during_body).expect("parse during JSON");
+        assert_eq!(during_json["healed_items"], 5);
+
+        let peer_finished = NodeHealStatusSnapshot::for_test(
+            true,
+            true,
+            BackgroundHealInfo::default(),
+            rustfs_heal::HealOperationsSnapshot::default(),
+            None,
+        )
+        .with_completed_healed_objects(5);
+        let after = aggregate_cluster_heal_status(vec![local_idle, peer_finished]);
+        assert_eq!(after.completed_healed_objects, 5);
+        let after_body = encode_background_heal_status(
+            &after.info,
+            after.state,
+            after.operations,
+            after.progress,
+            after.completed_healed_objects,
+            after.complete,
+            &after.coverage,
+        )
+        .expect("encode post-heal status");
+        let after_json: serde_json::Value = serde_json::from_slice(&after_body).expect("parse after JSON");
+        assert_eq!(
+            after_json["healed_items"], 5,
+            "healed_items must remain monotonic when peer B finishes and leaves the active progress list"
+        );
     }
 
     #[test]
@@ -4604,5 +4738,27 @@ mod tests {
         assert_eq!(content_type, Some("application/json"),);
         let content_length = headers.get(CONTENT_LENGTH).and_then(|value| value.to_str().ok());
         assert_eq!(content_length, Some("2"),);
+    }
+
+    #[test]
+    fn ghsa_cq6h_heal_handler_scopes_authorization_to_the_request_target() {
+        let src = include_str!("heal.rs");
+        let handler = src
+            .split("impl Operation for HealHandler")
+            .nth(1)
+            .and_then(|block| block.split("if historical_marker_recovery_requested").next())
+            .expect("HealHandler block must precede query handling");
+        assert!(handler.contains("authenticate_heal_admin_request_with_scope(&req, scope).await?;"));
+        assert!(handler.contains("AdminResourceScope::bucket_object(bucket, prefix)"));
+        assert!(handler.contains("AdminResourceScope::bucket(bucket)"));
+
+        let helper = src
+            .split("fn authenticate_heal_admin_request_with_scope")
+            .nth(1)
+            .and_then(|block| block.split("pub(super) fn validate_heal_admin_request_with_scope").next())
+            .expect("scoped heal gate must exist");
+        assert!(helper.contains("validate_admin_request_with_bucket_object("));
+        assert!(helper.contains("AdminRequestOrigin::with_server_context(req.envelope())"));
+        assert!(helper.contains("AdminAction::HealAdminAction"));
     }
 }

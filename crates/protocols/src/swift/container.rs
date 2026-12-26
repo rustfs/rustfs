@@ -309,6 +309,7 @@ pub async fn create_container(account: &str, container: &str, credentials: &Cred
             &bucket_name,
             &MakeBucketOptions {
                 force_create: false,
+                create_only: false,
                 lock_enabled: false,
                 versioning_enabled: false,
                 created_at: None,
@@ -567,6 +568,8 @@ pub async fn delete_container(account: &str, container: &str, credentials: &Cred
                 sanitize_storage_error("Container deletion", e)
             }
         })?;
+
+    super::storage_api::finalize_swift_bucket_delete(&bucket_name).await;
 
     Ok(())
 }

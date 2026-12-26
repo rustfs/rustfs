@@ -40,6 +40,7 @@ mod overwrite_rollback_test;
 mod publication_log;
 mod replication_delete_marker_test;
 mod replication_quota_test;
+mod rpc_secret_rotation_test;
 mod s3_basic_test;
 mod s3_during_data_movement_test;
 mod scanner_cluster_observation_test;

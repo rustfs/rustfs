@@ -97,7 +97,7 @@ pub(crate) mod ecstore_rebalance {
 }
 
 mod ecstore_rpc {
-    pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
+    pub(crate) use crate::storage::storage_api::ecstore_rpc::{PeerLiveEventsFilter, PeerRestClient};
 }
 
 mod ecstore_storage {
@@ -119,6 +119,7 @@ pub(crate) type EndpointServerPools = ecstore_layout::EndpointServerPools;
 pub(crate) type MetricType = ecstore_metrics::MetricType;
 pub(crate) type NotificationSys = ecstore_notification::NotificationSys;
 pub(crate) type ClusterTierDailyStats = ecstore_notification::ClusterTierDailyStats;
+pub(crate) type PeerLiveEventsFilter = ecstore_rpc::PeerLiveEventsFilter;
 pub(crate) type PeerRestClient = ecstore_rpc::PeerRestClient;
 #[cfg(test)]
 pub(crate) type RebalSaveOpt = ecstore_rebalance::RebalSaveOpt;
@@ -1158,7 +1159,7 @@ pub(crate) mod rebalance {
 }
 
 pub(crate) mod runtime {
-    pub(crate) use super::{ECStore, EndpointServerPools, NotificationSys, PeerRestClient};
+    pub(crate) use super::{ECStore, EndpointServerPools, NotificationSys, PeerLiveEventsFilter, PeerRestClient};
 
     #[cfg(test)]
     pub(crate) use super::{Endpoint, Endpoints, PoolEndpoints};

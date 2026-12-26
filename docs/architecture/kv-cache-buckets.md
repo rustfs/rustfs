@@ -2,7 +2,13 @@
 
 **Use this when:** you design, implement, or review storage for an LLM KV cache (an inference engine's offloaded attention and state pages) in RustFS, change the lockless cache-bucket path, or need to know which object-store guarantees a cache bucket gives up and what replaces them.
 
-Status: the `kv-cache` bucket engine, the first engine on the [bucket engine framework](bucket-engines.md), implements this design in `crates/kvcache` (store core) and `rustfs/src/kvcache_engine` (routing, batch operations, peers), built with the `bucket-engines` feature. The lockless mode (`RUSTFS_LOCKLESS_CACHE_BUCKETS`, `crates/ecstore/src/bucket/lockless_cache.rs`) is a separate, lighter option that keeps the erasure-coded object layout.
+The `kv-cache` bucket engine implements this design in `crates/kvcache` (store core) and `rustfs/src/kvcache_engine` (routing, batch operations, peers). The lockless mode (`RUSTFS_LOCKLESS_CACHE_BUCKETS`, `crates/ecstore/src/bucket/lockless_cache.rs`) is a separate, lighter option that keeps the erasure-coded object layout.
+
+## Build and deployment
+
+The default and `full` server builds include the `bucket-engines` Cargo feature. A node with local drives registers `kv-cache` at startup. Creating a cache bucket still requires the root identity and the explicit `x-rustfs-bucket-engine: kv-cache` header; a non-root caller with `s3:CreateBucket` cannot select a storage engine. Ordinary buckets keep their existing storage, and the test-only `memory` engine remains opt-in. See [Bucket Engines](bucket-engines.md) for binding and authorization.
+
+Upgrade every node before creating a KV cache bucket. To omit KV support while retaining the other default features, use `cargo build --release --locked -p rustfs --bin rustfs --no-default-features --features ftps,webdav,gcs`. With `--no-default-features`, either `bucket-engines` or `full` enables KV support. The separate `RUSTFS_LOCKLESS_CACHE_BUCKETS` setting keeps the erasure-coded object layout. Before rolling back to a build without the engine, retire any KV cache buckets that clients still use. A node without the engine refuses requests to bound buckets and cannot serve those entries from the ordinary object store.
 
 ## Why a separate engine
 
@@ -37,6 +43,8 @@ Model weights and every other bucket keep the erasure-coded object layer and its
 
 ## Cross-node access
 
+Inline `batch-read` admits up to 32 MiB of values in request order. A value that does not fit appears as a miss, and a later smaller value can still fit. Single-owner reads take one round trip. For multiple owners the coordinator queries `peer-read-sizes` in parallel, then sends only the selected keys and each owner's byte allowance. During a rolling upgrade a peer without size queries uses bounded single-key HEAD lookups and the original batch request format. Unavailable owners and oversized replies count as misses. Clients can split large requests or route directly to owners to avoid the sizing round trip.
+
 Ownership decides where an entry's bytes live, not who can reach them. The cache is one distributed store:
 
 - **Any client reaches any key.** An inference process on any node can query, read, and write every key, whichever node owns it. An acknowledged write is visible to clients on every node.
@@ -54,7 +62,7 @@ Ownership decides where an entry's bytes live, not who can reach them. The cache
 ## Storage format
 
 - **Location:** each owner keeps its data under the framework's engine directory on each cache drive, `.rustfs.sys/engines/kv-cache/<bucket-incarnation>/`. The scanner, heal, bucket listing, and the delete-recovery volume walk skip it.
-- **Segments:** a segment is one preallocated file (`fallocate`) of fixed size, written append-only by one writer per drive with `O_DIRECT` aligned I/O and sealed when full or old. A background allocator keeps a small number of empty segments ready on each drive so allocation never waits on the filesystem.
+- **Segments:** a segment is one preallocated file (`fallocate`) of fixed size, written append-only by one writer per drive with `O_DIRECT` aligned I/O and sealed when full or old. A background allocator keeps up to the configured number of empty segments ready on each drive so allocation never waits on the filesystem; the default config reserves none, and every allocation checks filesystem usage and skips or refuses the segment when it would cross the high watermark.
 - **Entries:** each entry is a header (format version, key, value length, value checksum, write time) followed by the value, aligned to the I/O block size so values can be read straight into registered memory. The checksum is CRC32C. A sealed segment ends with a footer that lists its entries.
 - **Index:** each owner keeps an in-memory map from key to (drive, segment, offset, length) for the keys it holds, plus per-segment age and live-byte counts. At startup it rebuilds the map from sealed-segment footers and by scanning the open segment's headers; entries that fail their checksum are dropped. There is no persistent metadata store and no write-ahead log.
 - **Write-if-absent:** a write of a key already in the index returns success without writing. Concurrent writers of a new key may both append; the index keeps the first complete entry and the other copy is reclaimed with its segment.
@@ -85,7 +93,7 @@ Each owner may keep a bounded set of recently written and recently read entries 
 Deletion is bulk and local by construction, so it cannot fall behind writes the way per-object deletes do.
 
 - **Unit of eviction:** a sealed segment. Dropping it removes its keys from the index and unlinks one file. No locks, no quorum, no delete records, and no other node is involved.
-- **Capacity:** every few seconds each owner reads `statvfs` for each cache drive, so data that does not belong to RustFS counts too. Above the high watermark it drops its oldest segments on that drive until usage falls below the low watermark. Above the emergency watermark it refuses new entries on that drive with a distinct cache-full error that clients treat as a skipped write.
+- **Capacity:** every few seconds each owner measures file system usage for each cache drive with `statvfs` on Unix or `GetDiskFreeSpaceExW` on Windows. Files outside RustFS also count toward the watermarks. Above the high watermark it drops its oldest segments on that drive until usage falls below the low watermark. Above the emergency watermark it refuses new entries on that drive with a distinct cache-full error that clients treat as a skipped write.
 - **Age:** segments older than the bucket's maximum age are dropped even when space remains, so stale model or prompt versions do not linger.
 - **Hot prefixes survive:** a read that hits an entry in an old segment may rewrite it into the open segment (promotion), so prefixes in use move forward and only cold prefixes age out. Prompt heads shared by many conversations are the last to go, and a dropped segment removes prefix tails before the heads they depend on.
 - **Namespaces:** per-model or per-tenant key prefixes may carry their own share of capacity; the evictor drops the over-share prefix's oldest segments first, which requires those prefixes to write to their own segments.
@@ -105,7 +113,7 @@ Deletion is bulk and local by construction, so it cannot fall behind writes the 
 
 ## Configuration
 
-The engine config lives in the bucket's engine entry ([bucket-engines.md](bucket-engines.md)). Its fields are the replication factor, the cache drives to use, segment size and maximum age, the number of preallocated segments per drive, the memory-tier budget, the high, low, and emergency watermarks, per-prefix capacity shares, and the transfer concurrency limits.
+The engine config lives in the bucket's engine entry ([bucket-engines.md](bucket-engines.md)). Its fields are the replication factor, the cache drives to use, segment size and maximum age, the number of preallocated segments per drive (default 0), the memory-tier budget, the high, low, and emergency watermarks, per-prefix capacity shares, and the transfer concurrency limits.
 
 ## Lessons from 3FS
 

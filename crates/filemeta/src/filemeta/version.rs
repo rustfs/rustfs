@@ -2841,7 +2841,7 @@ impl MetaObject {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_sys.len() as u32)?;
-            let mut sorted_meta_sys: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_sys.len());
+            let mut sorted_meta_sys: SmallVec<_, INLINE_METADATA_SORT_ENTRIES> = SmallVec::with_capacity(self.meta_sys.len());
             sorted_meta_sys.extend(self.meta_sys.iter());
             sorted_meta_sys.sort_unstable_by_key(|(a, _)| *a);
             for &(k, v) in &sorted_meta_sys {
@@ -2856,7 +2856,7 @@ impl MetaObject {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_user.len() as u32)?;
-            let mut sorted_meta_user: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_user.len());
+            let mut sorted_meta_user: SmallVec<_, INLINE_METADATA_SORT_ENTRIES> = SmallVec::with_capacity(self.meta_user.len());
             sorted_meta_user.extend(self.meta_user.iter());
             sorted_meta_user.sort_unstable_by_key(|(a, _)| *a);
             for &(k, v) in &sorted_meta_user {
@@ -4415,122 +4415,59 @@ impl FileInfoOpts {
     }
 }
 
-async fn read_more<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    buf: &mut Vec<u8>,
-    total_size: usize,
-    read_size: usize,
-    has_full: bool,
-) -> Result<()> {
-    use tokio::io::AsyncReadExt;
-    let has = buf.len();
-
-    if has >= read_size {
-        return Ok(());
+// Both raw readers must use the same boundary. The payload decoder checks
+// header_ver and meta_ver independently of the XL2 container minor.
+fn raw_xl_meta_len(prefix: &[u8], size: usize) -> Result<usize> {
+    let (body, major, minor) = FileMeta::check_xl2_v1(prefix)?;
+    if major != 1 {
+        return Err(Error::other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Unknown major metadata version",
+        )));
+    }
+    if minor == 0 {
+        return Ok(size);
     }
 
-    if has_full || read_size > total_size {
-        return Err(Error::other(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Unexpected EOF")));
+    let (len, rest) = FileMeta::read_bytes_header(body)?;
+    let end = (len as usize)
+        .checked_add(prefix.len() - rest.len())
+        .ok_or(Error::FileCorrupt)?;
+    if minor == 1 {
+        if end > size {
+            return Err(Error::other(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Unexpected EOF")));
+        }
+        return Ok(end);
     }
 
-    let extra = read_size - has;
-    if buf.capacity() >= read_size {
-        // Extend the buffer if we have enough space.
-        buf.resize(read_size, 0);
-    } else {
-        buf.extend(vec![0u8; extra]);
-    }
-
-    reader.read_exact(&mut buf[has..]).await?;
-    Ok(())
+    // From 1.2 onward the envelope includes a fixed-width MessagePack CRC.
+    end.checked_add(MSGP_UINT32_SIZE)
+        .filter(|&want| want <= size)
+        .ok_or(Error::FileCorrupt)
 }
 
 pub async fn read_xl_meta_no_data<R: AsyncRead + Unpin>(reader: &mut R, size: usize) -> Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
 
-    let mut initial = size;
-    let mut has_full = true;
-
-    if initial > META_DATA_READ_DEFAULT {
-        initial = META_DATA_READ_DEFAULT;
-        has_full = false;
-    }
-
+    let initial = size.min(META_DATA_READ_DEFAULT);
     let mut buf = vec![0u8; initial];
     reader.read_exact(&mut buf).await?;
-
-    let (tmp_buf, major, minor) = FileMeta::check_xl2_v1(&buf)?;
-
-    match major {
-        1 => match minor {
-            0 => {
-                read_more(reader, &mut buf, size, size, has_full).await?;
-                Ok(buf)
-            }
-            1..=3 => {
-                let (sz, tmp_buf) = FileMeta::read_bytes_header(tmp_buf)?;
-                let mut want = sz as usize + (buf.len() - tmp_buf.len());
-
-                if minor < 2 {
-                    read_more(reader, &mut buf, size, want, has_full).await?;
-                    buf.truncate(want);
-                    return Ok(buf);
-                }
-
-                let want_max = usize::min(want + MSGP_UINT32_SIZE, size);
-                read_more(reader, &mut buf, size, want_max, has_full).await?;
-
-                if buf.len() < want {
-                    return Err(Error::FileCorrupt);
-                }
-
-                // The metadata block is followed by a 5-byte msgp uint32 CRC trailer;
-                // a file truncated inside the trailer is corrupt, not a shorter meta.
-                let crc_size = 5;
-                if buf.len() - want < crc_size {
-                    return Err(Error::FileCorrupt);
-                }
-
-                want += crc_size;
-
-                buf.truncate(want);
-                Ok(buf)
-            }
-            _ => Err(Error::other(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Unknown minor metadata version",
-            ))),
-        },
-        _ => Err(Error::other(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Unknown major metadata version",
-        ))),
+    let want = raw_xl_meta_len(&buf, size)?;
+    if want > initial {
+        buf.try_reserve_exact(want - initial).map_err(Error::other)?;
+        buf.resize(want, 0);
+        reader.read_exact(&mut buf[initial..]).await?;
+    } else {
+        buf.truncate(want);
     }
+    Ok(buf)
 }
 
-/// Synchronous twin of [`read_more`].
-///
-/// Line-for-line mirror of the async version; the only difference is that
-/// `reader.read_exact(&mut buf[has..]).await?` becomes the blocking
-/// `std::io::Read::read_exact`. std's `read_exact` reports the same
-/// `ErrorKind::UnexpectedEof` on a short read as tokio's, so the `?`
-/// conversion into [`Error`] is identical. Kept in lockstep with `read_more`
-/// so the two paths stay byte-for-byte equivalent (see equivalence tests).
-fn read_more_sync<R: std::io::Read>(
-    reader: &mut R,
-    buf: &mut Vec<u8>,
-    total_size: usize,
-    read_size: usize,
-    has_full: bool,
-) -> Result<()> {
+fn read_more_sync<R: std::io::Read>(reader: &mut R, buf: &mut Vec<u8>, read_size: usize) -> Result<()> {
     let has = buf.len();
 
     if has >= read_size {
         return Ok(());
-    }
-
-    if has_full || read_size > total_size {
-        return Err(Error::other(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Unexpected EOF")));
     }
 
     let extra = read_size - has;
@@ -4545,74 +4482,14 @@ fn read_more_sync<R: std::io::Read>(
     Ok(())
 }
 
-/// Synchronous twin of [`read_xl_meta_no_data`].
-///
-/// Byte-for-byte equivalent to the async version for any input: the parsing
-/// logic (`check_xl2_v1` / `read_bytes_header` / major-minor branches / `want`
-/// computation / 5-byte CRC trailer handling / `truncate` / `FileCorrupt` /
-/// `InvalidData` / `UnexpectedEof`) is copied verbatim; only the reads switch
-/// from async `read_exact(...).await` to blocking `std::io::Read::read_exact`.
-/// This lets a caller fold open+fstat+read into a single `spawn_blocking`
-/// closure without changing any observable result.
+/// Synchronous twin of [`read_xl_meta_no_data`] for blocking filesystem operations.
 pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) -> Result<Vec<u8>> {
-    let mut initial = size;
-    let mut has_full = true;
-
-    if initial > META_DATA_READ_DEFAULT {
-        initial = META_DATA_READ_DEFAULT;
-        has_full = false;
-    }
-
     let mut buf = Vec::new();
-    read_more_sync(reader, &mut buf, size, initial, false)?;
-
-    let (tmp_buf, major, minor) = FileMeta::check_xl2_v1(&buf)?;
-
-    match major {
-        1 => match minor {
-            0 => {
-                read_more_sync(reader, &mut buf, size, size, has_full)?;
-                Ok(buf)
-            }
-            1..=3 => {
-                let (sz, tmp_buf) = FileMeta::read_bytes_header(tmp_buf)?;
-                let mut want = sz as usize + (buf.len() - tmp_buf.len());
-
-                if minor < 2 {
-                    read_more_sync(reader, &mut buf, size, want, has_full)?;
-                    buf.truncate(want);
-                    return Ok(buf);
-                }
-
-                let want_max = usize::min(want + MSGP_UINT32_SIZE, size);
-                read_more_sync(reader, &mut buf, size, want_max, has_full)?;
-
-                if buf.len() < want {
-                    return Err(Error::FileCorrupt);
-                }
-
-                // The metadata block is followed by a 5-byte msgp uint32 CRC trailer;
-                // a file truncated inside the trailer is corrupt, not a shorter meta.
-                let crc_size = 5;
-                if buf.len() - want < crc_size {
-                    return Err(Error::FileCorrupt);
-                }
-
-                want += crc_size;
-
-                buf.truncate(want);
-                Ok(buf)
-            }
-            _ => Err(Error::other(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Unknown minor metadata version",
-            ))),
-        },
-        _ => Err(Error::other(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Unknown major metadata version",
-        ))),
-    }
+    read_more_sync(reader, &mut buf, size.min(META_DATA_READ_DEFAULT))?;
+    let want = raw_xl_meta_len(&buf, size)?;
+    read_more_sync(reader, &mut buf, want)?;
+    buf.truncate(want);
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -7122,6 +6999,38 @@ mod read_xl_meta_sync_equivalence_tests {
         a
     }
 
+    /// Deletes read `xl.meta` through the raw reader first, so an object that
+    /// `FileMeta::load` accepts must not be rejected there.
+    #[tokio::test]
+    async fn aistor_v1_4_object_is_readable_and_deletable() {
+        let mut buf = crate::test_data::create_minio_large_object_xlmeta().expect("MinIO multipart fixture");
+        buf[6..8].copy_from_slice(&4u16.to_le_bytes());
+
+        let raw = assert_equivalent("aistor-v1.4", &buf, buf.len()).await.unwrap();
+        let mut meta = FileMeta::load(&raw).unwrap();
+        let object = meta.get_idx(0).unwrap().object.unwrap();
+        assert!(object.data_dir.is_some(), "fixture must own a data directory");
+
+        let request = FileInfo {
+            version_id: object.version_id,
+            ..Default::default()
+        };
+        assert_eq!(meta.delete_version(&request).unwrap(), object.data_dir);
+        assert!(meta.versions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn impossible_v1_4_length_fails_before_continuation_read() {
+        let mut prefix = header(1, 4);
+        prefix.extend_from_slice(&bin32_prefix(u32::MAX));
+        prefix.resize(META_DATA_READ_DEFAULT, 0);
+        // Both readers have enough information to reject the claim from the first page.
+        let error = assert_equivalent("oversized-v1.4", &prefix, prefix.len() + 1)
+            .await
+            .expect_err("declared metadata exceeds the file size");
+        assert_eq!(error, Error::FileCorrupt);
+    }
+
     #[tokio::test]
     async fn equivalence_across_all_paths() {
         // (a) v1.0: whole-file read path.
@@ -7155,8 +7064,15 @@ mod read_xl_meta_sync_equivalence_tests {
             let out = assert_equivalent("v1.3", &buf, len).await.unwrap();
             assert_eq!(out.len(), 8 + 5 + 20 + 5, "v1.3 -> header+prefix+meta+crc");
         }
+        // v1.4 (MinIO AIStor): same framing as v1.3, inline data still dropped.
+        {
+            let buf = build_v1x(4, 20, 5, 100);
+            let len = buf.len();
+            let out = assert_equivalent("v1.4", &buf, len).await.unwrap();
+            assert_eq!(out, buf[..8 + 5 + 20 + 5], "v1.4 -> header+prefix+meta+crc");
+        }
 
-        // (c) size > META_DATA_READ_DEFAULT: initial 4KiB read then read_more.
+        // (c) size > META_DATA_READ_DEFAULT: initial 4KiB read then a continuation.
         {
             let meta_len = 5000; // total = 8 + 5 + 5000 + 5 = 5018 > 4096
             let buf = build_v1x(3, meta_len, 5, 0);
@@ -7182,7 +7098,7 @@ mod read_xl_meta_sync_equivalence_tests {
             assert_eq!(e, Error::FileCorrupt);
         }
 
-        // (f) unknown major / unknown minor -> InvalidData.
+        // (f) unknown major -> InvalidData.
         // Unknown major: major=0 passes check_xl2_v1 (0 <= MAJOR) but misses the
         // `1 =>` arm.
         {
@@ -7191,15 +7107,6 @@ mod read_xl_meta_sync_equivalence_tests {
             assert_eq!(
                 e,
                 Error::other(std::io::Error::new(std::io::ErrorKind::InvalidData, "Unknown major metadata version"))
-            );
-        }
-        // Unknown minor: major=1, minor=4 misses the `0` and `1..=3` arms.
-        {
-            let buf = header(1, 4);
-            let e = assert_equivalent("unknown-minor", &buf, buf.len()).await.unwrap_err();
-            assert_eq!(
-                e,
-                Error::other(std::io::Error::new(std::io::ErrorKind::InvalidData, "Unknown minor metadata version"))
             );
         }
 
@@ -7211,7 +7118,7 @@ mod read_xl_meta_sync_equivalence_tests {
             let out = assert_equivalent("want-exact-fit", &buf, len).await.unwrap();
             assert_eq!(out, buf);
         }
-        // Inline data past the trailer: truncate drops it, want_max clamps below size.
+        // Inline data past the trailer: truncate drops it.
         {
             let buf = build_v1x(3, 20, 5, 100); // size = want+5+100
             let len = buf.len();
@@ -7219,7 +7126,7 @@ mod read_xl_meta_sync_equivalence_tests {
             assert_eq!(out.len(), 8 + 5 + 20 + 5, "inline data is dropped by truncate");
         }
 
-        // (h) read_more's own read_exact hits EOF (has_full=false, read_size
+        // (h) The continuation hits EOF (envelope length
         // within claimed size but the reader is physically shorter).
         {
             // prefix claims a 5000-byte meta so size=5018, but only 4100 bytes exist.

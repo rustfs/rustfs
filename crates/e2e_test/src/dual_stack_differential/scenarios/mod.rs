@@ -23,7 +23,7 @@
 mod extra;
 
 use super::compare::{Observation, WireHead};
-use crate::common::{RustFSTestEnvironment, build_test_s3_config};
+use crate::common::RustFSTestEnvironment;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextRef;
 use aws_sdk_s3::config::retry::RetryConfig;
@@ -327,7 +327,8 @@ impl Recorder {
 }
 
 fn client(env: &RustFSTestEnvironment, capture: &ResponseCapture, access_key: &str, secret_key: &str) -> Client {
-    let config = build_test_s3_config(&env.url, access_key, secret_key, None, "dual-stack-differential")
+    let config = env
+        .s3_config(access_key, secret_key)
         .to_builder()
         // One request, one response: a retry would hide the first answer.
         .retry_config(RetryConfig::disabled())
@@ -1173,7 +1174,8 @@ mod tests {
 
     #[tokio::test]
     async fn head_object_receipt_uses_the_transmitted_headers_before_the_sdk_derives_expires_string() {
-        use super::{Client, Recorder, ResponseCapture, RetryConfig, build_test_s3_config, none};
+        use super::{Client, Recorder, ResponseCapture, RetryConfig, none};
+        use crate::common::build_test_s3_config;
         use crate::dual_stack_differential::compare::PairedReceipts;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

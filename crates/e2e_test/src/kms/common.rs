@@ -22,7 +22,7 @@
 //! - KMS backend configuration (Local and Vault)
 //! - SSE encryption testing utilities
 
-use crate::common::{RustFSTestEnvironment, awscurl_get, awscurl_post, init_logging as common_init_logging, local_http_client};
+use crate::common::{RustFSTestEnvironment, admin_ok, awscurl_post, init_logging as common_init_logging, local_http_client};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
@@ -132,20 +132,10 @@ pub async fn kms_admin_request(
 // KMS-specific helper functions
 /// Configure KMS backend via admin API
 pub async fn configure_kms(
-    base_url: &str,
+    env: &RustFSTestEnvironment,
     config_json: &str,
-    access_key: &str,
-    secret_key: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let response = kms_admin_request(
-        base_url,
-        http::Method::POST,
-        "/rustfs/admin/v3/kms/configure",
-        Some(config_json),
-        access_key,
-        secret_key,
-    )
-    .await?;
+    let response = admin_ok(env, http::Method::POST, "/rustfs/admin/v3/kms/configure", Some(config_json.to_owned())).await?;
     let response: serde_json::Value = serde_json::from_str(&response)?;
     if response["success"] != true {
         return Err(format!("KMS configuration failed: {}", response["message"].as_str().unwrap_or("unknown error")).into());
@@ -155,20 +145,8 @@ pub async fn configure_kms(
 }
 
 /// Start KMS service via admin API
-pub async fn start_kms(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let response = kms_admin_request(
-        base_url,
-        http::Method::POST,
-        "/rustfs/admin/v3/kms/start",
-        Some("{}"),
-        access_key,
-        secret_key,
-    )
-    .await?;
+pub async fn start_kms(env: &RustFSTestEnvironment) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let response = admin_ok(env, http::Method::POST, "/rustfs/admin/v3/kms/start", Some("{}".to_owned())).await?;
     let response: serde_json::Value = serde_json::from_str(&response)?;
     if response["success"] != true {
         return Err(format!("KMS start failed: {}", response["message"].as_str().unwrap_or("unknown error")).into());
@@ -202,13 +180,8 @@ pub async fn stop_kms(
 }
 
 /// Get KMS status via admin API
-pub async fn get_kms_status(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let status =
-        kms_admin_request(base_url, http::Method::GET, "/rustfs/admin/v3/kms/status", None, access_key, secret_key).await?;
+pub async fn get_kms_status(env: &RustFSTestEnvironment) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let status = admin_ok(env, http::Method::GET, "/rustfs/admin/v3/kms/status", None).await?;
     info!("KMS status retrieved: {}", status);
     Ok(status)
 }
@@ -220,18 +193,12 @@ pub async fn get_kms_status(
 ///
 /// Uses exponential back-off starting at 200 ms (doubling each attempt, capped
 /// at 1 s) up to a total wall-clock budget of 5 s.
-pub async fn wait_for_kms_ready(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    wait_for_kms_ready_with_timeout(base_url, access_key, secret_key, Duration::from_secs(5)).await
+pub async fn wait_for_kms_ready(env: &RustFSTestEnvironment) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    wait_for_kms_ready_with_timeout(env, Duration::from_secs(5)).await
 }
 
 async fn wait_for_kms_ready_with_timeout(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
+    env: &RustFSTestEnvironment,
     total_deadline: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let start = tokio::time::Instant::now();
@@ -240,7 +207,7 @@ async fn wait_for_kms_ready_with_timeout(
     let max_backoff = Duration::from_secs(1);
 
     loop {
-        match tokio::time::timeout_at(deadline, get_kms_status(base_url, access_key, secret_key)).await {
+        match tokio::time::timeout_at(deadline, get_kms_status(env)).await {
             Ok(Ok(status)) => {
                 let backend_status = serde_json::from_str::<serde_json::Value>(&status)
                     .ok()
@@ -268,78 +235,6 @@ async fn wait_for_kms_ready_with_timeout(
         }
         sleep((now + backoff).min(deadline) - now).await;
         backoff = (backoff * 2).min(max_backoff);
-    }
-}
-
-#[cfg(test)]
-mod readiness_tests {
-    use super::{wait_for_kms_ready, wait_for_kms_ready_with_timeout};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    #[tokio::test]
-    async fn kms_readiness_retries_http_success_until_backend_is_healthy() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind readiness test server");
-        let address = listener.local_addr().expect("read readiness test server address");
-        let requests = Arc::new(AtomicUsize::new(0));
-        let server_requests = Arc::clone(&requests);
-        let server = tokio::spawn(async move {
-            for backend_status in ["error", "healthy"] {
-                let (mut socket, _) = listener.accept().await.expect("accept readiness request");
-                let mut request = Vec::new();
-                let mut chunk = [0_u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let read = socket.read(&mut chunk).await.expect("read readiness request");
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                }
-                server_requests.fetch_add(1, Ordering::SeqCst);
-
-                let body = format!(r#"{{"backend_status":"{backend_status}"}}"#);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.expect("write readiness response");
-            }
-        });
-
-        wait_for_kms_ready(&format!("http://{address}"), "access-key", "secret-key")
-            .await
-            .expect("KMS should become ready after the healthy response");
-
-        let observed_requests = requests.load(Ordering::SeqCst);
-        server.abort();
-        assert_eq!(observed_requests, 2, "an HTTP 200 unhealthy status must be retried");
-    }
-
-    #[tokio::test]
-    async fn kms_readiness_deadline_covers_a_stalled_status_request() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind readiness test server");
-        let address = listener.local_addr().expect("read readiness test server address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept readiness request");
-            let mut request = [0_u8; 1024];
-            let _ = socket.read(&mut request).await.expect("read readiness request");
-            std::future::pending::<()>().await;
-        });
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            wait_for_kms_ready_with_timeout(&format!("http://{address}"), "access-key", "secret-key", Duration::from_millis(50)),
-        )
-        .await
-        .expect("readiness helper must enforce its own deadline");
-
-        server.abort();
-        assert!(result.is_err(), "a stalled status request must not outlive the readiness deadline");
     }
 }
 
@@ -521,11 +416,7 @@ pub async fn test_sse_kms_encryption(
 }
 
 /// Test KMS key management APIs
-pub async fn test_kms_key_management(
-    base_url: &str,
-    access_key: &str,
-    secret_key: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn test_kms_key_management(env: &RustFSTestEnvironment) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("Testing KMS key management APIs");
 
     // Test CreateKey
@@ -535,8 +426,7 @@ pub async fn test_kms_key_management(
     })
     .to_string();
 
-    let create_response =
-        awscurl_post(&format!("{base_url}/rustfs/admin/v3/kms/keys"), &create_key_body, access_key, secret_key).await?;
+    let create_response = admin_ok(env, http::Method::POST, "/rustfs/admin/v3/kms/keys", Some(create_key_body)).await?;
 
     let create_result: serde_json::Value = serde_json::from_str(&create_response)?;
     let key_id = create_result["key_id"]
@@ -545,7 +435,7 @@ pub async fn test_kms_key_management(
     info!("Created key with ID: {}", key_id);
 
     // Test DescribeKey
-    let describe_response = awscurl_get(&format!("{base_url}/rustfs/admin/v3/kms/keys/{key_id}"), access_key, secret_key).await?;
+    let describe_response = admin_ok(env, http::Method::GET, &format!("/rustfs/admin/v3/kms/keys/{key_id}"), None).await?;
 
     info!("DescribeKey response: {}", describe_response);
     let describe_result: serde_json::Value = serde_json::from_str(&describe_response)?;
@@ -554,7 +444,7 @@ pub async fn test_kms_key_management(
     info!("Successfully described key: {}", key_id);
 
     // Test ListKeys
-    let list_response = awscurl_get(&format!("{base_url}/rustfs/admin/v3/kms/keys"), access_key, secret_key).await?;
+    let list_response = admin_ok(env, http::Method::GET, "/rustfs/admin/v3/kms/keys", None).await?;
 
     let list_result: serde_json::Value = serde_json::from_str(&list_response)?;
     let keys = list_result["keys"]
@@ -632,12 +522,18 @@ impl VaultTestEnvironment {
 
     /// Create a new Vault test environment
     pub async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let base_env = RustFSTestEnvironment::new().await?;
+        Ok(Self::with_env(RustFSTestEnvironment::new().await?))
+    }
 
-        Ok(Self {
+    pub async fn new_https() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self::with_env(RustFSTestEnvironment::new_https().await?))
+    }
+
+    fn with_env(base_env: RustFSTestEnvironment) -> Self {
+        Self {
             base_env,
             vault_process: None,
-        })
+        }
     }
 
     /// Start Vault server in development mode
@@ -753,7 +649,7 @@ impl VaultTestEnvironment {
         })
         .to_string();
 
-        configure_kms(&self.base_env.url, &kms_config, &self.base_env.access_key, &self.base_env.secret_key).await
+        configure_kms(&self.base_env, &kms_config).await
     }
 }
 
@@ -1000,7 +896,14 @@ pub struct LocalKMSTestEnvironment {
 impl LocalKMSTestEnvironment {
     /// Create a new Local KMS test environment
     pub async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let base_env = RustFSTestEnvironment::new().await?;
+        Self::with_env(RustFSTestEnvironment::new().await?).await
+    }
+
+    pub async fn new_https() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::with_env(RustFSTestEnvironment::new_https().await?).await
+    }
+
+    async fn with_env(base_env: RustFSTestEnvironment) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let kms_keys_dir = format!("{}/kms-keys", base_env.temp_dir);
         fs::create_dir_all(&kms_keys_dir).await?;
 
@@ -1033,7 +936,7 @@ impl LocalKMSTestEnvironment {
     ///
     /// Prefer this over a fixed `sleep` after calling `start_rustfs_for_local_kms`.
     pub async fn wait_for_kms_ready(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        wait_for_kms_ready(&self.base_env.url, &self.base_env.access_key, &self.base_env.secret_key).await
+        wait_for_kms_ready(&self.base_env).await
     }
 
     /// Configure Local KMS backend with a predefined default key
@@ -1054,8 +957,80 @@ impl LocalKMSTestEnvironment {
         })
         .to_string();
 
-        configure_kms(&self.base_env.url, &kms_config, &self.base_env.access_key, &self.base_env.secret_key).await?;
+        configure_kms(&self.base_env, &kms_config).await?;
 
         Ok(default_key_id.to_string())
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::{RustFSTestEnvironment, wait_for_kms_ready, wait_for_kms_ready_with_timeout};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn kms_readiness_retries_http_success_until_backend_is_healthy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind readiness test server");
+        let address = listener.local_addr().expect("read readiness test server address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            for backend_status in ["error", "healthy"] {
+                let (mut socket, _) = listener.accept().await.expect("accept readiness request");
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut chunk).await.expect("read readiness request");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                server_requests.fetch_add(1, Ordering::SeqCst);
+
+                let body = format!(r#"{{"backend_status":"{backend_status}"}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.expect("write readiness response");
+            }
+        });
+
+        let env = RustFSTestEnvironment::with_address(&address.to_string()).await.unwrap();
+        wait_for_kms_ready(&env)
+            .await
+            .expect("KMS should become ready after the healthy response");
+
+        let observed_requests = requests.load(Ordering::SeqCst);
+        server.abort();
+        assert_eq!(observed_requests, 2, "an HTTP 200 unhealthy status must be retried");
+    }
+
+    #[tokio::test]
+    async fn kms_readiness_deadline_covers_a_stalled_status_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind readiness test server");
+        let address = listener.local_addr().expect("read readiness test server address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept readiness request");
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await.expect("read readiness request");
+            std::future::pending::<()>().await;
+        });
+
+        let env = RustFSTestEnvironment::with_address(&address.to_string()).await.unwrap();
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), wait_for_kms_ready_with_timeout(&env, Duration::from_millis(50)))
+                .await
+                .expect("readiness helper must enforce its own deadline");
+
+        server.abort();
+        assert!(result.is_err(), "a stalled status request must not outlive the readiness deadline");
     }
 }

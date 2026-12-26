@@ -18,13 +18,24 @@ const WAKEUPS: &str = "rustfs_scanner_cycle_wakeups_total";
 const ATTEMPTS: &str = "rustfs_scanner_cycle_attempts_total";
 
 #[derive(Default)]
-struct TriggerRecorder(StdMutex<HashMap<(String, String), Arc<AtomicU64>>>);
+struct TriggerRecorder {
+    counters: StdMutex<HashMap<(String, String), Arc<AtomicU64>>>,
+    cancel_on_leader_lock: Option<CancellationToken>,
+}
 
 impl metrics::Recorder for TriggerRecorder {
     fn describe_counter(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
     fn describe_gauge(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
     fn describe_histogram(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
     fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        if let Some(ctx) = &self.cancel_on_leader_lock
+            && key.name() == METRIC_SCANNER_LEADER_LOCK_TOTAL
+            && key
+                .labels()
+                .any(|label| label.key() == "state" && label.value() == "acquired")
+        {
+            ctx.cancel();
+        }
         if !matches!(key.name(), WAKEUPS | ATTEMPTS) {
             return metrics::Counter::noop();
         }
@@ -32,7 +43,7 @@ impl metrics::Recorder for TriggerRecorder {
         assert_eq!(labels.len(), 1, "trigger cardinality is one closed reason label");
         assert_eq!(labels[0].key(), "reason");
         metrics::Counter::from_arc(
-            self.0
+            self.counters
                 .lock()
                 .expect("trigger counter recorder")
                 .entry((key.name().to_owned(), labels[0].value().to_owned()))
@@ -50,7 +61,7 @@ impl metrics::Recorder for TriggerRecorder {
 
 impl TriggerRecorder {
     fn count(&self, metric: &str, reason: &str) -> u64 {
-        self.0
+        self.counters
             .lock()
             .expect("trigger counter recorder")
             .get(&(metric.to_owned(), reason.to_owned()))
@@ -58,7 +69,7 @@ impl TriggerRecorder {
     }
 
     fn total(&self, metric: &str) -> u64 {
-        self.0
+        self.counters
             .lock()
             .expect("trigger counter recorder")
             .iter()
@@ -107,7 +118,38 @@ fn scanner_trigger_metrics_have_closed_reasons_and_initial_attempt_only() {
     }
     assert_eq!(recorder.count(WAKEUPS, "initial"), 0);
     assert_eq!(recorder.count(ATTEMPTS, "initial"), 1);
-    assert_eq!(recorder.0.lock().expect("trigger counter recorder").len(), 23);
+    assert_eq!(recorder.counters.lock().expect("trigger counter recorder").len(), 23);
+}
+
+#[tokio::test]
+#[serial]
+async fn scanner_cancelled_during_leader_acquisition_releases_liveness() {
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    let ctx = CancellationToken::new();
+    // Deliver the same cancellation as a topology handoff exactly when the real lock is granted.
+    let recorder = TriggerRecorder {
+        cancel_on_leader_lock: Some(ctx.clone()),
+        ..Default::default()
+    };
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    tokio::time::timeout(Duration::from_secs(5), run_data_scanner(ctx.clone(), store.clone()))
+        .await
+        .expect("the cancelled scanner must stop after acquiring the lock")
+        .expect("cancellation must be a clean scanner exit");
+    assert!(ctx.is_cancelled(), "the scanner must reach the leader acquisition boundary");
+
+    let lock = store
+        .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
+        .await
+        .expect("open the same namespace lock for the next owner");
+    let _next_owner = lock
+        .get_write_lock(Duration::from_secs(2))
+        .await
+        .expect("the cancelled scanner must release its leader lock");
+    let report = global_metrics().report().await;
+    assert!(!report.leader_lock_held_by_this_process, "the old scanner still reports a released lock");
+    assert_ne!(report.leader_lock_state, "acquired");
+    assert_eq!(scanner_cycle_schedule_status().execution_role, "unknown");
 }
 
 #[tokio::test]
@@ -193,12 +235,15 @@ async fn scanner_trigger_metrics_keep_paused_startup_outside_runner_boundary() {
         let scanner_task = tokio::spawn(run_data_scanner(ctx.clone(), store));
         paused_probe.wait().await;
         drop(paused_probe);
+        assert!(global_metrics().report().await.leader_lock_held_by_this_process);
         ctx.cancel();
         tokio::time::timeout(Duration::from_secs(5), scanner_task)
             .await
             .expect("paused scanner must stop after cancellation")
             .expect("paused scanner task must not panic")
             .expect("paused scanner must exit cleanly");
+        assert!(!global_metrics().report().await.leader_lock_held_by_this_process);
+        assert_eq!(scanner_cycle_schedule_status().execution_role, "unknown");
         assert_eq!(recorder.total(ATTEMPTS), 0, "movement pause must not manufacture a runner attempt");
         assert_eq!(recorder.total(WAKEUPS), 0, "startup pause wait is not the outer cycle scheduler wait");
         crate::scanner_io::clear_dirty_usage_buckets_for_tests();

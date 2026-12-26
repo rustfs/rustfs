@@ -609,7 +609,14 @@ fn feature_specs() -> &'static [FeatureSpec] {
             name: "default",
             enabled: cfg!(feature = "default"),
             description: "Default feature set",
-            dependencies: "ftps + webdav",
+            dependencies: "ftps + webdav + gcs + bucket-engines",
+            default_enabled: true,
+        },
+        FeatureSpec {
+            name: "bucket-engines",
+            enabled: cfg!(feature = "bucket-engines"),
+            description: "KV cache bucket engine",
+            dependencies: "rustfs-kvcache",
             default_enabled: true,
         },
         FeatureSpec {
@@ -672,7 +679,7 @@ fn feature_specs() -> &'static [FeatureSpec] {
             name: "full",
             enabled: cfg!(feature = "full"),
             description: "Full protocol and observability bundle",
-            dependencies: "metrics-gpu + ftps + swift + webdav + sftp + pyroscope",
+            dependencies: "metrics-gpu + ftps + swift + webdav + sftp + pyroscope + gcs + bucket-engines",
             default_enabled: false,
         },
         FeatureSpec {
@@ -1103,8 +1110,14 @@ mod tests {
         let info = collect_deps_info_json();
         let feature_names: Vec<_> = info.features.iter().map(|feature| feature.name).collect();
 
-        assert_eq!(info.total_count, 19);
-        assert_eq!(info.features.len(), 19);
+        assert_eq!(info.total_count, 20);
+        assert_eq!(info.features.len(), 20);
+        let engine = info
+            .features
+            .iter()
+            .find(|feature| feature.name == "bucket-engines")
+            .expect("KV cache feature");
+        assert_eq!(engine.enabled, cfg!(feature = "bucket-engines"));
         assert!(feature_names.contains(&"default"));
         assert!(feature_names.contains(&"metrics-gpu"));
         assert!(feature_names.contains(&"sftp"));
@@ -1139,7 +1152,8 @@ mod tests {
         assert!(!output.contains("| manual-test-runners |"));
         assert!(output.contains("| ftps | enabled by default |"));
         assert!(output.contains("| webdav | enabled by default |"));
-        assert!(output.contains("| full | metrics-gpu + ftps + swift + webdav + sftp + pyroscope |"));
+        assert!(output.contains("| bucket-engines | enabled by default |"));
+        assert!(output.contains("| full | metrics-gpu + ftps + swift + webdav + sftp + pyroscope + gcs + bucket-engines |"));
         assert!(!output.contains("| direct-io |"));
     }
 

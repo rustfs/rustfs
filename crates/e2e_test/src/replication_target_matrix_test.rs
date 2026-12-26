@@ -1388,16 +1388,48 @@ async fn matrix_mint_own_version_ids_addresses_mutations_through_the_ledger() ->
 /// and the last one uploaded becomes the target's current version.
 ///
 /// The first and last generations carry the same bytes, so content identity
-/// alone cannot tell their replicas apart. Neither may be recorded as the
-/// other's: a later permanent delete of the oldest source version must not
-/// remove the target's current version.
+/// alone cannot tell their replicas apart. The ids the bucket assigned,
+/// recorded for the former ARN, can: a later permanent delete of the oldest
+/// source version removes exactly its replica.
 #[tokio::test]
 async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history() -> TestResult {
+    run_full_copy_keeps_history(FullCopyTarget::Readded).await
+}
+
+/// The same full copy into a bucket that already holds the generations but
+/// never was this source's target (copied there by other means): the ids
+/// recorded for the former target mean nothing in it, so only content
+/// identity is left. Neither same-bytes generation may then be recorded as
+/// the other's: a later permanent delete of the oldest source version must
+/// not remove the target's current version.
+#[tokio::test]
+async fn matrix_mint_own_version_ids_full_copy_to_copied_bucket_keeps_history() -> TestResult {
+    run_full_copy_keeps_history(FullCopyTarget::CopiedBucket).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FullCopyTarget {
+    /// The bucket the first copy went to, removed and added again.
+    Readded,
+    /// Another bucket holding the same generations, added in its place.
+    CopiedBucket,
+}
+
+async fn run_full_copy_keeps_history(full_copy_target: FullCopyTarget) -> TestResult {
     init_logging();
 
     let target = FakeS3Target::start().await?;
-    let target_bucket = "matrix-mint-own-readd-dst".to_string();
-    target.create_bucket(target_bucket.clone());
+    let first_bucket = "matrix-mint-own-readd-dst".to_string();
+    target.create_bucket(first_bucket.clone());
+    // The bucket the full copy goes to.
+    let target_bucket = match full_copy_target {
+        FullCopyTarget::Readded => first_bucket.clone(),
+        FullCopyTarget::CopiedBucket => {
+            let copied = "matrix-mint-own-readd-copy".to_string();
+            target.create_bucket(copied.clone());
+            copied
+        }
+    };
     TargetMode::MintOwnVersionIds.apply(&target);
     target.reject_foreign_version_ids(true);
     target.stamp_own_upload_times(true);
@@ -1424,16 +1456,16 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history()
     source_client.create_bucket().bucket(source_bucket).send().await?;
     enable_bucket_versioning(source_env, source_bucket).await?;
     let target_address = target.address();
-    let target_options = || ReplicationTargetOptions {
+    let target_options = |target_bucket| ReplicationTargetOptions {
         endpoint: &target_address,
         access_key: FAKE_ACCESS_KEY,
         secret_key: FAKE_SECRET_KEY,
-        target_bucket: &target_bucket,
+        target_bucket,
         secure: false,
         skip_tls_verify: false,
         ca_cert_pem: None,
     };
-    let first_arn = set_replication_target_with_options(source_env, source_bucket, target_options()).await?;
+    let first_arn = set_replication_target_with_options(source_env, source_bucket, target_options(&first_bucket)).await?;
     put_bucket_replication(source_env, source_bucket, &first_arn).await?;
 
     let key = "readd/mutable.bin";
@@ -1454,11 +1486,23 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history()
         );
     }
     wait_until("every generation replicated", || async {
-        Ok(target.stored_versions(&target_bucket, key).len() == generations.len())
+        Ok(target.stored_versions(&first_bucket, key).len() == generations.len())
     })
     .await?;
-    let replicas = target.stored_versions(&target_bucket, key);
     let target_client = fake_source_client(&target);
+    if full_copy_target == FullCopyTarget::CopiedBucket {
+        for fill in generations {
+            target_client
+                .put_object()
+                .bucket(&target_bucket)
+                .key(key)
+                .body(ByteStream::from(payload(4 * 1024, fill)))
+                .send()
+                .await?;
+        }
+    }
+    let replicas = target.stored_versions(&target_bucket, key);
+    assert_eq!(replicas.len(), generations.len());
     // The generation the target serves for a GET without a version id.
     let current_generation = || async {
         let body = target_client
@@ -1478,7 +1522,11 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history()
         target
             .requests()
             .iter()
-            .filter(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::PutObject)
+            .filter(|record| {
+                record.bucket == target_bucket
+                    && record.key.as_deref() == Some(key)
+                    && record.operation == FakeTargetOperation::PutObject
+            })
             .count()
     };
     assert_eq!(put_count(), generations.len());
@@ -1488,7 +1536,7 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history()
     // without ledger entries.
     let response = delete_bucket_replication(source_env, source_bucket).await?;
     assert!(response.status().is_success(), "DeleteBucketReplication: {}", response.status());
-    let second_arn = set_replication_target_with_options(source_env, source_bucket, target_options()).await?;
+    let second_arn = set_replication_target_with_options(source_env, source_bucket, target_options(&target_bucket)).await?;
     assert_ne!(second_arn, first_arn, "a re-added target must get a new ARN");
     put_bucket_replication_with_delete_statuses(source_env, source_bucket, &second_arn, "Enabled", Some("Enabled")).await?;
 
@@ -1538,9 +1586,7 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history()
         "the target's current version must stay the source's current one"
     );
 
-    // Permanently delete the oldest source version. Its replica cannot be
-    // told apart from the newest one's, so the target must keep both rather
-    // than remove its current version.
+    // Permanently delete the oldest source version.
     let journaled = target.requests().len();
     source_client
         .delete_object()
@@ -1559,6 +1605,29 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history()
         }))
     })
     .await?;
+    if full_copy_target == FullCopyTarget::Readded {
+        // The full copy recorded each replica's id for the new ARN, so the
+        // delete addresses the oldest generation's replica and nothing else.
+        let (oldest_replica, _) = replicas.last().ok_or("no replica")?;
+        wait_until("the oldest generation's replica was removed", || async {
+            Ok(target.stored_versions(&target_bucket, key) == replicas[..replicas.len() - 1])
+        })
+        .await?;
+        assert_eq!(current_generation().await?, generations.last().copied());
+        let deleted: Vec<_> = target
+            .requests()
+            .into_iter()
+            .skip(journaled)
+            .filter(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::DeleteObject)
+            .map(|record| record.version_id)
+            .collect();
+        assert_eq!(deleted, [Some(oldest_replica.clone())], "{key}: one DELETE, of the recorded replica");
+        target.shutdown().await;
+        return Ok(());
+    }
+    // Without a recorded id the replica cannot be told apart from the newest
+    // one's, so the target must keep both rather than remove its current
+    // version.
     for _ in 0..12 {
         let versions = target.stored_versions(&target_bucket, key);
         if versions.first() != replicas.first() {
@@ -1591,6 +1660,715 @@ async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_history()
     );
 
     target.shutdown().await;
+    Ok(())
+}
+
+/// rustfs#10480, the replicas content identity cannot single out. The target
+/// is removed and added again, so no version has a ledger entry under the new
+/// ARN, but each still has the id the target's bucket assigned, recorded for
+/// the former ARN. A full copy must find every replica through that id:
+///
+/// - same-size generations of an encrypted key share a shape, so they were
+///   uploaded again and an older one ended up current;
+/// - a replica uploaded in a part layout the source ETag does not describe
+///   reports another ETag, so it was uploaded again on every full copy;
+/// - a version whose lookups failed during one full copy stayed FAILED after
+///   it, because no upload carried the write marker its retries looked for.
+#[tokio::test]
+async fn matrix_mint_own_version_ids_full_copy_to_readded_target_reuses_recorded_versions() -> TestResult {
+    init_logging();
+
+    let target = FakeS3Target::start().await?;
+    let target_bucket = "matrix-mint-own-recorded-dst".to_string();
+    target.create_bucket(target_bucket.clone());
+    TargetMode::MintOwnVersionIds.apply(&target);
+    target.reject_foreign_version_ids(true);
+    target.stamp_own_upload_times(true);
+    target.ignore_source_etags(true);
+
+    let mut env_vars = replication_fast_env();
+    env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env_vars.extend_from_slice(&[
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("HTTP_PROXY", ""),
+        ("HTTPS_PROXY", ""),
+        // Leave the full copy as the only actor, so a failed lookup is only
+        // retried by the second full copy.
+        ("RUSTFS_SCANNER_ENABLED", "false"),
+    ]);
+    let env = OdmTestEnv::start_with(OdmEnvOptions {
+        env: env_vars,
+        local_kms: true,
+        ..OdmEnvOptions::default()
+    })
+    .await?;
+    let source_env = &env.rustfs;
+
+    let source_bucket = "matrix-mint-own-recorded-src";
+    let source_client = source_env.create_s3_client();
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    enable_bucket_versioning(source_env, source_bucket).await?;
+    let target_address = target.address();
+    let target_options = || ReplicationTargetOptions {
+        endpoint: &target_address,
+        access_key: FAKE_ACCESS_KEY,
+        secret_key: FAKE_SECRET_KEY,
+        target_bucket: &target_bucket,
+        secure: false,
+        skip_tls_verify: false,
+        ca_cert_pem: None,
+    };
+    let first_arn = set_replication_target_with_options(source_env, source_bucket, target_options()).await?;
+    put_bucket_replication(source_env, source_bucket, &first_arn).await?;
+
+    // Three encrypted generations of one size.
+    let encrypted_key = "recorded/encrypted.bin";
+    let generations = [0x31_u8, 0x32, 0x33];
+    for fill in generations {
+        source_client
+            .put_object()
+            .bucket(source_bucket)
+            .key(encrypted_key)
+            .body(ByteStream::from(payload(4 * 1024, fill)))
+            .server_side_encryption(ServerSideEncryption::AwsKms)
+            .send()
+            .await?;
+        assert_eq!(
+            wait_for_terminal_replication_status(&source_client, source_bucket, encrypted_key).await?,
+            "COMPLETED"
+        );
+    }
+    // A single-MD5 source ETag whose replica is uploaded in two parts.
+    let layout_key = ObjectShape::OdmPreservedMd5Multipart.key();
+    ObjectShape::OdmPreservedMd5Multipart.put(&env, source_bucket).await?;
+    assert_eq!(
+        wait_for_terminal_replication_status(&source_client, source_bucket, layout_key).await?,
+        "COMPLETED"
+    );
+    // A plain object whose lookups fail during the first full copy.
+    let failing_key = "recorded/lookup-fails.bin";
+    source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(failing_key)
+        .body(ByteStream::from(payload(4 * 1024, 0x41)))
+        .send()
+        .await?;
+    assert_eq!(
+        wait_for_terminal_replication_status(&source_client, source_bucket, failing_key).await?,
+        "COMPLETED"
+    );
+
+    let keys = [encrypted_key, layout_key, failing_key];
+    wait_until("the first copy reached the target", || async {
+        Ok(target.stored_versions(&target_bucket, encrypted_key).len() == generations.len()
+            && target.stored_versions(&target_bucket, layout_key).len() == 1
+            && target.stored_versions(&target_bucket, failing_key).len() == 1)
+    })
+    .await?;
+    let replicas = keys.map(|key| target.stored_versions(&target_bucket, key));
+    let target_client = fake_source_client(&target);
+    let current_encrypted_generation = || async {
+        let body = target_client
+            .get_object()
+            .bucket(&target_bucket)
+            .key(encrypted_key)
+            .send()
+            .await?
+            .body
+            .collect()
+            .await?
+            .into_bytes();
+        Ok::<_, Box<dyn Error + Send + Sync>>(generations.into_iter().find(|fill| payload(4 * 1024, *fill) == body))
+    };
+    assert_eq!(current_encrypted_generation().await?, generations.last().copied());
+
+    let response = delete_bucket_replication(source_env, source_bucket).await?;
+    assert!(response.status().is_success(), "DeleteBucketReplication: {}", response.status());
+    let second_arn = set_replication_target_with_options(source_env, source_bucket, target_options()).await?;
+    assert_ne!(second_arn, first_arn, "a re-added target must get a new ARN");
+    put_bucket_replication(source_env, source_bucket, &second_arn).await?;
+
+    let full_copy = || async {
+        let (reset_arn, _reset_id) = start_bucket_replication_reset(source_env, source_bucket).await?;
+        assert_eq!(reset_arn, second_arn);
+        wait_until("the full copy finished", || async {
+            let status = get_replication_reset_status(source_env, source_bucket, &second_arn).await?;
+            Ok(status
+                .targets
+                .iter()
+                .any(|entry| entry.arn == second_arn && matches!(entry.status.as_str(), "Completed" | "Failed")))
+        })
+        .await
+    };
+    // Whether every version of `key` reports `status` on the source.
+    let every_version_is = |key: &'static str, status: &'static str| {
+        let source_client = &source_client;
+        async move {
+            let listed = source_client
+                .list_object_versions()
+                .bucket(source_bucket)
+                .prefix(key)
+                .send()
+                .await?;
+            for version in listed.versions().iter().filter(|version| version.key() == Some(key)) {
+                let head = source_client
+                    .head_object()
+                    .bucket(source_bucket)
+                    .key(key)
+                    .set_version_id(version.version_id().map(str::to_string))
+                    .send()
+                    .await?;
+                if head.replication_status().is_none_or(|reported| reported.as_str() != status) {
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(false);
+                }
+            }
+            Ok(true)
+        }
+    };
+
+    // Every lookup of one key fails during the first full copy, which leaves
+    // it FAILED for the new ARN; the second full copy is its retry.
+    target.take_requests();
+    target.inject_for_key(FakeTargetOperation::HeadObject, failing_key, FakeTargetFault::ResponseStatus(503), 64);
+    full_copy().await?;
+    wait_until("the version whose lookups fail is FAILED", || every_version_is(failing_key, "FAILED")).await?;
+    target.clear_faults();
+    full_copy().await?;
+
+    let journal_uploads = |key: &str| {
+        target
+            .requests()
+            .iter()
+            .filter(|record| {
+                record.key.as_deref() == Some(key)
+                    && matches!(
+                        record.operation,
+                        FakeTargetOperation::PutObject | FakeTargetOperation::CreateMultipartUpload
+                    )
+            })
+            .count()
+    };
+    let mut problems = Vec::new();
+    for (key, before) in keys.into_iter().zip(&replicas) {
+        if let Err(e) = wait_until("every version is COMPLETED", || every_version_is(key, "COMPLETED")).await {
+            problems.push(format!("{key}: {e}"));
+        }
+        let uploads = journal_uploads(key);
+        if uploads != 0 {
+            problems.push(format!("{key}: {uploads} uploads of versions the target already holds"));
+        }
+        let versions = target.stored_versions(&target_bucket, key);
+        if &versions != before {
+            problems.push(format!("{key}: target versions changed from {before:?} to {versions:?}"));
+        }
+    }
+    let current = current_encrypted_generation().await?;
+    if current != generations.last().copied() {
+        problems.push(format!("{encrypted_key}: the target's current generation is {current:?}"));
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+
+    target.shutdown().await;
+    Ok(())
+}
+
+/// A source with a versioned bucket replicating to a target that mints its
+/// own ids, rejects foreign ones and orders versions by upload time, with the
+/// scanner off so the test's own writes and full copies are the only actors.
+struct ReaddedTargetFixture {
+    target: FakeS3Target,
+    target_bucket: String,
+    env: OdmTestEnv,
+    source_bucket: &'static str,
+}
+
+impl ReaddedTargetFixture {
+    async fn start(source_bucket: &'static str, target_bucket: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let target = FakeS3Target::start().await?;
+        target.create_bucket(target_bucket.to_string());
+        TargetMode::MintOwnVersionIds.apply(&target);
+        target.reject_foreign_version_ids(true);
+        target.stamp_own_upload_times(true);
+
+        let mut env_vars = replication_fast_env();
+        env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+        env_vars.extend_from_slice(&[
+            ("NO_PROXY", "127.0.0.1,localhost"),
+            ("HTTP_PROXY", ""),
+            ("HTTPS_PROXY", ""),
+            ("RUSTFS_SCANNER_ENABLED", "false"),
+        ]);
+        let env = OdmTestEnv::start_with(OdmEnvOptions {
+            env: env_vars,
+            ..OdmEnvOptions::default()
+        })
+        .await?;
+        env.rustfs
+            .create_s3_client()
+            .create_bucket()
+            .bucket(source_bucket)
+            .send()
+            .await?;
+        enable_bucket_versioning(&env.rustfs, source_bucket).await?;
+        Ok(Self {
+            target,
+            target_bucket: target_bucket.to_string(),
+            env,
+            source_bucket,
+        })
+    }
+
+    /// Add the target and replicate to it, deletes included; returns its ARN.
+    async fn add_target(&self) -> Result<String, Box<dyn Error + Send + Sync>> {
+        let address = self.target.address();
+        let arn = set_replication_target_with_options(
+            &self.env.rustfs,
+            self.source_bucket,
+            ReplicationTargetOptions {
+                endpoint: &address,
+                access_key: FAKE_ACCESS_KEY,
+                secret_key: FAKE_SECRET_KEY,
+                target_bucket: &self.target_bucket,
+                secure: false,
+                skip_tls_verify: false,
+                ca_cert_pem: None,
+            },
+        )
+        .await?;
+        put_bucket_replication_with_delete_statuses(&self.env.rustfs, self.source_bucket, &arn, "Enabled", Some("Enabled"))
+            .await?;
+        Ok(arn)
+    }
+
+    /// Remove the target and add it again under a new ARN.
+    async fn readd_target(&self, former_arn: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
+        let response = delete_bucket_replication(&self.env.rustfs, self.source_bucket).await?;
+        assert!(response.status().is_success(), "DeleteBucketReplication: {}", response.status());
+        let arn = self.add_target().await?;
+        assert_ne!(arn, former_arn, "a re-added target must get a new ARN");
+        Ok(arn)
+    }
+
+    /// Write one generation of `key` and return its source version id.
+    async fn put(&self, key: &str, fill: u8) -> Result<String, Box<dyn Error + Send + Sync>> {
+        let put = self
+            .env
+            .rustfs
+            .create_s3_client()
+            .put_object()
+            .bucket(self.source_bucket)
+            .key(key)
+            .body(ByteStream::from(payload(4 * 1024, fill)))
+            .send()
+            .await?;
+        Ok(put.version_id().ok_or("source PUT returned no version id")?.to_string())
+    }
+
+    /// The first byte of what the target serves for `key` without a version id.
+    async fn target_current_fill(&self, key: &str) -> Result<Option<u8>, Box<dyn Error + Send + Sync>> {
+        let body = fake_source_client(&self.target)
+            .get_object()
+            .bucket(&self.target_bucket)
+            .key(key)
+            .send()
+            .await?
+            .body
+            .collect()
+            .await?
+            .into_bytes();
+        Ok(body.first().copied())
+    }
+}
+
+/// The id recorded for a former target is trusted as this version's replica.
+/// A version made by restoring an older one through CopyObject carries the
+/// older version's record, which names the older version's replica: reading
+/// it for the copy's first write would report the copy replicated without
+/// uploading it, and the restore would never reach the target.
+#[tokio::test]
+async fn matrix_mint_own_version_ids_readded_target_uploads_a_version_restored_by_copy() -> TestResult {
+    init_logging();
+
+    let fixture = ReaddedTargetFixture::start("matrix-mint-own-restored-src", "matrix-mint-own-restored-dst").await?;
+    let source_client = fixture.env.rustfs.create_s3_client();
+    let source_bucket = fixture.source_bucket;
+    let first_arn = fixture.add_target().await?;
+
+    let key = "restored/self.bin";
+    let mut source_versions = Vec::new();
+    for fill in [0x61_u8, 0x62] {
+        source_versions.push(fixture.put(key, fill).await?);
+        assert_eq!(
+            wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+            "COMPLETED"
+        );
+    }
+    wait_until("both generations replicated", || async {
+        Ok(fixture.target.stored_versions(&fixture.target_bucket, key).len() == 2)
+    })
+    .await?;
+    assert_eq!(fixture.target_current_fill(key).await?, Some(0x62));
+
+    // No full copy: the older generation is recorded for the former ARN only.
+    fixture.readd_target(&first_arn).await?;
+    source_client
+        .copy_object()
+        .bucket(source_bucket)
+        .key(key)
+        .copy_source(format!("{source_bucket}/{key}?versionId={}", source_versions[0]))
+        .send()
+        .await?;
+
+    wait_until("the restored version reached the target", || async {
+        Ok(fixture.target.stored_versions(&fixture.target_bucket, key).len() == 3)
+    })
+    .await?;
+    assert_eq!(
+        wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+        "COMPLETED"
+    );
+    assert_eq!(
+        fixture.target_current_fill(key).await?,
+        Some(0x61),
+        "the target must serve the restored generation"
+    );
+
+    fixture.target.shutdown().await;
+    Ok(())
+}
+
+/// Two versions with the same content, of which only the newer was
+/// replicated before the target was removed. The one replica matches the
+/// content of both and is recorded for the former ARN on the newer one. The
+/// older one must not take it, neither in the full copy to the re-added
+/// target nor when it is permanently deleted before that copy: with two
+/// owners, a delete of either source version removes the other's replica.
+#[tokio::test]
+async fn matrix_mint_own_version_ids_full_copy_to_readded_target_keeps_same_content_versions_apart() -> TestResult {
+    init_logging();
+
+    let fixture = ReaddedTargetFixture::start("matrix-mint-own-apart-src", "matrix-mint-own-apart-dst").await?;
+    let source_client = fixture.env.rustfs.create_s3_client();
+    let source_bucket = fixture.source_bucket;
+
+    // Written before the bucket replicates: no status, no record.
+    let key = "apart/same-content.bin";
+    let early_key = "apart/deleted-before-the-copy.bin";
+    let unreplicated = fixture.put(key, 0x71).await?;
+    let early_unreplicated = fixture.put(early_key, 0x72).await?;
+    let first_arn = fixture.add_target().await?;
+    for (key, fill) in [(key, 0x71), (early_key, 0x72)] {
+        fixture.put(key, fill).await?;
+        assert_eq!(
+            wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+            "COMPLETED"
+        );
+        wait_until("the newer version replicated", || async {
+            Ok(fixture.target.stored_versions(&fixture.target_bucket, key).len() == 1)
+        })
+        .await?;
+    }
+    let early_replica = fixture.target.stored_versions(&fixture.target_bucket, early_key);
+
+    let second_arn = fixture.readd_target(&first_arn).await?;
+    let journaled = fixture.target.requests().len();
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(early_key)
+        .version_id(&early_unreplicated)
+        .send()
+        .await?;
+    wait_until("the delete looked for a replica on the target", || async {
+        Ok(fixture
+            .target
+            .requests()
+            .iter()
+            .skip(journaled)
+            .any(|record| record.operation == FakeTargetOperation::ListObjectVersions))
+    })
+    .await?;
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        fixture.target.stored_versions(&fixture.target_bucket, early_key),
+        early_replica,
+        "the surviving version must keep its replica"
+    );
+
+    start_bucket_replication_reset(&fixture.env.rustfs, source_bucket).await?;
+    wait_until("the full copy finished", || async {
+        let status = get_replication_reset_status(&fixture.env.rustfs, source_bucket, &second_arn).await?;
+        Ok(status
+            .targets
+            .iter()
+            .any(|entry| entry.arn == second_arn && matches!(entry.status.as_str(), "Completed" | "Failed")))
+    })
+    .await?;
+    wait_until("each version has a replica of its own", || async {
+        Ok(fixture.target.stored_versions(&fixture.target_bucket, key).len() == 2)
+    })
+    .await?;
+
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(key)
+        .version_id(&unreplicated)
+        .send()
+        .await?;
+    wait_until("the deleted version's replica was removed", || async {
+        Ok(fixture.target.stored_versions(&fixture.target_bucket, key).len() < 2)
+    })
+    .await?;
+    // A second DELETE through a shared record would follow at once.
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        fixture.target.stored_versions(&fixture.target_bucket, key).len(),
+        1,
+        "the surviving version must keep its replica"
+    );
+    assert_eq!(fixture.target_current_fill(key).await?, Some(0x71));
+
+    fixture.target.shutdown().await;
+    Ok(())
+}
+
+/// CopyObject with the default COPY directive builds the new version from the
+/// metadata of the version it copies. The version id a target assigned to
+/// that source version is its replica's address, not the copy's: carried
+/// over, the copy's first replication finds the older replica under it,
+/// matches its bytes and reports COMPLETED without uploading. Restoring an
+/// older generation onto the same key then never reaches the target, which
+/// keeps serving the newer one.
+#[tokio::test]
+async fn matrix_mint_own_version_ids_copy_of_replicated_version_is_uploaded() -> TestResult {
+    init_logging();
+
+    let target = FakeS3Target::start().await?;
+    let target_bucket = "matrix-mint-own-copy-dst".to_string();
+    target.create_bucket(target_bucket.clone());
+    TargetMode::MintOwnVersionIds.apply(&target);
+    target.reject_foreign_version_ids(true);
+    target.stamp_own_upload_times(true);
+
+    let mut env_vars = replication_fast_env();
+    env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env_vars.extend_from_slice(&[
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("HTTP_PROXY", ""),
+        ("HTTPS_PROXY", ""),
+        // The copy's own first replication is the only actor: a scanner
+        // re-drive must not be what delivers it.
+        ("RUSTFS_SCANNER_ENABLED", "false"),
+    ]);
+    let env = OdmTestEnv::start_with(OdmEnvOptions {
+        env: env_vars,
+        ..OdmEnvOptions::default()
+    })
+    .await?;
+    let source_env = &env.rustfs;
+
+    let source_bucket = "matrix-mint-own-copy-src";
+    let source_client = source_env.create_s3_client();
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    enable_bucket_versioning(source_env, source_bucket).await?;
+    let target_address = target.address();
+    let arn = set_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &target_address,
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket: &target_bucket,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    put_bucket_replication_with_delete_statuses(source_env, source_bucket, &arn, "Enabled", Some("Enabled")).await?;
+
+    let key = "copy/restored.bin";
+    let generations = [0x61_u8, 0x62];
+    let mut source_versions = Vec::new();
+    for fill in generations {
+        let put = source_client
+            .put_object()
+            .bucket(source_bucket)
+            .key(key)
+            .body(ByteStream::from(payload(4 * 1024, fill)))
+            .send()
+            .await?;
+        source_versions.push(put.version_id().ok_or("source PUT returned no version id")?.to_string());
+        assert_eq!(
+            wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+            "COMPLETED"
+        );
+    }
+    let replicas = target.stored_versions(&target_bucket, key);
+    assert_eq!(
+        replicas.len(),
+        generations.len(),
+        "{key}: every generation must be replicated: {replicas:?}"
+    );
+    let target_client = fake_source_client(&target);
+    // The generation the target serves for a GET without a version id.
+    let current_generation = |key: &'static str| {
+        let target_client = &target_client;
+        let target_bucket = &target_bucket;
+        async move {
+            let body = target_client
+                .get_object()
+                .bucket(target_bucket)
+                .key(key)
+                .send()
+                .await?
+                .body
+                .collect()
+                .await?
+                .into_bytes();
+            Ok::<_, Box<dyn Error + Send + Sync>>(generations.into_iter().find(|fill| payload(4 * 1024, *fill) == body))
+        }
+    };
+    assert_eq!(current_generation(key).await?, Some(0x62));
+    let put_count = |key: &str| {
+        target
+            .requests()
+            .iter()
+            .filter(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::PutObject)
+            .count()
+    };
+    assert_eq!(put_count(key), generations.len());
+
+    // Restore the older generation onto the same key.
+    let restored = source_client
+        .copy_object()
+        .bucket(source_bucket)
+        .key(key)
+        .copy_source(format!("{source_bucket}/{key}?versionId={}", source_versions[0]))
+        .send()
+        .await?;
+    let restored_version = restored
+        .version_id()
+        .ok_or("the restoring copy returned no version id")?
+        .to_string();
+    assert!(
+        !source_versions.contains(&restored_version),
+        "the restoring copy must create a new source version"
+    );
+    assert_eq!(
+        wait_for_terminal_replication_status(&source_client, source_bucket, key).await?,
+        "COMPLETED"
+    );
+    let mut failures = Vec::new();
+    // COMPLETED is recorded after the upload, so the target is settled here.
+    let after_restore = target.stored_versions(&target_bucket, key);
+    if after_restore.len() != generations.len() + 1 {
+        failures.push(format!(
+            "{key}: the restored version is COMPLETED on the source but the target holds {} versions, expected {}: {after_restore:?}",
+            after_restore.len(),
+            generations.len() + 1
+        ));
+    }
+    if put_count(key) != generations.len() + 1 {
+        failures.push(format!(
+            "{key}: the restored version must be uploaded, the target saw {} PUTs",
+            put_count(key)
+        ));
+    }
+    let serving = current_generation(key).await?;
+    if serving != Some(0x61) {
+        failures.push(format!(
+            "{key}: the target must serve the restored generation 0x61, it serves {serving:?}"
+        ));
+    }
+    if !replicas.iter().all(|replica| after_restore.contains(replica)) {
+        failures.push(format!(
+            "{key}: the restore must not replace an earlier replica: {replicas:?} became {after_restore:?}"
+        ));
+    }
+
+    // The restored version owns its own replica: permanently deleting it
+    // removes that replica and no other. Addressed through an inherited
+    // record, the delete would remove the replica of the generation it was
+    // copied from, which the source still holds.
+    let journaled = target.requests().len();
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(key)
+        .version_id(&restored_version)
+        .send()
+        .await?;
+    let purge = wait_until("the delete of the restored version to leave the earlier replicas", || async {
+        Ok(target
+            .requests()
+            .iter()
+            .skip(journaled)
+            .any(|record| record.key.as_deref() == Some(key) && record.operation == FakeTargetOperation::DeleteObject)
+            && target.stored_versions(&target_bucket, key) == replicas)
+    })
+    .await;
+    if let Err(err) = purge {
+        failures.push(format!(
+            "{key}: {err}: the target holds {:?}, expected {replicas:?}",
+            target.stored_versions(&target_bucket, key)
+        ));
+    }
+
+    // A copy onto another key is a new object as well. Nothing on the target
+    // carries a version of this key yet, so asking for one under an id the
+    // target assigned to the source key means the record travelled with the
+    // copy.
+    let other_key = "copy/elsewhere.bin";
+    let journaled = target.requests().len();
+    source_client
+        .copy_object()
+        .bucket(source_bucket)
+        .key(other_key)
+        .copy_source(format!("{source_bucket}/{key}?versionId={}", source_versions[1]))
+        .send()
+        .await?;
+    assert_eq!(
+        wait_for_terminal_replication_status(&source_client, source_bucket, other_key).await?,
+        "COMPLETED"
+    );
+    let inherited_lookups: Vec<_> = target
+        .requests()
+        .into_iter()
+        .skip(journaled)
+        .filter(|record| {
+            record.key.as_deref() == Some(other_key)
+                && record
+                    .version_id
+                    .as_ref()
+                    .is_some_and(|version_id| replicas.iter().any(|(replica, _)| replica == version_id))
+        })
+        .map(|record| (record.operation, record.version_id))
+        .collect();
+    if !inherited_lookups.is_empty() {
+        failures.push(format!(
+            "{other_key}: the copy was looked up under version ids the target assigned to {key}: {inherited_lookups:?}"
+        ));
+    }
+    let other_replicas = target.stored_versions(&target_bucket, other_key);
+    if other_replicas.len() != 1 || put_count(other_key) != 1 {
+        failures.push(format!(
+            "{other_key}: expected one uploaded replica, the target holds {other_replicas:?} after {} PUTs",
+            put_count(other_key)
+        ));
+    }
+    let serving = current_generation(other_key).await?;
+    if serving != Some(0x62) {
+        failures.push(format!(
+            "{other_key}: the target must serve the copied generation 0x62, it serves {serving:?}"
+        ));
+    }
+
+    target.shutdown().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 

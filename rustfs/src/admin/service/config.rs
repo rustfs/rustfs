@@ -35,7 +35,9 @@ use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
 use rustfs_config::server_config::{Config as ServerConfig, KVS};
 use rustfs_config::{DEFAULT_DELIMITER, ENABLE_KEY, EnableState};
 use rustfs_config::{HEAL_SUB_SYS, SCANNER_SUB_SYS};
-use rustfs_iam::oidc::load_oidc_provider_configs_from_server_config;
+use rustfs_iam::oidc::{
+    load_oidc_config_snapshot, load_oidc_provider_configs_from_server_config, validate_unique_provider_issuers,
+};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use rustfs_targets::config::{
     try_collect_target_configs, validate_amqp_config, validate_kafka_config, validate_mqtt_config, validate_mysql_config,
@@ -439,6 +441,10 @@ fn validate_identity_openid_config(config: &ServerConfig) -> S3Result<()> {
             )));
         }
     }
+
+    let snapshot = load_oidc_config_snapshot(Some(config));
+    validate_unique_provider_issuers(snapshot.providers())
+        .map_err(|err| invalid_request(format!("invalid identity_openid config: {err}")))?;
 
     Ok(())
 }
@@ -1103,9 +1109,10 @@ mod tests {
     use rustfs_config::notify::{ENV_NOTIFY_WEBHOOK_ENABLE, ENV_NOTIFY_WEBHOOK_ENDPOINT, NOTIFY_WEBHOOK_SUB_SYS};
     use rustfs_config::oidc::{OIDC_CLIENT_ID, OIDC_CONFIG_URL, OIDC_SCOPES};
     use rustfs_config::{ENV_SCANNER_CYCLE, HEAL_SUB_SYS, SCANNER_CYCLE, SCANNER_SUB_SYS};
-    use rustfs_config::{MQTT_BROKER, MQTT_QUEUE_DIR, MQTT_TOPIC, WEBHOOK_ENDPOINT, WEBHOOK_QUEUE_DIR};
+    use rustfs_config::{MQTT_BROKER, MQTT_QOS, MQTT_QUEUE_DIR, MQTT_TOPIC, WEBHOOK_ENDPOINT, WEBHOOK_QUEUE_DIR};
     use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
     use rustfs_kms::KmsServiceManager;
+    use rustfs_utils::egress::ENV_OUTBOUND_ALLOW_ORIGINS;
     use std::collections::HashMap;
     use std::future::{Future, poll_fn};
     use std::path::Path;
@@ -2621,6 +2628,81 @@ mod tests {
         );
     }
 
+    fn mqtt_target_config(sub_system: &str, target_name: &str, broker: &str) -> ServerConfig {
+        let mut kvs = KVS::new();
+        kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
+        kvs.insert(MQTT_BROKER.to_string(), broker.to_string());
+        kvs.insert(MQTT_TOPIC.to_string(), "events".to_string());
+        // The notify defaults pair QoS 0 with a queue_dir, which is rejected before the outbound policy runs.
+        kvs.insert(MQTT_QOS.to_string(), "1".to_string());
+        let mut config = ServerConfig::new();
+        config
+            .0
+            .entry(sub_system.to_string())
+            .or_default()
+            .insert(target_name.to_string(), kvs);
+        config
+    }
+
+    #[test]
+    #[serial_test::serial(notify_config_env)]
+    fn validate_notify_subsystem_config_rejects_non_http_target_literal_bypasses() {
+        use rustfs_config::notify::NOTIFY_MQTT_SUB_SYS;
+        crate::admin::storage_api::config::init_admin_config_defaults();
+        let target_name = "egress-private-notify";
+
+        for (broker, expected) in [
+            ("mqtt://2852039166:1883", "metadata endpoint"),
+            ("mqtt://[64:ff9b::169.254.169.254]:1883", "metadata endpoint"),
+            ("mqtt://[2002:a9fe:a9fe::1]:1883", "metadata endpoint"),
+            ("mqtt://[::ffff:0:127.0.0.1]:1883", "loopback address"),
+            ("mqtt://100.100.100.200:1883", "metadata endpoint"),
+            ("mqtt://168.63.129.16:1883", "metadata endpoint"),
+            ("mqtt://127.1:1883", "loopback address"),
+            ("mqtt://192.168.1.20:1883", "private address"),
+            ("mqtt://[fd12:3456::1]:1883", "private address"),
+        ] {
+            let config = mqtt_target_config(NOTIFY_MQTT_SUB_SYS, target_name, broker);
+            let err = validate_notify_subsystem_config(&config, NOTIFY_MQTT_SUB_SYS)
+                .expect_err("non-HTTP target literals must be rejected before activation");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            let message = err.message().expect("validation error message");
+            assert!(
+                message.contains("not allowed") && message.contains(expected),
+                "unexpected error for {broker}: {message}"
+            );
+            if matches!(expected, "private address" | "loopback address") {
+                assert!(message.contains("add mqtt://"), "missing allowlist hint: {message}");
+            } else {
+                assert!(
+                    !message.contains(ENV_OUTBOUND_ALLOW_ORIGINS),
+                    "non-overridable rejection must not offer allowlist: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_audit_subsystem_config_rejects_private_non_http_target() {
+        crate::admin::storage_api::config::init_admin_config_defaults();
+        let target_name = "egress-private-audit";
+        for (broker, expected) in [
+            ("mqtt://2852039166:1883", "metadata endpoint"),
+            ("mqtt://127.1:1883", "loopback address"),
+            ("mqtt://192.168.1.20:1883", "private address"),
+        ] {
+            let config = mqtt_target_config(AUDIT_MQTT_SUB_SYS, target_name, broker);
+            let err = validate_audit_subsystem_config(&config, AUDIT_MQTT_SUB_SYS)
+                .expect_err("audit non-HTTP targets must enforce the outbound policy");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            let message = err.message().expect("validation error message");
+            assert!(
+                message.contains("not allowed") && message.contains(expected),
+                "unexpected error for {broker}: {message}"
+            );
+        }
+    }
+
     #[test]
     fn validate_audit_subsystem_config_rejects_relative_queue_dir() {
         crate::admin::storage_api::config::init_admin_config_defaults();
@@ -2651,6 +2733,31 @@ mod tests {
 
         let err = validate_identity_openid_config(&config).expect_err("openid scope should be required");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn validate_identity_openid_config_rejects_duplicate_enabled_issuers() {
+        crate::admin::storage_api::config::init_admin_config_defaults();
+        let mut config = ServerConfig::new();
+        let targets = config.0.get_mut(IDENTITY_OPENID_SUB_SYS).expect("openid defaults");
+        let default_kvs = targets.get_mut(DEFAULT_DELIMITER).expect("default target");
+        default_kvs.insert(ENABLE_KEY.to_string(), EnableState::On.to_string());
+        default_kvs.insert(
+            OIDC_CONFIG_URL.to_string(),
+            "https://issuer.example/.well-known/openid-configuration".to_string(),
+        );
+        default_kvs.insert(OIDC_CLIENT_ID.to_string(), "console".to_string());
+        let mut named_kvs = default_kvs.clone();
+        named_kvs.insert(OIDC_CLIENT_ID.to_string(), "second".to_string());
+        targets.insert("second".to_string(), named_kvs);
+
+        let err = validate_identity_openid_config(&config).expect_err("duplicate enabled issuers should be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert!(
+            err.message().is_some_and(|message| message.contains("duplicate OIDC issuer")),
+            "unexpected error: {:?}",
+            err.message()
+        );
     }
 
     #[test]

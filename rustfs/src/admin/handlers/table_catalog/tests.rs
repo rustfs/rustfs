@@ -1189,9 +1189,12 @@ async fn load_table_handler_negotiates_vended_credentials_without_breaking_metad
 fn table_catalog_handlers_require_table_admin_actions() {
     let src = table_catalog_handler_source();
 
+    let config_block = operation_block(&src, "GetCatalogConfigHandler");
+    assert!(config_block.contains("authorize_table_catalog_request(&req, AdminAction::GetTableCatalogAction).await?;"));
+    assert!(config_block.contains("TableCatalogResource::warehouse(warehouse)"));
     assert!(
-        operation_block(&src, "GetCatalogConfigHandler")
-            .contains("authorize_table_catalog_request(&req, AdminAction::GetTableCatalogAction).await?;")
+        config_block
+            .contains("authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableCatalogAction).await?")
     );
     assert!(
         src.contains("validate_admin_action_with_bucket_object_for_iam("),
@@ -1199,6 +1202,7 @@ fn table_catalog_handlers_require_table_admin_actions() {
     );
 
     for (handler, action) in [
+        ("GetTableDirectoryHandler", "AdminAction::GetTableCatalogAction"),
         ("EnableTableBucketHandler", "AdminAction::SetTableBucketAction"),
         ("DisableTableBucketHandler", "AdminAction::SetTableBucketAction"),
         ("GetTableBucketHandler", "AdminAction::GetTableBucketAction"),
@@ -1414,6 +1418,16 @@ fn namespace_write_handlers_bound_request_bodies() {
             "{handler} should enforce the namespace request body limit and timeout"
         );
     }
+}
+
+#[test]
+fn create_view_handler_authorizes_explicit_warehouse_locations() {
+    let src = table_catalog_handler_source();
+    let block = operation_block(&src, "RestCreateViewHandler");
+    assert!(
+        block.contains("authorize_view_warehouse_location_for_principal(&req, &principal, &warehouse, location).await?;"),
+        "RestCreateViewHandler must require ClaimTableLocation for an explicit view location"
+    );
 }
 
 #[test]

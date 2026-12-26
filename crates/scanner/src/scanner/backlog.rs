@@ -25,7 +25,8 @@ use crate::storage_api::ScannerStorage;
 use crate::storage_api::owner::ObjectIO as _;
 use crate::storage_api::owner::{
     MAX_SCANNER_PAUSE_BACKLOG_BYTES, ScannerPauseBacklogRetirementError, ScannerPauseBacklogRetirementPlan,
-    ScannerPauseBacklogRetirementReplica, register_scanner_pause_backlog_retirement_planner,
+    ScannerPauseBacklogRetirementReplica, register_scanner_maintenance_change_hook,
+    register_scanner_pause_backlog_retirement_planner,
 };
 use crate::{BUCKET_META_PREFIX, ECStore, EcstoreError, RUSTFS_META_BUCKET, ScannerObjectOptions, SetDisks};
 use futures::stream::{self, StreamExt as _};
@@ -1588,6 +1589,8 @@ fn select_scanner_pause_backlog_replicas(
 /// retirement worker, including when periodic scanning is disabled.
 pub fn register_scanner_pause_backlog_retirement() {
     register_scanner_pause_backlog_retirement_planner(plan_scanner_pause_backlog_retirement);
+    crate::prefix_usage::ensure_prefix_usage_invalidation_hook_registered();
+    let _ = register_scanner_maintenance_change_hook(Some(Arc::new(crate::scanner_io::record_scanner_maintenance_change)));
 }
 
 fn decode_scanner_pause_backlog_retirement_replicas(

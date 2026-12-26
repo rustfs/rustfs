@@ -78,6 +78,9 @@ pub(crate) mod cluster {
 }
 
 #[cfg(test)]
+pub(crate) use crate::storage::storage_api::auth_test;
+
+#[cfg(test)]
 pub(crate) mod config_test {
     pub(crate) use crate::storage::storage_api::DisksLayout;
 }
@@ -190,6 +193,9 @@ pub(crate) mod server {
             }
         }
 
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::ecstore_event::send_event;
+        pub(crate) use crate::storage::storage_api::helper_consumer::spawn_delivery;
         pub(crate) use crate::storage::storage_api::{
             EventArgs, StorageObjectInfo, read_existing_server_config_no_lock, register_event_dispatch_hook,
             with_server_config_read_lock,
@@ -251,8 +257,8 @@ pub(crate) mod server {
                 TableDataPlanePublicationGuards, authorize_replication_only_put_headers, authorize_request,
                 authorize_staged_multipart_part, authorize_write_etag_condition, destination_version_id,
                 has_write_offset_bytes_header, load_bucket_generation, missing_req_info_error,
-                set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_read_action,
-                versioned_tagging_action,
+                set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_acl_action,
+                versioned_read_action, versioned_tagging_action,
             };
 
             #[cfg(test)]
@@ -500,6 +506,7 @@ pub(crate) mod startup {
     }
 
     pub(crate) mod shutdown {
+        pub(crate) use crate::storage::storage_api::helper_consumer::drain_background_deliveries;
         pub(crate) use crate::storage::storage_api::{
             mark_get_metadata_read_version_coalescing_service_ready, shutdown_background_monitors, shutdown_background_services,
             store_compression_total_in_backend, wait_for_detached_mutations,
@@ -546,7 +553,7 @@ pub(crate) mod vector {
         AccountNamespaceId, BucketIncarnation, BucketPublicName, StorageBucketId,
     };
     pub(crate) use crate::storage::storage_api::managed::{
-        BucketHandle, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
+        BucketHandle, BucketIncarnationFenceGuard, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
     };
 }
 

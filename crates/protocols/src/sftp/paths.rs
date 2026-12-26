@@ -93,7 +93,7 @@ pub(super) fn parse_s3_path(input: &str) -> Result<(String, Option<String>), Sft
 
     let (bucket, object) = path::path_to_bucket_object(&cleaned);
 
-    if object.contains(path::GLOBAL_DIR_SUFFIX) {
+    if path::contains_dir_marker(&object) {
         return Err(SftpError::code(StatusCode::BadMessage));
     }
 
@@ -201,8 +201,17 @@ mod tests {
 
     #[test]
     fn parse_s3_path_rejects_xldir_marker() {
-        let err = parse_s3_path("/bucket/__XLDIR__").expect_err("__XLDIR__ must be rejected");
-        assert!(matches!(StatusCode::from(err), StatusCode::BadMessage));
+        for marker_path in [
+            "/bucket/__XLDIR__",
+            "/bucket/__XLDIR__/",
+            "/bucket/prefix__XLDIR__/file",
+            "/bucket/dir/__XLDIR__/child",
+        ] {
+            let err = parse_s3_path(marker_path).expect_err("__XLDIR__ must be rejected");
+            assert!(matches!(StatusCode::from(err), StatusCode::BadMessage), "{marker_path}");
+        }
+        #[cfg(target_os = "windows")]
+        assert!(parse_s3_path("/bucket/__xldir__").is_err());
     }
 
     #[test]

@@ -82,6 +82,28 @@ impl ClientInfo {
             warnings,
         }
     }
+
+    /// Forwarded host supplied by a configured trusted proxy.
+    pub fn trusted_forwarded_host(&self) -> Option<&str> {
+        if !self.is_from_trusted_proxy {
+            return None;
+        }
+        self.forwarded_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Forwarded scheme supplied by a configured trusted proxy.
+    pub fn trusted_forwarded_proto(&self) -> Option<&str> {
+        if !self.is_from_trusted_proxy {
+            return None;
+        }
+        self.forwarded_proto
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
 }
 
 /// Core validator that processes incoming requests to verify proxy chains.
