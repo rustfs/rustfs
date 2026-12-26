@@ -4089,7 +4089,7 @@ pub(crate) fn bump_local_meta_mutation_gen() {
 ///
 /// Only exact paths for `unclean-shutdown`, scanner summaries, usage caches,
 /// bucket scan progress and scanner replay records skip the generation bump.
-/// These paths may have one trailing `/<uuid>` for transaction cleanup.
+/// Transaction cleanup can target `/<uuid>` or its `xl.meta.bkp` rollback file.
 /// All bucket authority files (`.metadata.bin`, `.bucket-incarnation`), bucket
 /// metadata directories (including names ending in `.usage-cache.bin`), and any
 /// other `.rustfs.sys` paths bump `LOCAL_META_MUTATION_GEN`.
@@ -4107,7 +4107,13 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let normalized = match trimmed.rsplit_once('/') {
+    // Only unwrap a rollback file together with its transaction directory.
+    // A bare backup name is not an alias for the object it follows.
+    let transaction = trimmed
+        .strip_suffix(crate::disk::STORAGE_FORMAT_FILE_BACKUP)
+        .and_then(|parent| parent.strip_suffix('/'))
+        .unwrap_or(trimmed);
+    let normalized = match transaction.rsplit_once('/') {
         Some((prefix, tail)) if !prefix.is_empty() && Uuid::parse_str(tail).is_ok() => prefix,
         _ => trimmed,
     };
@@ -11718,18 +11724,25 @@ mod tests {
         let tx_uuid = Uuid::new_v4();
         let progress = rustfs_data_usage::bucket_scan_progress_path(bucket);
         let replay = format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "a".repeat(64));
+        let rollback = format!("{tx_uuid}/{}", crate::disk::STORAGE_FORMAT_FILE_BACKUP);
         for path in [&progress, &replay] {
-            crate::config::com::save_config(ecstore.clone(), path, b"sample".to_vec())
-                .await
-                .expect("write scanner bookkeeping");
-            assert_eq!(sys.summary_generation(&ecstore), Some(gen_before));
+            for value in ["sample", "updated"] {
+                crate::config::com::save_config(ecstore.clone(), path, value.as_bytes().to_vec())
+                    .await
+                    .expect("write scanner bookkeeping");
+                assert_eq!(sys.summary_generation(&ecstore), Some(gen_before));
+            }
         }
         for inert_path in [
             "unclean-shutdown".to_string(),
             progress.clone(),
             format!("{progress}/{tx_uuid}"),
+            format!("{progress}/{rollback}"),
             replay.clone(),
             format!("{replay}/{tx_uuid}"),
+            format!("{replay}/{rollback}"),
+            format!("buckets/.usage.v2.json/{rollback}"),
+            format!("buckets/{bucket}/.usage-cache.bin.bkp/{rollback}"),
             "buckets/.usage-cache.bin".to_string(),
             "buckets/.usage-cache.bin.bkp".to_string(),
             format!("buckets/.usage-cache.bin/{tx_uuid}"),
@@ -11803,6 +11816,12 @@ mod tests {
             format!("buckets/{bucket}/nested/.usage-progress.json"),
             format!("{progress}.bkp"),
             format!("{progress}/.metadata.bin"),
+            format!("{progress}/xl.meta.bkp"),
+            format!("{progress}/not-a-transaction/xl.meta.bkp"),
+            format!("{progress}/{tx_uuid}/xl.meta"),
+            format!("{progress}/{rollback}/extra"),
+            format!("buckets/{bucket}/.metadata.bin/{rollback}"),
+            format!("buckets/{bucket}/.bucket-incarnation/{rollback}"),
             format!("{replay}/.bucket-incarnation"),
             format!("{replay}.bkp"),
             format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "A".repeat(64)),
