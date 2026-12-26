@@ -126,6 +126,33 @@ fn bucket_policy_with_conditional_put(principal: Option<&str>, bucket: &str, pre
     .to_string()
 }
 
+fn bucket_policy_with_sse_kms_conditions(bucket: &str, prefix: &str, kms_key_id: &str) -> String {
+    let resource = format!("arn:aws:s3:::{bucket}/{prefix}*");
+    serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": ["s3:PutObject"],
+                "Resource": [resource],
+                "Condition": {
+                    "StringEquals": {
+                        "s3:x-amz-server-side-encryption": "aws:kms",
+                        "s3:x-amz-server-side-encryption-aws-kms-key-id": kms_key_id,
+                        "s3:x-amz-server-side-encryption-bucket-key-enabled": "true"
+                    }
+                }
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:GetObject"],
+                "Resource": [resource]
+            }
+        ]
+    })
+    .to_string()
+}
+
 async fn create_encrypted_bucket(admin: &Client, bucket: &str) -> TestResult {
     admin.create_bucket().bucket(bucket).send().await?;
     admin
@@ -389,6 +416,171 @@ async fn test_sse_s3_put_object_condition_allows_encrypted_multipart_after_initi
         &source_bytes,
     )
     .await?;
+
+    // SSE-KMS bucket keys: later multipart requests evaluate both SSE-KMS condition keys
+    // from the upload metadata, and a presigned request hoisted into the query applies them.
+    let mut kms_env = crate::kms::common::LocalKMSTestEnvironment::new().await?;
+    let kms_key_id = kms_env.start_rustfs_for_local_kms().await?;
+    kms_env.wait_for_kms_ready().await?;
+    let kms_admin = kms_env.base_env.create_s3_client();
+    let kms_user = format!("e2emmpssekms-{suffix}");
+    let kms_user_secret = "longSecretKeyForMpuSseKmsConditions1!";
+    let kms_policy_name = format!("e2e-mpu-ssekms-pol-{suffix}");
+    let kms_bucket = format!("e2e-mpu-ssekms-bkt-{suffix}");
+    admin_create_user(&kms_env.base_env, &kms_user, kms_user_secret).await?;
+    let kms_policy = bucket_policy_with_sse_kms_conditions(&kms_bucket, "tasks/", &kms_key_id);
+    admin_add_and_attach_policy(&kms_env.base_env, &kms_policy_name, &kms_policy, &kms_user).await?;
+    kms_admin.create_bucket().bucket(&kms_bucket).send().await?;
+    kms_admin
+        .put_object()
+        .bucket(&kms_bucket)
+        .key(source_key)
+        .body(ByteStream::from(source_bytes.clone()))
+        .send()
+        .await?;
+    let kms_client = kms_env.base_env.create_s3_client_with_credentials(&kms_user, kms_user_secret);
+
+    assert_s3_error(
+        kms_client
+            .put_object()
+            .bucket(&kms_bucket)
+            .key("tasks/denied.bin")
+            .body(ByteStream::from_static(b"x"))
+            .send()
+            .await,
+        "AccessDenied",
+        403,
+        "a headerless PutObject must not satisfy the SSE-KMS conditions",
+    );
+    let kms_put = kms_client
+        .put_object()
+        .bucket(&kms_bucket)
+        .key("tasks/put.bin")
+        .server_side_encryption(ServerSideEncryption::AwsKms)
+        .ssekms_key_id(&kms_key_id)
+        .bucket_key_enabled(true)
+        .body(ByteStream::from_static(b"bucket key put"))
+        .send()
+        .await?;
+    assert_eq!(
+        kms_put.bucket_key_enabled(),
+        Some(true),
+        "PutObject with the bucket-key header should store the bucket-key setting"
+    );
+    let kms_copy = kms_client
+        .copy_object()
+        .bucket(&kms_bucket)
+        .key("tasks/copy.bin")
+        .copy_source(format!("{kms_bucket}/{source_key}"))
+        .server_side_encryption(ServerSideEncryption::AwsKms)
+        .ssekms_key_id(&kms_key_id)
+        .bucket_key_enabled(true)
+        .send()
+        .await?;
+    assert_eq!(
+        kms_copy.bucket_key_enabled(),
+        Some(true),
+        "CopyObject with the bucket-key header should store the bucket-key setting"
+    );
+
+    let kms_multipart_key = "tasks/kms-multipart.bin";
+    let created = kms_client
+        .create_multipart_upload()
+        .bucket(&kms_bucket)
+        .key(kms_multipart_key)
+        .server_side_encryption(ServerSideEncryption::AwsKms)
+        .ssekms_key_id(&kms_key_id)
+        .bucket_key_enabled(true)
+        .send()
+        .await?;
+    assert_eq!(created.bucket_key_enabled(), Some(true), "initiation should report the bucket key");
+    let upload_id = created.upload_id().ok_or("missing KMS upload id")?.to_string();
+    let part = kms_client
+        .upload_part()
+        .bucket(&kms_bucket)
+        .key(kms_multipart_key)
+        .upload_id(&upload_id)
+        .part_number(1)
+        .body(ByteStream::from(vec![0x5Au8; FIRST_PART_LEN]))
+        .send()
+        .await?;
+    let part_etag = part.e_tag().ok_or("missing ETag on KMS UploadPart response")?.to_string();
+    let copied_part = kms_client
+        .upload_part_copy()
+        .bucket(&kms_bucket)
+        .key(kms_multipart_key)
+        .upload_id(&upload_id)
+        .part_number(2)
+        .copy_source(format!("{kms_bucket}/{source_key}"))
+        .send()
+        .await?;
+    let copied_etag = copied_part
+        .copy_part_result()
+        .and_then(|result| result.e_tag())
+        .ok_or("missing ETag on KMS UploadPartCopy result")?
+        .to_string();
+    let kms_completed = CompletedMultipartUpload::builder()
+        .parts(CompletedPart::builder().part_number(1).set_e_tag(Some(part_etag)).build())
+        .parts(CompletedPart::builder().part_number(2).set_e_tag(Some(copied_etag)).build())
+        .build();
+    let kms_completion = kms_client
+        .complete_multipart_upload()
+        .bucket(&kms_bucket)
+        .key(kms_multipart_key)
+        .upload_id(&upload_id)
+        .multipart_upload(kms_completed)
+        .send()
+        .await?;
+    assert_eq!(
+        kms_completion.bucket_key_enabled(),
+        Some(true),
+        "later multipart requests must evaluate the bucket-key and KMS key conditions from the upload"
+    );
+    assert_eq!(kms_completion.ssekms_key_id(), Some(kms_key_id.as_str()));
+
+    let presigned_key = "tasks/presigned-bucket-key.bin";
+    let presign_uri: http::Uri = format!(
+        "{}/{kms_bucket}/{presigned_key}?X-Amz-Server-Side-Encryption=aws%3Akms&X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id={kms_key_id}&X-Amz-Server-Side-Encryption-Bucket-Key-Enabled=true",
+        kms_env.base_env.url.trim_end_matches('/')
+    )
+    .parse()?;
+    let authority = presign_uri.authority().ok_or("presigned URI authority")?.as_str().to_owned();
+    let presign_template = http::Request::builder()
+        .method(http::Method::PUT)
+        .uri(&presign_uri)
+        .header(http::header::HOST, authority)
+        .body(())
+        .map_err(|err| format!("build presign template: {err}"))?;
+    let presigned = rustfs_signer::try_pre_sign_v4(
+        presign_template,
+        &kms_user,
+        kms_user_secret,
+        "",
+        "us-east-1",
+        600,
+        time::OffsetDateTime::now_utc(),
+    )
+    .map_err(|err| format!("presign hoisted bucket-key PUT: {err}"))?;
+    let presigned_url = format!("{}{}", kms_env.base_env.url.trim_end_matches('/'), presigned.uri());
+    let response = crate::common::local_http_client()
+        .put(&presigned_url)
+        .body("presigned bucket key")
+        .send()
+        .await?;
+    let presigned_status = response.status();
+    assert_eq!(
+        presigned_status,
+        reqwest::StatusCode::OK,
+        "presigned hoisted bucket-key PUT must succeed: {}",
+        response.text().await?
+    );
+    let presigned_head = kms_admin.head_object().bucket(&kms_bucket).key(presigned_key).send().await?;
+    assert_eq!(
+        presigned_head.bucket_key_enabled(),
+        Some(true),
+        "a presigned request hoisting bucket-key-enabled into the query must store the bucket key"
+    );
+    assert_eq!(presigned_head.ssekms_key_id(), Some(kms_key_id.as_str()));
 
     info!("test_sse_s3_put_object_condition_allows_encrypted_multipart_after_initiation passed");
     Ok(())

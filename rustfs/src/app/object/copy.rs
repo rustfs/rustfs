@@ -152,6 +152,9 @@ fn apply_hoisted_copy_headers(input: &mut CopyObjectWriteInput, headers: &Header
     if input.ssekms_key_id.is_none() {
         input.ssekms_key_id = super::shared::optional_header_string(headers, "x-amz-server-side-encryption-aws-kms-key-id")?;
     }
+    if input.bucket_key_enabled.is_none() {
+        input.bucket_key_enabled = super::shared::optional_header_bool(headers, rustfs_sse::BUCKET_KEY_HEADER)?;
+    }
     if input.metadata_directive.is_none() {
         input.metadata_directive = super::shared::optional_header_string(headers, "x-amz-metadata-directive")?;
     }
@@ -3762,5 +3765,27 @@ mod tests {
         let info = locked_replica_info(&store, &bucket, held_key, &held_vid).await;
         assert_eq!(lock_value(&info, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER), Some("OFF"));
         assert_eq!(info.mod_time, seeded_held.mod_time);
+    }
+
+    #[test]
+    fn hoisted_bucket_key_enabled_header_reaches_copy_input() {
+        let mut headers = HeaderMap::new();
+        headers.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("true"));
+        let mut input = CopyObjectWriteInput::default();
+        apply_hoisted_copy_headers(&mut input, &headers).expect("hoisted bucket-key-enabled header must apply");
+        assert_eq!(input.bucket_key_enabled, Some(true));
+
+        let mut decoded = CopyObjectWriteInput {
+            bucket_key_enabled: Some(false),
+            ..Default::default()
+        };
+        apply_hoisted_copy_headers(&mut decoded, &headers).expect("decoded DTO values take precedence");
+        assert_eq!(decoded.bucket_key_enabled, Some(false));
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("on"));
+        let err = apply_hoisted_copy_headers(&mut CopyObjectWriteInput::default(), &invalid)
+            .expect_err("an invalid boolean header must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
     }
 }

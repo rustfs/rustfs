@@ -1323,6 +1323,9 @@ fn apply_hoisted_put_headers(input: &mut PutObjectWriteInput, headers: &HeaderMa
     if input.ssekms_key_id.is_none() {
         input.ssekms_key_id = super::shared::optional_header_string(headers, "x-amz-server-side-encryption-aws-kms-key-id")?;
     }
+    if input.bucket_key_enabled.is_none() {
+        input.bucket_key_enabled = super::shared::optional_header_bool(headers, rustfs_sse::BUCKET_KEY_HEADER)?;
+    }
     if input.checksum_crc32.is_none() {
         input.checksum_crc32 = super::shared::optional_header_string(headers, "x-amz-checksum-crc32")?;
     }

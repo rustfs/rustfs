@@ -247,6 +247,10 @@ impl DefaultMultipartUsecase {
                     })
                     .map(requested_sse_kms_key_id)
             };
+            let bucket_key_enabled = match bucket_key_enabled {
+                Some(value) => Some(value),
+                None => crate::app::object::shared::optional_header_bool(headers, rustfs_sse::BUCKET_KEY_HEADER)?,
+            };
             let storage_class = match storage_class {
                 Some(value) => Some(value),
                 None => crate::app::object::shared::optional_header_string(headers, "x-amz-storage-class")?,

@@ -4009,3 +4009,25 @@ fn forged_replication_put_cannot_unlock_or_overwrite_locked_version() {
         }
     });
 }
+
+#[test]
+fn hoisted_bucket_key_enabled_header_reaches_put_input() {
+    let mut headers = HeaderMap::new();
+    headers.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("TRUE"));
+    let mut input = PutObjectWriteInput::default();
+    apply_hoisted_put_headers(&mut input, &headers).expect("hoisted bucket-key-enabled header must apply");
+    assert_eq!(input.bucket_key_enabled, Some(true));
+
+    let mut decoded = PutObjectWriteInput {
+        bucket_key_enabled: Some(false),
+        ..Default::default()
+    };
+    apply_hoisted_put_headers(&mut decoded, &headers).expect("decoded DTO values take precedence");
+    assert_eq!(decoded.bucket_key_enabled, Some(false));
+
+    let mut invalid = HeaderMap::new();
+    invalid.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("yes"));
+    let err = apply_hoisted_put_headers(&mut PutObjectWriteInput::default(), &invalid)
+        .expect_err("an invalid boolean header must be rejected");
+    assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidArgument);
+}

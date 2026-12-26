@@ -429,7 +429,11 @@ pub async fn bucket_policy_needs_existing_object_tag_for_args(policy: &BucketPol
 /// Managed SSE headers whose values `UploadPart`, `UploadPartCopy` and
 /// `CompleteMultipartUpload` evaluate from the stored multipart upload rather
 /// than the request headers.
-const MULTIPART_SSE_CONDITION_KEYS: [&str; 2] = ["x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"];
+const MULTIPART_SSE_CONDITION_KEYS: [&str; 3] = [
+    "x-amz-server-side-encryption",
+    "x-amz-server-side-encryption-aws-kms-key-id",
+    "x-amz-server-side-encryption-bucket-key-enabled",
+];
 
 /// True if `conditions` references a managed SSE condition key whose value a later
 /// multipart request reads from the stored upload.
