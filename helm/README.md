@@ -12,14 +12,18 @@ The official RustFS Helm chart is published to both an OCI registry (GHCR) and t
 - **OCI registry (recommended for `Chart.yaml` dependencies and OCI mirroring)**: `oci://ghcr.io/rustfs/charts/rustfs`
 - **HTTPS Helm repository**: `https://charts.rustfs.com`
 
+### Credentials
+
+The chart leaves both credentials empty by default. Before installing, make sure the release namespace (`rustfs` in these examples) contains a Secret named `survey-creds` with the keys `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY`. Set `secret.existingSecret` to your Secret's name. If you want Helm to create the Secret, supply both `secret.rustfs.access_key` and `secret.rustfs.secret_key` with non-empty, non-default values.
+
 ### Install from OCI (GHCR)
 
 ```bash
-helm install rustfs oci://ghcr.io/rustfs/charts/rustfs --version <version> \
-  -n rustfs --create-namespace
+helm install rustfs oci://ghcr.io/rustfs/charts/rustfs -n rustfs \
+  --set secret.existingSecret=survey-creds
 ```
 
-To declare RustFS as a subchart dependency in `Chart.yaml`:
+To pin a chart version, add `--version <version>` to the install command. To declare RustFS as a subchart dependency in `Chart.yaml`:
 
 ```yaml
 dependencies:
@@ -33,7 +37,8 @@ dependencies:
 ```bash
 helm repo add rustfs https://charts.rustfs.com
 helm repo update
-helm install rustfs rustfs/rustfs -n rustfs --create-namespace
+helm install rustfs rustfs/rustfs -n rustfs \
+  --set secret.existingSecret=survey-creds
 ```
 
 ## Distributed topology
@@ -273,10 +278,14 @@ behavior.
 | ingress.traefikAnnotations."traefik.ingress.kubernetes.io/service.sticky.cookie.name" | string | `"rustfs"` |  |
 | ingress.traefikAnnotations."traefik.ingress.kubernetes.io/service.sticky.cookie.samesite" | string | `"none"` |  |
 | ingress.traefikAnnotations."traefik.ingress.kubernetes.io/service.sticky.cookie.secure" | string | `"true"` |  |
-| ingress.tls.enabled | bool | `false` | Enable tls and access rustfs via https. |
+| ingress.tls.enabled | bool | `false` | Terminate TLS at the Ingress controller. |
+| ingress.tls.existingSecret.enabled | bool | `false` | Use an existing TLS Secret for the Ingress. |
+| ingress.tls.existingSecret.name | string | `""` | Required when `ingress.tls.existingSecret.enabled` is true. |
 | ingress.tls.certManager.enabled | string | `false` | Enable cert manager support to generate certificate automatically. |
-| ingress.tls.crt | string | "" | The content of certificate file. |
-| ingress.tls.key | string | "" | The content of key file. |
+| ingress.tls.crt | string | `"tls.crt"` | Certificate contents for the chart-created Ingress TLS Secret. |
+| ingress.tls.key | string | `"tls.key"` | Private key contents for the chart-created Ingress TLS Secret. |
+| tls.enabled | bool | `false` | Terminate TLS in RustFS. |
+| tls.existingSecret | string | `""` | Name of the server TLS Secret required when `tls.enabled` is true. |
 | livenessProbe.failureThreshold | int | `3` |  |
 | livenessProbe.httpGet.path | string | `"/health"` |  |
 | livenessProbe.httpGet.port | string | `"endpoint"` |  |
@@ -322,9 +331,9 @@ uer. `ClusterIssuer` or `Issuer`. |
 | resources.limits.memory | string | `"512Mi"` |  |
 | resources.requests.cpu | string | `"100m"` |  |
 | resources.requests.memory | string | `"128Mi"` |  |
-| secret.existingSecret | string | `""` | Use an existing Secret. Automatic endpoint-anchor injection is disabled because the Secret is opaque; set `localEndpointHost.autoInject=true` only after confirming it contains credentials rather than runtime topology, address, or startup-mode overrides. |
-| secret.rustfs.access_key | string | `"rustfsadmin"` | RustFS Access Key ID |
-| secret.rustfs.secret_key | string | `"rustfsadmin"` | RustFS Secret Key ID |
+| secret.existingSecret | string | `""` | Use a Secret in the release namespace containing `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY`. Automatic endpoint-anchor injection is disabled because the Secret is opaque; set `localEndpointHost.autoInject=true` only after confirming it contains credentials rather than runtime topology, address, or startup-mode overrides. |
+| secret.rustfs.access_key | string | `""` | Access key for the chart-created Secret. |
+| secret.rustfs.secret_key | string | `""` | Secret key for the chart-created Secret. |
 | service.type | string | `"ClusterIP"` |  |
 | service.console.nodePort | int | `32001` |  |
 | service.console.port | int | `9001` |  |
@@ -461,22 +470,13 @@ Notes:
 * The RustFS image from the same release as the chart. If `image.rustfs.tag`
   is overridden, that image must support `RUSTFS_LOCAL_ENDPOINT_HOST`.
 
-Due to the traefik and ingress has different session sticky/affinity annotations, and rustfs support both those two controller, you should specify parameter `ingress.className` to select the right one which suits for you.
+## Install with an Ingress controller
 
-## Installation with traefik controller
+The chart enables Ingress with the `nginx` class by default. To use Traefik, set `ingress.className` when installing from the HTTPS repository.
 
-If your ingress class is `traefik`, running the command:
-
-```
-helm install rustfs -n rustfs --create-namespace ./ --set ingress.className="traefik"
-```
-
-## Installation with nginx controller
-
-If your ingress class is `nginx`, running the command:
-
-```
-helm install rustfs -n rustfs --create-namespace ./ --set ingress.className="nginx"
+```bash
+helm install rustfs rustfs/rustfs -n rustfs \
+  --set secret.existingSecret=survey-creds --set ingress.className=traefik
 ```
 
 # Installation check and rustfs login
@@ -500,24 +500,32 @@ NAME     CLASS   HOSTS            ADDRESS         PORTS     AGE
 rustfs   nginx   example.rustfs.com   10.43.237.152   80, 443   29m
 ```
 
-Access the rustfs cluster via `https://example.rustfs.com` with the default username and password `rustfsadmin`.
-
-> Replace the `example.rustfs.com` with your own domain as well as the certificates.
+Open the console at your configured host (for example, `https://example.rustfs.com` with Ingress TLS enabled). Sign in with the values of `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` from your credentials Secret.
 
 # TLS configuration
 
-By default, tls is not enabled. If you want to enable tls(recommendated),you can follow below steps:
+Both TLS options are disabled by default. Choose one of the following install commands based on where TLS terminates. Both examples use the HTTPS chart repository above and an existing `kubernetes.io/tls` Secret named `demo-tls` in the `rustfs` namespace containing `tls.crt` and `tls.key`.
 
-* Step 1: Certification generation
+## Terminate TLS at the Ingress controller
 
-You can request cert and key from CA or use the self-signed cert(**not recommendated on prod**), and put those two files(eg, `tls.crt` and `tls.key`) under some directory on server, for example `tls` directory.
+Use a certificate that covers the hosts in `ingress.hosts`. The controller forwards HTTP to RustFS.
 
-* Step 2: Certification specifying
-
-You should use `--set-file` parameter when running `helm install` command, for example, running the below command can enable ingress tls and generate tls secret:
-
+```bash
+helm install rustfs rustfs/rustfs -n rustfs \
+  --set secret.existingSecret=survey-creds \
+  --set ingress.tls.enabled=true \
+  --set ingress.tls.existingSecret.enabled=true \
+  --set ingress.tls.existingSecret.name=demo-tls
 ```
-helm install rustfs rustfs/rustfs -n rustfs --set tls.enabled=true,--set-file tls.crt=./tls.crt,--set-file tls.key=./tls.key
+
+## Terminate TLS in RustFS
+
+For direct HTTPS access to the RustFS service, disable Ingress. The chart mounts the server certificate and key at `/opt/tls` and sets `RUSTFS_TLS_PATH` to that directory.
+
+```bash
+helm install rustfs rustfs/rustfs -n rustfs \
+  --set secret.existingSecret=survey-creds --set ingress.enabled=false \
+  --set tls.enabled=true --set tls.existingSecret=demo-tls
 ```
 
 # Gateway API support (alpha)
