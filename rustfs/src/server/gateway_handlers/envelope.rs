@@ -35,7 +35,7 @@ use crate::storage_api::server::http::access::{AccessMarkers, VerifiedSignature}
 use crate::storage_api::server::http::request_context::RequestContext;
 use http::{HeaderMap, HeaderValue, Uri};
 use rustfs_gateway::sig::{SigFamily, SigLocation};
-use rustfs_gateway::{IdentityOrigin, RequestContextView, RequestPrincipal};
+use rustfs_gateway::{AddressingStyle, IdentityOrigin, RequestContextView, RequestPrincipal};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use rustfs_trusted_proxies::ClientInfo;
 use std::sync::Arc;
@@ -142,6 +142,7 @@ impl RequestEnvelope {
             service,
         };
         let mut envelope = Self::from_direct_parts(head, parts);
+        envelope.virtual_hosted = matches!(context.addressing(), AddressingStyle::VirtualHosted { .. });
         if let Some(conditions) = multipart_sse_conditions {
             envelope.install_multipart_sse_conditions(conditions);
         }

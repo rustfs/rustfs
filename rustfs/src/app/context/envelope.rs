@@ -192,6 +192,7 @@ pub struct RequestEnvelope {
     server_context: Option<Arc<ServerContextSlot>>,
     body_read_control: Option<BodyReadControl>,
     // Attached by routing and signature verification.
+    pub(crate) virtual_hosted: bool,
     verified_sigv4: Option<VerifiedSigV4Request>,
     verified_presigned: Option<VerifiedPresignedRequest>,
     /// S3 REST reads of the current object condition missing-key responses on ListBucket.
@@ -282,6 +283,7 @@ impl RequestEnvelope {
             body_read_control: parts.body_read_control,
             verified_sigv4: signature.sigv4.then_some(VerifiedSigV4Request),
             verified_presigned: signature.presigned.then_some(VerifiedPresignedRequest),
+            virtual_hosted: false,
             check_list_bucket_on_missing_key: false,
             post_object: None,
             gateway_post: false,
@@ -336,6 +338,7 @@ impl RequestEnvelope {
             body_read_control: extensions.remove(),
             verified_sigv4: extensions.remove(),
             verified_presigned: extensions.remove(),
+            virtual_hosted: false,
             check_list_bucket_on_missing_key: false,
             post_object: extensions.remove(),
             gateway_post: false,
@@ -389,6 +392,7 @@ impl RequestEnvelope {
             body_read_control: self.body_read_control.clone(),
             verified_sigv4: self.verified_sigv4,
             verified_presigned: self.verified_presigned,
+            virtual_hosted: self.virtual_hosted,
             check_list_bucket_on_missing_key: self.check_list_bucket_on_missing_key,
             post_object: self.post_object.clone(),
             gateway_post: self.gateway_post,
