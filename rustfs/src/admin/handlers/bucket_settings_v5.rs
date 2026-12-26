@@ -5,6 +5,7 @@
 
 pub(super) use super::admin_v5::{etag_mismatch as settings_etag_mismatch, valid_etag as valid_settings_etag};
 use super::admin_v5::{read_json_body, read_json_body_with_validated_query};
+use super::mutation_receipt_v5::{Admission, Request};
 use super::quota::{BucketQuotaV5, quota_read_actions_for_bucket};
 use crate::admin::auth::{
     AdminResourceScope, authenticate_envelope_credentials_with_context,
@@ -33,7 +34,7 @@ use rustfs_gateway_types::persistence::{
 };
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,7 +45,7 @@ pub(crate) struct GetBucketSettingsV5Handler;
 pub(crate) struct UpdateBucketSettingsV5Handler;
 pub(crate) struct ClearBucketSettingV5Handler;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateTagsRequest {
     name: String,
@@ -54,7 +55,7 @@ struct UpdateTagsRequest {
     tags: Vec<BucketTag>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateCorsRequest {
     name: String,
@@ -63,17 +64,17 @@ struct UpdateCorsRequest {
     cors: CorsDocument,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CorsDocument {
     rules: Vec<NamedCorsRule>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(transparent)]
 struct NamedCorsRule(#[serde(deserialize_with = "named_fields")] CorsRuleRequest);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CorsRuleRequest {
     #[serde(default)]
@@ -88,7 +89,7 @@ struct CorsRuleRequest {
     max_age_seconds: Option<i32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateEncryptionRequest {
     name: String,
@@ -97,17 +98,17 @@ struct UpdateEncryptionRequest {
     encryption: EncryptionDocument,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct EncryptionDocument {
     rules: Vec<NamedEncryptionRule>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(transparent)]
 struct NamedEncryptionRule(#[serde(deserialize_with = "named_fields")] EncryptionRuleRequest);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EncryptionRuleRequest {
     sse_algorithm: String,
@@ -119,7 +120,7 @@ struct EncryptionRuleRequest {
     blocked_encryption_types: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdatePolicyRequest {
     name: String,
@@ -129,7 +130,7 @@ struct UpdatePolicyRequest {
     policy: Box<RawValue>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateObjectLockRequest {
     name: String,
@@ -137,7 +138,7 @@ struct UpdateObjectLockRequest {
     object_lock: ObjectLockRequest,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ObjectLockRequest {
     enabled: bool,
@@ -178,7 +179,7 @@ enum RetentionMode {
     Compliance,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateVersioningRequest {
     name: String,
@@ -186,7 +187,7 @@ struct UpdateVersioningRequest {
     versioning: VersioningStatus,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum VersioningStatus {
     Enabled,
@@ -214,13 +215,15 @@ enum SettingsMutation {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ClearSettingRequest {
+    #[serde(default, deserialize_with = "present_request_id")]
+    request_id: Option<String>,
     section: String,
     etag: String,
     #[serde(default, deserialize_with = "present_value")]
     binding_etag: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct BucketTag {
     key: String,
@@ -548,18 +551,55 @@ pub(super) async fn authenticate_settings_request(
     object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))
 }
 
-fn update_settings_section(query: Option<&str>) -> S3Result<&'static str> {
-    match query {
-        Some("updateMask=tags") => Ok("tags"),
-        Some("updateMask=cors") => Ok("cors"),
-        Some("updateMask=encryption") => Ok("encryption"),
-        Some("updateMask=policy") => Ok("policy"),
-        Some("updateMask=objectLock") => Ok("objectLock"),
-        Some("updateMask=versioning") => Ok("versioning"),
-        _ => Err(s3_error!(
+pub(super) fn present_request_id<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(decoder)?;
+    if super::upload_v5::canonical_id(&value).is_none() {
+        return Err(serde::de::Error::custom("requestId must be a canonical UUIDv4"));
+    }
+    Ok(Some(value))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateSettingsQuery {
+    update_mask: String,
+    #[serde(default, deserialize_with = "present_request_id")]
+    request_id: Option<String>,
+}
+
+fn update_settings_query(query: Option<&str>) -> S3Result<UpdateSettingsQuery> {
+    let query: UpdateSettingsQuery = super::pagination_v5::parse_query(query)?;
+    if !matches!(
+        query.update_mask.as_str(),
+        "tags" | "cors" | "encryption" | "policy" | "objectLock" | "versioning"
+    ) {
+        return Err(s3_error!(
             InvalidArgument,
             "updateMask must select tags, cors, encryption, policy, objectLock or versioning"
-        )),
+        ));
+    }
+    Ok(query)
+}
+
+struct SettingsRequest<'a> {
+    method: &'static str,
+    id: Option<&'a str>,
+    update_digest: Option<[u8; 32]>,
+}
+
+impl SettingsRequest<'_> {
+    async fn read_update<T: serde::de::DeserializeOwned + Serialize>(
+        &mut self,
+        req: &mut AdminRequest,
+        limit: usize,
+    ) -> S3Result<T> {
+        let body = read_json_body_with_validated_query(req, limit).await?;
+        // Bind the complete typed input before conversion consumes its fields.
+        if self.id.is_some() {
+            let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&body).map_err(|_| s3_error!(ServiceUnavailable))?);
+            self.update_digest = Some(Sha256::digest(bytes.as_slice()).into());
+        }
+        Ok(body)
     }
 }
 
@@ -596,9 +636,15 @@ impl Operation for UpdateBucketSettingsV5Handler {
         check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
         let store = authenticate_settings_request(&mut req).await?;
         let expected_name = format!("buckets/{bucket}/settings");
-        let section = update_settings_section(req.uri().query())?;
+        let query = update_settings_query(req.uri().query())?;
+        let section = query.update_mask.as_str();
+        let mut request = SettingsRequest {
+            method: "UpdateBucketSettings",
+            id: query.request_id.as_deref(),
+            update_digest: None,
+        };
         let (etag, binding, mutation) = if section == "tags" {
-            let body: UpdateTagsRequest = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
+            let body: UpdateTagsRequest = request.read_update(&mut req, 16 * 1024).await?;
             if body.name != expected_name || body.tags.is_empty() {
                 return Err(s3_error!(InvalidArgument, "a matching settings name and a nonempty tag set are required"));
             }
@@ -614,7 +660,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
             };
             (body.etag, body.binding_etag, SettingsMutation::Tags(Some(tagging)))
         } else if section == "cors" {
-            let body: UpdateCorsRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
+            let body: UpdateCorsRequest = request.read_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name || body.cors.rules.is_empty() {
                 return Err(s3_error!(
                     InvalidArgument,
@@ -636,7 +682,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 .collect();
             (body.etag, None, SettingsMutation::Cors(Some(CorsConfiguration { cors_rules })))
         } else if section == "encryption" {
-            let body: UpdateEncryptionRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
+            let body: UpdateEncryptionRequest = request.read_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name || body.encryption.rules.is_empty() {
                 return Err(s3_error!(
                     InvalidArgument,
@@ -664,13 +710,13 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 SettingsMutation::Encryption(Some(PersistedBucketEncryptionConfiguration { rules })),
             )
         } else if section == "policy" {
-            let body: UpdatePolicyRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
+            let body: UpdatePolicyRequest = request.read_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name || !body.policy.get().trim_start().starts_with('{') {
                 return Err(s3_error!(InvalidArgument, "a matching settings name and a policy object are required"));
             }
             (body.etag, body.binding_etag, SettingsMutation::Policy(Some(body.policy)))
         } else if section == "objectLock" {
-            let body: UpdateObjectLockRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
+            let body: UpdateObjectLockRequest = request.read_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name || !body.object_lock.enabled {
                 return Err(s3_error!(
                     InvalidArgument,
@@ -687,13 +733,13 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 }),
             )
         } else {
-            let body: UpdateVersioningRequest = read_json_body_with_validated_query(&mut req, 128 * 1024).await?;
+            let body: UpdateVersioningRequest = request.read_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name {
                 return Err(s3_error!(InvalidArgument, "a matching settings name is required"));
             }
             (body.etag, None, SettingsMutation::Versioning(body.versioning))
         };
-        mutate_bucket_settings(&mut req, store, bucket, &etag, binding.as_deref(), mutation).await
+        mutate_bucket_settings(&mut req, store, bucket, &etag, binding.as_deref(), mutation, request).await
     }
 }
 
@@ -712,8 +758,20 @@ impl Operation for ClearBucketSettingV5Handler {
             "cors" | "encryption" => return Err(s3_error!(InvalidArgument, "bindingEtag is only supported for tags and policy")),
             _ => return Err(s3_error!(InvalidArgument, "only tags, cors, encryption and policy can be cleared")),
         };
-        mutate_bucket_settings(&mut req, store, bucket, &body.etag, body.binding_etag.as_deref(), mutation).await
+        let request = SettingsRequest {
+            method: "ClearBucketSetting",
+            id: body.request_id.as_deref(),
+            update_digest: None,
+        };
+        mutate_bucket_settings(&mut req, store, bucket, &body.etag, body.binding_etag.as_deref(), mutation, request).await
     }
+}
+
+fn hidden_setting(bucket: &str, section: &str, state: &str) -> Value {
+    json!({
+        "name":format!("buckets/{bucket}/settings"),
+        "sections":{(section):{"state":state}}
+    })
 }
 
 async fn mutate_bucket_settings(
@@ -723,6 +781,7 @@ async fn mutate_bucket_settings(
     etag: &str,
     binding: Option<&str>,
     mutation: SettingsMutation,
+    request: SettingsRequest<'_>,
 ) -> S3Result<AdminResponse> {
     if !valid_settings_etag(etag) || binding.is_some_and(|tag| !valid_settings_etag(tag)) {
         return Err(s3_error!(InvalidArgument, "invalid bucket settings etag"));
@@ -750,19 +809,54 @@ async fn mutate_bucket_settings(
     };
     authorize_bucket_setting_write(req.envelope_mut(), bucket, write_action, &snapshot).await?;
     let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
-    let (status, _) =
-        config_section(&snapshot, row, section).map_err(|_| s3_error!(ServiceUnavailable, "bucket settings unavailable"))?;
-    if status["etag"].as_str() != Some(etag) {
-        return Err(settings_etag_mismatch());
-    }
     let expected_incarnation = row.bucket_incarnation_id;
-    let (revision, revision_of): (_, fn(&BucketMetadata) -> _) = match mutation {
-        SettingsMutation::Tags(tags) => {
-            check_settings_binding(row, &store, binding)?;
-            (replace_bucket_tags(req.envelope(), bucket, &snapshot, tags).await?, |row| {
-                row.tagging_config_updated_at
-            })
+    let replay = Request::new(
+        req,
+        request.method,
+        request.id,
+        &(bucket, expected_incarnation, section, etag, binding, request.update_digest),
+    )?;
+    let admission = if let Some(value) = replay.lookup(&store).await? {
+        Admission::Replay(value)
+    } else {
+        let (status, _) =
+            config_section(&snapshot, row, section).map_err(|_| s3_error!(ServiceUnavailable, "bucket settings unavailable"))?;
+        if status["etag"].as_str() != Some(etag) {
+            Admission::Replay(replay.lookup(&store).await?.ok_or_else(settings_etag_mismatch)?)
+        } else {
+            if matches!(section, "tags" | "policy") {
+                check_settings_binding(row, &store, binding)?;
+            }
+            replay.begin(&store).await?
         }
+    };
+    let permit = match admission {
+        Admission::Fresh(permit) => permit,
+        Admission::Replay(value) => {
+            // A racing write can change the bucket policy while the receipt is being read.
+            let latest = BucketSettingsSnapshot::read(store.clone(), bucket)
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable))?;
+            authorize_bucket_setting_write(req.envelope_mut(), bucket, write_action, &latest).await?;
+            let current = latest.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+            if current.bucket_incarnation_id != expected_incarnation {
+                return Err(super::upload_v5::request_id_reused());
+            }
+            if matches!(section, "tags" | "policy") {
+                check_settings_binding(current, &store, binding)?;
+            }
+            let projected = match authorize_bucket_setting_read(req.envelope_mut(), bucket, read_action, &latest).await {
+                Ok(()) => value,
+                Err(error) if error.code() == &S3ErrorCode::AccessDenied => hidden_setting(bucket, section, "PERMISSION_DENIED"),
+                Err(_) => hidden_setting(bucket, section, UNAVAILABLE),
+            };
+            return owned_json_response(StatusCode::OK, &projected);
+        }
+    };
+    let (revision, revision_of): (_, fn(&BucketMetadata) -> _) = match mutation {
+        SettingsMutation::Tags(tags) => (replace_bucket_tags(req.envelope(), bucket, &snapshot, tags).await?, |row| {
+            row.tagging_config_updated_at
+        }),
         SettingsMutation::Cors(cors) => (replace_bucket_cors(req.envelope(), bucket, &snapshot, cors).await?, |row| {
             row.cors_config_updated_at
         }),
@@ -771,13 +865,10 @@ async fn mutate_bucket_settings(
                 row.encryption_config_updated_at
             })
         }
-        SettingsMutation::Policy(policy) => {
-            check_settings_binding(row, &store, binding)?;
-            (
-                replace_bucket_policy(req.envelope(), bucket, &snapshot, policy.as_deref().map(RawValue::get)).await?,
-                |row| row.policy_config_updated_at,
-            )
-        }
+        SettingsMutation::Policy(policy) => (
+            replace_bucket_policy(req.envelope(), bucket, &snapshot, policy.as_deref().map(RawValue::get)).await?,
+            |row| row.policy_config_updated_at,
+        ),
         SettingsMutation::ObjectLock(config) => (
             replace_bucket_object_lock_retention(req.envelope(), bucket, &snapshot, &config).await?,
             |row| row.object_lock_config_updated_at,
@@ -788,10 +879,7 @@ async fn mutate_bucket_settings(
         ),
     };
 
-    let mut result = json!({
-        "name":format!("buckets/{bucket}/settings"),
-        "sections":{(section):{"state":UNAVAILABLE}}
-    });
+    let mut result = hidden_setting(bucket, section, UNAVAILABLE);
     // A readback failure or a later write cannot undo the completed mutation.
     if let Ok(committed) = BucketSettingsSnapshot::read(store.clone(), bucket).await
         && let Some(row) = committed.metadata()
@@ -819,12 +907,82 @@ async fn mutate_bucket_settings(
             Err(_) => {}
         }
     }
+    permit.finish(&result).await?;
     owned_json_response(StatusCode::OK, &result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn settings_update_receipt_binds_values_before_conversion() {
+        use crate::admin::operation::test_support::TestRequest;
+        use http::Method;
+
+        async fn digest(body: &str, id: Option<&str>) -> S3Result<Option<[u8; 32]>> {
+            let mut req = TestRequest::new(Method::PATCH, "/rustfs/admin/v5/buckets/archive/settings?updateMask=tags")
+                .header("content-type", "application/json")
+                .body(body.as_bytes().to_vec())
+                .build();
+            let mut update = SettingsRequest {
+                method: "UpdateBucketSettings",
+                id,
+                update_digest: None,
+            };
+            let _: UpdateTagsRequest = update.read_update(&mut req, 16 * 1024).await?;
+            Ok(update.update_digest)
+        }
+        let raw = r#"{"name":"buckets/archive/settings","etag":"old","tags":[{"key":"k","value":"v"}]}"#;
+        let reordered = r#"{"tags":[{"value":"v","key":"k"}],"name":"buckets/archive/settings","etag":"old"}"#;
+        let id = uuid::Uuid::new_v4().to_string();
+        let supplied = Some(id.as_str());
+        let binding = digest(raw, supplied).await.unwrap();
+        assert!(binding.is_some());
+        assert_eq!(binding, digest(reordered, supplied).await.unwrap());
+        assert_ne!(binding, digest(&raw.replace("\"v\"", "\"other\""), supplied).await.unwrap());
+        assert_ne!(binding, digest(&raw.replace("old", "new"), supplied).await.unwrap());
+        assert!(digest(raw, None).await.unwrap().is_none());
+        assert!(
+            digest(&raw.replace("\"v\"", "\"v\",\"value\":\"again\""), supplied)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn settings_only_accept_one_canonical_request_id_in_the_expected_location() {
+        let id = "de305d54-75b4-431b-adb2-eb6b9e546014";
+        for query in [
+            format!("updateMask=tags&requestId={id}"),
+            format!("requestId={id}&updateMask=tags"),
+        ] {
+            let parsed = update_settings_query(Some(&query)).unwrap();
+            assert_eq!(parsed.update_mask, "tags");
+            assert_eq!(parsed.request_id.as_deref(), Some(id));
+            for extra in ["requestId", "updateMask", "other"] {
+                let duplicated = format!("{query}&{extra}={id}");
+                assert!(update_settings_query(Some(&duplicated)).is_err());
+            }
+        }
+        let clear = json!({"section":"tags","etag":"old","requestId":id});
+        assert_eq!(
+            serde_json::from_value::<ClearSettingRequest>(clear)
+                .unwrap()
+                .request_id
+                .as_deref(),
+            Some(id)
+        );
+        for bad in [
+            "",
+            "null",
+            "DE305D54-75B4-431B-ADB2-EB6B9E546014",
+            "de305d54-75b4-131b-adb2-eb6b9e546014",
+        ] {
+            assert!(update_settings_query(Some(&format!("updateMask=tags&requestId={bad}"))).is_err());
+        }
+        assert!(serde_json::from_value::<ClearSettingRequest>(json!({"section":"tags","etag":"old","requestId":null})).is_err());
+    }
 
     #[test]
     fn quota_projection_timeout_preserves_other_settings() {
@@ -934,9 +1092,11 @@ mod tests {
         fn bucket_settings_update_mask_rejects_additional_query_pairs(extra in ".{0,128}") {
             for section in ["tags", "cors", "encryption", "policy", "objectLock", "versioning"] {
                 let valid = format!("updateMask={section}");
-                let invalid = format!("{valid}&{extra}");
-                proptest::prop_assert_eq!(update_settings_section(Some(&valid)).unwrap(), section);
-                proptest::prop_assert!(update_settings_section(Some(&invalid)).is_err());
+                let selected = update_settings_query(Some(&valid)).unwrap();
+                proptest::prop_assert_eq!(selected.update_mask, section);
+                proptest::prop_assert!(selected.request_id.is_none());
+                let invalid = format!("{valid}&requestId=de305d54-75b4-431b-adb2-eb6b9e546014&{extra}");
+                proptest::prop_assert!(update_settings_query(Some(&invalid)).is_err());
             }
         }
 
@@ -1041,6 +1201,7 @@ mod tests {
             r#"{"section":"tags","etag":"a","bindingEtag":null}"#,
             r#"{"section":"tags","etag":"a","etag":"b"}"#,
             r#"{"section":"tags","etag":"a","requestId":"retry"}"#,
+            r#"{"section":"tags","etag":"a","requestId":null}"#,
         ] {
             assert!(serde_json::from_str::<ClearSettingRequest>(invalid).is_err(), "{invalid}");
         }

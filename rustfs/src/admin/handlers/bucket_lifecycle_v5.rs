@@ -6,8 +6,9 @@
 mod rule_input;
 
 use super::admin_v5::read_json_body;
-use super::bucket_settings_v5::{authenticate_settings_request, config_section, iam_access, without_nulls};
+use super::bucket_settings_v5::{authenticate_settings_request, config_section, iam_access, present_request_id, without_nulls};
 use super::hourly_lifecycle::require_hourly_lifecycle_support;
+use super::mutation_receipt_v5::{Admission, Request};
 use super::tier_lists_v5::{authorize_list_tiers, lifecycle_tier_choices};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
@@ -30,12 +31,13 @@ use rustfs_gateway_types::persistence::{
 };
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use uuid::Uuid;
 
 pub(super) struct GetBucketLifecycleV5Handler;
 pub(super) struct SaveBucketLifecycleRuleV5Handler;
@@ -45,7 +47,7 @@ const READ_RULES: S3Action = S3Action::GetBucketLifecycleAction;
 const WRITE_RULES: S3Action = S3Action::PutBucketLifecycleAction;
 const READ_VERSIONING: S3Action = S3Action::GetBucketVersioningAction;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 enum LifecycleKind {
     Standard,
@@ -62,6 +64,8 @@ enum SaveIntent {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SaveRuleRequest {
+    #[serde(default, deserialize_with = "present_request_id")]
+    request_id: Option<String>,
     kind: LifecycleKind,
     intent: SaveIntent,
     rule_id: Option<String>,
@@ -72,11 +76,14 @@ struct SaveRuleRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RemoveRuleRequest {
+    #[serde(default, deserialize_with = "present_request_id")]
+    request_id: Option<String>,
     kind: LifecycleKind,
     rule_id: String,
     etag: String,
 }
 
+#[derive(Serialize)]
 enum RuleEdit<'a> {
     Create(&'a RawValue),
     Update(&'a str, &'a RawValue),
@@ -194,14 +201,19 @@ fn standard(row: &BucketMetadata, output: &mut Value) -> Option<PersistedLifecyc
     }
 }
 
-async fn hourly(app: &AppContext, row: &BucketMetadata, output: &mut Value) -> Result<(), &'static str> {
+fn hourly_access() -> S3Result<()> {
     crate::license::license_check().map_err(|error| {
         if error.kind() == std::io::ErrorKind::PermissionDenied {
-            "PERMISSION_DENIED"
+            s3_error!(AccessDenied)
         } else {
-            "UNAVAILABLE"
+            s3_error!(ServiceUnavailable)
         }
     })?;
+    Ok(())
+}
+
+async fn hourly(app: &AppContext, row: &BucketMetadata, output: &mut Value) -> Result<(), &'static str> {
+    hourly_access().map_err(|error| access_state(&error))?;
     let metadata = app
         .object_store()
         .instance_bucket_metadata_sys()
@@ -221,12 +233,7 @@ async fn hourly(app: &AppContext, row: &BucketMetadata, output: &mut Value) -> R
     Ok(())
 }
 
-async fn tiers(
-    req: &AdminRequest,
-    app: &AppContext,
-    standard: Option<&PersistedLifecycleConfiguration>,
-    output: &mut Value,
-) -> Result<(), &'static str> {
+async fn tier_access(req: &AdminRequest) -> Result<(), &'static str> {
     if req
         .disabled_v5_methods
         .as_deref()
@@ -238,6 +245,16 @@ async fn tiers(
     authorize_list_tiers(req, info.cred.as_ref().ok_or("UNAVAILABLE")?, info.is_owner)
         .await
         .map_err(|error| access_state(&error))?;
+    Ok(())
+}
+
+async fn tiers(
+    req: &AdminRequest,
+    app: &AppContext,
+    standard: Option<&PersistedLifecycleConfiguration>,
+    output: &mut Value,
+) -> Result<(), &'static str> {
+    tier_access(req).await?;
     let mut references = BTreeSet::new();
     if let Some(config) = standard {
         for rule in &config.rules {
@@ -275,7 +292,7 @@ fn access_state(error: &S3Error) -> &'static str {
     }
 }
 
-async fn unavailable(req: &AdminRequest, bucket: &str, actions: impl IntoIterator<Item = S3Action>) -> S3Result<AdminResponse> {
+async fn unavailable<T>(req: &AdminRequest, bucket: &str, actions: impl IntoIterator<Item = S3Action>) -> S3Result<T> {
     for action in actions {
         if iam_access(req, bucket, vec![Action::S3Action(action)]).await.is_ok() {
             return Err(s3_error!(ServiceUnavailable));
@@ -297,16 +314,17 @@ impl Operation for GetBucketLifecycleV5Handler {
         let Ok(snapshot) = BucketSettingsSnapshot::read(store, bucket).await else {
             return unavailable(&req, bucket, [READ_RULES, READ_VERSIONING]).await;
         };
-        lifecycle_response(&mut req, &app, bucket, &snapshot).await
+        let result = lifecycle_value(&mut req, &app, bucket, &snapshot).await?;
+        owned_json_response(StatusCode::OK, &result)
     }
 }
 
-async fn lifecycle_response(
+async fn lifecycle_value(
     req: &mut AdminRequest,
     app: &Arc<AppContext>,
     bucket: &str,
     snapshot: &BucketSettingsSnapshot,
-) -> S3Result<AdminResponse> {
+) -> S3Result<Value> {
     let rules_access = authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_RULES, snapshot).await;
     let versioning_access = authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_VERSIONING, snapshot).await;
     if let (Err(rules), Err(versioning)) = (&rules_access, &versioning_access) {
@@ -351,7 +369,7 @@ async fn lifecycle_response(
     if !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, app)) {
         return Err(s3_error!(ServiceUnavailable));
     }
-    owned_json_response(StatusCode::OK, &output)
+    Ok(output)
 }
 
 #[async_trait::async_trait]
@@ -366,7 +384,7 @@ impl Operation for SaveBucketLifecycleRuleV5Handler {
             (SaveIntent::Update, Some(id)) if !id.is_empty() => RuleEdit::Update(id, &body.rule),
             _ => return Err(s3_error!(InvalidArgument, "only UPDATE requires a ruleId")),
         };
-        mutate(&mut req, store, bucket, body.kind, &body.etag, edit).await
+        mutate(&mut req, store, bucket, body.kind, &body.etag, edit, body.request_id.as_deref()).await
     }
 }
 
@@ -380,7 +398,16 @@ impl Operation for RemoveBucketLifecycleRuleV5Handler {
         if body.rule_id.is_empty() {
             return Err(s3_error!(InvalidArgument, "ruleId is required"));
         }
-        mutate(&mut req, store, bucket, body.kind, &body.etag, RuleEdit::Remove(&body.rule_id)).await
+        mutate(
+            &mut req,
+            store,
+            bucket,
+            body.kind,
+            &body.etag,
+            RuleEdit::Remove(&body.rule_id),
+            body.request_id.as_deref(),
+        )
+        .await
     }
 }
 
@@ -488,27 +515,42 @@ fn parse_hourly_rule(input: &RawValue) -> S3Result<HourlyLifecycleRule> {
     serde_json::from_str(input.get()).map_err(|_| s3_error!(InvalidArgument, "invalid hourly lifecycle rule"))
 }
 
-async fn mutate_hourly(
+enum PreparedRule {
+    Standard(PersistedLifecycleConfiguration, PersistedLifecycleConfiguration),
+    Hourly(Uuid, u64, HourlyLifecycleUpdate),
+}
+
+fn prepare_standard(row: &BucketMetadata, etag: &str, edit: RuleEdit<'_>) -> S3Result<PreparedRule> {
+    let current = standard_revision(row);
+    if current != etag {
+        return Err(conflict());
+    }
+    let raw = &row.lifecycle_config_xml;
+    let previous = if raw.is_empty() {
+        PersistedLifecycleConfiguration::default()
+    } else {
+        if !standard_document_is_editable(raw) {
+            return Err(s3_error!(InvalidRequest, "stored standard lifecycle configuration is read-only"));
+        }
+        deserialize(raw).map_err(|_| s3_error!(ServiceUnavailable, "standard lifecycle configuration unavailable"))?
+    };
+    let mut next = previous.clone();
+    edit_standard(&mut next, &current, edit)?;
+    Ok(PreparedRule::Standard(previous, next))
+}
+
+async fn prepare_hourly(
     req: &AdminRequest,
     app: &Arc<AppContext>,
-    bucket: &str,
-    snapshot: &BucketSettingsSnapshot,
+    row: &BucketMetadata,
     etag: &str,
     edit: RuleEdit<'_>,
-) -> S3Result<()> {
-    crate::license::license_check().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
-            s3_error!(AccessDenied)
-        } else {
-            s3_error!(ServiceUnavailable)
-        }
-    })?;
-    let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+) -> S3Result<PreparedRule> {
     let store = app.object_store();
     let generation = store.topology_generation();
     let metadata = store.instance_bucket_metadata_sys().await.map_err(ApiError::from)?;
     let current = metadata
-        .read_hourly_lifecycle_config(bucket, row.bucket_incarnation_id)
+        .read_hourly_lifecycle_config(&row.name, row.bucket_incarnation_id)
         .await
         .map_err(ApiError::from)?;
     if etag != format!("\"{}\"", current.revision) {
@@ -536,15 +578,51 @@ async fn mutate_hourly(
     update.validate().map_err(|error| s3_error!(InvalidArgument, "{error}"))?;
     let server = req.envelope().server_context().ok_or_else(|| s3_error!(ServiceUnavailable))?;
     require_hourly_lifecycle_support(app, &store, server).await?;
-    let config = snapshot
-        .replace_hourly_lifecycle(current.revision, generation, update)
+    Ok(PreparedRule::Hourly(current.revision, generation, update))
+}
+
+fn restrict_section(value: &mut Value, section: &str, state: &str) {
+    value["sections"][section] = json!({"state":state});
+    if let Some(object) = value.as_object_mut() {
+        if section == "tiers" {
+            for field in ["tierChoices", "referencedTiers", "nextTierPageToken"] {
+                object.remove(field);
+            }
+        } else {
+            object.remove(section);
+        }
+    }
+}
+
+async fn replay_lifecycle(
+    req: &mut AdminRequest,
+    app: &Arc<AppContext>,
+    bucket: &str,
+    incarnation: Uuid,
+    mut saved: Value,
+) -> S3Result<AdminResponse> {
+    let latest = BucketSettingsSnapshot::read(app.object_store(), bucket)
         .await
-        .map_err(|error| match error {
-            StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => conflict(),
-            _ => ApiError::from(error).into(),
-        })?;
-    publish_hourly_lifecycle_update(bucket.to_owned(), store, app.clone(), req.request_context().cloned(), &config).await;
-    Ok(())
+        .map_err(ApiError::from)?;
+    authorize_bucket_setting_write(req.envelope_mut(), bucket, WRITE_RULES, &latest).await?;
+    authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_RULES, &latest).await?;
+    let row = latest.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+    if row.bucket_incarnation_id != incarnation {
+        return Err(super::upload_v5::request_id_reused());
+    }
+    if let Err(error) = authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_VERSIONING, &latest).await {
+        restrict_section(&mut saved, "versioning", access_state(&error));
+    }
+    if let Err(error) = hourly_access() {
+        restrict_section(&mut saved, "hourly", access_state(&error));
+    }
+    if let Err(state) = tier_access(req).await {
+        restrict_section(&mut saved, "tiers", state);
+    }
+    if !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, app)) {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    owned_json_response(StatusCode::OK, &saved)
 }
 
 async fn mutate(
@@ -554,6 +632,7 @@ async fn mutate(
     kind: LifecycleKind,
     etag: &str,
     edit: RuleEdit<'_>,
+    request_id: Option<&str>,
 ) -> S3Result<AdminResponse> {
     let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
     let Ok(snapshot) = BucketSettingsSnapshot::read(store.clone(), bucket).await else {
@@ -561,35 +640,136 @@ async fn mutate(
     };
     authorize_bucket_setting_write(req.envelope_mut(), bucket, WRITE_RULES, &snapshot).await?;
     authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_RULES, &snapshot).await?;
-    match kind {
-        LifecycleKind::Standard => {
-            let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
-            let current = standard_revision(row);
-            if current != etag {
-                return Err(conflict());
-            }
-            let raw = &row.lifecycle_config_xml;
-            let previous = if raw.is_empty() {
-                PersistedLifecycleConfiguration::default()
-            } else {
-                if !standard_document_is_editable(raw) {
-                    return Err(s3_error!(InvalidRequest, "stored standard lifecycle configuration is read-only"));
-                }
-                deserialize(raw).map_err(|_| s3_error!(ServiceUnavailable, "standard lifecycle configuration unavailable"))?
-            };
-            let mut next = previous.clone();
-            edit_standard(&mut next, &current, edit)?;
+    let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+    if matches!(kind, LifecycleKind::Hourly) {
+        hourly_access()?;
+    }
+    let incarnation = row.bucket_incarnation_id;
+    let method = if matches!(edit, RuleEdit::Remove(_)) {
+        "RemoveBucketLifecycleRule"
+    } else {
+        "SaveBucketLifecycleRule"
+    };
+    let replay = Request::new(req, method, request_id, &(bucket, incarnation, kind, etag, &edit))?;
+    if let Some(saved) = replay.lookup(&store).await? {
+        return replay_lifecycle(req, &app, bucket, incarnation, saved).await;
+    }
+    let change = match kind {
+        LifecycleKind::Standard => prepare_standard(row, etag, edit),
+        LifecycleKind::Hourly => prepare_hourly(req, &app, row, etag, edit).await,
+    };
+    let change = match change {
+        Ok(change) => change,
+        Err(error) if error.status_code() == Some(StatusCode::CONFLICT) => {
+            let saved = replay.lookup(&store).await?.ok_or(error)?;
+            return replay_lifecycle(req, &app, bucket, incarnation, saved).await;
+        }
+        Err(error) => return Err(error),
+    };
+    let permit = match replay.begin(&store).await? {
+        Admission::Replay(saved) => return replay_lifecycle(req, &app, bucket, incarnation, saved).await,
+        Admission::Fresh(permit) => permit,
+    };
+    match change {
+        PreparedRule::Standard(previous, next) => {
             replace_bucket_standard_lifecycle(req.envelope(), bucket, &snapshot, &previous, next).await?;
         }
-        LifecycleKind::Hourly => mutate_hourly(req, &app, bucket, &snapshot, etag, edit).await?,
+        PreparedRule::Hourly(revision, generation, update) => {
+            let config = snapshot
+                .replace_hourly_lifecycle(revision, generation, update)
+                .await
+                .map_err(|error| match error {
+                    StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => conflict(),
+                    _ => ApiError::from(error).into(),
+                })?;
+            publish_hourly_lifecycle_update(
+                bucket.to_owned(),
+                store.clone(),
+                app.clone(),
+                req.request_context().cloned(),
+                &config,
+            )
+            .await;
+        }
     }
     let committed = BucketSettingsSnapshot::read(store, bucket).await.map_err(ApiError::from)?;
-    lifecycle_response(req, &app, bucket, &committed).await
+    if request_id.is_some()
+        && committed
+            .metadata()
+            .is_none_or(|current| current.bucket_incarnation_id != incarnation)
+    {
+        return Err(conflict());
+    }
+    let result = lifecycle_value(req, &app, bucket, &committed).await?;
+    permit.finish(&result).await?;
+    owned_json_response(StatusCode::OK, &result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_replay_hides_revoked_details_and_tier_cursors() {
+        let mut result = json!({
+            "name":"buckets/archive/lifecycle",
+            "sections":{
+                "standard":{"state":"AVAILABLE","etag":"original"},
+                "hourly":{"state":"AVAILABLE","etag":"hourly-version"},
+                "versioning":{"state":"AVAILABLE","etag":"version"},
+                "tiers":{"state":"AVAILABLE","sampleTime":"old"}
+            },
+            "standardRules":[{"id":"keep"}],
+            "hourly":{"rules":[{}]},
+            "versioning":"ENABLED",
+            "tierChoices":[{"name":"cold"}],
+            "referencedTiers":["cold"],
+            "nextTierPageToken":"old"
+        });
+        restrict_section(&mut result, "versioning", "PERMISSION_DENIED");
+        restrict_section(&mut result, "hourly", "UNAVAILABLE");
+        restrict_section(&mut result, "tiers", "UNSUPPORTED");
+        assert_eq!(
+            result,
+            json!({
+                "name":"buckets/archive/lifecycle",
+                "sections":{
+                    "standard":{"state":"AVAILABLE","etag":"original"},
+                    "hourly":{"state":"UNAVAILABLE"},
+                    "versioning":{"state":"PERMISSION_DENIED"},
+                    "tiers":{"state":"UNSUPPORTED"}
+                },
+                "standardRules":[{"id":"keep"}]
+            })
+        );
+    }
+
+    #[test]
+    fn lifecycle_rule_request_ids_are_optional_and_canonical() {
+        let save = json!({"kind":"STANDARD","intent":"CREATE","etag":"old","rule":{"id":"keep"}});
+        let remove = json!({"kind":"HOURLY","ruleId":"keep","etag":"old"});
+        assert!(
+            serde_json::from_value::<SaveRuleRequest>(save.clone())
+                .unwrap()
+                .request_id
+                .is_none()
+        );
+        assert!(
+            serde_json::from_value::<RemoveRuleRequest>(remove.clone())
+                .unwrap()
+                .request_id
+                .is_none()
+        );
+        let valid = Uuid::new_v4().to_string();
+        for id in [json!(&valid), Value::Null, json!(""), json!(Uuid::nil()), json!("not-an-id")] {
+            let expected = id.as_str() == Some(valid.as_str());
+            let (mut update, mut delete) = (save.clone(), remove.clone());
+            update["requestId"] = id.clone();
+            delete["requestId"] = id;
+            assert_eq!(serde_json::from_value::<SaveRuleRequest>(update).is_ok(), expected);
+            assert_eq!(serde_json::from_value::<RemoveRuleRequest>(delete).is_ok(), expected);
+        }
+    }
 
     proptest::proptest! {
         #[test]
