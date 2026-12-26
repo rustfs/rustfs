@@ -58,7 +58,7 @@ struct Finding {
 }
 
 #[derive(Serialize)]
-struct HealthReport {
+pub(super) struct HealthReport {
     name: &'static str,
     state: &'static str,
     checks: Vec<Finding>,
@@ -106,7 +106,18 @@ impl Operation for GetHealthReportV5Handler {
         )
         .await?;
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let generation = store.topology_generation();
+        let report = sample(&store, true, matches!(scope, Scope::Node)).await?;
+        owned_json_response(StatusCode::OK, &report)
+    }
+}
+
+/// Only these bounded findings are safe for the downloadable report. Never
+/// forward the legacy collector's host, disk or process details.
+pub(super) async fn sample(store: &crate::storage::storage_api::ECStore, storage: bool, memory: bool) -> S3Result<HealthReport> {
+    let generation = store.topology_generation();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut checks = Vec::new();
+    if storage {
         let expected = store.instance_endpoint_snapshot().map(|pools| {
             pools
                 .0
@@ -115,47 +126,43 @@ impl Operation for GetHealthReportV5Handler {
                 .filter(|endpoint| endpoint.is_local)
                 .count()
         });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let storage = tokio::time::timeout_at(deadline, StorageAdminApi::local_storage_info_with_metrics(store.as_ref(), false))
+        let storage = tokio::time::timeout_at(deadline, StorageAdminApi::local_storage_info_with_metrics(store, false))
             .await
             .map_or(Reason::Unknown, |info| storage_check(expected, &info.disks));
-        if generation != store.topology_generation() {
-            return Err(s3_error!(ServiceUnavailable, "Storage inventory changed"));
-        }
-        let mut checks = vec![Finding {
+        checks.push(Finding {
             field: "storage",
             reason: storage,
-        }];
-        if matches!(scope, Scope::Node) {
-            let memory = tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(memory_check))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(Reason::Unknown);
-            checks.push(Finding {
-                field: "memory",
-                reason: memory,
-            });
-        }
-        let state = if checks
-            .iter()
-            .any(|check| matches!(check.reason, Reason::DriveDegraded | Reason::MemoryExhausted))
-        {
-            "DEGRADED"
-        } else if checks.iter().any(|check| check.reason == Reason::Unknown) {
-            "UNKNOWN"
-        } else {
-            "HEALTHY"
-        };
-        owned_json_response(
-            StatusCode::OK,
-            &HealthReport {
-                name: "healthReport",
-                state,
-                checks,
-            },
-        )
+        });
     }
+    if memory {
+        let memory = tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(memory_check))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(Reason::Unknown);
+        checks.push(Finding {
+            field: "memory",
+            reason: memory,
+        });
+    }
+    if generation != store.topology_generation() {
+        return Err(s3_error!(ServiceUnavailable, "Storage inventory changed"));
+    }
+    let state = if checks
+        .iter()
+        .any(|check| matches!(check.reason, Reason::DriveDegraded | Reason::MemoryExhausted))
+    {
+        "DEGRADED"
+    } else if checks.iter().any(|check| check.reason == Reason::Unknown) {
+        "UNKNOWN"
+    } else {
+        "HEALTHY"
+    };
+    Ok(HealthReport {
+        name: "healthReport",
+        state,
+        checks,
+    })
 }
 
 #[cfg(test)]

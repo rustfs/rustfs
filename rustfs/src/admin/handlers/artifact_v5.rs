@@ -4,6 +4,7 @@
 //! Short-lived, caller-owned exports with purpose-specific permissions.
 
 mod bucket_metadata;
+pub(super) mod diagnostic_report_v5;
 mod source;
 pub(super) use bucket_metadata::CreateBucketMetadataExportV5Handler;
 use source::{Purpose, Source};
@@ -124,22 +125,23 @@ impl Artifact {
     }
 
     fn operation(&self, id: Uuid) -> S3Result<AdminResponse> {
+        owned_json_response(StatusCode::OK, &self.operation_value(id)?)
+    }
+
+    fn operation_value(&self, id: Uuid) -> S3Result<Value> {
         self.require_active()?;
-        owned_json_response(
-            StatusCode::OK,
-            &json!({
-                "name": format!("operations/{}{id}",self.source.purpose().operation_prefix()),
-                "done": true,
-                "metadata": {
-                    "target": self.source.purpose().target(),
-                    "state": "SUCCEEDED",
-                    "createTime": self.created.format(&Rfc3339).map_err(|_| unavailable())?,
-                    "cancelable": false,
-                    "resultsAvailable": false,
-                },
-                "response": self.view(id)?,
-            }),
-        )
+        Ok(json!({
+            "name": format!("operations/{}{id}",self.source.purpose().operation_prefix()),
+            "done": true,
+            "metadata": {
+                "target": self.source.purpose().target(),
+                "state": "SUCCEEDED",
+                "createTime": self.created.format(&Rfc3339).map_err(|_| unavailable())?,
+                "cancelable": false,
+                "resultsAvailable": false,
+            },
+            "response": self.view(id)?,
+        }))
     }
 }
 
@@ -197,6 +199,9 @@ impl Caller {
     }
 
     fn path(&self, id: Uuid) -> String {
+        if self.purpose == Purpose::DiagnosticReport {
+            return diagnostic_report_v5::path(self.store.id, &self.owner, id);
+        }
         format!("admin-v5/media/artifacts/{}/{}{id}", self.owner, self.purpose.artifact_prefix())
     }
 
@@ -206,6 +211,7 @@ impl Caller {
             .get_object_info(RUSTFS_META_BUCKET, &self.path(id), &StorageObjectOptions::default())
             .await
         {
+            Ok(info) if self.purpose == Purpose::DiagnosticReport && info.size == 1 => Err(not_found()),
             Ok(info) => get_str_ref(&info.user_defined, self.purpose.metadata_key())
                 .ok_or_else(unavailable)
                 .and_then(|data| Artifact::from_metadata(data, self.purpose))
@@ -244,7 +250,7 @@ impl Caller {
 }
 
 fn reissue(artifact: &Artifact, id: Uuid, source: &Source) -> S3Result<AdminResponse> {
-    if artifact.source != *source {
+    if !artifact.source.same_request(source) {
         return Err(request_id_reused());
     }
     artifact.operation(id)
@@ -337,6 +343,9 @@ async fn publish(caller: &Caller, req: &mut AdminRequest, id: Uuid, source: Sour
     .map_err(|_| unavailable())?
     .map_err(|_| unavailable())?;
     caller.reauthorize(req, &source).await?;
+    if let Source::DiagnosticReport { report } = &source {
+        report.check_node(&app)?;
+    }
     let artifact = Artifact {
         source,
         size,

@@ -1,0 +1,90 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Expired reports become immutable one-byte claims. Dropping the claim
+//! entirely would let a delayed retry collect and publish a fresh report.
+use super::*;
+use crate::storage::storage_api::contract::list::ListOperations as _;
+use tokio_util::sync::CancellationToken;
+
+fn report_key(name: &str, root: &str) -> bool {
+    let Some((owner, file)) = name.strip_prefix(root).and_then(|suffix| suffix.split_once('/')) else {
+        return false;
+    };
+    valid_digest(owner) && file.strip_suffix(".json").and_then(canonical_id).is_some()
+}
+
+async fn retire(store: &Arc<ECStore>, name: &str, now: OffsetDateTime) -> Result<(), StorageError> {
+    let info = store
+        .get_object_info(RUSTFS_META_BUCKET, name, &StorageObjectOptions::default())
+        .await?;
+    if info.size <= 1 {
+        return Ok(());
+    }
+    let metadata = get_str_ref(&info.user_defined, KIND.metadata_key()).ok_or(StorageError::CorruptedFormat)?;
+    let artifact = Artifact::from_metadata(metadata, KIND).map_err(|_| StorageError::CorruptedFormat)?;
+    let Source::DiagnosticReport { report } = &artifact.source else {
+        return Err(StorageError::CorruptedFormat);
+    };
+    if report.deployment != store.id || artifact.expiration().map_err(|_| StorageError::CorruptedFormat)? > now {
+        return Ok(());
+    }
+    let etag = info.etag.filter(|tag| !tag.is_empty()).ok_or(StorageError::CorruptedFormat)?;
+    let mut opts = StorageObjectOptions {
+        max_parity: true,
+        write_completion: WriteCompletion::TailDrained,
+        http_preconditions: Some(HTTPPreconditions {
+            if_match: Some(etag),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    insert_str(&mut opts.user_defined, KIND.metadata_key(), metadata.to_owned());
+    com::save_config_with_opts_quiet(store.clone(), name, vec![0], &opts).await
+}
+
+pub(super) async fn sweep(
+    store: Arc<ECStore>,
+    cursor: Option<String>,
+    now: OffsetDateTime,
+) -> Result<Option<String>, StorageError> {
+    let root = prefix(store.id);
+    let page = store
+        .list_objects_v2(RUSTFS_META_BUCKET, &root, cursor.clone(), None, 64, false, None, false)
+        .await?;
+    for object in &page.objects {
+        if object.size > 1 && report_key(&object.name, &root) {
+            // Concurrent nodes may have retired the same object. An unreadable
+            // item must not block subsequent reports; retry it on the next pass.
+            let _ = retire(&store, &object.name, now).await;
+        }
+    }
+    if page.is_truncated {
+        return page
+            .next_continuation_token
+            .filter(|next| !next.is_empty() && cursor.as_ref() != Some(next))
+            .map(Some)
+            .ok_or(StorageError::CorruptedFormat);
+    }
+    Ok(None)
+}
+
+/// Keep the worker tied to the original instance and follow hot-reloaded storage.
+pub(crate) fn start_diagnostic_cleanup(store: &Arc<ECStore>, shutdown: CancellationToken) {
+    let handle = store.dynamic_handle();
+    tokio::spawn(async move {
+        let mut cursor = None;
+        loop {
+            let delay = StdDuration::from_secs(if cursor.is_some() { 1 } else { 60 });
+            tokio::select! {
+                _=shutdown.cancelled()=>return,
+                _=tokio::time::sleep(delay)=>{}
+            }
+            let page = sweep(handle.current(), cursor.take(), OffsetDateTime::now_utc());
+            tokio::select! {
+                _=shutdown.cancelled()=>return,
+                result=page=>cursor=result.unwrap_or_default(),
+            }
+        }
+    });
+}

@@ -1,6 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
+use super::diagnostic_report_v5::Binding;
 use super::*;
 use crate::admin::storage_api::bucket::{metadata::BucketMetadata, utils::check_valid_bucket_name_strict};
 use rustfs_config::MAX_BUCKET_METADATA_IMPORT_SIZE;
@@ -11,16 +12,24 @@ pub(super) const MAX_BUCKETS: usize = 1000;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
     Iam,
+    DiagnosticReport,
     BucketMetadata,
     RecoveryRecord,
     ReplicationDiff,
 }
 
 impl Purpose {
-    const ALL: [Self; 4] = [Self::BucketMetadata, Self::RecoveryRecord, Self::ReplicationDiff, Self::Iam];
+    const ALL: [Self; 5] = [
+        Self::DiagnosticReport,
+        Self::BucketMetadata,
+        Self::RecoveryRecord,
+        Self::ReplicationDiff,
+        Self::Iam,
+    ];
 
     pub(super) fn artifact_prefix(self) -> &'static str {
         match self {
+            Self::DiagnosticReport => "diagnostic-report-",
             Self::Iam => "",
             Self::BucketMetadata => "bucket-metadata-",
             Self::RecoveryRecord => "recovery-record-",
@@ -30,6 +39,7 @@ impl Purpose {
 
     pub(super) fn operation_prefix(self) -> &'static str {
         match self {
+            Self::DiagnosticReport => "create-diagnostic-report-",
             Self::Iam => "create-iam-export-",
             Self::BucketMetadata => "create-bucket-metadata-export-",
             Self::RecoveryRecord => "export-recovery-record-",
@@ -54,6 +64,7 @@ impl Purpose {
 
     pub(super) fn target(self) -> &'static str {
         match self {
+            Self::DiagnosticReport => "diagnosticReports",
             Self::Iam => "iamExports",
             Self::BucketMetadata => "bucketMetadataExports",
             Self::RecoveryRecord => "recoveryRecords",
@@ -63,6 +74,7 @@ impl Purpose {
 
     pub(super) fn media_type(self) -> &'static str {
         match self {
+            Self::DiagnosticReport => "application/json",
             Self::Iam | Self::BucketMetadata => "application/zip",
             Self::RecoveryRecord | Self::ReplicationDiff => "application/json",
         }
@@ -70,6 +82,7 @@ impl Purpose {
 
     pub(super) fn disposition(self) -> &'static str {
         match self {
+            Self::DiagnosticReport => "attachment; filename=diagnostic-report.json",
             Self::Iam => "attachment; filename=iam-assets.zip",
             Self::BucketMetadata => "attachment; filename=bucket-meta.zip",
             Self::RecoveryRecord => "attachment; filename=recovery-record.json",
@@ -79,6 +92,7 @@ impl Purpose {
 
     pub(super) fn metadata_key(self) -> &'static str {
         match self {
+            Self::DiagnosticReport => "admin-v5-diagnostic-report",
             Self::Iam => "admin-v5-iam-export",
             Self::BucketMetadata => "admin-v5-bucket-metadata-export",
             Self::RecoveryRecord => "admin-v5-recovery-record-export",
@@ -96,6 +110,7 @@ impl Purpose {
 
     pub(super) fn limit(self) -> usize {
         match self {
+            Self::DiagnosticReport => 16 * 1024,
             Self::Iam | Self::RecoveryRecord => MAX_IAM_IMPORT_SIZE,
             Self::BucketMetadata => MAX_BUCKET_METADATA_IMPORT_SIZE,
             Self::ReplicationDiff => 64 * 1024 * 1024,
@@ -117,6 +132,7 @@ impl Purpose {
 
     pub(super) async fn authorize_key(self, req: &AdminRequest, bucket: &str, key: &str) -> S3Result<()> {
         let action = match self {
+            Self::DiagnosticReport => AdminAction::HealthInfoAdminAction,
             Self::Iam => AdminAction::ExportIAMAction,
             Self::ReplicationDiff if !bucket.is_empty() => AdminAction::ReplicationDiff,
             Self::BucketMetadata if !bucket.is_empty() => AdminAction::ExportBucketMetadataAction,
@@ -143,6 +159,9 @@ impl Purpose {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Source {
     Iam(Vec<String>),
+    DiagnosticReport {
+        report: Binding,
+    },
     BucketMetadata {
         buckets: Vec<(String, Uuid)>,
     },
@@ -157,9 +176,17 @@ pub(super) enum Source {
 }
 
 impl Source {
+    pub(super) fn same_request(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DiagnosticReport { report: a }, Self::DiagnosticReport { report: b }) => a.same_request(b),
+            _ => self == other,
+        }
+    }
+
     pub(super) fn purpose(&self) -> Purpose {
         match self {
             Self::Iam(_) => Purpose::Iam,
+            Self::DiagnosticReport { .. } => Purpose::DiagnosticReport,
             Self::BucketMetadata { .. } => Purpose::BucketMetadata,
             Self::RecoveryRecord { .. } => Purpose::RecoveryRecord,
             Self::ReplicationDiff { .. } => Purpose::ReplicationDiff,
@@ -167,7 +194,7 @@ impl Source {
     }
 
     pub(super) fn validate(&self, purpose: Purpose) -> S3Result<()> {
-        if self.purpose() != purpose {
+        if self.purpose() != purpose || matches!(self,Self::DiagnosticReport{report} if !report.valid()) {
             return Err(unavailable());
         }
         if let Self::ReplicationDiff {
@@ -222,6 +249,11 @@ impl Source {
     }
 
     pub(super) async fn authorize_buckets(&self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
+        if let Self::DiagnosticReport { report } = self
+            && report.deployment != store.id
+        {
+            return Err(not_found());
+        }
         if let Self::ReplicationDiff {
             bucket,
             prefix,
@@ -261,6 +293,7 @@ impl Source {
 
 #[cfg(test)]
 mod tests {
+    use super::diagnostic_report_v5::Binding;
     use super::*;
 
     #[test]
