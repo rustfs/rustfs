@@ -1141,7 +1141,7 @@ fn read_listing_metadata_entry_cached(
 }
 
 pub(crate) fn inline_metadata_rollback_dir(version_id: Uuid, meta: &FileMeta) -> Uuid {
-    let mut data_dirs = smallvec::SmallVec::<[_; 4]>::with_capacity(meta.versions.len());
+    let mut data_dirs = smallvec::SmallVec::<_, 4>::with_capacity(meta.versions.len());
     if meta
         .iter_data_dirs()
         .try_for_each(|dir| dir.map(|dir| data_dirs.push(dir)))
@@ -11939,7 +11939,7 @@ impl LocalDisk {
         if crate::bucket::utils::is_meta_bucketname(volume) {
             return owner;
         }
-        let mut parents = smallvec::SmallVec::<[&Path; 2]>::new();
+        let mut parents = smallvec::SmallVec::<&Path, 2>::new();
         for path in object_path.ancestors() {
             let Some(parent) = path.parent() else { break };
             if parent.parent() == Some(self.root.as_path()) {

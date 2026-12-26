@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::Quantifier;
 use super::func::InnerFunc;
 use super::key_name::{AwsKeyName, KeyName};
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -21,31 +22,65 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub type DateFunc = InnerFunc<DateFuncValue>;
 
 impl DateFunc {
+    #[cfg(test)]
     pub fn evaluate(
         &self,
         op: impl Fn(&OffsetDateTime, &OffsetDateTime) -> bool,
         absent: bool,
         values: &HashMap<String, Vec<String>>,
     ) -> bool {
+        self.evaluate_with_quantifier(Quantifier::None, op, absent, false, values)
+    }
+
+    pub(crate) fn evaluate_with_quantifier(
+        &self,
+        quantifier: Quantifier,
+        op: impl Fn(&OffsetDateTime, &OffsetDateTime) -> bool,
+        if_exists: bool,
+        negated: bool,
+        values: &HashMap<String, Vec<String>>,
+    ) -> bool {
         for inner in self.0.iter() {
-            let v = match values.get(inner.key.name().as_str()).and_then(|x| x.first()) {
-                Some(x) => x,
-                None if absent => continue,
-                None => return false,
+            let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
+                let holds = if if_exists {
+                    true
+                } else {
+                    match quantifier {
+                        Quantifier::ForAllValues => true,
+                        Quantifier::ForAnyValue => false,
+                        Quantifier::None => negated,
+                    }
+                };
+                if !holds {
+                    return false;
+                }
+                continue;
             };
 
-            let parsed = if inner.key.is(&KeyName::Aws(AwsKeyName::AWSEpochTime)) {
-                v.parse::<i64>()
-                    .ok()
-                    .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
-            } else {
-                OffsetDateTime::parse(v, &Rfc3339).ok()
+            let is_epoch_time = inner.key.is(&KeyName::Aws(AwsKeyName::AWSEpochTime));
+            let predicate = |value: &String| -> bool {
+                let parsed = if is_epoch_time {
+                    value
+                        .parse::<i64>()
+                        .ok()
+                        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+                } else {
+                    OffsetDateTime::parse(value, &Rfc3339).ok()
+                };
+                parsed.is_some_and(|rv| op(&rv, &inner.values.0))
             };
-            let Some(rv) = parsed else {
-                return false;
+            let holds = match quantifier {
+                Quantifier::ForAllValues => rvalues.iter().all(predicate),
+                Quantifier::ForAnyValue => rvalues.iter().any(predicate),
+                Quantifier::None => {
+                    if negated {
+                        rvalues.iter().all(predicate)
+                    } else {
+                        rvalues.iter().any(predicate)
+                    }
+                }
             };
-
-            if !op(&rv, &inner.values.0) {
+            if !holds {
                 return false;
             }
         }
