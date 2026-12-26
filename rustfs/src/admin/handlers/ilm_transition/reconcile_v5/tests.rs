@@ -97,10 +97,36 @@ async fn request_receipts_survive_readback_and_keep_operation_indexes_disjoint()
     .unwrap();
     let (saved, _) = key.read(&store).await.unwrap().unwrap();
     let operation = saved.render(None).unwrap();
-    assert_eq!(operation["response"], json!({"state":"COMMIT_UNCONFIRMED"}));
+    assert!(operation.get("response").is_none());
+    assert_eq!(operation["error"]["code"], 2);
     assert_eq!(operation["metadata"]["state"], "UNKNOWN");
     assert_eq!(operation["metadata"]["target"], target.name());
     assert_eq!(operation["name"], format!("operations/reconcile-transition-transaction-{id}"));
+    let recovery = Target::Recovery([9; 32]);
+    let retry_key = Key::new(store.id, owner, id, recovery);
+    assert!(retry_key.read(&store).await.unwrap().is_none());
+    let mut retry = Receipt::new(retry_key, [3; 32], recovery);
+    let commit = store.clone();
+    with_config_object_write_lock(store.clone(), retry_key.lock(), move |guard| async move {
+        let revision = retry.save(&commit, &guard, None).await?;
+        retry.finish(&commit, &guard, revision, Outcome::RetryRequested).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut retry, _) = retry_key.read(&store).await.unwrap().unwrap();
+    assert!(matches!(retry.outcome, Some(Outcome::RetryRequested)));
+    retry.outcome = Some(Outcome::Migrated);
+    assert!(retry.render(None).is_err());
+    retry.outcome = Some(Outcome::StateChanged);
+    let failure = retry.render(None).unwrap();
+    assert!(failure.get("response").is_none());
+    assert_eq!(failure["error"]["code"], 10);
+    retry.outcome = Some(Outcome::RetryRequested);
+    let success = retry.render(None).unwrap();
+    assert!(success.get("error").is_none());
+    assert_eq!(success["response"]["state"], "RETRY_REQUESTED");
+    assert_eq!(success["name"], format!("operations/retry-transition-recovery-{id}"));
     assert!(Key::new(store.id, [1; 32], id, target).read(&store).await.unwrap().is_none());
     assert!(
         Key::new(store.id, owner, id, Target::State)

@@ -5,6 +5,7 @@
 //! the sealed observation nor any remote object name, version or credentials.
 
 mod receipt;
+mod retry;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +25,8 @@ use crate::admin::storage_api::lifecycle::{
 use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage::storage_api::{StorageObjectOptions, ecstore_object::WriteCommitGuard, with_config_object_write_lock};
 use receipt::{Key, Receipt};
-pub(in crate::admin::handlers) use receipt::{get, state, transaction};
+pub(in crate::admin::handlers) use receipt::{get, recovery, state, transaction};
+pub(in crate::admin::handlers) use retry::RetryTransitionRecoveryV5Handler;
 use serde_json::{Value, json};
 
 const BODY_LIMIT: usize = 16 * 1024;
@@ -75,6 +77,7 @@ async fn authorize(req: &AdminRequest) -> S3Result<[u8; 32]> {
 enum Target {
     State,
     Transaction(Uuid),
+    Recovery([u8; 32]),
 }
 
 impl Target {
@@ -82,6 +85,7 @@ impl Target {
         match self {
             Self::State => "ReconcileTransitionState",
             Self::Transaction(_) => "ReconcileTransitionTransaction",
+            Self::Recovery(_) => "RetryTransitionRecovery",
         }
     }
 
@@ -89,6 +93,7 @@ impl Target {
         match self {
             Self::State => "transitionState".to_owned(),
             Self::Transaction(id) => format!("transitionTransactions/{id}"),
+            Self::Recovery(id) => format!("recoveryRecords/{}", faster_hex::hex_string(&id)),
         }
     }
 }
@@ -97,6 +102,7 @@ impl Target {
 enum Input {
     Transaction(Uuid, TransactionRequest),
     State(StateRequest),
+    Retry([u8; 32], retry::RetryRequest),
 }
 
 fn check_observation(expected: &str, observed: &str, expires: i64) -> S3Result<()> {
@@ -193,6 +199,7 @@ impl StateRequest {
 enum Plan {
     Transaction(Box<TransitionOperatorStatus>, TransitionReconcileStep, i64),
     State(Box<LegacyTransitionStateReconcileRequest>, i64),
+    Retry(String, u64, String),
     Readiness(bool),
 }
 
@@ -202,6 +209,7 @@ enum Outcome {
     CandidateDeleted,
     JournalFinalized,
     Migrated,
+    RetryRequested,
     StateChanged,
     CommitUnconfirmed,
 }
@@ -213,6 +221,7 @@ impl Plan {
             Self::Transaction(_, TransitionReconcileStep::FinalizeMissing, _) => "WOULD_FINALIZE_JOURNAL",
             Self::Readiness(true) => "SELECTION_REQUIRED",
             Self::Readiness(false) => "FLEET_NOT_READY",
+            Self::Retry(..) => "WOULD_RETRY",
             Self::State(..) => {
                 let Input::State(request) = input else { return Err(unavailable()) };
                 // A preview does not mint a new plan or extend its validity.
@@ -228,6 +237,21 @@ impl Plan {
         }
         let now = OffsetDateTime::now_utc().unix_timestamp();
         match self {
+            Self::Retry(record, revision, generation) => {
+                match retry_transition_recovery_for_operator(store, &record, revision, &generation).await {
+                    Ok(result)
+                        if result.control_id == record
+                            && result.previous_revision == revision
+                            && result.revision > revision
+                            && result.source_generation_sha256 == generation =>
+                    {
+                        Outcome::RetryRequested
+                    }
+                    Err(TransitionOperatorError::RetryNotAllowed | TransitionOperatorError::NotFound) => Outcome::StateChanged,
+                    // A stale control can also mean the post-commit proof failed.
+                    _ => Outcome::CommitUnconfirmed,
+                }
+            }
             Self::Transaction(status, step, expires) if now < expires => {
                 match reconcile_transition_transaction_if_current(store, &status, false).await {
                     Ok(applied) if applied == step => match step {
@@ -260,6 +284,7 @@ impl Plan {
 impl Input {
     fn parameters(&self) -> S3Result<(Target, bool, Uuid)> {
         let (target, tag, preview, id) = match self {
+            Self::Retry(id, input) => return input.parameters(*id),
             Self::Transaction(id, input) => (Target::Transaction(*id), &input.etag, input.validate_only, &input.request_id),
             Self::State(input) => (Target::State, &input.etag, input.validate_only, &input.request_id),
         };
@@ -273,6 +298,7 @@ impl Input {
         match self {
             Self::Transaction(id, input) => input.inspect(req, store, *id).await,
             Self::State(input) => input.inspect(req, store).await,
+            Self::Retry(id, input) => input.inspect(store, *id).await,
         }
     }
 

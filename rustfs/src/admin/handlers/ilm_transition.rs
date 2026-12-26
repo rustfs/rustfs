@@ -72,12 +72,13 @@ use uuid::Uuid;
 mod jobs_v5;
 pub(super) use jobs_v5::{CancelTransitionJobV5Handler, CreateTransitionJobV5Handler};
 mod reads_v5;
+pub(super) mod reconcile_v5;
 mod recovery_v5;
 pub(super) use reads_v5::{
     GetRecoveryRecordV5Handler, GetTransitionJobV5Handler, GetTransitionStateV5Handler, GetTransitionTransactionV5Handler,
     ListRecoveryRecordsV5Handler,
 };
-pub(super) use recovery_v5::ExportRecoveryRecordV5Handler;
+pub(super) use recovery_v5::{AbandonRemoteCleanupV5Handler, ExportRecoveryRecordV5Handler};
 
 const DEFAULT_MANUAL_TRANSITION_MAX_OBJECTS: u64 = 10_000;
 const MAX_MANUAL_TRANSITION_OBJECTS: u64 = 100_000;

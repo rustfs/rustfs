@@ -12,6 +12,7 @@ use time::format_description::well_known::Rfc3339;
 enum Kind {
     State,
     Transaction,
+    Recovery,
 }
 
 impl Kind {
@@ -19,6 +20,7 @@ impl Kind {
         match self {
             Self::State => "reconcile-transition-state",
             Self::Transaction => "reconcile-transition-transaction",
+            Self::Recovery => "retry-transition-recovery",
         }
     }
 
@@ -61,6 +63,7 @@ impl Target {
         match self {
             Self::State => Kind::State,
             Self::Transaction(_) => Kind::Transaction,
+            Self::Recovery(_) => Kind::Recovery,
         }
     }
 }
@@ -144,10 +147,12 @@ impl Receipt {
             || self.target.kind() != key.kind
             || matches!(self.target,Target::Transaction(id) if id.is_nil())
             || self.outcome.is_some() != self.finished.is_some()
-            || matches!(
+            || !matches!(
                 (self.target, self.outcome),
-                (Target::Transaction(_), Some(Outcome::Migrated))
-                    | (Target::State, Some(Outcome::CandidateDeleted | Outcome::JournalFinalized))
+                (_, None | Some(Outcome::StateChanged | Outcome::CommitUnconfirmed))
+                    | (Target::State, Some(Outcome::Migrated))
+                    | (Target::Transaction(_), Some(Outcome::CandidateDeleted | Outcome::JournalFinalized))
+                    | (Target::Recovery(_), Some(Outcome::RetryRequested))
             )
         {
             return Err(unavailable());
@@ -204,6 +209,7 @@ impl Receipt {
         let method = match (self.key.kind, preview.is_some()) {
             (Kind::State, true) => "validate-transition-state",
             (Kind::Transaction, true) => "validate-transition-transaction",
+            (Kind::Recovery, true) => "validate-transition-recovery",
             (kind, false) => kind.method(),
         };
         let mut operation = json!({
@@ -215,14 +221,23 @@ impl Receipt {
         if let Some(result) = preview {
             operation["response"] = result;
         } else if let Some(outcome) = self.outcome {
-            operation["response"] = json!({"state":outcome});
+            match outcome {
+                Outcome::StateChanged => {
+                    operation["error"] = json!({"code":10,"message":"The observed transition changed.","details":[]});
+                }
+                Outcome::CommitUnconfirmed => {
+                    operation["error"] =
+                        json!({"code":2,"message":"The outcome of this transition could not be confirmed.","details":[]});
+                }
+                _ => operation["response"] = json!({"state":outcome}),
+            }
         }
         Ok(operation)
     }
 }
 
 pub(in crate::admin::handlers) async fn get(req: &AdminRequest, store: &Arc<ECStore>, name: &str) -> S3Result<Option<Value>> {
-    for kind in [Kind::State, Kind::Transaction] {
+    for kind in [Kind::State, Kind::Transaction, Kind::Recovery] {
         if let Some(id) = name
             .strip_prefix(kind.method())
             .and_then(|raw| raw.strip_prefix('-'))
@@ -253,6 +268,29 @@ pub(in crate::admin::handlers) mod state {
         continuation: Option<String>,
     ) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
         let prefix = Kind::State.prefix(store.id, owner);
+        list_operation_ids(store, prefix, after, continuation).await
+    }
+}
+
+pub(in crate::admin::handlers) mod recovery {
+    use super::*;
+
+    pub(in crate::admin::handlers) async fn visible(
+        req: &AdminRequest,
+        store: &Arc<ECStore>,
+        id: Uuid,
+        admitted_by: Option<OffsetDateTime>,
+    ) -> S3Result<Option<Value>> {
+        Kind::Recovery.visible(req, store, id, admitted_by).await
+    }
+
+    pub(in crate::admin::handlers) async fn list_ids(
+        store: Arc<ECStore>,
+        owner: &[u8; 32],
+        after: Option<Uuid>,
+        continuation: Option<String>,
+    ) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
+        let prefix = Kind::Recovery.prefix(store.id, owner);
         list_operation_ids(store, prefix, after, continuation).await
     }
 }

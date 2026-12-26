@@ -1,6 +1,8 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
+mod abandon;
+
 use super::*;
 use crate::admin::handlers::{
     admin_v5::{etag_mismatch, read_limited_json_body},
@@ -9,8 +11,26 @@ use crate::admin::handlers::{
     pagination_v5::PageScope,
     upload_v5::request_id,
 };
+pub(in crate::admin::handlers) use abandon::AbandonRemoteCleanupV5Handler;
 
 pub(in crate::admin::handlers) struct ExportRecoveryRecordV5Handler;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum Mode {
+    DryRun,
+    Execute,
+}
+
+impl Mode {
+    pub(super) fn preview(self, confirm: Option<bool>) -> S3Result<bool> {
+        match (self, confirm) {
+            (Self::DryRun, None) => Ok(true),
+            (Self::Execute, Some(true)) => Ok(false),
+            _ => Err(s3_error!(InvalidArgument)),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
