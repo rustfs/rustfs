@@ -11775,6 +11775,7 @@ dependencies = [
  "reqwest",
  "rmp-serde",
  "rustfs-signer",
+ "rustfs-utils",
  "serde",
  "serde_json",
  "sysinfo",

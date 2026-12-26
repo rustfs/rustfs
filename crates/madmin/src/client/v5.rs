@@ -12,15 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Explicit, signed v5 reads on the configured management endpoint.
+//! Explicit, signed v5 operations on the configured management endpoint.
 //!
 //! Select methods from the negotiated deployment intersection. Discovery is
-//! separate from business requests. No read retries a different API version,
+//! separate from business requests. No operation retries a different API version,
 //! and a legacy heal token is never interpreted as a v5 operation ID.
 //! State and reason strings preserve future values. Unknown values must not
 //! enable actions. A missing counter is distinct from an observed zero.
 
+mod heal;
+
 use super::{AdminClient, AdminClientError, DEFAULT_ADMIN_API_PREFIX};
+pub use heal::{HealJob, Receipt};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::HashSet;
 use time::OffsetDateTime;
@@ -119,7 +122,7 @@ pub struct ReplacementRecovery {
     pub generation: Option<String>,
 }
 
-/// Counts measure individual replacement tasks.
+/// Counts are specific to the operation, such as replacement tasks or object scans.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
@@ -216,11 +219,28 @@ impl AdminClient {
         self.read_v5_query(name, &[]).await
     }
 
-    async fn read_v5_query<T: de::DeserializeOwned>(&self, name: &str, query: &[(&str, String)]) -> Result<T, AdminClientError> {
+    fn v5_url(&self, name: &str, query: &[(&str, String)]) -> Result<reqwest::Url, AdminClientError> {
         if !self.api_prefix.trim_end_matches('/').ends_with(DEFAULT_ADMIN_API_PREFIX) {
             return Err(AdminClientError::InvalidEndpoint("v5 requires the RustFS admin API prefix".into()));
         }
-        let url = self.url_for(&format!("/v5/{name}"), query)?;
+        self.url_for(&format!("/v5/{name}"), query)
+    }
+
+    async fn post_v5<T: de::DeserializeOwned>(
+        &self,
+        name: &str,
+        query: &[(&str, String)],
+        input: &impl serde::Serialize,
+    ) -> Result<T, AdminClientError> {
+        let url = self.v5_url(name, query)?;
+        let body = serde_json::to_vec(input).map_err(|_| AdminClientError::InvalidEndpoint("invalid JSON input".into()))?;
+        let hash = rustfs_utils::crypto::hex_sha256(&body, str::to_owned);
+        let request = self.signed_request(http::Method::POST, url, body, Some("application/json"), &hash)?;
+        self.execute(request).await
+    }
+
+    async fn read_v5_query<T: de::DeserializeOwned>(&self, name: &str, query: &[(&str, String)]) -> Result<T, AdminClientError> {
+        let url = self.v5_url(name, query)?;
         let request = self.sign_and_build(http::Method::GET, url, Vec::new(), None).await?;
         let resource: Resource<T> = self.execute(request).await?;
         if resource.name != name {
