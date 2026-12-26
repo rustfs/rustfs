@@ -469,6 +469,10 @@ If your ingress class is `traefik`, running the command:
 helm install rustfs -n rustfs --create-namespace ./ --set ingress.className="traefik"
 ```
 
+With `mtls.enabled=true`, enable Traefik's Kubernetes Ingress and CRD providers and install the `ServersTransport` CRD with `rootCAs` support. Traefik uses the cert-manager client Secret's `tls.crt`, `tls.key` and `ca.crt` to connect to RustFS. An existing issuer must populate these keys and sign the server and client certificates under the same trusted CA. Each transport verifies its own Service DNS name, including the configured `clusterDomain`. The management transport is created only with `service.console.publishViaProxy=true`. The chart sets the HTTPS scheme and transport annotations on these Services.
+
+Configure the public hosts separately under `ingress.hosts` and `ingress.tls`. For ingress-shim, set `ingress.tls.certManager.enabled=true` and supply the appropriate issuer annotation under `ingress.annotations`. Keep the Ingress certificate separate from the internal Service certificate.
+
 ## Installation with nginx controller
 
 If your ingress class is `nginx`, running the command:
@@ -513,6 +517,8 @@ helm install rustfs rustfs/rustfs -n rustfs --set tls.enabled=true --set tls.exi
 `helm test` uses HTTPS on the data Service when native TLS or mTLS is enabled. The server certificate must cover `<fullname>-svc.<namespace>.svc.<clusterDomain>`. Set `tls.trustSecret` to provide a private CA for native TLS.
 
 With chart-managed mTLS, readiness presents the client certificate and validates the server against the CA on the local data listener. The generated server certificate includes the loopback IP SAN. When upgrading an mTLS release, check that the issuer can renew the serving certificate with that SAN before relying on the new readiness probe.
+
+Before adding the management Service to an existing mTLS deployment, render `templates/cert-manager-mtls/04-server-cert.yaml` with the target release name, namespace and values. Apply that Certificate first. Check that the renewed certificate served by each Pod covers both Service FQDNs and the Pod names under the headless Service before routing traffic to the new Service. A headless wildcard covers individual Pod names only. Keep both Service names on the certificate during migration and rollback.
 
 ## Management Service
 

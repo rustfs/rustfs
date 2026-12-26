@@ -175,12 +175,9 @@ Merges (in order of increasing precedence):
 {{- $annotations = merge $annotations (default (dict) .Values.ingress.traefikAnnotations) }}
 {{- end }}
 {{- $annotations = merge $annotations (default (dict) .Values.service.annotations) }}
-{{- if and .Values.mode.distributed.enabled .Values.mtls.enabled (eq .Values.ingress.className "traefik") }}
-{{- $mtls := dict
-  "traefik.ingress.kubernetes.io/service.serversscheme" "https"
-  "traefik.ingress.kubernetes.io/service.serverstransport" (printf "%s-%s-transport@kubernetescrd" .Release.Namespace (include "rustfs.fullname" .))
-}}
-{{- $annotations = merge $annotations $mtls }}
+{{- if and .Values.mtls.enabled (eq .Values.ingress.className "traefik") }}
+{{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serversscheme" "https" }}
+{{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serverstransport" (printf "%s-%s-transport@kubernetescrd" .Release.Namespace (include "rustfs.fullname" .)) }}
 {{- end }}
 {{- $tls := .Values.tls | default dict -}}
 {{- if and ($tls.enabled | default false) (eq .Values.ingress.className "traefik") -}}
@@ -531,9 +528,9 @@ readinessProbe:
 {{- define "rustfs.managementServiceAnnotations" -}}
 {{- $annotations := deepCopy (.Values.service.console.annotations | default dict) -}}
 {{- if and (eq (toString .Values.service.console.publishViaProxy) "true") (eq .Values.ingress.className "traefik") -}}
-  {{- if and .Values.mode.distributed.enabled .Values.mtls.enabled -}}
+  {{- if .Values.mtls.enabled -}}
     {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serversscheme" "https" -}}
-    {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serverstransport" (printf "%s-%s-transport@kubernetescrd" .Release.Namespace (include "rustfs.fullname" .)) -}}
+    {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serverstransport" (printf "%s-%s-transport@kubernetescrd" .Release.Namespace (include "rustfs.managementServiceName" .)) -}}
   {{- else if .Values.tls.enabled -}}
     {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serversscheme" "https" -}}
   {{- end -}}

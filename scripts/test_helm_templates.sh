@@ -73,6 +73,44 @@ render_server_cert() {
     '
 }
 
+# Ingress hostnames are public identities. Each mTLS origin must use its own signed Service DNS name.
+for distributed in false true; do
+  standalone=true
+  if [[ "$distributed" == true ]]; then standalone=false; fi
+  origins=$(render_chart --set "mode.distributed.enabled=$distributed" --set "mode.standalone.enabled=$standalone" \
+    --set fullnameOverride=origin --set clusterDomain=cluster.corp. --set ingress.className=traefik \
+    --set mtls.enabled=true --set service.console.publishViaProxy=true \
+    --set "mtls.existingIssuerRef.enabled=$distributed" --set mtls.existingIssuerRef.name=internal \
+    --set mtls.existingIssuerRef.kind=Issuer --set mtls.existingIssuerRef.group=cert-manager.io)
+  [[ $(grep -c '^  serverName:' <<<"$origins") == 2 ]]
+  for service in origin-svc origin-management; do
+    transport=origin-transport
+    if [[ "$service" == origin-management ]]; then transport=origin-management-transport; fi
+    SERVICE="$service" TRANSPORT="$transport" yq eval -e 'select(.kind == "Service" and .metadata.name == strenv(SERVICE)) |
+      .metadata.annotations."traefik.ingress.kubernetes.io/service.serversscheme" == "https" and
+      .metadata.annotations."traefik.ingress.kubernetes.io/service.serverstransport" == ("rustfs-" + strenv(TRANSPORT) + "@kubernetescrd")' - <<<"$origins" >/dev/null
+    SERVICE="$service" TRANSPORT="$transport" yq eval -e 'select(.kind == "ServersTransport" and .metadata.name == strenv(TRANSPORT)) |
+      .spec.serverName == (strenv(SERVICE) + ".rustfs.svc.cluster.corp") and .spec.insecureSkipVerify == false and
+      (.spec.rootCAs | length) == 1 and .spec.rootCAs[0].secret == "origin-client-tls" and
+      (.spec.certificatesSecrets | length) == 1 and .spec.certificatesSecrets[0] == "origin-client-tls"' - <<<"$origins" >/dev/null
+    SERVICE="$service" yq eval -e 'select(.kind == "Certificate" and .metadata.name == "origin-server-tls") |
+      .spec.dnsNames | contains([strenv(SERVICE) + ".rustfs.svc.cluster.corp"])' - <<<"$origins" >/dev/null
+  done
+done
+
+private_origins=$(render_chart --set mtls.enabled=true --set ingress.className=traefik)
+[[ $(grep -c '^kind: ServersTransport$' <<<"$private_origins") == 1 ]]
+yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-management") |
+  .metadata.annotations."traefik.ingress.kubernetes.io/service.serverstransport" == null' - <<<"$private_origins" >/dev/null
+
+for options in ingress.className=traefik mtls.enabled=true; do
+  other_origin=$(render_chart --set "$options" --set service.console.publishViaProxy=true)
+  if grep -Eq '^kind: ServersTransport$|traefik.ingress.kubernetes.io/service.serverstransport:' <<<"$other_origin"; then
+    echo "Unexpected Traefik mTLS transport with only $options" >&2
+    exit 1
+  fi
+done
+
 # Gateway routes must resolve to the rendered Kubernetes Service without Traefik CRDs.
 for gateway_class in traefik contour istio; do
   for distributed in false true; do

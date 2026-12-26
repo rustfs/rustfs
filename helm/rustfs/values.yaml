@@ -448,6 +448,8 @@ tls:
   reloadInterval: 30
 
 mtls:
+  # Traefik verifies each backend Service DNS name with ca.crt from the
+  # cert-manager client Secret. The public Ingress uses its own certificate.
   enabled: false
   clientCertPath: "/opt/tls/client_cert.pem"
   clientKeyPath: "/opt/tls/client_key.pem"

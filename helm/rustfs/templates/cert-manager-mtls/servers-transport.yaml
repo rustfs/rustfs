@@ -1,16 +1,23 @@
-{{- if and .Values.mtls.enabled (eq .Values.ingress.className "traefik")}}
+{{- if and .Values.mtls.enabled (eq .Values.ingress.className "traefik") }}
+{{- $name := include "rustfs.fullname" . }}
+{{- $origins := dict $name (printf "%s-svc" $name) }}
+{{- if eq (toString .Values.service.console.publishViaProxy) "true" }}
+{{- $management := include "rustfs.managementServiceName" . }}
+{{- $_ := set $origins $management $management }}
+{{- end }}
+{{- range $transport, $service := $origins }}
+---
 apiVersion: traefik.io/v1alpha1
 kind: ServersTransport
 metadata:
-  name: {{ include "rustfs.fullname" . }}-transport
-  namespace: {{ .Release.Namespace }}
+  name: {{ $transport }}-transport
+  namespace: {{ $.Release.Namespace }}
 spec:
+  serverName: {{ printf "%s.%s.svc.%s" $service $.Release.Namespace (include "rustfs.clusterDomain" $) | quote }}
+  insecureSkipVerify: false
   rootCAs:
-    - secret: {{ include "rustfs.fullname" . }}-root-ca-secret
+    - secret: {{ $name }}-client-tls
   certificatesSecrets:
-    - {{ include "rustfs.fullname" . }}-mtls-secret
-  insecureSkipVerify: true
-  {{- range .Values.ingress.hosts }}
-  serverName: {{ .host | quote }}
-  {{- end }}
+    - {{ $name }}-client-tls
+{{- end }}
 {{- end }}
