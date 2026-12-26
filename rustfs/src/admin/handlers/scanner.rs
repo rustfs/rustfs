@@ -412,12 +412,16 @@ impl ScannerProgressScope {
         let window = generation.map(|(epoch, cycle)| BucketScanWindow {
             epoch,
             cycle,
-            resumed_after_ms: summary
-                .last_success_at
-                .and_then(|timestamp| u64::try_from(timestamp.as_millisecond()).ok())
-                .or_else(|| {
-                    (scanning && unfinished && attempt.is_some_and(|a| a.epoch == epoch && a.cycle < cycle)).then_some(0)
-                }),
+            resumed_after_ms: if scanning && !resume_active && attempt.is_some_and(|a| a.result == "success") {
+                None
+            } else {
+                Some(
+                    summary
+                        .last_success_at
+                        .and_then(|timestamp| u64::try_from(timestamp.as_millisecond()).ok())
+                        .unwrap_or(0),
+                )
+            },
         });
         Self {
             scanning,
@@ -427,8 +431,13 @@ impl ScannerProgressScope {
     }
 
     fn matches(&self, sample: &BucketScanProgress) -> bool {
-        self.window
-            .is_some_and(|window| window.contains(sample.scanner_epoch, sample.scanner_cycle, sample.updated_at))
+        // The checked reader already filtered individual sets by time. The
+        // oldest timestamp and the oldest cycle can belong to different sets.
+        self.window.is_some_and(|window| {
+            sample.scanner_epoch == window.epoch
+                && (sample.scanner_cycle == window.cycle
+                    || (sample.scanner_cycle < window.cycle && window.resumed_after_ms.is_some()))
+        })
     }
 
     fn certified_objects(&self, usage: &DataUsageInfo, bucket: &str) -> Option<u64> {
@@ -843,6 +852,17 @@ fn ensure_scanner_config_writable_with_status(
     cluster_env_managed: &[String],
 ) -> S3Result<()> {
     for entry in entries {
+        if scanner_config_source(status, entry.key) == Some(ScannerRuntimeConfigSource::Env)
+            || rustfs_utils::get_env_opt_str(entry.env_key).is_some()
+            || cluster_env_managed.iter().any(|key| key == entry.key)
+        {
+            return Err(s3_error!(
+                InvalidRequest,
+                "scanner {} is managed by environment variable {}; update the deployment environment instead",
+                entry.key,
+                entry.env_key
+            ));
+        }
         if entry.key == SCANNER_SPEED
             && ([
                 status.delay.source,
@@ -858,17 +878,6 @@ fn ensure_scanner_config_writable_with_status(
             return Err(s3_error!(
                 InvalidRequest,
                 "scanner speed cannot reset environment-managed pacing settings"
-            ));
-        }
-        if scanner_config_source(status, entry.key) == Some(ScannerRuntimeConfigSource::Env)
-            || rustfs_utils::get_env_opt_str(entry.env_key).is_some()
-            || cluster_env_managed.iter().any(|key| key == entry.key)
-        {
-            return Err(s3_error!(
-                InvalidRequest,
-                "scanner {} is managed by environment variable {}; update the deployment environment instead",
-                entry.key,
-                entry.env_key
             ));
         }
     }
@@ -2485,6 +2494,57 @@ mod tests {
     }
 
     #[test]
+    fn scanner_progress_retains_first_sweep_and_skewed_sets_until_success() {
+        let mut summary = scanning_summary(0, 10);
+        let mut earlier = bucket_progress(BucketScanStage::Completed, Some(7));
+        earlier.scanner_cycle = 6;
+        earlier.updated_at = 12_000;
+        let names = vec!["done".to_owned()];
+        let usage = DataUsageInfo::default();
+        let measured = HashSet::new();
+        let progress = HashMap::from([("done".to_owned(), earlier)]);
+        let first = ScannerProgressScope::from_summary(&summary);
+        assert!(first.window.expect("first scan").contains(9, 6, 12_000));
+        assert_eq!(scanned_scanner_objects(&names, &progress, first, &usage), Some(7));
+
+        let mut idle = progress_summary(cluster_scanner::State::Idle, None, summary.sampled_at);
+        idle.last_attempt = Some(cluster_scanner::LastAttempt {
+            epoch: 9,
+            cycle: 7,
+            result: "partial".into(),
+            partial_reason: None,
+            duration_seconds: 1.0,
+        });
+        let partial = ScannerProgressScope::from_summary(&idle);
+        assert!(partial.window.expect("first partial").contains(9, 6, 12_000));
+        assert_eq!(scanner_bucket_progress(&names, &progress, &measured, partial, &usage).completed, 1);
+        assert_eq!(scanned_scanner_objects(&names, &progress, partial, &usage), Some(7));
+
+        summary.last_success_at = Some(jiff::Timestamp::constant(10, 0));
+        summary.last_attempt = idle.last_attempt;
+        let resumed = ScannerProgressScope::from_summary(&summary);
+        let window = resumed.window.expect("resumed");
+        assert!(window.contains(9, 7, 9_950));
+        assert!(window.contains(9, 6, 12_000));
+        assert!(!window.contains(9, 6, 9_950));
+        let mut aggregate = bucket_progress(BucketScanStage::Scanning, Some(14));
+        aggregate.scanner_cycle = 6;
+        aggregate.updated_at = 9_950;
+        aggregate.sources_observed = 2;
+        let mixed = HashMap::from([("done".to_owned(), aggregate)]);
+        assert_eq!(scanner_bucket_progress(&names, &mixed, &measured, resumed, &usage).active, 1);
+        assert_eq!(scanned_scanner_objects(&names, &mixed, resumed, &usage), Some(14));
+
+        let last = summary.last_attempt.as_mut().expect("prior attempt");
+        last.cycle = 6;
+        last.result = "success".into();
+        let fresh = ScannerProgressScope::from_summary(&summary);
+        assert!(!fresh.window.expect("fresh scan").contains(9, 6, 12_000));
+        assert_eq!(scanned_scanner_objects(&names, &progress, fresh, &usage), Some(0));
+        assert_eq!(scanner_bucket_progress(&names, &progress, &measured, fresh, &usage).remaining, 1);
+    }
+
+    #[test]
     fn scanner_progress_idle_partial_cycle_keeps_unfinished_buckets_remaining() {
         let sampled_at = jiff::Timestamp::constant(1_700_000_100, 0);
         let mut idle = progress_summary(cluster_scanner::State::Idle, None, sampled_at);
@@ -2530,7 +2590,7 @@ mod tests {
                     sources_total: 1,
                     partial: false,
                     converged: true,
-                    scanner_epoch: 9,
+                    scanner_epoch: 8,
                     scanner_cycle: 6,
                     blocker: None,
                 },
@@ -3057,6 +3117,7 @@ mod tests {
         let entries = parse_scanner_config_update(update_request_with_speed()).expect("valid speed update");
         let mut status = rustfs_scanner::scanner_runtime_config_status();
         status.speed.source = ScannerRuntimeConfigSource::Env;
+        status.delay.source = ScannerRuntimeConfigSource::Env;
         let error =
             ensure_scanner_config_writable_with_status(&status, &entries, &[]).expect_err("env source must reject update");
         assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
@@ -3066,6 +3127,7 @@ mod tests {
                 .is_some_and(|message| message.contains("RUSTFS_SCANNER_SPEED"))
         );
         status.speed.source = ScannerRuntimeConfigSource::Config;
+        status.delay.source = ScannerRuntimeConfigSource::Config;
         let error = ensure_scanner_config_writable_with_status(&status, &entries, &["speed".to_owned()])
             .expect_err("a peer environment override must reject the update");
         assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
