@@ -24,6 +24,20 @@ use rustfs_s3_types::{S3ErrorCode, S3Result};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
+struct DeleteSelection {
+    version_id: Option<String>,
+    expected: Option<(Uuid, [u8; 32])>,
+}
+
+impl From<Option<String>> for DeleteSelection {
+    fn from(version_id: Option<String>) -> Self {
+        Self {
+            version_id,
+            expected: None,
+        }
+    }
+}
+
 const EVENT_DELETE_OBJECTS_STORAGE_RESULT: &str = "delete_objects_storage_result";
 
 // Keep the all-or-nothing authorization pass bounded even for deep version histories.
@@ -1393,13 +1407,32 @@ impl DefaultObjectUsecase {
         run_owned_mutation(async move { owner.execute_delete_object_owned(envelope, bucket, key, version_id).await }).boxed()
     }
 
+    /// Reuse the native delete pipeline for an already authorized, generation-bound operation.
+    pub(crate) fn execute_guarded_delete_object_fields(
+        &self,
+        envelope: RequestEnvelope,
+        bucket: String,
+        key: String,
+        version_id: Option<String>,
+        bucket_incarnation: Uuid,
+        revision: [u8; 32],
+    ) -> futures::future::BoxFuture<'_, rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput>> {
+        let owner = self.clone();
+        let selection = DeleteSelection {
+            version_id,
+            expected: Some((bucket_incarnation, revision)),
+        };
+        run_owned_mutation(async move { owner.execute_delete_object_owned(envelope, bucket, key, selection).await }).boxed()
+    }
+
     async fn execute_delete_object_owned(
         &self,
         mut envelope: RequestEnvelope,
         bucket: String,
         key: String,
-        version_id: Option<String>,
+        selection: impl Into<DeleteSelection>,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput> {
+        let DeleteSelection { version_id, expected } = selection.into();
         let mut helper =
             OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectRemovedDelete, S3Operation::DeleteObject);
         // Validate object key
@@ -1486,6 +1519,12 @@ impl DefaultObjectUsecase {
         let bypass_governance = delete_may_bypass_governance(&mut envelope, &opts).await?;
         opts.object_lock_delete = Some(StorageObjectLockDeleteOptions { bypass_governance });
         apply_bucket_generation_guard(&envelope, &bucket, &mut opts)?;
+        if let Some((incarnation, revision)) = expected {
+            if opts.delete_prefix || replica || opts.expected_bucket_incarnation_id != Some(incarnation) {
+                return Err(rustfs_s3_types::s3_error!(PreconditionFailed));
+            }
+            opts.expected_delete_revision = Some(revision);
+        }
         let force_delete = opts.delete_prefix;
 
         if let Some(guard) = &recursive_delete_guard {

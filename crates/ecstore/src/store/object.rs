@@ -6421,6 +6421,17 @@ impl ECStore {
     ) -> Result<ObjectInfo> {
         check_del_obj_args(bucket, object)?;
 
+        if opts.expected_delete_revision.is_some()
+            && (opts.delete_prefix
+                || opts.no_lock
+                || opts.expected_current_version_id.is_some()
+                || opts.expected_bucket_incarnation_id.is_none()
+                || is_meta_bucketname(bucket)
+                || self.ctx.lock_manager().is_disabled())
+        {
+            return Err(StorageError::PreconditionFailed);
+        }
+
         if (opts.lifecycle_delete_all.is_some() || opts.hourly_expiry_target.is_some() || opts.swift_expiration_target.is_some())
             && self.ctx.lock_manager().is_disabled()
         {
@@ -6525,6 +6536,32 @@ impl ECStore {
         #[cfg(any(test, feature = "test-util"))]
         if _object_lock_guard.is_some() {
             notify_delete_namespace_acquired(bucket);
+        }
+        if let Some(expected) = opts.expected_delete_revision {
+            // The bucket and object locks cover both this observation across all
+            // pools and the original S3 delete, including creation of a marker.
+            let incarnation = current_bucket_incarnation_id.ok_or(StorageError::PreconditionFailed)?;
+            let selected = ObjectOptions {
+                version_id: opts.version_id.clone(),
+                versioned: opts.versioned,
+                version_suspended: opts.version_suspended,
+                no_lock: true,
+                metadata_cache_safe: false,
+                ..Default::default()
+            };
+            let (current, _) = self
+                .get_latest_object_info_for_conditional_write(bucket, object, &selected)
+                .await
+                .map_err(|err| {
+                    if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
+                        StorageError::PreconditionFailed
+                    } else {
+                        err
+                    }
+                })?;
+            if current.deletion_revision(incarnation) != Some(expected) {
+                return Err(StorageError::PreconditionFailed);
+            }
         }
         if let Some(expected) = &opts.hourly_expiry_target {
             // Recheck under the object write lock. An overwrite, a same-key
@@ -12365,6 +12402,56 @@ mod tests {
             ..Default::default()
         };
         (dirs, store, versioned)
+    }
+
+    #[tokio::test]
+    async fn guarded_single_delete_rechecks_the_selected_generation_and_preserves_marker_semantics() {
+        let bucket = "guarded-single-delete";
+        let key = "stable";
+        let (_dirs, store, versioned) = single_pool_version_test_store(bucket).await;
+        let incarnation = get_cached_bucket_incarnation_id_in(&store.ctx, bucket).await.unwrap();
+        let put = || PutObjReader::from_vec(b"identical".to_vec());
+        store.put_object(bucket, key, &mut put(), &versioned).await.unwrap();
+        let first = store.get_object_info_for_delete(bucket, key, &versioned).await.unwrap();
+        let first_id = first.version_id.unwrap();
+        let mut guarded = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            expected_delete_revision: Some(first.deletion_revision(incarnation).unwrap()),
+            ..versioned.clone()
+        };
+        store.put_object(bucket, key, &mut put(), &versioned).await.unwrap();
+        let second = store.get_object_info_for_delete(bucket, key, &versioned).await.unwrap();
+        assert_eq!(first.etag, second.etag);
+        assert_ne!(first.version_id, second.version_id);
+        assert!(matches!(
+            store.delete_object(bucket, key, guarded.clone()).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(
+            store.get_object_info(bucket, key, &versioned).await.unwrap().version_id,
+            second.version_id
+        );
+        // A caller selecting the old version explicitly may still remove it.
+        guarded.version_id = Some(first_id.to_string());
+        store.delete_object(bucket, key, guarded.clone()).await.unwrap();
+        let historical = ObjectOptions {
+            version_id: guarded.version_id.clone(),
+            ..versioned.clone()
+        };
+        assert!(store.get_object_info(bucket, key, &historical).await.is_err());
+        guarded.expected_delete_revision = Some(second.deletion_revision(incarnation).unwrap());
+        guarded.version_id = None;
+        let marker = store.delete_object(bucket, key, guarded.clone()).await.unwrap();
+        assert!(marker.delete_marker);
+        let observed = store.get_object_info_for_delete(bucket, key, &versioned).await.unwrap();
+        assert!(observed.delete_marker);
+        guarded.version_id = Some(observed.version_id.unwrap().to_string());
+        guarded.expected_delete_revision = Some(observed.deletion_revision(incarnation).unwrap());
+        store.delete_object(bucket, key, guarded).await.unwrap();
+        assert_eq!(
+            store.get_object_info(bucket, key, &versioned).await.unwrap().version_id,
+            second.version_id
+        );
     }
 
     #[tokio::test]

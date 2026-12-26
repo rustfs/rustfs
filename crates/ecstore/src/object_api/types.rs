@@ -1430,6 +1430,9 @@ pub struct ObjectOptions {
         Option<crate::bucket::lifecycle::tier_delete_journal::TierDeleteDispatchAuthorization>,
     /// RustFS-only compare-and-set condition checked under the object write lock.
     pub expected_current_version_id: Option<String>,
+    /// An internal single-delete precondition. Checked against the selected
+    /// version under the object write lock, never populated from HTTP headers.
+    pub expected_delete_revision: Option<[u8; 32]>,
     /// Persisted bucket incarnation observed before authorization.
     pub expected_bucket_incarnation_id: Option<Uuid>,
     /// Bucket incarnation that was admitted for an externally visible event.
@@ -2758,6 +2761,23 @@ impl ObjectInfo {
         hash.update(self.version_id.unwrap_or_default().as_bytes());
         hash.update(generation.as_bytes());
         hash.update(self.user_tags.as_bytes());
+        Some(hash.finalize().into())
+    }
+
+    /// Identity of a version selected for a conditional delete. A marker has
+    /// no body or tags; its write time distinguishes successive null markers.
+    pub fn deletion_revision(&self, incarnation: Uuid) -> Option<[u8; 32]> {
+        if !self.delete_marker {
+            return self.tag_revision(incarnation);
+        }
+        if incarnation.is_nil() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"rustfs-object-delete-marker-v1");
+        hash.update(incarnation.as_bytes());
+        hash.update(self.version_id.unwrap_or_default().as_bytes());
+        hash.update(self.mod_time?.unix_timestamp_nanos().to_be_bytes());
         Some(hash.finalize().into())
     }
 
