@@ -31,6 +31,8 @@ pub(crate) use delete_log::force_enable_for_test as force_delete_log_for_test;
 pub(crate) use delete_recovery::DiscoverySession;
 mod delete_reserve;
 mod delete_timing;
+pub(crate) mod express;
+pub(crate) mod express_checkpoint;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
 mod fd_cache_tests;
@@ -12463,6 +12465,39 @@ impl LocalDisk {
         errors
     }
 
+    // A null version identifies a slot, not a particular PUT. Without a
+    // predecessor backup, an undo may only remove the exact slot it installed.
+    // Check the stored version directly. The public read projection filters
+    // some metadata, and a suspended bucket can have a different latest UUID.
+    fn check_fresh_null_undo(meta: &FileMeta, fi: &FileInfo) -> Result<()> {
+        if fi.mod_time.is_none() || fi.mark_deleted {
+            return Err(DiskError::DiskOngoingReq);
+        }
+        let mut slots = meta
+            .versions
+            .iter()
+            .filter(|v| v.header.version_id.is_none_or(|id| id.is_nil()));
+        let Some(slot) = slots.next() else {
+            return Err(DiskError::FileVersionNotFound);
+        };
+        if slots.next().is_some() {
+            return Err(DiskError::FileCorrupt);
+        }
+        let mut intent = fi.clone();
+        intent.version_id = Some(Uuid::nil());
+        rustfs_utils::http::metadata_compat::remove_str(&mut intent.metadata, super::QUOTA_MUTATION_FENCE_METADATA_SUFFIX);
+        rustfs_utils::http::remove_str(&mut intent.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
+        if slot.meta != rustfs_filemeta::FileMetaVersion::from(intent).marshal_msg()? {
+            return Err(DiskError::DiskOngoingReq);
+        }
+        let current = meta.data.find(rustfs_filemeta::NULL_VERSION_ID)?;
+        let legacy = meta.data.find(&Uuid::nil().to_string())?;
+        if (current.is_some() && legacy.is_some()) || current.or(legacy).as_deref() != fi.data.as_deref() {
+            return Err(DiskError::DiskOngoingReq);
+        }
+        Ok(())
+    }
+
     async fn delete_version_inner(
         &self,
         volume: &str,
@@ -12484,7 +12519,8 @@ impl LocalDisk {
         if (opts.original_overwrite.is_some() || opts.expected_overwrite.is_some())
             && (!opts.undo_write
                 || opts.undo_delete
-                || opts.old_data_dir.is_none()
+                || (opts.old_data_dir.is_none()
+                    && opts.original_overwrite != Some(super::OriginalOverwriteUndo::CheckGeneration))
                 || opts.recursive
                 || opts.immediate
                 || opts.recoverable_delete
@@ -12581,6 +12617,8 @@ impl LocalDisk {
         let preopened_delete_dir = delete_recovery::PreopenedDeleteDir::Unopened;
         if pool_meta_native::is_object(&self.root, volume, path) {
             self.check_pool_meta_undo(&mut fi, &opts, &file_path).await?;
+        } else if opts.undo_write && express_checkpoint::is_checkpoint(volume, path) {
+            self.check_directory_checkpoint(&file_path, &mut fi, Some(&opts)).await?;
         }
         if opts.old_data_dir.is_some() && opts.undo_write {
             if opts.undo_delete
@@ -12760,6 +12798,18 @@ impl LocalDisk {
         };
 
         let mut meta = FileMeta::load(&buf)?;
+        // Also protect legacy undo requests. Keep the metadata lease through
+        // comparison and mutation, using the same snapshot for both.
+        if opts.undo_write
+            && !opts.undo_delete
+            && rollback_dir.is_none()
+            && !force_del_marker
+            && !fi.deleted
+            && fi.version_id.is_none_or(|id| id.is_nil())
+            && !crate::bucket::utils::is_meta_bucketname(volume)
+        {
+            Self::check_fresh_null_undo(&meta, &fi)?;
+        }
         if let Some(expected) = opts.expected_delete_marker.as_ref() {
             let Some(version) = meta
                 .versions
@@ -13456,6 +13506,9 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
         let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
+        if let Some((id, key)) = express::decode(volume, path, &opt)? {
+            return self.delete_express_attempt(id, key, namespace_owner).await;
+        }
         if volume == RUSTFS_META_BUCKET {
             crate::bucket::metadata_sys::maybe_bump_local_meta_mutation_gen_for_path(volume, path);
         }
@@ -15136,6 +15189,12 @@ impl LocalDisk {
                 return Err(DiskError::ConditionalDeleteConflict);
             };
             self.check_pool_meta_undo(&mut fi.clone(), opts, object_dir).await?;
+        } else if opts.undo_write && express_checkpoint::is_checkpoint(volume, path) {
+            let [fi] = fis else {
+                return Err(DiskError::ConditionalDeleteConflict);
+            };
+            self.check_directory_checkpoint(object_dir, &mut fi.clone(), Some(opts))
+                .await?;
         }
 
         if let Some(rollback_dir) = opts.old_data_dir

@@ -379,6 +379,16 @@ impl Operation for SetGroupStatus {
             );
             iam_error_to_s3_error(e)
         })?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = if let Ok(desc) = iam_store.get_group_description(&query.group).await {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                desc.members.iter().map(String::as_str),
+            )
+            .await
+        } else {
+            crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await
+        };
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "group-info".to_string(),
@@ -411,6 +421,7 @@ impl Operation for SetGroupStatus {
                 "admin group state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -593,6 +604,12 @@ impl Operation for UpdateGroupMembers {
                     iam_error_to_s3_error(e)
                 })?
         };
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = crate::app::express_usecase::revoke_express_principal_cluster_wide(
+            revocation_context.as_deref(),
+            args.members.iter().map(String::as_str),
+        )
+        .await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "group-info".to_string(),
@@ -616,6 +633,7 @@ impl Operation for UpdateGroupMembers {
                 "admin group state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));

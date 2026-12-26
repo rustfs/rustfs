@@ -217,11 +217,13 @@ static NODE_CAPABILITY_SERVER_EPOCH: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4
 // v3 additionally promises the v6 tier-delete dispatch-manifest policy; v4
 // promises the sticky per-target decommission capacity fence; v5 supports
 // conditional transition-state repair and preserves its destination binding.
-// Normal object operations reuse the periodic topology capability probe.
-// v6 additionally understands sharded quota configuration and ledger writes.
-// v7 makes named version placement immutable and checks the target before publication.
+// v6 additionally understands sharded quota configuration and ledger writes,
+// and preserves directory pool identities and pending segment reservations.
+// v7 makes named version placement immutable, checks the target before publication,
+// and preserves paged directory snapshot manifests across subsequent writes.
 // v8 detaches a cancelled restore copy-back in the metadata replacement.
-const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = 8;
+// Normal object operations reuse the periodic topology capability probe.
+const CROSS_POOL_FENCE_SUPPORTED_VERSION: u32 = crate::storage::storage_api::NotificationSys::CROSS_POOL_FENCE_POLICY_VERSION;
 
 fn encode_heal_capability_response(
     topology_member: &str,
@@ -1409,6 +1411,7 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
         let remote_version_state_probe = rustfs_protos::is_remote_version_state_capability_probe(&request.get_ref().command);
         let restore_copyback_probe = rustfs_protos::is_restore_copyback_capability_probe(&request.get_ref().command);
         let cross_pool_fence_probe = rustfs_protos::is_cross_pool_fence_capability_probe(&request.get_ref().command);
+        let directory_writer_probe = rustfs_protos::is_directory_writer_capability_probe(&request.get_ref().command);
         let mrf_lifecycle_reader_probe = rustfs_protos::is_mrf_lifecycle_reader_capability_probe(&request.get_ref().command);
         let recovery_export_probe = rustfs_protos::is_ilm_recovery_export_capability_probe(&request.get_ref().command);
         let hourly_lifecycle_probe = rustfs_protos::is_hourly_lifecycle_capability_probe(&request.get_ref().command);
@@ -1417,21 +1420,34 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
         if remote_version_state_probe
             || restore_copyback_probe
             || cross_pool_fence_probe
+            || directory_writer_probe
             || mrf_lifecycle_reader_probe
             || recovery_export_probe
             || hourly_lifecycle_probe
             || transition_transaction_compaction_probe
         {
-            let topology_member = self
+            let endpoints = self
                 .endpoint_pools()
                 .await
-                .ok_or_else(|| Status::failed_precondition("heal control topology is not initialized"))?
-                .peers()
-                .1;
+                .ok_or_else(|| Status::failed_precondition("heal control topology is not initialized"))?;
+            let topology_member = endpoints.peers().1;
             if topology_member.is_empty() {
                 return Err(Status::failed_precondition("local topology member identity is unavailable"));
             }
-            let result = if mrf_lifecycle_reader_probe {
+            let result = if directory_writer_probe {
+                let zones = rustfs_s3express::zones::directory_zone_digest(endpoints.0.len())
+                    .ok_or_else(|| Status::failed_precondition("directory zone mapping unavailable"))?;
+                let offset = rustfs_protos::DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX.len();
+                if request.get_ref().command.get(offset..offset + zones.len()) != Some(zones.as_slice()) {
+                    return Err(Status::failed_precondition("directory zone mapping does not match"));
+                }
+                rustfs_protos::encode_cross_pool_fence_capability(
+                    crate::storage::storage_api::NotificationSys::DIRECTORY_WRITER_VERSION,
+                    &topology_member,
+                    NODE_CAPABILITY_SERVER_EPOCH.as_bytes(),
+                )
+                .map_err(|_| Status::internal("directory writer capability length cannot be represented"))?
+            } else if mrf_lifecycle_reader_probe {
                 rustfs_protos::encode_mrf_lifecycle_reader_capability(
                     rustfs_heal::heal::mrf_queue::MRF_LIFECYCLE_READER_MAX_FORMAT_VERSION,
                     &topology_member,
@@ -3786,10 +3802,10 @@ mod tests {
     }
 
     use super::{
-        CROSS_POOL_FENCE_SUPPORTED_VERSION, CollectMetricsOpts, DiskStore, Error, HEAL_CONTROL_PAYLOAD_MAX_SIZE,
-        KMS_SIGNAL_SUBSYSTEM, MetricType, Node as _, NodeService, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS,
-        SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS,
-        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, STORAGE_CLASS_SUB_SYS, admit_heal_control_replay,
+        CollectMetricsOpts, DiskStore, Error, HEAL_CONTROL_PAYLOAD_MAX_SIZE, KMS_SIGNAL_SUBSYSTEM, MetricType, Node as _,
+        NodeService, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION,
+        SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS, SERVICE_SIGNAL_REFRESH_CONFIG,
+        SERVICE_SIGNAL_RELOAD_DYNAMIC, STORAGE_CLASS_SUB_SYS, admit_heal_control_replay,
         background_rebalance_start_error_message, execute_heal_control_envelope_with_manager,
         initialize_heal_topology_fingerprint, initialize_heal_topology_fingerprint_with_probe,
         is_rebalance_start_fleet_proof_retryable, legacy_scanner_activity_response, make_heal_control_server,
@@ -7842,7 +7858,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_pool_fence_probe_authenticates_supported_v4_state() {
+    async fn directory_writer_probe_is_distinct_from_the_v7_cross_pool_policy() {
+        let _ = rustfs_credentials::set_global_rpc_secret(Uuid::new_v4().to_string());
+        let endpoints = heal_control_test_endpoints_with_coordinator("node-0", true);
+        let fingerprint = heal_topology_fingerprint(&endpoints).expect("test topology");
+        let (service, source) = super::make_heal_control_server_for_source();
+        let pool_count = endpoints.0.len();
+        *source.write().await = Some(endpoints);
+        let mut command = rustfs_protos::DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX.to_vec();
+        assert!(!rustfs_protos::is_directory_writer_capability_probe(&command));
+        let zones = temp_env::with_vars([("RUSTFS_ZONE_ID", Some("use1-az1")), ("RUSTFS_ZONES", None)], || {
+            rustfs_s3express::zones::directory_zone_digest(pool_count)
+        });
+        if !cfg!(unix) {
+            assert!(zones.is_none());
+            return;
+        }
+        let mut old = command.clone();
+        old.extend_from_slice(Uuid::new_v4().as_bytes());
+        assert!(!rustfs_protos::is_directory_writer_capability_probe(&old));
+        command.extend_from_slice(&zones.expect("configured zone"));
+        command.extend_from_slice(Uuid::new_v4().as_bytes());
+        assert!(rustfs_protos::is_directory_writer_capability_probe(&command));
+        assert!(!rustfs_protos::is_cross_pool_fence_capability_probe(&command));
+        let version = rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION;
+        let body = rustfs_protos::canonical_heal_control_request_body(version, &fingerprint, &command).expect("request body");
+        let mut request = Request::new(HealControlRequest {
+            version,
+            topology_fingerprint: fingerprint.clone(),
+            command: Bytes::from(command.clone()),
+        });
+        set_tonic_canonical_body_digest(&mut request, &body).expect("request digest");
+        mark_v2_authenticated(&mut request);
+        for other in [None, Some("use1-az2"), Some("invalid")] {
+            let mut mismatch = Request::new(request.get_ref().clone());
+            set_tonic_canonical_body_digest(&mut mismatch, &body).expect("request digest");
+            mark_v2_authenticated(&mut mismatch);
+            let error =
+                temp_env::async_with_vars([("RUSTFS_ZONE_ID", other), ("RUSTFS_ZONES", None)], service.heal_control(mismatch))
+                    .await
+                    .expect_err("missing, conflicting or invalid mapping");
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        }
+        let response = temp_env::async_with_vars(
+            [("RUSTFS_ZONE_ID", None), ("RUSTFS_ZONES", Some("use1-az1"))],
+            service.heal_control(request),
+        )
+        .await
+        .expect("directory probe")
+        .into_inner();
+        assert!(response.success);
+        assert_eq!(response.error_info, None);
+        assert_eq!(&response.result[..4], &9_u32.to_be_bytes());
+        let (member, epoch) = rustfs_protos::decode_remote_version_state_capability(&response.result[4..]).expect("identity");
+        assert_eq!(member, "node-a:9000");
+        assert_eq!(epoch, super::NODE_CAPABILITY_SERVER_EPOCH.as_bytes());
+        let proof = rustfs_protos::canonical_heal_control_response_body(version, &fingerprint, &command, &response.result)
+            .expect("response body");
+        crate::storage::storage_api::verify_tonic_rpc_response_proof(&proof, &response.response_proof).expect("response proof");
+    }
+
+    #[tokio::test]
+    async fn cross_pool_fence_probe_advertises_v7_directory_manifest_support() {
         let _ = rustfs_credentials::set_global_rpc_secret("cross-pool-fence-node-service-test-secret".to_string());
         let endpoints = heal_control_test_endpoints_with_coordinator("node-0", true);
         assert!(
@@ -7907,7 +7984,7 @@ mod tests {
 
         assert!(response.success);
         assert_eq!(response.error_info, None);
-        assert_eq!(&response.result[..4], &CROSS_POOL_FENCE_SUPPORTED_VERSION.to_be_bytes());
+        assert_eq!(&response.result[..4], &8_u32.to_be_bytes());
         let (topology_member, process_epoch) = rustfs_protos::decode_remote_version_state_capability(&response.result[4..])
             .expect("capability identity should decode");
         assert_eq!(topology_member, "node-a:9000");

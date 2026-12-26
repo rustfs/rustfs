@@ -53,8 +53,16 @@ impl Served for dto::ListBuckets {
     const METRIC: S3Operation = S3Operation::ListBuckets;
 
     /// The legacy hook checks nothing: the use case decides per caller which buckets it sees.
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            if request.context().express_endpoint().is_some() {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "ListBuckets is not supported on S3 Express One Zone endpoints; use ListDirectoryBuckets"
+                ));
+            }
+            Ok(())
+        })
     }
 
     fn execute(
@@ -104,9 +112,11 @@ impl Served for dto::HeadBucket {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_head_bucket(request.into_input())
-                .await?;
+            let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return super::s3_express::execute_head_bucket(context.as_deref(), &target).await;
+            }
+            let output = DefaultBucketUsecase::with_context(context).execute_head_bucket(input).await?;
             Ok(Resp::new(output))
         })
     }
@@ -118,6 +128,9 @@ impl Served for dto::CreateBucket {
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
             let input = request.input();
+            if super::s3_express::is_directory_create_request(input) {
+                return super::s3_express::authorize_create_directory_bucket(envelope, input).await;
+            }
             let location_constraint = requested_location_constraint(input).map(str::to_owned);
             let object_lock_enabled = input.object_lock_enabled_for_bucket.is_some_and(|enabled| enabled);
             authorize_create_bucket(envelope, input.bucket.as_str(), location_constraint, object_lock_enabled).await
@@ -130,7 +143,32 @@ impl Served for dto::CreateBucket {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let express_ep = request.context().express_endpoint().cloned();
             let input = request.into_input();
+            if super::s3_express::is_directory_create_request(&input) {
+                return super::s3_express::execute_create_directory_bucket(context.as_deref(), express_ep.as_ref(), input).await;
+            }
+            if express_ep.is_some() {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "CreateBucket on an S3 Express endpoint requires a Directory BucketConfiguration"
+                ));
+            }
+            if super::ExpressUsecase::is_directory_bucket(context.as_deref(), input.bucket.as_str())
+                .await
+                .map_err(super::express_err_to_s3_error)?
+            {
+                return Err(s3_error!(
+                    BucketAlreadyExists,
+                    "Bucket name is already owned by an active S3 Express directory bucket"
+                ));
+            }
+            if rustfs_s3express::naming::has_reserved_directory_suffix(input.bucket.as_str()) {
+                return Err(s3_error!(
+                    InvalidBucketName,
+                    "General-purpose bucket names cannot end with reserved S3 Express suffixes '--x-s3' or '--xa-s3'"
+                ));
+            }
             let served_in_default_region = context.as_ref().is_some_and(|context| {
                 context
                     .region()
@@ -212,8 +250,12 @@ impl Served for dto::DeleteBucket {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             reject_unsupported_delete_bucket_query(request.context().raw_query())?;
+            let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return super::s3_express::execute_delete_bucket(context.as_deref(), &target).await;
+            }
             let output = DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket(envelope, request.into_input())
+                .execute_delete_bucket(envelope, input)
                 .await?;
             Ok(Resp::new(output))
         })

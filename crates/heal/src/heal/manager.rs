@@ -2419,6 +2419,14 @@ impl HealManager {
         self.storage.online_drive_counts_by_set().await
     }
 
+    pub(crate) async fn mrf_set_readiness(&self) -> Option<super::storage::MrfSetReadiness> {
+        self.storage.mrf_set_readiness().await
+    }
+
+    pub(super) fn mrf_delete_waiting_for_member(&self, anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> bool {
+        self.storage.mrf_delete_waiting_for_member(anchor)
+    }
+
     pub(crate) async fn submit_heal_request_with_receipt_and_alias(
         &self,
         request: HealRequest,

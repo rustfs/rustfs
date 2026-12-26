@@ -1197,6 +1197,7 @@ impl GetObjectReadPolicy {
 
 tokio::task_local! {
     static GET_OBJECT_READ_POLICY: GetObjectReadPolicy;
+    pub(crate) static DELETE_INFO_LOOKUP: ();
     static GET_OBJECT_READ_CANCELLATION: tokio_util::sync::CancellationToken;
 }
 
@@ -1247,6 +1248,7 @@ pub(crate) use core::io_primitives::rename_fault_injection;
 pub(crate) use core::io_primitives::{ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, rename_fanout_barrier};
 pub(crate) use core::read_budget;
 mod ctx;
+mod express;
 mod metadata;
 pub(crate) use metadata::KeyAbsence;
 mod ops;

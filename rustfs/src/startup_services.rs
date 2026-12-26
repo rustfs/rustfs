@@ -88,6 +88,7 @@ pub(crate) async fn init_embedded_startup_runtime_services(
         let swift_expiration_worker =
             rustfs_protocols::swift::expiration_worker::start_global_expiration_worker(ctx.clone()).await;
 
+        crate::app::express_usecase::spawn_maintenance(server_ctx.clone(), ctx.clone());
         Ok(EmbeddedStartupServiceRuntime {
             vector_maintenance: crate::app::vector_usecase::maintenance::spawn(
                 server_ctx.clone(),
@@ -160,6 +161,7 @@ pub(crate) async fn init_startup_runtime_services(
         let swift_expiration_worker =
             rustfs_protocols::swift::expiration_worker::start_global_expiration_worker(ctx.clone()).await;
 
+        crate::app::express_usecase::spawn_maintenance(server_ctx.clone(), ctx.clone());
         Ok(StartupServiceRuntime {
             vector_maintenance: crate::app::vector_usecase::maintenance::spawn(
                 server_ctx.clone(),

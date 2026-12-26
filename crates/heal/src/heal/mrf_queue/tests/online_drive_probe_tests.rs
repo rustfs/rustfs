@@ -25,13 +25,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 // answering holds that count until the remote call times out or, for a peer
 // that went away, until its connect attempt fails.
 struct StalledDriveCountStorage {
+    stall_readiness: bool,
     started: tokio::sync::Notify,
     calls: AtomicUsize,
 }
 
 #[async_trait::async_trait]
 impl HealStorageAPI for StalledDriveCountStorage {
+    async fn mrf_set_readiness(&self) -> Option<crate::heal::storage::MrfSetReadiness> {
+        if !self.stall_readiness {
+            return None;
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        std::future::pending().await
+    }
+
     async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        assert!(!self.stall_readiness, "a pending readiness probe must not start a legacy count");
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         std::future::pending().await
@@ -90,11 +101,22 @@ fn partial_write(object: &str) -> MrfIntent {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn stalled_online_drive_count_does_not_delay_durable_admission() {
+    assert_durable_admission_during_probe(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn stalled_set_readiness_does_not_delay_durable_admission() {
+    assert_durable_admission_during_probe(true).await;
+}
+
+async fn assert_durable_admission_during_probe(stall_readiness: bool) {
     let _env = rustfs_test_utils::TestECStoreEnv::builder()
         .prefix("mrf_online_drive_probe")
         .build()
         .await;
     let storage = StdArc::new(StalledDriveCountStorage {
+        stall_readiness,
         started: tokio::sync::Notify::new(),
         calls: AtomicUsize::new(0),
     });
@@ -127,7 +149,7 @@ async fn stalled_online_drive_count_does_not_delay_durable_admission() {
         .expect("first durable admission");
     tokio::time::timeout(StdDuration::from_secs(3), storage.started.notified())
         .await
-        .expect("a flush tick must count online drives while a partial write is pending");
+        .expect("a flush tick must probe drives while a partial write is pending");
 
     let (second, second_receipt) = submit("second");
     durable
@@ -138,11 +160,11 @@ async fn stalled_online_drive_count_does_not_delay_durable_admission() {
     stop.cancel();
     let joined = tokio::time::timeout(StdDuration::from_secs(3), worker).await;
     second_result
-        .expect("a stalled online drive count must not hold durable admission")
+        .expect("a stalled drive probe must not hold durable admission")
         .expect("consumer receipt")
         .expect("second durable admission");
     joined
-        .expect("shutdown must cancel the stalled count")
+        .expect("shutdown must cancel the stalled probe")
         .expect("consumer joins");
-    assert_eq!(storage.calls.load(Ordering::SeqCst), 1, "one drive count can be in flight");
+    assert_eq!(storage.calls.load(Ordering::SeqCst), 1, "only one drive probe can be in flight");
 }

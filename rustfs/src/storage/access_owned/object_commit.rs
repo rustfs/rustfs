@@ -127,6 +127,27 @@ pub(crate) struct CopySourceObject<'a> {
     pub(crate) version_id: Option<&'a str>,
 }
 
+pub(crate) fn authorize_upload_part_copy_destination_for_directory_source<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    server: &'a ServerContextSlot,
+    bucket: &'a str,
+    key: &'a str,
+    source: CopySourceObject<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    let req = req.as_dyn_mut();
+    Box::pin(async move {
+        let generation = load_bucket_generation(server, req, bucket).await;
+        req.install_requested_copy_source(RequestedCopySource::from_object(source.bucket, source.key, source.version_id));
+        let info = req.req_info_mut().ok_or_else(missing_req_info_error)?;
+        info.bucket = Some(bucket.to_owned());
+        info.object = Some(key.to_owned());
+        info.version_id = None;
+        authorize_staged_multipart_part(req).await?;
+        req.install_bucket_generation(generation?);
+        Ok(())
+    })
+}
+
 pub(crate) fn authorize_upload_part_copy<'a, R: AuthorizationRequest + ?Sized>(
     req: &'a mut R,
     server: &'a ServerContextSlot,
@@ -287,6 +308,76 @@ fn authorize_copy_object_tags_erased<'a>(
 }
 
 /// Authorizes both resources and records the generation and tag snapshots for the copy.
+pub(crate) fn authorize_copy_object_destination_for_directory_source<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    server: &'a ServerContextSlot,
+    facts: CopyObjectAuthorization<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    let req = req.as_dyn_mut();
+    Box::pin(async move {
+        let bucket_generation = load_bucket_generation(server, req, facts.bucket).await;
+        let source = facts.source.ok_or_else(|| s3_error!(NotImplemented))?;
+        req.install_requested_copy_source(RequestedCopySource::from_object(source.bucket, source.key, source.version_id));
+        let destination_version = crate::storage::options::destination_version_id(facts.query_version, req.headers());
+        let info = req_info_mut(req)?;
+        info.bucket = Some(facts.bucket.to_owned());
+        info.object = Some(facts.key.to_owned());
+        info.version_id = destination_version;
+        let (retain_until, legal_hold, retention) = super::object_write::resolve_hoisted_object_lock_authorization(
+            req,
+            false,
+            facts.retain_until,
+            facts.legal_hold,
+            facts.retention,
+        )?;
+        set_requested_object_lock_retain_until(req, retain_until);
+        let hoisted_tagging = match facts.tagging {
+            Some(tagging) => Some(tagging.to_owned()),
+            None => req
+                .headers()
+                .get("x-amz-tagging")
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map(str::to_owned)
+                        .map_err(|_| s3_error!(InvalidTag, "The Tagging header contains invalid UTF-8"))
+                })
+                .transpose()?,
+        };
+        let hoisted_tagging_directive = match facts.tagging_directive {
+            Some(directive) => Some(directive.to_owned()),
+            None => req
+                .headers()
+                .get("x-amz-tagging-directive")
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map(str::to_owned)
+                        .map_err(|_| s3_error!(InvalidArgument, "The TaggingDirective header is invalid"))
+                })
+                .transpose()?,
+        };
+        let replacement = crate::storage::s3_api::tagging::resolve_copy_object_tags(
+            hoisted_tagging.as_deref(),
+            hoisted_tagging_directive.as_deref(),
+        )?;
+        // Directory buckets do not support object tags, so only explicit REPLACE tags are written.
+        req.install_requested_object_tags(RequestedObjectTags::default());
+        authorize_copy_object_tags_erased(req, source, false, "", replacement.as_deref().unwrap_or("")).await?;
+        if !replication_request_authorized(req) {
+            authorize_replication_only_put_headers(req).await?;
+        }
+        if legal_hold {
+            authorize_request(req, Action::S3Action(S3Action::PutObjectLegalHoldAction)).await?;
+        }
+        if retention {
+            authorize_request(req, Action::S3Action(S3Action::PutObjectRetentionAction)).await?;
+        }
+        req.install_bucket_generation(bucket_generation?);
+        check_copy_source_owner(req.headers())
+    })
+}
+
 pub(crate) fn authorize_copy_object<'a, R: AuthorizationRequest + ?Sized>(
     req: &'a mut R,
     server: &'a ServerContextSlot,

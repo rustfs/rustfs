@@ -28,6 +28,7 @@ pub enum BucketKind {
     General,
     Table,
     Vector,
+    Directory,
 }
 
 /// Restricted configuration changes for a resolved Vector bucket.

@@ -824,6 +824,7 @@ pub mod store_list {
 
 pub mod storage {
     pub use crate::core::pools::{HealLifecycleExpiryContext, POOL_META_NAME};
+    pub use crate::disk::local::express::permit::DirectoryPublication;
     pub use crate::store::HealWalkVersion;
     pub use crate::store::delete_recovery_inventory::{
         DeleteResidueInventoryPage, DeleteResidueSource, DeleteResidueSourceStatus,

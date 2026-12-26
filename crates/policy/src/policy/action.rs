@@ -173,6 +173,7 @@ impl<'de> Deserialize<'de> for ActionSet {
 pub enum Action {
     All,
     S3Action(S3Action),
+    S3ExpressAction(S3ExpressAction),
     S3VectorsAction(S3VectorsAction),
     AdminAction(AdminAction),
     StsAction(StsAction),
@@ -225,6 +226,7 @@ fn same_action_family(left: &Action, right: &Action) -> bool {
     matches!(
         (left, right),
         (Action::S3Action(_), Action::S3Action(_))
+            | (Action::S3ExpressAction(_), Action::S3ExpressAction(_))
             | (Action::S3VectorsAction(_), Action::S3VectorsAction(_))
             | (Action::AdminAction(_), Action::AdminAction(_))
             | (Action::StsAction(_), Action::StsAction(_))
@@ -237,6 +239,7 @@ impl From<&Action> for &str {
         match value {
             Action::All => "*",
             Action::S3Action(s) => s.into(),
+            Action::S3ExpressAction(s) => s.into(),
             Action::S3VectorsAction(s) => s.into(),
             Action::AdminAction(s) => s.into(),
             Action::StsAction(s) => s.into(),
@@ -248,6 +251,7 @@ impl From<&Action> for &str {
 
 impl Action {
     const S3_PREFIX: &'static str = "s3:";
+    const S3_EXPRESS_PREFIX: &'static str = "s3express:";
     const S3_VECTORS_PREFIX: &'static str = "s3vectors:";
     const ADMIN_PREFIX: &'static str = "admin:";
     const STS_PREFIX: &'static str = "sts:";
@@ -263,6 +267,10 @@ impl TryFrom<&str> for Action {
         if value.starts_with(Self::S3_PREFIX) || value.starts_with("S3:") {
             Ok(Self::S3Action(
                 S3Action::try_from(value).map_err(|_| IamError::InvalidAction(value.into()))?,
+            ))
+        } else if value.starts_with(Self::S3_EXPRESS_PREFIX) {
+            Ok(Self::S3ExpressAction(
+                S3ExpressAction::try_from(value).map_err(|_| IamError::InvalidAction(value.into()))?,
             ))
         } else if value.starts_with(Self::S3_VECTORS_PREFIX) {
             Ok(Self::S3VectorsAction(
@@ -292,6 +300,82 @@ impl std::str::FromStr for Action {
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         Self::try_from(value)
     }
+}
+
+/// AWS S3 Express One Zone (`s3express:*`) authorization actions.
+#[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, IntoStaticStr, Debug, Copy, EnumString)]
+#[serde(try_from = "&str", into = "&str")]
+pub enum S3ExpressAction {
+    #[strum(serialize = "s3express:*")]
+    AllActions,
+    #[strum(serialize = "s3express:CreateBucket")]
+    CreateBucketAction,
+    #[strum(serialize = "s3express:DeleteBucket")]
+    DeleteBucketAction,
+    #[strum(serialize = "s3express:ListAllMyDirectoryBuckets")]
+    ListAllMyDirectoryBucketsAction,
+    #[strum(serialize = "s3express:CreateSession")]
+    CreateSessionAction,
+    #[strum(serialize = "s3express:GetBucketPolicy")]
+    GetBucketPolicyAction,
+    #[strum(serialize = "s3express:PutBucketPolicy")]
+    PutBucketPolicyAction,
+    #[strum(serialize = "s3express:DeleteBucketPolicy")]
+    DeleteBucketPolicyAction,
+    #[strum(serialize = "s3express:GetEncryptionConfiguration")]
+    GetEncryptionConfigurationAction,
+    #[strum(serialize = "s3express:PutEncryptionConfiguration")]
+    PutEncryptionConfigurationAction,
+    #[strum(serialize = "s3express:GetLifecycleConfiguration")]
+    GetLifecycleConfigurationAction,
+    #[strum(serialize = "s3express:PutLifecycleConfiguration")]
+    PutLifecycleConfigurationAction,
+    #[strum(
+        to_string = "s3express:GetBucketInventoryConfiguration",
+        serialize = "s3express:GetInventoryConfiguration"
+    )]
+    GetBucketInventoryConfigurationAction,
+    #[strum(
+        to_string = "s3express:PutBucketInventoryConfiguration",
+        serialize = "s3express:PutInventoryConfiguration"
+    )]
+    PutBucketInventoryConfigurationAction,
+    #[strum(
+        to_string = "s3express:GetBucketMetricsConfiguration",
+        serialize = "s3express:GetMetricsConfiguration"
+    )]
+    GetBucketMetricsConfigurationAction,
+    #[strum(
+        to_string = "s3express:PutBucketMetricsConfiguration",
+        serialize = "s3express:PutMetricsConfiguration"
+    )]
+    PutBucketMetricsConfigurationAction,
+    #[strum(serialize = "s3express:CreateAccessPoint")]
+    CreateAccessPointAction,
+    #[strum(serialize = "s3express:GetAccessPoint")]
+    GetAccessPointAction,
+    #[strum(serialize = "s3express:DeleteAccessPoint")]
+    DeleteAccessPointAction,
+    #[strum(serialize = "s3express:ListAccessPointsForDirectoryBuckets")]
+    ListAccessPointsForDirectoryBucketsAction,
+    #[strum(serialize = "s3express:GetAccessPointPolicy")]
+    GetAccessPointPolicyAction,
+    #[strum(serialize = "s3express:PutAccessPointPolicy")]
+    PutAccessPointPolicyAction,
+    #[strum(serialize = "s3express:DeleteAccessPointPolicy")]
+    DeleteAccessPointPolicyAction,
+    #[strum(serialize = "s3express:GetAccessPointScope")]
+    GetAccessPointScopeAction,
+    #[strum(serialize = "s3express:PutAccessPointScope")]
+    PutAccessPointScopeAction,
+    #[strum(serialize = "s3express:DeleteAccessPointScope")]
+    DeleteAccessPointScopeAction,
+    #[strum(serialize = "s3express:TagResource")]
+    TagResourceAction,
+    #[strum(serialize = "s3express:UntagResource")]
+    UntagResourceAction,
+    #[strum(serialize = "s3express:ListTagsForResource")]
+    ListTagsForResourceAction,
 }
 
 /// S3 Vectors actions from the fixed 2025-07-15 service model.
@@ -986,6 +1070,19 @@ pub enum KmsAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn express_inventory_and_metrics_accept_aws_action_names_and_preserve_existing_policies() {
+        for op in ["Get", "Put"] {
+            for feature in ["Inventory", "Metrics"] {
+                let aws = format!("s3express:{op}{feature}Configuration");
+                let original = format!("s3express:{op}Bucket{feature}Configuration");
+                let parsed = Action::try_from(aws.as_str()).expect("AWS action");
+                assert_eq!(parsed, Action::try_from(original.as_str()).expect("original action"));
+                assert_eq!(serde_json::to_value(parsed).expect("serialize action"), original);
+            }
+        }
+    }
 
     #[test]
     fn bucket_cors_actions_accept_mixed_case_and_serialize_for_older_readers() {

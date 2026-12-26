@@ -51,6 +51,7 @@
 mod admin;
 pub(in crate::server) mod compatibility;
 mod control_plane;
+mod express_listing;
 pub(in crate::server) mod indeterminate_audit;
 mod reserved_console;
 
@@ -191,6 +192,7 @@ impl GatewayStack {
         // servers, not only when optional protocol gateways (FTP/FTPS/WebDAV/SFTP) are enabled.
         rustfs_io_metrics::init_s3_metrics();
         rustfs_io_metrics::init_list_objects_metrics();
+        crate::app::express_usecase::install_express_sync_hook(Arc::clone(&assembly.server_ctx));
         compatibility::init_metrics();
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
@@ -344,7 +346,7 @@ impl GatewayStack {
                     PlaintextCustomerKeyAck::i_understand_customer_keys_will_be_sent_in_the_clear(),
                 )
             })
-            .host_resolver(hosts)
+            .host_resolver(express_listing::ListingHosts(hosts))
             // The fallback only: `attach_host_facts` hands RustFS's own identifier over.
             .trace_source(MintedTraces::with_uuid_request_ids());
         let builder = if assembly.keystone_auth.is_some() {
@@ -414,6 +416,8 @@ impl GatewayStack {
         // `Connection` is an HTTP/1 header; HTTP/2 and HTTP/3 forbid it and end only the stream.
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
+        let list_directory = !self.control_plane && express_listing::is_directory_listing(&request);
+        let read_only = is_head || request.method() == http::Method::GET;
         let service = match self.object_lambda_fallback.as_ref() {
             Some(fallback) if crate::admin::router::object_lambda_target(request.method(), request.uri()).is_some() => {
                 fallback.clone()
@@ -438,11 +442,17 @@ impl GatewayStack {
             // left unread in a detached task of its own, which takes the body away from
             // `EarlyResponseBodyService`, the drain the HTTP/1-2 shutdown accounting owns. The
             // adapter's connection verdict is kept.
-            let mut response = if signed_empty_payload {
-                service.call(request.map(control_plane::SignedEmptyBody::new)).await
-            } else {
-                service.call(request).await
+            // Enter both task-local scopes before constructing the service future.
+            // Synchronous dispatch and subsequent polls must see the same request.
+            let dispatch = async move {
+                if signed_empty_payload {
+                    service.call(request.map(control_plane::SignedEmptyBody::new)).await
+                } else {
+                    service.call(request).await
+                }
             };
+            let call = express_listing::DIRECTORY_LISTING.scope(list_directory, dispatch);
+            let mut response = crate::app::express_usecase::with_request_read_scope(read_only, call).await;
             if track_plaintext_post_ssec && is_plaintext_ssec_refusal_response(&response) {
                 report_plaintext_ssec();
             }

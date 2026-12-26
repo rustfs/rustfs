@@ -39,6 +39,8 @@ mod mrf_startup_replay_recovery;
 mod multipart_list_parts_quorum;
 #[cfg(feature = "core")]
 mod multipool_and_admin_inputs;
+#[cfg(feature = "core")]
+mod s3_express;
 #[cfg(feature = "s3-select")]
 mod s3_select;
 #[cfg(feature = "core")]
@@ -75,6 +77,10 @@ pub use multipool_and_admin_inputs::{fuzz_admin_inputs, fuzz_multipool_read_quor
 pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
 #[cfg(feature = "core")]
 pub use rustfs_scanner::fuzz_exports::fuzz_usage_cache_pages;
+#[cfg(feature = "core")]
+pub use s3_express::{
+    fuzz_express_append_meta, fuzz_express_binding, fuzz_express_listing, fuzz_express_rename_journal, fuzz_express_session,
+};
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
 #[cfg(feature = "core")]

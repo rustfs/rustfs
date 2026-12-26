@@ -8,6 +8,8 @@ collection:
 
 ## Operations
 
+- [S3 Express directory buckets](operations/s3-express-one-zone.md) — key configuration, upgrades, recovery and placement limits.
+
 - [Candidate release pipeline](operations/release-pipeline.md): frozen inputs, staged acceptance, immutable publication and recovery.
 
 - [Sampled local batch CPU diagnostics](operations/local-batch-cpu-diagnostics.md) — default-off request-correlated allocation and worker wall/CPU diagnosis.

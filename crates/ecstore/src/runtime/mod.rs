@@ -14,6 +14,7 @@
 
 // #730: runtime source migration keeps fallback handles until all owners inject state.
 
+pub(crate) mod directory_recovery;
 pub(crate) mod global;
 pub(crate) mod instance;
 pub(crate) mod sources;

@@ -778,6 +778,100 @@ fn decommission_meta_buckets() -> [DecomBucketInfo; DECOMMISSION_META_PREFIXES.l
     })
 }
 
+// These namespaces are not in DECOMMISSION_META_PREFIXES. Generic movement
+// has no way to change a directory segment's durable pool UUID or AZ binding.
+// Probe the source itself, even after restart with Express disabled. A global
+// object lookup can see another pool and cannot establish source absence.
+async fn ensure_directory_pool_drained(pool: &Sets) -> Result<()> {
+    let quorum = pool.set_drive_count.saturating_sub(pool.default_parity_count).max(1);
+    for set in &pool.disk_set {
+        let disks = set.disk_inventory().await;
+        let results = join_all(disks.into_iter().map(|disk| async move {
+            let Some(disk) = disk else {
+                return Ok(false);
+            };
+            for prefix in ["s3express", "__rustfs_dir_internal__"] {
+                match disk.list_dir("", RUSTFS_META_BUCKET, prefix, 1).await {
+                    Ok(entries) if !entries.is_empty() => {
+                        return Err(Error::other_with_context(
+                            "Cannot decommission a pool with S3 Express state or data. AZ-preserving migration is required",
+                            format!("pool {}, set {}, prefix {prefix}", pool.pool_idx, set.set_index),
+                        ));
+                    }
+                    Ok(_) | Err(DiskError::FileNotFound) => {}
+                    Err(_) => return Ok(false),
+                }
+            }
+            Ok(true)
+        }))
+        .await;
+        let mut absent = 0;
+        for result in results {
+            absent += usize::from(result?);
+        }
+        if absent < quorum {
+            return Err(Error::other_with_context(
+                "Cannot confirm absence of S3 Express state without read quorum",
+                format!(
+                    "pool {}, set {}, confirmed absent on {absent} drives, need {quorum}",
+                    pool.pool_idx, set.set_index
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// A newly created directory bucket can bind an empty pool while state.json
+// lives on another pool. Deserialize just the binding fields and skip the
+// object index. An older snapshot without an identity cannot prove absence.
+#[derive(Deserialize)]
+struct DirectoryRetirementSnapshot {
+    #[serde(default)]
+    pool_identities: HashMap<uuid::Uuid, DirectoryRetirementPool>,
+    buckets: HashMap<String, DirectoryRetirementBucket>,
+}
+
+#[derive(Deserialize)]
+struct DirectoryRetirementPool {
+    member_digest: String,
+}
+
+#[derive(Deserialize)]
+struct DirectoryRetirementBucket {
+    primary_pool_uuid: uuid::Uuid,
+    allowed_pool_uuids: Vec<uuid::Uuid>,
+}
+
+async fn ensure_directory_decommission_safe(store: &ECStore, idx: usize) -> Result<()> {
+    let source = &store.pools[idx];
+    ensure_directory_pool_drained(source).await?;
+    let digest = source.directory_member_digest(store.id);
+    for (other_idx, pool) in store.pools.iter().enumerate() {
+        if idx == other_idx {
+            continue;
+        }
+        let bytes = match read_config_no_lock_preserve_empty_with_metadata_no_repair(pool.clone(), "s3express/state.json").await {
+            Ok((bytes, _)) => bytes,
+            Err(Error::ConfigNotFound) => continue,
+            Err(_) => return Err(Error::other("Cannot verify S3 Express pool bindings during decommission")),
+        };
+        let state: DirectoryRetirementSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::other("Cannot decode S3 Express pool bindings during decommission"))?;
+        for bucket in state.buckets.values() {
+            for id in std::iter::once(&bucket.primary_pool_uuid).chain(&bucket.allowed_pool_uuids) {
+                if state.pool_identities.get(id).is_none_or(|pool| pool.member_digest == digest) {
+                    return Err(Error::other_with_context(
+                        "Cannot decommission a pool while S3 Express directory bindings are active or unresolved",
+                        format!("pool {idx}, binding {id} in pool {other_idx}"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn reconcile_decommission_meta_buckets(meta: &mut PoolMeta, idx: usize) -> bool {
     let before = meta.pending_buckets(idx).len();
     meta.queue_buckets(idx, decommission_meta_buckets().into());
@@ -22367,6 +22461,8 @@ impl ECStore {
         let _start_guard = self.start_gate.lock().await;
         let movement_gate = self.ctx.data_movement_operation_gate();
         let _movement_guard = movement_gate.write().await;
+        // Includes direct completion and resumed jobs which predate the start check.
+        ensure_directory_decommission_safe(self, idx).await?;
 
         // Lock order: movement gate, rebalance_meta, decommission_cancelers,
         // then pool_meta. Holding both state locks makes owner validation and
@@ -22587,6 +22683,9 @@ impl ECStore {
                 ensure_decommission_capacity_writer_supported(&pool_meta)?;
             }
 
+            for &idx in &indices {
+                ensure_directory_decommission_safe(self, idx).await?;
+            }
             #[cfg(test)]
             observe_pool_activation_preflight_side_effect_attempt(PoolActivationStartKind::Decommission);
             let decom_buckets = self.get_buckets_to_decommission().await?;
@@ -22643,6 +22742,11 @@ impl ECStore {
             let _movement_guard = budget
                 .acquire(DECOMMISSION_ACTIVATION_MOVEMENT_GATE, movement_gate.write())
                 .await?;
+            for &idx in &indices {
+                budget
+                    .acquire(DECOMMISSION_ACTIVATION_MOVEMENT_GATE, ensure_directory_decommission_safe(self, idx))
+                    .await??;
+            }
 
             let index_cancelers = if let Some((rx, local_indices)) = reservation {
                 // Lock order matches terminal transitions: movement gate, then
@@ -24720,6 +24824,106 @@ mod tests {
             }
         );
         assert_eq!(pool_diagnostic_status(&online, 0, 0, 2, 1).availability, PoolAvailability::Unknown);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn directory_data_and_state_block_decommission_on_their_own_pool() {
+        use crate::object_api::PutObjReader;
+
+        let (_dirs, store, _other) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
+        for (idx, key) in [
+            (0, "s3express/state.json"),
+            (1, "__rustfs_dir_internal__/bucket/object/seg-00000/attempt"),
+        ] {
+            let pool = &store.pools[idx];
+            ensure_directory_pool_drained(pool).await.expect("clean source");
+            let mut data = PutObjReader::from_vec(b"immutable".to_vec());
+            if idx == 0 {
+                pool.put_object(RUSTFS_META_BUCKET, key, &mut data, &ObjectOptions::default())
+                    .await
+                    .expect("seed directory metadata on this source only");
+            } else {
+                use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+                let lock = pool
+                    .new_ns_lock(RUSTFS_META_BUCKET, "s3express/readers/test")
+                    .await
+                    .expect("reservation lock");
+                let mut reservation = lock
+                    .get_read_lock(std::time::Duration::from_secs(5))
+                    .await
+                    .expect("reader reservation");
+                store
+                    .put_directory_segment(idx, key, &mut data, &reservation)
+                    .await
+                    .expect("pinned directory write");
+                reservation.release();
+                let mut delayed = PutObjReader::from_vec(b"delayed".to_vec());
+                assert!(
+                    store
+                        .put_directory_segment(idx, key, &mut delayed, &reservation)
+                        .await
+                        .is_err()
+                );
+                let absent = store.pools[0]
+                    .get_object_reader(RUSTFS_META_BUCKET, key, None, HeaderMap::new(), &ObjectOptions::default())
+                    .await;
+                assert!(matches!(absent, Err(ref error) if is_err_object_not_found(error)));
+            }
+            let blocked = ensure_directory_pool_drained(pool).await.expect_err("unsafe source");
+            assert!(blocked.to_string().contains("S3 Express"));
+            let blocked = Box::pin(store.start_decommission(vec![idx]))
+                .await
+                .expect_err("must fail before activation");
+            assert!(blocked.to_string().contains("S3 Express"), "{blocked}");
+            assert!(!store.pool_meta.read().await.is_suspended(idx));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn directory_empty_pool_bindings_are_checked_even_when_snapshot_is_on_another_pool() {
+        use crate::object_api::PutObjReader;
+
+        let (_dirs, store, _other) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
+        store.ensure_directory_write_capability().expect("local-only fixture");
+        ensure_directory_decommission_safe(&store, 1).await.expect("no Express state");
+        let id = uuid::Uuid::new_v4();
+        for bound in [None, Some(1usize), Some(0)] {
+            let mut state = serde_json::json!({
+                "buckets": {"empty": {"primary_pool_uuid": id, "allowed_pool_uuids": [id]}}
+            });
+            if let Some(idx) = bound {
+                let digest = store.pools[idx].directory_member_digest(store.id);
+                state["pool_identities"] = serde_json::json!({(id.to_string()): {"member_digest": digest}});
+            }
+            store.pools[0]
+                .put_object(
+                    RUSTFS_META_BUCKET,
+                    "s3express/state.json",
+                    &mut PutObjReader::from_vec(serde_json::to_vec(&state).expect("snapshot")),
+                    &ObjectOptions::default(),
+                )
+                .await
+                .expect("snapshot on pool zero");
+            let result = ensure_directory_decommission_safe(&store, 1).await;
+            assert_eq!(result.is_ok(), bound == Some(0), "bound={bound:?}, result={result:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn directory_placement_and_decommission_do_not_assume_missing_capacity() {
+        let (_dirs, store, _other) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
+        let select = |allowed: &'static [usize]| store.select_directory_write_pool("directory", "key", 1, allowed);
+        assert_eq!(select(&[]).await, None);
+        assert_eq!(select(&[1]).await, Some(1));
+        for set in &store.pools[1].disk_set {
+            set.disks.write().await.fill(None);
+        }
+        assert_eq!(select(&[1]).await, None, "no cross-AZ fallback");
+        assert_eq!(select(&[0, 1]).await, Some(0), "the online same-zone peer is usable");
+        assert!(ensure_directory_pool_drained(&store.pools[1]).await.is_err());
     }
 
     #[tokio::test]

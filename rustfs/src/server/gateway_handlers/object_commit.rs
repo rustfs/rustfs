@@ -25,7 +25,8 @@ use crate::app::{RequestEnvelope, dto_values, multipart_usecase::DefaultMultipar
 use crate::runtime_sources::AppContext;
 use crate::storage_api::server::http::access::access_owned::object_commit::{
     CopyObjectAuthorization, CopySourceObject, authorize_complete_multipart_upload, authorize_copy_object,
-    authorize_upload_part_copy, check_copy_source_owner,
+    authorize_copy_object_destination_for_directory_source, authorize_upload_part_copy,
+    authorize_upload_part_copy_destination_for_directory_source, check_copy_source_owner,
 };
 use futures::future::BoxFuture;
 use rustfs_gateway::{CopySourceForm, Req, Resp, dto};
@@ -61,8 +62,12 @@ impl Served for dto::CompleteMultipartUpload {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return Box::pin(super::s3_express::execute_complete_multipart_upload(context.as_deref(), &target, input)).await;
+            }
             let output = DefaultMultipartUsecase::with_context(context)
-                .execute_complete_multipart_upload(envelope, request.into_input())
+                .execute_complete_multipart_upload(envelope, input)
                 .await?;
             Ok(Resp::new(output))
         })
@@ -80,6 +85,53 @@ impl Served for dto::CopyObject {
                 .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
             let input = request.input();
             let source = copy_source(request)?;
+            let app_ctx = server.app_context();
+            let version_id = request_version_id(envelope);
+            if let Some(CopySourceValue::Bucket {
+                bucket: src_b,
+                key: src_k,
+                version_id: src_ver,
+            }) = &source
+                && let Some(src_target) = super::resolve_directory_target(app_ctx.as_deref(), src_b).await?
+            {
+                if crate::auth::extract_s3_express_session_token(envelope.uri(), envelope.headers())
+                    .map_err(|msg| s3_error!(InvalidArgument, "{msg}"))?
+                    .is_some()
+                {
+                    return Err(s3_error!(
+                        AccessDenied,
+                        "S3 Express session tokens cannot authorize writes to a general-purpose bucket"
+                    ));
+                }
+                Box::pin(super::s3_express::authorize_directory_operation(
+                    app_ctx.as_deref(),
+                    envelope,
+                    &src_target,
+                    "GetObject",
+                    Some(src_k),
+                    None,
+                ))
+                .await?;
+                let facts = CopyObjectAuthorization {
+                    bucket: input.bucket.as_str(),
+                    key: input.key.as_str(),
+                    source: Some(CopySourceObject {
+                        bucket: src_b,
+                        key: src_k,
+                        version_id: src_ver.as_deref(),
+                    }),
+                    query_version: version_id.as_deref(),
+                    tagging: input.tagging.as_deref(),
+                    tagging_directive: input.tagging_directive.as_ref().map(|value| value.as_str()),
+                    retain_until: retain_until_with_offset(
+                        input.object_lock_retain_until_date.as_ref(),
+                        request.context().object_lock_retain_until_offset_seconds(),
+                    )?,
+                    legal_hold: input.object_lock_legal_hold_status.is_some(),
+                    retention: input.object_lock_mode.is_some() || input.object_lock_retain_until_date.is_some(),
+                };
+                return Box::pin(authorize_copy_object_destination_for_directory_source(envelope, &server, facts)).await;
+            }
             let source = match &source {
                 Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
                     bucket,
@@ -88,7 +140,6 @@ impl Served for dto::CopyObject {
                 }),
                 _ => None,
             };
-            let version_id = request_version_id(envelope);
             let facts = CopyObjectAuthorization {
                 bucket: input.bucket.as_str(),
                 key: input.key.as_str(),
@@ -115,6 +166,44 @@ impl Served for dto::CopyObject {
         Box::pin(async move {
             let source = copy_source(&request)?;
             refuse_engine_copy_source(source.as_ref(), Self::NAME)?;
+            if let Some(CopySourceValue::Bucket {
+                bucket: src_b,
+                key: src_k,
+                version_id: src_ver,
+            }) = &source
+            {
+                if let Some(dest_target) =
+                    super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
+                {
+                    return Box::pin(super::s3_express::execute_copy_object(
+                        context.as_deref(),
+                        envelope,
+                        &dest_target,
+                        CopySourceObject {
+                            bucket: src_b,
+                            key: src_k,
+                            version_id: src_ver.as_deref(),
+                        },
+                        request.into_input(),
+                    ))
+                    .await;
+                }
+                if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
+                    if src_ver.as_deref().is_some_and(|version| version != "null") {
+                        return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
+                    }
+                    let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
+                    return Box::pin(super::s3_express::execute_copy_from_directory_to_general(
+                        context,
+                        envelope,
+                        &src_target,
+                        src_k,
+                        request.into_input(),
+                        retain_until_offset,
+                    ))
+                    .await;
+                }
+            }
             let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
             let input = copy_input(request.into_input(), source, request_version_id(&envelope), retain_until_offset)?;
             let output = DefaultObjectUsecase::with_context(context)
@@ -134,7 +223,48 @@ impl Served for dto::UploadPartCopy {
                 .server_context()
                 .cloned()
                 .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
+            let input = request.input();
             let source = copy_source(request)?;
+            let app_ctx = server.app_context();
+            if let Some(CopySourceValue::Bucket {
+                bucket: src_b,
+                key: src_k,
+                version_id: src_ver,
+            }) = &source
+                && let Some(src_target) = super::resolve_directory_target(app_ctx.as_deref(), src_b).await?
+            {
+                if crate::auth::extract_s3_express_session_token(envelope.uri(), envelope.headers())
+                    .map_err(|msg| s3_error!(InvalidArgument, "{msg}"))?
+                    .is_some()
+                {
+                    return Err(s3_error!(
+                        AccessDenied,
+                        "S3 Express session tokens cannot authorize writes to a general-purpose bucket"
+                    ));
+                }
+                Box::pin(super::s3_express::authorize_directory_operation(
+                    app_ctx.as_deref(),
+                    envelope,
+                    &src_target,
+                    "GetObject",
+                    Some(src_k),
+                    None,
+                ))
+                .await?;
+                Box::pin(authorize_upload_part_copy_destination_for_directory_source(
+                    envelope,
+                    &server,
+                    input.bucket.as_str(),
+                    input.key.as_str(),
+                    CopySourceObject {
+                        bucket: src_b,
+                        key: src_k,
+                        version_id: src_ver.as_deref(),
+                    },
+                ))
+                .await?;
+                return check_copy_source_owner(envelope.headers());
+            }
             let source = match &source {
                 Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
                     bucket,
@@ -143,7 +273,6 @@ impl Served for dto::UploadPartCopy {
                 }),
                 _ => None,
             };
-            let input = request.input();
             authorize_upload_part_copy(envelope, &server, input.bucket.as_str(), input.key.as_str(), source).await?;
             check_copy_source_owner(envelope.headers())
         })
@@ -157,6 +286,42 @@ impl Served for dto::UploadPartCopy {
         Box::pin(async move {
             let source = copy_source(&request)?.ok_or_else(|| s3_error!(NotImplemented))?;
             refuse_engine_copy_source(Some(&source), Self::NAME)?;
+            if let CopySourceValue::Bucket {
+                bucket: ref src_b,
+                key: ref src_k,
+                version_id: ref src_ver,
+            } = source
+            {
+                if let Some(dest_target) =
+                    super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await?
+                {
+                    return Box::pin(super::s3_express::execute_upload_part_copy(
+                        context.as_deref(),
+                        envelope,
+                        &dest_target,
+                        CopySourceObject {
+                            bucket: src_b,
+                            key: src_k,
+                            version_id: src_ver.as_deref(),
+                        },
+                        request.into_input(),
+                    ))
+                    .await;
+                }
+                if let Some(src_target) = super::resolve_directory_target(context.as_deref(), src_b).await? {
+                    if src_ver.as_deref().is_some_and(|version| version != "null") {
+                        return Err(s3_error!(InvalidArgument, "Only versionId=null is supported for a directory source"));
+                    }
+                    return Box::pin(super::s3_express::execute_upload_part_copy_from_directory_to_general(
+                        context,
+                        envelope,
+                        &src_target,
+                        src_k,
+                        request.into_input(),
+                    ))
+                    .await;
+                }
+            }
             let input = request.into_input();
             let input = UploadPartCopyWriteInput {
                 target: UploadPartTarget::Gateway {
