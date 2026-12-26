@@ -177,24 +177,45 @@ async fn save_inner(
     let state = state.clone();
     with_config_object_write_lock(store.clone(), POOL_MAINTENANCE_CONFIG_FILE.into(), move |guard| async move {
         let current = read_window_data(store.clone(), true).await.map_err(|_| unavailable())?;
-        let (epoch, revision, mut history) = if let Some((bytes, generation)) = current {
+        let (epoch, revision, mut history, was_active) = if let Some((bytes, generation)) = current {
             // A native abort can release an old window that lacks modern
             // projection fields. A v5 change requires a complete snapshot.
-            let epoch = if condition.is_some() {
-                decode_maintenance_snapshot(&bytes).map_err(|_| unavailable())?.epoch
+            let previous = if condition.is_some() {
+                decode_maintenance_snapshot(&bytes).map_err(|_| unavailable())?
             } else {
                 PoolMaintenanceState::from(
                     serde_json::from_slice::<PersistedMaintenanceRecord>(&bytes).map_err(|_| unavailable())?,
                 )
-                .epoch
             };
-            let history = History::read(&bytes, generation, epoch, OffsetDateTime::now_utc().unix_timestamp())?;
-            (epoch, Some(generation), history)
+            let history = History::read(&bytes, generation, previous.epoch, OffsetDateTime::now_utc().unix_timestamp())?;
+            (previous.epoch, Some(generation), history, previous.active)
         } else {
-            (0, None, History::default())
+            (0, None, History::default(), false)
         };
         if expected_epoch.is_some_and(|expected| expected != epoch) || state.epoch <= epoch {
             return Err(stale());
+        }
+        if state.active && !was_active {
+            // A remote start can commit after enter_window's initial check.
+            // Under the window writer, read rebalance.bin without refreshing
+            // runtime state or acquiring start_gate in the reverse order.
+            use crate::admin::storage_api::rebalance::{RebalStatus, RebalanceMeta};
+            let current = RebalanceMeta::read_admin_snapshot(&store).await.map_err(|_| unavailable())?;
+            if let Some(run) = current
+                && (run.stop_requested
+                    || run
+                        .pool_stats
+                        .iter()
+                        .any(|pool| pool.info.stopping || pool.info.status == RebalStatus::Started)
+                    || run
+                        .stop_propagation_snapshot()
+                        .map_err(|_| unavailable())?
+                        .is_some_and(|p| p.has_failures() || p.terminal_reload_attempt_at.is_none()))
+            {
+                return Err(PoolReloadError::Conflict(
+                    "rebalance is active or awaiting terminal acknowledgement".into(),
+                ));
+            }
         }
         if let Some(check) = &condition {
             if check.revision != revision || !Arc::ptr_eq(&store, &check.store) || check.topology != store.topology_generation() {
@@ -235,6 +256,69 @@ async fn save_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn pool_window_rechecks_the_persisted_rebalance_even_when_the_local_runtime_is_cold() {
+        use crate::admin::storage_api::rebalance::{RebalStatus, RebalanceInfo, RebalanceMeta, RebalanceStats};
+        crate::app::gating_test_env::run_large_stack_test("pool-window-rebalance-cold", || async {
+            let run = RebalanceMeta {
+                id: Uuid::new_v4().to_string(),
+                pool_stats: vec![RebalanceStats {
+                    participating: true,
+                    info: RebalanceInfo {
+                        status: RebalStatus::Started,
+                        start_time: Some(OffsetDateTime::now_utc()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let (_dirs, store) =
+                crate::admin::storage_api::ecstore_rebalance::test_util::test_store_with_persisted_rebalance_meta(run).await;
+            *store.rebalance_meta.write().await = None;
+            let state = PoolMaintenanceState {
+                epoch: 1,
+                active: true,
+                mode: Some(TopologyReloadMode::Expand),
+                config_locked: true,
+                ..Default::default()
+            };
+            assert!(matches!(save(&store, &state, Some(0), None).await, Err(PoolReloadError::Conflict(_))));
+            assert!(read_maintenance_snapshot(store).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rebalance_rechecks_the_durable_window_under_a_shared_lease() {
+        crate::app::gating_test_env::run_large_stack_test("pool-window-rebalance-admission", || async {
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            let guard = lock_maintenance_for_rebalance(store.clone()).await.unwrap();
+            assert!(!guard.is_lock_lost());
+            drop(guard);
+            let state = PoolMaintenanceState {
+                epoch: 1,
+                active: true,
+                mode: Some(TopologyReloadMode::Expand),
+                config_locked: true,
+                ..Default::default()
+            };
+            save(&store, &state, Some(0), None).await.unwrap();
+            assert!(matches!(
+                lock_maintenance_for_rebalance(store.clone()).await,
+                Err(StorageError::PreconditionFailed)
+            ));
+            let closed = PoolMaintenanceState {
+                epoch: 2,
+                ..Default::default()
+            };
+            save(&store, &closed, Some(1), None).await.unwrap();
+            let guard = lock_maintenance_for_rebalance(store).await.unwrap();
+            assert!(!guard.is_lock_lost());
+        });
+    }
 
     fn request() -> WindowRequest {
         WindowRequest {

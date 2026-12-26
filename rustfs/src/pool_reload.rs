@@ -2285,6 +2285,32 @@ fn active_volumes_from_runtime(runtime: &PoolReloadRuntime, endpoints: &Endpoint
     endpoints.as_ref().iter().map(|pool| pool.cmd_line.clone()).collect()
 }
 
+/// Rebalance obtains this lease after its movement and start gates, before
+/// acquiring pool or rebalance metadata locks. Never spawn a detached waiter
+/// holding this lease after its enclosing start gates have been dropped.
+pub(crate) fn lock_maintenance_for_rebalance(
+    store: Arc<ECStore>,
+) -> BoxFuture<'static, Result<rustfs_lock::NamespaceLockGuard, StorageError>> {
+    use crate::storage::storage_api::{RUSTFS_META_BUCKET, contract::namespace::NamespaceLocking as _, get_lock_acquire_timeout};
+
+    Box::pin(async move {
+        let lock = store.new_ns_lock(RUSTFS_META_BUCKET, POOL_MAINTENANCE_CONFIG_FILE).await?;
+        let guard = lock
+            .get_read_lock(get_lock_acquire_timeout())
+            .await
+            .map_err(|_| StorageError::SlowDown)?;
+        if let Some((bytes, _)) = read_window_data(store, true).await?
+            && decode_maintenance_snapshot(&bytes)?.active
+        {
+            return Err(StorageError::PreconditionFailed);
+        }
+        if guard.is_lock_lost() || guard.is_released() {
+            return Err(StorageError::SlowDown);
+        }
+        Ok(guard)
+    })
+}
+
 /// Observe the durable window without reconciling fences, acquiring config file locks or contacting peers.
 pub(crate) async fn read_maintenance_snapshot(
     store: Arc<ECStore>,

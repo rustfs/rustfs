@@ -40,6 +40,52 @@ use tracing::Instrument as _;
 use tracing::{debug, info};
 use uuid::Uuid;
 
+struct RequestedRun {
+    id: Uuid,
+    previous: Option<String>,
+    // Acquired only after both local start gates. A topology reload may
+    // itself persist the window while holding those gates.
+    maintenance: BoxFuture<'static, Result<rustfs_lock::NamespaceLockGuard>>,
+}
+
+struct GuardedRun {
+    id: Uuid,
+    previous: Option<String>,
+    maintenance: rustfs_lock::NamespaceLockGuard,
+}
+
+#[derive(Clone, Copy)]
+struct Activation<'a> {
+    locks: &'a PoolRebalanceActivationFence,
+    deployment: Uuid,
+    request: Option<&'a GuardedRun>,
+}
+
+impl Activation<'_> {
+    fn ensure_held(&self) -> Result<()> {
+        self.locks.ensure_held()?;
+        if self
+            .request
+            .is_some_and(|req| req.maintenance.is_lock_lost() || req.maintenance.is_released())
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(())
+    }
+
+    fn verify(&self, observed: Option<&str>) -> Result<()> {
+        self.ensure_held()?;
+        if let Some(request) = self.request {
+            // Even a no-op run may have finished between inventory and
+            // admission. Never replace an unobserved generation.
+            if request.previous.as_deref() != observed {
+                return Err(Error::RebalanceAlreadyRunning);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) type OwnedActivationWriteGuard = tokio::sync::OwnedRwLockWriteGuard<()>;
 pub(super) type BoxedActivationFence = Box<PoolRebalanceActivationFence>;
 
@@ -277,12 +323,12 @@ where
     })
 }
 
-pub(super) fn merge_and_save_rebalance_meta_no_lock<'a, S>(
+fn merge_and_save_rebalance_meta_no_lock<'a, S>(
     pool: Arc<S>,
     local_snapshot: &'a RebalanceMeta,
     stage: &'a str,
     opts: ObjectOptions,
-    activation_fence: Option<&'a PoolRebalanceActivationFence>,
+    activation_fence: Option<Activation<'a>>,
     expected_id: Option<&'a str>,
 ) -> BoxFuture<'a, Result<()>>
 where
@@ -291,11 +337,30 @@ where
     Box::pin(async move {
         let mut opts = opts;
 
+        if let Some(activation) = activation_fence
+            && let Some(request) = activation.request
+        {
+            activation.ensure_held()?;
+            super::history::ensure_unused(pool.clone(), activation.deployment, request.id, &opts).await?;
+        }
         let mut merged = RebalanceMeta::new();
         match merged.load_with_opts(pool.clone(), opts.clone()).await {
             Ok(()) => {
                 if let Some(expected_id) = expected_id {
                     ensure_rebalance_run_id(Some(&merged), expected_id, stage)?;
+                }
+                if let Some(activation) = activation_fence
+                    && expected_id.is_none()
+                {
+                    // The shared rebalance.bin lock orders both v3 and v5
+                    // rollovers. Never merge a replay into the live worker.
+                    if merged.id == local_snapshot.id || !super::meta::is_rebalance_meta_replaceable_for_new_id(&merged) {
+                        return Err(Error::RebalanceAlreadyRunning);
+                    }
+                    activation.verify(Some(&merged.id))?;
+                    let mut archive_options = opts.clone();
+                    activation.locks.add_namespace_lock_fence(&mut archive_options);
+                    super::history::archive(pool.clone(), activation.deployment, &merged, archive_options).await?;
                 }
                 if merge_rebalance_meta(&mut merged, local_snapshot) == RebalanceMetaMergeOutcome::RejectedActiveConflict {
                     return Err(Error::RebalanceAlreadyRunning);
@@ -305,21 +370,28 @@ where
                 if expected_id.is_some() {
                     return Err(rebalance_metadata_not_initialized_error(stage));
                 }
+                if let Some(activation) = activation_fence {
+                    activation.verify(None)?;
+                }
                 merged = local_snapshot.clone();
             }
             Err(err) => return Err(Error::other(format!("rebalance meta load before save failed during {stage}: {err}"))),
         }
 
-        if let Some(fence) = activation_fence {
-            fence.add_namespace_lock_fence(&mut opts);
-            fence.ensure_held()?;
+        if let Some(activation) = activation_fence {
+            activation.locks.add_namespace_lock_fence(&mut opts);
+            activation.ensure_held()?;
+            if let Some(request) = activation.request {
+                super::history::reserve(pool.clone(), activation.deployment, request.id, opts.clone()).await?;
+                activation.ensure_held()?;
+            }
         }
         #[cfg(test)]
         let barrier_pool = pool.clone();
         merged.save_with_opts(pool, opts).await?;
         #[cfg(test)]
-        if let Some(fence) = activation_fence {
-            crate::core::pools::pause_pool_activation_after_durable_save(&barrier_pool, fence).await;
+        if let Some(activation) = activation_fence {
+            crate::core::pools::pause_pool_activation_after_durable_save(&barrier_pool, activation.locks).await;
         }
         // With an activation fence, a successful save is the commit point. Lease
         // loss after this point cannot make the durable activation uncommitted.
@@ -624,7 +696,11 @@ impl ECStore {
                     no_lock: true,
                     ..Default::default()
                 },
-                Some(activation_fence),
+                Some(Activation {
+                    locks: activation_fence,
+                    deployment: self.id,
+                    request: None,
+                }),
                 Some(expected_id),
             )
             .await
@@ -670,6 +746,7 @@ impl ECStore {
         pool: Arc<S>,
         local_snapshot: &'a mut RebalanceMeta,
         plan: &'a RebalancePlan,
+        request: Option<&'a GuardedRun>,
         now: OffsetDateTime,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<()>>
@@ -699,16 +776,24 @@ impl ECStore {
             plan.validate_pools(&pool_meta)?;
             validate_rebalance_disk_stats_coverage(&plan.stats, &pool_meta)?;
             select_rebalance_sources(local_snapshot, &pool_meta, now);
+            let mut opts = ObjectOptions {
+                no_lock: true,
+                ..Default::default()
+            };
+            if let Some(request) = request {
+                opts.add_namespace_lock_guard(&request.maintenance);
+            }
 
             merge_and_save_rebalance_meta_no_lock(
                 pool,
                 local_snapshot,
                 stage,
-                ObjectOptions {
-                    no_lock: true,
-                    ..Default::default()
-                },
-                Some(&activation_fence),
+                opts,
+                Some(Activation {
+                    locks: &activation_fence,
+                    deployment: self.id,
+                    request,
+                }),
                 None,
             )
             .await
@@ -1134,7 +1219,12 @@ impl ECStore {
         )
     }
 
-    fn init_rebalance_meta(&self, buckets: Vec<String>, plan: RebalancePlan) -> BoxFuture<'_, Result<String>> {
+    fn init_rebalance_meta(
+        &self,
+        buckets: Vec<String>,
+        plan: RebalancePlan,
+        request: Option<GuardedRun>,
+    ) -> BoxFuture<'_, Result<String>> {
         let span = tracing::info_span!("init_rebalance_meta", ?buckets);
         Box::pin(
             async move {
@@ -1149,7 +1239,7 @@ impl ECStore {
 
                 let now = self.next_scanner_data_movement_update(OffsetDateTime::now_utc()).await;
                 let mut meta = RebalanceMeta {
-                    id: Uuid::new_v4().to_string(),
+                    id: request.as_ref().map_or_else(Uuid::new_v4, |request| request.id).to_string(),
                     pool_stats: plan
                         .stats
                         .iter()
@@ -1165,11 +1255,23 @@ impl ECStore {
                 };
 
                 let pool = clone_first_arc(&self.pools, "init_rebalance_meta: no pools available")?;
-                resolve_rebalance_meta_save_result(
-                    self.save_rebalance_activation_meta_with_merge(pool, &mut meta, &plan, now, "init_rebalance_meta")
-                        .await,
-                    "init_rebalance_meta",
-                )?;
+                let saved = self
+                    .save_rebalance_activation_meta_with_merge(
+                        pool,
+                        &mut meta,
+                        &plan,
+                        request.as_ref(),
+                        now,
+                        "init_rebalance_meta",
+                    )
+                    .await;
+                // Keep the original admission errors for the conditional API.
+                // The legacy path retains its contextual metadata diagnostics.
+                if request.is_some() {
+                    saved?
+                } else {
+                    resolve_rebalance_meta_save_result(saved, "init_rebalance_meta")?
+                }
 
                 info!(
                     event = EVENT_REBALANCE_STATE,
@@ -1218,12 +1320,38 @@ impl ECStore {
     }
 
     pub fn init_rebalance_start(self: &Arc<Self>, buckets: Vec<String>) -> BoxFuture<'_, Result<String>> {
-        self.init_rebalance_start_inner(Some(buckets), StorageAdminApi::storage_info(self.as_ref()))
+        self.init_rebalance_start_inner(Some(buckets), StorageAdminApi::storage_info(self.as_ref()), None)
     }
 
     /// Discover the inventory from the durable pool snapshot on each start attempt.
     pub fn init_rebalance_start_from_inventory(self: &Arc<Self>) -> BoxFuture<'_, Result<String>> {
-        self.init_rebalance_start_inner(None, StorageAdminApi::storage_info(self.as_ref()))
+        self.init_rebalance_start_inner(None, StorageAdminApi::storage_info(self.as_ref()), None)
+    }
+
+    /// Publish a caller-bound run identity as part of the original durable
+    /// activation, after validating the maintenance window in lock order.
+    ///
+    /// # Errors
+    /// Rejects invalid run identities, conflicting data movement, an unreadable
+    /// or active maintenance window, and failure to commit the activation.
+    pub fn init_rebalance_start_for_request(
+        self: &Arc<Self>,
+        id: Uuid,
+        previous: Option<String>,
+        maintenance: BoxFuture<'static, Result<rustfs_lock::NamespaceLockGuard>>,
+    ) -> BoxFuture<'_, Result<String>> {
+        if id.get_version_num() != 4 || id.get_variant() != uuid::Variant::RFC4122 {
+            return Box::pin(std::future::ready(Err(Error::PreconditionFailed)));
+        }
+        self.init_rebalance_start_inner(
+            None,
+            StorageAdminApi::storage_info(self.as_ref()),
+            Some(RequestedRun {
+                id,
+                previous,
+                maintenance,
+            }),
+        )
     }
 
     #[cfg(test)]
@@ -1231,24 +1359,31 @@ impl ECStore {
         self: &Arc<Self>,
         storage: rustfs_madmin::StorageInfo,
     ) -> BoxFuture<'_, Result<String>> {
-        self.init_rebalance_start_inner(None, std::future::ready(storage))
+        self.init_rebalance_start_inner(None, std::future::ready(storage), None)
     }
 
     fn init_rebalance_start_inner<'a>(
         self: &'a Arc<Self>,
         buckets: Option<Vec<String>>,
         storage: impl std::future::Future<Output = rustfs_madmin::StorageInfo> + Send + 'a,
+        request: Option<RequestedRun>,
     ) -> BoxFuture<'a, Result<String>> {
         let span = tracing::info_span!("init_rebalance_start");
         Box::pin(
             async move {
                 // Only this entry point takes the planning gate. Stop, reload and
                 // foreground operations can proceed during the inventory walk.
-                let _planning = self
-                    .ctx
-                    .rebalance_planning_gate
-                    .try_lock()
-                    .map_err(|_| Error::RebalanceAlreadyRunning)?;
+                let _planning = match self.ctx.rebalance_planning_gate.try_lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        if request.is_some() {
+                            // Let a concurrent admission publish its ID before the
+                            // caller checks for a matching replay. Do not re-plan.
+                            drop(self.ctx.rebalance_planning_gate.lock().await);
+                        }
+                        return Err(Error::RebalanceAlreadyRunning);
+                    }
+                };
                 self.ensure_rebalance_initialization_allowed().await?;
                 let movement_gate = self.ctx.data_movement_operation_gate();
                 let expected_epoch = {
@@ -1268,6 +1403,7 @@ impl ECStore {
                             buckets.unwrap_or_default(),
                             RebalancePlan::from_stats(stats),
                             expected_epoch,
+                            request,
                         )
                         .await;
                 }
@@ -1282,7 +1418,8 @@ impl ECStore {
                 };
                 let storage = storage.await;
                 let plan = self.prepare_rebalance_plan(&buckets, &pools, &storage).await?;
-                self.init_rebalance_start_with_plan(buckets, plan, expected_epoch).await
+                self.init_rebalance_start_with_plan(buckets, plan, expected_epoch, request)
+                    .await
             }
             .instrument(span),
         )
@@ -1302,12 +1439,23 @@ impl ECStore {
         buckets: Vec<String>,
         plan: RebalancePlan,
         expected_epoch: u64,
+        request: Option<RequestedRun>,
     ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             let movement_start_gate = self.ctx.movement_start_gate();
             let _instance_start_guard = movement_start_gate.lock().await;
             let _start_guard = self.start_gate.lock().await;
             self.ensure_rebalance_initialization_allowed().await?;
+            // Lock order: movement start, instance start, maintenance, then the
+            // activation, movement and metadata gates. Drop all before peer RPC.
+            let request = match request {
+                None => None,
+                Some(request) => Some(GuardedRun {
+                    id: request.id,
+                    previous: request.previous,
+                    maintenance: request.maintenance.await?,
+                }),
+            };
             let _activation_guard = self
                 .rebalance_activation_write_guard(None, "initialize replacement rebalance")
                 .await?;
@@ -1318,7 +1466,7 @@ impl ECStore {
                 return Err(Error::PreconditionFailed);
             }
 
-            let id = self.init_rebalance_meta(buckets, plan).await?;
+            let id = self.init_rebalance_meta(buckets, plan, request).await?;
             self.ctx.advance_data_movement_operation_epoch();
             Ok(id)
         })
@@ -1808,6 +1956,111 @@ mod tests {
     use crate::disk::DiskAPI;
     use crate::object_api::NamespaceLockFence;
     use crate::set_disk::{PutObjectCommitBarrier, PutObjectCommitPause, hermetic_set_disks_isolated};
+
+    fn maintenance_lease(store: &Arc<ECStore>, released: bool) -> BoxFuture<'static, Result<rustfs_lock::NamespaceLockGuard>> {
+        let store = store.clone();
+        Box::pin(async move {
+            let lock = store
+                .new_ns_lock(crate::disk::RUSTFS_META_BUCKET, "config/pool-maintenance.json")
+                .await?;
+            let mut guard = lock
+                .get_read_lock(get_lock_acquire_timeout())
+                .await
+                .map_err(|_| Error::SlowDown)?;
+            if released {
+                assert!(guard.release())
+            }
+            Ok(guard)
+        })
+    }
+
+    fn next_noop(store: &ECStore) {
+        set_rebalance_disk_stats_override_for_test(
+            store.id,
+            vec![
+                DiskStat {
+                    total_space: 100,
+                    available_space: 50
+                };
+                2
+            ],
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rebalance_rollover_preserves_cold_replays_and_rejects_a_stale_start_after_an_immediate_completion() {
+        let (_dirs, store, peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let original = Uuid::new_v4();
+        next_noop(&store);
+        let first = store
+            .init_rebalance_start_for_request(original, None, maintenance_lease(&store, false))
+            .await
+            .unwrap();
+        assert_eq!(first, original.to_string());
+        // A different node planned against the empty state. Even when the
+        // winner had no work to do, the stale admission must not replace it.
+        next_noop(&peer);
+        let stale = peer
+            .init_rebalance_start_for_request(Uuid::new_v4(), None, maintenance_lease(&peer, false))
+            .await;
+        assert!(matches!(stale, Err(Error::RebalanceAlreadyRunning)));
+        assert!(RebalanceMeta::read_admin_history(&peer, original).await.unwrap().is_none());
+        assert_eq!(RebalanceMeta::read_admin_snapshot(&peer).await.unwrap().unwrap().id, first);
+
+        // A legacy start archives the previous terminal generation too.
+        peer.load_rebalance_meta().await.unwrap();
+        next_noop(&peer);
+        let second = peer.init_rebalance_start(Vec::new()).await.unwrap();
+        assert_ne!(first, second);
+        *store.rebalance_meta.write().await = None;
+        let (archived, _) = RebalanceMeta::read_admin_history(&store, original).await.unwrap().unwrap();
+        assert_eq!(archived.id, first);
+        assert!(archived.stopped_at.is_some());
+        assert!(archived.pool_stats.iter().all(|pool| !pool.participating));
+        next_noop(&store);
+        let replay = store
+            .init_rebalance_start_for_request(original, Some(second.clone()), maintenance_lease(&store, false))
+            .await;
+        assert!(matches!(replay, Err(Error::RebalanceAlreadyRunning)));
+        assert_eq!(RebalanceMeta::read_admin_snapshot(&store).await.unwrap().unwrap().id, second);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rebalance_upgrade_never_reuses_an_id_replaced_by_a_pre_history_writer() {
+        let (_dirs, store, peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let id = Uuid::new_v4();
+        next_noop(&store);
+        store
+            .init_rebalance_start_for_request(id, None, maintenance_lease(&store, false))
+            .await
+            .unwrap();
+        // Simulate an older writer that knows only the single metadata file.
+        let mut older = RebalanceMeta::read_admin_snapshot(&peer).await.unwrap().unwrap();
+        older.id = Uuid::new_v4().to_string();
+        older.save(peer.pools[0].clone()).await.unwrap();
+        assert!(RebalanceMeta::read_admin_history(&peer, id).await.unwrap().is_none());
+        next_noop(&peer);
+        let replay = peer
+            .init_rebalance_start_for_request(id, Some(older.id.clone()), maintenance_lease(&peer, false))
+            .await;
+        assert!(matches!(replay, Err(Error::RebalanceAlreadyRunning)));
+        assert_eq!(RebalanceMeta::read_admin_snapshot(&peer).await.unwrap().unwrap().id, older.id);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rebalance_released_maintenance_lease_prevents_first_publication() {
+        let (_dirs, store, peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        next_noop(&store);
+        let result = store
+            .init_rebalance_start_for_request(Uuid::new_v4(), None, maintenance_lease(&store, true))
+            .await;
+        assert!(matches!(result, Err(Error::PreconditionFailed)));
+        assert!(RebalanceMeta::read_admin_snapshot(&peer).await.unwrap().is_none());
+        assert!(store.rebalance_meta.read().await.is_none());
+    }
 
     #[tokio::test]
     async fn rebalance_status_snapshot_does_not_wait_for_a_pending_start_or_stuck_movement() {
@@ -2776,7 +3029,7 @@ mod tests {
             .to_vec();
         assert!(matches!(
             store
-                .init_rebalance_start_with_plan(Vec::new(), RebalancePlan::from_stats(disk_stats), expected_epoch)
+                .init_rebalance_start_with_plan(Vec::new(), RebalancePlan::from_stats(disk_stats), expected_epoch, None)
                 .await,
             Err(Error::PreconditionFailed)
         ));
@@ -4074,6 +4327,7 @@ mod tests {
                         Arc::clone(&store.pools[0]),
                         &mut meta,
                         &plan,
+                        None,
                         now,
                         "init_rebalance_meta",
                     )

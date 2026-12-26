@@ -112,6 +112,11 @@ pub(super) async fn rebalance(app: &AppContext, names: &[String]) -> S3Result<Va
     let Some(meta) = record else {
         return Ok(json!({"name":"rebalance", "state":"NOT_STARTED", "pools":[], "pendingTerminalReload":false}));
     };
+    current_rebalance_view(app, names, &meta)
+}
+
+pub(super) fn current_rebalance_view(app: &AppContext, names: &[String], meta: &RebalanceMeta) -> S3Result<Value> {
+    let store = app.object_store();
     let local = store.rebalance_meta.try_read().map_err(|_| s3_error!(ServiceUnavailable))?;
     let same_run = local.as_ref().is_some_and(|run| {
         run.id == meta.id
@@ -124,10 +129,10 @@ pub(super) async fn rebalance(app: &AppContext, names: &[String]) -> S3Result<Va
             })
     });
     drop(local);
-    rebalance_view(store.id, names, &meta, same_run)
+    rebalance_view(store.id, names, meta, same_run)
 }
 
-fn rebalance_view(deployment: Uuid, names: &[String], meta: &RebalanceMeta, same_run: bool) -> S3Result<Value> {
+pub(super) fn rebalance_view(deployment: Uuid, names: &[String], meta: &RebalanceMeta, same_run: bool) -> S3Result<Value> {
     let propagation = meta.stop_propagation_snapshot().map_err(|_| s3_error!(ServiceUnavailable))?;
     let running = meta
         .pool_stats

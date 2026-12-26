@@ -43,6 +43,7 @@ mod control;
 #[cfg(test)]
 pub(crate) use control::{REBALANCE_REFRESH_ACTIVATION_GATE, REBALANCE_REFRESH_MOVEMENT_GATE, REBALANCE_REFRESH_START_GATE};
 mod entry;
+mod history;
 mod meta;
 mod migration;
 mod planning;
