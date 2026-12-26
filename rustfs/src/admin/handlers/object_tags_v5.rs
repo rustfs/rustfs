@@ -4,8 +4,9 @@
 //! Conditional changes to a local object version's tags.
 
 use super::admin_v5::{deployment_methods, etag_mismatch, read_json_body, single_node_deployment, valid_etag};
-use super::bucket_settings_v5::authenticate_settings_request;
+use super::bucket_settings_v5::{authenticate_settings_request, present_value};
 use super::inspection_v5::{Inspect, bind_tag_conditions, present_version};
+use super::mutation_receipt_v5::{Admission, Request};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::admin::storage_api::bucket::{metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict};
@@ -69,7 +70,7 @@ impl Entry {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Change {
     object: String,
@@ -80,10 +81,13 @@ struct Change {
     upsert: Vec<Entry>,
     #[serde(default)]
     remove: Vec<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    request_id: Option<String>,
 }
 
 impl Change {
     fn validate(&self, bucket: &str) -> S3Result<Inspect> {
+        super::upload_v5::request_id(self.request_id.as_deref())?;
         let target = Inspect {
             object: self.object.clone(),
             version_id: self.version_id.clone(),
@@ -191,7 +195,19 @@ impl Operation for ModifyObjectTagsV5Handler {
         }
         bind_tag_conditions(req.envelope_mut(), bucket, key, selector, &info)?;
         let revision = info.tag_revision(incarnation).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let tags = change.merged(&info.user_tags)?;
+        let receipt = Request::new(
+            &req,
+            "ModifyObjectTags",
+            change.request_id.as_deref(),
+            &(bucket, incarnation, info.version_id, info.logical_body_revision(), &change),
+        )?;
+        let prior = receipt.lookup(&store).await?;
+        // Recheck the original put or delete, including its requested tags.
+        // Reapplying the patch to a newer tag set could choose another action.
+        let tags: Vec<Entry> = match &prior {
+            Some(value) => serde_json::from_value(value["tags"].clone()).map_err(|_| s3_error!(ServiceUnavailable))?,
+            None => change.merged(&info.user_tags)?,
+        };
         let server = req
             .envelope()
             .server_context()
@@ -207,13 +223,22 @@ impl Operation for ModifyObjectTagsV5Handler {
             .envelope()
             .bucket_generation()
             .is_none_or(|guard| guard.incarnation_id != incarnation)
-            || tag_etag(bucket, key, revision) != change.etag
         {
+            return Err(etag_mismatch());
+        }
+        if let Some(value) = prior {
+            return owned_json_response(StatusCode::OK, &value);
+        }
+        if tag_etag(bucket, key, revision) != change.etag {
             return Err(etag_mismatch());
         }
         opts.expected_tag_revision = Some(revision);
         let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let service = ObjectMetaUsecase::with_context(Some(context));
+        let permit = match receipt.begin(&store).await? {
+            Admission::Fresh(permit) => permit,
+            Admission::Replay(value) => return owned_json_response(StatusCode::OK, &value),
+        };
         let next = if tags.is_empty() {
             service
                 .delete_object_tagging_with_options(req.into_envelope(), bucket, key, target.version_id.clone(), Some(opts))
@@ -251,6 +276,7 @@ impl Operation for ModifyObjectTagsV5Handler {
         if let Some(id) = actual_version.or(target.version_id) {
             result["versionId"] = json!(id);
         }
+        permit.finish(&result).await?;
         owned_json_response(StatusCode::OK, &result)
     }
 }
@@ -269,6 +295,16 @@ mod tests {
         let update: Change = serde_json::from_value(value).ok()?;
         update.validate("sample").ok()?;
         Some(update)
+    }
+
+    #[test]
+    fn object_tag_request_ids_are_optional_but_must_be_canonical_when_present() {
+        let mut input = change();
+        assert!(parse(input.clone()).is_some());
+        input["requestId"] = json!(Uuid::new_v4());
+        assert!(parse(input.clone()).is_some());
+        input["requestId"] = json!(null);
+        assert!(parse(input).is_none());
     }
 
     #[test]

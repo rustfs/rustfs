@@ -250,7 +250,7 @@ fn reissue(artifact: &Artifact, id: Uuid, source: &Source) -> S3Result<AdminResp
     artifact.operation(id)
 }
 
-fn root_key(app: &AppContext) -> Option<Vec<u8>> {
+pub(super) fn root_key(app: &AppContext) -> Option<Vec<u8>> {
     app.action_credentials_ref()
         .get_shared()
         .map(|credential| credential.secret_key.as_bytes().to_vec())

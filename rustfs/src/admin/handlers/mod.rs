@@ -79,6 +79,7 @@ pub(crate) mod kv_overview;
 mod kv_verify_v5;
 pub mod mfa;
 pub mod module_switch;
+mod mutation_receipt_v5;
 mod notification_rules_v5;
 mod notify_runtime_access;
 pub mod object_data_cache;

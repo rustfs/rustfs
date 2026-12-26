@@ -981,26 +981,38 @@ pub(super) struct CancelBucketBackfillV5Handler;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CancelBucketBackfillRequest {
     run_id: Uuid,
+    #[serde(default, deserialize_with = "super::bucket_settings_v5::present_value")]
+    request_id: Option<String>,
 }
 
 #[async_trait::async_trait]
 impl Operation for CancelBucketBackfillV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        use super::mutation_receipt_v5::{Admission, Request};
         use crate::on_demand_migration::host::OdmStorageError;
         use rustfs_s3_types::s3_error;
 
         let bucket = bucket_from_params(&params)?;
         authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetBucketOnDemandMigrationAction)])
             .await?;
-        let CancelBucketBackfillRequest { run_id } = super::admin_v5::read_json_body(&mut req).await?;
+        let CancelBucketBackfillRequest { run_id, request_id } = super::admin_v5::read_json_body(&mut req).await?;
         if run_id.is_nil() {
             return Err(s3_error!(InvalidArgument, "runId must identify a backfill run"));
         }
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let snapshot = BucketSettingsSnapshot::read(store, &bucket)
+        let snapshot = BucketSettingsSnapshot::read(store.clone(), &bucket)
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+        let receipt = Request::new(
+            &req,
+            "CancelBucketBackfill",
+            request_id.as_deref(),
+            &(&bucket, row.bucket_incarnation_id, run_id),
+        )?;
+        if let Some(job) = receipt.lookup(&store).await? {
+            return bucket_backfill_response(&bucket, row.bucket_incarnation_id, job);
+        }
         let stale = || {
             custom_error(
                 "BackfillRunChanged",
@@ -1010,6 +1022,10 @@ impl Operation for CancelBucketBackfillV5Handler {
         };
         let (_, updated_at) = row.on_demand_migration_config().ok_or_else(stale)?;
         let runner = global_backfill_runner().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let permit = match receipt.begin(&store).await? {
+            Admission::Fresh(permit) => permit,
+            Admission::Replay(job) => return bucket_backfill_response(&bucket, row.bucket_incarnation_id, job),
+        };
         let job = runner
             .cancel_run(&bucket, row.bucket_incarnation_id, run_id, updated_at)
             .await
@@ -1020,7 +1036,9 @@ impl Operation for CancelBucketBackfillV5Handler {
                 | BackfillError::Storage(OdmStorageError::BucketNotFound(_) | OdmStorageError::PreconditionFailed) => stale(),
                 _ => s3_error!(ServiceUnavailable),
             })?;
-        bucket_backfill_response(&bucket, row.bucket_incarnation_id, public_migration_backfill(&job)?)
+        let result = public_migration_backfill(&job)?;
+        permit.finish(&result).await?;
+        bucket_backfill_response(&bucket, row.bucket_incarnation_id, result)
     }
 }
 
