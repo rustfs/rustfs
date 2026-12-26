@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{GroupEdit, GroupInfo, MappedPolicy, Store, UserType};
+use super::{GroupEdit, GroupInfo, GroupRecord, MappedPolicy, Store, UserType};
 use crate::error::{Error, Result, is_err_config_not_found, is_err_no_such_group};
 use crate::storage_api::object_store::WriteCommitGuard;
 use crate::{
@@ -285,11 +285,34 @@ struct ObjectGroupEdit {
     api: Arc<IamStore>,
     path: String,
     policy_path: String,
-    create_only: bool,
+    mode: GroupWriteMode,
     guard: WriteCommitGuard,
 }
 
+enum GroupWriteMode {
+    CreateOnly,
+    Legacy,
+    Conditional(WriteCommitGuard),
+}
+
 impl ObjectGroupEdit {
+    async fn acquire(api: Arc<IamStore>, name: &str) -> Result<Self> {
+        // Every group writer takes .txn before the object lock. The target
+        // guard for conditional edits also excludes background IAM rewrites.
+        let path = get_group_info_path(name);
+        let lock = api.new_ns_lock(ObjectStore::BUCKET_NAME, &format!("{path}.txn")).await?;
+        let guard = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)?;
+        Ok(Self {
+            api,
+            path,
+            policy_path: get_mapped_policy_path(name, UserType::Reg, true),
+            mode: GroupWriteMode::Legacy,
+            guard,
+        })
+    }
+
     fn fenced(&self, mut opts: IamObjectOptions) -> Result<IamObjectOptions> {
         if self.guard.is_lock_lost() {
             return Err(Error::other("group transaction lock lost"));
@@ -305,22 +328,30 @@ impl ObjectGroupEdit {
 impl GroupEdit for ObjectGroupEdit {
     async fn save(&self, group: &GroupInfo) -> Result<()> {
         let data = ObjectStore::prepare_data_for_storage(&serde_json::to_vec(group)?)?;
-        let opts = self.fenced(IamObjectOptions {
+        let mut opts = self.fenced(IamObjectOptions {
             max_parity: true,
             // Also guard against writers that do not participate in the group transaction.
-            http_preconditions: self.create_only.then(|| HTTPPreconditions {
+            http_preconditions: matches!(self.mode, GroupWriteMode::CreateOnly).then(|| HTTPPreconditions {
                 if_none_match: Some("*".into()),
                 ..Default::default()
             }),
             ..Default::default()
         })?;
+        if let GroupWriteMode::Conditional(target) = &self.mode {
+            opts.add_write_commit_guard(target);
+        }
         match save_iam_config_with_opts(self.api.clone(), &self.path, data, &opts).await {
-            Err(IamStorageError::PreconditionFailed) if self.create_only => Err(Error::GroupAlreadyExists),
+            Err(IamStorageError::PreconditionFailed) if matches!(self.mode, GroupWriteMode::CreateOnly) => {
+                Err(Error::GroupAlreadyExists)
+            }
             result => result.map_err(Error::from),
         }
     }
 
     async fn delete_empty(&self) -> Result<()> {
+        if matches!(self.mode, GroupWriteMode::Conditional(_)) {
+            return Err(Error::InvalidArgument);
+        }
         for path in [&self.policy_path, &self.path] {
             let opts = self.fenced(IamObjectOptions {
                 delete_prefix: true,
@@ -856,6 +887,21 @@ impl ObjectStore {
     fn decode_iam_config_strict<Item: DeserializeOwned>(data: &[u8]) -> Result<Item> {
         let outcome = Self::decrypt_data_with_source(data)?;
         Ok(serde_json::from_slice(&outcome.plain)?)
+    }
+
+    async fn read_group_record(api: Arc<IamStore>, name: &str, opts: &IamObjectOptions) -> Result<GroupRecord> {
+        let path = get_group_info_path(name);
+        let (data, metadata) = read_config_preserve_empty_with_metadata_opts(api, &path, opts)
+            .await
+            .map_err(Error::from)
+            .map_err(|err| match err {
+                Error::ConfigNotFound => Error::NoSuchGroup(name.to_owned()),
+                other => other,
+            })?;
+        Ok(GroupRecord {
+            group: Self::decode_iam_config_strict(&data)?,
+            revision: metadata.data_dir.filter(|id| !id.is_nil()).map(|id| id.into_bytes()),
+        })
     }
 
     async fn read_iam_record_with_revision<Item: DeserializeOwned>(&self, path: &str) -> Result<Option<(Item, String)>> {
@@ -1437,26 +1483,35 @@ impl Store for ObjectStore {
     }
 
     async fn begin_group_edit(&self, name: &str) -> Result<(Box<dyn GroupEdit>, Option<GroupInfo>)> {
-        let path = get_group_info_path(name);
-        // Take the transaction lock before any object locks. A distinct key lets ordinary
-        // config reads, writes and deletes keep taking their own namespace locks.
-        let lock = self.api().new_ns_lock(Self::BUCKET_NAME, &format!("{path}.txn")).await?;
-        let guard = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
-            .await
-            .map_err(Error::other)?;
-        let group = match self.load_iam_config_strict(&path).await {
-            Ok(gi) => Some(gi),
-            Err(Error::ConfigNotFound) => None,
+        let mut edit = ObjectGroupEdit::acquire(self.api(), name).await?;
+        let group = match Self::read_group_record(edit.api.clone(), name, &LoadMode::Locked.read_opts()).await {
+            Ok(record) => Some(record.group),
+            Err(Error::NoSuchGroup(_)) => {
+                edit.mode = GroupWriteMode::CreateOnly;
+                None
+            }
             Err(err) => return Err(err),
         };
-        let edit = ObjectGroupEdit {
-            api: self.api(),
-            path,
-            policy_path: get_mapped_policy_path(name, UserType::Reg, true),
-            create_only: group.is_none(),
-            guard,
-        };
         Ok((Box::new(edit), group))
+    }
+
+    async fn group_record(&self, name: &str) -> Result<GroupRecord> {
+        validate_iam_record_name(name)?;
+        Self::read_group_record(self.api(), name, &LoadMode::Locked.read_opts()).await
+    }
+
+    async fn begin_group_update(&self, name: &str) -> Result<(Box<dyn GroupEdit>, GroupRecord)> {
+        validate_iam_record_name(name)?;
+        let mut edit = ObjectGroupEdit::acquire(self.api(), name).await?;
+        let lock = edit.api.new_ns_lock(Self::BUCKET_NAME, &edit.path).await?;
+        let target = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)?;
+        let mut opts = edit.fenced(IamObjectOptions::default())?;
+        opts.add_write_commit_guard(&target);
+        let record = Self::read_group_record(edit.api.clone(), name, &opts).await?;
+        edit.mode = GroupWriteMode::Conditional(target);
+        Ok((Box::new(edit), record))
     }
 
     async fn save_group_info(&self, name: &str, item: GroupInfo) -> Result<()> {
@@ -2148,6 +2203,137 @@ mod tests {
         drop(edit);
         let (_, stored) = store.begin_group_edit(group).await.expect("read winning record");
         assert_eq!(stored.expect("group still present").members, ["winner"]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn group_revision_pins_members_and_status_across_legacy_changes_and_recreation() {
+        use crate::store::{GroupChange::*, MappedPolicy, Store, UserType};
+        use crate::{manager::IamCache, sys::IamSys};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let user = plugin_delegation_identity();
+        let member = user.credentials.access_key.clone();
+        store.save_regular_user_revision(&member, &user, None).await.unwrap();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let group = "revision";
+        assert!(matches!(
+            iam.update_group_if_revision(group, |_| true, SetEnabled(false)).await,
+            Err(Error::NoSuchGroup(_))
+        ));
+        iam.create_group(group, vec![]).await.unwrap();
+        let (_, before) = iam.get_group_description_with_revision(group).await.unwrap();
+        let original = before.unwrap();
+        store
+            .save_mapped_policy(group, UserType::Reg, true, MappedPolicy::new("readonly"), None)
+            .await
+            .unwrap();
+        let (desc, revision) = iam.get_group_description_with_revision(group).await.unwrap();
+        assert_eq!(desc.policy, "readonly");
+        assert_eq!(revision, Some(original));
+
+        let peer = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        peer.set_group_status(group, false).await.unwrap();
+        let (desc, revision) = iam.get_group_description_with_revision(group).await.unwrap();
+        assert_eq!(desc.status, "disabled");
+        assert_ne!(revision, Some(original));
+        assert!(matches!(
+            iam.update_group_if_revision(group, |r| r == original, SetEnabled(true)).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        let disabled = revision.unwrap();
+        for invalid in [
+            AddMembers(vec![]),
+            RemoveMembers(vec![]),
+            AddMembers(vec![member.clone(), "../invalid".into()]),
+            AddMembers(vec![member.clone(), "missing".into()]),
+        ] {
+            assert!(iam.update_group_if_revision(group, |r| r == disabled, invalid).await.is_err());
+        }
+        assert_eq!(store.group_record(group).await.unwrap().revision, Some(disabled));
+        assert!(iam.user_group_memberships(&member).is_empty());
+        let added = iam
+            .update_group_if_revision(group, |r| r == disabled, AddMembers(vec![member.clone(); 2]))
+            .await
+            .unwrap();
+        assert_eq!(added.members, std::slice::from_ref(&member));
+        assert_eq!(added.status, "disabled");
+        assert_eq!(iam.user_group_memberships(&member), [group]);
+        let bound = store.group_record(group).await.unwrap().revision.unwrap();
+        for invalid in ["../invalid", "missing"] {
+            let remove = RemoveMembers(vec![member.clone(), invalid.into()]);
+            assert!(iam.update_group_if_revision(group, |r| r == bound, remove).await.is_err());
+        }
+        assert_eq!(iam.user_group_memberships(&member), [group]);
+        assert_eq!(store.group_record(group).await.unwrap().revision, Some(bound));
+        let empty = iam
+            .update_group_if_revision(group, |r| r == bound, RemoveMembers(vec![member.clone(); 2]))
+            .await
+            .unwrap();
+        assert!(empty.members.is_empty());
+        assert_eq!(empty.status, "disabled");
+        assert!(iam.user_group_memberships(&member).is_empty());
+        let revision = store.group_record(group).await.unwrap().revision.unwrap();
+        assert_ne!(revision, disabled);
+        let restored = iam
+            .update_group_if_revision(group, |r| r == revision, SetEnabled(true))
+            .await
+            .unwrap();
+        assert_eq!(restored.status, "enabled");
+
+        let prior = store.group_record(group).await.unwrap().revision.unwrap();
+        peer.remove_users_from_group(group, vec![]).await.unwrap();
+        assert!(matches!(iam.get_group_description_with_revision(group).await, Err(Error::NoSuchGroup(_))));
+        // Recreate with the identical timestamp and contents to expose content-ETag ABA.
+        store.save_group_info(group, restored).await.unwrap();
+        assert!(matches!(
+            iam.update_group_if_revision(group, |r| r == prior, SetEnabled(false)).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        assert_eq!(store.group_record(group).await.unwrap().group.status, "enabled");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn group_revision_serializes_with_legacy_writes_and_direct_rewrites() {
+        use crate::store::{GroupChange, GroupInfo, Store};
+        use crate::{manager::IamCache, sys::IamSys};
+        use tokio::time::{Duration, timeout};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let group = "locked-revision";
+        let created = iam.create_group(group, vec![]).await.unwrap();
+        let (edit, record) = store.begin_group_update(group).await.unwrap();
+        let original = record.revision.unwrap();
+        let legacy = iam.set_group_status(group, false);
+        let rewrite = store.save_group_info(group, created);
+        tokio::pin!(legacy, rewrite);
+        // A direct rewrite bypasses .txn. Both writers must wait for the guarded commit.
+        assert!(timeout(Duration::from_millis(100), &mut legacy).await.is_err());
+        assert!(timeout(Duration::from_millis(100), &mut rewrite).await.is_err());
+        edit.save(&GroupInfo::new(vec![])).await.unwrap();
+        drop(edit);
+        timeout(Duration::from_secs(5), rewrite).await.unwrap().unwrap();
+        timeout(Duration::from_secs(5), legacy).await.unwrap().unwrap();
+        let latest = store.group_record(group).await.unwrap();
+        assert_eq!(latest.group.status, "disabled");
+        assert_ne!(latest.revision, Some(original));
+        assert!(matches!(
+            iam.update_group_if_revision(group, |r| r == original, GroupChange::SetEnabled(true))
+                .await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        let revision = latest.revision.unwrap();
+        let (first, second) = tokio::join!(
+            iam.update_group_if_revision(group, |r| r == revision, GroupChange::SetEnabled(true)),
+            iam.update_group_if_revision(group, |r| r == revision, GroupChange::SetEnabled(true)),
+        );
+        assert!(matches!(
+            (first, second),
+            (Ok(_), Err(Error::GroupRevisionMismatch)) | (Err(Error::GroupRevisionMismatch), Ok(_))
+        ));
+        assert_eq!(store.group_record(group).await.unwrap().group.status, "enabled");
     }
 
     fn plugin_delegation_identity() -> super::UserIdentity {

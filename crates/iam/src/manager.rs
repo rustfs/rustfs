@@ -23,9 +23,9 @@ use crate::sys::{
     get_claims_from_token_with_secret_allow_missing_exp,
 };
 use crate::{
-    cache::{Cache, CacheEntity, LockedCache},
+    cache::{Cache, CacheEntity, LockedCache, MutationLockState},
     error::{Error as IamError, is_err_no_such_group, is_err_no_such_policy, is_err_no_such_user},
-    store::{GroupEdit, GroupInfo, MappedPolicy, Store, UserType, object::IAM_CONFIG_PREFIX},
+    store::{GroupChange, GroupEdit, GroupInfo, MappedPolicy, Store, UserType, object::IAM_CONFIG_PREFIX},
     sys::{
         MAX_SVCSESSION_POLICY_SIZE, SESSION_POLICY_NAME, SESSION_POLICY_NAME_EXTRACTED, SITE_REPLICATOR_CLAIM,
         SITE_REPLICATOR_SERVICE_ACCOUNT, STATUS_DISABLED, STATUS_ENABLED, UpdateServiceAccountOpts,
@@ -56,7 +56,7 @@ use time::OffsetDateTime;
 use tokio::{
     select,
     sync::{
-        mpsc,
+        OwnedMutexGuard, mpsc,
         mpsc::{Receiver, Sender},
     },
 };
@@ -2143,7 +2143,7 @@ where
         }
     }
 
-    pub(crate) async fn create_group(&self, group: &str, mut members: Vec<String>) -> Result<GroupInfo> {
+    async fn lock_group_members(&self, members: &mut Vec<String>) -> Vec<OwnedMutexGuard<MutationLockState>> {
         // Deletion reads the membership index while holding the parent lock, then edits groups.
         // Lock unique parents in the same name order as delegated issuance and keep them through publication.
         let mut parents = BTreeSet::new();
@@ -2152,14 +2152,12 @@ where
         for parent in parents {
             parent_guards.push(self.cache.parent_mutation_lock(&parent).lock_owned().await);
         }
+        parent_guards
+    }
 
-        let (edit, current) = self.api.begin_group_edit(group).await?;
-        if current.is_some() {
-            return Err(Error::GroupAlreadyExists);
-        }
-
+    async fn validate_group_members(&self, members: &[String]) -> Result<()> {
         // A peer may have created or deleted a user since the last cache refresh.
-        for member in &members {
+        for member in members {
             let Some((user, _)) = self.api.regular_user_revision(member).await? else {
                 return Err(Error::NoSuchUser(member.clone()));
             };
@@ -2167,8 +2165,58 @@ where
                 return Err(Error::IAMActionNotAllowed);
             }
         }
+        Ok(())
+    }
 
+    pub(crate) async fn create_group(&self, group: &str, mut members: Vec<String>) -> Result<GroupInfo> {
+        let _parents = self.lock_group_members(&mut members).await;
+        let (edit, current) = self.api.begin_group_edit(group).await?;
+        if current.is_some() {
+            return Err(Error::GroupAlreadyExists);
+        }
+        self.validate_group_members(&members).await?;
         self.save_group_and_publish(group, &*edit, GroupInfo::new(members)).await
+    }
+
+    pub(crate) async fn update_group_if_revision(
+        &self,
+        group: &str,
+        matches: impl FnOnce([u8; 16]) -> bool + Send,
+        mut change: GroupChange,
+    ) -> Result<GroupInfo> {
+        let _parents = match &mut change {
+            GroupChange::AddMembers(members) | GroupChange::RemoveMembers(members) => {
+                if members.is_empty() {
+                    return Err(Error::InvalidArgument);
+                }
+                self.lock_group_members(members).await
+            }
+            GroupChange::SetEnabled(_) => Vec::new(),
+        };
+        let (edit, record) = self.api.begin_group_update(group).await?;
+        let revision = record.revision.ok_or(Error::GroupRevisionUnavailable)?;
+        if !matches(revision) {
+            return Err(Error::GroupRevisionMismatch);
+        }
+
+        let mut current = record.group;
+        match change {
+            GroupChange::AddMembers(members) => {
+                self.validate_group_members(&members).await?;
+                let existing: HashSet<_> = current.members.iter().cloned().collect();
+                current.members.extend(members.into_iter().filter(|m| !existing.contains(m)));
+            }
+            GroupChange::RemoveMembers(members) => {
+                self.validate_group_members(&members).await?;
+                let removed: HashSet<_> = members.into_iter().collect();
+                current.members.retain(|m| !removed.contains(m));
+            }
+            GroupChange::SetEnabled(enable) => {
+                current.status = if enable { STATUS_ENABLED } else { STATUS_DISABLED }.to_owned();
+            }
+        }
+        current.update_at = Some(OffsetDateTime::now_utc());
+        self.save_group_and_publish(group, &*edit, current).await
     }
 
     pub async fn add_users_to_group(&self, group: &str, members: Vec<String>) -> Result<OffsetDateTime> {
@@ -2267,7 +2315,17 @@ where
 
         let cached_mapped_policy = cache.group_policies.get(name).cloned();
         drop(cache);
+        self.describe_group(name, gi, cached_mapped_policy).await
+    }
 
+    pub(crate) async fn get_group_description_with_revision(&self, name: &str) -> Result<(GroupDesc, Option<[u8; 16]>)> {
+        let record = self.api.group_record(name).await?;
+        let cached_policy = self.cache.snapshot().group_policies.get(name).cloned();
+        let desc = self.describe_group(name, record.group, cached_policy).await?;
+        Ok((desc, record.revision))
+    }
+
+    async fn describe_group(&self, name: &str, gi: GroupInfo, cached_mapped_policy: Option<MappedPolicy>) -> Result<GroupDesc> {
         let mapped_policy = if let Some(policy) = cached_mapped_policy {
             Some(policy)
         } else {

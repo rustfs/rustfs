@@ -29,6 +29,20 @@ pub trait GroupEdit: Send + Sync {
     async fn delete_empty(&self) -> Result<()>;
 }
 
+/// A single operation on an existing group. Empty membership changes are invalid.
+pub enum GroupChange {
+    AddMembers(Vec<String>),
+    RemoveMembers(Vec<String>),
+    SetEnabled(bool),
+}
+
+/// Group data and the storage generation read from the same object. A legacy
+/// record without a generation can be displayed, but not conditionally changed.
+pub struct GroupRecord {
+    pub group: GroupInfo,
+    pub revision: Option<[u8; 16]>,
+}
+
 #[async_trait::async_trait]
 pub trait Store: Clone + Send + Sync + 'static {
     fn has_watcher(&self) -> bool;
@@ -111,6 +125,14 @@ pub trait Store: Clone + Send + Sync + 'static {
     /// save/delete and local cache publication; dropping it releases the transaction lock.
     async fn begin_group_edit(&self, _name: &str) -> Result<(Box<dyn GroupEdit>, Option<GroupInfo>)> {
         Err(crate::error::Error::other("backend does not support serialized group edits"))
+    }
+    /// Load a group and its durable revision together. Policy bindings live in a separate record.
+    async fn group_record(&self, _name: &str) -> Result<GroupRecord> {
+        Err(crate::error::Error::other("backend does not support group revisions"))
+    }
+    /// Exclude both group edits and direct object rewrites from this read through publication.
+    async fn begin_group_update(&self, _name: &str) -> Result<(Box<dyn GroupEdit>, GroupRecord)> {
+        Err(crate::error::Error::other("backend does not support conditional group edits"))
     }
     async fn save_group_info(&self, name: &str, item: GroupInfo) -> Result<()>;
     async fn delete_group_info(&self, name: &str) -> Result<()>;

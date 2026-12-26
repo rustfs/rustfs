@@ -59,6 +59,12 @@ pub enum Error {
     #[error("group already exists")]
     GroupAlreadyExists,
 
+    #[error("group revision mismatch")]
+    GroupRevisionMismatch,
+
+    #[error("group revision unavailable")]
+    GroupRevisionUnavailable,
+
     #[error("invalid arguments specified")]
     InvalidArgument,
 
@@ -133,6 +139,8 @@ impl Clone for Error {
             Error::PolicyInUse => Error::PolicyInUse,
             Error::GroupNotEmpty => Error::GroupNotEmpty,
             Error::GroupAlreadyExists => Error::GroupAlreadyExists,
+            Error::GroupRevisionMismatch => Error::GroupRevisionMismatch,
+            Error::GroupRevisionUnavailable => Error::GroupRevisionUnavailable,
             Error::InvalidArgument => Error::InvalidArgument,
             Error::IamSysNotInitialized => Error::IamSysNotInitialized,
             Error::InvalidAccessKeyLength => Error::InvalidAccessKeyLength,

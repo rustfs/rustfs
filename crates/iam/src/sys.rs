@@ -20,10 +20,10 @@ use crate::federation::OIDC_VIRTUAL_PARENT_CLAIM;
 use crate::manager::extract_jwt_claims;
 use crate::manager::get_default_policies;
 use crate::manager::{IamCache, IamSyncMetricsSnapshot, UserPolicySnapshot};
-use crate::store::GroupInfo;
 use crate::store::MappedPolicy;
 use crate::store::Store;
 use crate::store::UserType;
+use crate::store::{GroupChange, GroupInfo};
 use crate::utils::{extract_claims, extract_claims_allow_expired, extract_claims_allow_missing_exp};
 use crate::{
     notify_iam_delete_policy, notify_iam_delete_user, notify_iam_load_group, notify_iam_load_policy,
@@ -2175,6 +2175,38 @@ where
         Box::pin(async move { self.store.get_group_description(group).await })
     }
 
+    /// Read status and members together with their durable revision. Policy
+    /// bindings are independent. Legacy groups can have no usable revision.
+    ///
+    /// # Errors
+    /// Returns an error if the group is missing or its records cannot be read.
+    pub fn get_group_description_with_revision<'a>(
+        &'a self,
+        group: &'a str,
+    ) -> BoxFuture<'a, Result<(GroupDesc, Option<[u8; 16]>)>> {
+        Box::pin(async move { self.store.get_group_description_with_revision(group).await })
+    }
+
+    /// Change only an existing group whose locked storage revision matches.
+    /// Removing the last member keeps the group. Re-read after an uncertain
+    /// result because a cancelled request may already have committed.
+    ///
+    /// # Errors
+    /// A stale revision returns [`Error::GroupRevisionMismatch`]. Missing groups,
+    /// unavailable revisions, invalid members and storage failures are rejected.
+    pub fn update_group_if_revision<'a>(
+        &'a self,
+        group: &'a str,
+        matches: impl FnOnce([u8; 16]) -> bool + Send + 'a,
+        change: GroupChange,
+    ) -> BoxFuture<'a, Result<GroupInfo>> {
+        Box::pin(async move {
+            let updated = self.store.update_group_if_revision(group, matches, change).await?;
+            self.notify_for_group(group).await;
+            Ok(updated)
+        })
+    }
+
     /// The stored group record itself (see `IamCache::get_group_info`).
     pub fn get_group_info<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Option<GroupInfo>> {
         Box::pin(async move { self.store.get_group_info(group).await })
@@ -3960,7 +3992,7 @@ mod tests {
     use crate::cache::{Cache, CacheEntity};
     use crate::error::Error;
     use crate::manager::get_default_policies;
-    use crate::store::{GroupEdit, GroupInfo, MappedPolicy, Store, UserType};
+    use crate::store::{GroupChange, GroupEdit, GroupInfo, GroupRecord, MappedPolicy, Store, UserType};
     use rustfs_credentials::{Credentials, init_global_action_credentials};
     use rustfs_policy::auth::{UserIdentity, get_new_credentials_with_metadata};
     use rustfs_policy::policy::Args;
@@ -6302,6 +6334,22 @@ mod tests {
             ))
         }
 
+        async fn group_record(&self, name: &str) -> Result<GroupRecord> {
+            let group = self
+                .saved_groups
+                .lock()
+                .expect("saved groups")
+                .get(name)
+                .cloned()
+                .ok_or_else(|| Error::NoSuchGroup(name.to_owned()))?;
+            Ok(GroupRecord { group, revision: None })
+        }
+
+        async fn begin_group_update(&self, name: &str) -> Result<(Box<dyn GroupEdit>, GroupRecord)> {
+            let (edit, _) = self.begin_group_edit(name).await?;
+            Ok((edit, self.group_record(name).await?))
+        }
+
         async fn save_group_info(&self, name: &str, item: GroupInfo) -> Result<()> {
             if self.block_group_save.load(std::sync::atomic::Ordering::SeqCst) {
                 self.group_save_started.notify_one();
@@ -6561,6 +6609,26 @@ mod tests {
         })
         .await;
         (store, first, second)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn group_revision_missing_allows_reads_but_rejects_writes() {
+        let iam = test_iam_sys().await;
+        let group = "legacy-no-revision";
+        iam.create_group(group, vec![]).await.expect("create group");
+        let (description, revision) = iam
+            .get_group_description_with_revision(group)
+            .await
+            .expect("read legacy group");
+        assert_eq!(description.status, STATUS_ENABLED);
+        assert!(revision.is_none());
+        let result = iam
+            .update_group_if_revision(group, |_| panic!("no revision to match"), GroupChange::SetEnabled(false))
+            .await;
+        assert!(matches!(result, Err(Error::GroupRevisionUnavailable)));
+        assert_eq!(iam.get_group_description(group).await.unwrap().status, STATUS_ENABLED);
+        assert_eq!(iam.store.api.group_record(group).await.unwrap().group.status, STATUS_ENABLED);
     }
 
     #[tokio::test]
