@@ -199,9 +199,14 @@ pub(super) async fn authorize(
             | ops::post_v5_object_transfers::NAME
             | ops::post_v5_object_zip_downloads::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
+            | ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::NAME
             | ops::post_v5_recovery_records_by_record_export::NAME
+            | ops::post_v5_recovery_records_by_record_retry_transition::NAME
             | ops::post_v5_replication_diffs::NAME
+            | ops::post_v5_site_replication_add_sites::NAME
             | ops::post_v5_site_replication_edit_state::NAME
+            | ops::post_v5_site_replication_remove_sites::NAME
+            | ops::post_v5_site_replication_repair::NAME
             | ops::post_v5_site_replication_rotate_service_account::NAME
             | ops::post_v5_site_replication_test_network::NAME
             | ops::post_v5_site_resyncs::NAME
@@ -213,6 +218,8 @@ pub(super) async fn authorize(
             | ops::post_v5_tiers_clear::NAME
             | ops::post_v5_transition_jobs::NAME
             | ops::post_v5_transition_jobs_by_job_cancel::NAME
+            | ops::post_v5_transition_state_reconcile::NAME
+            | ops::post_v5_transition_transactions_by_transaction_reconcile::NAME
             | ops::post_v5_uploads::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
@@ -551,12 +558,31 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_object_transfers::NAME => Some((ops::post_v5_object_transfers::AUTH, None)),
         ops::post_v5_object_zip_downloads::NAME => Some((ops::post_v5_object_zip_downloads::AUTH, None)),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
+        ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::NAME => Some((
+            ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::AUTH,
+            Some(AdminAction::SetTierAction),
+        )),
         ops::post_v5_recovery_records_by_record_export::NAME => {
             Some((ops::post_v5_recovery_records_by_record_export::AUTH, Some(AdminAction::SetTierAction)))
         }
+        ops::post_v5_recovery_records_by_record_retry_transition::NAME => Some((
+            ops::post_v5_recovery_records_by_record_retry_transition::AUTH,
+            Some(AdminAction::SetTierAction),
+        )),
         ops::post_v5_replication_diffs::NAME => Some((ops::post_v5_replication_diffs::AUTH, None)),
+        ops::post_v5_site_replication_add_sites::NAME => {
+            Some((ops::post_v5_site_replication_add_sites::AUTH, Some(AdminAction::SiteReplicationAddAction)))
+        }
         ops::post_v5_site_replication_edit_state::NAME => Some((
             ops::post_v5_site_replication_edit_state::AUTH,
+            Some(AdminAction::SiteReplicationOperationAction),
+        )),
+        ops::post_v5_site_replication_remove_sites::NAME => Some((
+            ops::post_v5_site_replication_remove_sites::AUTH,
+            Some(AdminAction::SiteReplicationRemoveAction),
+        )),
+        ops::post_v5_site_replication_repair::NAME => Some((
+            ops::post_v5_site_replication_repair::AUTH,
             Some(AdminAction::SiteReplicationOperationAction),
         )),
         ops::post_v5_site_replication_rotate_service_account::NAME => Some((
@@ -590,6 +616,13 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_transition_jobs_by_job_cancel::NAME => {
             Some((ops::post_v5_transition_jobs_by_job_cancel::AUTH, Some(AdminAction::SetTierAction)))
         }
+        ops::post_v5_transition_state_reconcile::NAME => {
+            Some((ops::post_v5_transition_state_reconcile::AUTH, Some(AdminAction::SetTierAction)))
+        }
+        ops::post_v5_transition_transactions_by_transaction_reconcile::NAME => Some((
+            ops::post_v5_transition_transactions_by_transaction_reconcile::AUTH,
+            Some(AdminAction::SetTierAction),
+        )),
         ops::post_v5_uploads::NAME => Some((ops::post_v5_uploads::AUTH, None)),
         ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME => Some((
             ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::AUTH,
@@ -1655,6 +1688,41 @@ mod tests {
             (
                 ops::post_v5_transition_jobs_by_job_cancel::NAME,
                 ops::post_v5_transition_jobs_by_job_cancel::AUTH,
+                Some(AdminAction::SetTierAction),
+            ),
+            (
+                ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::NAME,
+                ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::AUTH,
+                Some(AdminAction::SetTierAction),
+            ),
+            (
+                ops::post_v5_recovery_records_by_record_retry_transition::NAME,
+                ops::post_v5_recovery_records_by_record_retry_transition::AUTH,
+                Some(AdminAction::SetTierAction),
+            ),
+            (
+                ops::post_v5_site_replication_add_sites::NAME,
+                ops::post_v5_site_replication_add_sites::AUTH,
+                Some(AdminAction::SiteReplicationAddAction),
+            ),
+            (
+                ops::post_v5_site_replication_remove_sites::NAME,
+                ops::post_v5_site_replication_remove_sites::AUTH,
+                Some(AdminAction::SiteReplicationRemoveAction),
+            ),
+            (
+                ops::post_v5_site_replication_repair::NAME,
+                ops::post_v5_site_replication_repair::AUTH,
+                Some(AdminAction::SiteReplicationOperationAction),
+            ),
+            (
+                ops::post_v5_transition_state_reconcile::NAME,
+                ops::post_v5_transition_state_reconcile::AUTH,
+                Some(AdminAction::SetTierAction),
+            ),
+            (
+                ops::post_v5_transition_transactions_by_transaction_reconcile::NAME,
+                ops::post_v5_transition_transactions_by_transaction_reconcile::AUTH,
                 Some(AdminAction::SetTierAction),
             ),
             (operations::NAME, operations::AUTH, None),
