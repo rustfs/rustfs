@@ -50,6 +50,7 @@ pub(super) async fn sweep(
 ) -> Result<Option<String>, StorageError> {
     let root = prefix(store.id);
     let page = store
+        .clone()
         .list_objects_v2(RUSTFS_META_BUCKET, &root, cursor.clone(), None, 64, false, None, false)
         .await?;
     for object in &page.objects {
