@@ -121,6 +121,28 @@ pub struct TierProofStatus {
 }
 
 impl TierProofStatus {
+    /// Stable identity of the reference check, including after the tier is removed.
+    pub fn mutation_id(&self) -> Uuid {
+        self.mutation_id
+    }
+
+    /// Durable phase, independent of transient scan counters and idle time.
+    pub fn phase(&self) -> &'static str {
+        match self.state {
+            ProofState::Scanning => "SCANNING",
+            ProofState::Cancelling => "CANCELLING",
+            ProofState::TimingOut => "TIMING_OUT",
+            ProofState::Committing => "COMMITTING",
+            ProofState::Aborting => "ABORTING",
+            ProofState::CancelCleanupPending => "CANCEL_CLEANUP_PENDING",
+            ProofState::TimeoutCleanupPending => "TIMEOUT_CLEANUP_PENDING",
+            ProofState::Cancelled => "CANCELLED",
+            ProofState::TimedOut => "TIMED_OUT",
+            ProofState::Committed => "COMMITTED",
+            ProofState::Aborted => "ABORTED",
+        }
+    }
+
     /// Returns whether cancellation has been accepted and is still being processed.
     pub fn is_cancelling(&self) -> bool {
         matches!(self.state, ProofState::Cancelling | ProofState::CancelCleanupPending)

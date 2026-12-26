@@ -14075,7 +14075,10 @@ async fn active_proof_keeps_live_progress_after_cancellation_is_accepted() {
     tokio::time::advance(Duration::from_millis(47)).await;
     assert!(!progress.seal());
     tokio::time::advance(Duration::from_secs(2)).await;
-    let status = serde_json::to_value(control.status("COLD-A")).unwrap();
+    let report = control.status("COLD-A");
+    assert_eq!(report.mutation_id(), intent.mutation_id);
+    assert_eq!(report.phase(), "CANCELLING");
+    let status = serde_json::to_value(report).unwrap();
     assert_eq!(status["state"], "cancelling");
     assert_eq!(status["progressSeq"], 5);
     assert_eq!(status["idleMillis"], 47);

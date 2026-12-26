@@ -13,6 +13,9 @@
 // limitations under the License.
 #![allow(unused_variables, unused_mut, unused_must_use)]
 
+mod reads_v5;
+pub(super) use reads_v5::{GetLatestTierMutationV5Handler, GetTierMutationV5Handler, GetTierStatsV5Handler, VerifyTierV5Handler};
+
 use super::tier_lists_v5::authorize_list_tiers;
 use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
