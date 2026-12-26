@@ -7629,6 +7629,7 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         resync_status: _,
         pending_rotation: _,
         rotation_receipts: _,
+        ordinary_removals: _,
         pending_remove: _,
         pending_remove_v2: _,
         remove_v2_receipts: _,
