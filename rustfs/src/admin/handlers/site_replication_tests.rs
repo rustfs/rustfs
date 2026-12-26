@@ -319,6 +319,7 @@ fn replicated_sts_item(item_type: &str) -> SRIAMItem {
             session_token: "not-a-valid-session-token".to_string(),
             parent_user: "replicated-sts-parent".to_string(),
             parent_policy_mapping: String::new(),
+            parent_updated_at: None,
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
         }),
         updated_at: Some(OffsetDateTime::UNIX_EPOCH),

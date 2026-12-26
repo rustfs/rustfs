@@ -211,6 +211,18 @@ pub struct IamSys<T> {
     roles_map: HashMap<ARN, String>,
 }
 
+/// The two stamps are captured under the same parent lock. Site peers share
+/// the parent write timestamp, while each store owns its own STS generation.
+pub struct StsPublication {
+    pub updated_at: OffsetDateTime,
+    pub parent_updated_at: Option<OffsetDateTime>,
+}
+
+enum SessionParent {
+    Authenticated(String),
+    Replicated(OffsetDateTime),
+}
+
 struct ResourcePolicyAuth {
     identity_policy: Policy,
     owner: bool,
@@ -1128,30 +1140,55 @@ where
         cred: &'a Credentials,
         authenticated_parent: &'a Credentials,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { Ok(self.publish_parent_session(cred, authenticated_parent).await?.updated_at) })
+    }
+
+    pub fn publish_parent_session<'a>(
+        &'a self,
+        cred: &'a Credentials,
+        authenticated_parent: &'a Credentials,
+    ) -> BoxFuture<'a, Result<StsPublication>> {
+        if cred.parent_user != authenticated_parent.access_key {
+            return Box::pin(async { Err(IamError::IAMActionNotAllowed) });
+        }
+        self.publish_session(cred, SessionParent::Authenticated(authenticated_parent.secret_key.clone()))
+    }
+
+    /// Accept a verified site-replication session only for the exact regular
+    /// parent snapshot that issued it. Never adopt a delayed session into a
+    /// newer local generation, even when the parent name is reused.
+    pub async fn replicate_parent_session(&self, cred: &Credentials, parent_updated_at: OffsetDateTime) -> Result<()> {
+        if cred.claims.as_ref().and_then(|c| c.get("parent")).and_then(Value::as_str) != Some(cred.parent_user.as_str())
+            || !cred.is_temp()
+            || !cred.is_valid()
+            || cred.expiration.is_none()
+            || cred.is_service_account()
+            || crate::is_root_access_key(&cred.parent_user)
+        {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        self.publish_session(cred, SessionParent::Replicated(parent_updated_at))
+            .await?;
+        Ok(())
+    }
+
+    fn publish_session<'a>(&'a self, cred: &'a Credentials, source: SessionParent) -> BoxFuture<'a, Result<StsPublication>> {
         Box::pin(async move {
             let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
             let iam = self.clone();
             let cred = cred.clone();
-            let authenticated_parent = authenticated_parent.clone();
             runtime
-                .spawn(async move { iam.set_temp_user_from_parent_inner(&cred, &authenticated_parent).await })
+                .spawn(async move { iam.set_temp_user_from_parent_inner(&cred, source).await })
                 .await
                 .map_err(Error::other)?
         })
     }
 
-    async fn set_temp_user_from_parent_inner(
-        &self,
-        cred: &Credentials,
-        authenticated_parent: &Credentials,
-    ) -> Result<OffsetDateTime> {
-        if cred.parent_user != authenticated_parent.access_key {
-            return Err(IamError::IAMActionNotAllowed);
-        }
+    async fn set_temp_user_from_parent_inner(&self, cred: &Credentials, source: SessionParent) -> Result<StsPublication> {
         let parent_lock = self.store.cache.parent_mutation_lock(&cred.parent_user);
         let _parent_guard = parent_lock.lock().await;
-        let (parent, generation) = if crate::is_root_access_key(&cred.parent_user) {
-            (crate::root_credentials::credentials().ok_or(IamError::IAMActionNotAllowed)?, None)
+        let (parent, generation, parent_updated_at) = if crate::is_root_access_key(&cred.parent_user) {
+            (crate::root_credentials::credentials().ok_or(IamError::IAMActionNotAllowed)?, None, None)
         } else {
             let (identity, _) = self
                 .store
@@ -1159,13 +1196,17 @@ where
                 .regular_user_revision(&cred.parent_user)
                 .await?
                 .ok_or(IamError::IAMActionNotAllowed)?;
-            (identity.credentials, identity.sts_generation)
+            (identity.credentials, identity.sts_generation, identity.update_at)
         };
-        if parent.access_key != cred.parent_user
+        let matches = match source {
+            SessionParent::Authenticated(secret_key) => bool::from(parent.secret_key.as_bytes().ct_eq(secret_key.as_bytes())),
+            SessionParent::Replicated(stamp) => parent_updated_at == Some(stamp),
+        };
+        if !matches
+            || parent.access_key != cred.parent_user
             || !parent.is_valid()
             || parent.is_temp()
             || parent.is_service_account()
-            || !bool::from(parent.secret_key.as_bytes().ct_eq(authenticated_parent.secret_key.as_bytes()))
         {
             return Err(IamError::IAMActionNotAllowed);
         }
@@ -1179,7 +1220,10 @@ where
             return Err(IamError::IAMActionNotAllowed);
         }
         self.notify_for_user(&cred.access_key, true).await;
-        Ok(updated_at)
+        Ok(StsPublication {
+            updated_at,
+            parent_updated_at,
+        })
     }
 
     pub fn is_temp_user<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(bool, String)>> {
@@ -7642,6 +7686,50 @@ mod tests {
             parent_user: parent.to_string(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn replicated_parent_session_requires_matching_snapshot_and_fences_rotation() {
+        let issuer = test_iam_sys().await;
+        let peer = test_iam_sys().await;
+        let name = "replicated-session-parent";
+        let mut args = AddOrUpdateUserReq {
+            secret_key: "first-fixture-secret".into(),
+            status: rustfs_madmin::AccountStatus::Enabled,
+            policy: None,
+        };
+        let stamp = issuer.create_user(name, &args).await.expect("source parent");
+        let parent = issuer.get_user(name).await.expect("parent");
+        let mut session = rotation_test_session(name, "session-for-peer");
+        session.claims = Some(HashMap::from([("parent".to_owned(), Value::from(name))]));
+        let published = issuer
+            .publish_parent_session(&session, &parent.credentials)
+            .await
+            .expect("publish");
+        assert_eq!(published.parent_updated_at, Some(stamp));
+        assert!(peer.replicate_parent_session(&session, stamp).await.is_err());
+        peer.create_user_at(name, &args, stamp).await.expect("replicate parent");
+        let local = peer.get_user(name).await.expect("peer parent");
+        assert!(local.sts_generation.is_some());
+        assert_ne!(local.sts_generation, parent.sts_generation);
+        let mut wrong_parent = session.clone();
+        wrong_parent.claims = Some(HashMap::from([("parent".to_owned(), Value::from("different"))]));
+        assert!(peer.replicate_parent_session(&wrong_parent, stamp).await.is_err());
+        let newer = stamp + time::Duration::seconds(1);
+        assert!(peer.replicate_parent_session(&session, newer).await.is_err());
+        peer.replicate_parent_session(&session, stamp)
+            .await
+            .expect("same source revision");
+        let (stored, valid) = peer.check_key(&session.access_key).await.expect("replicated session");
+        assert!(valid);
+        assert_eq!(stored.expect("local identity").sts_generation, local.sts_generation);
+
+        args.secret_key = "next-fixture-secret".into();
+        peer.create_user_at(name, &args, newer).await.expect("rotate peer");
+        assert!(!peer.check_key(&session.access_key).await.expect("old session").1);
+        assert!(peer.replicate_parent_session(&session, stamp).await.is_err());
+        assert!(!peer.check_key(&session.access_key).await.expect("delayed delivery").1);
     }
 
     #[tokio::test]

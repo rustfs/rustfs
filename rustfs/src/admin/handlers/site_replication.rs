@@ -7347,10 +7347,22 @@ fn apply_iam_sts_account_item<'a>(
             claims: Some(claims),
             ..Default::default()
         };
-        iam_sys
-            .set_temp_user(&sts_credential.access_key, &cred, compatibility_policy)
-            .await
-            .map_err(ApiError::from)?;
+        if let Some(stamp) = sts_credential.parent_updated_at {
+            if compatibility_policy.is_some()
+                || cred
+                    .claims
+                    .as_ref()
+                    .is_some_and(|c| c.contains_key(OIDC_VIRTUAL_PARENT_CLAIM))
+            {
+                return Err(s3_error!(InvalidRequest, "Unexpected regular parent revision"));
+            }
+            iam_sys.replicate_parent_session(&cred, stamp).await.map_err(ApiError::from)?;
+        } else {
+            iam_sys
+                .set_temp_user(&sts_credential.access_key, &cred, compatibility_policy)
+                .await
+                .map_err(ApiError::from)?;
+        }
         Ok(())
     })
 }

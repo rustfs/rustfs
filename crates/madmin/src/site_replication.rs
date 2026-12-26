@@ -225,6 +225,14 @@ pub struct SRSTSCredential {
     pub parent_user: String,
     #[serde(rename = "parentPolicyMapping", default, skip_serializing_if = "String::is_empty")]
     pub parent_policy_mapping: String,
+    /// Original regular-user write replicated before this session was issued.
+    #[serde(
+        rename = "parentUpdatedAt",
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_updated_at: Option<OffsetDateTime>,
     #[serde(rename = "apiVersion", skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
 }
