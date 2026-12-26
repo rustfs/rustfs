@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::Quantifier;
 use super::func::InnerFunc;
 use super::key::Key;
 use super::key_name::{AwsKeyName, KeyName};
@@ -26,12 +27,22 @@ pub(super) fn key_empty_string_is_absent(key: &Key) -> bool {
 }
 
 impl BoolFunc {
-    pub fn evaluate_bool(&self, values: &HashMap<String, Vec<String>>) -> bool {
+    pub(crate) fn evaluate_bool_with_quantifier(&self, quantifier: Quantifier, values: &HashMap<String, Vec<String>>) -> bool {
         for inner in self.0.iter() {
-            if !match values.get(inner.key.name().as_str()).and_then(|x| x.first()) {
-                Some(x) => inner.values.0.to_string().as_str() == x,
-                None => false,
-            } {
+            let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
+                if quantifier == Quantifier::ForAllValues {
+                    continue;
+                }
+                return false;
+            };
+
+            let expected = if inner.values.0 { "true" } else { "false" };
+            let predicate = |value: &String| value == expected;
+            let holds = match quantifier {
+                Quantifier::None | Quantifier::ForAnyValue => rvalues.iter().any(predicate),
+                Quantifier::ForAllValues => rvalues.iter().all(predicate),
+            };
+            if !holds {
                 return false;
             }
         }
@@ -39,24 +50,31 @@ impl BoolFunc {
         true
     }
 
+    #[cfg(test)]
     pub fn evaluate_null(&self, values: &HashMap<String, Vec<String>>) -> bool {
+        self.evaluate_null_with_quantifier(Quantifier::None, values)
+    }
+
+    pub(crate) fn evaluate_null_with_quantifier(&self, quantifier: Quantifier, values: &HashMap<String, Vec<String>>) -> bool {
         for inner in self.0.iter() {
             // An empty string is the condition map's representation of an unknown
             // client address, so only aws:SourceIp counts an empty value as absent
             // for Null. Other keys keep empty values as present.
-            let len = values
-                .get(inner.key.name().as_str())
-                .map(|values| {
-                    if key_empty_string_is_absent(&inner.key) {
-                        values.iter().filter(|value| !value.is_empty()).count()
-                    } else {
-                        values.len()
-                    }
-                })
-                .unwrap_or(0);
-            let r = if inner.values.0 { len == 0 } else { len != 0 };
-
-            if !r {
+            let is_null = values.get(inner.key.name().as_str()).is_none_or(|present| {
+                if key_empty_string_is_absent(&inner.key) {
+                    present.iter().all(String::is_empty)
+                } else {
+                    present.is_empty()
+                }
+            });
+            // `Null` explicitly tests key presence/absence in the request context rather
+            // than quantifying over element values: `ForAllValues:Null` with `"false"` must
+            // not vacuously pass when the key is missing, and `ForAnyValue:Null` with `"true"`
+            // must still match when the key is absent.
+            let holds = match quantifier {
+                Quantifier::None | Quantifier::ForAllValues | Quantifier::ForAnyValue => is_null == inner.values.0,
+            };
+            if !holds {
                 return false;
             }
         }

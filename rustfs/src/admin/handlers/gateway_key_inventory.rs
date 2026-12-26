@@ -25,7 +25,7 @@
 //! absent from the report because this store refuses them on every write
 //! (`is_valid_object_prefix`), so no stored key can carry one.
 
-use crate::admin::auth::authorize_admin_envelope;
+use crate::admin::auth::{AdminResourceScope, authenticate_envelope_credentials, validate_admin_request_with_bucket_object};
 use crate::admin::handlers::owned_admin_json_response;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
@@ -225,41 +225,87 @@ pub fn register_gateway_key_inventory_route(r: &mut S3Router<AdminOperation>) ->
     Ok(())
 }
 
+fn gateway_key_inventory_gate_actions() -> Vec<Action> {
+    vec![Action::AdminAction(AdminAction::InspectDataAction)]
+}
+
 pub struct GatewayKeyInventoryHandler {}
 
 #[async_trait::async_trait]
 impl Operation for GatewayKeyInventoryHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::InspectDataAction)]).await?;
+        let input_cred = req
+            .credentials()
+            .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "get cred failed"))?;
+        let (cred, owner) = authenticate_envelope_credentials(input_cred).await?;
         let query = parse_inventory_query(req.uri().query())?;
-        let store =
-            current_object_store_handle().ok_or_else(|| s3::error(S3ErrorCode::InternalError, "object store not initialized"))?;
+        let actions = gateway_key_inventory_gate_actions();
 
-        let buckets = match query.bucket {
+        let (store, buckets) = match query.bucket {
             Some(bucket) => {
+                validate_admin_request_with_bucket_object(
+                    req.headers(),
+                    &cred,
+                    owner,
+                    false,
+                    actions.clone(),
+                    req.envelope(),
+                    AdminResourceScope::bucket(&bucket),
+                )
+                .await?;
                 if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket) {
                     return Err(s3::error(
                         S3ErrorCode::InvalidRequest,
                         "vector storage buckets are excluded from S3 gateway key inventory",
                     ));
                 }
-                vec![bucket]
+                let store = current_object_store_handle()
+                    .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "object store not initialized"))?;
+                (store, vec![bucket])
             }
-            None => store
-                .list_bucket(&BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?
-                .into_iter()
-                .map(|bucket| bucket.name)
-                .filter(|name| {
-                    !crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(name)
-                })
-                .collect(),
+            None => {
+                validate_admin_request_with_bucket_object(
+                    req.headers(),
+                    &cred,
+                    owner,
+                    false,
+                    actions.clone(),
+                    req.envelope(),
+                    AdminResourceScope::bucket_object("", ""),
+                )
+                .await?;
+                let store = current_object_store_handle()
+                    .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "object store not initialized"))?;
+                let buckets: Vec<String> = store
+                    .list_bucket(&BucketOptions::default())
+                    .await
+                    .map_err(ApiError::from)?
+                    .into_iter()
+                    .map(|bucket| bucket.name)
+                    .filter(|name| {
+                        !crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(name)
+                    })
+                    .collect();
+                for bucket in &buckets {
+                    validate_admin_request_with_bucket_object(
+                        req.headers(),
+                        &cred,
+                        owner,
+                        false,
+                        actions.clone(),
+                        req.envelope(),
+                        AdminResourceScope::bucket(bucket),
+                    )
+                    .await?;
+                }
+                (store, buckets)
+            }
         };
 
         let mut report = GatewayKeyInventoryReport::new(query.max_findings);
         for bucket in buckets {
             report.begin_bucket();
+            let mut last_authorized_key: Option<String> = None;
             let (mut marker, mut version_marker) = (None, None);
             loop {
                 let page = store
@@ -268,6 +314,19 @@ impl Operation for GatewayKeyInventoryHandler {
                     .await
                     .map_err(ApiError::from)?;
                 for object in &page.objects {
+                    if last_authorized_key.as_deref() != Some(object.name.as_str()) {
+                        validate_admin_request_with_bucket_object(
+                            req.headers(),
+                            &cred,
+                            owner,
+                            true,
+                            actions.clone(),
+                            req.envelope(),
+                            AdminResourceScope::bucket_object(&bucket, &object.name),
+                        )
+                        .await?;
+                        last_authorized_key = Some(object.name.clone());
+                    }
                     report.record(&bucket, &object.name);
                 }
                 if !page.is_truncated || (page.next_marker.is_none() && page.next_version_idmarker.is_none()) {
@@ -424,5 +483,206 @@ mod tests {
             .await
             .expect_err("a request without credentials must be refused");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn ghsa_6277_gateway_key_inventory_scopes_gate_to_target() {
+        let production = include_str!("gateway_key_inventory.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("authenticate_envelope_credentials("));
+        assert!(production.contains("gateway_key_inventory_gate_actions()"));
+        assert!(production.contains("validate_admin_request_with_bucket_object("));
+        assert!(production.contains("AdminResourceScope::bucket(&bucket)"));
+        assert!(production.contains("AdminResourceScope::bucket_object(\"\", \"\")"));
+        assert!(production.contains("AdminResourceScope::bucket(bucket)"));
+        assert!(production.contains("AdminResourceScope::bucket_object(&bucket, &object.name)"));
+        assert!(!production.contains("authorize_admin_envelope("));
+    }
+
+    #[test]
+    fn ghsa_cq6h_gateway_key_inventory_scopes_inspect_data_to_bucket() {
+        let production = include_str!("gateway_key_inventory.rs")
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .expect("production source must precede tests");
+        assert!(production.contains("validate_admin_request_with_bucket_object("));
+        assert!(production.contains("AdminResourceScope::bucket(&bucket)"));
+        assert!(production.contains("AdminResourceScope::bucket(bucket)"));
+    }
+}
+
+#[cfg(all(test, not(feature = "license")))]
+mod ghsa_6277_tests {
+    use super::*;
+    use crate::admin::runtime_sources::AppContext;
+    use crate::runtime_sources::with_test_global_app_context;
+    use http::HeaderMap;
+    use rustfs_iam::store::{Store as _, UserType, object::IAM_CONFIG_PREFIX};
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::Policy;
+    use rustfs_s3_types::Body;
+    use std::sync::Arc;
+
+    const INVENTORY_ROUTE: &str = "/rustfs/admin/v3/gateway-key-inventory";
+
+    fn inventory_request(uri: &str, user: &str, secret: &str) -> AdminRequest {
+        crate::admin::operation::test_support::TestRequest::new(
+            Method::GET,
+            uri.parse::<http::Uri>().expect("valid inventory route"),
+        )
+        .headers(HeaderMap::new())
+        .extensions(http::Extensions::new())
+        .body(Body::from(String::new()))
+        .credentials(user, secret, None)
+        .build()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ghsa_6277_gateway_key_inventory_denies_restricted_bucket_and_unfiltered_scan() {
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("GATEWAYINVENTORYROOT".to_string()),
+            Some("gatewayInventoryRootSecret123".to_string()),
+        );
+        let temp = tempfile::tempdir().expect("gateway inventory test root");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(temp.path())
+            .disk_count(1)
+            .build()
+            .await;
+        env.make_bucket("restricted", false).await;
+        env.make_bucket("allowed", false).await;
+        env.make_bucket("shared", false).await;
+        env.put_object_bytes("allowed", "clean/report.txt", b"ok".to_vec()).await;
+        env.put_object_bytes("shared", "secret/bad%2Fkey", b"restricted-key".to_vec())
+            .await;
+        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&env.ecstore))
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore))
+            .await
+            .expect("build test IAM");
+
+        let deny_user = "inventory-deny";
+        let deny_secret = "inventoryDenySecret123";
+        let deny_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["*"]},{"Effect":"Deny","Action":["admin:InspectData"],"Resource":["arn:aws:s3:::restricted/*","arn:aws:s3:::shared/secret/*"]}]}"#,
+        )
+        .expect("inventory deny policy parses");
+        iam.set_policy("inventory-deny-policy", deny_policy)
+            .await
+            .expect("store deny policy");
+        iam.create_user(
+            deny_user,
+            &AddOrUpdateUserReq {
+                secret_key: deny_secret.to_string(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create deny user");
+        iam.policy_db_set(deny_user, UserType::Reg, false, "inventory-deny-policy")
+            .await
+            .expect("attach deny policy");
+
+        let scoped_user = "inventory-scoped";
+        let scoped_secret = "inventoryScopedSecret123";
+        let scoped_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["arn:aws:s3:::allowed/*"]}]}"#,
+        )
+        .expect("inventory scoped policy parses");
+        iam.set_policy("inventory-scoped-policy", scoped_policy)
+            .await
+            .expect("store scoped policy");
+        iam.create_user(
+            scoped_user,
+            &AddOrUpdateUserReq {
+                secret_key: scoped_secret.to_string(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create scoped user");
+        iam.policy_db_set(scoped_user, UserType::Reg, false, "inventory-scoped-policy")
+            .await
+            .expect("attach scoped policy");
+
+        let allow_user = "inventory-allow";
+        let allow_secret = "inventoryAllowSecret123";
+        let allow_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:InspectData"],"Resource":["*"]}]}"#,
+        )
+        .expect("inventory allow policy parses");
+        iam.set_policy("inventory-allow-policy", allow_policy)
+            .await
+            .expect("store allow policy");
+        iam.create_user(
+            allow_user,
+            &AddOrUpdateUserReq {
+                secret_key: allow_secret.to_string(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create allow user");
+        iam.policy_db_set(allow_user, UserType::Reg, false, "inventory-allow-policy")
+            .await
+            .expect("attach allow policy");
+
+        let context = Arc::new(AppContext::with_default_interfaces(
+            Arc::clone(&env.ecstore),
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+
+        with_test_global_app_context(context, async {
+            let restricted = format!("{INVENTORY_ROUTE}?bucket=restricted");
+            let shared = format!("{INVENTORY_ROUTE}?bucket=shared");
+            let allowed = format!("{INVENTORY_ROUTE}?bucket=allowed");
+            let error = GatewayKeyInventoryHandler {}
+                .call(inventory_request(&restricted, deny_user, deny_secret), Params::new())
+                .await
+                .expect_err("filtered restricted bucket must be denied");
+            assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+            let error = GatewayKeyInventoryHandler {}
+                .call(inventory_request(&shared, deny_user, deny_secret), Params::new())
+                .await
+                .expect_err("bucket containing keys under a denied prefix must fail closed");
+            assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+            let error = GatewayKeyInventoryHandler {}
+                .call(inventory_request(INVENTORY_ROUTE, deny_user, deny_secret), Params::new())
+                .await
+                .expect_err("unfiltered scan including a restricted bucket must fail closed");
+            assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+            let response = GatewayKeyInventoryHandler {}
+                .call(inventory_request(&allowed, deny_user, deny_secret), Params::new())
+                .await
+                .expect("non-denied bucket remains accessible");
+            assert_eq!(response.into_parts().0, StatusCode::OK);
+
+            let response = GatewayKeyInventoryHandler {}
+                .call(inventory_request(&allowed, scoped_user, scoped_secret), Params::new())
+                .await
+                .expect("bucket wildcard allow may scan its allowed bucket");
+            assert_eq!(response.into_parts().0, StatusCode::OK);
+            let error = GatewayKeyInventoryHandler {}
+                .call(inventory_request(INVENTORY_ROUTE, scoped_user, scoped_secret), Params::new())
+                .await
+                .expect_err("bucket-only allow must not run a cluster-wide unfiltered scan");
+            assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+
+            let response = GatewayKeyInventoryHandler {}
+                .call(inventory_request(&restricted, allow_user, allow_secret), Params::new())
+                .await
+                .expect("broad allow may scan restricted bucket");
+            assert_eq!(response.into_parts().0, StatusCode::OK);
+        })
+        .await;
     }
 }
