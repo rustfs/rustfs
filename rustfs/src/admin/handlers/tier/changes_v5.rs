@@ -41,6 +41,12 @@ fn unavailable() -> S3Error {
     s3_error!(ServiceUnavailable)
 }
 
+fn conflict(code: &'static str) -> S3Error {
+    let mut error = S3Error::new(S3ErrorCode::Custom(code.into()));
+    error.set_status_code(StatusCode::CONFLICT);
+    error
+}
+
 async fn authorize(req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<[u8; 32]> {
     if store.id.is_nil() || !object_store_from_envelope(req.envelope()).is_some_and(|live| Arc::ptr_eq(&live, store)) {
         return Err(unavailable());
@@ -225,19 +231,15 @@ fn render(config: &TierConfig, etag: Option<String>) -> Value {
 fn update_error(err: TierConfigUpdateError) -> S3Error {
     match err {
         TierConfigUpdateError::StaleRevision => etag_mismatch(),
-        TierConfigUpdateError::Mutation(err) if err.code == ERR_TIER_ALREADY_EXISTS.code => {
-            let mut conflict = S3Error::new(S3ErrorCode::Custom("TierAlreadyExists".into()));
-            conflict.set_status_code(StatusCode::CONFLICT);
-            conflict
-        }
+        TierConfigUpdateError::Mutation(err) if err.code == ERR_TIER_ALREADY_EXISTS.code => conflict("TierAlreadyExists"),
         TierConfigUpdateError::Mutation(err) if err.code == ERR_TIER_NOT_FOUND.code => s3_error!(NoSuchKey),
-        TierConfigUpdateError::Mutation(err)
+        // The final reference proof runs during publication, after the initial backend checks.
+        TierConfigUpdateError::Mutation(err) | TierConfigUpdateError::Publish(err)
             if err.code == ERR_TIER_BACKEND_NOT_EMPTY.code || err.code == ERR_TIER_BACKEND_IN_USE.code =>
         {
-            let mut used = S3Error::new(S3ErrorCode::Custom("TierInUse".into()));
-            used.set_status_code(StatusCode::CONFLICT);
-            used
+            conflict("TierInUse")
         }
+        TierConfigUpdateError::Publish(err) if err.code == "TierMutationCancelled" => conflict("TierMutationCancelled"),
         TierConfigUpdateError::Mutation(err) if err.status_code.is_client_error() => invalid(),
         // Provider errors can contain remote URLs and credential diagnostics.
         _ => unavailable(),

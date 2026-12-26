@@ -984,6 +984,10 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         let body = error_details(status, "FAILED_PRECONDITION", "TIER_IN_USE", "The tier is still in use.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "TierMutationCancelled" {
+        let body = error_details(status, "ABORTED", "TIER_MUTATION_CANCELLED", "The tier mutation was cancelled.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "GroupAlreadyExists" {
         let body = error_details(status, "ALREADY_EXISTS", "GROUP_ALREADY_EXISTS", "The group already exists.");
         return Ok(AdminResponse::new(status, Body::from(body)));
