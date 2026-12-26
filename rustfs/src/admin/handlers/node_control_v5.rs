@@ -5,7 +5,7 @@
 
 use super::admin_v5::{etag_mismatch, read_json_body, valid_etag};
 use super::bucket_settings_v5::present_request_id;
-use super::cluster_v5::{authorize, local_node_generation};
+use super::cluster_v5::{authorize_with_credentials, local_node_generation};
 use super::mutation_receipt_v5::{Admission, Request};
 use super::{recovery_identity, system};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -82,7 +82,7 @@ fn check_target(node: &str, etag: Option<&str>, local: &(String, String)) -> S3R
 async fn control(
     mut req: AdminRequest,
     params: Params<'_, '_>,
-    app: Arc<AppContext>,
+    (app, credential): (Arc<AppContext>, rustfs_credentials::Credentials),
     command: Command,
 ) -> S3Result<AdminResponse> {
     if !cfg!(unix) {
@@ -101,7 +101,13 @@ async fn control(
 
     // A restarted process may acknowledge an earlier accepted request for the
     // same node. Only fresh work requires the currently running generation.
-    let replay = Request::new(&req, command.method(), body.request_id.as_deref(), &(&node, &body.etag, &body.reason))?;
+    let replay = Request::for_owner(
+        &req,
+        command.method(),
+        body.request_id.as_deref(),
+        &(&node, &body.etag, &body.reason),
+        || Ok(super::operation_claims_v5::credential_digest(&credential)),
+    )?;
     if let Some(receipt) = replay.lookup(&store).await? {
         return owned_json_response(StatusCode::OK, &receipt);
     }
@@ -123,16 +129,16 @@ async fn control(
 #[async_trait::async_trait]
 impl Operation for RestartNodeV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let app = authorize(&req, AdminAction::ServiceRestartAdminAction).await?;
-        control(req, params, app, Command::Restart).await
+        let authorized = authorize_with_credentials(&req, AdminAction::ServiceRestartAdminAction).await?;
+        control(req, params, authorized, Command::Restart).await
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for StopNodeV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let app = authorize(&req, AdminAction::ServiceStopAdminAction).await?;
-        control(req, params, app, Command::Stop).await
+        let authorized = authorize_with_credentials(&req, AdminAction::ServiceStopAdminAction).await?;
+        control(req, params, authorized, Command::Stop).await
     }
 }
 

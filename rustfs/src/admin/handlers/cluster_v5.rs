@@ -70,8 +70,15 @@ fn no_query(req: &AdminRequest) -> S3Result<()> {
 }
 
 pub(super) async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppContext>> {
+    authorize_with_credentials(req, action).await.map(|(context, _)| context)
+}
+
+pub(super) async fn authorize_with_credentials(
+    req: &AdminRequest,
+    action: AdminAction,
+) -> S3Result<(Arc<AppContext>, rustfs_credentials::Credentials)> {
     let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-    authorize_admin_envelope_with_context_and_scope(
+    let credential = authorize_admin_envelope_with_context_and_scope(
         req.envelope(),
         vec![Action::AdminAction(action)],
         AdminResourceScope::bucket_object("", ""),
@@ -80,7 +87,7 @@ pub(super) async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Resu
     if !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &context)) {
         return Err(s3_error!(ServiceUnavailable));
     }
-    Ok(context)
+    Ok((context, credential))
 }
 
 fn identity_hash(domain: &str, deployment: Uuid, key: &str) -> String {
