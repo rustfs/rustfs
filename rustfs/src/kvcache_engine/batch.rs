@@ -154,6 +154,18 @@ pub(crate) struct WriteHeader {
     pub view: Option<u64>,
 }
 
+impl WriteHeader {
+    pub(crate) fn validate(&self) -> EngineResult<()> {
+        if self.items.len() > MAX_BATCH_KEYS {
+            return Err(EngineError::InvalidRequest(format!(
+                "{} keys in one request; the limit is {MAX_BATCH_KEYS}",
+                self.items.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// `placement-view` reply: everything a client needs to route keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -387,6 +399,11 @@ mod tests {
             view: None,
         };
         assert!(too_many.validate().is_err());
+        let too_many_writes = WriteHeader {
+            items: vec![item("k", 0); MAX_BATCH_KEYS + 1],
+            view: None,
+        };
+        assert!(too_many_writes.validate().is_err());
         assert_eq!(
             serde_json::to_value(WriteResult::Error("down".to_owned())).expect("json"),
             serde_json::json!({"result": "error", "message": "down"})

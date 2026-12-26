@@ -628,6 +628,13 @@ fn validate_site_replication_admin_request<'a>(
     authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)])
 }
 
+fn validate_site_replication_admin_request_with_owner<'a>(
+    req: &'a AdminRequest,
+    action: AdminAction,
+) -> BoxFuture<'a, S3Result<(rustfs_credentials::Credentials, bool)>> {
+    crate::admin::auth::authorize_admin_envelope_with_owner(req.envelope(), vec![Action::AdminAction(action)])
+}
+
 pub(crate) fn reject_site_replicator_on_public_admin(cred: &rustfs_credentials::Credentials) -> S3Result<()> {
     if cred.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
         return Err(s3_error!(
@@ -646,6 +653,10 @@ pub(crate) fn reject_site_replicator_on_public_admin(cred: &rustfs_credentials::
 /// configured site replicator service account (or an in-flight rotation's
 /// target service account).
 fn require_site_replicator_on_peer_route(cred: &rustfs_credentials::Credentials, state: &SiteReplicationState) -> S3Result<()> {
+    require_site_replicator_key_on_peer_route(&cred.access_key, state)
+}
+
+fn require_site_replicator_key_on_peer_route(access_key: &str, state: &SiteReplicationState) -> S3Result<()> {
     if !state.enabled() {
         return Err(s3_error!(InvalidRequest, "site replication is not enabled"));
     }
@@ -658,13 +669,142 @@ fn require_site_replicator_on_peer_route(cred: &rustfs_credentials::Credentials,
     if current_key.is_empty() && pending_key.is_none() {
         return Err(s3_error!(InvalidRequest, "site replication is not enabled"));
     }
-    let matches_current = !current_key.is_empty() && cred.access_key == current_key;
-    let matches_pending = pending_key.is_some_and(|key| cred.access_key == key);
+    let matches_current = !current_key.is_empty() && access_key == current_key;
+    let matches_pending = pending_key.is_some_and(|key| access_key == key);
     if !matches_current && !matches_pending {
         return Err(s3_error!(
             AccessDenied,
             "site replication peer routes accept only the site replicator service account"
         ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PeerJoinCaller {
+    access_key: String,
+    owner_parent: Option<String>,
+    is_service_account: bool,
+}
+
+impl PeerJoinCaller {
+    fn from_authenticated(cred: &rustfs_credentials::Credentials, caller_is_owner: bool) -> Self {
+        let unrestricted_owner = caller_is_owner && !rustfs_iam::sys::claims_have_policy_boundary(cred.claims_or_empty());
+        let owner_parent = unrestricted_owner
+            .then(|| {
+                if cred.parent_user.is_empty() {
+                    cred.access_key.clone()
+                } else {
+                    cred.parent_user.clone()
+                }
+            })
+            .filter(|parent| !parent.is_empty());
+        Self {
+            access_key: cred.access_key.clone(),
+            owner_parent,
+            is_service_account: cred.is_service_account(),
+        }
+    }
+
+    fn is_owner(&self) -> bool {
+        self.owner_parent.is_some()
+    }
+}
+
+/// A bootstrap peer join is a peer-provisioning operation: only an unrestricted
+/// owner/root identity may create peer credentials, while steady-state joins
+/// (such as a service-account rotation) must present the active configured
+/// site-replicator service account. A delegated `admin:SiteReplicationAdd`
+/// principal is not a peer.
+fn authorize_peer_join_caller(caller: &PeerJoinCaller, state: &SiteReplicationState) -> S3Result<()> {
+    if caller.is_owner() {
+        return Ok(());
+    }
+    if caller.is_service_account && state.enabled() && !caller.access_key.is_empty() {
+        let configured_replicator = state.service_account_access_key == caller.access_key
+            || state
+                .pending_rotation
+                .as_ref()
+                .is_some_and(|pending| pending.access_key == caller.access_key);
+        if configured_replicator {
+            return require_site_replicator_key_on_peer_route(&caller.access_key, state);
+        }
+    }
+    Err(s3_error!(
+        AccessDenied,
+        "peer join requires the owner identity or the configured site replicator service account"
+    ))
+}
+
+/// Validate that a peer join may only provision the fixed site-replicator
+/// service account. Bootstrap joins from the owner must name the owner as the
+/// service-account parent and must not reset an account owned by another
+/// parent; the configured replicator service account may only rotate an
+/// already-existing replicator secret without rebinding its parent.
+fn validate_peer_join_service_account(
+    join_req: &SRPeerJoinReq,
+    caller: &PeerJoinCaller,
+    existing_parent: Option<&str>,
+) -> S3Result<()> {
+    if !join_req.svc_acct_access_key.is_empty() && join_req.svc_acct_access_key != SITE_REPLICATOR_SERVICE_ACCOUNT {
+        return Err(s3_error!(
+            AccessDenied,
+            "peer join may only provision the site replicator service account"
+        ));
+    }
+    if join_req.svc_acct_access_key.is_empty() && join_req.svc_acct_secret_key.is_empty() {
+        if !join_req.svc_acct_parent.trim().is_empty() {
+            let Some(owner_parent) = caller.owner_parent.as_deref() else {
+                return Err(s3_error!(
+                    AccessDenied,
+                    "peer join service account parent requires the authenticated owner"
+                ));
+            };
+            if join_req.svc_acct_parent != owner_parent {
+                return Err(s3_error!(
+                    AccessDenied,
+                    "peer join service account parent must match the authenticated owner"
+                ));
+            }
+            if let Some(existing_parent) = existing_parent
+                && existing_parent != owner_parent
+            {
+                return Err(s3_error!(
+                    AccessDenied,
+                    "peer join cannot reset a site replicator service account owned by another parent"
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if join_req.svc_acct_access_key.is_empty() || join_req.svc_acct_secret_key.is_empty() {
+        return Err(s3_error!(
+            InvalidRequest,
+            "peer join service account access key and secret key must both be provided"
+        ));
+    }
+    if let Some(owner_parent) = caller.owner_parent.as_deref() {
+        if join_req.svc_acct_parent.trim().is_empty() {
+            return Err(s3_error!(InvalidRequest, "peer join service account parent is required"));
+        }
+        if join_req.svc_acct_parent != owner_parent {
+            return Err(s3_error!(
+                AccessDenied,
+                "peer join service account parent must match the authenticated owner"
+            ));
+        }
+        if let Some(existing_parent) = existing_parent
+            && existing_parent != owner_parent
+        {
+            return Err(s3_error!(
+                AccessDenied,
+                "peer join cannot reset a site replicator service account owned by another parent"
+            ));
+        }
+        return Ok(());
+    }
+    if existing_parent.is_none_or(|parent| parent.trim().is_empty()) {
+        return Err(s3_error!(AccessDenied, "peer join service account creation requires the owner identity"));
     }
     Ok(())
 }
@@ -1682,8 +1822,12 @@ fn apply_peer_join(
     join_req: SRPeerJoinReq,
     defer_sync_state_enable: bool,
 ) {
-    state.service_account_access_key = join_req.svc_acct_access_key;
-    state.service_account_parent = join_req.svc_acct_parent;
+    if !join_req.svc_acct_access_key.is_empty() {
+        state.service_account_access_key = join_req.svc_acct_access_key;
+    }
+    if !join_req.svc_acct_parent.is_empty() {
+        state.service_account_parent = join_req.svc_acct_parent;
+    }
     state.updated_at = join_req.updated_at.or_else(|| Some(OffsetDateTime::now_utc()));
     state.peers = normalize_join_peers_for_local(local_peer, join_req.peers);
     initialize_join_peer_sync_state(&mut state.peers, defer_sync_state_enable);
@@ -7009,6 +7153,7 @@ fn apply_iam_policy_item<'a>(
     incoming_updated_at: Option<OffsetDateTime>,
 ) -> BoxFuture<'a, S3Result<IamItemVerdict>> {
     Box::pin(async move {
+        crate::admin::handlers::policies::validate_policy_name(name)?;
         // Judge the item against the local document's own timestamp — the source
         // time of the edit that wrote it — so a delayed older body (or delete)
         // cannot overwrite a newer edit; once the document is deleted, its
@@ -8031,7 +8176,7 @@ fn admit_peer_join<F, Fut>(
     apply_iam: F,
 ) -> BoxFuture<'static, S3Result<PeerJoinOutcome>>
 where
-    F: FnOnce(SRPeerJoinReq) -> Fut + Send + 'static,
+    F: FnOnce(SRPeerJoinReq, SiteReplicationState) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<()>> + Send + 'static,
 {
     Box::pin(async move {
@@ -8052,7 +8197,7 @@ fn admit_peer_join_across_nodes<F, Fut>(
     apply_iam: F,
 ) -> BoxFuture<'static, S3Result<PeerJoinOutcome>>
 where
-    F: FnOnce(SRPeerJoinReq) -> Fut + Send + 'static,
+    F: FnOnce(SRPeerJoinReq, SiteReplicationState) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<()>> + Send + 'static,
 {
     Box::pin(async move {
@@ -8082,7 +8227,7 @@ where
                     return Ok(PeerJoinOutcome::Superseded(peer));
                 }
 
-                apply_iam(join_req.clone()).await?;
+                apply_iam(join_req.clone(), fresh.clone()).await?;
 
                 let incoming_updated_at = join_req.updated_at;
                 update_site_replication_state_when_changed(move |state| {
@@ -8109,32 +8254,53 @@ where
 
 /// Upsert the replication service account a peer join carries. No-op when the
 /// join brings no credentials.
-fn apply_peer_join_service_account(join_req: SRPeerJoinReq) -> BoxFuture<'static, S3Result<()>> {
+fn apply_peer_join_service_account(
+    join_req: SRPeerJoinReq,
+    state: SiteReplicationState,
+    caller: PeerJoinCaller,
+) -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
-        if join_req.svc_acct_access_key.is_empty() || join_req.svc_acct_secret_key.is_empty() {
+        authorize_peer_join_caller(&caller, &state)?;
+        if !join_req.svc_acct_access_key.is_empty() && join_req.svc_acct_access_key != SITE_REPLICATOR_SERVICE_ACCOUNT {
+            return Err(s3_error!(
+                AccessDenied,
+                "peer join may only provision the site replicator service account"
+            ));
+        }
+        if join_req.svc_acct_access_key.is_empty()
+            && join_req.svc_acct_secret_key.is_empty()
+            && join_req.svc_acct_parent.trim().is_empty()
+        {
             return Ok(());
         }
         let Some(iam_sys) = current_iam_handle() else {
             return Err(s3_error!(InvalidRequest, "iam not init"));
         };
 
-        if iam_sys.get_service_account(&join_req.svc_acct_access_key).await.is_ok() {
+        let existing_parent = match iam_sys.get_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT).await {
+            Ok((credentials, _)) => Some(credentials.parent_user),
+            Err(err) if is_missing_service_account_error(&err) => None,
+            Err(err) => return Err(ApiError::from(err).into()),
+        };
+        validate_peer_join_service_account(&join_req, &caller, existing_parent.as_deref())?;
+        if join_req.svc_acct_access_key.is_empty() {
+            return Ok(());
+        }
+
+        let session_policy = site_replicator_service_account_policy()?;
+        if existing_parent.is_some() {
             iam_sys
                 .update_service_account(
-                    &join_req.svc_acct_access_key,
+                    SITE_REPLICATOR_SERVICE_ACCOUNT,
                     UpdateServiceAccountOpts {
-                        session_policy: if join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
-                            Some(site_replicator_service_account_policy()?)
-                        } else {
-                            None
-                        },
+                        session_policy: Some(session_policy),
                         secret_key: Some(join_req.svc_acct_secret_key.clone()),
                         name: None,
                         description: None,
                         expiration: None,
                         status: None,
                         parent_user: None,
-                        allow_site_replicator_account: join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT,
+                        allow_site_replicator_account: true,
                     },
                 )
                 .await
@@ -8145,17 +8311,13 @@ fn apply_peer_join_service_account(join_req: SRPeerJoinReq) -> BoxFuture<'static
                     &join_req.svc_acct_parent,
                     None,
                     NewServiceAccountOpts {
-                        session_policy: if join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
-                            Some(site_replicator_service_account_policy()?)
-                        } else {
-                            None
-                        },
-                        access_key: join_req.svc_acct_access_key.clone(),
+                        session_policy: Some(session_policy),
+                        access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
                         secret_key: join_req.svc_acct_secret_key.clone(),
                         name: None,
                         description: None,
                         expiration: None,
-                        allow_site_replicator_account: join_req.svc_acct_access_key == SITE_REPLICATOR_SERVICE_ACCOUNT,
+                        allow_site_replicator_account: true,
                         claims: None,
                         status: None,
                     },
@@ -8194,7 +8356,13 @@ fn applied_join_response(peer: PeerInfo, initial_sync_error_message: String) -> 
 #[async_trait::async_trait]
 impl Operation for SRPeerJoinHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
+        let (cred, caller_is_owner) =
+            validate_site_replication_admin_request_with_owner(&req, AdminAction::SiteReplicationAddAction).await?;
+        let caller = PeerJoinCaller::from_authenticated(&cred, caller_is_owner);
+        if !caller.is_owner() {
+            let preflight_state = load_site_replication_state().await?;
+            authorize_peer_join_caller(&caller, &preflight_state)?;
+        }
         let bootstrap_token = site_replication_bootstrap_token(req.uri());
         let initial_sync_only = query_pairs(req.uri())
             .get("initial-sync")
@@ -8206,7 +8374,12 @@ impl Operation for SRPeerJoinHandler {
         let join_envelope: SRPeerJoinEnvelope = read_site_replication_json(req, &cred.secret_key, true).await?;
         let defer_sync_state_enable = join_envelope.defer_sync_state_enable;
         let defer_initial_sync = join_envelope.defer_initial_sync;
-        let join_req = join_envelope.request;
+        let mut join_req = join_envelope.request;
+        if !caller.is_owner() {
+            // Steady-state peer rotation sends the initiating site's local
+            // parent; preserve this site's persisted service-account parent.
+            join_req.svc_acct_parent.clear();
+        }
         validate_join_peer_snapshot(&join_req.peers)?;
 
         let _initial_sync_guard = if initial_sync_only {
@@ -8216,11 +8389,15 @@ impl Operation for SRPeerJoinHandler {
         };
         let committed = if initial_sync_only {
             let state = load_site_replication_state().await?;
+            authorize_peer_join_caller(&caller, &state)?;
             ensure_initial_sync_join_current(&state, &join_req)?;
             let local_peer = local_peer_at_endpoint(local_endpoint, &state);
             PeerJoinOutcome::Applied(Box::new(state), local_peer)
         } else {
-            admit_peer_join(local_endpoint, join_req, defer_sync_state_enable, apply_peer_join_service_account).await?
+            admit_peer_join(local_endpoint, join_req, defer_sync_state_enable, move |join_req, state| {
+                apply_peer_join_service_account(join_req, state, caller)
+            })
+            .await?
         };
         // Committed; the reverse-reachability probe and the bucket back-fill
         // run outside the transaction — their transport helpers' retry-event
