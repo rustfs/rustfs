@@ -224,10 +224,12 @@ impl SiteReplicationState {
     }
 }
 
+/// Load legacy peers by their original data endpoints. Conflicting persisted
+/// identities fail the load before any delivery state can be pruned.
 pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationState> {
     let mut state: SiteReplicationState = serde_json::from_slice(data)
         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("invalid site replication state: {e}")))?;
-    state.peers = normalize_peer_map_by_identity(state.peers);
+    state.peers = identity::normalize_persisted_peers(state.peers)?;
     if let Some(pending) = &state.pending_remove_v2 {
         validate_removal_plan(&pending.plan, &pending.plan.coordinator)
             .map_err(|_| s3_error!(InternalError, "invalid persisted decommission plan"))?;
@@ -460,15 +462,14 @@ pub(crate) fn load_site_replication_state_no_lock_write<'a>(
     })
 }
 
-/// Persist-or-clear under an already-held state object lock. Normalizes the
-/// peer map exactly once (the historical persist path normalized twice with
-/// two full clones — P2-22).
+/// Persist or clear under an already-held state object lock. Reject identity
+/// conflicts before either operation, including a collapse to one peer.
 pub fn persist_site_replication_state_no_lock<'a>(
     tx: &'a dyn ConfigObjectWriteTx,
     mut state: SiteReplicationState,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
-        state.peers = normalize_peer_map_by_identity(state.peers);
+        state.peers = identity::normalize_persisted_peers(state.peers)?;
         if state.peers.len() <= 1
             && state.pending_rotation.is_none()
             && !state.removal_pending()

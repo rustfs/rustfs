@@ -14,61 +14,49 @@
 
 use crate::admin::runtime_sources::{AppContext, current_app_context, current_object_store_handle_for_context};
 use crate::admin::storage_api::error::Error as StorageError;
-use crate::site_replication::identity::{
-    deployment_id_for_endpoint, mark_unknown_peer_sync_enabled, normalize_peer_map_by_identity_with,
-};
+use crate::site_replication::identity::{mark_unknown_peer_sync_enabled, normalize_persisted_peers};
 use crate::site_replication::state_lock::{SITE_REPLICATION_STATE_PATH, with_site_replication_state_lock_on};
 use crate::storage::storage_api::{read_config_no_lock, save_config_no_lock};
 use rustfs_madmin::PeerInfo;
-use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde_json::{Map, Value};
 use tracing::info;
 
 const SYNC_STATE_INITIALIZED_FIELD: &str = "sync_state_initialized";
 
-fn normalize_peers_map(peers: &Map<String, Value>, initialize_sync_state: bool) -> Map<String, Value> {
+fn normalize_peers_map(peers: &Map<String, Value>, initialize_sync_state: bool) -> S3Result<Map<String, Value>> {
     let mut valid_peers = std::collections::BTreeMap::<String, PeerInfo>::new();
-    let mut passthrough_invalid = Vec::<(String, Value)>::new();
+    let mut normalized = Map::new();
 
     for (key, value) in peers {
         match serde_json::from_value::<PeerInfo>(value.clone()) {
-            Ok(mut peer) => {
-                if peer.endpoint.is_empty() {
-                    passthrough_invalid.push((key.clone(), value.clone()));
-                    continue;
-                }
-                if peer.deployment_id.is_empty() {
-                    peer.deployment_id = deployment_id_for_endpoint(&peer.endpoint);
-                }
-                // Keep all parsed entries for identity-level normalization. Using the
-                // original JSON key avoids dropping records early on temporary
-                // deployment_id collisions.
+            Ok(peer) => {
+                // Preserve the original keys until all deployment IDs have been checked.
                 valid_peers.insert(key.clone(), peer);
             }
-            Err(_) => passthrough_invalid.push((key.clone(), value.clone())),
+            Err(_) => {
+                normalized.insert(key.clone(), value.clone());
+            }
         }
     }
 
-    let mut deduped_by_deployment = normalize_peer_map_by_identity_with(valid_peers, |peer| peer);
+    let mut deduped_by_deployment = normalize_persisted_peers(valid_peers)?;
     if initialize_sync_state && deduped_by_deployment.len() > 1 {
         mark_unknown_peer_sync_enabled(&mut deduped_by_deployment);
     }
 
-    let mut normalized = Map::new();
-    for (_, peer) in deduped_by_deployment {
-        let key = peer.deployment_id.clone();
-        if let Ok(value) = serde_json::to_value(peer) {
-            normalized.insert(key, value);
+    for (key, peer) in deduped_by_deployment {
+        let value = serde_json::to_value(peer).map_err(|_| s3_error!(InternalError, "serialize site replication peer failed"))?;
+        if normalized.insert(key, value).is_some() {
+            return Err(s3_error!(InternalError, "persisted site deployment ID conflicts with an unreadable peer"));
         }
     }
-    for (key, value) in passthrough_invalid {
-        normalized.entry(key).or_insert(value);
-    }
-    normalized
+    Ok(normalized)
 }
 
-fn normalize_site_replication_state_json(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    let mut state: Value = serde_json::from_slice(data).map_err(|e| format!("invalid site replication state: {e}"))?;
+fn normalize_site_replication_state_json(data: &[u8]) -> S3Result<Option<Vec<u8>>> {
+    let mut state: Value =
+        serde_json::from_slice(data).map_err(|_| s3_error!(InternalError, "invalid site replication state"))?;
     let Some(obj) = state.as_object_mut() else {
         return Ok(None);
     };
@@ -82,7 +70,7 @@ fn normalize_site_replication_state_json(data: &[u8]) -> Result<Option<Vec<u8>>,
     let Some(peers_obj) = obj.get("peers").and_then(|v| v.as_object()) else {
         return Ok(None);
     };
-    let normalized_peers = normalize_peers_map(peers_obj, !sync_state_initialized);
+    let normalized_peers = normalize_peers_map(peers_obj, !sync_state_initialized)?;
     if normalized_peers == *peers_obj && sync_state_initialized {
         return Ok(None);
     }
@@ -91,7 +79,7 @@ fn normalize_site_replication_state_json(data: &[u8]) -> Result<Option<Vec<u8>>,
     obj.insert("peers".to_string(), Value::Object(normalized_peers));
     obj.insert(SYNC_STATE_INITIALIZED_FIELD.to_string(), Value::Bool(true));
     let normalized =
-        serde_json::to_vec(&state).map_err(|e| format!("serialize normalized site replication state failed: {e}"))?;
+        serde_json::to_vec(&state).map_err(|_| s3_error!(InternalError, "serialize normalized site replication state failed"))?;
     info!(
         event = "site_replication_state_normalized",
         component = "admin",
@@ -106,8 +94,8 @@ fn normalize_site_replication_state_json(data: &[u8]) -> Result<Option<Vec<u8>>,
 
 /// Reload persisted site-replication state.
 ///
-/// RustFS does not currently keep a separate in-memory cache for this state,
-/// so "reload" means validating that the persisted JSON is readable.
+/// Validate and normalize stored peers under the state lock. An ambiguous
+/// identity aborts the reload without replacing the original state.
 pub async fn reload_site_replication_runtime_state_for_context(context: Option<&AppContext>) -> S3Result<()> {
     let Some(store) = current_object_store_handle_for_context(context) else {
         return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
@@ -121,9 +109,7 @@ pub async fn reload_site_replication_runtime_state_for_context(context: Option<&
     with_site_replication_state_lock_on(lock_store, move |write_guard| async move {
         match read_config_no_lock(store.clone(), SITE_REPLICATION_STATE_PATH).await {
             Ok(data) => {
-                if let Some(normalized) = normalize_site_replication_state_json(&data)
-                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e))?
-                {
+                if let Some(normalized) = normalize_site_replication_state_json(&data)? {
                     save_config_no_lock(store, SITE_REPLICATION_STATE_PATH, normalized, &write_guard)
                         .await
                         .map_err(|e| {
@@ -173,7 +159,7 @@ mod tests {
             "name": "local",
             "peers": {
                 "remote-http": peer_value("remote", "http://node-a.example.com:9000", "remote-http"),
-                "remote-https": peer_value("remote", "https://node-a.example.com:9000/", "remote-https")
+                "remote-https": peer_value("remote", "https://node-a.example.com:9000/", "")
             }
         }))
         .unwrap();
@@ -185,6 +171,7 @@ mod tests {
         let peers = value.get("peers").and_then(Value::as_object).unwrap();
 
         assert_eq!(peers.len(), 1);
+        assert_eq!(peers["remote-http"]["deploymentID"], "remote-http");
         let endpoint = peers
             .values()
             .next()
@@ -195,19 +182,34 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_state_json_is_idempotent() {
-        let data = serde_json::to_vec(&serde_json::json!({
+    fn test_normalize_state_json_is_idempotent_and_preserves_delivery_state() {
+        let endpoint = "HTTP://DATA.example.com:9000/";
+        let id = crate::site_replication::identity::deployment_id_for_endpoint(endpoint);
+        let original = serde_json::json!({
             "name": "local",
             "peers": {
-                "remote": peer_value("remote", "https://node-a.example.com:9000", "remote")
-            }
-        }))
-        .unwrap();
-
-        let first = normalize_site_replication_state_json(&data).unwrap();
-        let normalized_once = first.unwrap_or(data);
-        let second = normalize_site_replication_state_json(&normalized_once).unwrap();
-        assert!(second.is_none());
+                "legacy-index": peer_value("remote", endpoint, ""),
+                "local": peer_value("local", "https://local.example.com:9000", "local")
+            },
+            "retry_queue": [{"peer_endpoint": endpoint, "retry_count": 3, "edit_generation": 51}],
+            "edit_generation": 51,
+            "applied_edit_generations": {"local": 42}
+        });
+        let data = serde_json::to_vec(&original).expect("serialize legacy state");
+        let first = normalize_site_replication_state_json(&data)
+            .expect("upgrade")
+            .expect("missing deployment ID should be pinned");
+        let upgraded: Value = serde_json::from_slice(&first).expect("upgraded state");
+        assert_eq!(upgraded["peers"][&id]["endpoint"], endpoint);
+        assert_eq!(upgraded["peers"][&id]["deploymentID"], id);
+        for field in ["retry_queue", "edit_generation", "applied_edit_generations"] {
+            assert_eq!(upgraded[field], original[field]);
+        }
+        assert!(
+            normalize_site_replication_state_json(&first)
+                .expect("second upgrade")
+                .is_none()
+        );
     }
 
     #[test]
@@ -231,23 +233,22 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_state_json_preserves_entries_before_identity_dedupe() {
-        let data = serde_json::to_vec(&serde_json::json!({
-            "name": "local",
-            "peers": {
-                "peer-a": peer_value("remote-a", "https://node-a.example.com:9000", "dup"),
-                "peer-b": peer_value("remote-b", "https://node-b.example.com:9000", "dup")
-            }
-        }))
-        .unwrap();
-
-        let normalized = normalize_site_replication_state_json(&data)
-            .unwrap()
-            .expect("state should be normalized");
-        let value: Value = serde_json::from_slice(&normalized).unwrap();
-        let peers = value.get("peers").and_then(Value::as_object).unwrap();
-
-        assert_eq!(peers.len(), 2);
+    fn test_normalize_state_json_rejects_conflicting_identities_before_rewriting() {
+        for other in [
+            peer_value("remote-b", "https://node-b.example.com:9000", "dup"),
+            peer_value("remote-b", "http://NODE-A.example.com:9000/", "different"),
+            serde_json::json!({"endpoint": 123}),
+        ] {
+            let data = serde_json::to_vec(&serde_json::json!({
+                "peers": {
+                    "peer-a": peer_value("remote-a", "https://node-a.example.com:9000", "dup"),
+                    "dup": other
+                }
+            }))
+            .expect("serialize conflicting peers");
+            let error = normalize_site_replication_state_json(&data).expect_err("reload must fail before saving");
+            assert_eq!(error.code(), &S3ErrorCode::InternalError);
+        }
     }
 
     #[test]
