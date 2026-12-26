@@ -2081,6 +2081,22 @@ async fn retry_replacement(body: &[u8]) -> S3Result<AdminResponse> {
     }
 }
 
+pub(super) async fn collect_replacement_recovery_status(
+    context: &AppContext,
+) -> S3Result<(rustfs_heal::ReplacementRecoverySnapshot, ReplacementRecoveryClusterStatus)> {
+    let Some(endpoints) = context.endpoints().handle() else {
+        return Err(cluster_heal_status_unavailable("endpoint_topology_unavailable"));
+    };
+    let expected_nodes = endpoints.get_nodes().len();
+    if expected_nodes == 0 {
+        return Err(cluster_heal_status_unavailable("endpoint_topology_empty"));
+    }
+    let notification_system = context.notification_system().handle();
+    let local = rustfs_heal::current_replacement_recovery_snapshot().await;
+    let cluster = read_cluster_replacement_recovery_status(local.clone(), notification_system.as_deref(), expected_nodes).await?;
+    Ok((local, cluster))
+}
+
 pub struct ReplacementRecoveryStatusHandler {}
 
 #[async_trait::async_trait]
@@ -2091,17 +2107,7 @@ impl Operation for ReplacementRecoveryStatusHandler {
         let Some(context) = app_context_from_envelope(req.envelope()) else {
             return Err(cluster_heal_status_unavailable("server_not_initialized"));
         };
-        let Some(endpoints) = context.endpoints().handle() else {
-            return Err(cluster_heal_status_unavailable("endpoint_topology_unavailable"));
-        };
-        let expected_nodes = endpoints.get_nodes().len();
-        if expected_nodes == 0 {
-            return Err(cluster_heal_status_unavailable("endpoint_topology_empty"));
-        }
-        let notification_system = context.notification_system().handle();
-        let local = rustfs_heal::current_replacement_recovery_snapshot().await;
-        let cluster =
-            read_cluster_replacement_recovery_status(local.clone(), notification_system.as_deref(), expected_nodes).await?;
+        let (local, cluster) = collect_replacement_recovery_status(&context).await?;
         let local_blocked = rustfs_heal::current_replacement_recovery_blocks();
         let local_diagnostics = rustfs_heal::current_local_heal_recovery_diagnostics().await;
         let response = build_replacement_recovery_status_response(local, local_blocked, local_diagnostics, cluster);

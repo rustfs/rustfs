@@ -53,7 +53,7 @@ struct DecommissionQuery {
     page_token: Option<String>,
 }
 
-fn pool_id(id: &str) -> bool {
+pub(super) fn pool_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
