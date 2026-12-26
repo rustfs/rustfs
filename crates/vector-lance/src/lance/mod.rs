@@ -17,6 +17,7 @@ mod dataset;
 mod files;
 mod filter;
 mod initial;
+pub mod inverted;
 mod list_budget;
 mod manifest;
 mod object_store;
@@ -34,6 +35,11 @@ pub use dataset::{
     validate_record_keys,
 };
 pub use initial::{decode_initialization_payload, encode_initialization_payload, plan_initial_manifest};
+pub use inverted::{
+    DeletionFileKind, FieldCorpusBm25Stats, FieldInvertedConfiguration, FragmentBm25Stats, FragmentDeletionState,
+    FragmentInvertedHeader, FragmentInvertedIndex, InvertedArtifactRef, InvertedGroundTruthReport, InvertedIndexManifest,
+    InvertedPosting, InvertedScoredRow, InvertedTermEntry, RowFieldLength, SnapshotInvertedIndex,
+};
 pub use list_budget::{
     LIST_VECTORS_DEFAULT_ACQUIRE_TIMEOUT, LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES, LIST_VECTORS_MAX_DECODED_BYTES,
     LIST_VECTORS_MAX_PROCESSED_BYTES, ListVectorsBudgetError, ListVectorsMemoryBudget, ListVectorsPagePermit,
@@ -44,6 +50,7 @@ pub use object_store::ManagedObjectIoSnapshot;
 pub use schema::VectorDistanceMetric;
 pub use schema::{SearchConfiguration, TextBuild, VectorIndexManifestSpec, VectorIndexMode};
 mod text;
+pub use inverted::query::TextQueryObservation;
 pub use text::TextMatch;
 
 use std::{

@@ -43,6 +43,7 @@ pub(crate) struct QueryExecutionObservation {
     pub index_used: bool,
     pub fallback_reason: crate::table_catalog::VectorQueryFallbackReason,
     pub rows_read: u64,
+    pub text: crate::table_catalog::VectorTextQueryStats,
 }
 
 /// Opaque snapshot-scoped row locator used by pagination and metadata hydration.
@@ -120,6 +121,24 @@ pub(crate) fn index_from_catalog<B: TableCatalogObjectBackend>(
     super::lance::LanceManifestAdapter::<B>::index_from_catalog(entry)
 }
 
+/// All writers, including background work and candidate recovery, use the same activation policy.
+pub(crate) fn guarded_lance_adapter<B: TableCatalogObjectBackend>(
+    context: VectorOperationContext<B>,
+    name: CatalogName,
+    index: VectorIndexSpec,
+    limits: VectorIoLimits,
+    cache: Arc<VectorEngineCache>,
+) -> Result<super::lance::LanceManifestAdapter<B>, VectorManifestError> {
+    super::lance::LanceManifestAdapter::new_guarded(context, name, index, limits)?
+        .with_inverted_index_activation(inverted_index_activation_enabled())?
+        .with_numeric_proof_cache(cache)
+}
+
+fn inverted_index_activation_enabled() -> bool {
+    rustfs_utils::get_env_bool(rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_WRITE, false)
+        && rustfs_utils::get_env_bool(rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED, false)
+}
+
 pub(crate) struct VectorEngine<B: TableCatalogObjectBackend> {
     inner: super::lance::LanceManifestAdapter<B>,
 }
@@ -132,8 +151,7 @@ impl<B: TableCatalogObjectBackend> VectorEngine<B> {
         limits: VectorIoLimits,
         cache: Arc<VectorEngineCache>,
     ) -> Result<Self, VectorManifestError> {
-        let inner =
-            super::lance::LanceManifestAdapter::new_guarded(context, name, index, limits)?.with_numeric_proof_cache(cache)?;
+        let inner = guarded_lance_adapter(context, name, index, limits, cache)?;
         Ok(Self { inner })
     }
 
@@ -271,7 +289,9 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
         top_k: NonZeroUsize,
         filter: Option<ValidatedFilter>,
     ) -> Result<(Vec<QueryMatch>, QueryExecutionObservation), VectorDatasetError> {
-        use crate::table_catalog::{VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState, VectorQueryMode};
+        use crate::table_catalog::{
+            VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState, VectorQueryMode, VectorTextQueryStats,
+        };
 
         let (vector_matches, vector_obs) = if let Some(query) = query {
             let (rows, obs) = self
@@ -302,6 +322,7 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                     index_used: false,
                     fallback_reason: VectorQueryFallbackReason::None,
                     rows_read: 0,
+                    text: VectorTextQueryStats::default(),
                 },
                 |obs| QueryExecutionObservation {
                     mode: if obs.index_used {
@@ -315,11 +336,17 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                     index_used: obs.index_used,
                     fallback_reason: obs.fallback_reason,
                     rows_read: obs.rows_read,
+                    text: VectorTextQueryStats::default(),
                 },
             );
             return Ok((vectors, obs));
         }
-        let (text_matches, text_rows_read) = self.inner.text_matches_with_observation(fields, top_k, filter).await?;
+        let (text_matches, text_obs) = self.inner.search_text(fields, top_k, filter).await?;
+        let text = VectorTextQueryStats {
+            text_rows_scanned: text_obs.text_rows_scanned,
+            indexed_fragments: text_obs.indexed_fragments,
+            scanned_fragments: text_obs.scanned_fragments,
+        };
         let texts = text_matches.into_iter().map(|row| QueryMatch {
             key: row.key,
             locator: EngineRowLocator::from_raw(row.row_id),
@@ -328,16 +355,22 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
             fused: None,
         });
         let Some(vector_obs) = vector_obs else {
+            let index_used = text.indexed_fragments > 0;
             return Ok((
                 texts.collect(),
                 QueryExecutionObservation {
                     mode: VectorQueryMode::FullText,
-                    index_state: VectorQueryIndexState::QueryUsedIndex,
+                    index_state: if index_used {
+                        VectorQueryIndexState::QueryUsedIndex
+                    } else {
+                        VectorQueryIndexState::NotEligible
+                    },
                     ann_index_kind: Some(VectorIndexKind::FullText),
-                    index_built: true,
-                    index_used: true,
+                    index_built: index_used,
+                    index_used,
                     fallback_reason: VectorQueryFallbackReason::None,
-                    rows_read: text_rows_read,
+                    rows_read: text_obs.rows_read,
+                    text,
                 },
             ));
         };
@@ -383,7 +416,8 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                 index_built: vector_obs.index_built,
                 index_used: vector_obs.index_used,
                 fallback_reason: vector_obs.fallback_reason,
-                rows_read: vector_obs.rows_read.saturating_add(text_rows_read),
+                rows_read: vector_obs.rows_read.saturating_add(text_obs.rows_read),
+                text,
             },
         ))
     }
@@ -401,6 +435,26 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn inverted_index_activation_requires_write_and_fleet_confirmation() {
+        for (write, confirmed, expected) in [
+            (None, None, false),
+            (Some("true"), None, false),
+            (None, Some("true"), false),
+            (Some("true"), Some("invalid"), false),
+            (Some("true"), Some("true"), true),
+        ] {
+            temp_env::with_vars(
+                [
+                    (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_WRITE, write),
+                    (rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED, confirmed),
+                ],
+                || assert_eq!(inverted_index_activation_enabled(), expected),
+            );
+        }
+    }
 
     #[test]
     fn engine_row_locator_preserves_transparent_wire_encoding() {

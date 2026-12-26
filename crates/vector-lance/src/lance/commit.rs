@@ -96,6 +96,7 @@ struct AdapterState<B: TableCatalogObjectBackend> {
     guard: Option<Arc<VectorCatalogOperationGuard>>,
     definition: Option<VectorIndexDefinitionV1>,
     numeric_proofs: Arc<LanceNumericProofCache>,
+    inverted_index_activation: bool,
     maintenance_publication: Option<Arc<dyn MaintenancePublicationAuthorizer>>,
     #[cfg(test)]
     ann_completions: std::sync::atomic::AtomicUsize,
@@ -235,6 +236,7 @@ pub struct LanceNumericProofCache {
     session_caches: std::sync::OnceLock<SharedSessionCaches>,
     spill_store: std::sync::OnceLock<Arc<EncryptedSpillStore>>,
     list_vectors_budget: std::sync::OnceLock<Arc<super::ListVectorsMemoryBudget>>,
+    text_query_budget: OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Drop for LanceNumericProofCache {
@@ -246,6 +248,15 @@ impl Drop for LanceNumericProofCache {
 }
 
 impl LanceNumericProofCache {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn saturate_text_query_budget_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let budget = self.text_query_budget.get_or_init(super::inverted::query::new_budget);
+        budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(budget.available_permits()).expect("bounded query capacity"))
+            .expect("idle query budget")
+    }
+
     pub fn list_vectors_budget(&self) -> Arc<super::ListVectorsMemoryBudget> {
         Arc::clone(
             self.list_vectors_budget
@@ -385,6 +396,19 @@ impl LanceNumericProofCache {
 }
 
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
+    /// Permit the first inverted manifest only after the entire fleet supports it.
+    /// Existing inverted manifests always keep their coverage and version history.
+    ///
+    /// # Errors
+    /// Returns an error if the adapter is already shared.
+    pub fn with_inverted_index_activation(mut self, enabled: bool) -> Result<Self, LanceManifestError> {
+        let state = Arc::get_mut(&mut self.inner).ok_or(LanceManifestError::ResourceMismatch {
+            reason: "inverted index activation must be bound before sharing the adapter",
+        })?;
+        state.inverted_index_activation = enabled;
+        Ok(self)
+    }
+
     pub fn with_maintenance_control(
         self,
         control: crate::table_catalog::VectorMaintenanceControl,
@@ -502,6 +526,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 guard: None,
                 definition: None,
                 numeric_proofs,
+                inverted_index_activation: false,
                 maintenance_publication: None,
                 #[cfg(test)]
                 ann_completions: std::sync::atomic::AtomicUsize::new(0),
@@ -582,7 +607,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             .await?;
             let proof = self
                 .inner
-                .validate_candidate_dataset_files(&mut validated, &reference, None, &request.index.search, Some(true))
+                .validate_candidate_dataset_files(&mut validated, &reference, None, &request.index.search, Some(true), None)
                 .await?;
             let prepared = validated.into_prepared(request.parts, &request.index, reference)?;
             Ok(if let Some(proof) = proof {
@@ -1300,14 +1325,63 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         super::text::search(&self.dataset, &self.info.index.search, fields, top_k, filter).await
     }
 
+    /// Search live rows of this committed snapshot, using the persisted inverted index
+    /// for covered fragments and scanning the remaining fragments.
+    ///
+    /// # Errors
+    /// Returns an error for invalid fields or limits, unavailable or inconsistent
+    /// committed data, or a lost operation guard. No partial ranking is returned.
+    pub fn search_text<'a>(
+        &'a self,
+        fields: &'a [(&'a str, &'a str)],
+        top_k: std::num::NonZeroUsize,
+        filter: Option<crate::filter::ValidatedFilter>,
+    ) -> BoxFuture<'a, Result<(Vec<super::TextMatch>, super::TextQueryObservation), DatasetError>> {
+        Box::pin(async move {
+            let result = if let Some(manifest) = self.inverted_manifest()? {
+                let source = super::inverted::query::TextSource {
+                    budget: self
+                        .owner
+                        .numeric_proofs
+                        .text_query_budget
+                        .get_or_init(super::inverted::query::new_budget),
+                    dataset: &self.dataset,
+                    objects: &self.owner.objects,
+                    resource: &self.owner.resource,
+                    config: &self.info.index.search,
+                };
+                source
+                    .search(&manifest, fields, top_k, filter, super::inverted::query::PROJECTION_CACHE_BYTES)
+                    .await?
+            } else {
+                let (matches, rows_read) =
+                    super::text::search_with_rows_read(&self.dataset, &self.info.index.search, fields, top_k, filter).await?;
+                let observed = super::TextQueryObservation {
+                    rows_read,
+                    text_rows_scanned: rows_read,
+                    indexed_fragments: 0,
+                    scanned_fragments: if rows_read == 0 {
+                        0
+                    } else {
+                        self.dataset.manifest().fragments.len() as u64
+                    },
+                };
+                (matches, observed)
+            };
+            self.owner.check_guard()?;
+            Ok(result)
+        })
+    }
+
     pub async fn text_matches_with_observation(
         &self,
         fields: &[(&str, &str)],
         top_k: std::num::NonZeroUsize,
         filter: Option<crate::filter::ValidatedFilter>,
     ) -> Result<(Vec<super::TextMatch>, u64), DatasetError> {
-        self.owner.check_guard()?;
-        super::text::search_with_rows_read(&self.dataset, &self.info.index.search, fields, top_k, filter).await
+        self.search_text(fields, top_k, filter)
+            .await
+            .map(|(matches, obs)| (matches, obs.rows_read))
     }
 
     pub fn query_matches<'a>(
@@ -1630,6 +1704,145 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         }
         .boxed()
     }
+
+    /// Decode and validate the persisted per-field, per-fragment inverted index manifest
+    /// bound to this committed snapshot, if any full-text search configuration is active or retained.
+    pub fn inverted_manifest(&self) -> Result<Option<super::inverted::InvertedIndexManifest>, DatasetError> {
+        self.owner.check_guard()?;
+        Ok(super::inverted::InvertedIndexManifest::decode_from_manifest(
+            self.dataset.manifest(),
+            Some(&self.owner.resource),
+            Some(&self.info.index.search),
+        )?)
+    }
+
+    /// Read, SHA-256 checksum-verify, and decode every persisted inverted index artifact
+    /// referenced by this committed snapshot.
+    pub fn read_inverted_index(&self) -> BoxFuture<'_, Result<Option<super::inverted::SnapshotInvertedIndex>, DatasetError>> {
+        Box::pin(async move {
+            let Some(inverted_manifest) = self.inverted_manifest()? else {
+                return Ok(None);
+            };
+            let snapshot = super::inverted::read_snapshot_inverted_index(
+                &self.owner.objects,
+                &self.owner.resource,
+                inverted_manifest,
+                self.info.index.search.clone(),
+                self.dataset.manifest().fragments.len(),
+            )
+            .await?;
+            self.owner.check_guard()?;
+            Ok(Some(snapshot))
+        })
+    }
+
+    /// Verify this snapshot's persisted inverted index artifacts field-by-field and fragment-by-fragment
+    /// against a fresh ground-truth inverted index rebuilt from scratch over the live dataset.
+    pub fn verify_inverted_index_against_ground_truth(
+        &self,
+    ) -> BoxFuture<'_, Result<super::inverted::InvertedGroundTruthReport, DatasetError>> {
+        Box::pin(async move {
+            self.owner.check_guard()?;
+            let persisted = self.read_inverted_index().await?;
+            let ground_truth = super::inverted::build_ground_truth_from_dataset(
+                &self.dataset,
+                &self.owner.resource,
+                &self.info.index,
+                persisted.as_ref().map(|idx| &idx.manifest),
+            )
+            .await?;
+
+            let mut active_fields = Vec::new();
+            let mut building_fields = Vec::new();
+            for field_name in self.info.index.search.fields.keys() {
+                if self.info.index.search.is_building(field_name) {
+                    building_fields.push(field_name.clone());
+                } else {
+                    active_fields.push(field_name.clone());
+                }
+            }
+
+            let Some(persisted) = persisted else {
+                if (!self.info.index.search.fields.is_empty() && !self.dataset.manifest().fragments.is_empty())
+                    || !ground_truth.is_empty()
+                {
+                    return Err(LanceManifestError::ReferenceMismatch {
+                        reason: "configured full-text snapshot is missing persisted inverted index coverage",
+                    }
+                    .into());
+                }
+                let mut field_stats = BTreeMap::new();
+                for (idx, (field_name, language)) in self.info.index.search.fields.iter().enumerate() {
+                    field_stats.insert(
+                        field_name.clone(),
+                        super::inverted::FieldCorpusBm25Stats {
+                            field_name: field_name.clone(),
+                            config_version: (idx as u64) + 1,
+                            language: language.clone(),
+                            building: self.info.index.search.is_building(field_name),
+                            covered_fragments: 0,
+                            live_rows: 0,
+                            num_docs: 0,
+                            total_tokens: 0,
+                            doc_frequencies: BTreeMap::new(),
+                        },
+                    );
+                }
+                return Ok(super::inverted::InvertedGroundTruthReport {
+                    active_fields,
+                    building_fields,
+                    verified_artifacts: 0,
+                    field_stats,
+                });
+            };
+
+            if persisted.fragments != ground_truth {
+                return Err(LanceManifestError::ReferenceMismatch {
+                    reason: "persisted inverted index artifacts differ from fresh ground-truth dataset rebuild",
+                }
+                .into());
+            }
+
+            let total_fragments = self.dataset.manifest().fragments.len();
+            let mut field_stats = BTreeMap::new();
+            for field_name in self.info.index.search.fields.keys() {
+                let stats = persisted
+                    .corpus_bm25_stats(field_name)
+                    .ok_or(LanceManifestError::ReferenceMismatch {
+                        reason: "persisted inverted index omits corpus BM25 stats for configured field",
+                    })?;
+                if !stats.building && stats.covered_fragments != total_fragments {
+                    return Err(LanceManifestError::ReferenceMismatch {
+                        reason: "active full-text field does not cover every live dataset fragment",
+                    }
+                    .into());
+                }
+                field_stats.insert(field_name.clone(), stats);
+            }
+
+            self.owner.check_guard()?;
+            Ok(super::inverted::InvertedGroundTruthReport {
+                active_fields,
+                building_fields,
+                verified_artifacts: persisted.fragments.len(),
+                field_stats,
+            })
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn try_read_bound_auxiliary_object<'a>(
+        &'a self,
+        key: &'a CatalogObjectKey,
+    ) -> BoxFuture<'a, Result<bytes::Bytes, LanceManifestError>> {
+        Box::pin(async move {
+            self.owner.check_guard()?;
+            self.owner
+                .objects
+                .read_data_bytes(key, super::inverted::MAX_INVERTED_ARTIFACT_BYTES as u64)
+                .await
+        })
+    }
 }
 
 impl<B: TableCatalogObjectBackend> AdapterState<B> {
@@ -1923,7 +2136,8 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                             .indices()
                             .iter()
                             .try_fold(count, |count, index| count.checked_add(index.files.as_ref().map_or(0, Vec::len)))
-                    });
+                    })
+                    .and_then(|count| count.checked_add(validated.inverted().map_or(0, |inv| inv.artifacts.len())));
                 if references.is_none_or(|count| count > limit) {
                     return Err(LanceManifestError::ReadLimitExceeded {
                         length: references.unwrap_or(usize::MAX) as u64,
@@ -1932,7 +2146,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 }
             }
             let proof = if validate_candidate_files {
-                self.validate_candidate_dataset_files(&mut validated, reference, base_descriptor, decoded.search(), None)
+                self.validate_candidate_dataset_files(&mut validated, reference, base_descriptor, decoded.search(), None, None)
                     .await?
             } else {
                 self.bind_committed_dataset_files(&mut validated, reference).await?
@@ -1966,6 +2180,11 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
             self.check_guard()?;
             let mut references = super::files::manifest_objects(validated.manifest(), &self.resource)?;
             references.extend(super::files::index_references(validated.indices(), &self.resource)?);
+            references.extend(super::files::inverted_references(
+                validated.inverted(),
+                validated.manifest(),
+                &self.resource,
+            )?);
             {
                 let mut file_checks = stream::iter(references.clone())
                     .map(|object| async move { self.objects.bind_data_reference(&object).await })
@@ -2023,6 +2242,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         base_descriptor: Option<&'a LanceManifestDescriptorV1>,
         search: &'a super::SearchConfiguration,
         batch_numeric_eligible: Option<bool>,
+        known_verified_inverted: Option<&'a std::collections::BTreeSet<uuid::Uuid>>,
     ) -> BoxFuture<'a, Result<Option<CatalogRetirementValidation>, LanceManifestError>> {
         Box::pin(async move {
             use lance_table::format::pb::transaction::Operation;
@@ -2057,6 +2277,26 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 .validate()
                 .await
                 .map_err(|source| LanceManifestError::engine("validate Dataset files", source))?;
+            if let Some(inverted) = validated.inverted() {
+                for artifact in &inverted.artifacts {
+                    if known_verified_inverted.is_some_and(|known| known.contains(&artifact.artifact_id)) {
+                        continue;
+                    }
+                    let field_cfg = inverted
+                        .fields
+                        .get(&artifact.field_name)
+                        .ok_or(LanceManifestError::ReferenceMismatch {
+                            reason: "candidate inverted artifact references an unconfigured field",
+                        })?;
+                    super::inverted::verify_candidate_artifact(
+                        &self.objects,
+                        &self.resource,
+                        artifact,
+                        field_cfg.language.as_deref(),
+                    )
+                    .await?;
+                }
+            }
 
             let (numeric_eligible, ann_partitions) = if validated.manifest().fragments.is_empty() {
                 (Some(true), None)
@@ -2172,6 +2412,11 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
     ) -> Result<Vec<crate::table_catalog::CatalogManagedObjectIdentity>, LanceManifestError> {
         let mut objects = super::files::manifest_objects(validated.manifest(), &self.resource)?;
         objects.extend(super::files::index_references(validated.indices(), &self.resource)?);
+        objects.extend(super::files::inverted_references(
+            validated.inverted(),
+            validated.manifest(),
+            &self.resource,
+        )?);
         self.bound_reference_identities(&objects, reference)
     }
 
@@ -2225,6 +2470,116 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         })
     }
 
+    fn sync_candidate_inverted_metadata<'a>(
+        &'a self,
+        manifest: &'a mut Manifest,
+        index: &'a VectorIndexManifestSpec,
+        base_inverted: Option<&'a super::inverted::InvertedIndexManifest>,
+        base_search: Option<&'a super::SearchConfiguration>,
+        base_fragments: &'a [lance_table::format::Fragment],
+        update_binding: bool,
+    ) -> BoxFuture<'a, Result<std::collections::BTreeSet<uuid::Uuid>, LanceManifestError>> {
+        Box::pin(async move {
+            let Some(plan) = super::inverted::coverage::plan_inverted_coverage_transition(
+                base_inverted,
+                base_search,
+                base_fragments,
+                &index.search,
+                &manifest.fragments,
+                self.inverted_index_activation,
+            )?
+            else {
+                if update_binding {
+                    manifest.table_metadata = super::manifest::manifest_metadata(&self.resource, index)?;
+                }
+                return Ok(std::collections::BTreeSet::new());
+            };
+
+            let mut verified_ids: std::collections::BTreeSet<uuid::Uuid> =
+                plan.reused_artifacts.iter().map(|art| art.artifact_id).collect();
+            let mut all_artifacts = plan.reused_artifacts;
+
+            if !plan.pending_fragments.is_empty() {
+                if manifest.transaction_file.as_deref() == Some("") {
+                    manifest.transaction_file = None;
+                }
+                for object in super::files::manifest_objects(manifest, &self.resource)? {
+                    self.objects.bind_data_reference(&object).await?;
+                }
+                let manifest_bytes = lance_table::format::pb::Manifest::from(&*manifest).encode_to_vec();
+                let _manifest_memory = self.objects.budget_memory(manifest_bytes.len() as u64)?;
+                let staging_path = Path::from(format!(
+                    "{}_versions/00000000-0000-0000-0000-000000000000/{}.manifest",
+                    self.resource.dataset_prefix(),
+                    manifest.version
+                ));
+                let validation_handler = CandidateValidationHandler {
+                    base: self.base_path(),
+                    location: ManifestLocation {
+                        version: manifest.version,
+                        path: staging_path,
+                        size: Some(manifest_bytes.len() as u64),
+                        naming_scheme: ManifestNamingScheme::V1,
+                        e_tag: None,
+                        identity: None,
+                        last_modified: None,
+                    },
+                };
+                let candidate_session = self.numeric_proofs.isolated_session(&self.objects, &self.index);
+                let candidate_dataset = DatasetBuilder::from_uri(&self.uri)
+                    .with_session(candidate_session)
+                    .with_commit_handler(Arc::new(validation_handler))
+                    .with_serialized_manifest(&manifest_bytes)
+                    .map_err(|source| LanceManifestError::engine("bind staging manifest for inverted build", source))?
+                    .load()
+                    .await
+                    .map_err(|source| LanceManifestError::engine("open staging Dataset for inverted build", source))?;
+
+                let created = super::inverted::builder::build_and_persist_fragment_artifacts(
+                    &candidate_dataset,
+                    &self.resource,
+                    &index.non_filterable_metadata_keys,
+                    &plan.pending_fragments,
+                    &self.objects,
+                )
+                .await?;
+                for art in &created {
+                    verified_ids.insert(art.artifact_id);
+                }
+                all_artifacts.extend(created);
+            }
+
+            all_artifacts.sort_by(|left, right| {
+                left.field_name
+                    .cmp(&right.field_name)
+                    .then_with(|| left.fragment_id.cmp(&right.fragment_id))
+            });
+            let bucket = self.resource.vector_bucket().ok_or(LanceManifestError::ResourceMismatch {
+                reason: "inverted index requires a Vector bucket identity",
+            })?;
+            let next_inverted = super::inverted::InvertedIndexManifest {
+                encoding_version: 1,
+                bucket_incarnation: bucket.incarnation().as_uuid(),
+                table_id: self.resource.table_id().as_str().to_owned(),
+                next_config_version: plan.next_config_version,
+                fields: plan.fields,
+                artifacts: all_artifacts,
+            };
+            next_inverted.validate(Some(&self.resource), Some(&index.search), &manifest.fragments)?;
+
+            if update_binding {
+                manifest.table_metadata =
+                    super::manifest::manifest_metadata_with_inverted(&self.resource, index, Some(&next_inverted))?;
+            } else {
+                manifest.table_metadata.insert(
+                    super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY.to_owned(),
+                    next_inverted.encode_json()?,
+                );
+            }
+            Ok(verified_ids)
+        })
+    }
+
     fn prepare_manifest<'a>(
         &'a self,
         request: &'a ManifestPrepareRequest,
@@ -2250,17 +2605,47 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 .map(|descriptor| self.descriptor(descriptor))
                 .transpose()?;
             let mut index = request.index.clone();
+            let mut update_binding = false;
             if let Some(search) = &write_metadata.search {
                 index.search = search.clone();
                 if search.build.as_ref().is_some_and(|build| build.completed_batches > 0) {
                     // The row rewrite and its checkpoint must be one Catalog publication.
-                    manifest.table_metadata = super::manifest::manifest_metadata(&self.resource, &index)?;
+                    update_binding = true;
                 }
             }
+            let base_validated = if (self.inverted_index_activation && !index.search.fields.is_empty())
+                || base_descriptor.as_ref().is_some_and(|desc| desc.inverted_index.is_some())
+            {
+                match (request.parts.expected_head.metadata(), request.parts.expected_head.format_descriptor()) {
+                    (Some(base_ref), Some(base_raw_desc)) => Some(self.validate_reference(base_ref, base_raw_desc).await?),
+                    (None, None) => None,
+                    _ => {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "expected head metadata and descriptor are inconsistent",
+                        });
+                    }
+                }
+            } else {
+                None
+            };
+            let base_inverted = base_validated.as_ref().and_then(|validated| validated.inverted());
+            let base_search = base_descriptor.as_ref().map(LanceManifestDescriptorV1::search);
+            let base_fragments = base_validated
+                .as_ref()
+                .map_or(&[][..], |validated| validated.manifest().fragments.as_slice());
+            let known_verified_inverted = self
+                .sync_candidate_inverted_metadata(manifest, &index, base_inverted, base_search, base_fragments, update_binding)
+                .await?;
             let staged_transaction = self.resolve_staged_transaction(manifest, transaction.as_ref()).await?;
             if let Some(staged) = staged_transaction.as_ref() {
-                self.validate_maintenance_base(request, manifest, indices.as_deref().unwrap_or_default(), staged)
-                    .await?;
+                self.validate_maintenance_base(
+                    request,
+                    manifest,
+                    indices.as_deref().unwrap_or_default(),
+                    staged,
+                    self.inverted_index_activation,
+                )
+                .await?;
             }
             let bytes = self
                 .objects
@@ -2292,6 +2677,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     base_descriptor.as_ref(),
                     &index.search,
                     write_metadata.numeric_eligible,
+                    Some(&known_verified_inverted),
                 )
                 .await?;
             validated.retain_format_version(
@@ -2984,16 +3370,11 @@ impl<B: TableCatalogObjectBackend> CommitHandler for CompactionCommitHandler<B> 
             let expected_head = self.reserve.published_head.get().cloned().ok_or_else(|| {
                 CommitError::OtherError(lance_core::Error::prerequisite_failed("reservation has no exact published head"))
             })?;
-            let mut parts = clone_parts(
-                &self
-                    .reserve
-                    .attempt
-                    .as_ref()
-                    .ok_or_else(|| {
-                        CommitError::OtherError(lance_core::Error::prerequisite_failed("reservation request missing"))
-                    })?
-                    .parts,
-            );
+            let reserve_attempt =
+                self.reserve.attempt.as_ref().ok_or_else(|| {
+                    CommitError::OtherError(lance_core::Error::prerequisite_failed("reservation request missing"))
+                })?;
+            let mut parts = clone_parts(&reserve_attempt.parts);
             parts.expected_head = expected_head;
             parts.commit_id = self.rewrite_id.clone();
             parts.operation = "rewrite".to_owned();
@@ -3001,7 +3382,7 @@ impl<B: TableCatalogObjectBackend> CommitHandler for CompactionCommitHandler<B> 
                 adapter: self.reserve.adapter.clone(),
                 attempt: Some(ManifestPrepareRequest {
                     parts,
-                    index: self.reserve.adapter.index.clone(),
+                    index: reserve_attempt.index.clone(),
                 }),
                 write_metadata: WriteMetadata::default(),
                 published: Arc::new(OnceLock::new()),
@@ -3056,6 +3437,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         candidate: &'a Manifest,
         indices: &'a [IndexMetadata],
         transaction: &'a Transaction,
+        allow_activation: bool,
     ) -> BoxFuture<'a, Result<(), LanceManifestError>> {
         Box::pin(async move {
             use lance_table::transaction::Operation;
@@ -3081,12 +3463,12 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     })?,
                 )
                 .await?;
+            let base_descriptor =
+                self.descriptor(expected.format_descriptor().ok_or(LanceManifestError::ReferenceMismatch {
+                    reason: "maintenance descriptor is absent",
+                })?)?;
             if text_change {
-                let descriptor =
-                    self.descriptor(expected.format_descriptor().ok_or(LanceManifestError::ReferenceMismatch {
-                        reason: "text source descriptor is absent",
-                    })?)?;
-                let mut index = descriptor.index_for_version(&self.index);
+                let mut index = base_descriptor.index_for_version(&self.index);
                 let source = base.manifest();
                 let invalid = || LanceManifestError::ReferenceMismatch {
                     reason: "text change differs from its source version",
@@ -3135,18 +3517,65 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     let id = uuid::Uuid::parse_str(request.parts.commit_id.as_str()).map_err(|_| invalid())?;
                     index.search = index.search.updated(fields, id, source)?;
                 }
-                if candidate.table_metadata != super::manifest::manifest_metadata(&self.resource, &index)? {
+                let expected_binding = super::manifest::manifest_metadata(&self.resource, &index)?;
+                let inverted_key = super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY;
+                if candidate.table_metadata.get(super::manifest::VECTOR_BINDING_KEY)
+                    != expected_binding.get(super::manifest::VECTOR_BINDING_KEY)
+                    || candidate
+                        .table_metadata
+                        .keys()
+                        .any(|key| key != super::manifest::VECTOR_BINDING_KEY && key != inverted_key)
+                {
+                    return Err(invalid());
+                }
+                let candidate_inv = super::inverted::InvertedIndexManifest::decode_from_manifest(
+                    candidate,
+                    Some(&self.resource),
+                    Some(&index.search),
+                )?;
+                let expected_plan = super::inverted::coverage::plan_inverted_coverage_transition(
+                    base.inverted(),
+                    Some(base_descriptor.search()),
+                    &base.manifest().fragments,
+                    &index.search,
+                    &candidate.fragments,
+                    allow_activation,
+                )?;
+                if !expected_inverted_plan_matches_candidate(&expected_plan, &candidate_inv) {
                     return Err(invalid());
                 }
                 return Ok(());
             }
+            let base_search = base_descriptor.search();
+            let inverted_key = super::inverted::coverage::VECTOR_INVERTED_INDEX_KEY;
+            let metadata_valid = candidate.table_metadata.get(super::manifest::VECTOR_BINDING_KEY)
+                == base.manifest().table_metadata.get(super::manifest::VECTOR_BINDING_KEY)
+                && candidate
+                    .table_metadata
+                    .keys()
+                    .all(|key| base.manifest().table_metadata.contains_key(key) || key == inverted_key);
             if candidate.schema != base.manifest().schema
-                || candidate.table_metadata != base.manifest().table_metadata
+                || !metadata_valid
                 || candidate.config != base.manifest().config
                 || candidate.data_storage_format != base.manifest().data_storage_format
             {
                 return Err(LanceManifestError::ReferenceMismatch {
                     reason: "maintenance changed schema, binding or configuration",
+                });
+            }
+            let candidate_inv =
+                super::inverted::InvertedIndexManifest::decode_from_manifest(candidate, Some(&self.resource), Some(base_search))?;
+            let expected_plan = super::inverted::coverage::plan_inverted_coverage_transition(
+                base.inverted(),
+                Some(base_search),
+                &base.manifest().fragments,
+                base_search,
+                &candidate.fragments,
+                allow_activation,
+            )?;
+            if !expected_inverted_plan_matches_candidate(&expected_plan, &candidate_inv) {
+                return Err(LanceManifestError::ReferenceMismatch {
+                    reason: "maintenance inverted index coverage differs from planned transition",
                 });
             }
             super::files::validate_indices(indices, candidate, &self.index)?;
@@ -3372,11 +3801,63 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                             });
                         }
                     }
+                    let original_descriptor_decoded = self.descriptor(&original_descriptor)?;
+                    let original_search = original_descriptor_decoded.search();
+                    if original_search != base_search {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "rewrite search configuration differs from reservation",
+                        });
+                    }
+                    let candidate_inv = super::inverted::InvertedIndexManifest::decode_from_manifest(
+                        candidate,
+                        Some(&self.resource),
+                        Some(original_search),
+                    )?;
+                    let expected_plan = super::inverted::coverage::plan_inverted_coverage_transition(
+                        original.inverted(),
+                        Some(original_search),
+                        &original.manifest().fragments,
+                        original_search,
+                        &candidate.fragments,
+                        allow_activation || base.inverted().is_some(),
+                    )?;
+                    if !expected_inverted_plan_matches_candidate(&expected_plan, &candidate_inv) {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "rewrite inverted index coverage differs from compacted fragments",
+                        });
+                    }
                 }
                 _ => {}
             }
             Ok(())
         })
+    }
+}
+
+fn expected_inverted_plan_matches_candidate(
+    expected_plan: &Option<super::inverted::coverage::PlannedInvertedCoverageTransition>,
+    candidate_inv: &Option<super::inverted::InvertedIndexManifest>,
+) -> bool {
+    match (expected_plan, candidate_inv) {
+        (None, None) => true,
+        (Some(plan), Some(inv)) => {
+            let expected_artifact_count =
+                plan.reused_artifacts.len() + plan.pending_fragments.iter().map(|p| p.fields.len()).sum::<usize>();
+            inv.next_config_version == plan.next_config_version
+                && inv.fields == plan.fields
+                && inv.artifacts.len() == expected_artifact_count
+                && plan
+                    .reused_artifacts
+                    .iter()
+                    .all(|reused| inv.artifact_for(&reused.field_name, reused.fragment_id) == Some(reused))
+                && plan.pending_fragments.iter().all(|pending| {
+                    pending
+                        .fields
+                        .iter()
+                        .all(|field| inv.artifact_for(&field.field_name, pending.fragment.id).is_some())
+                })
+        }
+        _ => false,
     }
 }
 
@@ -3836,6 +4317,11 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 }
                 let mut files = super::files::manifest_objects(validated.manifest(), &self.inner.resource)?;
                 files.extend(super::files::index_references(validated.indices(), &self.inner.resource)?);
+                files.extend(super::files::inverted_references(
+                    validated.inverted(),
+                    validated.manifest(),
+                    &self.inner.resource,
+                )?);
                 let mut unhashed = Vec::with_capacity(files.len());
                 for file in files {
                     if let Some(previous) = closure.entries.get(file.key.as_str()) {
@@ -3905,6 +4391,22 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .await?;
             if !unchanged {
                 let version = self.inner.successor_version(&request)?;
+                let already_active = base_descriptor.as_ref().is_some_and(|base| base.inverted_index.is_some());
+                if already_active && validated.inverted().is_none() {
+                    return Err(LanceManifestError::ReferenceMismatch {
+                        reason: "recovery cannot remove the inverted manifest",
+                    });
+                }
+                if !self.inner.inverted_index_activation && !already_active && validated.inverted().is_some() {
+                    // A worker may be recovering a lost acknowledgement of the first activation.
+                    // Only a matching committed version can cross the boundary with activation off.
+                    let (published, binding) = self.inner.committed_version(version).await?;
+                    if published != *reference || binding != *descriptor {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "first inverted publication requires fleet confirmation",
+                        });
+                    }
+                }
                 if validated.manifest().version != version {
                     return Err(LanceManifestError::VersionMismatch {
                         expected: version,
@@ -3934,6 +4436,8 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                         validated.manifest(),
                         validated.indices(),
                         &Transaction::from(transaction),
+                        // A logged legacy candidate remains valid after the fleet enables new publications.
+                        validated.inverted().is_some(),
                     )
                     .await?;
             }
@@ -4004,6 +4508,60 @@ impl ReferenceSet {
         self.bytes = bytes;
         Ok(())
     }
+}
+
+#[test]
+fn inverted_plan_rejects_same_count_with_a_substituted_fragment() {
+    use super::inverted::coverage::plan_inverted_coverage_transition;
+    use super::{InvertedArtifactRef, InvertedIndexManifest, SearchConfiguration, VectorIndexMode};
+    use lance_table::format::Fragment;
+
+    let search = SearchConfiguration {
+        mode: VectorIndexMode::Enhanced,
+        fields: BTreeMap::from([("body".to_owned(), None), ("title".to_owned(), None)]),
+        build: None,
+    };
+    let fragments = [0, 1].map(|id| {
+        let mut fragment = Fragment::new(id);
+        fragment.physical_rows = Some(1);
+        fragment
+    });
+    // Only the appended fragment needs coverage. The legacy fragment is still searchable by scan.
+    let plan = plan_inverted_coverage_transition(None, Some(&search), &fragments[..1], &search, &fragments, true)
+        .expect("plan first activation");
+    let planned = plan.as_ref().expect("activated");
+    let mut candidate = InvertedIndexManifest {
+        encoding_version: 1,
+        bucket_incarnation: uuid::Uuid::from_u128(1),
+        table_id: uuid::Uuid::from_u128(2).to_string(),
+        next_config_version: planned.next_config_version,
+        fields: planned.fields.clone(),
+        artifacts: planned
+            .fields
+            .iter()
+            .map(|(field, config)| InvertedArtifactRef {
+                artifact_id: uuid::Uuid::new_v4(),
+                field_name: field.clone(),
+                field_config_version: config.config_version,
+                fragment_id: 1,
+                physical_rows: 1,
+                deletion: None,
+                live_rows: 1,
+                num_docs: 0,
+                total_tokens: 0,
+                term_count: 0,
+                size_bytes: 128,
+                content_sha256: "a".repeat(64),
+            })
+            .collect(),
+    };
+    candidate.validate(None, Some(&search), &fragments).expect("valid coverage");
+    assert!(expected_inverted_plan_matches_candidate(&plan, &Some(candidate.clone())));
+    candidate.artifacts[1].fragment_id = 0;
+    candidate
+        .validate(None, Some(&search), &fragments)
+        .expect("structurally valid substitution");
+    assert!(!expected_inverted_plan_matches_candidate(&plan, &Some(candidate)));
 }
 
 #[test]
