@@ -5995,6 +5995,7 @@ dependencies = [
  "rustfs-data-usage",
  "rustfs-ecstore",
  "rustfs-filemeta",
+ "rustfs-gateway-sig",
  "rustfs-heal",
  "rustfs-heal-contracts",
  "rustfs-io-metrics",
@@ -6024,7 +6025,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-core"
 version = "0.75.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c8c077056d0bdd3fec4b306c0340bc97db4bd9fa#c8c077056d0bdd3fec4b306c0340bc97db4bd9fa"
+source = "git+https://github.com/rustfs/gateway.git?rev=40e382867fdcb88a5c56f2081c7f7f11a8553f28#40e382867fdcb88a5c56f2081c7f7f11a8553f28"
 dependencies = [
  "bytes",
  "futures-core",
@@ -6046,7 +6047,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-http"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c8c077056d0bdd3fec4b306c0340bc97db4bd9fa#c8c077056d0bdd3fec4b306c0340bc97db4bd9fa"
+source = "git+https://github.com/rustfs/gateway.git?rev=40e382867fdcb88a5c56f2081c7f7f11a8553f28#40e382867fdcb88a5c56f2081c7f7f11a8553f28"
 dependencies = [
  "hmac 0.13.0",
  "http",
@@ -6065,7 +6066,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-sig"
 version = "0.19.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c8c077056d0bdd3fec4b306c0340bc97db4bd9fa#c8c077056d0bdd3fec4b306c0340bc97db4bd9fa"
+source = "git+https://github.com/rustfs/gateway.git?rev=40e382867fdcb88a5c56f2081c7f7f11a8553f28#40e382867fdcb88a5c56f2081c7f7f11a8553f28"
 dependencies = [
  "http",
  "rustfs-gateway-http",
@@ -6077,7 +6078,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c8c077056d0bdd3fec4b306c0340bc97db4bd9fa#c8c077056d0bdd3fec4b306c0340bc97db4bd9fa"
+source = "git+https://github.com/rustfs/gateway.git?rev=40e382867fdcb88a5c56f2081c7f7f11a8553f28#40e382867fdcb88a5c56f2081c7f7f11a8553f28"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6088,7 +6089,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-types"
 version = "0.51.0+aws.2026-12-10"
-source = "git+https://github.com/rustfs/gateway.git?rev=c8c077056d0bdd3fec4b306c0340bc97db4bd9fa#c8c077056d0bdd3fec4b306c0340bc97db4bd9fa"
+source = "git+https://github.com/rustfs/gateway.git?rev=40e382867fdcb88a5c56f2081c7f7f11a8553f28#40e382867fdcb88a5c56f2081c7f7f11a8553f28"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -6112,7 +6113,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.5.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=c8c077056d0bdd3fec4b306c0340bc97db4bd9fa#c8c077056d0bdd3fec4b306c0340bc97db4bd9fa"
+source = "git+https://github.com/rustfs/gateway.git?rev=40e382867fdcb88a5c56f2081c7f7f11a8553f28#40e382867fdcb88a5c56f2081c7f7f11a8553f28"
 dependencies = [
  "quick-xml",
 ]

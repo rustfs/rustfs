@@ -1022,3 +1022,14 @@ fn smoke_fuzz_mrf_startup_replay_recovery_issue_10949() {
         rustfs_fuzz::fuzz_mrf_startup_replay_recovery(input);
     }
 }
+
+#[test]
+fn smoke_fuzz_post_policy_lifetime_issue_10856() {
+    rustfs_fuzz::verify_post_policy_lifetime_boundaries();
+    for input in synthetic_corpus(0x1085_6000_0001, 128) {
+        rustfs_fuzz::fuzz_post_policy_lifetime(&input);
+    }
+    rustfs_fuzz::fuzz_post_policy_lifetime(&[]);
+    rustfs_fuzz::fuzz_post_policy_lifetime(&[0u8; 16]);
+    rustfs_fuzz::fuzz_post_policy_lifetime(&[0xFFu8; 16]);
+}

@@ -19,6 +19,7 @@ core = [
     "rustfs-data-usage",
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
+    "dep:rustfs-gateway-sig",
     "dep:rustfs-heal",
     "dep:rustfs-kms",
     "dep:rustfs-lifecycle",
@@ -53,6 +54,7 @@ rustfs-heal = { path = "../crates/heal", features = ["test-util"], optional = tr
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }
 rustfs-io-metrics = { path = "../crates/io-metrics" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
+rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git", rev = "40e382867fdcb88a5c56f2081c7f7f11a8553f28", version = "0.19.0", default-features = false, optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
 rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
 rustfs-notify = { path = "../crates/notify", optional = true }
