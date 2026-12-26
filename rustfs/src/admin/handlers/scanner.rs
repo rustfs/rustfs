@@ -409,19 +409,24 @@ impl ScannerProgressScope {
                 .filter(|_| partial_idle && unfinished)
                 .map(|attempt| (attempt.epoch, attempt.cycle))
         };
-        let window = generation.map(|(epoch, cycle)| BucketScanWindow {
-            epoch,
-            cycle,
-            resumed_after_ms: if scanning && !resume_active && attempt.is_some_and(|a| a.result == "success") {
-                None
-            } else {
-                Some(
-                    summary
-                        .last_success_at
-                        .and_then(|timestamp| u64::try_from(timestamp.as_millisecond()).ok())
-                        .unwrap_or(0),
-                )
-            },
+        let window = generation.map(|(epoch, cycle)| {
+            let fresh_post_success_scan = attempt.is_some_and(|attempt| {
+                attempt.result == "success" && attempt.epoch == epoch && attempt.cycle.saturating_add(1) == cycle
+            });
+            BucketScanWindow {
+                epoch,
+                cycle,
+                resumed_after_ms: if fresh_post_success_scan {
+                    None
+                } else {
+                    Some(
+                        summary
+                            .last_success_at
+                            .and_then(|timestamp| u64::try_from(timestamp.as_millisecond()).ok())
+                            .unwrap_or(0),
+                    )
+                },
+            }
         });
         Self {
             scanning,
@@ -2542,6 +2547,34 @@ mod tests {
         assert!(!fresh.window.expect("fresh scan").contains(9, 6, 12_000));
         assert_eq!(scanned_scanner_objects(&names, &progress, fresh, &usage), Some(0));
         assert_eq!(scanner_bucket_progress(&names, &progress, &measured, fresh, &usage).remaining, 1);
+    }
+
+    #[test]
+    fn scanner_progress_fresh_post_success_scan_stays_fresh_with_deferred_checkpoint() {
+        let mut summary = scanning_summary(0, 10);
+        summary.last_attempt = Some(cluster_scanner::LastAttempt {
+            epoch: 9,
+            cycle: 6,
+            result: "success".to_owned(),
+            partial_reason: None,
+            duration_seconds: 1.0,
+        });
+        summary.last_success_at = Some(jiff::Timestamp::constant(10, 0));
+        summary.checkpoint = Some(rustfs_madmin::metrics::ScannerCheckpointSample {
+            resume_after: "bucket/prefix".to_owned(),
+            reason: "objects".to_owned(),
+            last_event: "saved".to_owned(),
+            ..Default::default()
+        });
+        let fresh = ScannerProgressScope::from_summary(&summary);
+        let window = fresh.window.expect("fresh post-success scan window");
+        assert_eq!(window.resumed_after_ms, None);
+        assert!(!window.contains(9, 6, 12_000));
+        assert!(window.contains(9, 7, 12_000));
+
+        summary.last_attempt.as_mut().expect("prior attempt").cycle = 5;
+        let resumed = ScannerProgressScope::from_summary(&summary);
+        assert_eq!(resumed.window.expect("non-adjacent attempt window").resumed_after_ms, Some(10_000));
     }
 
     #[test]
