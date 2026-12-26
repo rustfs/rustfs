@@ -125,7 +125,10 @@ struct ResultsQuery {
 }
 
 fn filter_state(expression: &str) -> S3Result<String> {
-    parse_state_filter(expression, &["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"])
+    parse_state_filter(
+        expression,
+        &["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "UNKNOWN"],
+    )
 }
 
 fn parse_state_filter(expression: &str, states: &[&str]) -> S3Result<String> {
@@ -1036,11 +1039,17 @@ mod tests {
         });
     }
 
+    #[test]
+    fn list_operations_accepts_unknown_outcomes_but_not_arbitrary_states() {
+        assert_eq!(filter_state(r#"state = "UNKNOWN""#).unwrap(), "UNKNOWN");
+        assert!(filter_state(r#"state = "UNRECOGNIZED""#).is_err());
+    }
+
     proptest! {
         #[test]
         fn list_operation_filter_only_accepts_known_states(state in any::<String>()) {
             let expression = format!("state = {}", serde_json::to_string(&state).unwrap());
-            prop_assert_eq!(filter_state(&expression).is_ok(), matches!(state.as_str(), "PENDING" | "RUNNING" | "SUCCEEDED" | "PARTIAL" | "FAILED" | "CANCELLED"));
+            prop_assert_eq!(filter_state(&expression).is_ok(), matches!(state.as_str(), "PENDING" | "RUNNING" | "SUCCEEDED" | "PARTIAL" | "FAILED" | "CANCELLED" | "UNKNOWN"));
         }
 
         #[test]
