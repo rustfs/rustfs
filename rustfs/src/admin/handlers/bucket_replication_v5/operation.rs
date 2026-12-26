@@ -98,6 +98,11 @@ impl Family {
             _ => None,
         }
     }
+
+    fn list_target(self, operation: &Value) -> Option<&str> {
+        // Standalone filters select the collection even when the receipt names a child resource.
+        self.standalone_target().or_else(|| operation["metadata"]["target"].as_str())
+    }
 }
 
 impl ListCursor {
@@ -618,9 +623,7 @@ impl Operation for ListOperationsV5Handler {
                         }
                         Err(error) => return Err(error),
                     };
-                    if (bucket.is_some() || standalone.is_some())
-                        && query.target.as_deref() != operation["metadata"]["target"].as_str()
-                    {
+                    if (bucket.is_some() || standalone.is_some()) && query.target.as_deref() != family.list_target(&operation) {
                         continue;
                     }
                     if state.as_deref().is_some_and(|state| operation["metadata"]["state"] != state) {
@@ -662,6 +665,22 @@ mod tests {
     use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleCommit;
     use http::Method;
     use proptest::prelude::*;
+
+    #[test]
+    fn list_operations_selects_collections_and_preserves_exact_bucket_targets() {
+        for (family, resource, filter) in [
+            (Family::Retry, "recoveryRecords/record", "recoveryRecords"),
+            (Family::Transaction, "transitionTransactions/transaction", "transitionTransactions"),
+            (Family::SiteRepair, "siteReplication/repairStatus", "siteReplication"),
+            (Family::Replication, "buckets/source/replication", "buckets/source/replication"),
+            (Family::Backfill, "buckets/source/backfill", "buckets/source/backfill"),
+            (Family::Deletion, "buckets/source", "buckets/source"),
+        ] {
+            let operation = json!({"metadata": {"target": resource}});
+            assert_eq!(family.list_target(&operation), Some(filter));
+            assert_ne!(family.list_target(&operation), Some("buckets/other"));
+        }
+    }
 
     async fn listed_operations(req: AdminRequest) -> S3Result<Value> {
         let response = ListOperationsV5Handler.call(req, Params::new()).await?;
