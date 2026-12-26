@@ -1,29 +1,50 @@
 // Copyright 2024 RustFS Team
 // Licensed under the Apache License, Version 2.0.
 
-//! Group creation, enumeration and authorized membership details for Admin v5.
+//! Group creation, enumeration and conditional membership and status changes for Admin v5.
 
-use super::admin_v5::{read_json_body_with_validated_query, single_node_deployment};
-use super::iam_directory_v5::{authorize, member, name, page};
+use super::admin_v5::{
+    etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, single_node_deployment, valid_etag,
+};
+use super::iam_directory_v5::{authorize, group_action_id, member, name, page};
 use super::iam_error::iam_error_to_s3_error;
 use super::pagination_v5::{parse_query, valid_id};
 use super::site_replication::SiteReplicationLifecycleGuard;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{app_context_from_envelope, object_store_from_envelope};
+use crate::admin::storage_api::ECStore;
 use crate::admin::utils::owned_json_response;
 use http::StatusCode;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_iam::error::Error as IamError;
+use rustfs_iam::store::GroupChange;
 use rustfs_iam::sys::{STATUS_DISABLED, STATUS_ENABLED};
 use rustfs_policy::policy::action::AdminAction;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use uuid::Uuid;
 
 pub(super) struct ListGroupsV5Handler;
 pub(super) struct CreateGroupV5Handler;
 pub(super) struct GetGroupV5Handler;
+
+pub(super) enum GroupMutationV5Handler {
+    AddMembers,
+    RemoveMembers,
+    Enable,
+    Disable,
+}
+
+pub(super) fn is_group_write(method: &str) -> bool {
+    matches!(
+        method,
+        "CreateGroup" | "AddGroupMembers" | "RemoveGroupMembers" | "EnableGroup" | "DisableGroup"
+    )
+}
 
 // The policy mapping stores "{id}.json" in a single 255-byte path component.
 const MAX_IAM_PATH_SEGMENT_BYTES: usize = 255;
@@ -42,6 +63,28 @@ struct CreateGroupRequest {
     members: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupMembersRequest {
+    etag: String,
+    members: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupStatusRequest {
+    etag: String,
+}
+
+fn group_etag(deployment: Uuid, id: &str, revision: [u8; 16]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"groups/");
+    digest.update(deployment.as_bytes());
+    digest.update(revision);
+    digest.update(id.as_bytes());
+    format!("\"{}\"", faster_hex::hex_string(&digest.finalize()))
+}
+
 fn create_group_id(query: Option<&str>) -> S3Result<String> {
     let CreateGroupQuery { group_id } = parse_query(query)?;
     if !valid_id(&group_id) || group_id.len() > MAX_NEW_GROUP_ID_BYTES || group_id.chars().any(char::is_whitespace) {
@@ -50,9 +93,8 @@ fn create_group_id(query: Option<&str>) -> S3Result<String> {
     Ok(group_id)
 }
 
-fn group_members(request: CreateGroupRequest, root: &str) -> S3Result<Vec<String>> {
-    request
-        .members
+fn group_members(members: Vec<String>, root: &str) -> S3Result<Vec<String>> {
+    members
         .into_iter()
         .map(|resource| {
             let id = resource
@@ -67,8 +109,31 @@ fn group_members(request: CreateGroupRequest, root: &str) -> S3Result<Vec<String
         .collect()
 }
 
-fn create_error(error: IamError) -> S3Error {
+fn checked_members(req: &AdminRequest, members: Vec<String>) -> S3Result<Vec<String>> {
+    let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let root = context
+        .action_credentials()
+        .get()
+        .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    group_members(members, &root.access_key)
+}
+
+async fn standalone_write(store: Arc<ECStore>) -> S3Result<SiteReplicationLifecycleGuard> {
+    // The peer protocol merges membership and status. Exclude site changes through commit.
+    if !single_node_deployment(&store) {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let guard = SiteReplicationLifecycleGuard::acquire().await?;
+    if !single_node_deployment(&store) || !crate::site_replication::site_replication_inactive_on(store).await? {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    Ok(guard)
+}
+
+fn write_error(error: IamError) -> S3Error {
     match error {
+        IamError::GroupRevisionMismatch => etag_mismatch(),
+        IamError::GroupRevisionUnavailable => s3_error!(ServiceUnavailable),
         IamError::GroupAlreadyExists => {
             let mut conflict = S3Error::new(S3ErrorCode::Custom("GroupAlreadyExists".into()));
             conflict.set_status_code(StatusCode::CONFLICT);
@@ -85,26 +150,56 @@ impl Operation for CreateGroupV5Handler {
         let iam = authorize(&req, AdminAction::AddUserToGroupAdminAction).await?;
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let id = create_group_id(req.uri().query())?;
-        let request = read_json_body_with_validated_query(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
-        let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let root = context
-            .action_credentials()
-            .get()
-            .ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let members = group_members(request, &root.access_key)?;
-
-        // The peer protocol merges members into existing groups. Keep this create-only
-        // operation local and serialize it with site add, join and removal.
-        if !single_node_deployment(&store) {
-            return Err(s3_error!(ServiceUnavailable));
-        }
-        let _lifecycle = SiteReplicationLifecycleGuard::acquire().await?;
-        if !single_node_deployment(&store) || !crate::site_replication::site_replication_inactive_on(store).await? {
-            return Err(s3_error!(ServiceUnavailable));
-        }
-        let created = iam.create_group(&id, members).await.map_err(create_error)?;
+        let request: CreateGroupRequest = read_json_body_with_validated_query(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
+        let members = checked_members(&req, request.members)?;
+        let _lifecycle = standalone_write(store).await?;
+        let created = iam.create_group(&id, members).await.map_err(write_error)?;
         // Creating a group does not grant GetGroup or access to its policy bindings.
         owned_json_response(StatusCode::OK, &Group::from_status(&id, &created.status)?)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for GroupMutationV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let (action, suffix) = match self {
+            Self::AddMembers => (AdminAction::AddUserToGroupAdminAction, ":addMembers"),
+            Self::RemoveMembers => (AdminAction::RemoveUserFromGroupAdminAction, ":removeMembers"),
+            Self::Enable => (AdminAction::EnableGroupAdminAction, ":enable"),
+            Self::Disable => (AdminAction::DisableGroupAdminAction, ":disable"),
+        };
+        let iam = authorize(&req, action).await?;
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let id = group_action_id(req.uri().path(), suffix)?;
+        let (etag, change) = match self {
+            Self::AddMembers | Self::RemoveMembers => {
+                let GroupMembersRequest { etag, members } = read_limited_json_body(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
+                if members.is_empty() {
+                    return Err(s3_error!(InvalidArgument));
+                }
+                let members = checked_members(&req, members)?;
+                let change = if matches!(self, Self::AddMembers) {
+                    GroupChange::AddMembers(members)
+                } else {
+                    GroupChange::RemoveMembers(members)
+                };
+                (etag, change)
+            }
+            Self::Enable | Self::Disable => {
+                let GroupStatusRequest { etag } = read_limited_json_body(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
+                (etag, GroupChange::SetEnabled(matches!(self, Self::Enable)))
+            }
+        };
+        if !valid_etag(&etag) {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let deployment = store.id;
+        let _lifecycle = standalone_write(store).await?;
+        let updated = iam
+            .update_group_if_revision(&id, |revision| group_etag(deployment, &id, revision) == etag, change)
+            .await
+            .map_err(write_error)?;
+        owned_json_response(StatusCode::OK, &Group::from_status(&id, &updated.status)?)
     }
 }
 
@@ -141,6 +236,8 @@ struct ListGroupsResponse {
 struct GroupDetails {
     #[serde(flatten)]
     group: Group,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
     members: Vec<String>,
     member_count: String,
     policies: Vec<String>,
@@ -166,7 +263,11 @@ impl Operation for GetGroupV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let iam = authorize(&req, AdminAction::GetGroupAdminAction).await?;
         let id = member(&req, "groups")?;
-        let desc = iam.get_group_description(&id).await.map_err(iam_error_to_s3_error)?;
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let (desc, revision) = iam
+            .get_group_description_with_revision(&id)
+            .await
+            .map_err(iam_error_to_s3_error)?;
         // GetGroup allows these references, not the corresponding users or
         // policy documents. A group's update timestamp can be its binding time.
         let mut members = desc.members.iter().map(|id| name("users", id)).collect::<Vec<_>>();
@@ -185,6 +286,7 @@ impl Operation for GetGroupV5Handler {
             StatusCode::OK,
             &GroupDetails {
                 group: Group::from_status(&id, &desc.status)?,
+                etag: revision.map(|value| group_etag(store.id, &id, value)),
                 member_count: members.len().to_string(),
                 members,
                 policies,
@@ -226,20 +328,67 @@ mod tests {
             assert!(serde_json::from_str::<CreateGroupRequest>(invalid).is_err());
         }
         for invalid in ["users/", "users/..", "users/a/b", "groups/a", "users/root", "plain"] {
-            let input = CreateGroupRequest {
-                members: vec!["users/test".to_owned(), invalid.to_owned()],
-            };
+            let input = vec!["users/test".to_owned(), invalid.to_owned()];
             assert!(group_members(input, "root").is_err());
         }
         for length in [255, 256] {
-            let input = CreateGroupRequest {
-                members: vec![format!("users/{}", "a".repeat(length))],
-            };
+            let input = vec![format!("users/{}", "a".repeat(length))];
             assert_eq!(group_members(input, "root").is_ok(), length == 255);
         }
     }
 
+    #[test]
+    fn membership_and_status_changes_use_literal_verbs_and_distinct_revisions() {
+        let prefix = "/rustfs/admin/v5/groups/";
+        let id = group_action_id(&format!("{prefix}team%3Aenable+%252F:disable"), ":disable").unwrap();
+        assert_eq!(id, "team:enable+%2F");
+        for raw in [
+            "team%3Adisable",
+            "team:enable",
+            "../team:disable",
+            "bad%2Fid:disable",
+            ":disable",
+            "%FF:disable",
+        ] {
+            assert!(group_action_id(&format!("{prefix}{raw}"), ":disable").is_err());
+        }
+        let deployment = Uuid::new_v4();
+        let tag = group_etag(deployment, &id, [1; 16]);
+        assert!(valid_etag(&tag));
+        assert_ne!(tag, group_etag(Uuid::new_v4(), &id, [1; 16]));
+        assert_ne!(tag, group_etag(deployment, "other", [1; 16]));
+        assert_ne!(tag, group_etag(deployment, &id, [2; 16]));
+        for body in [
+            r#"{}"#,
+            r#"{"etag":"one","etag":"two"}"#,
+            r#"{"etag":"x","requestId":"unsupported"}"#,
+        ] {
+            assert!(serde_json::from_str::<GroupStatusRequest>(body).is_err());
+        }
+        for body in [
+            r#"{"etag":"x"}"#,
+            r#"{"etag":"x","members":null}"#,
+            r#"{"etag":"x","members":[],"status":"ENABLED"}"#,
+        ] {
+            assert!(serde_json::from_str::<GroupMembersRequest>(body).is_err());
+        }
+    }
+
     proptest! {
+        #[test]
+        fn group_action_does_not_decode_the_verb_or_double_decode_the_id(id in ".{0,90}") {
+            let encoded = percent_encoding::utf8_percent_encode(&id, percent_encoding::NON_ALPHANUMERIC);
+            let path = format!("/rustfs/admin/v5/groups/{encoded}");
+            let result = group_action_id(&format!("{path}:addMembers"), ":addMembers");
+            if valid_id(&id) {
+                prop_assert_eq!(result.unwrap(), id);
+            } else {
+                prop_assert!(result.is_err());
+            }
+            let escaped = format!("{path}%3AaddMembers");
+            prop_assert!(group_action_id(&escaped, ":addMembers").is_err());
+        }
+
         #[test]
         fn create_group_selectors_do_not_change_resource_identity(raw in ".{0,300}", user in ".{0,256}") {
             if let Ok(id) = create_group_id(Some(&raw)) {
@@ -247,7 +396,7 @@ mod tests {
                 let pairs = serde_urlencoded::from_str::<Vec<(String, String)>>(&raw).unwrap();
                 prop_assert_eq!(pairs, vec![("groupId".to_owned(), id)]);
             }
-            let input = CreateGroupRequest { members: vec![name("users", &user)] };
+            let input = vec![name("users", &user)];
             let result = group_members(input, "root");
             if valid_id(&user) && user.len() <= 255 && user != "root" {
                 prop_assert_eq!(result.unwrap(), vec![user]);

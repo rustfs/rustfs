@@ -43,6 +43,8 @@ const DELETE_POLICY: AdminActionRef = AdminActionRef::new("DeletePolicyAdminActi
 const DELETE_TABLE: AdminActionRef = AdminActionRef::new("DeleteTableAction");
 const DELETE_TABLE_NAMESPACE: AdminActionRef = AdminActionRef::new("DeleteTableNamespaceAction");
 const DELETE_USER: AdminActionRef = AdminActionRef::new("DeleteUserAdminAction");
+const DISABLE_GROUP: AdminActionRef = AdminActionRef::new("DisableGroupAdminAction");
+const ENABLE_GROUP: AdminActionRef = AdminActionRef::new("EnableGroupAdminAction");
 const ENABLE_USER: AdminActionRef = AdminActionRef::new("EnableUserAdminAction");
 const EXPORT_BUCKET_METADATA: AdminActionRef = AdminActionRef::new("ExportBucketMetadataAction");
 const EXPORT_IAM: AdminActionRef = AdminActionRef::new("ExportIAMAction");
@@ -210,6 +212,30 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Get, "/rustfs/admin/v5/groups", LIST_GROUPS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Post, "/rustfs/admin/v5/groups", ADD_USER_TO_GROUP, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/groups/{group}", GET_GROUP, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/groups/{group}:addMembers",
+        ADD_USER_TO_GROUP,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/groups/{group}:removeMembers",
+        REMOVE_USER_FROM_GROUP,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/groups/{group}:enable",
+        ENABLE_GROUP,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/groups/{group}:disable",
+        DISABLE_GROUP,
+        RouteRiskLevel::High,
+    ),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/policies",

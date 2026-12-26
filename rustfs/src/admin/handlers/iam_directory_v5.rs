@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared selectors and request-scoped authorization for the read-only IAM directory.
+//! Shared selectors and request-scoped authorization for the IAM directory.
 
 use super::pagination_v5::{DirectoryPage, parse_query, valid_escapes, valid_id};
 use super::service_account::{can_fallback_view_access_key_info, may_use_owner_self_service_fallback, request_user_name};
@@ -165,6 +165,12 @@ fn parse_member(path: &str, query: Option<&str>, collection: &str) -> S3Result<(
 
 pub(super) fn member(req: &AdminRequest, collection: &str) -> S3Result<String> {
     parse_member(req.uri().path(), req.uri().query(), collection).map(|(id, _)| id)
+}
+
+pub(super) fn group_action_id(path: &str, action: &str) -> S3Result<String> {
+    // Resolve the verb before decoding the ID. An encoded colon is part of a group name.
+    let path = path.strip_suffix(action).ok_or_else(|| s3_error!(InvalidArgument))?;
+    parse_member(path, None, "groups").map(|(id, _)| id)
 }
 
 pub(super) fn service_account(req: &AdminRequest) -> S3Result<(String, bool)> {

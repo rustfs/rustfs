@@ -3,6 +3,7 @@
 
 //! Independent projections and access checks over one immutable bucket revision.
 
+pub(super) use super::admin_v5::{etag_mismatch as settings_etag_mismatch, valid_etag as valid_settings_etag};
 use super::admin_v5::{read_json_body, read_json_body_with_validated_query};
 use super::quota::{BucketQuotaV5, quota_read_actions_for_bucket};
 use crate::admin::auth::{
@@ -31,7 +32,7 @@ use rustfs_gateway_types::persistence::{
     parse_bucket_encryption, parse_versioning,
 };
 use rustfs_policy::policy::action::{Action, S3Action};
-use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
+use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -544,18 +545,6 @@ fn update_settings_section(query: Option<&str>) -> S3Result<&'static str> {
             "updateMask must select tags, cors, encryption, policy, objectLock or versioning"
         )),
     }
-}
-
-pub(super) fn valid_settings_etag(etag: &str) -> bool {
-    etag.strip_prefix('"')
-        .and_then(|etag| etag.strip_suffix('"'))
-        .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
-pub(super) fn settings_etag_mismatch() -> S3Error {
-    let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
-    error.set_status_code(StatusCode::CONFLICT);
-    error
 }
 
 fn check_settings_binding(

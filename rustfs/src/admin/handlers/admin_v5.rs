@@ -21,7 +21,7 @@ use super::{
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
-    groups_v5::{CreateGroupV5Handler, GetGroupV5Handler, ListGroupsV5Handler},
+    groups_v5::{CreateGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler},
     health_report_v5::GetHealthReportV5Handler,
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     inspection_v5::InspectObjectV5Handler,
@@ -60,7 +60,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use matchit::Params;
 use rustfs_protos::proto_gen::node_service::AdminV5PeerCapabilities;
-use rustfs_s3_types::{Body, S3Result, s3_error};
+use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, LazyLock};
@@ -172,6 +172,26 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     router.insert(Method::GET, "/rustfs/admin/v5/groups", AdminOperation(&ListGroupsV5Handler))?;
     router.insert(Method::POST, "/rustfs/admin/v5/groups", AdminOperation(&CreateGroupV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/groups/{group}", AdminOperation(&GetGroupV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/groups/{group}:addMembers",
+        AdminOperation(&GroupMutationV5Handler::AddMembers),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/groups/{group}:removeMembers",
+        AdminOperation(&GroupMutationV5Handler::RemoveMembers),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/groups/{group}:enable",
+        AdminOperation(&GroupMutationV5Handler::Enable),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/groups/{group}:disable",
+        AdminOperation(&GroupMutationV5Handler::Disable),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/policies", AdminOperation(&ListPoliciesV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/policies/{policy}", AdminOperation(&GetPolicyV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))?;
@@ -580,6 +600,18 @@ fn all_endpoints_local(pools: &crate::storage_api::cluster::EndpointServerPools)
         })
 }
 
+pub(super) fn valid_etag(etag: &str) -> bool {
+    etag.strip_prefix('"')
+        .and_then(|etag| etag.strip_suffix('"'))
+        .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub(super) fn etag_mismatch() -> S3Error {
+    let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
+    error.set_status_code(StatusCode::CONFLICT);
+    error
+}
+
 pub(super) fn single_node_deployment(store: &ECStore) -> bool {
     store
         .instance_endpoint_snapshot()
@@ -622,6 +654,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetIdentityProvider",
         "ListGroups",
         "CreateGroup",
+        "AddGroupMembers",
+        "RemoveGroupMembers",
+        "EnableGroup",
+        "DisableGroup",
         "GetGroup",
         "ListPolicies",
         "GetPolicy",
@@ -822,12 +858,12 @@ impl Operation for GetApiCapabilitiesHandler {
         }
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let mut methods = deployment_methods(&req, &store).await;
-        if methods.contains(&"CreateGroup")
+        if methods.iter().any(|method| super::groups_v5::is_group_write(method))
             && !crate::site_replication::site_replication_inactive_on(store)
                 .await
                 .unwrap_or(false)
         {
-            methods.retain(|method| *method != "CreateGroup");
+            methods.retain(|method| !super::groups_v5::is_group_write(method));
         }
         Ok(AdminResponse::new(StatusCode::OK, Body::from(render_capabilities(methods).to_string())))
     }
@@ -837,7 +873,6 @@ impl Operation for GetApiCapabilitiesHandler {
 mod tests {
     use super::*;
     use crate::admin::operation::test_support::TestRequest;
-    use rustfs_s3_types::S3ErrorCode;
 
     fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         let methods = if single_node { local_methods(disabled) } else { Vec::new() };

@@ -390,6 +390,82 @@
         }
       }
     },
+    "/groups/{group}:addMembers": {
+      "post": {
+        "operationId": "AddGroupMembers",
+        "description": "Add existing regular users without enabling a disabled group. Requires admin:AddUserToGroup and the current membership and status etag from GetGroup. Only offered on a single node without site replication. No requestId or automatic retry is supported.",
+        "parameters": [
+          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment.", "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The signed JSON body is limited to 1 MiB.",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GroupMembersRequest"}}}
+        },
+        "responses": {
+          "200": {"description": "Group name and status only.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Group"}}}},
+          "409": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/groups/{group}:removeMembers": {
+      "post": {
+        "operationId": "RemoveGroupMembers",
+        "description": "Remove only the listed users. An empty group is kept. Requires admin:RemoveUserFromGroup and the current membership and status etag from GetGroup. Only offered on a single node without site replication. No requestId or automatic retry is supported.",
+        "parameters": [
+          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment.", "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The signed JSON body is limited to 1 MiB.",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GroupMembersRequest"}}}
+        },
+        "responses": {
+          "200": {"description": "Group name and status only.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Group"}}}},
+          "409": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/groups/{group}:enable": {
+      "post": {
+        "operationId": "EnableGroup",
+        "description": "Enable the group without changing its membership. Requires admin:EnableGroup and the current membership and status etag from GetGroup. Only offered on a single node without site replication. No requestId or automatic retry is supported.",
+        "parameters": [
+          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment.", "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The signed JSON body is limited to 1 MiB.",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GroupStatusRequest"}}}
+        },
+        "responses": {
+          "200": {"description": "Group name and status only.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Group"}}}},
+          "409": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/groups/{group}:disable": {
+      "post": {
+        "operationId": "DisableGroup",
+        "description": "Disable the group without changing its membership. Requires admin:DisableGroup and the current membership and status etag from GetGroup. Only offered on a single node without site replication. No requestId or automatic retry is supported.",
+        "parameters": [
+          {"name": "group", "in": "path", "required": true, "description": "Encode the original group ID once as one path segment.", "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The signed JSON body is limited to 1 MiB.",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GroupStatusRequest"}}}
+        },
+        "responses": {
+          "200": {"description": "Group name and status only.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Group"}}}},
+          "409": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/policies": {
       "get": {
         "operationId": "ListPolicies",
@@ -2309,11 +2385,12 @@
       },
       "Group": {
         "type": "object",
-        "description": "Group summary. Only GetGroup includes both reference arrays, even when empty. No write-safe group or binding revision is exposed.",
+        "description": "Group summary. Only GetGroup includes both reference arrays, even when empty. Its optional etag covers the group membership and status, never policy bindings.",
         "required": ["name", "status"],
         "properties": {
           "name": {"type": "string", "pattern": "^groups/.+$"},
           "status": {"type": "string", "enum": ["ENABLED", "DISABLED"]},
+          "etag": {"$ref": "#/components/schemas/Etag"},
           "members": {"type": "array", "items": {"type": "string", "pattern": "^users/.+$"}, "description": "GetGroup only. Direct member resource names."},
           "memberCount": {
             "type": "string",
@@ -2324,6 +2401,26 @@
             "type": "array",
             "items": {"type": "string", "pattern": "^policies/.+$"},
             "description": "GetGroup only. Directly bound policy resource names, including bindings on disabled groups."
+          }
+        }
+      },
+      "GroupStatusRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["etag"],
+        "properties": {"etag": {"$ref": "#/components/schemas/Etag"}}
+      },
+      "GroupMembersRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["etag", "members"],
+        "properties": {
+          "etag": {"$ref": "#/components/schemas/Etag"},
+          "members": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "pattern": "^users/[^/]+$"},
+            "description": "Direct user references. Each ID is at most 255 UTF-8 bytes. Duplicate names are applied once."
           }
         }
       },
