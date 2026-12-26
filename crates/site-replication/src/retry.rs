@@ -2200,7 +2200,8 @@ pub fn deliver_committed_peer_edit<'a>(
         let transport = PeerTransport::for_replay(host, peer, access_key, secret_key).await?;
         let path = peer_edit_path_with_fence(Some(origin), generation);
         for record in records {
-            let body = serde_json::to_value(record).map_err(|_| s3_error!(InternalError, "serialize peer edit failed"))?;
+            let body = serde_json::to_value(record)
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "serialize peer edit failed"))?;
             if !send_peer_edit_retry_if_peer_current(host, peer, &transport, &path, access_key, secret_key, body).await? {
                 return Ok(false);
             }
