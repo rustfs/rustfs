@@ -76,7 +76,10 @@ impl SiteReplicationHost for StubSiteReplicationHost {
     }
 
     async fn current_outbound_tls_state(&self) -> GlobalPublishedOutboundTlsState {
-        empty_outbound_tls_state()
+        GlobalPublishedOutboundTlsState {
+            generation: self.current_outbound_tls_generation(),
+            ..empty_outbound_tls_state()
+        }
     }
 
     fn is_storage_ready(&self) -> bool {
@@ -482,6 +485,39 @@ fn peer_url_join_preserves_wire_path_and_query_encoding() {
         url.as_str(),
         "https://peer.example.com/minio/admin/v3/site-replication/peer/bucket-ops?bucket=a%2Fb&operation=configure-replication"
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn cached_legacy_peer_client_does_not_retain_removed_tls_trust() {
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        for skip_tls_verify in [false, true] {
+            let (endpoint, ca, server) = spawn_test_tls_server().await;
+            let mut peer = PeerInfo {
+                endpoint,
+                deployment_id: Uuid::new_v4().to_string(),
+                ca_cert_pem: if skip_tls_verify { String::new() } else { ca },
+                skip_tls_verify,
+                ..PeerInfo::default()
+            };
+            let original = PeerConnection::try_from(&peer).expect("configured peer");
+            site_replication_client_for(&TEST_HOST, &original)
+                .await
+                .expect("prime trusted pool");
+            peer.skip_tls_verify = false;
+            peer.ca_cert_pem.clear();
+            let reset = PeerConnection::try_from(&peer).expect("reverted peer");
+            let client = site_replication_client_for(&TEST_HOST, &reset).await.expect("strict client");
+            let err = client
+                .get(reset.endpoint())
+                .send()
+                .await
+                .expect_err("removed trust cannot survive in a pool");
+            assert!(err.is_connect());
+            assert!(!server.await.expect("peer TLS handshake"));
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

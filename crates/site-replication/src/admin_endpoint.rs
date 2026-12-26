@@ -82,7 +82,8 @@ impl SiteAdminEndpoint {
     /// # Errors
     /// Returns an error if the origin no longer satisfies transport policy.
     pub fn management_connection(&self) -> S3Result<PeerConnection> {
-        PeerConnection::new(&self.admin_origin, false, &self.admin_ca_cert_pem)
+        Ok(PeerConnection::new(&self.admin_origin, false, &self.admin_ca_cert_pem)?
+            .for_deployment(self.deployment_id.to_string(), self.revision()))
     }
 }
 
@@ -299,6 +300,72 @@ mod tests {
             .expect_err("deployment mismatch must fail before acquiring the storage lock");
             assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn management_pool_is_scoped_to_the_verified_deployment_and_revision() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        async fn remote_socket(binding: &SiteAdminEndpoint) -> String {
+            let connection = binding.management_connection().expect("registered origin");
+            let client = crate::site_replication_client_for(&TEST_HOST, &connection)
+                .await
+                .expect("peer client");
+            client
+                .get(connection.endpoint())
+                .send()
+                .await
+                .expect("request")
+                .text()
+                .await
+                .expect("socket address")
+        }
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("test listener");
+        let mut binding = SiteAdminEndpoint {
+            deployment_id: Uuid::new_v4(),
+            revision: NonZeroU64::MIN,
+            data_origin: "https://data.example.com".to_owned(),
+            admin_origin: format!("http://{}", listener.local_addr().expect("listener address")),
+            admin_ca_cert_pem: String::new(),
+        };
+        // Echo the connecting socket on a persistent connection so reuse is observable on the wire.
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((socket, peer)) = listener.accept().await {
+                connections.spawn(async move {
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{peer}", peer.to_string().len());
+                    let mut reader = BufReader::new(socket);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.is_ok_and(|len| len > 0) {
+                        if line == "\r\n" && reader.get_mut().write_all(response.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        temp_env::async_with_vars([(crate::ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+            let first = remote_socket(&binding).await;
+            assert_eq!(first, remote_socket(&binding).await, "unchanged registration should reuse its connection");
+            binding.revision = NonZeroU64::new(2).expect("new registration");
+            let second = remote_socket(&binding).await;
+            assert_ne!(first, second, "a replacement registration cannot inherit the old socket");
+            binding.deployment_id = Uuid::new_v4();
+            let third = remote_socket(&binding).await;
+            assert_ne!(second, third, "another deployment must have its own pool");
+            let generation = crate::SiteReplicationHost::current_outbound_tls_generation(&TEST_HOST).0;
+            crate::tests::set_test_outbound_tls_generation(generation + 1);
+            let rotated = remote_socket(&binding).await;
+            let reused = remote_socket(&binding).await;
+            crate::tests::set_test_outbound_tls_generation(generation);
+            assert_ne!(third, rotated, "reloading trust must replace the pool");
+            assert_eq!(rotated, reused);
+        })
+        .await;
+        server.abort();
     }
 
     #[tokio::test]

@@ -51,7 +51,27 @@ pub struct PeerConnection {
     pub endpoint: Url,
     pub skip_tls_verify: bool,
     pub ca_cert_pem: String,
+    // A legacy peer has revision zero. Initial identity probes have no scope.
+    scope: Option<(String, u64)>,
 }
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct PeerClientKey {
+    deployment_id: String,
+    revision: u64,
+    origin: Url,
+    tls_generation: u64,
+    ca_digest: [u8; 32],
+    skip_tls_verify: bool,
+    allow_loopback: bool,
+}
+
+static PEER_CLIENTS: LazyLock<moka::sync::Cache<PeerClientKey, reqwest::Client>> = LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(128)
+        .time_to_idle(Duration::from_secs(60))
+        .build()
+});
 
 #[derive(Deserialize, Default)]
 pub struct PeerTlsFieldPresence {
@@ -142,6 +162,13 @@ impl PeerConnection {
         self.endpoint.as_str().trim_end_matches('/')
     }
 
+    pub(crate) fn for_deployment(mut self, deployment_id: String, revision: u64) -> Self {
+        if !deployment_id.is_empty() {
+            self.scope = Some((deployment_id, revision));
+        }
+        self
+    }
+
     pub fn uses_default_tls(&self) -> bool {
         !self.skip_tls_verify && self.ca_cert_pem.is_empty()
     }
@@ -151,7 +178,7 @@ impl TryFrom<&PeerInfo> for PeerConnection {
     type Error = S3Error;
 
     fn try_from(peer: &PeerInfo) -> Result<Self, Self::Error> {
-        Self::new(&peer.endpoint, peer.skip_tls_verify, &peer.ca_cert_pem)
+        Ok(Self::new(&peer.endpoint, peer.skip_tls_verify, &peer.ca_cert_pem)?.for_deployment(peer.deployment_id.clone(), 0))
     }
 }
 
@@ -321,12 +348,38 @@ pub fn site_replication_client_for<'a>(
 ) -> BoxFuture<'a, S3Result<reqwest::Client>> {
     Box::pin(async move {
         // Revalidate at the client boundary so callers cannot bypass endpoint/TLS policy.
-        let connection = PeerConnection::new(connection.endpoint(), connection.skip_tls_verify, &connection.ca_cert_pem)?;
-        if connection.uses_default_tls() {
-            return site_replication_peer_client(host).await;
+        let allow_loopback = loopback_replication_targets_allowed();
+        let validated = validate_peer_connection_inner(
+            connection.endpoint(),
+            connection.skip_tls_verify,
+            &connection.ca_cert_pem,
+            allow_loopback,
+        )?;
+        let key = connection.scope.as_ref().map(|(id, revision)| PeerClientKey {
+            deployment_id: id.clone(),
+            revision: *revision,
+            origin: validated.endpoint.clone(),
+            tls_generation: host.current_outbound_tls_generation().0,
+            ca_digest: Sha256::digest(validated.ca_cert_pem.as_bytes()).into(),
+            skip_tls_verify: validated.skip_tls_verify,
+            allow_loopback,
+        });
+        if let Some(client) = key.as_ref().and_then(|key| PEER_CLIENTS.get(key)) {
+            return Ok(client);
         }
         let outbound_tls = host.current_outbound_tls_state().await;
-        build_custom_site_replication_peer_client(&outbound_tls, &connection)
+        let client = build_custom_site_replication_peer_client_with_resolver(
+            &outbound_tls,
+            &validated,
+            PeerDnsResolver::new(allow_loopback),
+        )?;
+        // Registration probes must open a fresh connection. A TLS reload during
+        // the await above binds this client to the snapshot actually used.
+        if let Some(mut key) = key {
+            key.tls_generation = outbound_tls.generation.0;
+            PEER_CLIENTS.insert(key, client.clone());
+        }
+        Ok(client)
     })
 }
 
@@ -536,6 +589,7 @@ pub fn validate_peer_connection_inner(
         endpoint: parsed,
         skip_tls_verify,
         ca_cert_pem: ca_cert_pem.to_string(),
+        scope: None,
     })
 }
 
@@ -1131,6 +1185,7 @@ mod tests {
             endpoint: Url::parse(&endpoint).expect("valid local test URL"),
             skip_tls_verify: false,
             ca_cert_pem: String::new(),
+            scope: None,
         };
         let client = reqwest::Client::builder().no_proxy().build().expect("build loopback client");
         let request = PeerAdminRequest::get(&TEST_HOST, &connection, "/capabilities?local=true", "test-access-key")
