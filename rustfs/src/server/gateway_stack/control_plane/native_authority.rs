@@ -56,6 +56,7 @@ pub(super) async fn authorize(
             | ops::get_v5_api_capabilities::NAME
             | ops::get_v5_artifacts_by_artifact::NAME
             | ops::get_v5_audit_targets::NAME
+            | ops::get_v5_background_heal::NAME
             | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_backfill::NAME
             | ops::get_v5_buckets_by_bucket_kv_overview::NAME
@@ -96,6 +97,7 @@ pub(super) async fn authorize(
             | ops::get_v5_runtime_capabilities::NAME
             | ops::get_v5_service_accounts::NAME
             | ops::get_v5_service_accounts_by_service_account::NAME
+            | ops::get_v5_site_resyncs_by_resync::NAME
             | ops::get_v5_storage::NAME
             | ops::get_v5_storage_units::NAME
             | ops::get_v5_temporary_accounts_by_temporary_account::NAME
@@ -304,6 +306,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::get_v5_artifacts_by_artifact::AUTH, Some(AdminAction::ExportIAMAction)))
         }
         ops::get_v5_audit_targets::NAME => Some((ops::get_v5_audit_targets::AUTH, Some(AdminAction::GetBucketTargetAction))),
+        ops::get_v5_background_heal::NAME => Some((ops::get_v5_background_heal::AUTH, Some(AdminAction::HealAdminAction))),
         ops::get_v5_bucket_summaries::NAME => Some((ops::get_v5_bucket_summaries::AUTH, None)),
         // Vector bucket and index names are not S3 resources. The handler binds
         // the native vector actions to the live index and bucket incarnation.
@@ -349,6 +352,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             ops::get_v5_service_accounts_by_service_account::AUTH,
             Some(AdminAction::ListServiceAccountsAdminAction),
         )),
+        ops::get_v5_site_resyncs_by_resync::NAME => {
+            Some((ops::get_v5_site_resyncs_by_resync::AUTH, Some(AdminAction::SiteReplicationResyncAction)))
+        }
         ops::get_v5_storage::NAME => Some((ops::get_v5_storage::AUTH, Some(AdminAction::StorageInfoAdminAction))),
         ops::get_v5_temporary_accounts_by_temporary_account::NAME => Some((
             ops::get_v5_temporary_accounts_by_temporary_account::AUTH,
@@ -985,14 +991,19 @@ mod tests {
     #[test]
     fn v5_service_reads_validate_scope_before_dispatching_independent_sections() {
         use ops::{
-            get_v5_cluster as cluster, get_v5_cluster_snapshot as snapshot, get_v5_data_usage as usage,
-            get_v5_health_report as health, get_v5_operations as operations, get_v5_operations_by_operation as operation,
-            get_v5_operations_by_operation_results as operation_results, get_v5_storage as storage,
+            get_v5_background_heal as background, get_v5_cluster as cluster, get_v5_cluster_snapshot as snapshot,
+            get_v5_data_usage as usage, get_v5_health_report as health, get_v5_operations as operations,
+            get_v5_operations_by_operation as operation, get_v5_operations_by_operation_results as operation_results,
+            get_v5_site_resyncs_by_resync as resync, get_v5_storage as storage,
             post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys,
             post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key as vector_query,
         };
         let bucket = BucketName::new("other-bucket").unwrap();
+        assert_eq!(background::AUTH.actions(), &["admin:Heal"]);
+        assert_eq!(resync::AUTH.actions(), &["admin:SiteReplicationResync"]);
         for (name, auth, expected) in [
+            (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (resync::NAME, resync::AUTH, Some(AdminAction::SiteReplicationResyncAction)),
             (cluster::NAME, cluster::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (storage::NAME, storage::AUTH, Some(AdminAction::StorageInfoAdminAction)),
             (health::NAME, health::AUTH, Some(AdminAction::HealthInfoAdminAction)),
@@ -1013,7 +1024,11 @@ mod tests {
                 read.action = action;
                 assert_eq!(permission(&read).unwrap(), expected);
             }
-            read.action = "admin:Heal";
+            read.action = if name == background::NAME {
+                resync::AUTH.action
+            } else {
+                "admin:Heal"
+            };
             assert!(permission(&read).is_err());
             read.action = auth.action;
             read.route_bucket = Some(&bucket);
