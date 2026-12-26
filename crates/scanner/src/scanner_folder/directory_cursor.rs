@@ -378,12 +378,11 @@ pub(super) fn is_parked(path: &str) -> bool {
     PARKED.lock().unwrap_or_else(|p| p.into_inner()).contains_key(Path::new(path))
 }
 
-pub(super) fn forget_bucket(disk: &Arc<Disk>, info: &DataUsageCacheInfo) {
-    let owner = Arc::downgrade(disk);
+pub(super) fn forget_bucket(info: &DataUsageCacheInfo) {
     let mut slots = PARKED.lock().unwrap_or_else(|p| p.into_inner());
     let removed = slots
         .extract_if(|_, parked| {
-            parked.scope.disk.ptr_eq(&owner)
+            Some(parked.scope.source) == info.source
                 && parked.scope.bucket.as_ref() == info.name
                 && parked.scope.owner <= (info.leader_epoch, info.next_cycle)
         })
@@ -517,10 +516,10 @@ impl ScannerDirectory {
             }
             slots.remove(key)
         });
-        let directory_replaced = parked
-            .as_ref()
-            .zip(stamp.as_ref())
-            .is_some_and(|(entry, current)| !entry.stamp.same_instance(current));
+        let directory_replaced = parked.as_ref().zip(stamp.as_ref()).is_some_and(|(entry, current)| {
+            !entry.stamp.same_instance(current)
+                || (entry.stamp != *current && matches!(entry.scope.mode, FolderScanMode::ErasureCandidate { .. }))
+        });
         let parked =
             parked.filter(|entry| !directory_replaced && scope.as_ref().is_some_and(|current| entry.scope.matches(current)));
         let mut resumed = parked.is_some();

@@ -284,8 +284,8 @@ impl DirectoryCheckpoint {
         self.version == RETRIED_REVALIDATION_VERSION
     }
 
-    /// Retain only authenticated directory membership and the scheduling
-    /// position. No object size or count crosses the writer generation.
+    /// Retain the scheduling position and membership only as long as the
+    /// directory stamp still matches. No count crosses the writer generation.
     pub(crate) fn restart_at_counted_child(
         &self,
         info: &DataUsageCacheInfo,
@@ -314,6 +314,7 @@ impl DirectoryCheckpoint {
         fresh.pivot = Some(pivot);
         fresh.aggregate = None;
         fresh.measured_at = None;
+        fresh.birth = None;
         fresh.digest = fresh.checksum(manifest)?;
         Some(fresh)
     }
@@ -601,13 +602,12 @@ impl Recorder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl DirectoryCheckpoint {
     pub(in crate::scanner_folder) fn listing_position(&self) -> (u64, bool) {
         (self.entries_read, self.sealed)
     }
     pub(in crate::scanner_folder) fn replace_birth(&mut self, birth: Option<SystemTime>) {
-        assert!(self.birth.is_some(), "the fixture filesystem must report creation times");
         self.birth = birth;
     }
 }

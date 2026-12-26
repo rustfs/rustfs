@@ -191,6 +191,36 @@ async fn directory_birth_keeps_version_one_checkpoint_compatibility() {
 }
 
 #[tokio::test]
+async fn fresh_circular_revalidation_cannot_reuse_a_changed_listing() {
+    let info = checkpoint_info();
+    let [mut previous, _] = DirectoryCheckpoint::storage_fixture(&info, 4, [2, 3]).await;
+    let birth = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2));
+    previous.birth = birth;
+    let plan = crate::DataUsageScanPlanDigest([2; 32]);
+    let progress = DataUsageScanProgress {
+        started_plan: plan,
+        requested_plan: plan,
+    };
+    let fresh = previous
+        .restart_at_counted_child(&info, progress, None)
+        .expect("a clean sweep may retain an unchanged listing");
+    assert!(fresh.is_circular());
+    assert!(fresh.aggregate.is_none(), "a clean sweep must not carry the old subtotal");
+    assert!(
+        fresh.restore_allowed("bucket", &fresh.scope, &previous.physical, birth),
+        "unchanged membership may still be reused"
+    );
+    let mut changed = previous.physical.expect("fixture physical directory");
+    changed.modified += std::time::Duration::from_secs(2);
+    assert!(
+        fresh
+            .listed_before_mutation("bucket", &fresh.scope, &changed, birth)
+            .is_none(),
+        "a directory already changed at entry must be listed again by the clean sweep"
+    );
+}
+
+#[tokio::test]
 async fn durable_progress_checks_unordered_paths_and_each_replica() {
     let mut cache = crate::DataUsageCache {
         info: checkpoint_info(),
