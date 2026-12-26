@@ -461,6 +461,49 @@ mod tests {
             .is_ok()
     }
 
+    #[test]
+    fn condition_keys_accept_sse_kms_key_id_and_bucket_key_enabled() {
+        let conditions: Functions = serde_json::from_str(
+            r#"{
+                "StringEquals": {
+                    "s3:x-amz-server-side-encryption": "aws:kms",
+                    "s3:x-amz-server-side-encryption-aws-kms-key-id": "arn:aws:kms:us-east-1:111122223333:key/abc",
+                    "s3:x-amz-server-side-encryption-bucket-key-enabled": "true"
+                }
+            }"#,
+        )
+        .expect("SSE-KMS condition keys must parse");
+        let names: Vec<_> = conditions.key_names().collect();
+        assert!(
+            names.iter().any(|name| name == "x-amz-server-side-encryption-aws-kms-key-id"),
+            "{names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "x-amz-server-side-encryption-bucket-key-enabled"),
+            "{names:?}"
+        );
+        assert!(crate::policy::functions_use_multipart_sse_conditions(&conditions));
+
+        let policy = crate::policy::Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"key-1","s3:x-amz-server-side-encryption-bucket-key-enabled":"true"}}}]}"#,
+        )
+        .expect("policy with SSE-KMS condition keys must parse");
+        assert!(crate::policy::policy_uses_multipart_sse_conditions(&policy));
+
+        let bucket_key_only: Functions =
+            serde_json::from_str(r#"{ "StringEquals": { "s3:x-amz-server-side-encryption-bucket-key-enabled": "true" } }"#)
+                .expect("bucket-key-enabled condition must parse");
+        assert!(crate::policy::functions_use_multipart_sse_conditions(&bucket_key_only));
+
+        let bucket_key_policy = crate::policy::Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-bucket-key-enabled":"true"}}}]}"#,
+        )
+        .expect("policy with bucket-key-enabled condition must parse");
+        assert!(crate::policy::policy_uses_multipart_sse_conditions(&bucket_key_policy));
+    }
+
     #[test_case(
         Functions {
             for_normal: vec![StringNotLike(StringFunc {

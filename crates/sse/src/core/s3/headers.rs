@@ -219,6 +219,7 @@ pub(crate) fn reject_kms_context_location_override(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn validate_sse_headers_for_write(
     server_side_encryption: Option<&str>,
     ssekms_key_id: Option<&String>,
@@ -227,6 +228,7 @@ pub fn validate_sse_headers_for_write(
     sse_customer_key: Option<&String>,
     sse_customer_key_md5: Option<&String>,
     require_sse_customer_key: bool,
+    bucket_key_enabled: Option<bool>,
 ) -> Result<(), SseError> {
     if let Some(sse) = server_side_encryption {
         let s = sse;
@@ -238,7 +240,8 @@ pub fn validate_sse_headers_for_write(
     }
 
     let has_ssec_headers = sse_customer_algorithm.is_some() || sse_customer_key.is_some() || sse_customer_key_md5.is_some();
-    let has_managed_headers = server_side_encryption.is_some() || ssekms_key_id.is_some() || ssekms_context.is_some();
+    let has_managed_headers =
+        server_side_encryption.is_some() || ssekms_key_id.is_some() || ssekms_context.is_some() || bucket_key_enabled.is_some();
 
     if has_ssec_headers {
         if has_managed_headers {
@@ -276,6 +279,12 @@ pub fn validate_sse_headers_for_write(
     if ssekms_context.is_some() && server_side_encryption.is_none_or(|sse| sse != AMZ_ENCRYPTION_KMS) {
         return Err(sse_invalid_argument(
             "The SSE-KMS context header can only be used when x-amz-server-side-encryption is set to aws:kms.",
+        ));
+    }
+
+    if bucket_key_enabled.is_some() && server_side_encryption.is_none_or(|sse| sse != AMZ_ENCRYPTION_KMS) {
+        return Err(sse_invalid_argument(
+            "The SSE-KMS bucket key header can only be used when x-amz-server-side-encryption is set to aws:kms.",
         ));
     }
 

@@ -679,10 +679,14 @@ pub(crate) async fn maybe_merge_object_tag_conditions<R: AuthorizationRequest + 
 }
 
 /// Managed SSE headers whose values a later multipart operation evaluates from
-/// the upload created by `CreateMultipartUpload` (rustfs/rustfs#10519). Bucket-key
-/// enabled is not persisted on multipart upload metadata, so it stays request-evaluated.
-const MULTIPART_SSE_CONDITION_HEADERS: [&str; 2] =
-    ["x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"];
+/// the upload created by `CreateMultipartUpload` (rustfs/rustfs#10519). An SSE-KMS
+/// bucket-key upload records `x-amz-server-side-encryption-bucket-key-enabled: true`
+/// in its metadata, so later requests evaluate that key from the upload too.
+const MULTIPART_SSE_CONDITION_HEADERS: [&str; 3] = [
+    "x-amz-server-side-encryption",
+    "x-amz-server-side-encryption-aws-kms-key-id",
+    "x-amz-server-side-encryption-bucket-key-enabled",
+];
 
 /// True when the bucket policy may evaluate a managed SSE condition key for this request.
 pub(crate) async fn loaded_bucket_policy_needs_multipart_sse(
@@ -1207,11 +1211,39 @@ mod multipart_sse_tests {
             ("x-amz-meta-user".to_owned(), "ignored".to_owned()),
         ]);
         let values = multipart_sse_condition_values(&managed);
-        assert_eq!(values.len(), 2);
+        assert_eq!(values.len(), 3);
         assert_eq!(values.get("x-amz-server-side-encryption"), Some(&vec!["aws:kms".to_owned()]));
         assert_eq!(values.get("x-amz-server-side-encryption-aws-kms-key-id"), Some(&vec!["key-1".to_owned()]));
-        assert!(!values.contains_key("x-amz-server-side-encryption-bucket-key-enabled"));
+        assert_eq!(
+            values.get("x-amz-server-side-encryption-bucket-key-enabled"),
+            Some(&vec!["true".to_owned()])
+        );
         assert!(!values.contains_key("x-amz-meta-user"));
+
+        let kms_without_bucket_key = HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned()),
+            ("x-amz-server-side-encryption-aws-kms-key-id".to_owned(), "key-1".to_owned()),
+        ]);
+        assert!(
+            !multipart_sse_condition_values(&kms_without_bucket_key)
+                .contains_key("x-amz-server-side-encryption-bucket-key-enabled"),
+            "an SSE-KMS upload started without a bucket-key header keeps the condition absent"
+        );
+        let kms_with_disabled_bucket_key = HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned()),
+            ("x-amz-server-side-encryption-aws-kms-key-id".to_owned(), "key-1".to_owned()),
+            ("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), "false".to_owned()),
+        ]);
+        assert_eq!(
+            multipart_sse_condition_values(&kms_with_disabled_bucket_key).get("x-amz-server-side-encryption-bucket-key-enabled"),
+            Some(&vec!["false".to_owned()]),
+            "an explicit bucket-key opt-out is recorded on the upload and evaluated as false"
+        );
+        let sse_s3 = HashMap::from([("x-amz-server-side-encryption".to_owned(), "AES256".to_owned())]);
+        assert!(
+            !multipart_sse_condition_values(&sse_s3).contains_key("x-amz-server-side-encryption-bucket-key-enabled"),
+            "SSE-S3 uploads have no bucket-key setting"
+        );
 
         let ssec = HashMap::from([
             ("x-amz-server-side-encryption".to_owned(), "AES256".to_owned()),

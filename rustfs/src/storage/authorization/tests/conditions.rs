@@ -527,15 +527,20 @@ async fn test_multipart_sse_conditions_use_cached_upload_values_over_request_hea
         HashMap::from([
             ("x-amz-server-side-encryption".to_owned(), vec!["AES256".to_owned()]),
             ("x-amz-server-side-encryption-aws-kms-key-id".to_owned(), vec!["key-1".to_owned()]),
+            ("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), vec!["true".to_owned()]),
         ]),
     );
     let mut req = request(Method::PUT)
         .uri("/bucket/key?partNumber=1&uploadId=upload-1")
         .header("x-amz-server-side-encryption", "aws:kms")
+        .header("x-amz-server-side-encryption-bucket-key-enabled", "false")
         .extension(MultipartSseOperation::UploadPart)
         .extension(cached)
         .build();
-    let mut conditions = HashMap::from([("x-amz-server-side-encryption".to_owned(), vec!["aws:kms".to_owned()])]);
+    let mut conditions = HashMap::from([
+        ("x-amz-server-side-encryption".to_owned(), vec!["aws:kms".to_owned()]),
+        ("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), vec!["false".to_owned()]),
+    ]);
 
     maybe_merge_multipart_sse_conditions(
         &mut req,
@@ -557,6 +562,11 @@ async fn test_multipart_sse_conditions_use_cached_upload_values_over_request_hea
         conditions.get("x-amz-server-side-encryption-aws-kms-key-id"),
         Some(&vec!["key-1".to_owned()])
     );
+    assert_eq!(
+        conditions.get("x-amz-server-side-encryption-bucket-key-enabled"),
+        Some(&vec!["true".to_owned()]),
+        "stored bucket-key setting must replace a request-supplied header"
+    );
 
     let mut complete = request(Method::POST)
         .uri("/bucket/key?uploadId=upload-1")
@@ -568,7 +578,8 @@ async fn test_multipart_sse_conditions_use_cached_upload_values_over_request_hea
             HashMap::from([("x-amz-server-side-encryption".to_owned(), vec!["AES256".to_owned()])]),
         ))
         .build();
-    let mut complete_conditions = HashMap::new();
+    let mut complete_conditions =
+        HashMap::from([("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), vec!["true".to_owned()])]);
     maybe_merge_multipart_sse_conditions(
         &mut complete,
         Action::S3Action(S3Action::PutObjectAction),
@@ -580,6 +591,11 @@ async fn test_multipart_sse_conditions_use_cached_upload_values_over_request_hea
     .await
     .expect("completion should merge the cached upload encryption");
     assert_eq!(complete_conditions.get("x-amz-server-side-encryption"), Some(&vec!["AES256".to_owned()]));
+    assert_eq!(
+        complete_conditions.get("x-amz-server-side-encryption-bucket-key-enabled"),
+        None,
+        "a request-supplied bucket-key-enabled header must be stripped when the upload did not enable a bucket key"
+    );
 }
 
 #[tokio::test]

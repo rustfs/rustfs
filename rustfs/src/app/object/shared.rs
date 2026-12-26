@@ -1035,6 +1035,22 @@ pub(crate) fn optional_header_string(headers: &HeaderMap, name: &str) -> S3Resul
         .transpose()
 }
 
+/// Reads a boolean request header with the gateway codec's case-insensitive
+/// `true`/`false` spelling when present and not already decoded from the DTO.
+pub(crate) fn optional_header_bool(headers: &HeaderMap, name: &str) -> S3Result<Option<bool>> {
+    headers
+        .get(name)
+        .map(|value| match value.to_str() {
+            Ok(raw) if raw.eq_ignore_ascii_case("true") => Ok(true),
+            Ok(raw) if raw.eq_ignore_ascii_case("false") => Ok(false),
+            _ => Err(S3Error::with_message(
+                S3ErrorCode::InvalidArgument,
+                format!("Invalid header value for {name}"),
+            )),
+        })
+        .transpose()
+}
+
 /// Parses `x-amz-object-lock-retain-until-date` from `headers` as RFC3339 when
 /// present and not already decoded from the DTO.
 pub(crate) fn optional_object_lock_retain_until_from_headers(headers: &HeaderMap) -> S3Result<Option<time::OffsetDateTime>> {
@@ -1428,6 +1444,23 @@ mod tests {
             err.message(),
             Some("A header you provided implies functionality that is not implemented.")
         );
+    }
+
+    #[test]
+    fn optional_header_bool_accepts_only_boolean_spellings() {
+        let name = "x-amz-test-flag";
+        assert_eq!(optional_header_bool(&HeaderMap::new(), name).expect("absent header"), None);
+        for (raw, expected) in [("true", true), ("TRUE", true), ("false", false), ("False", false)] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_static(raw));
+            assert_eq!(optional_header_bool(&headers, name).expect("boolean header"), Some(expected), "{raw}");
+        }
+        for raw in ["1", "on", "yes", ""] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_static(raw));
+            let err = optional_header_bool(&headers, name).expect_err("non-boolean spelling must be rejected");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{raw}");
+        }
     }
 
     #[test]

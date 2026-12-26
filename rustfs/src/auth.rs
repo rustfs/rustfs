@@ -1643,6 +1643,11 @@ mod tests {
                 "x-amz-server-side-encryption-context",
                 "eyJhIjoiYiJ9",
             ),
+            (
+                "X-Amz-Server-Side-Encryption-Bucket-Key-Enabled",
+                "x-amz-server-side-encryption-bucket-key-enabled",
+                "true",
+            ),
         ];
         let excluded_pairs = [
             ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),

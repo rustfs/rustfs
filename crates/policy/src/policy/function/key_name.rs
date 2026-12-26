@@ -208,6 +208,12 @@ pub enum S3KeyName {
     #[strum(serialize = "s3:x-amz-server-side-encryption-customer-algorithm")]
     S3XAmzServerSideEncryptionCustomerAlgorithm,
 
+    #[strum(serialize = "s3:x-amz-server-side-encryption-aws-kms-key-id")]
+    S3XAmzServerSideEncryptionAwsKmsKeyId,
+
+    #[strum(serialize = "s3:x-amz-server-side-encryption-bucket-key-enabled")]
+    S3XAmzServerSideEncryptionBucketKeyEnabled,
+
     #[strum(serialize = "s3:signatureversion")]
     S3SignatureVersion,
 
@@ -566,5 +572,19 @@ mod tests {
     #[test]
     fn key_name_from_str_supports_jwt_roles() {
         assert!(KeyName::try_from("jwt:roles").is_ok());
+    }
+
+    #[test_case(
+        "s3:x-amz-server-side-encryption-aws-kms-key-id",
+        "x-amz-server-side-encryption-aws-kms-key-id"
+    )]
+    #[test_case(
+        "s3:x-amz-server-side-encryption-bucket-key-enabled",
+        "x-amz-server-side-encryption-bucket-key-enabled"
+    )]
+    fn sse_kms_condition_keys_match_request_header_names(key: &str, header: &str) {
+        let key_name = KeyName::try_from(key).expect("SSE-KMS condition key must parse");
+        assert_eq!(key_name.name(), header);
+        assert!(!key_name.is_server_derived(), "{key} is filled from a request header");
     }
 }
