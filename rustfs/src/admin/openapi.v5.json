@@ -98,7 +98,7 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List receipts owned by the caller after checking read permission on each original resource. Supports group membership batches and replication rule saves. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, bucket provisioning and replication rule saves. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
           {"name": "target", "in": "query", "schema": {"type": "string", "pattern": "^(groups|buckets/[^/]+/replication)$"}},
           {"name": "filter", "in": "query", "description": "A single state equality, such as state = \"SUCCEEDED\".", "schema": {"type": "string"}},
@@ -117,9 +117,9 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read a group membership batch, replication rule save or IAM export receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
+        "description": "Read a group membership batch, bucket provisioning, replication rule save or IAM export receipt owned by the caller, or the named rebalance or KMS rekey run. This method checks the original resource permission. Expired receipts, replaced runs, and receipts for deleted or recreated buckets return 404.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|save-replication-rule|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|provision-bucket|resume-bucket-provisioning|save-replication-rule|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
         ],
         "responses": {
           "200": {
@@ -1197,6 +1197,39 @@
               "description": "The bound backfill checkpoint with progress and redacted counters.",
               "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BucketBackfill"}}}
             },
+            "409": {"$ref": "#/components/responses/Error"},
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/buckets:provision": {
+        "post": {
+          "operationId": "ProvisionBucket",
+          "description": "Create a new bucket with the requested protection in its creation metadata. Requires s3:CreateBucket and, when selected, s3:PutBucketVersioning, s3:PutBucketObjectLockConfiguration and admin:SetBucketQuota. Never adopts an existing bucket. Repeat the original request ID and input to recover its receipt. A partial result identifies unconfirmed steps.",
+          "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProvisionBucketRequest"}}}
+          },
+          "responses": {
+            "200": {"description": "The provisioning operation.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}},
+            "409": {"$ref": "#/components/responses/Error"},
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/bucketSetups/{setup}:resume": {
+        "post": {
+          "operationId": "ResumeBucketProvisioning",
+          "description": "Retry unconfirmed steps of an existing setup owned by the caller. Checks the setup etag, original bucket instance and permissions for the outstanding work. A retry cannot recreate a bucket or overwrite independent configuration changes.",
+          "parameters": [
+            {"name": "setup", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResumeBucketProvisioningRequest"}}}
+          },
+          "responses": {
+            "200": {"description": "The resume operation.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}},
             "409": {"$ref": "#/components/responses/Error"},
             "default": {"$ref": "#/components/responses/Error"}
           }
@@ -3708,6 +3741,7 @@
           "done": {"type": "boolean"},
           "metadata": {"$ref": "#/components/schemas/OperationMetadata"},
           "response": {"oneOf": [
+            {"$ref": "#/components/schemas/BucketSetup"},
             {"$ref": "#/components/schemas/SavedReplicationRule"},
             {"$ref": "#/components/schemas/Rebalance"},
             {"$ref": "#/components/schemas/RekeyStatus"},
@@ -3745,6 +3779,47 @@
           {"$ref": "#/components/schemas/ReplicationChange"},
           {"type": "object", "required": ["targetArn"], "properties": {"targetArn": {"type": "string"}}}
         ]
+      },
+      "ProvisionBucketRequest": {
+        "type": "object", "additionalProperties": false,
+        "required": ["bucket", "versioning", "objectLock", "requestId"],
+        "properties": {
+          "bucket": {"type": "string", "minLength": 3, "maxLength": 63, "description": "An unused S3 bucket name."},
+          "versioning": {"type": "boolean"},
+          "objectLock": {"type": "boolean"},
+          "retention": {"$ref": "#/components/schemas/DefaultRetention"},
+          "quota": {"$ref": "#/components/schemas/InitialQuota"},
+          "requestId": {"type": "string", "format": "uuid", "description": "UUIDv4 identifying this logical creation."}
+        },
+        "allOf": [
+          {"if": {"properties": {"objectLock": {"const": true}}}, "then": {"properties": {"versioning": {"const": true}}}},
+          {"if": {"required": ["retention"]}, "then": {"properties": {"objectLock": {"const": true}}}}
+        ]
+      },
+      "InitialQuota": {
+        "type": "object", "additionalProperties": false, "required": ["limitBytes"],
+        "properties": {
+          "limitBytes": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$", "description": "At most 18446744073709551615 bytes."},
+          "reservationProtocol": {"type": "integer", "enum": [1, 2]}
+        }
+      },
+      "ResumeBucketProvisioningRequest": {
+        "type": "object", "additionalProperties": false, "required": ["etag", "requestId"],
+        "properties": {
+          "etag": {"$ref": "#/components/schemas/Etag"},
+          "requestId": {"type": "string", "format": "uuid", "description": "A new UUIDv4 for each logical resume attempt."}
+        }
+      },
+      "BucketSetup": {
+        "type": "object", "required": ["@type", "name", "bucket", "state", "steps", "etag"],
+        "properties": {
+          "@type": {"type": "string", "const": "type.googleapis.com/rustfs.admin.v5.BucketSetup"},
+          "name": {"type": "string", "pattern": "^bucketSetups/[0-9a-f-]{36}$"},
+          "bucket": {"type": "string"},
+          "state": {"type": "string", "enum": ["SUCCEEDED", "PARTIAL"]},
+          "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/components/schemas/SetupStep"}},
+          "etag": {"$ref": "#/components/schemas/Etag"}
+        }
       },
       "SaveBucketReplicationRuleRequest": {
         "type": "object",
@@ -3848,6 +3923,7 @@
         "properties": {
           "step": {"type": "string"},
           "state": {"type": "string", "enum": ["SUCCEEDED", "FAILED"]},
+          "retryable": {"type": "boolean"},
           "reason": {"type": "string"}
         }
       },
@@ -5634,16 +5710,17 @@
         "type": "object", "required": ["enabled"], "additionalProperties": false,
         "properties": {
           "enabled": { "type": "boolean", "const": true },
-          "defaultRetention": {
-            "type": "object", "required": ["mode"], "additionalProperties": false,
-            "properties": {
-              "mode": { "type": "string", "enum": ["GOVERNANCE", "COMPLIANCE"] },
-              "days": { "type": "integer", "minimum": 1, "maximum": 36500 },
-              "years": { "type": "integer", "minimum": 1, "maximum": 100 }
-            },
-            "oneOf": [{ "required": ["days"] }, { "required": ["years"] }]
-          }
+          "defaultRetention": {"$ref": "#/components/schemas/DefaultRetention"}
         }
+      },
+      "DefaultRetention": {
+        "type": "object", "required": ["mode"], "additionalProperties": false,
+        "properties": {
+          "mode": { "type": "string", "enum": ["GOVERNANCE", "COMPLIANCE"] },
+          "days": { "type": "integer", "minimum": 1, "maximum": 36500 },
+          "years": { "type": "integer", "minimum": 1, "maximum": 100 }
+        },
+        "oneOf": [{ "required": ["days"] }, { "required": ["years"] }]
       },
       "Tag": {
         "type": "object", "required": ["key", "value"],

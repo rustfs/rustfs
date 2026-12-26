@@ -123,6 +123,7 @@ pub(super) async fn authorize(
             | ops::post_v5_access_keys_search::NAME
             | ops::post_v5_account_begin_mfa_challenge::NAME
             | ops::post_v5_account_check_permissions::NAME
+            | ops::post_v5_bucket_setups_by_setup_resume::NAME
             | ops::post_v5_buckets_by_bucket_backfill_cancel::NAME
             | ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_remove_rule::NAME
@@ -135,6 +136,7 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_replication_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
+            | ops::post_v5_buckets_provision::NAME
             | ops::post_v5_groups::NAME
             | ops::post_v5_groups_batch_modify_members::NAME
             | ops::post_v5_groups_by_group_add_members::NAME
@@ -402,6 +404,8 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_access_keys_search::NAME => {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
+        ops::post_v5_bucket_setups_by_setup_resume::NAME => Some((ops::post_v5_bucket_setups_by_setup_resume::AUTH, None)),
+        ops::post_v5_buckets_provision::NAME => Some((ops::post_v5_buckets_provision::AUTH, None)),
         ops::post_v5_groups::NAME => Some((ops::post_v5_groups::AUTH, Some(AdminAction::AddUserToGroupAdminAction))),
         ops::post_v5_groups_batch_modify_members::NAME => Some((ops::post_v5_groups_batch_modify_members::AUTH, None)),
         ops::post_v5_groups_by_group_add_members::NAME => Some((

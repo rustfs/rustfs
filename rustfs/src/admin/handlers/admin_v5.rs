@@ -14,6 +14,7 @@ use super::{
     bucket_notifications_v5::{
         GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
     },
+    bucket_provision_v5::{ProvisionBucketV5Handler, ResumeBucketProvisioningV5Handler},
     bucket_replication_v5::{
         DeleteReplicationTargetV5Handler, GetBucketReplicationV5Handler, GetOperationV5Handler, ListOperationResultsV5Handler,
         ListOperationsV5Handler, ListReplicationTargetsV5Handler, RemoveBucketReplicationRuleV5Handler,
@@ -91,6 +92,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetOperationV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/operations", AdminOperation(&ListOperationsV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets:provision",
+        AdminOperation(&ProvisionBucketV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/bucketSetups/{setup}:resume",
+        AdminOperation(&ResumeBucketProvisioningV5Handler),
+    )?;
     router.insert(Method::POST, "/rustfs/admin/v5/uploads", AdminOperation(&CreateUpload))?;
     router.insert(Method::GET, "/rustfs/admin/v5/uploads/{upload}", AdminOperation(&GetUpload))?;
     router.insert(Method::DELETE, "/rustfs/admin/v5/uploads/{upload}", AdminOperation(&DeleteUpload))?;
@@ -547,6 +558,10 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::CONFLICT && error.code() == &S3ErrorCode::BucketAlreadyExists {
+        let body = error_details(status, "ALREADY_EXISTS", "BUCKET_ALREADY_EXISTS", "The bucket already exists.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "GroupAlreadyExists" {
         let body = error_details(status, "ALREADY_EXISTS", "GROUP_ALREADY_EXISTS", "The group already exists.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -765,6 +780,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetUsageRecoveryIntent",
         "GetSiteResync",
         "ListBucketSummaries",
+        "ProvisionBucket",
+        "ResumeBucketProvisioning",
         "ListObjectEntries",
         "GetBucketSettings",
         "UpdateBucketSettings",
@@ -799,9 +816,16 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         .filter(|name| !matches!(*name, "GetKvOverview" | "VerifyKvEntryRead") || cfg!(feature = "bucket-engines"))
         .filter(|name| *name != "GetClusterSnapshot" || supports_section)
         .filter(|name| {
-            !matches!(*name, "SaveBucketReplicationRule" | "CreateIamExport" | "BatchModifyGroupMembers")
-                || !disabled.iter().any(|disabled| disabled == "GetOperation")
+            !matches!(
+                *name,
+                "SaveBucketReplicationRule"
+                    | "CreateIamExport"
+                    | "BatchModifyGroupMembers"
+                    | "ProvisionBucket"
+                    | "ResumeBucketProvisioning"
+            ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })
+        .filter(|name| *name != "ProvisionBucket" || !disabled.iter().any(|disabled| disabled == "ResumeBucketProvisioning"))
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
         .collect()
 }
@@ -828,6 +852,8 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "GetSiteResync"
                     | "ListOperations"
                     | "ListOperationResults"
+                    | "ProvisionBucket"
+                    | "ResumeBucketProvisioning"
                     | "SaveBucketReplicationRule"
             )
         })
@@ -1020,6 +1046,15 @@ mod tests {
         assert!(!methods.contains(&"GetOperation"));
         assert!(!methods.contains(&"ListOperationResults"));
         assert!(!methods.contains(&"SaveBucketReplicationRule"));
+        assert!(!methods.contains(&"ProvisionBucket"));
+        assert!(!methods.contains(&"ResumeBucketProvisioning"));
+        let rollback = peer_capabilities(&cluster_methods(&["ResumeBucketProvisioning".to_owned()]));
+        let full = cluster_methods(&[]);
+        assert!(full.contains(&"ProvisionBucket"));
+        assert!(full.contains(&"ResumeBucketProvisioning"));
+        let mixed = intersect_peer_methods(full, &[rollback]);
+        assert!(!mixed.contains(&"ProvisionBucket"));
+        assert!(!mixed.contains(&"ResumeBucketProvisioning"));
     }
 
     #[test]

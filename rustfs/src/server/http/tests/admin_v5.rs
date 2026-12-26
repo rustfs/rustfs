@@ -593,6 +593,58 @@ fn admin_v5_upload_preserves_early_refusals() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_provision_bucket_binds_protections_identity_and_receipts() {
+    crate::app::gating_test_env::run_large_stack_test("v5-provision-bucket", || async {
+        const PATH: &str = "/rustfs/admin/v5/buckets:provision";
+        let (env, slot, _legacy) = admin_fixture().await;
+        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
+            .await
+            .unwrap();
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let submit = |key, body: &Value| answer(edge.clone(), signed_json(PATH, key, &serde_json::to_vec(body).unwrap()));
+        let get = |path: &str| answer(edge.clone(), signed(path, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header));
+        let id = uuid::Uuid::new_v4();
+        let mut plan = json!({
+            "bucket":"setup-photos", "versioning":true, "objectLock":true, "requestId":id,
+            "quota":{"limitBytes":"9007199254740993"}, "retention":{"mode":"GOVERNANCE","days":30}
+        });
+        v5_json(submit(READER, &plan).await, StatusCode::FORBIDDEN);
+        plan["versioning"] = json!(false);
+        v5_json(submit(ROOT, &plan).await, StatusCode::BAD_REQUEST);
+        plan["versioning"] = json!(true);
+        let saved = v5_json(submit(ROOT, &plan).await, StatusCode::OK);
+        assert_eq!(saved["name"], format!("operations/provision-bucket-{id}"));
+        assert_eq!(saved["response"]["state"], "SUCCEEDED");
+        assert_eq!(saved["response"]["steps"].as_array().unwrap().len(), 4);
+        assert_eq!(saved["response"]["name"], format!("bucketSetups/{id}"));
+        assert_eq!(v5_json(submit(ROOT, &plan).await, StatusCode::OK), saved);
+        let operation = format!("/rustfs/admin/v5/operations/provision-bucket-{id}");
+        assert_eq!(v5_json(get(&operation).await, StatusCode::OK), saved);
+        let result = v5_json(get("/rustfs/admin/v5/operations").await, StatusCode::OK);
+        assert!(result["operations"].as_array().unwrap().contains(&saved));
+        let settings = v5_json(get("/rustfs/admin/v5/buckets/setup-photos/settings").await, StatusCode::OK);
+        assert_eq!(settings["quota"]["limitBytes"], "9007199254740993");
+        assert_eq!(settings["objectLock"]["defaultRetention"]["days"], 30);
+        assert_eq!(settings["versioning"], "ENABLED");
+        plan["quota"]["limitBytes"] = json!("7");
+        let conflict = v5_json(submit(ROOT, &plan).await, StatusCode::CONFLICT);
+        assert_eq!(conflict["error"]["details"][0]["reason"], "REQUEST_ID_REUSED");
+        plan["requestId"] = json!(uuid::Uuid::new_v4());
+        let existing = v5_json(submit(ROOT, &plan).await, StatusCode::CONFLICT);
+        assert_eq!(existing["error"]["status"], "ALREADY_EXISTS");
+        let body = json!({"etag":saved["response"]["etag"], "requestId":uuid::Uuid::new_v4()});
+        let resume = format!("/rustfs/admin/v5/bucketSetups/{id}:resume");
+        let retry = answer(edge.clone(), signed_json(&resume, ROOT, &serde_json::to_vec(&body).unwrap())).await;
+        v5_json(retry, StatusCode::CONFLICT);
+        assert_eq!(v5_json(get(&operation).await, StatusCode::OK), saved);
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-reads", || async {
         let (env, slot, _legacy) = admin_fixture().await;
@@ -690,6 +742,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetUsageRecoveryIntent",
             "GetSiteResync",
             "ListBucketSummaries",
+            "ProvisionBucket",
+            "ResumeBucketProvisioning",
             "ListObjectEntries",
             "GetBucketSettings",
             "UpdateBucketSettings",

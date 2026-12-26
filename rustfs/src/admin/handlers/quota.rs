@@ -969,12 +969,16 @@ impl UpdateQuotaV5Request {
         {
             return Err(s3_error!(InvalidArgument, "invalid bucket quota update"));
         }
-        self.limit_bytes
-            .parse::<u64>()
-            .ok()
-            .filter(|_| !self.limit_bytes.starts_with('0') && self.limit_bytes.bytes().all(|byte| byte.is_ascii_digit()))
-            .ok_or_else(|| s3_error!(InvalidArgument, "quota limit must be a positive decimal byte count"))
+        positive_quota_limit(&self.limit_bytes)
     }
+}
+
+pub(super) fn positive_quota_limit(limit: &str) -> S3Result<u64> {
+    limit
+        .parse::<u64>()
+        .ok()
+        .filter(|_| !limit.starts_with('0') && limit.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| s3_error!(InvalidArgument, "quota limit must be a positive decimal byte count"))
 }
 
 #[async_trait::async_trait]

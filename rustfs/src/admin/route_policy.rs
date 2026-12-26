@@ -2241,6 +2241,16 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Post,
+        "/rustfs/admin/v5/buckets:provision",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/bucketSetups/{setup}:resume",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Post,
         "/rustfs/admin/v5/buckets/{bucket}/replication:saveRule",
         DeferredRoutePolicyReason::MultipleActions,
     ),

@@ -55,6 +55,43 @@ struct ManagedBucketDeleteState {
     namespace: Arc<rustfs_lock::NamespaceLockGuard>,
 }
 
+struct InitialSettings<'a> {
+    incarnation: Uuid,
+    lock: Option<&'a ObjectLockConfiguration>,
+    quota: Option<&'a crate::bucket::quota::BucketQuota>,
+    attempt: &'a crate::object_api::WriteCommitGuard,
+}
+
+impl InitialSettings<'_> {
+    fn install(&self, meta: &mut BucketMetadata) -> Result<()> {
+        if self.incarnation.is_nil() || self.attempt.is_lock_lost() {
+            return Err(Error::PreconditionFailed);
+        }
+        meta.bucket_incarnation_id = self.incarnation;
+        if let Some(config) = self.lock {
+            meta.object_lock_config_xml = crate::bucket::utils::serialize(config)?;
+            meta.object_lock_config_updated_at = meta.created;
+            meta.object_lock_config = Some(crate::bucket::utils::deserialize(&meta.object_lock_config_xml)?);
+            metadata_sys::object_lock_config_state_from_authoritative_metadata(meta)?;
+            if meta.object_lock_config.as_ref() != Some(config) {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+        if let Some(quota) = self.quota {
+            if !quota.uses_durable_reservations() || quota.quota == Some(0) {
+                return Err(Error::PreconditionFailed);
+            }
+            meta.quota_config_json = serde_json::to_vec(quota).map_err(|_| Error::PreconditionFailed)?;
+            meta.quota_config_updated_at = meta.created;
+            meta.quota_config = Some(serde_json::from_slice(&meta.quota_config_json).map_err(|_| Error::PreconditionFailed)?);
+            if meta.quota_config.as_ref() != Some(quota) {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 type ManagedDeleteCleanupPause = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
 
@@ -2254,11 +2291,11 @@ impl ECStore {
                 if let Some(live) = self.ctx.live_store()
                     && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
                 {
-                    return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, None, None)).await;
+                    return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, None, None, None)).await;
                 }
                 // Metadata persistence re-enters native PUT/GET. Keep its full state
                 // out of the tracing wrapper's poll frame on bounded runtime stacks.
-                box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, None, None)).await
+                box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, None, None, None)).await
             }
             .instrument(span),
         )
@@ -2312,9 +2349,46 @@ impl ECStore {
             if let Some(live) = self.ctx.live_store()
                 && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
             {
-                return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, managed, Some(precheck))).await;
+                return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, managed, Some(precheck), None))
+                    .await;
             }
-            box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, managed, Some(precheck))).await
+            box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, managed, Some(precheck), None)).await
+        })
+    }
+
+    /// Publish a fresh bucket with its requested protections in the creation intent.
+    ///
+    /// # Errors
+    /// Rejects an existing bucket, a pending creation, invalid settings or loss of the request fence.
+    pub fn provision_bucket<'a>(
+        &'a self,
+        bucket: &'a str,
+        incarnation: Uuid,
+        versioning: bool,
+        lock: Option<&'a ObjectLockConfiguration>,
+        quota: Option<&'a crate::bucket::quota::BucketQuota>,
+        attempt: &'a crate::object_api::WriteCommitGuard,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if is_meta_bucketname(bucket) || (lock.is_some() && !versioning) || incarnation.is_nil() {
+                return Err(Error::PreconditionFailed);
+            }
+            let opts = MakeBucketOptions {
+                versioning_enabled: versioning,
+                lock_enabled: lock.is_some(),
+                ..Default::default()
+            };
+            let initial = InitialSettings {
+                incarnation,
+                lock,
+                quota,
+                attempt,
+            };
+            let gate = self.ctx.bucket_topology_gate();
+            let _topology = gate.read().await;
+            let live = self.ctx.live_store();
+            let store = live.as_deref().unwrap_or(self);
+            box_make_bucket_future(|| store.handle_make_bucket_inner(bucket, &opts, None, None, Some(initial))).await
         })
     }
 
@@ -2324,6 +2398,7 @@ impl ECStore {
         opts: &MakeBucketOptions,
         managed: Option<(&BucketHandle, &[u8], &[u8])>,
         precheck: Option<futures::future::BoxFuture<'_, Result<()>>>,
+        initial: Option<InitialSettings<'_>>,
     ) -> Result<()> {
         if managed.is_none() && bucket.starts_with(crate::bucket::metadata::BUCKET_VECTOR_STORAGE_PREFIX) {
             return Err(Error::PreconditionFailed);
@@ -2401,6 +2476,9 @@ impl ECStore {
             }
         };
         let confirmed_missing = existing_bucket_info.is_none();
+        if initial.is_some() && !confirmed_missing {
+            return Err(StorageError::BucketExists(bucket.to_owned()));
+        }
         let mut retry_metadata = None;
         if confirmed_missing
             && !opts.no_lock
@@ -2409,6 +2487,9 @@ impl ECStore {
             && let Some(old_incarnation) =
                 crate::bucket::metadata::load_bucket_incarnation(metadata_store.clone(), bucket).await?
         {
+            if initial.is_some() {
+                return Err(orphaned_creation_requires_recovery(old_incarnation));
+            }
             // A quorum-level absence is not proof that every disk lost the old
             // generation. Verify every disk before resuming an intent or
             // requiring administrator recovery of an old generation.
@@ -2532,15 +2613,19 @@ impl ECStore {
             meta.versioning_config_xml = crate::bucket::utils::serialize::<VersioningConfiguration>(&ENABLED_VERSIONING_CONFIG)?;
         }
 
+        if let Some(settings) = &initial {
+            settings.install(&mut meta)?;
+        }
         let metadata_persisted_before_physical =
-            confirmed_missing && !is_meta_bucketname(bucket) && (opts.lock_enabled || managed.is_some());
+            confirmed_missing && !is_meta_bucketname(bucket) && (opts.lock_enabled || managed.is_some() || initial.is_some());
         if metadata_persisted_before_physical {
             if !continuing_creation {
                 // Only the fenced producer that saw neither authoritative
                 // metadata nor a sidecar may grant a continuation witness.
                 // Unknown observations disable proof, without changing the
                 // ordinary fresh creation's persistence and error behavior.
-                let prior_intent_absent = if !opts.no_lock {
+                // An ordinary S3 create must never adopt a provisioning request's pending intent.
+                let prior_intent_absent = if !opts.no_lock && initial.is_none() {
                     match metadata_sys::object_store_if_initialized_in(&self.ctx).await {
                         Some(store) => {
                             matches!(crate::bucket::metadata::load_bucket_incarnation(store, bucket).await, Ok(None))
@@ -2605,6 +2690,9 @@ impl ECStore {
             }
         }
 
+        if initial.as_ref().is_some_and(|settings| settings.attempt.is_lock_lost()) {
+            return Err(creation_intent_lock_lost(bucket));
+        }
         if confirmed_missing && !is_meta_bucketname(bucket) {
             // Fence every scanner cycle that could have observed the namespace
             // before physical creation. Creation may become visible even when a
@@ -4948,6 +5036,47 @@ mod tests {
     }
 
     const MANAGED_AES_CONFIG: &[u8] = b"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>";
+
+    #[tokio::test]
+    #[serial]
+    async fn provision_intent_has_all_protections_before_publication_and_rejects_native_adoption() {
+        let (_dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let id = Uuid::new_v4();
+        let bucket = "provision-intent";
+        let lock = store.new_ns_lock(RUSTFS_META_BUCKET, "provision-request").await.unwrap();
+        let guard = crate::object_api::WriteCommitGuard::acquire(&lock, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let config = &*crate::store::ENABLED_OBJECT_LOCK_CONFIG;
+        let quota = crate::bucket::quota::BucketQuota::new_sharded(4096);
+        super::fail_next_bucket_creation_after_intent(bucket);
+        store
+            .provision_bucket(bucket, id, true, Some(config), Some(&quota), &guard)
+            .await
+            .expect_err("interrupt after persisting protections");
+        let pending = store.get_bucket_metadata_from_disk(bucket).await.unwrap();
+        assert!(!pending.bucket_creation_committed);
+        assert_eq!(pending.bucket_incarnation_id, id);
+        assert!(pending.lock_enabled);
+        assert!(!pending.versioning_config_xml.is_empty());
+        assert_eq!(pending.object_lock_config.as_ref(), Some(config));
+        assert_eq!(pending.quota_config.as_ref(), Some(&quota));
+        assert_eq!(pending.quota_config_updated_at, pending.created);
+        let opts = MakeBucketOptions {
+            versioning_enabled: true,
+            lock_enabled: true,
+            ..Default::default()
+        };
+        store
+            .make_bucket(bucket, &opts)
+            .await
+            .expect_err("S3 cannot adopt a pending setup");
+        let unchanged = store.get_bucket_metadata_from_disk(bucket).await.unwrap();
+        assert!(!unchanged.bucket_creation_committed);
+        assert_eq!(unchanged.bucket_incarnation_id, id);
+        assert_eq!(unchanged.quota_config, pending.quota_config);
+    }
 
     #[tokio::test]
     #[serial]

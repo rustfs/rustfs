@@ -145,17 +145,33 @@ struct ObjectLockRequest {
     default_retention: Option<DefaultRetentionRequest>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct DefaultRetentionRequest {
+pub(super) struct DefaultRetentionRequest {
     mode: RetentionMode,
-    #[serde(default, deserialize_with = "present_value")]
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     days: Option<i32>,
-    #[serde(default, deserialize_with = "present_value")]
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     years: Option<i32>,
 }
 
-#[derive(Deserialize)]
+impl From<DefaultRetentionRequest> for PersistedObjectLockRule {
+    fn from(retention: DefaultRetentionRequest) -> Self {
+        let mode = match retention.mode {
+            RetentionMode::Governance => "GOVERNANCE",
+            RetentionMode::Compliance => "COMPLIANCE",
+        };
+        Self {
+            default_retention: Some(PersistedDefaultRetention {
+                mode: Some(mode.to_owned()),
+                days: retention.days,
+                years: retention.years,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum RetentionMode {
     Governance,
@@ -215,7 +231,7 @@ pub(super) fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de
     T::deserialize(decoder).map(Some)
 }
 
-fn named_fields<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(decoder: D) -> Result<T, D::Error> {
+pub(super) fn named_fields<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(decoder: D) -> Result<T, D::Error> {
     struct NamedFields<T>(PhantomData<T>);
 
     impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for NamedFields<T> {
@@ -661,19 +677,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
                     "a matching settings name and enabled Object Lock are required"
                 ));
             }
-            let rule = body.object_lock.default_retention.map(|retention| PersistedObjectLockRule {
-                default_retention: Some(PersistedDefaultRetention {
-                    mode: Some(
-                        match retention.mode {
-                            RetentionMode::Governance => "GOVERNANCE",
-                            RetentionMode::Compliance => "COMPLIANCE",
-                        }
-                        .to_owned(),
-                    ),
-                    days: retention.days,
-                    years: retention.years,
-                }),
-            });
+            let rule = body.object_lock.default_retention.map(PersistedObjectLockRule::from);
             (
                 body.etag,
                 None,
