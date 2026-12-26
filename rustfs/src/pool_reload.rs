@@ -7398,6 +7398,58 @@ RUSTFS_REGION="us-west-2"
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn reload_rejects_a_busy_or_revoked_coordinator_without_leaking_admission() {
+        use crate::storage_api::pool_reload::WriteCommitGuard;
+        use rustfs_lock::{FastObjectLockManager, GlobalLockManager, NamespaceLock, NamespaceLockWrapper, ObjectKey};
+
+        let (_disks, _config, slot, runtime, store) = setup_isolated_pool_reload_fixture().await;
+        let before = std::fs::read(&runtime.configured_config_path).unwrap();
+        let generation = store.topology_generation();
+        let timeout = Duration::from_secs(5);
+
+        // Local decommission takes these in order. The reload coordinator
+        // must fail fast without waiting for the cutover gate it holds.
+        let owner = OrchestrationGuard::try_acquire(&runtime).unwrap();
+        let gate = runtime.reload_gate.lock().await;
+        let reload = execute_hot_reload_orchestrated(&runtime, None, None, None, None, false, "test");
+        let rejected = tokio::time::timeout(timeout, reload)
+            .await
+            .expect("contended reload deadlocked");
+        assert!(matches!(rejected, Err(PoolReloadError::Conflict(_))));
+        assert!(OrchestrationGuard::try_acquire(&runtime).is_err());
+        drop(gate);
+        drop(owner);
+
+        // Revoke a real grant on a private manager so no unrelated fixture
+        // or process can lose a lease.
+        let manager = Arc::new(FastObjectLockManager::new());
+        let namespace = NamespaceLock::with_local_manager("reload".into(), Arc::new(GlobalLockManager::Enabled(manager.clone())));
+        let key = ObjectKey::new("test", format!("{POOL_MAINTENANCE_CONFIG_FILE}:reload"));
+        let lock = NamespaceLockWrapper::new(namespace, key.clone(), "coordinator".into());
+        let attempt = operations::Attempt {
+            lock: WriteCommitGuard::acquire(&lock, timeout).await.unwrap(),
+            approval: None,
+        };
+        attempt.check_lock().unwrap();
+        assert_eq!(manager.force_unlock(&key), 1);
+        let request = PoolReloadRequest {
+            require_maintenance: Some(false),
+            ..Default::default()
+        };
+        let rejected = execute_locked_reload(&runtime, request, "test", &attempt).await;
+        assert!(matches!(rejected, Err(PoolReloadError::Conflict(_))));
+        assert!(OrchestrationGuard::try_acquire(&runtime).is_ok());
+        assert!(runtime.reload_gate.try_lock().is_ok());
+        assert!(!runtime.cutover_write_fence.load(Ordering::Acquire));
+        assert!(runtime.staged_config_rollback.lock().is_none());
+        assert!(read_maintenance_snapshot(store.clone()).await.unwrap().is_none());
+        assert_eq!(store.topology_generation(), generation);
+        assert_eq!(std::fs::read(&runtime.configured_config_path).unwrap(), before);
+        unregister_runtime(&slot);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn partial_peer_commit_failure_persists_pending_commit_and_converges_on_retry() {
         let _fault_guard = ResetPersistFaultGuard;
         let (_disk_dirs, _cfg_dir, slot, runtime, store) = setup_isolated_pool_reload_fixture().await;
