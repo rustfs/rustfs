@@ -39,7 +39,7 @@ pub(super) async fn maintenance(app: &AppContext, names: &[String]) -> S3Result<
     Ok(maintenance_view(store.id, names, record.as_ref()))
 }
 
-fn maintenance_view(deployment: Uuid, names: &[String], record: Option<&(PoolMaintenanceState, Uuid)>) -> Value {
+pub(super) fn maintenance_view(deployment: Uuid, names: &[String], record: Option<&(PoolMaintenanceState, Uuid)>) -> Value {
     let mut revision = Sha256::new();
     revision.update(b"pool-maintenance-v5");
     revision.update(deployment.as_bytes());
@@ -61,7 +61,14 @@ fn maintenance_view(deployment: Uuid, names: &[String], record: Option<&(PoolMai
         "pools": if active.is_some() { names } else { &[] },
         "pendingCommit": active.is_some_and(|state| state.pending_commit.is_some()),
     });
-    if let Some(state) = active {
+    if let Some((state, generation)) = record.filter(|(state, _)| state.active) {
+        // A v5 window keeps its identity through subsequent commit records.
+        // Without that identity only the exact legacy record is addressable.
+        let mut id = Sha256::new();
+        id.update(b"pool-maintenance-window-v5");
+        id.update(deployment.as_bytes());
+        id.update(state.window_id.as_ref().unwrap_or(generation).as_bytes());
+        result["maintenanceId"] = json!(faster_hex::hex_string(&id.finalize()));
         if let Some(mode) = state.mode {
             result["mode"] = json!(mode.as_str().to_ascii_uppercase());
         }

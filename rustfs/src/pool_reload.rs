@@ -31,6 +31,11 @@
 //!    `pending_commit` convergence if any peer fails mid-commit — or abort
 //!    cleanly via a durable inactive tombstone record.
 
+mod validation;
+mod windows;
+pub(crate) use validation::{PoolSpec, PoolValidation, validate_pool_config};
+pub(crate) use windows::{WindowCondition, WindowRequest, WindowResult, replay_window};
+
 use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_app_context, current_endpoints_handle, current_notification_system,
     replace_global_app_context,
@@ -39,8 +44,8 @@ use crate::storage_api::pool_reload::{
     CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, EndpointServerPools, NotificationSys, PeerRestClient,
     PoolGeometrySummary, SetupType, StorageError, StorageObjectOptions, TopologyDiff, TopologyReloadMode, TopologyTransitionKind,
     analyze_topology_transition, compute_heal_topology_fingerprint, current_ctx, get_global_notification_sys,
-    has_decommission_target_fence_fleet_proof, read_config, read_config_limited_preserve_empty_with_metadata_opts, save_config,
-    storageclass, summarize_endpoint_pools, trigger_fleet_capability_probe_refresh,
+    has_decommission_target_fence_fleet_proof, read_config, read_config_limited_preserve_empty_with_metadata_opts, storageclass,
+    summarize_endpoint_pools, trigger_fleet_capability_probe_refresh,
 };
 use futures::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
@@ -87,6 +92,7 @@ const ELECTED_WRITER_COMMIT_TIMEOUT: Duration = Duration::from_secs(360);
 const PEER_FANOUT_CONCURRENCY: usize = 64;
 
 const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
+const MAX_MAINTENANCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RELOAD_ENDPOINTS: usize = 16_384;
 const MAX_RELOAD_UNIQUE_HOSTS: usize = 1_024;
 
@@ -248,6 +254,8 @@ pub struct ConfigFileDriftBaseline {
 pub struct PoolMaintenanceState {
     #[serde(default)]
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) window_id: Option<uuid::Uuid>,
     pub active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<TopologyReloadMode>,
@@ -295,6 +303,8 @@ pub struct PoolMaintenanceState {
 struct PersistedMaintenanceRecord {
     #[serde(default)]
     epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_id: Option<uuid::Uuid>,
     #[serde(default = "default_true")]
     active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,6 +352,7 @@ impl From<PersistedMaintenanceRecord> for PoolMaintenanceState {
         let epoch = if rec.epoch == 0 && rec.active { 1 } else { rec.epoch };
         Self {
             epoch,
+            window_id: rec.window_id.filter(|id| !id.is_nil()),
             active: rec.active,
             mode: rec.mode,
             entered_at: rec.entered_at,
@@ -2243,9 +2254,13 @@ fn active_volumes_from_runtime(runtime: &PoolReloadRuntime, endpoints: &Endpoint
 pub(crate) async fn read_maintenance_snapshot(
     store: Arc<ECStore>,
 ) -> Result<Option<(PoolMaintenanceState, uuid::Uuid)>, StorageError> {
-    // The record can also contain the locked topology and a pending commit's peer list.
-    const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
+    let Some((bytes, generation)) = read_window_data(store, false).await? else { return Ok(None) };
+    Ok(Some((decode_maintenance_snapshot(&bytes)?, generation)))
+}
+
+async fn read_window_data(store: Arc<ECStore>, no_lock: bool) -> Result<Option<(Vec<u8>, uuid::Uuid)>, StorageError> {
     let options = StorageObjectOptions {
+        no_lock,
         suppress_read_repair: true,
         ..Default::default()
     };
@@ -2253,7 +2268,7 @@ pub(crate) async fn read_maintenance_snapshot(
         store,
         POOL_MAINTENANCE_CONFIG_FILE,
         &options,
-        MAX_RECORD_BYTES,
+        MAX_MAINTENANCE_BYTES,
     )
     .await
     {
@@ -2265,7 +2280,7 @@ pub(crate) async fn read_maintenance_snapshot(
         return Err(StorageError::CorruptedFormat);
     }
     let generation = info.data_dir.filter(|id| !id.is_nil()).ok_or(StorageError::CorruptedFormat)?;
-    Ok(Some((decode_maintenance_snapshot(&bytes)?, generation)))
+    Ok(Some((bytes, generation)))
 }
 
 fn decode_maintenance_snapshot(bytes: &[u8]) -> Result<PoolMaintenanceState, StorageError> {
@@ -2291,24 +2306,6 @@ fn load_persisted_maintenance_state(store: &Arc<ECStore>) -> BoxFuture<'_, Optio
                 .map(PoolMaintenanceState::from),
             Err(_) => None,
         }
-    })
-}
-
-fn save_persisted_maintenance_state<'a>(
-    store: &'a Arc<ECStore>,
-    state: &'a PoolMaintenanceState,
-) -> BoxFuture<'a, Result<(), PoolReloadError>> {
-    Box::pin(async move {
-        if test_fault_enabled("fail_persist_maintenance") {
-            return Err(PoolReloadError::Internal(
-                "injected pool maintenance state persistence failure".to_string(),
-            ));
-        }
-        let payload = serde_json::to_vec(state)
-            .map_err(|err| PoolReloadError::Internal(format!("failed to serialize pool maintenance state: {err}")))?;
-        save_config(store.clone(), POOL_MAINTENANCE_CONFIG_FILE, payload)
-            .await
-            .map_err(|err| PoolReloadError::Internal(format!("failed to persist pool maintenance state: {err}")))
     })
 }
 
@@ -2764,6 +2761,18 @@ pub(crate) fn enter_maintenance(
     actor: String,
 ) -> BoxFuture<'_, Result<PoolMaintenanceStatusResponse, PoolReloadError>> {
     Box::pin(async move {
+        enter_window(slot, req, actor, None).await?;
+        get_maintenance_status(slot).await
+    })
+}
+
+pub(crate) fn enter_window(
+    slot: Option<&Arc<ServerContextSlot>>,
+    req: EnterMaintenanceRequest,
+    actor: String,
+    condition: Option<WindowCondition>,
+) -> BoxFuture<'_, Result<Option<WindowResult>, PoolReloadError>> {
+    Box::pin(async move {
         let runtime = resolve_runtime(slot)?;
         let cfg_path = validate_caller_config_file_path(&runtime, req.config_file_path.as_deref())?.to_path_buf();
 
@@ -2788,9 +2797,8 @@ pub(crate) fn enter_maintenance(
 
         if runtime.maintenance.read().active {
             let current_mode = runtime.maintenance.read().mode;
-            if current_mode == Some(req.mode) && runtime.maintenance.read().pending_commit.is_none() {
-                drop(_gate);
-                return get_maintenance_status(slot).await;
+            if condition.is_none() && current_mode == Some(req.mode) && runtime.maintenance.read().pending_commit.is_none() {
+                return Ok(None);
             }
             return Err(PoolReloadError::Conflict(format!(
                 "cluster is already in pool maintenance mode ({})",
@@ -2826,6 +2834,7 @@ pub(crate) fn enter_maintenance(
         let next_epoch = next_maintenance_epoch(&runtime, persisted.as_ref());
         let next_state = PoolMaintenanceState {
             epoch: next_epoch,
+            window_id: condition.as_ref().map(|_| uuid::Uuid::new_v4()),
             active: true,
             mode: Some(req.mode),
             entered_at: Some(now_rfc3339()),
@@ -2848,7 +2857,8 @@ pub(crate) fn enter_maintenance(
             last_error: None,
         };
 
-        save_persisted_maintenance_state(&store, &next_state).await?;
+        let saved =
+            windows::save(&store, &next_state, Some(persisted.as_ref().map_or(0, |record| record.epoch)), condition).await?;
         *runtime.maintenance.write() = next_state.clone();
         *runtime.config_file_lock.lock() = file_lock;
 
@@ -2879,8 +2889,7 @@ pub(crate) fn enter_maintenance(
             "Entered pool maintenance mode with active configuration locked in memory"
         );
 
-        drop(_gate);
-        get_maintenance_status(slot).await
+        Ok(saved)
     })
 }
 
@@ -2986,6 +2995,7 @@ fn evaluate_pool_config_internal<'a>(
     runtime: &'a PoolReloadRuntime,
     store: &'a Arc<ECStore>,
     req: &'a PoolConfigCheckRequest,
+    include_runtime_checks: bool,
 ) -> BoxFuture<'a, EvaluatedConfigCheck> {
     Box::pin(async move {
         let checked_at = now_rfc3339();
@@ -3433,107 +3443,108 @@ fn evaluate_pool_config_internal<'a>(
                 });
             }
 
-            // 5. Local mount & filesystem compatibility check offloaded to `spawn_blocking`.
-            let local_paths: Vec<String> = target_eps
-                .as_ref()
-                .iter()
-                .flat_map(|pool| pool.endpoints.as_ref().iter())
-                .filter(|ep| ep.is_local)
-                .map(|ep| ep.get_file_path())
-                .collect();
-            let (local_paths_checked, fs_errors, fs_warnings) =
-                tokio::task::spawn_blocking(move || check_local_paths_sync(local_paths))
-                    .await
-                    .unwrap_or_else(|_| (0, vec!["local filesystem probe task failed".to_string()], Vec::new()));
+            if include_runtime_checks {
+                // 5. Local mount & filesystem compatibility check offloaded to `spawn_blocking`.
+                let local_paths: Vec<String> = target_eps
+                    .as_ref()
+                    .iter()
+                    .flat_map(|pool| pool.endpoints.as_ref().iter())
+                    .filter(|ep| ep.is_local)
+                    .map(|ep| ep.get_file_path())
+                    .collect();
+                let (local_paths_checked, fs_errors, fs_warnings) =
+                    tokio::task::spawn_blocking(move || check_local_paths_sync(local_paths))
+                        .await
+                        .unwrap_or_else(|_| (0, vec!["local filesystem probe task failed".to_string()], Vec::new()));
 
-            if !fs_errors.is_empty() {
-                errors.extend(fs_errors.clone());
-                checks.push(ValidationCheckItem {
-                    id: "local_filesystem".to_string(),
-                    category: "disks".to_string(),
-                    title: "Local Drive Paths & Filesystems".to_string(),
-                    status: CheckSeverity::Fail,
-                    summary: fs_errors.join("; "),
-                    remediation: Some(
-                        "Ensure every local storage mount directory exists and is accessible by the RustFS user.".to_string(),
-                    ),
-                    details: fs_errors,
-                });
-            } else {
-                warnings.extend(fs_warnings.clone());
-                checks.push(ValidationCheckItem {
-                    id: "local_filesystem".to_string(),
-                    category: "disks".to_string(),
-                    title: "Local Drive Paths & Filesystems".to_string(),
-                    status: if fs_warnings.is_empty() {
-                        CheckSeverity::Pass
-                    } else {
-                        CheckSeverity::Warn
-                    },
-                    summary: format!("Verified {local_paths_checked} local drive path(s) on this node"),
-                    remediation: None,
-                    details: fs_warnings,
-                });
-            }
-
-            // 6. Auxiliary env-file settings (TLS path offloaded to `spawn_blocking`, bind address warning).
-            let mut aux_errors = Vec::new();
-            let mut aux_warnings = Vec::new();
-            let uses_https = target_eps
-                .as_ref()
-                .iter()
-                .any(|p| p.endpoints.as_ref().iter().any(|ep| ep.url.scheme() == "https"));
-            if uses_https && let Some(tls_dir) = candidate.tls_path.clone().filter(|p| !p.is_empty()) {
-                let tls_exists = tokio::task::spawn_blocking({
-                    let dir = tls_dir.clone();
-                    move || Path::new(&dir).exists()
-                })
-                .await
-                .unwrap_or(false);
-                if !tls_exists {
-                    aux_errors.push(format!("configured RUSTFS_TLS_PATH `{tls_dir}` does not exist on this node"));
+                if !fs_errors.is_empty() {
+                    errors.extend(fs_errors.clone());
+                    checks.push(ValidationCheckItem {
+                        id: "local_filesystem".to_string(),
+                        category: "disks".to_string(),
+                        title: "Local Drive Paths & Filesystems".to_string(),
+                        status: CheckSeverity::Fail,
+                        summary: fs_errors.join("; "),
+                        remediation: Some(
+                            "Ensure every local storage mount directory exists and is accessible by the RustFS user.".to_string(),
+                        ),
+                        details: fs_errors,
+                    });
+                } else {
+                    warnings.extend(fs_warnings.clone());
+                    checks.push(ValidationCheckItem {
+                        id: "local_filesystem".to_string(),
+                        category: "disks".to_string(),
+                        title: "Local Drive Paths & Filesystems".to_string(),
+                        status: if fs_warnings.is_empty() {
+                            CheckSeverity::Pass
+                        } else {
+                            CheckSeverity::Warn
+                        },
+                        summary: format!("Verified {local_paths_checked} local drive path(s) on this node"),
+                        remediation: None,
+                        details: fs_warnings,
+                    });
                 }
-            }
-            if let Some(cfg_addr) = candidate.address.as_deref().filter(|a| !a.is_empty())
-                && cfg_addr != runtime.server_address
-            {
-                aux_warnings.push(format!(
+
+                // 6. Auxiliary env-file settings (TLS path offloaded to `spawn_blocking`, bind address warning).
+                let mut aux_errors = Vec::new();
+                let mut aux_warnings = Vec::new();
+                let uses_https = target_eps
+                    .as_ref()
+                    .iter()
+                    .any(|p| p.endpoints.as_ref().iter().any(|ep| ep.url.scheme() == "https"));
+                if uses_https && let Some(tls_dir) = candidate.tls_path.clone().filter(|p| !p.is_empty()) {
+                    let tls_exists = tokio::task::spawn_blocking({
+                        let dir = tls_dir.clone();
+                        move || Path::new(&dir).exists()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !tls_exists {
+                        aux_errors.push(format!("configured RUSTFS_TLS_PATH `{tls_dir}` does not exist on this node"));
+                    }
+                }
+                if let Some(cfg_addr) = candidate.address.as_deref().filter(|a| !a.is_empty())
+                    && cfg_addr != runtime.server_address
+                {
+                    aux_warnings.push(format!(
                 "RUSTFS_ADDRESS changed from `{}` to `{cfg_addr}`; listening sockets stay bound without restart during hot-reload",
                 runtime.server_address
             ));
+                }
+                if !aux_errors.is_empty() {
+                    errors.extend(aux_errors.clone());
+                    checks.push(ValidationCheckItem {
+                        id: "runtime_settings".to_string(),
+                        category: "config".to_string(),
+                        title: "TLS & Runtime Configuration Consistency".to_string(),
+                        status: CheckSeverity::Fail,
+                        summary: aux_errors.join("; "),
+                        remediation: Some("Verify RUSTFS_TLS_PATH and TLS certificates before reloading.".to_string()),
+                        details: aux_errors,
+                    });
+                } else {
+                    warnings.extend(aux_warnings.clone());
+                    checks.push(ValidationCheckItem {
+                        id: "runtime_settings".to_string(),
+                        category: "config".to_string(),
+                        title: "TLS & Runtime Configuration Consistency".to_string(),
+                        status: if aux_warnings.is_empty() {
+                            CheckSeverity::Pass
+                        } else {
+                            CheckSeverity::Warn
+                        },
+                        summary: if aux_warnings.is_empty() {
+                            "Auxiliary runtime and TLS configuration settings are consistent".to_string()
+                        } else {
+                            aux_warnings.join("; ")
+                        },
+                        remediation: None,
+                        details: aux_warnings,
+                    });
+                }
             }
-            if !aux_errors.is_empty() {
-                errors.extend(aux_errors.clone());
-                checks.push(ValidationCheckItem {
-                    id: "runtime_settings".to_string(),
-                    category: "config".to_string(),
-                    title: "TLS & Runtime Configuration Consistency".to_string(),
-                    status: CheckSeverity::Fail,
-                    summary: aux_errors.join("; "),
-                    remediation: Some("Verify RUSTFS_TLS_PATH and TLS certificates before reloading.".to_string()),
-                    details: aux_errors,
-                });
-            } else {
-                warnings.extend(aux_warnings.clone());
-                checks.push(ValidationCheckItem {
-                    id: "runtime_settings".to_string(),
-                    category: "config".to_string(),
-                    title: "TLS & Runtime Configuration Consistency".to_string(),
-                    status: if aux_warnings.is_empty() {
-                        CheckSeverity::Pass
-                    } else {
-                        CheckSeverity::Warn
-                    },
-                    summary: if aux_warnings.is_empty() {
-                        "Auxiliary runtime and TLS configuration settings are consistent".to_string()
-                    } else {
-                        aux_warnings.join("; ")
-                    },
-                    remediation: None,
-                    details: aux_warnings,
-                });
-            }
-
             diff_opt = Some(diff);
         }
 
@@ -3607,7 +3618,7 @@ pub(crate) fn check_pool_config(
         let store = resolve_store(&runtime)?;
         reconcile_maintenance_state_from_store(&runtime, &store).await;
 
-        let evaluated = evaluate_pool_config_internal(&runtime, &store, &req).await;
+        let evaluated = evaluate_pool_config_internal(&runtime, &store, &req, true).await;
         let is_inline = req.volumes.is_some() || req.volumes_spec.as_deref().is_some_and(|s| !s.trim().is_empty());
 
         {
@@ -3655,9 +3666,21 @@ fn preflight_pool_reload_inner<'a>(
                 volumes_spec: req.volumes_spec.clone(),
                 config_file_path: req.config_file_path.clone(),
             },
+            true,
         )
         .await;
+        run_preflight(runtime, store, req, require_maintenance, evaluated).await
+    })
+}
 
+fn run_preflight<'a>(
+    runtime: &'a Arc<PoolReloadRuntime>,
+    store: &'a Arc<ECStore>,
+    req: PoolPreflightRequest,
+    require_maintenance: bool,
+    evaluated: EvaluatedConfigCheck,
+) -> BoxFuture<'a, Result<PoolPreflightReport, PoolReloadError>> {
+    Box::pin(async move {
         let checked_at = now_rfc3339();
         let maintenance_state = runtime.maintenance.read().clone();
         let mut checks = evaluated.report.checks.clone();
@@ -4950,6 +4973,7 @@ fn finalize_commit_convergence<'a>(
             let err_summary = failed_summaries.join("; ");
             let degraded_state = PoolMaintenanceState {
                 epoch: next_epoch,
+                window_id: prior_state.window_id,
                 active: true,
                 mode: Some(reload_mode),
                 entered_at: prior_state.entered_at.or_else(|| Some(completed_at.clone())),
@@ -4982,7 +5006,7 @@ fn finalize_commit_convergence<'a>(
             // a transient storage error cannot make the coordinator forget unacked peers.
             *runtime.maintenance.write() = degraded_state.clone();
             sync_local_sidecar_lock(runtime, true);
-            let persist_err = save_persisted_maintenance_state(new_store, &degraded_state).await.err();
+            let persist_err = windows::save(new_store, &degraded_state, None, None).await.err();
             let _ = sync_maintenance_to_peers(target_endpoints, &degraded_state).await;
             if let Some(err) = persist_err {
                 warn!(
@@ -5036,6 +5060,7 @@ fn finalize_commit_convergence<'a>(
 
         let inactive_state = PoolMaintenanceState {
             epoch: next_epoch,
+            window_id: None,
             active: false,
             mode: None,
             entered_at: None,
@@ -5065,7 +5090,7 @@ fn finalize_commit_convergence<'a>(
         };
         // Persist durable inactive tombstone FIRST and propagate storage errors before
         // clearing local maintenance state, releasing the sidecar lock, or lowering the write fence.
-        save_persisted_maintenance_state(new_store, &inactive_state).await?;
+        windows::save(new_store, &inactive_state, None, None).await?;
         *runtime.maintenance.write() = inactive_state.clone();
         *runtime.config_file_lock.lock() = None;
         set_cutover_write_fence(runtime, false);
@@ -5288,6 +5313,7 @@ fn execute_hot_reload_orchestrated<'a>(
                 let mut next_state = maintenance_state.clone();
                 next_state.epoch = next_epoch;
                 next_state.active = false;
+                next_state.window_id = None;
                 next_state.config_locked = false;
                 next_state.mode = None;
                 next_state.pending_commit = None;
@@ -5297,7 +5323,7 @@ fn execute_hot_reload_orchestrated<'a>(
                 next_state.locked_pools.clear();
                 next_state.last_error = None;
 
-                save_persisted_maintenance_state(&store, &next_state).await?;
+                windows::save(&store, &next_state, Some(maintenance_state.epoch), None).await?;
                 *runtime.maintenance.write() = next_state.clone();
                 *runtime.config_file_lock.lock() = None;
                 let _ = sync_maintenance_to_peers(&current_endpoints, &next_state).await;
@@ -5472,7 +5498,7 @@ fn execute_hot_reload_orchestrated<'a>(
         intent_state.pending_commit = Some(intent_record);
         *runtime.maintenance.write() = intent_state.clone();
         set_cutover_write_fence(runtime, true);
-        if let Err(err) = save_persisted_maintenance_state(&store, &intent_state).await {
+        if let Err(err) = windows::save(&store, &intent_state, Some(maintenance_state.epoch), None).await {
             set_cutover_write_fence(runtime, false);
             rollback_local_config_file(runtime).await;
             rollback_peers_config_files(remote_peers).await;
@@ -5488,7 +5514,7 @@ fn execute_hot_reload_orchestrated<'a>(
             let mut rollback_state = maintenance_state.clone();
             rollback_state.epoch = commit_epoch.saturating_add(1);
             rollback_state.pending_commit = None;
-            let _ = save_persisted_maintenance_state(&store, &rollback_state).await;
+            let _ = windows::save(&store, &rollback_state, Some(commit_epoch), None).await;
             *runtime.maintenance.write() = rollback_state.clone();
             set_cutover_write_fence(runtime, false);
             let _ = sync_maintenance_to_peers(&current_endpoints, &rollback_state).await;
@@ -5645,72 +5671,101 @@ pub(crate) fn exit_maintenance(
         let _ = validate_caller_config_file_path(&runtime, req.config_file_path.as_deref())?;
 
         if !req.apply {
-            let _gate = runtime.reload_gate.lock().await;
-            let store = resolve_store(&runtime)?;
-            reconcile_maintenance_state_from_store(&runtime, &store).await;
-            let state = runtime.maintenance.read().clone();
+            return abort_window(slot, actor, req.force.unwrap_or(false), None)
+                .await
+                .map(|(response, _)| response);
+        }
 
-            if !state.active {
-                return Err(PoolReloadError::Conflict("cluster is not currently in pool maintenance mode".to_string()));
-            }
+        let fallback_mode = req.mode.or_else(|| runtime.maintenance.read().mode);
+        execute_hot_reload_orchestrated(
+            &runtime,
+            fallback_mode,
+            req.volumes,
+            req.volumes_spec,
+            req.config_file_path,
+            true,
+            &actor,
+        )
+        .await
+    })
+}
 
-            if state.pending_commit.is_some() && !req.force.unwrap_or(false) {
-                return Err(PoolReloadError::Conflict(
+pub(crate) fn abort_window(
+    slot: Option<&Arc<ServerContextSlot>>,
+    actor: String,
+    force: bool,
+    condition: Option<WindowCondition>,
+) -> BoxFuture<'_, Result<(PoolHotReloadResponse, Option<WindowResult>), PoolReloadError>> {
+    Box::pin(async move {
+        let runtime = resolve_runtime(slot)?;
+        let _gate = runtime.reload_gate.lock().await;
+        let store = resolve_store(&runtime)?;
+        reconcile_maintenance_state_from_store(&runtime, &store).await;
+        let state = runtime.maintenance.read().clone();
+
+        if !state.active {
+            return Err(PoolReloadError::Conflict("cluster is not currently in pool maintenance mode".to_string()));
+        }
+
+        if state.pending_commit.is_some() && !force {
+            return Err(PoolReloadError::Conflict(
                 "a partially committed hot-reload is awaiting peer convergence; retry exit with apply=true to converge peers, or pass force=true to force-clear maintenance mode"
                     .to_string(),
             ));
-            }
+        }
 
-            let current_endpoints = resolve_active_endpoints(&store);
-            let pool_meta = store.pool_meta.read().await.clone();
-            let active_pools = summarize_endpoint_pools(&current_endpoints, Some(&pool_meta));
-            let current_gen = store.topology_generation();
-            let next_epoch = state.epoch.max(runtime.maintenance.read().epoch).saturating_add(1);
+        let current_endpoints = resolve_active_endpoints(&store);
+        let pool_meta = store.pool_meta.read().await.clone();
+        let active_pools = summarize_endpoint_pools(&current_endpoints, Some(&pool_meta));
+        let current_gen = store.topology_generation();
+        let next_epoch = state.epoch.max(runtime.maintenance.read().epoch).saturating_add(1);
 
-            let next_state = PoolMaintenanceState {
-                epoch: next_epoch,
-                active: false,
-                mode: None,
-                entered_at: None,
-                entered_by: None,
-                reason: None,
-                config_locked: false,
-                config_file_path: Some(runtime.configured_config_path.display().to_string()),
-                baseline_config_sha256: None,
-                baseline_file_meta: None,
-                locked_volumes: Vec::new(),
-                locked_pools: Vec::new(),
-                locked_topology_generation: current_gen,
-                pending_commit: None,
-                last_check_at: state.last_check_at,
-                last_check_passed: state.last_check_passed,
-                last_preflight_at: state.last_preflight_at,
-                last_preflight_ready: state.last_preflight_ready,
-                last_reload_at: state.last_reload_at,
-                last_reload_generation: state.last_reload_generation,
-                last_error: None,
-            };
+        let next_state = PoolMaintenanceState {
+            epoch: next_epoch,
+            window_id: None,
+            active: false,
+            mode: None,
+            entered_at: None,
+            entered_by: None,
+            reason: None,
+            config_locked: false,
+            config_file_path: Some(runtime.configured_config_path.display().to_string()),
+            baseline_config_sha256: None,
+            baseline_file_meta: None,
+            locked_volumes: Vec::new(),
+            locked_pools: Vec::new(),
+            locked_topology_generation: current_gen,
+            pending_commit: None,
+            last_check_at: state.last_check_at,
+            last_check_passed: state.last_check_passed,
+            last_preflight_at: state.last_preflight_at,
+            last_preflight_ready: state.last_preflight_ready,
+            last_reload_at: state.last_reload_at,
+            last_reload_generation: state.last_reload_generation,
+            last_error: None,
+        };
 
-            // Persist durable inactive tombstone FIRST and propagate any write error
-            // BEFORE clearing local active state or releasing locks (`@overtrue` #2).
-            save_persisted_maintenance_state(&store, &next_state).await?;
-            *runtime.maintenance.write() = next_state.clone();
-            *runtime.config_file_lock.lock() = None;
-            set_cutover_write_fence(&runtime, false);
-            let _ = sync_maintenance_to_peers(&current_endpoints, &next_state).await;
+        // Persist durable inactive tombstone FIRST and propagate any write error
+        // BEFORE clearing local active state or releasing locks (`@overtrue` #2).
+        let saved = windows::save(&store, &next_state, Some(state.epoch), condition).await?;
+        *runtime.maintenance.write() = next_state.clone();
+        *runtime.config_file_lock.lock() = None;
+        set_cutover_write_fence(&runtime, false);
+        let _ = sync_maintenance_to_peers(&current_endpoints, &next_state).await;
 
-            info!(
-                event = EVENT_POOL_MAINTENANCE_STATE,
-                component = LOG_COMPONENT_POOL_RELOAD,
-                subsystem = LOG_SUBSYSTEM_MAINTENANCE,
-                state = "aborted",
-                epoch = next_epoch,
-                actor = %actor,
-                topology_generation = current_gen,
-                "Aborted pool maintenance mode; active in-memory configuration remains unchanged"
-            );
+        info!(
+            event = EVENT_POOL_MAINTENANCE_STATE,
+            component = LOG_COMPONENT_POOL_RELOAD,
+            subsystem = LOG_SUBSYSTEM_MAINTENANCE,
+            state = "aborted",
+            epoch = next_epoch,
+            actor = %actor,
+            topology_generation = current_gen,
+            "Aborted pool maintenance mode; active in-memory configuration remains unchanged"
+        );
 
-            return Ok(PoolHotReloadResponse {
+        Ok((
+            PoolHotReloadResponse {
                 reloaded: false,
                 aborted: true,
                 maintenance_exited: true,
@@ -5728,20 +5783,9 @@ pub(crate) fn exit_maintenance(
                 preflight: None,
                 message: "Exited pool maintenance mode without applying changes; original topology remains active.".to_string(),
                 completed_at: now_rfc3339(),
-            });
-        }
-
-        let fallback_mode = req.mode.or_else(|| runtime.maintenance.read().mode);
-        execute_hot_reload_orchestrated(
-            &runtime,
-            fallback_mode,
-            req.volumes,
-            req.volumes_spec,
-            req.config_file_path,
-            true,
-            &actor,
-        )
-        .await
+            },
+            saved,
+        ))
     })
 }
 
@@ -6112,6 +6156,7 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
                         } else {
                             *runtime.config_file_lock.lock() = None;
                             state.active = false;
+                            state.window_id = None;
                             state.config_locked = false;
                             state.mode = None;
                             state.pending_commit = None;
@@ -6169,6 +6214,7 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
                             } else {
                                 *runtime.config_file_lock.lock() = None;
                                 state.active = false;
+                                state.window_id = None;
                                 state.config_locked = false;
                                 state.mode = None;
                                 state.pending_commit = None;
@@ -7683,7 +7729,7 @@ RUSTFS_REGION="us-west-2"
                         config_file_path: None,
                     },
                 ] {
-                    let evaluated = evaluate_pool_config_internal(&runtime, &store, &req).await;
+                    let evaluated = evaluate_pool_config_internal(&runtime, &store, &req, true).await;
                     assert!(
                         evaluated.report.valid,
                         "Pool 0 removal check must pass with locked W=8; errors={:?}",

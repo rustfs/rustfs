@@ -113,6 +113,10 @@ impl PageScope {
     }
 
     pub(super) fn encode(&self, position: &impl Serialize) -> S3Result<String> {
+        self.encode_with_limit(position, MAX_TOKEN_LEN)
+    }
+
+    pub(super) fn encode_with_limit(&self, position: &impl Serialize, limit: usize) -> S3Result<String> {
         let plain = serde_json::to_vec(position).map_err(|_| unavailable())?;
         let mut nonce = [0u8; NONCE_LEN];
         rand::rng().fill(&mut nonce);
@@ -121,7 +125,7 @@ impl PageScope {
             .encrypt(&Nonce::from(nonce), plain.as_slice())
             .map_err(|_| unavailable())?;
         let encoded = base64_encode_url_safe_no_pad(&[nonce.as_slice(), ciphertext.as_slice()].concat());
-        if encoded.len() > MAX_TOKEN_LEN {
+        if encoded.len() > limit {
             return Err(unavailable());
         }
         Ok(encoded)
@@ -258,6 +262,17 @@ impl DirectoryPage {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn larger_pool_preflight_plans_do_not_expand_page_token_limits() {
+        let scope = PageScope::for_identity(b"fixture", Uuid::new_v4(), &"pool-preflight").unwrap();
+        let volumes = "x".repeat(256 * 1024);
+        assert!(scope.encode(&volumes).is_err());
+        let sealed = scope.encode_with_limit(&volumes, 384 * 1024).unwrap();
+        assert!(sealed.len() > MAX_TOKEN_LEN);
+        assert!(scope.decode::<String>(Some(&sealed)).is_err());
+        assert!(scope.encode_with_limit(&volumes, sealed.len() - 1).is_err());
+    }
 
     #[test]
     fn directory_filter_is_scoped_to_its_collection() {
