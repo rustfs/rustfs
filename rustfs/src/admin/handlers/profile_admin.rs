@@ -426,7 +426,7 @@ impl Operation for TraceHandler {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
         Ok(AdminResponse::with_headers(
             StatusCode::OK,
-            super::observation_stream::body(req, AdminAction::TraceAdminAction, rx),
+            Body::from_stream(super::observation_stream::authorized(req, AdminAction::TraceAdminAction, rx)),
             headers,
         ))
     }

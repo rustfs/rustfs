@@ -275,7 +275,7 @@ impl Operation for MetricsHandler {
             dep_id: mp.by_dep_id,
         };
         let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(10);
-        let body = super::observation_stream::body(req, AdminAction::GetMetricsAction, rx);
+        let body = Body::from_stream(super::observation_stream::authorized(req, AdminAction::GetMetricsAction, rx));
 
         spawn_traced(async move {
             while n > 0 {

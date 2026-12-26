@@ -788,7 +788,7 @@ impl Operation for ConsoleLogHandler {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_NDJSON));
         Ok(AdminResponse::with_headers(
             StatusCode::OK,
-            super::observation_stream::body(req, AdminAction::ConsoleLogAdminAction, rx),
+            Body::from_stream(super::observation_stream::authorized(req, AdminAction::ConsoleLogAdminAction, rx)),
             headers,
         ))
     }
