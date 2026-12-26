@@ -1,7 +1,12 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Short-lived, caller-owned IAM archives.
+//! Short-lived, caller-owned exports with purpose-specific permissions.
+
+mod bucket_metadata;
+mod source;
+pub(super) use bucket_metadata::CreateBucketMetadataExportV5Handler;
+use source::{Purpose, Source};
 
 use super::admin_v5::read_json_body_with_validated_query;
 use super::bucket_settings_v5::authenticate_settings_request;
@@ -36,12 +41,6 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const LIFETIME: Duration = Duration::minutes(15);
-const MAX_RECORD: usize = 2048;
-const MAX_SEALED: usize = MAX_IAM_IMPORT_SIZE + 16 * 1024;
-const ARTIFACT_METADATA: &str = "admin-v5-iam-export";
-const ZIP_MEDIA_TYPE: &str = "application/zip";
-const OPERATION_PREFIX: &str = "create-iam-export-";
-
 pub(super) struct CreateIamExport;
 pub(super) struct GetArtifact;
 pub(super) struct DownloadArtifact;
@@ -81,7 +80,8 @@ fn export_files(include: Option<Vec<String>>) -> S3Result<Vec<&'static str>> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Artifact {
-    files: Vec<String>,
+    #[serde(rename = "files")]
+    source: Source,
     size: usize,
     sha256: String,
     #[serde(with = "time::serde::rfc3339")]
@@ -89,14 +89,15 @@ struct Artifact {
 }
 
 impl Artifact {
-    fn from_metadata(metadata: &str) -> S3Result<Self> {
-        if metadata.len() > MAX_RECORD {
+    fn from_metadata(metadata: &str, purpose: Purpose) -> S3Result<Self> {
+        if metadata.len() > purpose.max_record() {
             return Err(unavailable());
         }
         let record: Self = serde_json::from_str(metadata).map_err(|_| unavailable())?;
-        if record.size == 0 || record.size > MAX_IAM_IMPORT_SIZE {
+        if record.size == 0 || record.size > purpose.limit() {
             return Err(unavailable());
         }
+        record.source.validate(purpose)?;
         Ok(record)
     }
 
@@ -112,9 +113,10 @@ impl Artifact {
     }
 
     fn view(&self, id: Uuid) -> S3Result<Value> {
+        let purpose = self.source.purpose();
         Ok(json!({
-            "name": format!("artifacts/{id}"),
-            "mediaType": ZIP_MEDIA_TYPE,
+            "name": format!("artifacts/{}{id}",purpose.artifact_prefix()),
+            "mediaType": purpose.media_type(),
             "sizeBytes": self.size.to_string(),
             "sha256": self.sha256,
             "expireTime": self.expiration()?.format(&Rfc3339).map_err(|_| unavailable())?,
@@ -126,10 +128,10 @@ impl Artifact {
         owned_json_response(
             StatusCode::OK,
             &json!({
-                "name": format!("operations/{OPERATION_PREFIX}{id}"),
+                "name": format!("operations/{}{id}",self.source.purpose().operation_prefix()),
                 "done": true,
                 "metadata": {
-                    "target": "iamExports",
+                    "target": self.source.purpose().target(),
                     "state": "SUCCEEDED",
                     "createTime": self.created.format(&Rfc3339).map_err(|_| unavailable())?,
                     "cancelable": false,
@@ -142,54 +144,50 @@ impl Artifact {
 }
 
 fn unavailable() -> S3Error {
-    s3_error!(ServiceUnavailable, "IAM archive is temporarily unavailable")
+    s3_error!(ServiceUnavailable, "export is temporarily unavailable")
 }
 
 fn not_found() -> S3Error {
-    s3_error!(NoSuchKey, "IAM archive not found")
+    s3_error!(NoSuchKey, "export not found")
 }
 
-fn artifact_id(req: &AdminRequest, params: &Params<'_, '_>) -> S3Result<Uuid> {
+fn artifact_id(req: &AdminRequest, params: &Params<'_, '_>) -> S3Result<(Purpose, Uuid)> {
     if req.uri().query().is_some_and(|query| !query.is_empty()) {
         return Err(s3_error!(InvalidArgument, "artifact reads take no query parameters"));
     }
-    params.get("artifact").and_then(canonical_id).ok_or_else(not_found)
+    params.get("artifact").and_then(Purpose::parse_artifact).ok_or_else(not_found)
 }
 
 struct Caller {
     store: Arc<ECStore>,
     owner: String,
+    purpose: Purpose,
 }
 
 impl Caller {
-    async fn authorize(req: &AdminRequest, store: Arc<ECStore>) -> S3Result<Self> {
-        let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
-        let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
-        authorize_authenticated_admin_envelope_with_context_and_scope(
-            req.envelope(),
-            cred,
-            info.is_owner && cred.session_token.is_empty() && !cred.is_service_account(),
-            vec![Action::AdminAction(AdminAction::ExportIAMAction)],
-            AdminResourceScope::bucket_object("", ""),
-        )
-        .await?;
+    async fn authorize(req: &AdminRequest, store: Arc<ECStore>, purpose: Purpose) -> S3Result<Self> {
+        if purpose != Purpose::BucketMetadata {
+            purpose.authorize(req, "").await?;
+        }
         Ok(Self {
             store,
             owner: faster_hex::hex_string(&caller_digest(req)?),
+            purpose,
         })
     }
 
-    async fn authenticate(req: &mut AdminRequest) -> S3Result<Self> {
+    async fn authenticate(req: &mut AdminRequest, purpose: Purpose) -> S3Result<Self> {
         let store = authenticate_settings_request(req).await?;
-        Self::authorize(req, store).await
+        Self::authorize(req, store, purpose).await
     }
 
-    async fn reauthorize(&self, req: &mut AdminRequest) -> S3Result<()> {
-        let current = Self::authenticate(req).await?;
+    async fn reauthorize(&self, req: &mut AdminRequest, source: &Source) -> S3Result<()> {
+        source.validate(self.purpose)?;
+        let current = Self::authenticate(req, self.purpose).await?;
         if self.owner != current.owner || !Arc::ptr_eq(&self.store, &current.store) {
             return Err(s3_error!(AccessDenied));
         }
-        Ok(())
+        source.authorize_buckets(req, &self.store).await
     }
 
     fn app(&self, req: &AdminRequest) -> S3Result<Arc<AppContext>> {
@@ -199,7 +197,7 @@ impl Caller {
     }
 
     fn path(&self, id: Uuid) -> String {
-        format!("admin-v5/media/artifacts/{}/{id}", self.owner)
+        format!("admin-v5/media/artifacts/{}/{}{id}", self.owner, self.purpose.artifact_prefix())
     }
 
     async fn read(&self, id: Uuid) -> S3Result<Option<Artifact>> {
@@ -208,9 +206,9 @@ impl Caller {
             .get_object_info(RUSTFS_META_BUCKET, &self.path(id), &StorageObjectOptions::default())
             .await
         {
-            Ok(info) => get_str_ref(&info.user_defined, ARTIFACT_METADATA)
+            Ok(info) => get_str_ref(&info.user_defined, self.purpose.metadata_key())
                 .ok_or_else(unavailable)
-                .and_then(Artifact::from_metadata)
+                .and_then(|data| Artifact::from_metadata(data, self.purpose))
                 .map(Some),
             Err(error) if is_err_object_not_found(&error) => Ok(None),
             Err(_) => Err(unavailable()),
@@ -218,11 +216,12 @@ impl Caller {
     }
 
     async fn store(&self, id: Uuid, artifact: &Artifact, ciphertext: Vec<u8>) -> S3Result<()> {
-        if ciphertext.len() > MAX_SEALED {
+        artifact.source.validate(self.purpose)?;
+        if ciphertext.len() > self.purpose.sealed_limit() {
             return Err(unavailable());
         }
         let record = serde_json::to_string(artifact).map_err(|_| unavailable())?;
-        if record.len() > MAX_RECORD {
+        if record.len() > self.purpose.max_record() {
             return Err(unavailable());
         }
         let mut options = StorageObjectOptions {
@@ -234,7 +233,7 @@ impl Caller {
             }),
             ..Default::default()
         };
-        insert_str(&mut options.user_defined, ARTIFACT_METADATA, record);
+        insert_str(&mut options.user_defined, self.purpose.metadata_key(), record);
         com::save_config_with_opts_quiet(self.store.clone(), &self.path(id), ciphertext, &options)
             .await
             .map_err(|error| match error {
@@ -244,8 +243,8 @@ impl Caller {
     }
 }
 
-fn reissue(artifact: &Artifact, id: Uuid, files: &[&str]) -> S3Result<AdminResponse> {
-    if !artifact.files.iter().map(String::as_str).eq(files.iter().copied()) {
+fn reissue(artifact: &Artifact, id: Uuid, source: &Source) -> S3Result<AdminResponse> {
+    if artifact.source != *source {
         return Err(request_id_reused());
     }
     artifact.operation(id)
@@ -263,77 +262,108 @@ pub(super) async fn read_export_operation(
     store: Arc<ECStore>,
     name: &str,
 ) -> S3Result<Option<AdminResponse>> {
-    let Some(raw) = name.strip_prefix(OPERATION_PREFIX) else {
+    let Some((purpose, id)) = Purpose::parse_operation(name)? else {
         return Ok(None);
     };
-    let id = canonical_id(raw).ok_or_else(not_found)?;
-    let caller = Caller::authorize(req, store).await?;
+    let caller = Caller::authorize(req, store, purpose).await?;
     let artifact = caller.read(id).await?.ok_or_else(not_found)?;
-    caller.reauthorize(req).await?;
+    caller.reauthorize(req, &artifact.source).await?;
     artifact.operation(id).map(Some)
+}
+
+async fn existing(caller: &Caller, req: &mut AdminRequest, id: Uuid, source: &Source) -> S3Result<Option<AdminResponse>> {
+    let Some(artifact) = caller.read(id).await? else {
+        return Ok(None);
+    };
+    caller.reauthorize(req, &artifact.source).await?;
+    reissue(&artifact, id, source).map(Some)
+}
+
+async fn publish(caller: &Caller, req: &mut AdminRequest, id: Uuid, source: Source, body: Vec<u8>) -> S3Result<AdminResponse> {
+    let body = Zeroizing::new(body);
+    if body.is_empty() || body.len() > caller.purpose.limit() {
+        return Err(s3_error!(EntityTooLarge, "export exceeds the size limit"));
+    }
+    let app = caller.app(req)?;
+    let key = Zeroizing::new(
+        rustfs_iam::keyring::encrypt_key()
+            .or_else(|| root_key(&app))
+            .ok_or_else(unavailable)?,
+    );
+    let (size, sha256, ciphertext) = tokio::task::spawn_blocking(move || {
+        let digest = faster_hex::hex_string(&Sha256::digest(body.as_slice()));
+        rustfs_crypto::encrypt_stream_io(&key, &body).map(|ciphertext| (body.len(), digest, ciphertext))
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?;
+    caller.reauthorize(req, &source).await?;
+    let artifact = Artifact {
+        source,
+        size,
+        sha256,
+        created: OffsetDateTime::now_utc(),
+    };
+    match caller.store(id, &artifact, ciphertext).await {
+        Ok(()) => artifact.operation(id),
+        Err(error) if error.code().as_str() == "RequestIdReused" => {
+            existing(caller, req, id, &artifact.source).await?.ok_or_else(unavailable)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Publish the exact JSON whose digest is used for subsequent recovery decisions.
+/// The caller validates the current observation before supplying the evidence.
+pub(super) async fn export_recovery_record(
+    req: &mut AdminRequest,
+    id: Uuid,
+    record: &str,
+    observation_receipt: &str,
+    json_bytes: Vec<u8>,
+) -> S3Result<AdminResponse> {
+    let caller = Caller::authenticate(req, Purpose::RecoveryRecord).await?;
+    let binding = Zeroizing::new(serde_json::to_vec(&(record, observation_receipt)).map_err(|_| unavailable())?);
+    let source = Source::RecoveryRecord {
+        observation: Sha256::digest(binding.as_slice()).into(),
+    };
+    if let Some(operation) = existing(&caller, req, id, &source).await? {
+        return Ok(operation);
+    }
+    publish(&caller, req, id, source, json_bytes).await
 }
 
 #[async_trait::async_trait]
 impl Operation for CreateIamExport {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let caller = Caller::authenticate(&mut req).await?;
+        let caller = Caller::authenticate(&mut req, Purpose::Iam).await?;
         let query: CreateQuery = parse_query(req.uri().query())?;
         let id = request_id(query.request_id.as_deref())?.unwrap_or_else(Uuid::new_v4);
         let body: CreateBody = read_json_body_with_validated_query(&mut req, 2048).await?;
         let files = export_files(body.include)?;
-        if let Some(artifact) = caller.read(id).await? {
-            caller.reauthorize(&mut req).await?;
-            return reissue(&artifact, id, &files);
+        let source = Source::Iam(files.iter().map(|file| (*file).to_owned()).collect());
+        if let Some(operation) = existing(&caller, &mut req, id, &source).await? {
+            return Ok(operation);
         }
         let app = caller.app(&req)?;
         let iam = app.iam();
         if !iam.is_ready() {
             return Err(unavailable());
         }
-        let key = rustfs_iam::keyring::encrypt_key()
-            .or_else(|| root_key(&app))
-            .ok_or_else(unavailable)?;
-        let key = Zeroizing::new(key);
         let zip = build_iam_export_archive(&iam.handle(), &files)
             .await
             .map_err(|_| unavailable())?;
-        if zip.len() > MAX_IAM_IMPORT_SIZE {
-            return Err(s3_error!(EntityTooLarge, "IAM export exceeds the archive size limit"));
-        }
-        let zip = Zeroizing::new(zip);
-        let (size, sha256, ciphertext) = tokio::task::spawn_blocking(move || {
-            let digest = faster_hex::hex_string(&Sha256::digest(zip.as_slice()));
-            rustfs_crypto::encrypt_stream_io(&key, &zip).map(|ciphertext| (zip.len(), digest, ciphertext))
-        })
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?;
-        caller.reauthorize(&mut req).await?;
-        let artifact = Artifact {
-            files: files.iter().map(|name| (*name).to_owned()).collect(),
-            size,
-            sha256,
-            created: OffsetDateTime::now_utc(),
-        };
-        match caller.store(id, &artifact, ciphertext).await {
-            Ok(()) => artifact.operation(id),
-            Err(error) if error.code().as_str() == "RequestIdReused" => {
-                let stored = caller.read(id).await?.ok_or_else(unavailable)?;
-                caller.reauthorize(&mut req).await?;
-                reissue(&stored, id, &files)
-            }
-            Err(error) => Err(error),
-        }
+        publish(&caller, &mut req, id, source, zip).await
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for GetArtifact {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let caller = Caller::authenticate(&mut req).await?;
-        let id = artifact_id(&req, &params)?;
+        let (purpose, id) = artifact_id(&req, &params)?;
+        let caller = Caller::authenticate(&mut req, purpose).await?;
         let artifact = caller.read(id).await?.ok_or_else(not_found)?;
-        caller.reauthorize(&mut req).await?;
+        caller.reauthorize(&mut req, &artifact.source).await?;
         artifact.require_active()?;
         owned_json_response(StatusCode::OK, &artifact.view(id)?)
     }
@@ -342,23 +372,28 @@ impl Operation for GetArtifact {
 #[async_trait::async_trait]
 impl Operation for DownloadArtifact {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let caller = Caller::authenticate(&mut req).await?;
-        let id = artifact_id(&req, &params)?;
-        caller.read(id).await?.ok_or_else(not_found)?.require_active()?;
+        let (purpose, id) = artifact_id(&req, &params)?;
+        let caller = Caller::authenticate(&mut req, purpose).await?;
+        let first = caller.read(id).await?.ok_or_else(not_found)?;
+        first.require_active()?;
+        first.source.authorize_buckets(&req, &caller.store).await?;
         let (ciphertext, info) = com::read_config_limited_preserve_empty_with_metadata_opts(
             caller.store.clone(),
             &caller.path(id),
             &StorageObjectOptions::default(),
-            MAX_SEALED,
+            purpose.sealed_limit(),
         )
         .await
         .map_err(|error| match error {
             StorageError::ConfigNotFound => not_found(),
             _ => unavailable(),
         })?;
-        let artifact = get_str_ref(&info.user_defined, ARTIFACT_METADATA)
+        let artifact = get_str_ref(&info.user_defined, purpose.metadata_key())
             .ok_or_else(unavailable)
-            .and_then(Artifact::from_metadata)?;
+            .and_then(|data| Artifact::from_metadata(data, purpose))?;
+        if first.source != artifact.source || first.sha256 != artifact.sha256 {
+            return Err(unavailable());
+        }
         artifact.require_active()?;
         let app = caller.app(&req)?;
         let keys: Vec<_> = rustfs_iam::keyring::decrypt_keys()
@@ -376,15 +411,12 @@ impl Operation for DownloadArtifact {
         if body.len() != artifact.size || faster_hex::hex_string(&Sha256::digest(&body)) != artifact.sha256 {
             return Err(unavailable());
         }
-        caller.reauthorize(&mut req).await?;
+        caller.reauthorize(&mut req, &artifact.source).await?;
         artifact.require_active()?;
         let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ZIP_MEDIA_TYPE));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(purpose.media_type()));
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        headers.insert(
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment; filename=iam-assets.zip"),
-        );
+        headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static(purpose.disposition()));
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
         Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(body), headers))
     }
@@ -415,11 +447,12 @@ mod tests {
         let caller = Caller {
             store,
             owner: "test-owner".to_owned(),
+            purpose: Purpose::Iam,
         };
         let id = Uuid::new_v4();
         let encrypted = vec![65, 71, 91];
         let artifact = Artifact {
-            files: vec!["users.json".to_owned()],
+            source: Source::Iam(vec!["users.json".to_owned()]),
             size: 42,
             sha256: "0".repeat(64),
             created: OffsetDateTime::now_utc(),
@@ -432,16 +465,20 @@ mod tests {
         let owner = Caller {
             store: store.clone(),
             owner: "test-owner".to_owned(),
+            purpose: Purpose::Iam,
         };
         let other = Caller {
             store,
             owner: "test-other".to_owned(),
+            purpose: Purpose::Iam,
         };
         assert!(other.read(id).await.unwrap().is_none());
         let stored = owner.read(id).await.unwrap().unwrap();
-        assert!(reissue(&stored, id, &["users.json"]).is_ok());
+        assert!(reissue(&stored, id, &Source::Iam(vec!["users.json".into()])).is_ok());
         assert_eq!(
-            reissue(&stored, id, &["policies.json"]).unwrap_err().status_code(),
+            reissue(&stored, id, &Source::Iam(vec!["policies.json".into()]))
+                .unwrap_err()
+                .status_code(),
             Some(StatusCode::CONFLICT)
         );
         assert_eq!(com::read_config(owner.store.clone(), &owner.path(id)).await.unwrap(), encrypted);
@@ -450,7 +487,7 @@ mod tests {
     #[test]
     fn expired_artifact_hides_its_operation() {
         let artifact = Artifact {
-            files: vec!["users.json".to_owned()],
+            source: Source::Iam(vec!["users.json".to_owned()]),
             size: 42,
             sha256: "0".repeat(64),
             created: OffsetDateTime::now_utc() - LIFETIME,

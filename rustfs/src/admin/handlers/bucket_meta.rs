@@ -1127,7 +1127,7 @@ fn apply_imported_bucket_config(
 /// `metadata_sys::update`. Empty fields are skipped so an import never overwrites an existing
 /// on-disk config with an empty payload. Shared by [`import_bucket_metadata`] and its tests so both
 /// exercise the same mapping.
-fn imported_configs_to_persist(metadata: &BucketMetadata) -> Vec<(&'static str, Vec<u8>)> {
+pub(super) fn imported_configs_to_persist(metadata: &BucketMetadata) -> Vec<(&'static str, Vec<u8>)> {
     let configs: [(&'static str, &Vec<u8>); 10] = [
         (BUCKET_POLICY_CONFIG, &metadata.policy_config_json),
         (BUCKET_NOTIFICATION_CONFIG, &metadata.notification_config_xml),
