@@ -304,20 +304,20 @@ enum SnapshotCertification {
     Invalid,
 }
 
-/// An immutable sample with its bucket certification metadata checked once.
 #[derive(Debug, Clone)]
 struct AdminUsageCacheEntry {
     info: DataUsageInfo,
     bootstrap_certified_identity: Option<rustfs_data_usage::DataUsageSnapshotIdentity>,
-    observation_only_baseline: Option<DataUsageInfo>,
+    observation_only_baseline: Option<Arc<DataUsageInfo>>,
 }
 
+/// An immutable sample with its bucket certification metadata checked once.
 #[derive(Debug, Clone)]
 struct UsageSnapshot {
     info: DataUsageInfo,
     certification: SnapshotCertification,
     bootstrap_certified_identity: Option<rustfs_data_usage::DataUsageSnapshotIdentity>,
-    observation_only_baseline: Option<DataUsageInfo>,
+    observation_only_baseline: Option<Arc<DataUsageInfo>>,
 }
 
 impl UsageSnapshot {
@@ -2000,7 +2000,7 @@ async fn load_admin_data_usage_from_backend(store: Arc<ECStore>) -> Result<Admin
     let observation_only_baseline = match observation_only_baseline_raw {
         Some(raw) => {
             let normalized = normalize_loaded_data_usage(raw, true).await.0;
-            normalized.is_complete_bucket_usage_snapshot().then_some(normalized)
+            normalized.is_complete_bucket_usage_snapshot().then(|| Arc::new(normalized))
         }
         None => None,
     };
@@ -2121,8 +2121,9 @@ async fn project_admin_data_usage_for_current_buckets(
     };
     let projected_observations = response.project_bucket_observations_for_admin(&incarnations);
     if projected_observations == 0
-        && let Some(mut canonical) = observation_only_baseline
+        && let Some(baseline) = observation_only_baseline
     {
+        let mut canonical = Arc::unwrap_or_clone(baseline);
         // Zero companion observations survived full source-coverage and live
         // incarnation validation; retain the untouched canonical baseline
         // (original certified totals, timestamp, epoch/cycle, and complete/
@@ -2469,22 +2470,18 @@ async fn refresh_admin_data_usage_snapshot(store: Arc<ECStore>) -> Result<AdminU
             admin_data_usage_snapshot_generation(),
             UsageSnapshot::clone_admin_entry,
         ) {
-            if result.is_ok()
+            if let Ok(entry) = &mut result
                 && let Some(cached) = cache.as_mut()
                 && let Some(snap) = cached.snapshot.as_mut()
                 && loaded_identity == Some(snap.info.snapshot_identity())
             {
-                let mut updated = false;
                 if snap.bootstrap_certified_identity.is_none() && bootstrap_certified_identity.is_some() {
                     snap.bootstrap_certified_identity = bootstrap_certified_identity;
-                    updated = true;
+                    entry.bootstrap_certified_identity = bootstrap_certified_identity;
                 }
                 if snap.observation_only_baseline.is_none() && observation_only_baseline.is_some() {
+                    entry.observation_only_baseline.clone_from(&observation_only_baseline);
                     snap.observation_only_baseline = observation_only_baseline;
-                    updated = true;
-                }
-                if updated {
-                    result = Ok(snap.clone_admin_entry());
                 }
             }
             return result;

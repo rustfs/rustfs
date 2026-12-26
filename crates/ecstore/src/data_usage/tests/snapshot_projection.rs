@@ -15,6 +15,16 @@
 use super::*;
 
 #[test]
+fn admin_cache_hits_share_the_observation_only_baseline() {
+    let baseline = Arc::new(data_usage_info_for_test("known", 1, 42, SystemTime::UNIX_EPOCH));
+    let mut snapshot = UsageSnapshot::new(DataUsageInfo::default(), false);
+    snapshot.observation_only_baseline = Some(Arc::clone(&baseline));
+    let entry = snapshot.clone_admin_entry();
+    let fallback = entry.observation_only_baseline.expect("cached baseline");
+    assert!(Arc::ptr_eq(&fallback, &baseline));
+}
+
+#[test]
 fn scalar_projection_borrows_snapshot_and_preserves_unknown_and_zero() {
     let loaded_at = tokio::time::Instant::now();
     let mut info = data_usage_info_for_test("known", 1, 42, SystemTime::UNIX_EPOCH);
