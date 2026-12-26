@@ -11,7 +11,7 @@ use super::admin_v5::{
     deployment_methods, etag_mismatch, read_json_body, read_json_body_with_validated_query, single_node_deployment, valid_etag,
 };
 use super::bucket_settings_v5::present_request_id;
-use super::cluster_v5::authorize;
+use super::cluster_v5::{authorize, authorize_with_credentials};
 use super::mutation_receipt_v5::{Admission, Request};
 use super::pagination_v5::parse_query;
 use super::pool_inventory_v5::{Inventory, decommission_value, inventory};
@@ -160,12 +160,21 @@ impl Change {
         }
     }
 
-    async fn apply(self, req: &AdminRequest, app: &Arc<AppContext>, store: &Arc<ECStore>, request: Request) -> S3Result<Value> {
-        let current = authorize(req, AdminAction::DecommissionAdminAction).await?;
+    async fn apply(
+        self,
+        req: &AdminRequest,
+        app: &Arc<AppContext>,
+        store: &Arc<ECStore>,
+        request_id: Option<String>,
+    ) -> S3Result<Value> {
+        let (current, credential) = authorize_with_credentials(req, AdminAction::DecommissionAdminAction).await?;
         if !Arc::ptr_eq(&current, app) || !Arc::ptr_eq(&current.object_store(), store) || store.is_retired() {
             return Err(unavailable());
         }
         recovery_identity::require_active(req, app)?;
+        let request = Request::for_owner(req, self.method(), request_id.as_deref(), &self, || {
+            Ok(super::operation_claims_v5::credential_digest(&credential))
+        })?;
         // An identical completed request is valid even after its record was cleared.
         if let Some(value) = request.lookup(store).await? {
             return Ok(value);
@@ -230,19 +239,23 @@ impl Change {
             return Err(unavailable());
         }
         recovery_identity::check(req.headers(), req.uri().query(), store.id)?;
-        let request = Request::new(&req, self.method(), request_id.as_deref(), &self)?;
         let deployment = store.id;
         // Keep the orchestration guard, durable claim and native transaction
         // together if the caller disconnects during preflight or persistence.
         let value = spawn_detached_mutation_owner(async move {
             let starting = matches!(self, Self::Start(_));
-            run_local_decommission(req.envelope().server_context(), &store, starting, self.apply(&req, &app, &store, request))
-                .await
-                .map_err(|error| match error {
-                    PoolReloadError::Conflict(_) => s3_error!(OperationAborted),
-                    PoolReloadError::PreconditionFailed(_) => etag_mismatch(),
-                    _ => unavailable(),
-                })?
+            run_local_decommission(
+                req.envelope().server_context(),
+                &store,
+                starting,
+                self.apply(&req, &app, &store, request_id),
+            )
+            .await
+            .map_err(|error| match error {
+                PoolReloadError::Conflict(_) => s3_error!(OperationAborted),
+                PoolReloadError::PreconditionFailed(_) => etag_mismatch(),
+                _ => unavailable(),
+            })?
         })
         .await
         .map_err(|_| unavailable())??;
