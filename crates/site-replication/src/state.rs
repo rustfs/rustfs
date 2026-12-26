@@ -260,14 +260,17 @@ pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationStat
     state
         .applied_edit_generations
         .retain(|origin, _| state.peers.contains_key(origin));
-    // Deletion replay records for a departed peer can never be replayed
-    // (remove_sites prunes them too; this covers any other membership
-    // change) — dropping them on load keeps the list bounded. Matching by
-    // id OR endpoint mirrors the retry queue, so identity re-keying does
-    // not orphan a live peer's records.
-    state
-        .iam_deletion_replays
-        .retain(|record| state.peers.values().any(|peer| iam_deletion_replay_matches(record, peer)));
+    // Keep deletion bodies with their pending IAM entries across identity
+    // changes. Only an explicit removal or settlement clears a queued body.
+    let queued: HashSet<_> = state
+        .retry_queue
+        .iter()
+        .filter(|event| collapsed_retry_queue_path(&event.path) == Some(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH))
+        .map(|event| event.peer_deployment_id.as_str())
+        .collect();
+    state.iam_deletion_replays.retain(|record| {
+        state.peers.contains_key(&record.peer_deployment_id) || queued.contains(record.peer_deployment_id.as_str())
+    });
     if !state.sync_state_initialized {
         if state.enabled() {
             mark_unknown_peer_sync_enabled(&mut state.peers);

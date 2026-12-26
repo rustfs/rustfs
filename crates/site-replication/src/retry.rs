@@ -62,8 +62,14 @@ pub struct SiteReplicationRetryEvent {
     pub deletions_recorded: bool,
 }
 
+// A data address can move with a deployment or be reassigned to another
+// deployment. An unbound historical row must wait for reconciliation.
+fn same_retry_deployment(recorded: &str, current: &str) -> bool {
+    !recorded.is_empty() && recorded == current
+}
+
 pub fn retry_event_matches(event: &SiteReplicationRetryEvent, peer: &PeerInfo, path: &str) -> bool {
-    (event.peer_deployment_id == peer.deployment_id || event.peer_endpoint == peer.endpoint) && event.path == path
+    event.path == path && same_retry_deployment(&event.peer_deployment_id, &peer.deployment_id)
 }
 
 pub const SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH: &str = "internal:retry-snapshot:iam";
@@ -95,8 +101,7 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
         }
 
         let duplicate = normalized.iter().position(|existing| {
-            existing.path == event.path
-                && (existing.peer_deployment_id == event.peer_deployment_id || existing.peer_endpoint == event.peer_endpoint)
+            existing.path == event.path && same_retry_deployment(&existing.peer_deployment_id, &event.peer_deployment_id)
         });
         let Some(index) = duplicate else {
             normalized.push(event);
@@ -495,7 +500,7 @@ pub struct SiteReplicationIamDeletionReplay {
 }
 
 pub fn iam_deletion_replay_matches(record: &SiteReplicationIamDeletionReplay, peer: &PeerInfo) -> bool {
-    record.peer_deployment_id == peer.deployment_id || record.peer_endpoint == peer.endpoint
+    same_retry_deployment(&record.peer_deployment_id, &peer.deployment_id)
 }
 
 /// The entity a deletion-shaped IAM item removes, or `None` for items that
@@ -1498,6 +1503,10 @@ pub fn lightweight_retry_drain_partition(
     (actionable, deferred_site_replication_retry_events(state, now))
 }
 
+fn retry_peer_is_registered(state: &SiteReplicationState, event: &SiteReplicationRetryEvent) -> bool {
+    !event.peer_deployment_id.is_empty() && state.peers.contains_key(&event.peer_deployment_id)
+}
+
 /// The subset of the retry queue the background drain is allowed to touch.
 pub fn actionable_site_replication_retry_events(
     state: &SiteReplicationState,
@@ -1507,7 +1516,7 @@ pub fn actionable_site_replication_retry_events(
         .retry_queue
         .iter()
         .filter(|event| classify_site_replication_retry_event(event).is_some())
-        .filter(|event| state.peers.contains_key(&event.peer_deployment_id))
+        .filter(|event| retry_peer_is_registered(state, event))
         .filter(|event| site_replication_retry_backoff_elapsed(event, now))
         .cloned()
         .collect()
@@ -1529,7 +1538,7 @@ pub fn deferred_site_replication_retry_events(
         .retry_queue
         .iter()
         .filter(|event| classify_site_replication_retry_event(event).is_some())
-        .filter(|event| state.peers.contains_key(&event.peer_deployment_id))
+        .filter(|event| retry_peer_is_registered(state, event))
         .filter(|event| !site_replication_retry_backoff_elapsed(event, now))
         .filter(|event| {
             event.updated_at.is_none_or(|updated_at| {
@@ -1664,7 +1673,7 @@ pub fn promote_reachable_deferred_retry_events<'a>(
 
 /// Operator-visible per-tick alert for retry entries that no longer converge
 /// on their own: `failed` deliveries deep in backoff and snapshot-escalated
-/// markers awaiting a repair. Healthy pending entries stay silent.
+/// markers awaiting a repair, or entries without a known deployment.
 pub fn log_site_replication_retry_liabilities(state: &SiteReplicationState) {
     let escalated = state
         .retry_queue
@@ -1676,27 +1685,37 @@ pub fn log_site_replication_retry_liabilities(state: &SiteReplicationState) {
         .iter()
         .filter(|event| event.failed && event.last_error != SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER)
         .count();
-    if failed == 0 && escalated == 0 {
+    let unresolved = state
+        .retry_queue
+        .iter()
+        .filter(|event| !retry_peer_is_registered(state, event))
+        .count();
+    if failed == 0 && escalated == 0 && unresolved == 0 {
         return;
     }
     let pending = state.retry_queue.len().saturating_sub(failed + escalated);
     let oldest_updated_at = state
         .retry_queue
         .iter()
-        .filter(|event| event.failed || event.last_error == SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER)
+        .filter(|event| {
+            event.failed
+                || event.last_error == SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER
+                || !retry_peer_is_registered(state, event)
+        })
         .filter_map(|event| event.updated_at)
         .min();
     warn!(
+        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
         component = LOG_COMPONENT_ADMIN,
         subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+        result = "retry_liabilities_outstanding",
         failed,
         escalated,
         pending,
+        unresolved,
         oldest_updated_at = ?oldest_updated_at,
         recorded_deletions = state.iam_deletion_replays.len(),
-        result = "retry_liabilities_outstanding",
-        "site replication retry queue holds failed or escalated deliveries; peer convergence is degraded"
+        "site replication deliveries need attention"
     );
 }
 

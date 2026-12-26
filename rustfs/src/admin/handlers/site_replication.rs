@@ -4062,8 +4062,7 @@ fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplic
         return state;
     }
 
-    let names: HashSet<String> = req.site_names.into_iter().collect();
-    if names.contains(&state.name) {
+    if req.site_names.contains(&state.name) {
         state.peers.clear();
         state.resync_status.clear();
         state.retry_queue.clear();
@@ -4074,26 +4073,17 @@ fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplic
         return state;
     }
 
-    let removed_peers: Vec<(String, String)> = state
-        .peers
-        .iter()
-        .filter(|(_, peer)| names.contains(&peer.name))
-        .map(|(deployment_id, peer)| (deployment_id.clone(), peer.endpoint.clone()))
-        .collect();
-    for (deployment_id, _) in &removed_peers {
+    let removed_peers = removed_deployment_ids_for_remove_req(&state, &req);
+    for deployment_id in &removed_peers {
         state.peers.remove(deployment_id);
         state.resync_status.remove(deployment_id);
     }
-    state.retry_queue.retain(|event| {
-        !removed_peers
-            .iter()
-            .any(|(deployment_id, endpoint)| &event.peer_deployment_id == deployment_id || &event.peer_endpoint == endpoint)
-    });
-    state.iam_deletion_replays.retain(|record| {
-        !removed_peers
-            .iter()
-            .any(|(deployment_id, endpoint)| &record.peer_deployment_id == deployment_id || &record.peer_endpoint == endpoint)
-    });
+    state
+        .retry_queue
+        .retain(|event| !removed_peers.contains(&event.peer_deployment_id));
+    state
+        .iam_deletion_replays
+        .retain(|record| !removed_peers.contains(&record.peer_deployment_id));
     state
         .resync_status
         .retain(|deployment_id, _| state.peers.contains_key(deployment_id));

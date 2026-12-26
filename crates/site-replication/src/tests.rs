@@ -652,6 +652,13 @@ fn test_stored_peer_tls_settings_preserve_configured_values() {
     assert_eq!(stored_peer_tls_settings(None), (false, String::new()));
 }
 
+fn drain_peer(id: &str) -> PeerInfo {
+    PeerInfo {
+        deployment_id: id.to_string(),
+        ..peer(id, &format!("https://{id}.example.com"))
+    }
+}
+
 fn drain_event(peer: &str, path: &str, retry_count: u32, updated_at: Option<OffsetDateTime>) -> SiteReplicationRetryEvent {
     SiteReplicationRetryEvent {
         id: format!("evt-{peer}"),
@@ -1512,7 +1519,7 @@ fn test_delete_bucket_broadcast_fences_target_membership_through_delivery() {
 
 #[test]
 fn test_bucket_retry_settlement_preserves_a_newer_same_path_failure() {
-    let peer = peer("remote", "https://remote.example.com");
+    let peer = drain_peer("remote");
     let path = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=configure-replication";
     let observed_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
     let observed = drain_event("remote", path, 1, Some(observed_at));
@@ -1642,7 +1649,7 @@ fn test_site_replication_retry_backoff_schedule() {
 #[test]
 fn test_retry_error_marks_peer_unreachable_only_for_connection_failures() {
     let mut queue = Vec::new();
-    let peer = peer("remote", "https://remote.example.com");
+    let peer = drain_peer("remote");
     let bucket_make = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=make-with-versioning";
 
     upsert_site_replication_retry_event(
@@ -1939,7 +1946,7 @@ fn test_heavyweight_horizon_absorbs_tick_phase() {
 /// falls through to removal), or the drain would spin on them forever.
 #[test]
 fn test_settle_clears_legacy_none_generation_event_for_generation_scoped_success() {
-    let target = peer("remote", "https://remote.example.com");
+    let target = drain_peer("remote");
     let mut queue = vec![drain_event("remote", SITE_REPLICATION_PEER_EDIT_PATH, 1, None)];
     assert!(queue[0].edit_generation.is_none());
 
@@ -1955,7 +1962,7 @@ fn test_settle_clears_legacy_none_generation_event_for_generation_scoped_success
 /// during the delivery window, which keeps the entry drain-eligible.
 #[test]
 fn test_escalate_up_to_marks_snapshot_replayed_and_keeps_newer_failures() {
-    let target = peer("remote", "https://remote.example.com");
+    let target = drain_peer("remote");
     let path = "/rustfs/admin/v3/site-replication/peer/iam-item";
     let snapshot_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
 
@@ -3151,7 +3158,7 @@ fn test_retry_stats_for_state_counts_pending_and_failed() {
 }
 
 #[test]
-fn test_retry_event_dequeue_matches_deployment_id_or_endpoint() {
+fn retry_identity_follows_the_deployment_across_moves_but_not_endpoint_reuse() {
     let peer = PeerInfo {
         deployment_id: "current-dep".to_string(),
         ..peer("remote", "https://remote.example.com")
@@ -3167,18 +3174,93 @@ fn test_retry_event_dequeue_matches_deployment_id_or_endpoint() {
         },
         SiteReplicationRetryEvent {
             id: "different-path".to_string(),
-            peer_deployment_id: "old-dep".to_string(),
+            peer_deployment_id: peer.deployment_id.clone(),
             peer_endpoint: "https://remote.example.com".to_string(),
             path: "/rustfs/admin/v3/site-replication/peer/bucket-meta".to_string(),
             ..Default::default()
         },
+        drain_event("current-dep", path, 1, None),
+        SiteReplicationRetryEvent {
+            id: "unbound".to_string(),
+            peer_endpoint: peer.endpoint.clone(),
+            path: path.to_string(),
+            ..Default::default()
+        },
     ];
 
+    let unbound = PeerInfo {
+        deployment_id: String::new(),
+        ..peer.clone()
+    };
+    assert_eq!(dequeue_site_replication_retry_events(&mut queue, &unbound, path), 0);
     let removed = dequeue_site_replication_retry_events(&mut queue, &peer, path);
 
     assert_eq!(removed, 1);
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue[0].id, "different-path");
+    assert_eq!(
+        queue.iter().map(|event| event.id.as_str()).collect::<Vec<_>>(),
+        ["same-endpoint", "different-path", "unbound"]
+    );
+}
+
+#[test]
+fn retry_identity_keeps_legacy_rows_separate_when_the_endpoint_is_reused() {
+    let mut queue = ["old", "new", "", ""]
+        .map(|id| SiteReplicationRetryEvent {
+            peer_endpoint: "https://shared.example.com".to_string(),
+            ..drain_event(id, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH, 1, None)
+        })
+        .to_vec();
+    assert!(normalize_collapsed_retry_queue_paths(&mut queue));
+    assert_eq!(queue.len(), 4);
+    assert!(
+        queue
+            .iter()
+            .all(|event| event.path == SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH)
+    );
+    assert!(!normalize_collapsed_retry_queue_paths(&mut queue));
+}
+
+#[test]
+fn retry_identity_isolates_iam_deletion_replay_and_settlement() {
+    let old = PeerInfo {
+        deployment_id: "old".to_string(),
+        ..peer("remote", "https://shared.example.com")
+    };
+    let replacement = PeerInfo {
+        deployment_id: "new".to_string(),
+        ..old.clone()
+    };
+    let mut state = deletion_replay_state(&replacement);
+    let item = user_delete_item("alice");
+    record_failed_iam_delivery(&mut state, &old, &item, "offline").expect("historical delivery");
+    let retained = state.iam_deletion_replays[0].id.clone();
+    let event = state.retry_queue[0].id.clone();
+    let mut state = parse_site_replication_state(&serde_json::to_vec(&state).expect("persist queue")).expect("reload queue");
+    assert_eq!(state.iam_deletion_replays.len(), 1);
+    assert!(iam_deletion_replays_for_peer(&state, &replacement).is_empty());
+    record_failed_iam_delivery(&mut state, &replacement, &item, "offline").expect("new delivery");
+    assert_eq!(state.retry_queue.len(), 2);
+    assert_eq!(state.iam_deletion_replays.len(), 2);
+    let due = actionable_site_replication_retry_events(&state, OffsetDateTime::now_utc() + time::Duration::days(2));
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].peer_deployment_id, replacement.deployment_id);
+    clear_iam_deletion_replays_for_peer(&mut state, &replacement);
+    assert_eq!(
+        dequeue_site_replication_retry_events_including_escalated(
+            &mut state.retry_queue,
+            &replacement,
+            SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH
+        ),
+        1
+    );
+    assert_eq!(state.retry_queue[0].id, event);
+    assert_eq!(state.iam_deletion_replays.len(), 1);
+    assert_eq!(state.iam_deletion_replays[0].id, retained);
+    let moved = PeerInfo {
+        endpoint: "https://moved.example.com".to_string(),
+        ..old
+    };
+    assert_eq!(iam_deletion_replays_for_peer(&state, &moved)[0].id, retained);
 }
 
 #[test]

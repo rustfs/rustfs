@@ -5269,6 +5269,43 @@ fn test_remove_sites_prunes_retry_queue_for_removed_peer() {
 }
 
 #[test]
+fn remove_sites_preserves_pending_work_for_another_deployment_at_the_same_address() {
+    let endpoint = "https://remote.example.com";
+    let mut state = SiteReplicationState::default();
+    state.peers.insert(
+        "current".to_owned(),
+        PeerInfo {
+            deployment_id: "current".to_owned(),
+            ..peer("remote", endpoint)
+        },
+    );
+    for id in ["previous", "current"] {
+        state.retry_queue.push(SiteReplicationRetryEvent {
+            peer_deployment_id: id.to_owned(),
+            peer_endpoint: endpoint.to_owned(),
+            ..Default::default()
+        });
+        state.iam_deletion_replays.push(SiteReplicationIamDeletionReplay {
+            peer_deployment_id: id.to_owned(),
+            peer_endpoint: endpoint.to_owned(),
+            ..Default::default()
+        });
+    }
+    let state = remove_sites(
+        state,
+        SRRemoveReq {
+            site_names: vec!["remote".to_owned()],
+            ..Default::default()
+        },
+    );
+    assert!(state.peers.is_empty());
+    assert_eq!(state.retry_queue.len(), 1);
+    assert_eq!(state.retry_queue[0].peer_deployment_id, "previous");
+    assert_eq!(state.iam_deletion_replays.len(), 1);
+    assert_eq!(state.iam_deletion_replays[0].peer_deployment_id, "previous");
+}
+
+#[test]
 fn test_removed_deployment_ids_for_remove_req_uses_pre_remove_state() {
     let state = SiteReplicationState {
         name: "site-c".to_string(),
