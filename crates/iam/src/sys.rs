@@ -165,6 +165,9 @@ pub struct IamSys<T> {
 struct ResourcePolicyAuth {
     identity_policy: Policy,
     owner: bool,
+    /// Unbounded root only: may bypass an explicit bucket-policy Deny for the bucket policy APIs,
+    /// matching `decision.rs` `has_root_access` / `acts_for_root`.
+    owner_can_bypass_policy_deny: bool,
     direct_owner: bool,
     parent_account: Option<String>,
     resource_deny_parent: Option<String>,
@@ -3193,7 +3196,7 @@ where
         };
         // Per AWS S3, the owner (root or parent=root) may bypass an explicit bucket-policy
         // Deny only for the bucket policy APIs so a misconfigured policy stays recoverable.
-        let owner_bypass_policy_deny = auth.owner
+        let owner_bypass_policy_deny = auth.owner_can_bypass_policy_deny
             && matches!(
                 effective_args.action,
                 Action::S3Action(
@@ -3387,6 +3390,7 @@ where
             return Ok(ResourcePolicyAuth {
                 identity_policy: Policy::default(),
                 owner: true,
+                owner_can_bypass_policy_deny: true,
                 direct_owner: true,
                 parent_account: None,
                 resource_deny_parent: None,
@@ -3407,6 +3411,7 @@ where
                         return Ok(ResourcePolicyAuth {
                             identity_policy: Policy::default(),
                             owner: false,
+                            owner_can_bypass_policy_deny: false,
                             direct_owner: false,
                             parent_account: None,
                             resource_deny_parent: None,
@@ -3453,6 +3458,7 @@ where
             return Ok(ResourcePolicyAuth {
                 identity_policy,
                 owner: false,
+                owner_can_bypass_policy_deny: false,
                 direct_owner: false,
                 parent_account: None,
                 resource_deny_parent: None,
@@ -3553,9 +3559,14 @@ where
             self.store.merge_policies_checked(&names).await?
         };
         let distinct_parent = (!parent_user.is_empty() && parent_user != args.account).then(|| parent_user.to_owned());
+        // Only an unbounded root credential may bypass an explicit bucket-policy Deny for the
+        // bucket policy APIs. Root-derived sessions bounded by a session policy or policy
+        // boundary, and the site-replicator parent-policy bypass, must still honor it.
+        let owner_can_bypass_policy_deny = owner && boundaries.is_empty();
         Ok(ResourcePolicyAuth {
             identity_policy,
             owner: owner || bypass_parent_policy,
+            owner_can_bypass_policy_deny,
             direct_owner: false,
             parent_account: service_account.then(|| parent_user.to_owned()),
             resource_deny_parent: distinct_parent.clone(),
@@ -4793,6 +4804,99 @@ mod tests {
                 assert!(
                     matches!(potential, Ok(false)),
                     "owner bypass must not extend to other S3 actions in potential mode: {potential:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn bounded_root_sessions_and_site_replicator_do_not_bypass_bucket_policy_deny() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let root = crate::root_credentials::credentials().expect("test root credentials");
+                let conditions = conditions();
+                let deny: BucketPolicy = serde_json::from_value(json!({
+                    "Version":"2012-10-17",
+                    "Statement":[{"Effect":"Deny","Principal":{"AWS":"*"},
+                        "Action":"s3:GetBucketPolicy","Resource":"*"}]
+                }))
+                .expect("parse bucket policy Deny");
+                let extracted = json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{"Effect": "Allow", "Action": "s3:GetBucketPolicy", "Resource": "*"}]
+                })
+                .to_string();
+
+                // A root-derived STS session or service account bounded by a session policy
+                // must not take the unbounded-root bypass for the bucket policy APIs.
+                let bounded = [
+                    (
+                        false,
+                        None,
+                        HashMap::from([(SESSION_POLICY_NAME_EXTRACTED.to_owned(), json!(extracted))]),
+                    ),
+                    (true, Some(policy("Allow", "s3:GetBucketPolicy")), HashMap::new()),
+                ];
+                for (service_account, session, extra_claims) in bounded {
+                    let credential = issue_credential(&iam, &root.access_key, session, service_account, extra_claims).await;
+                    let mut request = args(
+                        &credential.access_key,
+                        credential.claims.as_ref().expect("verified root-derived claims"),
+                        &conditions,
+                    );
+                    request.is_owner = true;
+                    request.bucket = "bucket";
+                    request.object = "";
+                    request.action = Action::S3Action(S3Action::GetBucketPolicyAction);
+                    let concrete = iam.is_allowed_with_resource_policy(&request, Some(&deny)).await;
+                    assert!(
+                        matches!(concrete, Ok(false)),
+                        "service_account={service_account}: a session-bounded root identity must honor the bucket-policy Deny: {concrete:?}"
+                    );
+                    let prepared = iam
+                        .prepare_resource_policy_auth_for_args(&request)
+                        .await
+                        .expect("prepare resource-policy auth");
+                    let prepared_result = iam
+                        .is_allowed_with_prepared_resource_policy(&prepared, &request, Some(&deny))
+                        .await;
+                    assert!(
+                        matches!(prepared_result, Ok(false)),
+                        "service_account={service_account} prepared: {prepared_result:?}"
+                    );
+                }
+
+                // The site-replicator service account bypasses its parent identity policy but
+                // must still honor an explicit bucket-policy Deny.
+                iam.store.cache.add_or_update_user(
+                    &root.access_key,
+                    &UserIdentity::from(root.clone()),
+                    OffsetDateTime::now_utc(),
+                );
+                let mut replicator = issue_credential(
+                    &iam,
+                    &root.access_key,
+                    Some(policy("Allow", "s3:GetBucketPolicy")),
+                    true,
+                    HashMap::from([(SITE_REPLICATOR_CLAIM.to_owned(), json!(true))]),
+                )
+                .await;
+                replicator.access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_owned();
+                store_credential(&iam, &replicator).await;
+                let mut request = args(
+                    &replicator.access_key,
+                    replicator.claims.as_ref().expect("verified site-replicator claims"),
+                    &conditions,
+                );
+                request.is_owner = false;
+                request.bucket = "bucket";
+                request.object = "";
+                request.action = Action::S3Action(S3Action::GetBucketPolicyAction);
+                let concrete = iam.is_allowed_with_resource_policy(&request, Some(&deny)).await;
+                assert!(
+                    matches!(concrete, Ok(false)),
+                    "the site-replicator identity must honor the bucket-policy Deny: {concrete:?}"
                 );
             })
             .await;
