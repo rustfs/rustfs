@@ -993,8 +993,9 @@ impl Operation for CancelBucketBackfillV5Handler {
         use rustfs_s3_types::s3_error;
 
         let bucket = bucket_from_params(&params)?;
-        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetBucketOnDemandMigrationAction)])
-            .await?;
+        let credential =
+            authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetBucketOnDemandMigrationAction)])
+                .await?;
         let CancelBucketBackfillRequest { run_id, request_id } = super::admin_v5::read_json_body(&mut req).await?;
         if run_id.is_nil() {
             return Err(s3_error!(InvalidArgument, "runId must identify a backfill run"));
@@ -1004,12 +1005,10 @@ impl Operation for CancelBucketBackfillV5Handler {
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
-        let receipt = Request::new(
-            &req,
-            "CancelBucketBackfill",
-            request_id.as_deref(),
-            &(&bucket, row.bucket_incarnation_id, run_id),
-        )?;
+        let target = (&bucket, row.bucket_incarnation_id, run_id);
+        let receipt = Request::for_owner(&req, "CancelBucketBackfill", request_id.as_deref(), &target, || {
+            Ok(super::operation_claims_v5::credential_digest(&credential))
+        })?;
         if let Some(job) = receipt.lookup(&store).await? {
             return bucket_backfill_response(&bucket, row.bucket_incarnation_id, job);
         }

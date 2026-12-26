@@ -75,10 +75,20 @@ struct Pending {
 
 impl Request {
     pub(super) fn new(req: &AdminRequest, method: &'static str, raw: Option<&str>, input: &impl Serialize) -> S3Result<Self> {
+        Self::for_owner(req, method, raw, input, || caller_digest(req))
+    }
+
+    pub(super) fn for_owner(
+        req: &AdminRequest,
+        method: &'static str,
+        raw: Option<&str>,
+        input: &impl Serialize,
+        owner: impl FnOnce() -> S3Result<[u8; 32]>,
+    ) -> S3Result<Self> {
         let Some(id) = request_id(raw)? else { return Ok(Self(None)) };
+        let owner = owner()?;
         let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
         let deployment = app.object_store().id;
-        let owner = caller_digest(req)?;
         let bytes = Zeroizing::new(serde_json::to_vec(&(deployment, owner, id, method, input)).map_err(|_| unavailable())?);
         Ok(Self(Some(Key {
             deployment,

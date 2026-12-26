@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::admin::handlers::admin_v5::deployment_methods;
-use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, caller_digest, write_operation_record};
+use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, credential_digest, write_operation_record};
 use crate::admin::handlers::upload_v5::request_id_reused;
 use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage::storage_api::{
@@ -66,6 +66,14 @@ fn unavailable() -> S3Error {
 
 fn timestamp() -> S3Result<i64> {
     i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos()).map_err(|_| unavailable())
+}
+
+async fn authorize(req: &AdminRequest) -> S3Result<(String, [u8; 32])> {
+    if req.credentials().is_none() {
+        return Err(admin_s3_error(AdminS3ErrorCode::InvalidRequest, "authentication required"));
+    }
+    let credential = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetTierAction)]).await?;
+    Ok((recovery_actor_sha256(&credential), credential_digest(&credential)))
 }
 
 impl Request {
@@ -208,8 +216,7 @@ impl Claim {
 #[async_trait::async_trait]
 impl Operation for AbandonRemoteCleanupV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let actor = authorize_recovery_admin_request(&req, AdminAction::SetTierAction).await?;
-        let owner = caller_digest(&req)?;
+        let (actor, owner) = authorize(&req).await?;
         let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;
         if store.id.is_nil() || !deployment_methods(&req, &store).await.contains(&"AbandonRemoteCleanup") {
             return Err(unavailable());
@@ -225,8 +232,9 @@ impl Operation for AbandonRemoteCleanupV5Handler {
             let path = format!("admin-v5/abandon-cleanup/{}/{}/{id}.json", store.id, faster_hex::hex_string(&owner));
             spawn_detached_mutation_owner(async move {
                 with_config_object_write_lock(store.clone(), format!("{path}:attempt"), move |guard| async move {
-                    if authorize_recovery_admin_request(&req, AdminAction::SetTierAction).await? != actor
-                        || caller_digest(&req)? != owner
+                    let (live_actor, live_owner) = authorize(&req).await?;
+                    if live_actor != actor
+                        || live_owner != owner
                         || !object_store_from_envelope(req.envelope()).is_some_and(|live| Arc::ptr_eq(&live, &store))
                     {
                         return Err(s3_error!(AccessDenied));
