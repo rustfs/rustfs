@@ -9354,9 +9354,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "1963008aae6e8f70ab88410a96388f7c8b11b0e49e6bc8f346fbb2fb4f25985c"
 dependencies = [
  "unicode-ident",
 ]
@@ -9593,24 +9593,24 @@ dependencies = [
 
 [[package]]
 name = "qrcode-core"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6e86f2f1596d1a82cbe58ba5820bd5a32eef0fba968e6f4a4107f1f452248b2"
+checksum = "3c3f5bcbc5040febe95b8775826c10a8c658a39a43c9dc0b2447f578714ee222"
 
 [[package]]
 name = "qrcode-decode"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13dcdb27b6e5f6df1c920ca850a4c47cff811aa36d0c6d5b1642dad17aab6d9a"
+checksum = "881dbf99552814b3f7c1fcf394c6dd1ceaf0a9272bb48cd32411f6096ce70fea"
 dependencies = [
  "qrcode-core",
 ]
 
 [[package]]
 name = "qrcode-eps"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc04ffc2cd57240c4c8452f40483c6966eb6fc5df11c646ed36105ff00c6e03f"
+checksum = "3e8c7a93f0c21f4d50694fa6cb7fc6eae073e5f93b2c7d7f5039bee562437d13"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9618,9 +9618,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-html"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62a48fd0aa1d84c7a423bed0aedee84d446bff8b1b0a9e060d809e701488c06f"
+checksum = "53441540b3b6d4ed6acf3915e5f0455e96737b981652c83ea41ebe7e466a2e69"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9628,9 +9628,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-image"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fec124133347b2c560dbb2b2e101e1f3fc989e1ee231e935c08e9e4594f46f1c"
+checksum = "333eb559f38410c3670c89cf50851b20ac51a9c27c5b3087e874eac7648859c3"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9638,15 +9638,15 @@ dependencies = [
 
 [[package]]
 name = "qrcode-parse"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c306fd0fdc27d31a1bff80f3a7e49c5728d81bf3b6d16ad9f3d84df59f16f40e"
+checksum = "d4467ef80daaab5ca4abe9e334d455639f6adc763081fc99187f7b9456ce05ac"
 
 [[package]]
 name = "qrcode-pdf"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7ac07a81a6596ac630a90e0a511f89cf89b8cf5fc32e25bcf0fabb1834fdc7"
+checksum = "e905cdf093daf0788120794270ae33024f638992a3c02568bff37ee66f82f3b2"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9654,9 +9654,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-pic"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adc0a1ae444cb64513cc01535d39e74607da8052179743bb586e15efc0ffeda2"
+checksum = "56a6711d67a0ad9ac8ec69c53e76ed3f9ba71bae8bcf2d4a70bdf45b0fbdaa80"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -9664,18 +9664,18 @@ dependencies = [
 
 [[package]]
 name = "qrcode-render"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4eae057871923a853548bcc55312c87725536c012e48ab4c750905cf5e95c3a3"
+checksum = "7245a91458e02563b51e3deebe6213647652990056f4ba3ccb5c448803026d7a"
 dependencies = [
  "qrcode-core",
 ]
 
 [[package]]
 name = "qrcode-rs"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6f535910a0b666d8efc10e8596b49a7df1109b9d564ec37576416f5da8adf3b"
+checksum = "8dbe43b9f4074be7f157c1915342a9f5db55db65d052d21ec288e49edc5b332f"
 dependencies = [
  "qrcode-core",
  "qrcode-decode",
@@ -9691,9 +9691,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-svg"
-version = "2.3.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "680d66196385b0f631861e339b7e479cb4fcff15af3bcfa69d506d28d9c802eb"
+checksum = "5b3a19415c8a2b13a0aa63f15d0d76cba3d8e17deddb5b630537f555cf733b7a"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
