@@ -3,6 +3,7 @@
 
 //! Read-only scanner observations and persisted usage recovery intents.
 
+use super::operation_claims_v5::credential_digest;
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
@@ -23,23 +24,36 @@ pub(super) struct GetScannerV5Handler;
 pub(super) struct GetExpiryStatusV5Handler;
 pub(super) struct GetUsageRecoveryIntentV5Handler;
 
-async fn authorize_read(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppContext>> {
+async fn authorize_read(req: &AdminRequest, action: AdminAction) -> S3Result<(Arc<AppContext>, [u8; 32])> {
     if req.method() != Method::GET {
         return Err(s3_error!(MethodNotAllowed));
     }
     if req.uri().query().is_some() || !req.body_is_known_empty() {
         return Err(s3_error!(InvalidArgument));
     }
-    authorize_admin_envelope_with_context_and_scope(
+    let cred = authorize_admin_envelope_with_context_and_scope(
         req.envelope(),
         vec![Action::AdminAction(action)],
         AdminResourceScope::bucket_object("", ""),
     )
     .await?;
-    app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))
+    let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    Ok((app, credential_digest(&cred)))
 }
 
-fn scanner_status(deployment: Uuid, enabled: bool, report: &ScannerMetricsReport) -> S3Result<Value> {
+pub(super) async fn current_scanner_status(app: &AppContext, require_fence: bool) -> S3Result<Value> {
+    let store = app.object_store();
+    // Preserve the read-only status view on storage faults. An unfenced
+    // observation cannot authorize a subsequent conditional reset.
+    let fence = rustfs_scanner::scanner::scanner_reset_revision(&store).await.ok();
+    if require_fence && fence.is_none() {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let metrics = app.scanner_metrics().report().await;
+    scanner_status(store.id, scanner_enabled_from_env(), &metrics, fence)
+}
+
+fn scanner_status(deployment: Uuid, enabled: bool, report: &ScannerMetricsReport, fence: Option<[u8; 32]>) -> S3Result<Value> {
     let state = if !enabled {
         "DISABLED"
     } else if report.collected_at.as_second() <= 0 {
@@ -49,9 +63,9 @@ fn scanner_status(deployment: Uuid, enabled: bool, report: &ScannerMetricsReport
     } else {
         "IDLE"
     };
-    // Collection time advances on every read. Only the observed cycle and state
-    // belong in the revision, including the start time of a restarted cycle.
-    let revision = serde_json::to_vec(&(
+    // Exclude collection time. Bind the observed cycle and the durable reset
+    // slots as legacy recovery can rewrite them without changing live metrics.
+    let mut revision = serde_json::to_vec(&(
         "rustfs.admin.v5.scanner",
         deployment,
         state,
@@ -60,6 +74,9 @@ fn scanner_status(deployment: Uuid, enabled: bool, report: &ScannerMetricsReport
         report.cycles_completed,
     ))
     .map_err(|_| s3_error!(InternalError))?;
+    if let Some(fence) = fence {
+        revision.extend_from_slice(&fence);
+    }
     let digest = faster_hex::hex_string(&Sha256::digest(revision));
     let mut status = json!({"name":"scanner","state":state,"etag":format!("\"{digest}\"")});
     if enabled && report.collected_at.as_second() > 0 {
@@ -112,9 +129,8 @@ fn recovery_intent(id: &str, record: &ScannerRecoveryIntentRecord) -> S3Result<V
 #[async_trait::async_trait]
 impl Operation for GetScannerV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let app = authorize_read(&req, AdminAction::ServerInfoAdminAction).await?;
-        let metrics = app.scanner_metrics().report().await;
-        let status = scanner_status(app.object_store().id, scanner_enabled_from_env(), &metrics)?;
+        let (app, _) = authorize_read(&req, AdminAction::ServerInfoAdminAction).await?;
+        let status = current_scanner_status(&app, false).await?;
         owned_json_response(StatusCode::OK, &status)
     }
 }
@@ -122,7 +138,7 @@ impl Operation for GetScannerV5Handler {
 #[async_trait::async_trait]
 impl Operation for GetExpiryStatusV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let app = authorize_read(&req, AdminAction::ServerInfoAdminAction).await?;
+        let (app, _) = authorize_read(&req, AdminAction::ServerInfoAdminAction).await?;
         let metrics = app.scanner_metrics().report().await;
         owned_json_response(StatusCode::OK, &expiry_status(&metrics))
     }
@@ -131,14 +147,19 @@ impl Operation for GetExpiryStatusV5Handler {
 #[async_trait::async_trait]
 impl Operation for GetUsageRecoveryIntentV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let app = authorize_read(&req, AdminAction::ConfigUpdateAdminAction).await?;
+        let (app, owner) = authorize_read(&req, AdminAction::ConfigUpdateAdminAction).await?;
         let id = params.get("intent").ok_or_else(|| s3_error!(InvalidArgument))?;
         validate_intent_id(id)?;
-        let record = rustfs_scanner::get_scanner_usage_recovery_intent(app.object_store(), id)
+        let intent = match rustfs_scanner::get_scanner_usage_recovery_intent(app.object_store(), id)
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?
-            .ok_or_else(|| s3_error!(NoSuchKey))?;
-        owned_json_response(StatusCode::OK, &recovery_intent(id, &record)?)
+        {
+            Some(record) => recovery_intent(id, &record)?,
+            None => super::scanner::reset_v5::usage_intent(&app.object_store(), owner, id)
+                .await?
+                .ok_or_else(|| s3_error!(NoSuchKey))?,
+        };
+        owned_json_response(StatusCode::OK, &intent)
     }
 }
 
@@ -153,8 +174,8 @@ mod tests {
     fn scanner_observations_distinguish_missing_idle_and_the_first_cycle() {
         let deployment = Uuid::from_u128(1);
         let mut report = ScannerMetricsReport::default();
-        let disabled = scanner_status(deployment, false, &report).unwrap();
-        let missing = scanner_status(deployment, true, &report).unwrap();
+        let disabled = scanner_status(deployment, false, &report, None).unwrap();
+        let missing = scanner_status(deployment, true, &report, None).unwrap();
         assert_eq!(disabled["state"], "DISABLED");
         assert_eq!(missing["state"], "UNAVAILABLE");
         assert_ne!(disabled["etag"], missing["etag"]);
@@ -163,23 +184,29 @@ mod tests {
             assert!(observation.get("cycleId").is_none());
         }
         report.collected_at = "2026-01-03T00:00:00Z".parse().unwrap();
-        let idle = scanner_status(deployment, true, &report).unwrap();
+        let idle = scanner_status(deployment, true, &report, None).unwrap();
+        let observed = scanner_status(deployment, true, &report, Some([1; 32])).unwrap();
+        assert_ne!(idle["etag"], observed["etag"]);
+        assert_ne!(
+            observed["etag"],
+            scanner_status(deployment, true, &report, Some([2; 32])).unwrap()["etag"]
+        );
         assert_eq!(idle["state"], "IDLE");
         assert!(idle.get("cycleId").is_none());
         report.current_cycle_active = true;
         report.current_started = "2026-01-02T00:00:00Z".parse().unwrap();
         report.active_paths.push("private/object".into());
-        let first = scanner_status(deployment, true, &report).unwrap();
+        let first = scanner_status(deployment, true, &report, None).unwrap();
         assert!(valid_etag(first["etag"].as_str().unwrap()));
         assert_ne!(idle["etag"], first["etag"]);
         super::super::assert_v5_golden("scanner_first_cycle.json", &first);
         report.collected_at = "2026-01-03T00:00:01Z".parse().unwrap();
-        assert_eq!(scanner_status(deployment, true, &report).unwrap()["etag"], first["etag"]);
-        assert_ne!(scanner_status(Uuid::new_v4(), true, &report).unwrap()["etag"], first["etag"]);
+        assert_eq!(scanner_status(deployment, true, &report, None).unwrap()["etag"], first["etag"]);
+        assert_ne!(scanner_status(Uuid::new_v4(), true, &report, None).unwrap()["etag"], first["etag"]);
         report.current_started = report.collected_at;
-        assert_ne!(scanner_status(deployment, true, &report).unwrap()["etag"], first["etag"]);
+        assert_ne!(scanner_status(deployment, true, &report, None).unwrap()["etag"], first["etag"]);
         report.current_cycle = u64::MAX;
-        let next = scanner_status(deployment, true, &report).unwrap();
+        let next = scanner_status(deployment, true, &report, None).unwrap();
         assert_eq!(next["cycleId"], u64::MAX.to_string());
         assert_ne!(next["etag"], first["etag"]);
     }

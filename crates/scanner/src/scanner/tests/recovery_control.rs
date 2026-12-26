@@ -1721,3 +1721,42 @@ async fn issue_9629_concurrent_reset_yield_leases_stay_active_until_all_release(
         "leader registering after all yield leases release must run normally"
     );
 }
+
+#[tokio::test]
+#[serial]
+async fn conditional_reset_preview_is_read_only_and_observes_legacy_commits() {
+    let (_dir, store) = setup_scanner_cycle_store().await;
+    let missing = scanner_reset_revision(&store).await.expect("empty scanner slots");
+    seed_cleanup(&store, "blocked").await;
+    let baseline = persisted_state(&store).await;
+    let observed = scanner_reset_revision(&store).await.expect("observed reset slots");
+    assert_ne!(observed, missing);
+    validate_scanner_usage_reset(store.clone())
+        .await
+        .expect("full rebuild preview");
+    assert_eq!(baseline, persisted_state(&store).await);
+    assert_eq!(observed, scanner_reset_revision(&store).await.unwrap());
+
+    reset_scanner_cycle_recovery(CancellationToken::new(), store.clone())
+        .await
+        .expect("legacy cycle reset");
+    let permit = ScannerResetGuard::acquire(store.clone()).await.expect("reset guard");
+    let current = scanner_reset_revision(&store).await.unwrap();
+    assert_ne!(current, observed, "a stale admin observation cannot cross the legacy reset");
+    assert!(!permit.is_lock_lost());
+    let result = permit.reset_usage().await.expect("full rebuild");
+    assert_eq!(result.usage_state, "bootstrap-pending");
+    assert_ne!(current, scanner_reset_revision(&store).await.unwrap());
+}
+
+#[tokio::test]
+#[serial]
+async fn conditional_cycle_reset_uses_the_original_fences_and_preserves_usage() {
+    let (_dir, store) = setup_scanner_cycle_store().await;
+    seed_cleanup(&store, "blocked").await;
+    let permit = ScannerResetGuard::acquire(store.clone()).await.expect("reset guard");
+    permit.reset_cycle().await.expect("cycle reset");
+    // Re-fence the original usage baseline at epoch 8 while retaining cycle
+    // 41. A full usage rebuild would replace it with a bootstrap marker.
+    assert_reset_fences(&store).await;
+}
