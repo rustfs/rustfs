@@ -278,6 +278,9 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = transfers::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
+        if let Some(operation) = crate::admin::handlers::site_replication::repair_operation(&req, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = migrations::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }

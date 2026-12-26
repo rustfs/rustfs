@@ -3044,7 +3044,7 @@ impl DurabilityMode {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Strict => "strict",
             Self::FileSync => "file-sync",
@@ -3336,6 +3336,12 @@ fn is_system_critical_volume(volume: &str) -> bool {
 /// The legacy full-off switch keeps its historical semantics: it is never
 /// pinned and per-bucket overrides do not apply under it.
 pub(crate) fn effective_durability(volume: &str) -> DurabilityMode {
+    resolve_volume_durability(volume, || bucket_durability::lookup(volume))
+}
+
+/// A metadata snapshot supplies its own override without consulting another
+/// bucket incarnation in the process-wide fast path.
+pub(crate) fn resolve_volume_durability(volume: &str, configured: impl FnOnce() -> Option<DurabilityMode>) -> DurabilityMode {
     let global = durability_mode();
     if global == DurabilityMode::LegacyOff {
         return global;
@@ -3343,7 +3349,7 @@ pub(crate) fn effective_durability(volume: &str) -> DurabilityMode {
     if is_system_critical_volume(volume) {
         return DurabilityMode::Strict;
     }
-    bucket_durability::lookup(volume).unwrap_or(global)
+    configured().unwrap_or(global)
 }
 
 /// Read the cached process and effective volume modes without overriding either.

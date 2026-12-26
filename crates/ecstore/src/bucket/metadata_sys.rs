@@ -3049,6 +3049,49 @@ impl BucketSettingsSnapshot {
         .await
     }
 
+    /// Resolve a durability override against the same process policy used at disk commit.
+    pub fn effective_durability(&self, configured: Option<&str>) -> &'static str {
+        crate::disk::local::resolve_volume_durability(&self.bucket, || {
+            configured.and_then(crate::disk::local::DurabilityMode::parse)
+        })
+        .as_str()
+    }
+
+    /// Conditionally replace a durability or ETag override. The two revisions
+    /// are independent, including when the previous selection was inherited.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` if the bucket, authorization inputs, selected
+    /// revision or request claim changed. Propagates validation and storage errors.
+    pub async fn replace_write_mode(
+        &self,
+        config_file: &str,
+        data: Vec<u8>,
+        attempt: Option<&crate::object_api::WriteCommitGuard>,
+    ) -> Result<OffsetDateTime> {
+        self.replace_config(config_file, |current, expected| {
+            let unchanged = match config_file {
+                super::metadata::BUCKET_DURABILITY_CONFIG => {
+                    current.durability_config_updated_at == expected.durability_config_updated_at
+                        && current.durability_config_json == expected.durability_config_json
+                }
+                super::metadata::BUCKET_ETAG_CONFIG => {
+                    current.etag_config_updated_at == expected.etag_config_updated_at
+                        && current.etag_config_json == expected.etag_config_json
+                }
+                _ => false,
+            };
+            if !unchanged
+                || current.tagging_config_xml != expected.tagging_config_xml
+                || attempt.is_some_and(|guard| guard.is_lock_lost())
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
     /// Reports whether the authoritative bucket configuration blocks a public policy.
     /// # Errors
     /// Returns an error for missing bucket metadata or an unreadable configuration.
@@ -7061,6 +7104,51 @@ mod tests {
         let current = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
         assert_eq!(current.metadata().unwrap().object_lock_config_xml.as_slice(), original.as_slice());
         assert!(matches!(current.replace_object_lock_retention(&config).await, Err(Error::ConfigNotFound)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn write_mode_snapshots_fence_one_section_against_legacy_edits_and_concurrent_writers() {
+        use crate::bucket::metadata::{BUCKET_DURABILITY_CONFIG, BUCKET_ETAG_CONFIG};
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-write-modes";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let initial = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let legacy = br#"{"mode":"strict","file_sync":true}"#;
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_DURABILITY_CONFIG, legacy.to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(
+            initial.replace_write_mode(BUCKET_DURABILITY_CONFIG, Vec::new(), None).await,
+            Err(Error::PreconditionFailed)
+        ));
+        // A durability edit must not invalidate an unrelated ETag revision.
+        let xxh3 = br#"{"algorithm":"xxh3"}"#;
+        initial
+            .replace_write_mode(BUCKET_ETAG_CONFIG, xxh3.to_vec(), None)
+            .await
+            .unwrap();
+        let current = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let metadata = current.metadata().unwrap();
+        assert_eq!(metadata.durability_config_json.as_slice(), legacy);
+        assert_eq!(metadata.etag_config_json.as_slice(), xxh3);
+        let (first, second) = tokio::join!(
+            current.replace_write_mode(BUCKET_ETAG_CONFIG, Vec::new(), None),
+            current.replace_write_mode(BUCKET_ETAG_CONFIG, Vec::new(), None),
+        );
+        assert!(matches!(
+            (first, second),
+            (Ok(_), Err(Error::PreconditionFailed)) | (Err(Error::PreconditionFailed), Ok(_))
+        ));
+        assert!(matches!(
+            current.replace_write_mode(BUCKET_VERSIONING_CONFIG, Vec::new(), None).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let latest = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert!(latest.metadata().unwrap().etag_config_json.is_empty());
+        assert_eq!(latest.metadata().unwrap().durability_config_json.as_slice(), legacy);
     }
 
     #[tokio::test]

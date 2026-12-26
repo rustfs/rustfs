@@ -107,10 +107,14 @@ pub(crate) use crate::site_replication::*;
 
 mod admin_endpoint;
 mod health_v5;
+mod reads_v5;
 mod removal;
 #[cfg(test)]
 mod removal_tests;
 pub(super) use health_v5::{GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler};
+pub(super) use reads_v5::{
+    GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler, GetSiteReplicationMetadataV5Handler, repair_operation,
+};
 use removal::{SiteRemovalV2CapabilitiesHandler, SiteRemovalV2Handler, SiteRemovalV2PeerHandler, resume_site_removal_v2};
 
 // Serializes peer-join admission (staleness check -> IAM upsert -> state

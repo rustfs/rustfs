@@ -159,7 +159,7 @@ fn revision(value: &impl Serialize) -> S3Result<String> {
     Ok(format!("\"{}\"", faster_hex::hex_string(&Sha256::digest(bytes))))
 }
 
-fn topology(state: &SiteReplicationState, endpoints: &BTreeMap<Uuid, SiteAdminEndpoint>) -> S3Result<Value> {
+pub(super) fn topology(state: &SiteReplicationState, endpoints: &BTreeMap<Uuid, SiteAdminEndpoint>) -> S3Result<Value> {
     let mut sites = Vec::with_capacity(state.peers.len());
     for (id, peer) in &state.peers {
         if !valid_id(id) || peer.deployment_id != *id {

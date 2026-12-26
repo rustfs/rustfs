@@ -1641,6 +1641,8 @@ impl BucketMetadata {
     pub fn update_config(&mut self, config_file: &str, data: Vec<u8>) -> Result<OffsetDateTime> {
         let mut updated = OffsetDateTime::now_utc();
         let previous_revision = match config_file {
+            BUCKET_DURABILITY_CONFIG => self.durability_config_updated_at,
+            BUCKET_ETAG_CONFIG => self.etag_config_updated_at,
             BUCKET_CORS_CONFIG => self.cors_config_updated_at,
             BUCKET_QUOTA_CONFIG_FILE => self.quota_config_updated_at,
             BUCKET_TAGGING_CONFIG => self.tagging_config_updated_at,
@@ -3460,6 +3462,19 @@ mod test {
         assert_eq!(skipped, ["OnDemandMigrationConfigJSON", "OnDemandMigrationConfigUpdatedAt"]);
         assert_eq!(durability_json, br#"{"mode":"relaxed"}"#);
         assert_eq!(rd.position() as usize, buf.len(), "old-style walk must consume the blob exactly");
+    }
+
+    #[test]
+    fn bucket_write_mode_resets_advance_even_when_the_clock_moves_backwards() {
+        let mut bm = BucketMetadata::new("write-mode-clock");
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        bm.durability_config_updated_at = future;
+        bm.etag_config_updated_at = future;
+        for key in [BUCKET_DURABILITY_CONFIG, BUCKET_ETAG_CONFIG] {
+            let reset = bm.update_config(key, Vec::new()).unwrap();
+            assert!(reset > future);
+            assert!(bm.update_config(key, Vec::new()).unwrap() > reset);
+        }
     }
 
     /// HP-5b (rustfs/backlog#938): the durability override is a RustFS

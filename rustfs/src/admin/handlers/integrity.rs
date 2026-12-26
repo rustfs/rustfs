@@ -66,7 +66,7 @@ enum Control {
     Cancel,
 }
 
-fn map_error(error: service::IntegrityError) -> S3Error {
+pub(super) fn map_error(error: service::IntegrityError) -> S3Error {
     match error {
         service::IntegrityError::Invalid(message) => admin_s3_error(S3ErrorCode::InvalidArgument, message),
         service::IntegrityError::Conflict => admin_s3_error(S3ErrorCode::PreconditionFailed, "integrity job or target changed"),

@@ -12,6 +12,10 @@ use super::{
     background_heal_v5::GetBackgroundHealV5Handler,
     bucket_delete_v5::DeleteBucketV5Handler,
     bucket_lifecycle_v5::{GetBucketLifecycleV5Handler, RemoveBucketLifecycleRuleV5Handler, SaveBucketLifecycleRuleV5Handler},
+    bucket_modes_v5::{
+        GetBucketDurabilityV5Handler, GetBucketEtagConfigV5Handler, ResetBucketDurabilityV5Handler,
+        ResetBucketEtagConfigV5Handler, UpdateBucketDurabilityV5Handler, UpdateBucketEtagConfigV5Handler,
+    },
     bucket_notifications_v5::{
         GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
     },
@@ -23,6 +27,7 @@ use super::{
     },
     bucket_settings_v5::{ClearBucketSettingV5Handler, GetBucketSettingsV5Handler, UpdateBucketSettingsV5Handler},
     bucket_summaries_v5::ListBucketSummariesV5Handler,
+    bucket_usage_v5::GetBucketUsageV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
     diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
     groups_v5::{
@@ -31,8 +36,10 @@ use super::{
     },
     heal_summary_v5::GetHealSummaryV5Handler,
     health_report_v5::GetHealthReportV5Handler,
+    hourly_v5::{GetHourlyLifecycleV5Handler, UpdateHourlyLifecycleV5Handler},
     identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
     inspection_v5::InspectObjectV5Handler,
+    integrity_v5::{GetBucketIntegrityInventoryV5Handler, GetIntegrityJobV5Handler, GetIntegrityReadinessV5Handler},
     kms_v5::{GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsStatusV5Handler, GetKmsV5Handler},
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -56,7 +63,10 @@ use super::{
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
-    site_replication::{GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler},
+    site_replication::{
+        GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler, GetSiteReplicationMetadataV5Handler,
+        GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler,
+    },
     site_resync_v5::GetSiteResyncV5Handler,
     storage_units::GetStorageUnitsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
@@ -140,6 +150,81 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/buckets/{bucket}/backfill:start",
         AdminOperation(&StartBucketBackfillV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/durability",
+        AdminOperation(&GetBucketDurabilityV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/buckets/{bucket}/durability",
+        AdminOperation(&UpdateBucketDurabilityV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/durability:reset",
+        AdminOperation(&ResetBucketDurabilityV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/etagConfig",
+        AdminOperation(&GetBucketEtagConfigV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/buckets/{bucket}/etagConfig",
+        AdminOperation(&UpdateBucketEtagConfigV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/etagConfig:reset",
+        AdminOperation(&ResetBucketEtagConfigV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/hourlyLifecycle",
+        AdminOperation(&GetHourlyLifecycleV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/buckets/{bucket}/hourlyLifecycle",
+        AdminOperation(&UpdateHourlyLifecycleV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/usage",
+        AdminOperation(&GetBucketUsageV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/integrityReadiness",
+        AdminOperation(&GetIntegrityReadinessV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/integrityInventory",
+        AdminOperation(&GetBucketIntegrityInventoryV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}",
+        AdminOperation(&GetIntegrityJobV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/siteReplication/metadata",
+        AdminOperation(&GetSiteReplicationMetadataV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/siteReplication/repairStatus",
+        AdminOperation(&GetSiteRepairStatusV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/siteReplication/removalCapabilities",
+        AdminOperation(&GetSiteRemovalCapabilitiesV5Handler),
     )?;
     router.insert(
         Method::POST,
@@ -896,6 +981,21 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "UpdateBucketMigration",
         "ResetBucketMigration",
         "StartBucketBackfill",
+        "GetBucketDurability",
+        "UpdateBucketDurability",
+        "ResetBucketDurability",
+        "GetBucketEtagConfig",
+        "UpdateBucketEtagConfig",
+        "ResetBucketEtagConfig",
+        "GetHourlyLifecycle",
+        "UpdateHourlyLifecycle",
+        "GetBucketUsage",
+        "GetIntegrityReadiness",
+        "GetBucketIntegrityInventory",
+        "GetIntegrityJob",
+        "GetSiteReplicationMetadata",
+        "GetSiteRepairStatus",
+        "GetSiteRemovalCapabilities",
         "CheckVectorKeys",
         "QueryVectorsByKey",
     ];
@@ -951,6 +1051,7 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "GetOperation"
                     | "GetSiteReplication"
                     | "GetSiteReplicationStatus"
+                    | "GetSiteRemovalCapabilities"
                     | "GetSiteResync"
                     | "ListOperations"
                     | "ListOperationResults"

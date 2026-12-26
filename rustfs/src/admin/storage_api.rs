@@ -20,7 +20,8 @@ use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod integrity {
     pub(crate) use crate::storage::storage_api::ecstore_integrity::{
-        IntegrityError, JobRequest, control_job, create_job, get_job, inventory, readiness, resume_job,
+        IntegrityError, ItemState, Job, JobMode, JobRequest, JobState, Protection, Readiness, control_job, create_job, get_job,
+        inventory, readiness, resume_job,
     };
 }
 use time::OffsetDateTime;
@@ -327,9 +328,9 @@ pub(crate) mod metadata_sys {
     #[cfg(test)]
     pub(crate) use super::ecstore_bucket::metadata_sys::ConfigWriteLockProbe;
     pub(crate) use super::ecstore_bucket::metadata_sys::{
-        BucketEngineSnapshot, HourlyLifecycleConfiguration, HourlyLifecycleRule, HourlyLifecycleUpdate,
-        MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, read_scoped_engine_snapshot, read_scoped_listing_snapshot,
-        replace_hourly_lifecycle_config,
+        BucketEngineSnapshot, HourlyLifecycleConfiguration, HourlyLifecycleFilter, HourlyLifecycleRule, HourlyLifecycleStatus,
+        HourlyLifecycleTag, HourlyLifecycleUpdate, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, read_scoped_engine_snapshot,
+        read_scoped_listing_snapshot, replace_hourly_lifecycle_config,
     };
     use std::sync::Arc;
 
