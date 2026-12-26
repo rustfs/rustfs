@@ -133,3 +133,28 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn stale_path_token_needs_exact_confirmation_before_reporting_a_missing_job() {
+    use rustfs_s3_types::S3ErrorCode;
+    let mut response = HealChannelResponse {
+        request_id: Uuid::new_v4().to_string(),
+        success: false,
+        data: None,
+        error: Some(INVALID_HEAL_CLIENT_TOKEN.into()),
+    };
+    assert!(token_mismatch(&response));
+    for message in [INVALID_HEAL_CLIENT_TOKEN, "peer unavailable", "notFound", "AccessDenied"] {
+        response.error = Some(message.into());
+        assert_eq!(token_mismatch(&response), message == INVALID_HEAL_CLIENT_TOKEN);
+        assert_eq!(
+            status_payload(&response).expect_err("not confirmed").code(),
+            &S3ErrorCode::ServiceUnavailable
+        );
+    }
+    response.error = None;
+    response.success = true;
+    response.data = Some(br#"{"summary":"notFound"}"#.to_vec());
+    assert!(!token_mismatch(&response));
+    assert_eq!(status_payload(&response).expect_err("confirmed expired").code(), &S3ErrorCode::NoSuchKey);
+}
