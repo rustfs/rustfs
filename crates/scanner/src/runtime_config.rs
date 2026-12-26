@@ -1008,10 +1008,23 @@ fn env_managed_config_keys() -> Vec<String> {
 }
 
 fn apply_resolved_runtime_config(config: Option<ScannerRuntimeConfig>) -> bool {
+    apply_resolved_runtime_config_impl(config, false)
+}
+
+fn apply_resolved_runtime_config_if_unapplied(config: Option<ScannerRuntimeConfig>) -> bool {
+    apply_resolved_runtime_config_impl(config, true)
+}
+
+fn apply_resolved_runtime_config_impl(config: Option<ScannerRuntimeConfig>, only_if_unapplied: bool) -> bool {
     record_scanner_env_managed_config();
     let Ok(mut state) = SCANNER_RUNTIME_CONFIG.write() else {
         return false;
     };
+    // An admin update may have landed while this caller resolved the startup
+    // snapshot; never replace a configuration already applied by someone else.
+    if only_if_unapplied && state.applied {
+        return false;
+    }
     // Failed resolution can initialize the retained startup snapshot, but
     // must not replace a newer configuration accepted by another caller.
     let config = config.unwrap_or_else(|| state.config.clone());
@@ -1126,10 +1139,10 @@ pub fn refresh_scanner_runtime_config_if_unapplied() {
     };
     match lookup_scanner_runtime_config(Some(&server_config)) {
         Ok(resolved) => {
-            apply_resolved_runtime_config(Some(resolved));
+            apply_resolved_runtime_config_if_unapplied(Some(resolved));
         }
         Err(err) => {
-            apply_resolved_runtime_config(None);
+            apply_resolved_runtime_config_if_unapplied(None);
             warn!(
                 target: "rustfs::scanner",
                 event = EVENT_SCANNER_RUNTIME_CONFIG,
@@ -1481,6 +1494,27 @@ mod tests {
             assert!(report.leader_lease_without_progress);
         })
         .await;
+        super::refresh_scanner_runtime_config_for_tests();
+    }
+
+    #[test]
+    #[serial]
+    fn refresh_does_not_overwrite_a_config_applied_while_it_resolved() {
+        let applied = super::ScannerRuntimeConfig {
+            cycle_interval: Duration::from_secs(90),
+            ..Default::default()
+        };
+        let refresh = super::ScannerRuntimeConfig {
+            cycle_interval: Duration::from_secs(30),
+            ..Default::default()
+        };
+        {
+            let mut state = super::SCANNER_RUNTIME_CONFIG.write().expect("runtime config state");
+            state.config = applied;
+            state.applied = true;
+        }
+        assert!(!super::apply_resolved_runtime_config_if_unapplied(Some(refresh)));
+        assert_eq!(super::current_scanner_runtime_config().cycle_interval, Duration::from_secs(90));
         super::refresh_scanner_runtime_config_for_tests();
     }
 
