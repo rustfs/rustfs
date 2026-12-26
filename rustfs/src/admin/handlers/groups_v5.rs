@@ -25,6 +25,10 @@ pub(super) struct ListGroupsV5Handler;
 pub(super) struct CreateGroupV5Handler;
 pub(super) struct GetGroupV5Handler;
 
+// The policy mapping stores "{id}.json" in a single 255-byte path component.
+const MAX_IAM_PATH_SEGMENT_BYTES: usize = 255;
+const MAX_NEW_GROUP_ID_BYTES: usize = MAX_IAM_PATH_SEGMENT_BYTES - ".json".len();
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateGroupQuery {
@@ -40,7 +44,7 @@ struct CreateGroupRequest {
 
 fn create_group_id(query: Option<&str>) -> S3Result<String> {
     let CreateGroupQuery { group_id } = parse_query(query)?;
-    if !valid_id(&group_id) || group_id.len() > 256 || group_id.chars().any(char::is_whitespace) {
+    if !valid_id(&group_id) || group_id.len() > MAX_NEW_GROUP_ID_BYTES || group_id.chars().any(char::is_whitespace) {
         return Err(s3_error!(InvalidArgument));
     }
     Ok(group_id)
@@ -53,7 +57,7 @@ fn group_members(request: CreateGroupRequest, root: &str) -> S3Result<Vec<String
         .map(|resource| {
             let id = resource
                 .strip_prefix("users/")
-                .filter(|id| valid_id(id))
+                .filter(|id| valid_id(id) && id.len() <= MAX_IAM_PATH_SEGMENT_BYTES)
                 .ok_or_else(|| s3_error!(InvalidArgument))?;
             if crate::auth::constant_time_eq(root, id) {
                 return Err(s3_error!(InvalidArgument));
@@ -208,8 +212,12 @@ mod tests {
         ] {
             assert!(create_group_id(Some(query)).is_err(), "{query}");
         }
-        assert!(create_group_id(Some(&format!("groupId={}", "a".repeat(256)))).is_ok());
-        assert!(create_group_id(Some(&format!("groupId={}", "a".repeat(257)))).is_err());
+        for id in ["a".repeat(250), format!("{}a", "组".repeat(83))] {
+            assert_eq!(create_group_id(Some(&format!("groupId={id}"))).unwrap(), id);
+        }
+        for id in ["a".repeat(251), "a".repeat(256), format!("{}aa", "组".repeat(83))] {
+            assert!(create_group_id(Some(&format!("groupId={id}"))).is_err());
+        }
         for invalid in [
             r#"{"members":null}"#,
             r#"{"members":[],"members":[]}"#,
@@ -223,19 +231,25 @@ mod tests {
             };
             assert!(group_members(input, "root").is_err());
         }
+        for length in [255, 256] {
+            let input = CreateGroupRequest {
+                members: vec![format!("users/{}", "a".repeat(length))],
+            };
+            assert_eq!(group_members(input, "root").is_ok(), length == 255);
+        }
     }
 
     proptest! {
         #[test]
         fn create_group_selectors_do_not_change_resource_identity(raw in ".{0,300}", user in ".{0,256}") {
             if let Ok(id) = create_group_id(Some(&raw)) {
-                prop_assert!(valid_id(&id) && id.len() <= 256 && !id.chars().any(char::is_whitespace));
+                prop_assert!(valid_id(&id) && id.len() <= 250 && !id.chars().any(char::is_whitespace));
                 let pairs = serde_urlencoded::from_str::<Vec<(String, String)>>(&raw).unwrap();
                 prop_assert_eq!(pairs, vec![("groupId".to_owned(), id)]);
             }
             let input = CreateGroupRequest { members: vec![name("users", &user)] };
             let result = group_members(input, "root");
-            if valid_id(&user) && user != "root" {
+            if valid_id(&user) && user.len() <= 255 && user != "root" {
                 prop_assert_eq!(result.unwrap(), vec![user]);
             } else {
                 prop_assert!(result.is_err());

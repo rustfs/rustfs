@@ -120,6 +120,7 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_replication_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_replication_save_rule::NAME
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
+            | ops::post_v5_groups::NAME
             | ops::post_v5_iam_exports::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
             | ops::post_v5_uploads::NAME
@@ -355,6 +356,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_access_keys_search::NAME => {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
+        ops::post_v5_groups::NAME => Some((ops::post_v5_groups::AUTH, Some(AdminAction::AddUserToGroupAdminAction))),
         ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
         ops::post_v5_uploads::NAME => Some((ops::post_v5_uploads::AUTH, Some(AdminAction::ImportIAMAction))),
@@ -662,6 +664,11 @@ mod tests {
                 AdminAction::GetUserAdminAction,
             ),
             (ops::get_v5_groups::NAME, ops::get_v5_groups::AUTH, AdminAction::ListGroupsAdminAction),
+            (
+                ops::post_v5_groups::NAME,
+                ops::post_v5_groups::AUTH,
+                AdminAction::AddUserToGroupAdminAction,
+            ),
             (
                 ops::get_v5_groups_by_group::NAME,
                 ops::get_v5_groups_by_group::AUTH,

@@ -79,6 +79,65 @@ fn admin_v5_create_group_never_upserts_and_checks_write_permission_before_existe
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_create_group_requires_a_confirmed_standalone_site() {
+    use crate::storage_api::site_replication::save_config;
+    use rustfs_madmin::PeerInfo;
+    use rustfs_site_replication::{SITE_REPLICATION_STATE_PATH, SiteReplicationState};
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-group-topology", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let config = config::Config::new("127.0.0.1:9001", Vec::new());
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let mut state = SiteReplicationState::default();
+        for id in ["west", "east"] {
+            state.peers.insert(
+                id.to_owned(),
+                PeerInfo {
+                    endpoint: format!("https://{id}.example.test"),
+                    deployment_id: id.to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        let inactive = serde_json::to_vec(&SiteReplicationState::default()).unwrap();
+        for (bytes, offered) in [
+            (serde_json::to_vec(&state).unwrap(), false),
+            (b"{".to_vec(), false),
+            (Vec::new(), false),
+            (inactive, true),
+        ] {
+            save_config(env.ecstore.clone(), SITE_REPLICATION_STATE_PATH, bytes)
+                .await
+                .unwrap();
+            let discovery = signed(
+                "/rustfs/admin/v5/apiCapabilities",
+                "",
+                "localhost:9001",
+                ROOT,
+                ROOT_SECRET,
+                Signed::Header,
+            );
+            let caps = v5_json(answer(edge.clone(), discovery).await, StatusCode::OK);
+            let methods = caps["methods"].as_array().unwrap();
+            assert!(methods.iter().any(|method| method == "ListGroups"));
+            assert_eq!(methods.iter().any(|method| method == "CreateGroup"), offered);
+            let result = answer(edge.clone(), create_group(ROOT, "groupId=local", b"{}")).await;
+            v5_json(
+                result,
+                if offered {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+            );
+            assert_eq!(iam.get_group_description("local").await.is_ok(), offered);
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_groups_separate_directory_and_membership_permissions() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-group-access", || async {
         let (_env, slot, _legacy) = admin_fixture().await;

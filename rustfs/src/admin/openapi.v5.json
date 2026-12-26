@@ -352,8 +352,8 @@
             "name": "groupId",
             "in": "query",
             "required": true,
-            "description": "New group ID, at most 256 UTF-8 bytes. Supply the ID without a groups/ prefix.",
-            "schema": {"type": "string", "minLength": 1, "maxLength": 256}
+            "description": "New group ID, at most 250 UTF-8 bytes. Supply the ID without a groups/ prefix.",
+            "schema": {"type": "string", "minLength": 1, "maxLength": 250}
           }
         ],
         "requestBody": {
@@ -2334,7 +2334,7 @@
           "members": {
             "type": "array",
             "items": {"type": "string", "pattern": "^users/[^/]+$"},
-            "description": "Direct references to existing regular users. Duplicate names are applied once."
+            "description": "Direct references to existing regular users. User IDs are at most 255 UTF-8 bytes. Duplicate names are applied once."
           }
         }
       },

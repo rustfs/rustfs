@@ -35,8 +35,8 @@ use crate::storage_api::site_replication::{
     BucketTarget, BucketTargetSys, BucketTargetType, BucketTargets, Credentials, ECStore, EndpointServerPools, LatencyStat,
     NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, StorageError, VersioningApi as _, WriteCommitGuard,
     delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata, metadata_sys,
-    read_config as read_admin_config, read_config_no_lock, save_config_no_lock, with_config_object_read_lock,
-    with_config_object_write_lock,
+    read_config as read_admin_config, read_config_no_lock, read_config_preserve_empty_with_metadata_opts, save_config_no_lock,
+    with_config_object_read_lock, with_config_object_write_lock,
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -1157,11 +1157,14 @@ pub(crate) fn site_replication_enabled() -> BoxFuture<'static, S3Result<bool>> {
 
 /// Read the serving instance's topology, including any removal in progress.
 pub(crate) async fn site_replication_inactive_on(store: Arc<ECStore>) -> S3Result<bool> {
-    let bytes = match read_admin_config(store, state_lock::SITE_REPLICATION_STATE_PATH).await {
-        Ok(bytes) => bytes,
-        Err(StorageError::ConfigNotFound) => return Ok(true),
-        Err(_) => return Err(s3_error!(ServiceUnavailable)),
-    };
+    let bytes =
+        match read_config_preserve_empty_with_metadata_opts(store, state_lock::SITE_REPLICATION_STATE_PATH, &Default::default())
+            .await
+        {
+            Ok((bytes, _)) => bytes,
+            Err(StorageError::ConfigNotFound) => return Ok(true),
+            Err(_) => return Err(s3_error!(ServiceUnavailable)),
+        };
     let state = rustfs_site_replication::parse_site_replication_state(&bytes).map_err(|_| s3_error!(ServiceUnavailable))?;
     Ok(!state.enabled() && !state.removal_pending() && state.pending_endpoint_refresh.is_none())
 }

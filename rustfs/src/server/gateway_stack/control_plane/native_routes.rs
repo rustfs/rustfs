@@ -162,6 +162,7 @@ native_routes!(
     post_v5_buckets_by_bucket_replication_remove_rule::PostV5BucketsByBucketReplicationRemoveRule,
     post_v5_buckets_by_bucket_replication_save_rule::PostV5BucketsByBucketReplicationSaveRule,
     post_v5_buckets_by_bucket_settings_clear::PostV5BucketsByBucketSettingsClear,
+    post_v5_groups::PostV5Groups,
     post_v5_iam_exports::PostV5IamExports,
     post_v5_operations_by_operation_cancel::PostV5OperationsByOperationCancel,
     post_v5_uploads::PostV5Uploads,
