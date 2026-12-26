@@ -881,7 +881,10 @@ async fn bucket_key_enabled_header_condition_uses_canonical_boolean_spelling() {
     let credentials = credentials(Who::User);
     let root = root_access_key();
     let deny = Policy::parse_config(
-        br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-bucket-key-enabled":"true"}}}]}"#,
+        br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"]},
+            {"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-bucket-key-enabled":"true"}}}
+        ]}"#,
     )
     .expect("Deny policy parses");
     for (raw, canonical) in [("TRUE", "true"), ("True", "true"), ("false", "false"), ("FALSE", "false")] {
