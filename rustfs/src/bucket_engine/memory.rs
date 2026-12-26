@@ -24,8 +24,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use rustfs_bucket_engine::{
-    BucketContext, BucketEngine, BucketEngineBinding, BucketFeature, ByteRange, CustomOperationSpec, CustomRequest,
-    CustomResponse, EngineCapabilities, EngineDescriptor, EngineError, EngineName, EngineObject, EngineObjectInfo,
+    BucketContext, BucketEngine, BucketEngineBinding, BucketFeature, ByteRange, CustomOperationKeyFormat, CustomOperationSpec,
+    CustomRequest, CustomResponse, EngineCapabilities, EngineDescriptor, EngineError, EngineName, EngineObject, EngineObjectInfo,
     EngineObjectOperation, EngineResult, ListName, ListPage, ListPageBuilder, ListQuery, ObjectWriteMeta, OperationAction,
     OperationName, RdmaTransfer,
 };
@@ -89,6 +89,7 @@ impl MemoryEngine {
                         name: OperationName::new(PREFIX_QUERY_OPERATION).expect("static operation name is valid"),
                         action: OperationAction::GetObject,
                         max_request_bytes: PREFIX_QUERY_MAX_REQUEST_BYTES,
+                        key_format: CustomOperationKeyFormat::JsonKeys,
                     }],
                     consistent_listing: true,
                     refused_features: BucketFeature::ALL

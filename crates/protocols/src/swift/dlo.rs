@@ -288,13 +288,16 @@ async fn create_dlo_stream(
 
     let account = account.to_string();
     let container = container.to_string();
+    let kms_facts = super::sse::current_request_facts();
 
-    // Create stream that fetches and streams segments on-demand
+    // Create stream that fetches and streams segments on-demand while retaining
+    // the originating request's KMS policy facts after the outer handler returns.
     let stream = stream::iter(segments_to_fetch)
         .then(move |(_seg_idx, byte_start, byte_end, segment)| {
             let account = account.clone();
             let container = container.clone();
             let creds = creds.clone();
+            let kms_facts = std::sync::Arc::clone(&kms_facts);
 
             async move {
                 let seg_size = segment_size_u64(&segment);
@@ -308,9 +311,12 @@ async fn create_dlo_stream(
                     None
                 };
 
-                let reader = object::get_object(&account, &container, &segment.name, &creds, range_spec)
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let reader = super::sse::scope_request_facts(
+                    kms_facts,
+                    object::get_object(&account, &container, &segment.name, &creds, range_spec),
+                )
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
 
                 // Convert AsyncRead to Stream using ReaderStream
                 Ok::<_, std::io::Error>(tokio_util::io::ReaderStream::new(reader.stream))

@@ -493,8 +493,22 @@ fn test_owner_can_bypass_policy_deny_only_for_policy_apis() {
     assert!(owner_can_bypass_policy_deny(true, &Action::S3Action(S3Action::DeleteBucketPolicyAction)));
 
     // Owner + other actions -> no bypass (still subject to bucket policy Deny)
-    assert!(!owner_can_bypass_policy_deny(true, &Action::S3Action(S3Action::ListBucketAction)));
-    assert!(!owner_can_bypass_policy_deny(true, &Action::S3Action(S3Action::GetObjectAction)));
+    for non_policy_action in [
+        S3Action::ListBucketAction,
+        S3Action::GetObjectAction,
+        S3Action::GetBucketAccelerateConfigurationAction,
+        S3Action::PutBucketAccelerateConfigurationAction,
+        S3Action::GetBucketRequestPaymentAction,
+        S3Action::PutBucketRequestPaymentAction,
+        S3Action::GetBucketWebsiteAction,
+        S3Action::PutBucketWebsiteAction,
+        S3Action::DeleteBucketWebsiteAction,
+    ] {
+        assert!(
+            !owner_can_bypass_policy_deny(true, &Action::S3Action(non_policy_action)),
+            "{non_policy_action:?} must not bypass bucket-policy Deny"
+        );
+    }
 
     // Non-owner -> no bypass for any action
     assert!(!owner_can_bypass_policy_deny(false, &Action::S3Action(S3Action::GetBucketPolicyAction)));

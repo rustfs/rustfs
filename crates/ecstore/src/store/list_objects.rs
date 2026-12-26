@@ -411,6 +411,19 @@ fn list_versions_scan_limit(max_keys: i32, has_version_marker: bool) -> i32 {
     max_keys_plus_one(max_keys, true) + i32::from(has_version_marker)
 }
 
+/// Cap public, delimiter-free `ListObjectVersions` projection to `max_keys + 1`
+/// visible versions (page plus one lookahead entry for `IsTruncated`).
+/// Delimiter and lifecycle callers keep unbounded projection.
+fn list_versions_projection_limit(max_keys: i32, delimiter: Option<&str>, include_version_purge: bool) -> Option<usize> {
+    if include_version_purge || delimiter.is_some() {
+        return None;
+    }
+    if max_keys <= 0 {
+        return Some(0);
+    }
+    usize::try_from(max_keys).ok().map(|limit| limit.saturating_add(1))
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum GatherResultsState {
     LimitReached,
@@ -1826,7 +1839,16 @@ impl ECStore {
             )
             .await
         } else {
-            ObjectInfo::from_meta_cache_entries_sorted_versions(&entries, bucket, prefix, delimiter.clone(), version_marker).await
+            let max_objects = list_versions_projection_limit(max_keys, delimiter.as_deref(), include_version_purge);
+            ObjectInfo::from_meta_cache_entries_sorted_versions_bounded(
+                &entries,
+                bucket,
+                prefix,
+                delimiter.clone(),
+                version_marker,
+                max_objects,
+            )
+            .await
         };
 
         let (objects, prefixes, is_truncated, next_marker, next_version_idmarker) = list_objects_paginate_versions(
@@ -6261,6 +6283,416 @@ mod test {
         assert_eq!(resumed.objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), vec!["obj-c"]);
         assert!(!resumed.is_truncated);
         assert!(resumed.next_continuation_token.is_none());
+    }
+
+    #[test]
+    fn list_versions_projection_limit_bounds_only_public_delimiter_free_listings() {
+        assert_eq!(super::list_versions_projection_limit(-1, None, false), Some(0));
+        assert_eq!(super::list_versions_projection_limit(0, None, false), Some(0));
+        assert_eq!(super::list_versions_projection_limit(1, None, false), Some(2));
+        assert_eq!(super::list_versions_projection_limit(MAX_OBJECT_LIST, None, false), Some(1001));
+
+        assert_eq!(super::list_versions_projection_limit(10, Some("/"), false), None);
+        assert_eq!(super::list_versions_projection_limit(10, Some(""), false), None);
+        assert_eq!(super::list_versions_projection_limit(10, None, true), None);
+        assert_eq!(super::list_versions_projection_limit(0, Some("/"), false), None);
+        assert_eq!(super::list_versions_projection_limit(0, None, true), None);
+    }
+
+    #[tokio::test]
+    async fn list_objects_paginate_versions_bounded_matches_unbounded_across_boundaries_and_markers() {
+        use crate::bucket::replication::{ReplicationState, replication_state_to_filemeta, version_purge_statuses_map};
+
+        let bucket = "bounded-pagination-parity";
+        let base_time = time::OffsetDateTime::from_unix_timestamp(1_705_312_000).expect("valid base timestamp");
+        let purge_status = || {
+            Some(replication_state_to_filemeta(&ReplicationState {
+                version_purge_status_internal: Some("arn:target-a=PENDING;".to_string()),
+                purge_targets: version_purge_statuses_map("arn:target-a=PENDING;"),
+                ..Default::default()
+            }))
+        };
+
+        let k0_purged = Uuid::from_u128(100);
+        let k0_v1 = Uuid::from_u128(101);
+        let k0_dm = Uuid::from_u128(102);
+        let k0_v3 = Uuid::from_u128(103);
+        let mut fm0 = FileMeta::new();
+        fm0.add_version(rustfs_filemeta::FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(k0_purged),
+            mod_time: Some(base_time),
+            ..Default::default()
+        })
+        .expect("add k0_purged");
+        fm0.delete_version(&rustfs_filemeta::FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(k0_purged),
+            replication_state_internal: purge_status(),
+            ..Default::default()
+        })
+        .expect("mark k0_purged");
+        fm0.add_version(rustfs_filemeta::FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(k0_v1),
+            mod_time: Some(base_time + time::Duration::seconds(1)),
+            size: 10,
+            ..Default::default()
+        })
+        .expect("add k0_v1");
+        fm0.add_version(rustfs_filemeta::FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: None,
+            mod_time: Some(base_time + time::Duration::seconds(2)),
+            size: 20,
+            ..Default::default()
+        })
+        .expect("add k0 null version");
+        fm0.add_version(rustfs_filemeta::FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(k0_dm),
+            deleted: true,
+            mod_time: Some(base_time + time::Duration::seconds(3)),
+            ..Default::default()
+        })
+        .expect("add k0 delete marker");
+        fm0.add_version(rustfs_filemeta::FileInfo {
+            volume: bucket.to_string(),
+            name: "k0".to_string(),
+            version_id: Some(k0_v3),
+            mod_time: Some(base_time + time::Duration::seconds(4)),
+            size: 30,
+            ..Default::default()
+        })
+        .expect("add k0_v3");
+
+        // k1 has only pending-purge versions (0 visible versions).
+        let k1_purged = Uuid::from_u128(200);
+        let mut fm1 = FileMeta::new();
+        fm1.add_version(rustfs_filemeta::FileInfo {
+            volume: bucket.to_string(),
+            name: "k1".to_string(),
+            version_id: Some(k1_purged),
+            mod_time: Some(base_time),
+            ..Default::default()
+        })
+        .expect("add k1_purged");
+        fm1.delete_version(&rustfs_filemeta::FileInfo {
+            volume: bucket.to_string(),
+            name: "k1".to_string(),
+            version_id: Some(k1_purged),
+            replication_state_internal: purge_status(),
+            ..Default::default()
+        })
+        .expect("mark k1_purged");
+
+        // k2 has 4 regular versions and 1 delete marker.
+        let mut fm2 = FileMeta::new();
+        for i in 0..4u128 {
+            fm2.add_version(rustfs_filemeta::FileInfo {
+                volume: bucket.to_string(),
+                name: "k2".to_string(),
+                version_id: Some(Uuid::from_u128(300 + i)),
+                mod_time: Some(base_time + time::Duration::seconds(i as i64)),
+                size: 40 + i as i64,
+                ..Default::default()
+            })
+            .expect("add k2 version");
+        }
+        fm2.add_version(rustfs_filemeta::FileInfo {
+            volume: bucket.to_string(),
+            name: "k2".to_string(),
+            version_id: Some(Uuid::from_u128(304)),
+            deleted: true,
+            mod_time: Some(base_time + time::Duration::seconds(5)),
+            ..Default::default()
+        })
+        .expect("add k2 delete marker");
+
+        // k3 has 2 regular versions.
+        let mut fm3 = FileMeta::new();
+        for i in 0..2u128 {
+            fm3.add_version(rustfs_filemeta::FileInfo {
+                volume: bucket.to_string(),
+                name: "k3".to_string(),
+                version_id: Some(Uuid::from_u128(400 + i)),
+                mod_time: Some(base_time + time::Duration::seconds(i as i64)),
+                size: 50 + i as i64,
+                ..Default::default()
+            })
+            .expect("add k3 version");
+        }
+
+        let base_raw = vec![
+            Some(MetaCacheEntry {
+                name: "k0".to_string(),
+                metadata: fm0.marshal_msg().expect("marshal fm0"),
+                ..Default::default()
+            }),
+            Some(MetaCacheEntry {
+                name: "k1".to_string(),
+                metadata: fm1.marshal_msg().expect("marshal fm1"),
+                ..Default::default()
+            }),
+            Some(MetaCacheEntry {
+                name: "k2".to_string(),
+                metadata: fm2.marshal_msg().expect("marshal fm2"),
+                ..Default::default()
+            }),
+            Some(MetaCacheEntry {
+                name: "k3".to_string(),
+                metadata: fm3.marshal_msg().expect("marshal fm3"),
+                ..Default::default()
+            }),
+        ];
+
+        let cursors: &[(Option<&str>, Option<VersionMarker>)] = &[
+            (None, None),
+            (Some("k0"), None),
+            (Some("k0"), Some(VersionMarker::Version(k0_v3))),
+            (Some("k0"), Some(VersionMarker::Version(k0_dm))),
+            (Some("k0"), Some(VersionMarker::Null)),
+            (Some("k0"), Some(VersionMarker::Version(k0_v1))),
+        ];
+
+        for &(key_marker, raw_version_marker) in cursors {
+            let mut entries = MetaCacheEntriesSorted {
+                o: rustfs_filemeta::MetaCacheEntries(base_raw.clone()),
+                ..Default::default()
+            };
+            if raw_version_marker.is_none() {
+                entries.forward_past(key_marker.map(str::to_owned));
+            }
+            let effective_version_marker = super::version_marker_for_entries(&entries, key_marker, raw_version_marker);
+            let last_scanned = super::last_scanned_entry_name(&entries);
+
+            for max_keys in [0, 1, 2, 3, 4, 5, 10, 11, 12, 1000] {
+                let projection_limit = super::list_versions_projection_limit(max_keys, None, false);
+                let expected_cap = projection_limit.expect("delimiter-free public projection must be bounded");
+
+                for disk_has_more in [false, true] {
+                    let unbounded_raw =
+                        ObjectInfo::from_meta_cache_entries_sorted_versions(&entries, bucket, "", None, effective_version_marker)
+                            .await;
+                    let bounded_raw = ObjectInfo::from_meta_cache_entries_sorted_versions_bounded(
+                        &entries,
+                        bucket,
+                        "",
+                        None,
+                        effective_version_marker,
+                        projection_limit,
+                    )
+                    .await;
+                    assert!(
+                        bounded_raw.len() <= expected_cap,
+                        "bounded projection exceeded cap {expected_cap}: got {}",
+                        bounded_raw.len()
+                    );
+
+                    let expected = super::list_objects_paginate_versions(
+                        unbounded_raw,
+                        super::VersionedListPagination {
+                            delimiter: &None,
+                            max_keys,
+                            disk_has_more,
+                            marker: key_marker,
+                            last_scanned_key: last_scanned.as_deref(),
+                            raw_keys: entries.entries().iter().map(|entry| entry.name.as_str()),
+                        },
+                    );
+                    let actual = super::list_objects_paginate_versions(
+                        bounded_raw,
+                        super::VersionedListPagination {
+                            delimiter: &None,
+                            max_keys,
+                            disk_has_more,
+                            marker: key_marker,
+                            last_scanned_key: last_scanned.as_deref(),
+                            raw_keys: entries.entries().iter().map(|entry| entry.name.as_str()),
+                        },
+                    );
+
+                    assert_eq!(actual.1, expected.1, "prefixes mismatch for max_keys={max_keys}");
+                    assert_eq!(
+                        actual.2, expected.2,
+                        "is_truncated mismatch for max_keys={max_keys} disk_has_more={disk_has_more} cursor=({key_marker:?},{raw_version_marker:?})"
+                    );
+                    assert_eq!(actual.3, expected.3, "next_marker mismatch for max_keys={max_keys}");
+                    assert_eq!(actual.4, expected.4, "next_version_idmarker mismatch for max_keys={max_keys}");
+                    assert_eq!(actual.0.len(), expected.0.len(), "object count mismatch for max_keys={max_keys}");
+                    for (left, right) in actual.0.iter().zip(expected.0.iter()) {
+                        assert_eq!(left.bucket, right.bucket);
+                        assert_eq!(left.name, right.name);
+                        assert_eq!(left.version_id, right.version_id);
+                        assert_eq!(left.delete_marker, right.delete_marker);
+                        assert_eq!(left.is_latest, right.is_latest);
+                        assert_eq!(left.size, right.size);
+                        assert_eq!(left.mod_time, right.mod_time);
+                        assert_eq!(left.num_versions, right.num_versions);
+                        assert_eq!(left.successor_mod_time, right.successor_mod_time);
+                        assert_eq!(left.etag, right.etag);
+                        assert_eq!(left.version_purge_status, right.version_purge_status);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inner_list_object_versions_bounded_paginates_multi_version_keys_and_preserves_delimiter() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::storage_api_contracts::object::{ObjectIO as _, ObjectOperations as _};
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let bucket = "bounded-e2e-versions";
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+
+        // Seed one null version before enabling versioning.
+        store
+            .put_object(
+                bucket,
+                "alpha",
+                &mut crate::object_api::PutObjReader::from_vec(b"null-ver".to_vec()),
+                &crate::object_api::ObjectOptions::default(),
+            )
+            .await
+            .expect("seed null version");
+
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .expect("enable bucket versioning");
+
+        let versioned_opts = || crate::object_api::ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+
+        // Add multiple versions and a delete marker across keys plus a slash-prefixed key.
+        for payload in [b"a1".as_slice(), b"a2".as_slice()] {
+            store
+                .put_object(
+                    bucket,
+                    "alpha",
+                    &mut crate::object_api::PutObjReader::from_vec(payload.to_vec()),
+                    &versioned_opts(),
+                )
+                .await
+                .expect("put alpha version");
+        }
+        store
+            .delete_object(bucket, "alpha", versioned_opts())
+            .await
+            .expect("create alpha delete marker");
+
+        for payload in [b"b1".as_slice(), b"b2".as_slice(), b"b3".as_slice()] {
+            store
+                .put_object(
+                    bucket,
+                    "beta",
+                    &mut crate::object_api::PutObjReader::from_vec(payload.to_vec()),
+                    &versioned_opts(),
+                )
+                .await
+                .expect("put beta version");
+        }
+        store
+            .put_object(
+                bucket,
+                "dir/child",
+                &mut crate::object_api::PutObjReader::from_vec(b"c1".to_vec()),
+                &versioned_opts(),
+            )
+            .await
+            .expect("put dir/child");
+
+        let zero_page = store
+            .clone()
+            .inner_list_object_versions(bucket, "", None, None, None, 0)
+            .await
+            .expect("max_keys=0 should succeed");
+        assert!(zero_page.objects.is_empty());
+        assert!(!zero_page.is_truncated);
+        assert!(zero_page.next_marker.is_none());
+        assert!(zero_page.next_version_idmarker.is_none());
+
+        let full = store
+            .clone()
+            .inner_list_object_versions(bucket, "", None, None, None, 1000)
+            .await
+            .expect("full listing should succeed");
+        assert!(!full.is_truncated);
+        assert_eq!(full.objects.len(), 8);
+        assert!(full.objects.iter().any(|o| o.name == "alpha" && o.delete_marker));
+        assert!(
+            full.objects
+                .iter()
+                .any(|o| o.name == "alpha" && o.version_id.is_none_or(|id| id.is_nil()))
+        );
+
+        let full_summary: Vec<(String, Option<Uuid>, bool, bool, i64)> = full
+            .objects
+            .iter()
+            .map(|o| (o.name.clone(), o.version_id, o.delete_marker, o.is_latest, o.size))
+            .collect();
+
+        // Paginate with max_keys=1, 2, 3, 7 (max_keys+1 boundary), and exact-fit 8.
+        for page_size in [1, 2, 3, 7, 8] {
+            let mut key_marker = None;
+            let mut version_marker = None;
+            let mut collected = Vec::new();
+            let mut pages = 0;
+
+            loop {
+                pages += 1;
+                assert!(pages <= 16, "pagination must terminate for page_size={page_size}");
+                let page = store
+                    .clone()
+                    .inner_list_object_versions(bucket, "", key_marker, version_marker, None, page_size)
+                    .await
+                    .expect("paginated listing should succeed");
+                assert!(page.objects.len() <= page_size as usize);
+                collected.extend(
+                    page.objects
+                        .iter()
+                        .map(|o| (o.name.clone(), o.version_id, o.delete_marker, o.is_latest, o.size)),
+                );
+                if !page.is_truncated {
+                    assert!(page.next_marker.is_none());
+                    assert!(page.next_version_idmarker.is_none());
+                    break;
+                }
+                key_marker = page.next_marker;
+                version_marker = page.next_version_idmarker;
+                assert!(key_marker.is_some());
+                assert!(version_marker.is_some());
+            }
+            assert_eq!(collected, full_summary, "paginated sequence mismatch for page_size={page_size}");
+        }
+
+        // Delimiter listing remains behavior-identical and folds `dir/`.
+        let delimited = store
+            .clone()
+            .inner_list_object_versions(bucket, "", None, None, Some("/".to_string()), 1000)
+            .await
+            .expect("delimited listing should succeed");
+        assert!(!delimited.is_truncated);
+        assert_eq!(delimited.prefixes, vec!["dir/".to_string()]);
+        assert_eq!(delimited.objects.len(), 7);
     }
 
     #[tokio::test]
