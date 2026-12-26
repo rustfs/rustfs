@@ -923,24 +923,6 @@ impl Validator for BPStatement {
             return Err(IamError::BothActionAndNotAction.into());
         }
 
-        // Bucket policies govern S3 access; KMS grants belong in identity policies.
-        // Rejected here (PutBucketPolicy) only: deserialization stays permissive so
-        // stored policies from before this check keep loading, and evaluation skips
-        // pure-KMS statements with a warning.
-        let has_kms_action = self
-            .actions
-            .iter()
-            .chain(self.not_actions.iter())
-            .any(|action| matches!(action, Action::KmsAction(_)));
-        let has_kms_resource = self
-            .resources
-            .iter()
-            .chain(self.not_resources.iter())
-            .any(|resource| resource.is_kms());
-        if has_kms_action || has_kms_resource {
-            return Err(IamError::KmsUnsupportedInBucketPolicy.into());
-        }
-
         if self.resources.is_empty() && self.not_resources.is_empty() {
             return Err(IamError::NonResource.into());
         }
@@ -961,6 +943,25 @@ impl Validator for BPStatement {
             &self.not_resources,
             &self.conditions,
         )?;
+
+        // Bucket policies govern S3 access; KMS grants belong in identity policies.
+        // Rejected here (PutBucketPolicy) only after the rest of the statement has
+        // been validated: deserialization stays permissive so stored policies from
+        // before this check keep loading, and evaluation skips pure-KMS statements
+        // with a warning.
+        let has_kms_action = self
+            .actions
+            .iter()
+            .chain(self.not_actions.iter())
+            .any(|action| matches!(action, Action::KmsAction(_)));
+        let has_kms_resource = self
+            .resources
+            .iter()
+            .chain(self.not_resources.iter())
+            .any(|resource| resource.is_kms());
+        if has_kms_action || has_kms_resource {
+            return Err(IamError::KmsUnsupportedInBucketPolicy.into());
+        }
 
         Ok(())
     }
