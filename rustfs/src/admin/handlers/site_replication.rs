@@ -8053,6 +8053,11 @@ impl Operation for SiteReplicationInfoHandler {
     }
 }
 
+fn peer_state_metainfo(uri: &Uri, state: &SiteReplicationState, local_peer: &PeerInfo) -> Option<SRInfo> {
+    // Only the standalone identity probe can skip both inventories. Keep mixed queries on the full filter path.
+    (uri.query() == Some("peer-state=true")).then(|| rustfs_site_replication::build_sr_peer_state_info(state, local_peer))
+}
+
 pub struct SiteReplicationMetaInfoHandler {}
 
 #[async_trait::async_trait]
@@ -8061,8 +8066,13 @@ impl Operation for SiteReplicationMetaInfoHandler {
         validate_site_replication_admin_request(&req, AdminAction::SiteReplicationInfoAction).await?;
         let state = load_site_replication_state().await?;
         let local_peer = current_local_peer(&req, &state);
-        let opts = sr_status_options(req.uri());
-        let info = filter_sr_info(build_sr_info(&state, &local_peer).await?, &opts);
+        let info = match peer_state_metainfo(req.uri(), &state, &local_peer) {
+            Some(info) => info,
+            None => {
+                let opts = sr_status_options(req.uri());
+                filter_sr_info(build_sr_info(&state, &local_peer).await?, &opts)
+            }
+        };
         owned_json_response(StatusCode::OK, &info)
     }
 }

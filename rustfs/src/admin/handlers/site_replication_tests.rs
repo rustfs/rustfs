@@ -3147,6 +3147,67 @@ fn test_peer_handlers_reject_non_replicator_site_replication_operation_holder() 
 }
 
 #[test]
+fn test_peer_state_metainfo_matches_filtered_inventory() {
+    let uri: Uri = "/rustfs/admin/v3/site-replication/metainfo?peer-state=true"
+        .parse()
+        .expect("peer state URI");
+    let (local, mut state) = ilm_expiry_group_state(true);
+    state.updated_at = Some(OffsetDateTime::UNIX_EPOCH);
+
+    let mut full = SRInfo {
+        enabled: true,
+        name: local.name.clone(),
+        deployment_id: local.deployment_id.clone(),
+        state: SRStateInfo {
+            name: local.name.clone(),
+            peers: state.peers.clone(),
+            updated_at: state.updated_at,
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        },
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        ..Default::default()
+    };
+    full.buckets.entry("photos".to_string()).or_default();
+    full.replication_cfg.entry("photos".to_string()).or_default();
+    full.ilm_expiry_rules.entry("expire".to_string()).or_default();
+    full.policies.entry("readonly".to_string()).or_default();
+    full.user_info_map.entry("alice".to_string()).or_default();
+    full.user_policies.entry("alice".to_string()).or_default();
+    full.group_desc_map.entry("readers".to_string()).or_default();
+    full.group_policies.entry("readers".to_string()).or_default();
+
+    let expected = filter_sr_info(full, &sr_status_options(&uri));
+    let actual = peer_state_metainfo(&uri, &state, &local).expect("peer state needs no inventory");
+    assert_eq!(
+        serde_json::to_value(actual).expect("peer state response"),
+        serde_json::to_value(expected).expect("filtered inventory response")
+    );
+}
+
+#[test]
+fn test_peer_state_metainfo_requires_standalone_probe() {
+    let (local, state) = ilm_expiry_group_state(false);
+    for suffix in [
+        "",
+        "?peer-state=false",
+        "?peer-state",
+        "?peer-state=true&peer-state=false",
+        "?buckets=true&peer-state=true",
+        "?peer-state=true&policies=true",
+        "?peer-state=true&users=true",
+        "?peer-state=true&groups=true",
+        "?peer-state=true&metrics=true",
+        "?peer-state=true&ilm-expiry-rules=true",
+        "?peer-state=true&entity=bucket&entityvalue=photos",
+    ] {
+        let uri: Uri = format!("/rustfs/admin/v3/site-replication/metainfo{suffix}")
+            .parse()
+            .expect("metainfo URI");
+        assert!(peer_state_metainfo(&uri, &state, &local).is_none(), "inventory required for {uri}");
+    }
+}
+
+#[test]
 fn test_sr_metainfo_path_preserves_status_query() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status?buckets=true&entity=bucket&entityvalue=photos"
         .parse()
