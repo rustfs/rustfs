@@ -8,8 +8,6 @@ use super::object_deletion_v5 as deletions;
 use super::operation_claims_v5::{
     CancelAdmission, CancelRequestKey, CancelTarget, caller_digest, finish_cancel_claim, lookup_cancel_claim, start_cancel_claim,
 };
-use super::pool_inventory_v5::inventory;
-use super::pool_operations_v5::rebalance;
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, current_notification_system_for_context};
@@ -162,25 +160,7 @@ pub(super) async fn read_managed_operation(
     let (resource, view, state, cancelable) = match target {
         CancelTarget::GroupBatch(id) => return batch::get(req, store, id).await?.render(),
         CancelTarget::ObjectDeletion(id) => return deletions::get(req, store, id).await?.render(),
-        CancelTarget::Rebalance(_) => {
-            authorize_target(req, store, target).await?;
-            let app = app_context_from_envelope(req.envelope())
-                .filter(|app| Arc::ptr_eq(&app.object_store(), store))
-                .ok_or_else(|| s3_error!(ServiceUnavailable))?;
-            let view = rebalance(&app, &inventory(&app, false).await?.names).await?;
-            if view["operation"].as_str() != Some(name.as_str()) {
-                return Err(not_found());
-            }
-            let (state, cancelable) = match view["state"].as_str() {
-                Some("RUNNING") => ("RUNNING", true),
-                Some("STOPPING") => ("RUNNING", false),
-                Some("STOPPED") => ("CANCELLED", false),
-                Some("COMPLETED") => ("SUCCEEDED", false),
-                Some("FAILED") => ("FAILED", false),
-                _ => ("UNKNOWN", false),
-            };
-            ("rebalance", view, state, cancelable)
-        }
+        CancelTarget::Rebalance(id) => return super::rebalance::start_v5::operation(req, store, id).await,
         CancelTarget::KmsRekey(id) => {
             authorize_target(req, store, target).await?;
             let snapshot = kms_rekey::status(store, Some(&id.to_string())).ok_or_else(not_found)?;
@@ -191,7 +171,7 @@ pub(super) async fn read_managed_operation(
     Ok(managed_operation(&name, resource, view, state, cancelable))
 }
 
-fn managed_operation(name: &str, resource: &str, view: Value, state: &str, cancelable: bool) -> Value {
+pub(super) fn managed_operation(name: &str, resource: &str, view: Value, state: &str, cancelable: bool) -> Value {
     let done = matches!(state, "SUCCEEDED" | "PARTIAL" | "FAILED" | "CANCELLED");
     let mut operation = json!({
         "name": name,

@@ -8,6 +8,7 @@ use super::{
     account::{GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
+    artifact_v5::diagnostic_report_v5::CreateDiagnosticReportV5Handler,
     artifact_v5::{CreateBucketMetadataExportV5Handler, CreateIamExport, DownloadArtifact, GetArtifact},
     background_heal_v5::GetBackgroundHealV5Handler,
     bucket_delete_v5::DeleteBucketV5Handler,
@@ -31,6 +32,7 @@ use super::{
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     bucket_usage_v5::GetBucketUsageV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
+    decommission_v5::{CancelDecommissionV5Handler, ClearDecommissionV5Handler, CreateDecommissionV5Handler},
     delete_residue_v5::{DiscardDeleteResidueV5Handler, GetDeleteResidueV5Handler, ListDeleteResiduesV5Handler},
     diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
     groups_v5::{
@@ -82,6 +84,7 @@ use super::{
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
     quota_check_v5::CheckBucketQuotaV5Handler,
     quota_migration_v5::MigrateQuotaProtocolV5Handler,
+    rebalance::start_v5::StartRebalanceV5Handler,
     replacement_recovery_v5::GetReplacementRecoveryV5Handler,
     replication::{
         CreateReplicationDiffV5Handler, GetLegacyReplicaMetadataV5Handler, GetReplicationMetricsV5Handler,
@@ -700,6 +703,31 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/scanner:resetUsage",
         AdminOperation(&ResetScannerUsageV5Handler),
     )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/decommissions",
+        AdminOperation(&CreateDecommissionV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/decommissions/{decommission}:cancel",
+        AdminOperation(&CancelDecommissionV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/decommissions/{decommission}:clear",
+        AdminOperation(&ClearDecommissionV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/cluster:startRebalance",
+        AdminOperation(&StartRebalanceV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/diagnosticReports",
+        AdminOperation(&CreateDiagnosticReportV5Handler),
+    )?;
     router.insert(Method::POST, "/rustfs/admin/v5/healJobs", AdminOperation(&CreateHealJobV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/healJobs/{job}", AdminOperation(&GetHealJobV5Handler))?;
     router.insert(
@@ -1294,6 +1322,11 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "StopNode",
         "ResetScannerCycle",
         "ResetScannerUsage",
+        "CreateDecommission",
+        "CancelDecommission",
+        "ClearDecommission",
+        "StartRebalance",
+        "CreateDiagnosticReport",
         "CreateHealJob",
         "GetHealJob",
         "CancelHealJob",
@@ -1442,6 +1475,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ResetScannerCycle"
                     | "ResetScannerUsage"
                     | "ReloadPools"
+                    | "StartRebalance"
+                    | "CreateDiagnosticReport"
                     | "CreateIamExport"
                     | "BatchModifyGroupMembers"
                     | "ProvisionBucket"
@@ -1486,6 +1521,24 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     .iter()
                     .any(|method| matches!(method.as_str(), "PreflightPoolReload" | "ListPools" | "GetPoolMaintenance"))
         })
+        .filter(|name| {
+            !matches!(*name, "CreateDecommission" | "CancelDecommission" | "ClearDecommission")
+                || !disabled
+                    .iter()
+                    .any(|method| matches!(method.as_str(), "ListPools" | "ListDecommissions"))
+        })
+        .filter(|name| {
+            *name != "StartRebalance"
+                || !disabled
+                    .iter()
+                    .any(|method| matches!(method.as_str(), "GetRebalance" | "CancelOperation"))
+        })
+        .filter(|name| {
+            *name != "CreateDiagnosticReport"
+                || !disabled
+                    .iter()
+                    .any(|method| matches!(method.as_str(), "GetArtifact" | "DownloadArtifact"))
+        })
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
         .filter(|name| {
             !matches!(*name, "EnterPoolMaintenance" | "PreflightPoolReload")
@@ -1523,6 +1576,12 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "StopNode"
                     | "ResetScannerCycle"
                     | "ResetScannerUsage"
+                    | "GetRebalance"
+                    | "StartRebalance"
+                    | "CancelOperation"
+                    | "CreateDiagnosticReport"
+                    | "GetArtifact"
+                    | "DownloadArtifact"
                     | "CreateHealJob"
                     | "GetHealJob"
                     | "CancelHealJob"
@@ -1576,13 +1635,21 @@ fn intersect_peer_methods(mut methods: Vec<&'static str>, peers: &[AdminV5PeerCa
     methods
 }
 
+fn local_pool_methods(disabled: &[String], pools: usize) -> Vec<&'static str> {
+    let mut methods = local_methods(disabled);
+    if pools < 2 {
+        methods.retain(|method| !matches!(*method, "CreateDecommission" | "CancelDecommission" | "ClearDecommission"));
+    }
+    methods
+}
+
 pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> Vec<&'static str> {
     let Some(endpoints) = store.instance_endpoint_snapshot() else {
         return Vec::new();
     };
     let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
     if all_endpoints_local(&endpoints) {
-        return local_methods(disabled);
+        return local_pool_methods(disabled, store.pools.len());
     }
 
     let context = app_context_from_envelope(req.envelope());
@@ -1797,6 +1864,12 @@ mod tests {
         let local = cluster_methods(&[]);
         for (disabled, start, other) in [
             ("GetHealJob", "CreateHealJob", "CancelHealJob"),
+            ("GetOperation", "StartRebalance", "GetRebalance"),
+            ("CancelOperation", "StartRebalance", "GetRebalance"),
+            ("GetRebalance", "StartRebalance", "CancelOperation"),
+            ("GetOperation", "CreateDiagnosticReport", "GetArtifact"),
+            ("GetArtifact", "CreateDiagnosticReport", "DownloadArtifact"),
+            ("DownloadArtifact", "CreateDiagnosticReport", "GetArtifact"),
             ("GetOperation", "ReloadPools", "ExitPoolMaintenance"),
             ("ListPools", "ReloadPools", "ExitPoolMaintenance"),
             ("PreflightPoolReload", "ReloadPools", "GetPoolMaintenance"),
@@ -1815,6 +1888,18 @@ mod tests {
             assert!(local.contains(&start));
             assert!(!common.contains(&start));
             assert!(common.contains(&other));
+        }
+    }
+
+    #[test]
+    fn decommission_writes_require_multiple_local_pools_and_readable_revisions() {
+        for method in ["CreateDecommission", "CancelDecommission", "ClearDecommission"] {
+            assert!(local_pool_methods(&[], 2).contains(&method));
+            assert!(!local_pool_methods(&[], 1).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            for disabled in ["ListPools", "ListDecommissions"] {
+                assert!(!local_pool_methods(&[disabled.to_owned()], 2).contains(&method));
+            }
         }
     }
 

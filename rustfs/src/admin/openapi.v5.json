@@ -208,7 +208,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -245,7 +245,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -275,14 +275,14 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads and scanner resets. Read export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, diagnostic reports and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
           {
             "name": "target",
             "in": "query",
             "schema": {
               "type": "string",
-              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
+              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|rebalance|diagnosticReports|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
             }
           },
           {
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -2950,6 +2950,178 @@
           }
         }
       },
+      "/decommissions/{decommission}:cancel": {
+        "post": {
+          "operationId": "CancelDecommission",
+          "description": "Request a stop of this running or queued generation. Check ListDecommissions for the terminal state. Requires admin:Decommission, a single host with multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller.",
+          "parameters": [
+            {
+              "name": "decommission",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlDecommissionRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The committed source after cancellation.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Decommission"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/decommissions/{decommission}:clear": {
+        "post": {
+          "operationId": "ClearDecommission",
+          "description": "Clear this failed or cancelled generation only if no unresolved entries remain. Completed source records cannot be cleared. Requires admin:Decommission, a single host with multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller.",
+          "parameters": [
+            {
+              "name": "decommission",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlDecommissionRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The terminal record has been cleared.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "type": "object",
+                    "additionalProperties": false
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/cluster:startRebalance": {
+        "post": {
+          "operationId": "StartRebalance",
+          "description": "Requires admin:Rebalance. Start one generation under the existing cluster data movement admission rules. A repeated UUIDv4 requestId returns the original authorized operation, including after a later generation replaces it. Read or cancel the exact operation by name. STOPPING is nonterminal while workers or terminal reloads remain unconfirmed.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartRebalanceRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The accepted or replayed operation. Its successful response is Rebalance.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error",
+              "description": "A conflicting data movement, active maintenance window or different run generation prevented admission."
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/diagnosticReports": {
+        "post": {
+          "operationId": "CreateDiagnosticReport",
+          "description": "Requires admin:OBDInfo. Select STORAGE or MEMORY on the receiving node, or both, in signed JSON up to 16 KiB. Omit duration for one sample. A positive duration up to 5 seconds produces two redacted health samples separated by the requested interval. The encrypted JSON artifact belongs to the caller and expires after 15 minutes. An identical requestId and selection replays the original report without renewing it or replacing its source node.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateDiagnosticReportRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "A completed diagnostic operation with the original Artifact reference.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            },
+            "409": {
+              "$ref": "#/components/responses/Error",
+              "description": "The request ID is already bound to a different sampling selection."
+            }
+          }
+        }
+      },
       "/poolMaintenance": {
         "get": {
           "operationId": "GetPoolMaintenance",
@@ -2972,6 +3144,49 @@
         }
       },
       "/decommissions": {
+        "post": {
+          "operationId": "CreateDecommission",
+          "description": "Atomically reserve the ordered set of source pools. At least one active destination must remain. Requires admin:Decommission, a single host with multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateDecommissionRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The committed first source. Use ListDecommissions for each source in the batch.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Decommission"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        },
         "get": {
           "operationId": "ListDecommissions",
           "description": "Requires admin:ServerInfo or admin:Decommission. Read per-pool records by stable name. The cursor is bound to the topology and matching record identities, independent of progress.",
@@ -9099,12 +9314,21 @@
         "type": "object",
         "required": ["target", "state", "resultsAvailable", "cancelable"],
         "properties": {
+          "pools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PoolProgress"
+            }
+          },
+          "pendingTerminalReload": {
+            "type": "boolean"
+          },
           "validateOnly": {
             "type": "boolean",
             "description": "True for a scanner reset preview. No scanner state changed."
           },
           "target": {"type": "string"},
-          "state": {"type": "string", "enum": ["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "UNKNOWN"]},
+          "state": {"type": "string", "enum": ["PENDING", "RUNNING", "STOPPING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "UNKNOWN"]},
           "runId": {"type": "string", "format": "uuid", "description": "The backfill run started by this operation."},
           "createTime": {"type": "string", "format": "date-time"},
           "updateTime": {"type": "string", "format": "date-time"},
@@ -10416,6 +10640,88 @@
             },
             "validateOnly": {
               "type": "boolean"
+            }
+          }
+        },
+        "CreateDecommissionRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pools",
+            "etag"
+          ],
+          "properties": {
+            "pools": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^pools/[0-9a-f]{64}$"
+              }
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$",
+              "description": "Use snapshotEtag from ListPools with view=OPERATIONS."
+            }
+          }
+        },
+        "ControlDecommissionRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "etag"
+          ],
+          "properties": {
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$",
+              "description": "Use the current per-source resource etag from ListDecommissions."
+            },
+            "requestId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        "StartRebalanceRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "format": "uuid"
+            }
+          }
+        },
+        "CreateDiagnosticReportRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sections"
+          ],
+          "properties": {
+            "sections": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "STORAGE",
+                  "MEMORY"
+                ]
+              }
+            },
+            "duration": {
+              "type": "string",
+              "maxLength": 12,
+              "pattern": "^(?:[1-4](?:\\.[0-9]{1,9})?|5(?:\\.0{1,9})?|0\\.0{0,8}[1-9][0-9]{0,8})s$",
+              "description": "Positive ProtoJSON duration up to 5 seconds, with up to 9 decimal places."
             }
           }
         },

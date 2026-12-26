@@ -290,6 +290,26 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         CONFIG_UPDATE,
         RouteRiskLevel::High,
     ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/decommissions", DECOMMISSION, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/decommissions/{decommission}:cancel",
+        DECOMMISSION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/decommissions/{decommission}:clear",
+        DECOMMISSION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/cluster:startRebalance",
+        REBALANCE,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/diagnosticReports", HEALTH_INFO, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/healJobs/{job}", HEAL, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs/{job}:cancel", HEAL, RouteRiskLevel::High),
@@ -3764,6 +3784,11 @@ mod tests {
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:stop", SERVICE_STOP);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/scanner:resetCycle", CONFIG_UPDATE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/scanner:resetUsage", CONFIG_UPDATE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/decommissions", DECOMMISSION);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/decommissions/{decommission}:cancel", DECOMMISSION);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/decommissions/{decommission}:clear", DECOMMISSION);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/cluster:startRebalance", REBALANCE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/diagnosticReports", HEALTH_INFO);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL);
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/healJobs/{job}", HEAL);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/healJobs/{job}:cancel", HEAL);

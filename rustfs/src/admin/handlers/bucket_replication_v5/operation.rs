@@ -16,10 +16,12 @@ use crate::admin::handlers::operation_claims_v5::{
 };
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use crate::admin::handlers::{
+    artifact_v5::diagnostic_report_v5 as diagnostics,
     bucket_meta_v5 as imports,
     ilm_transition::reconcile_v5 as transitions,
     object_deletion_v5 as deletions, object_transfer_v5 as transfers, on_demand_migration as migrations,
     pool_actions_v5 as reloads, quota_migration_v5 as quotas,
+    rebalance::start_v5 as rebalances,
     replication::legacy_repair as legacy,
     scanner::reset_v5 as resets,
     site_replication::network_v5 as networks,
@@ -67,10 +69,12 @@ enum Family {
     SiteAdd,
     Groups,
     Import,
+    Diagnostic,
     Quota,
     Deletion,
     Transfer,
     Provision,
+    Rebalance,
     TransitionState,
     Transaction,
     PoolReload,
@@ -99,6 +103,8 @@ impl Family {
             Self::Retry => Some("recoveryRecords"),
             Self::PoolReload => Some("storage"),
             Self::ScannerReset => Some("scanner"),
+            Self::Diagnostic => Some("diagnosticReports"),
+            Self::Rebalance => Some("rebalance"),
             Self::Tier => Some("tiers"),
             _ => None,
         }
@@ -137,7 +143,16 @@ struct ResultsQuery {
 fn filter_state(expression: &str) -> S3Result<String> {
     parse_state_filter(
         expression,
-        &["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "UNKNOWN"],
+        &[
+            "PENDING",
+            "RUNNING",
+            "STOPPING",
+            "SUCCEEDED",
+            "PARTIAL",
+            "FAILED",
+            "CANCELLED",
+            "UNKNOWN",
+        ],
     )
 }
 
@@ -482,6 +497,8 @@ impl Operation for ListOperationsV5Handler {
                     | "legacyReplicaMetadata"
                     | "storage"
                     | "scanner"
+                    | "diagnosticReports"
+                    | "rebalance"
                     | "tiers"
                     | "transitionState"
                     | "transitionTransactions"
@@ -531,10 +548,12 @@ impl Operation for ListOperationsV5Handler {
             Family::SiteAdd,
             Family::Groups,
             Family::Import,
+            Family::Diagnostic,
             Family::Quota,
             Family::Deletion,
             Family::Transfer,
             Family::Provision,
+            Family::Rebalance,
             Family::TransitionState,
             Family::Transaction,
             Family::PoolReload,
@@ -581,6 +600,8 @@ impl Operation for ListOperationsV5Handler {
                     Family::Tier => tier::list_change_ids(store.clone(), &owner, start, continuation).await,
                     Family::PoolReload => reloads::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::ScannerReset => resets::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Diagnostic => diagnostics::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Rebalance => rebalances::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Quota => quotas::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Network => networks::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Transfer => transfers::list_ids(store.clone(), &owner, start, continuation).await,
@@ -611,6 +632,8 @@ impl Operation for ListOperationsV5Handler {
                         Family::Tier => tier::visible_change(&req, &store, id, Some(admitted_by)).await,
                         Family::PoolReload => reloads::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::ScannerReset => resets::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Diagnostic => diagnostics::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Rebalance => rebalances::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Quota => quotas::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Network => networks::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Transfer => transfers::visible(&req, &store, id, Some(admitted_by)).await,
@@ -1087,7 +1110,7 @@ mod tests {
         #[test]
         fn list_operation_filter_only_accepts_known_states(state in any::<String>()) {
             let expression = format!("state = {}", serde_json::to_string(&state).unwrap());
-            prop_assert_eq!(filter_state(&expression).is_ok(), matches!(state.as_str(), "PENDING" | "RUNNING" | "SUCCEEDED" | "PARTIAL" | "FAILED" | "CANCELLED" | "UNKNOWN"));
+            prop_assert_eq!(filter_state(&expression).is_ok(), matches!(state.as_str(), "PENDING" | "RUNNING" | "STOPPING" | "SUCCEEDED" | "PARTIAL" | "FAILED" | "CANCELLED" | "UNKNOWN"));
         }
 
         #[test]
