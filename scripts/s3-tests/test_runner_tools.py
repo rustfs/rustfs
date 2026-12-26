@@ -24,7 +24,7 @@ PATH_SETUP = SOURCE[SOURCE.index("# Ensure user-level Python scripts") : SOURCE.
 INSTALLER = SOURCE[SOURCE.index("ensure_python_pip() {") : SOURCE.index('if ! command -v awscurl')]
 TLS_SETUP = SOURCE[SOURCE.index("# SSE-C requires HTTPS") : SOURCE.index("# Start RustFS based on deployment mode")]
 ALT_USER_PROVISIONING = SOURCE[
-    SOURCE.index("s3_awscurl() {") : SOURCE.index("# Test S3 API readiness")
+    SOURCE.index("s3_curl() {") : SOURCE.index("# Test S3 API readiness")
 ] + SOURCE[
     SOURCE.index("# Provision alt user (required by suite)") : SOURCE.index("# Step 8: Prepare s3-tests")
 ]
@@ -41,13 +41,16 @@ class RunnerToolsTests(unittest.TestCase):
         ):
             with self.subTest(mode=mode, host=host), tempfile.TemporaryDirectory() as root:
                 result = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", TLS_SETUP + 'echo "$S3_ENDPOINT"'],
+                    ["bash", "-euo", "pipefail", "-c", TLS_SETUP + 'echo "$S3_ENDPOINT $ADMIN_ENDPOINT"'],
                     env={
                         **os.environ,
                         "DEPLOY_MODE": mode,
                         "TMPDIR": root,
                         "S3_HOST": host,
                         "S3_PORT": "9000",
+                        "S3_ADMIN_PORT": "19001",
+                        "RUSTFS_ADMIN_ENDPOINT": "https://management.example.test:8443/",
+                        "RUSTFS_ADMIN_LEGACY_ON_S3": "false",
                         "S3_ENDPOINT": f"http://{host}:9000",
                     },
                     check=True,
@@ -55,7 +58,8 @@ class RunnerToolsTests(unittest.TestCase):
                     text=True,
                 )
                 scheme = "https" if secure else "http"
-                self.assertEqual(result.stdout.strip(), f"{scheme}://{host}:9000")
+                admin = "https://management.example.test:8443" if mode == "existing" else f"{scheme}://127.0.0.1:19001"
+                self.assertEqual(result.stdout.strip(), f"{scheme}://{host}:9000 {admin}")
                 if not secure:
                     self.assertEqual(list(Path(root).iterdir()), [])
                     continue
@@ -230,23 +234,57 @@ log_error() { printf '%s\n' "$*" >&2; }
         for nodeid in (prefix + "test_put_object", prefix + "test_post_bucket", "other.py::test_post_object_a"):
             self.assertEqual(scope(nodeid), "default:" + nodeid)
 
+    def test_legacy_server_is_selected_before_provisioning(self) -> None:
+        for mode in ("existing", "binary"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                env = {**os.environ, "DEPLOY_MODE": mode, "TMPDIR": root, "S3_HOST": "127.0.0.1",
+                       "S3_PORT": "19000", "S3_ENDPOINT": "http://127.0.0.1:19000"}
+                env.pop("RUSTFS_ADMIN_ENDPOINT", None)
+                env.pop("RUSTFS_ADMIN_LEGACY_ON_S3", None)
+                if mode == "binary":
+                    env["RUSTFS_ADMIN_LEGACY_ON_S3"] = "true"
+                subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", TLS_SETUP + '[[ "$ADMIN_ENDPOINT" == "$S3_ENDPOINT" ]]'],
+                    env=env, check=True, capture_output=True,
+                )
+
+    def test_split_service_requires_an_explicit_management_origin(self) -> None:
+        for bad in (None, "", "file:///tmp", "https://me@host", "https://host/path", "http://host:99999",
+                    "http://host?query", "http://host#fragment", "http://["):
+            with self.subTest(endpoint=bad):
+                env = {**os.environ, "DEPLOY_MODE": "existing", "S3_HOST": "127.0.0.1",
+                       "S3_ENDPOINT": "http://127.0.0.1:9000", "RUSTFS_ADMIN_LEGACY_ON_S3": "false"}
+                env.pop("RUSTFS_ADMIN_ENDPOINT", None)
+                if bad is not None:
+                    env["RUSTFS_ADMIN_ENDPOINT"] = bad
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", TLS_SETUP], env=env,
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("RUSTFS_ADMIN_ENDPOINT", result.stderr)
+
     def test_alt_user_provisioning_encodes_credentials_and_stops_on_errors(self) -> None:
         stubs = r'''
 log_info() { printf 'INFO %s\n' "$*"; }
 log_error() { printf 'ERROR %s\n' "$*" >&2; }
-awscurl() {
-    [[ "$REQUESTS_CA_BUNDLE" == "$S3_TLS_DIR/rustfs_cert.pem" ]] || return 1
+curl() {
+    [[ "$1" == "--disable" && "$2" == "--cacert" && "$3" == "$S3_TLS_DIR/rustfs_cert.pem" ]] || return 1
     printf 'CALL %s\n' "$*" >> "$PROVISION_LOG"
     if [[ "$FAIL_STAGE" == "add-user" && "$*" == *"/rustfs/admin/v3/add-user"* ]]; then
-        printf '<Error xmlns="urn:s3"><Message>private-response</Message></Error>'
+        printf '<Error xmlns="urn:s3"><Message>private-response</Message></Error>200'
         return 0
     fi
     if [[ "$FAIL_STAGE" == "set-policy" && "$*" == *"/set-user-or-group-policy"* ]]; then
-        printf '{"message":"private-response"}'
+        printf '{"message":"private-response"}403'
         printf 'private-diagnostic' >&2
-        if [[ "$1" == "--fail-with-body" ]]; then return 22; fi
         return 0
     fi
+    if [[ "$FAIL_STAGE" == "redirect" ]]; then printf '307'; return 0; fi
+    if [[ "$FAIL_STAGE" == "timeout" ]]; then return 28; fi
+    printf '200'
+}
+awscurl() {
+    [[ "$REQUESTS_CA_BUNDLE" == "$S3_TLS_DIR/rustfs_cert.pem" && "$1" == "--fail-with-body" ]] || return 1
+    printf 'CALL %s\n' "$*" >> "$PROVISION_LOG"
     if [[ "$FAIL_STAGE" == "list-buckets" && "$*" == *"-X GET"* ]]; then
         printf '<Error><Code>InvalidAccessKeyId</Code><Message>missing</Message></Error>'
         return 0
@@ -259,6 +297,7 @@ awscurl() {
             "S3_HOST": "127.0.0.1",
             "S3_TLS_DIR": "/fixture",
             "S3_ENDPOINT": "https://127.0.0.1:9000",
+            "ADMIN_ENDPOINT": "https://management.example.test:8443",
             "S3_PORT": "9000",
             "S3_REGION": "us-east-1",
             "S3_ACCESS_KEY": "rustfsadmin",
@@ -278,16 +317,24 @@ awscurl() {
             self.assertIn("Alt user provisioned successfully", ok.stdout)
             calls = call_log.read_text().splitlines()
             self.assertEqual(len(calls), 3)
-            for call in calls:
-                self.assertIn("https://127.0.0.1:9000/", call)
+            for call in calls[:2]:
+                self.assertTrue(call.split()[-1].startswith("https://management.example.test:8443/rustfs/admin/v3/"))
+                self.assertIn("--aws-sigv4 aws:amz:us-east-1:s3", call)
+                self.assertNotIn("--location", call)
+                self.assertIn("-X PUT", call)
+            self.assertEqual(calls[2].split()[-1], "https://127.0.0.1:9000/")
             self.assertIn('/rustfs/admin/v3/add-user?accessKey=alt%2Buser%26x', calls[0])
             payload, _ = json.JSONDecoder().raw_decode(calls[0].split(" -d ", 1)[1])
             self.assertEqual(payload, {"secretKey": base_env["S3_ALT_SECRET_KEY"], "status": "enabled"})
-            self.assertIn('policyName=readwrite&userOrGroup=alt%2Buser%26x&isGroup=false', calls[1])
+            self.assertTrue(calls[1].endswith('?isGroup=false&policyName=readwrite&userOrGroup=alt%2Buser%26x'))
 
-            for count, (stage, message) in enumerate((("add-user", "Failed to add alt user"),
-                                                       ("set-policy", "Failed to set user policy"),
-                                                       ("list-buckets", "Alt user cannot list buckets")), start=1):
+            for count, stage, message in (
+                (1, "add-user", "Failed to add alt user"),
+                (1, "timeout", "Failed to add alt user"),
+                (1, "redirect", "Failed to add alt user"),
+                (2, "set-policy", "Failed to set user policy"),
+                (3, "list-buckets", "Alt user cannot list buckets"),
+            ):
                 with self.subTest(stage=stage):
                     fail_log = Path(directory) / f"fail-{stage}.log"
                     res = subprocess.run(
@@ -300,7 +347,7 @@ awscurl() {
                     self.assertIn(message, res.stderr)
                     self.assertNotIn("private-response", res.stderr + res.stdout)
                     self.assertNotIn("private-diagnostic", res.stderr + res.stdout)
-                    self.assertEqual(len(fail_log.read_text().splitlines()), count)
+                    self.assertEqual(fail_log.read_text().splitlines(), calls[:count])
                     self.assertNotIn("Alt user provisioned successfully", res.stdout)
 
 

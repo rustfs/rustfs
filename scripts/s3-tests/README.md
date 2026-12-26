@@ -94,7 +94,7 @@ Connect to an already running RustFS service:
 DEPLOY_MODE=existing S3_HOST=127.0.0.1 S3_PORT=9000 ./scripts/s3-tests/run.sh
 
 # Connect to remote service
-DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 ./scripts/s3-tests/run.sh
+DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 RUSTFS_ADMIN_ENDPOINT=https://admin.example.com ./scripts/s3-tests/run.sh
 ```
 
 **Behavior**:
@@ -137,6 +137,9 @@ DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 ./scripts/s3-tests/run.s
 - `S3_REGION`: S3 region (default: `us-east-1`)
 - `S3_HOST`: S3 service host (default: `127.0.0.1`)
 - `S3_PORT`: S3 service port (default: `9000`)
+- `S3_ADMIN_PORT`: Loopback management port for a server started by this harness (default: `9001`). The runner uses curl with `--aws-sigv4` to create the alternate user and assign its policy there. It verifies the user with ListBuckets on the S3 endpoint.
+- `RUSTFS_ADMIN_ENDPOINT`: Trusted HTTP or HTTPS management origin for `DEPLOY_MODE=existing`. Omit it only for older servers that accept management calls on the S3 endpoint. With `RUSTFS_ADMIN_LEGACY_ON_S3=false`, an existing service requires this setting. A failed write is never retried against another endpoint.
+- `RUSTFS_ADMIN_LEGACY_ON_S3`: Set to `true` when running an older binary that only supports provisioning on the data endpoint.
 
 ### Test Parameters
 

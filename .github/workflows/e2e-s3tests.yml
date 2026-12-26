@@ -113,6 +113,7 @@ env:
   S3_REGION: us-east-1
   S3_HOST: 127.0.0.1
   S3_PORT: "9000"
+  RUSTFS_ADMIN_ENDPOINT: http://127.0.0.1:9001
 
   RUST_LOG: info
   PLATFORM: linux/amd64
@@ -214,6 +215,7 @@ jobs:
           docker run -d --name rustfs-single \
             --network rustfs-net \
             -p "${S3_PORT}:9000" \
+            -p "127.0.0.1:9001:9001" \
             -e RUSTFS_ADDRESS=0.0.0.0:9000 \
             -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
             -e RUSTFS_SECRET_KEY="${S3_SECRET_KEY}" \
@@ -250,6 +252,7 @@ jobs:
             rustfs1:
               <<: *rustfs-node
               hostname: rustfs1
+              ports: ["127.0.0.1:9001:9001"]
               volumes: [rustfs1-data:/data]
             rustfs2:
               <<: *rustfs-node

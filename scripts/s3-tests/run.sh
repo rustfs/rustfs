@@ -38,6 +38,7 @@ S3_ALT_SECRET_KEY="${S3_ALT_SECRET_KEY:-rustfsalt}"
 S3_REGION="${S3_REGION:-us-east-1}"
 S3_HOST="${S3_HOST:-127.0.0.1}"
 S3_PORT="${S3_PORT:-9000}"
+S3_ADMIN_PORT="${S3_ADMIN_PORT:-9001}"
 
 # Keep the compatibility harness focused on foreground S3 API behavior.
 # The background scanner can race short-lived test buckets and add avoidable
@@ -291,6 +292,9 @@ Environment Variables:
   RUSTFS_BINARY          - Path to RustFS binary (for binary mode, default: ./target/release/rustfs)
   S3_HOST                - S3 service host (default: 127.0.0.1)
   S3_PORT                - S3 service port (default: 9000)
+  S3_ADMIN_PORT          - Local management port for a managed server (default: 9001)
+  RUSTFS_ADMIN_ENDPOINT  - Management origin for DEPLOY_MODE=existing (legacy default: S3 origin)
+  RUSTFS_ADMIN_LEGACY_ON_S3 - Set true to provision through S3 with an older binary
   S3_ACCESS_KEY          - Main user access key (default: rustfsadmin)
   S3_SECRET_KEY          - Main user secret key (default: rustfsadmin)
   S3_ALT_ACCESS_KEY      - Alt user access key (default: rustfsalt)
@@ -339,7 +343,7 @@ Examples:
   DEPLOY_MODE=docker $0
 
   # Use existing service
-  DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 $0
+  DEPLOY_MODE=existing S3_HOST=192.168.1.100 S3_PORT=9000 RUSTFS_ADMIN_ENDPOINT=https://admin.example.com $0
 
   # Force rebuild in build mode
   $0 --no-cache
@@ -473,6 +477,37 @@ if [[ ( "$DEPLOY_MODE" == binary || "$DEPLOY_MODE" == build ) &&
     S3_ENDPOINT="https://${S3_HOST}:${S3_PORT}"
 fi
 
+# Select the provisioning origin before the first signed request. Never retry a
+# management write on the data listener after a failed request.
+if [[ "$DEPLOY_MODE" == existing ]]; then
+    if [[ "${RUSTFS_ADMIN_LEGACY_ON_S3:-}" == false && -z "${RUSTFS_ADMIN_ENDPOINT:-}" ]]; then
+        echo "Set RUSTFS_ADMIN_ENDPOINT for a split service" >&2
+        exit 1
+    fi
+    ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT-${S3_ENDPOINT}}"
+    ADMIN_ENDPOINT="${ADMIN_ENDPOINT%/}"
+    python3 - "$ADMIN_ENDPOINT" <<'PY'
+import sys
+from urllib.parse import urlsplit
+
+try:
+    url = urlsplit(sys.argv[1])
+    valid = (url.scheme in ("http", "https") and url.hostname and url.port != 0
+             and url.username is None and not (url.path or url.query or url.fragment)
+             and sys.argv[1] == f"{url.scheme}://{url.netloc}")
+except ValueError:
+    valid = False
+if not valid:
+    sys.exit("RUSTFS_ADMIN_ENDPOINT must be an HTTP(S) origin")
+PY
+elif [[ "${RUSTFS_ADMIN_LEGACY_ON_S3:-}" == true ]]; then
+    ADMIN_ENDPOINT="$S3_ENDPOINT"
+else
+    export RUSTFS_ADMIN_LEGACY_ON_S3=false
+    export RUSTFS_CONSOLE_ADDRESS="127.0.0.1:${S3_ADMIN_PORT}"
+    ADMIN_ENDPOINT="${S3_ENDPOINT%%:*}://${RUSTFS_CONSOLE_ADDRESS}"
+fi
+
 # Start RustFS based on deployment mode
 if [ "${DEPLOY_MODE}" = "existing" ]; then
     log_info "Using existing RustFS service at ${S3_HOST}:${S3_PORT}"
@@ -602,7 +637,10 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
     docker run -d --name "${CONTAINER_NAME}" \
         --network "${NETWORK_NAME}" \
         -p "${S3_PORT}:9000" \
+        -p "127.0.0.1:${S3_ADMIN_PORT}:9001" \
         -e RUSTFS_ADDRESS=0.0.0.0:9000 \
+        -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 \
+        -e RUSTFS_ADMIN_LEGACY_ON_S3 \
         -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
         -e RUSTFS_SECRET_KEY="${S3_SECRET_KEY}" \
         -e RUSTFS_SSE_S3_MASTER_KEY="${RUSTFS_SSE_S3_MASTER_KEY}" \
@@ -690,9 +728,9 @@ check_server_ready_from_log() {
 # Keep the test trust root local to probes and provisioning, away from package installers.
 s3_curl() {
     if [[ -n "$S3_TLS_DIR" ]]; then
-        curl --cacert "$S3_TLS_DIR/rustfs_cert.pem" "$@"
+        curl --disable --cacert "$S3_TLS_DIR/rustfs_cert.pem" "$@"
     else
-        curl "$@"
+        curl --disable "$@"
     fi
 }
 
@@ -997,12 +1035,16 @@ fi
 
 # Provision alt user (required by suite)
 log_info "Provisioning alt user..."
-provision_awscurl() {
+provision_error_element='<([[:alnum:]_.-]+:)?Error([[:space:]/>])'
+# awscurl 0.44 encodes '%' again when signing a pre-escaped query. Sign
+# management URLs exactly as sent, including literal '+' and '&' in user IDs.
+admin_put() {
     local desc="$1"
     shift
     local response
-    local error_element='<([[:alnum:]_.-]+:)?Error([[:space:]/>])'
-    if ! response=$(s3_awscurl --fail-with-body "$@" 2>/dev/null) || [[ "$response" =~ $error_element ]]; then
+    if ! response=$(s3_curl --silent --max-time 30 --write-out '%{http_code}' \
+        --aws-sigv4 "aws:amz:${S3_REGION}:s3" --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
+        -X PUT "$@" 2>/dev/null) || [[ ! "$response" =~ 2[0-9][0-9]$ || "$response" =~ $provision_error_element ]]; then
         log_error "$desc"
         return 1
     fi
@@ -1010,33 +1052,26 @@ provision_awscurl() {
 
 alt_user_payload=$(python3 -c 'import json, os; print(json.dumps({"secretKey": os.environ["S3_ALT_SECRET_KEY"], "status": "enabled"}))')
 alt_user_query=$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["S3_ALT_ACCESS_KEY"], safe=""))')
-provision_awscurl "Failed to add alt user" \
-    --service s3 \
-    --region "${S3_REGION}" \
-    --access_key "${S3_ACCESS_KEY}" \
-    --secret_key "${S3_SECRET_KEY}" \
-    -X PUT \
+admin_put "Failed to add alt user" \
     -H 'Content-Type: application/json' \
     -d "$alt_user_payload" \
-    "${S3_ENDPOINT}/rustfs/admin/v3/add-user?accessKey=${alt_user_query}" || exit 1
+    "${ADMIN_ENDPOINT}/rustfs/admin/v3/add-user?accessKey=${alt_user_query}" || exit 1
 
 # Explicitly attach built-in policy via policy mapping
-provision_awscurl "Failed to set user policy" \
-    --service s3 \
-    --region "${S3_REGION}" \
-    --access_key "${S3_ACCESS_KEY}" \
-    --secret_key "${S3_SECRET_KEY}" \
-    -X PUT \
-    "${S3_ENDPOINT}/rustfs/admin/v3/set-user-or-group-policy?policyName=readwrite&userOrGroup=${alt_user_query}&isGroup=false" || exit 1
+admin_put "Failed to set user policy" \
+    "${ADMIN_ENDPOINT}/rustfs/admin/v3/set-user-or-group-policy?isGroup=false&policyName=readwrite&userOrGroup=${alt_user_query}" || exit 1
 
 # Sanity check: alt user can list buckets
-provision_awscurl "Alt user cannot list buckets" \
+if ! alt_buckets=$(s3_awscurl --fail-with-body \
     --service s3 \
     --region "${S3_REGION}" \
     --access_key "${S3_ALT_ACCESS_KEY}" \
     --secret_key "${S3_ALT_SECRET_KEY}" \
     -X GET \
-    "${S3_ENDPOINT}/" || exit 1
+    "${S3_ENDPOINT}/" 2>/dev/null) || [[ "$alt_buckets" =~ $provision_error_element ]]; then
+    log_error "Alt user cannot list buckets"
+    exit 1
+fi
 
 log_info "Alt user provisioned successfully"
 
