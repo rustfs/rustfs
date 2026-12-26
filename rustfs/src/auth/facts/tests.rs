@@ -908,6 +908,47 @@ async fn bucket_key_enabled_header_condition_uses_canonical_boolean_spelling() {
 }
 
 #[tokio::test]
+async fn kms_key_id_header_condition_uses_storage_canonical_key_id() {
+    use rustfs_policy::policy::Policy;
+
+    let now = OffsetDateTime::now_utc();
+    let credentials = credentials(Who::User);
+    let root = root_access_key();
+    let deny = Policy::parse_config(
+        br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"]},
+            {"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"key-1"}}}
+        ]}"#,
+    )
+    .expect("Deny policy parses");
+    for (raw, canonical) in [
+        ("arn:aws:kms:key-1", "key-1"),
+        ("key-1", "key-1"),
+        (
+            "arn:aws:kms:eu-north-1:111122223333:key/key-1",
+            "arn:aws:kms:eu-north-1:111122223333:key/key-1",
+        ),
+    ] {
+        let facts = Case::new("kms_key", Who::User)
+            .header("x-amz-server-side-encryption-aws-kms-key-id", raw)
+            .facts(now);
+        let principal = AuthzPrincipal::new(&credentials, &root);
+        let conditions = build_conditions(&principal, &facts);
+        assert_eq!(
+            conditions.get("x-amz-server-side-encryption-aws-kms-key-id"),
+            Some(&vec![canonical.to_owned()]),
+            "{raw}"
+        );
+        let denied = !deny.is_allowed(&build_args(&principal, &facts, &conditions)).await;
+        assert_eq!(
+            denied,
+            canonical == "key-1",
+            "{raw}: the KMS key-id condition must evaluate the key id storage authorizes and records"
+        );
+    }
+}
+
+#[tokio::test]
 async fn null_source_ip_deny_matches_missing_and_untrusted_client_addresses() {
     use rustfs_policy::policy::Policy;
 

@@ -738,14 +738,6 @@ fn multipart_sse_condition_values(metadata: &HashMap<String, String>) -> HashMap
             values.insert(header.to_owned(), vec![value.clone()]);
         }
     }
-    // An SSE-KMS upload that did not record a bucket-key flag did not enable a bucket key.
-    if metadata
-        .get("x-amz-server-side-encryption")
-        .is_some_and(|value| value.eq_ignore_ascii_case("aws:kms"))
-        && !values.contains_key("x-amz-server-side-encryption-bucket-key-enabled")
-    {
-        values.insert("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), vec!["false".to_owned()]);
-    }
     values
 }
 
@@ -1232,10 +1224,20 @@ mod multipart_sse_tests {
             ("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned()),
             ("x-amz-server-side-encryption-aws-kms-key-id".to_owned(), "key-1".to_owned()),
         ]);
+        assert!(
+            !multipart_sse_condition_values(&kms_without_bucket_key)
+                .contains_key("x-amz-server-side-encryption-bucket-key-enabled"),
+            "an SSE-KMS upload started without a bucket-key header keeps the condition absent"
+        );
+        let kms_with_disabled_bucket_key = HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned()),
+            ("x-amz-server-side-encryption-aws-kms-key-id".to_owned(), "key-1".to_owned()),
+            ("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), "false".to_owned()),
+        ]);
         assert_eq!(
-            multipart_sse_condition_values(&kms_without_bucket_key).get("x-amz-server-side-encryption-bucket-key-enabled"),
+            multipart_sse_condition_values(&kms_with_disabled_bucket_key).get("x-amz-server-side-encryption-bucket-key-enabled"),
             Some(&vec!["false".to_owned()]),
-            "an SSE-KMS upload without a bucket-key flag evaluates bucket-key-enabled as false"
+            "an explicit bucket-key opt-out is recorded on the upload and evaluated as false"
         );
         let sse_s3 = HashMap::from([("x-amz-server-side-encryption".to_owned(), "AES256".to_owned())]);
         assert!(

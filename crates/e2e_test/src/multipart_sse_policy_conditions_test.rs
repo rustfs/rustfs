@@ -128,6 +128,7 @@ fn bucket_policy_with_conditional_put(principal: Option<&str>, bucket: &str, pre
 
 fn bucket_policy_with_sse_kms_conditions(bucket: &str, prefix: &str, kms_key_id: &str) -> String {
     let resource = format!("arn:aws:s3:::{bucket}/{prefix}*");
+    let direct_resource = format!("arn:aws:s3:::{bucket}/direct/*");
     serde_json::json!({
         "Version": "2012-10-17",
         "Statement": [
@@ -140,6 +141,18 @@ fn bucket_policy_with_sse_kms_conditions(bucket: &str, prefix: &str, kms_key_id:
                         "s3:x-amz-server-side-encryption": "aws:kms",
                         "s3:x-amz-server-side-encryption-aws-kms-key-id": kms_key_id,
                         "s3:x-amz-server-side-encryption-bucket-key-enabled": "true"
+                    }
+                }
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:PutObject"],
+                "Resource": [direct_resource],
+                "Condition": {
+                    "StringEquals": {
+                        "s3:x-amz-server-side-encryption": "aws:kms",
+                        "s3:x-amz-server-side-encryption-aws-kms-key-id": kms_key_id,
+                        "s3:x-amz-server-side-encryption-bucket-key-enabled": "false"
                     }
                 }
             },
@@ -537,6 +550,57 @@ async fn test_sse_s3_put_object_condition_allows_encrypted_multipart_after_initi
         "later multipart requests must evaluate the bucket-key and KMS key conditions from the upload"
     );
     assert_eq!(kms_completion.ssekms_key_id(), Some(kms_key_id.as_str()));
+
+    let direct_key = "direct/no-bucket-key.bin";
+    assert_s3_error(
+        kms_client
+            .create_multipart_upload()
+            .bucket(&kms_bucket)
+            .key(direct_key)
+            .server_side_encryption(ServerSideEncryption::AwsKms)
+            .ssekms_key_id(&kms_key_id)
+            .send()
+            .await,
+        "AccessDenied",
+        403,
+        "a bucket-key policy requiring false must reject an omitted bucket-key header",
+    );
+    let direct_created = kms_client
+        .create_multipart_upload()
+        .bucket(&kms_bucket)
+        .key(direct_key)
+        .server_side_encryption(ServerSideEncryption::AwsKms)
+        .ssekms_key_id(&kms_key_id)
+        .bucket_key_enabled(false)
+        .send()
+        .await?;
+    let direct_upload_id = direct_created.upload_id().ok_or("missing direct upload id")?.to_string();
+    let direct_part = kms_client
+        .upload_part()
+        .bucket(&kms_bucket)
+        .key(direct_key)
+        .upload_id(&direct_upload_id)
+        .part_number(1)
+        .body(ByteStream::from_static(b"direct bucket-key disabled"))
+        .send()
+        .await?;
+    let direct_etag = direct_part.e_tag().ok_or("missing ETag on direct UploadPart")?.to_string();
+    let direct_completed = CompletedMultipartUpload::builder()
+        .parts(CompletedPart::builder().part_number(1).set_e_tag(Some(direct_etag)).build())
+        .build();
+    let direct_completion = kms_client
+        .complete_multipart_upload()
+        .bucket(&kms_bucket)
+        .key(direct_key)
+        .upload_id(&direct_upload_id)
+        .multipart_upload(direct_completed)
+        .send()
+        .await?;
+    assert_ne!(
+        direct_completion.bucket_key_enabled(),
+        Some(true),
+        "an explicit bucket-key opt-out is persisted and later multipart requests evaluate false"
+    );
 
     let presigned_key = "tasks/presigned-bucket-key.bin";
     let presign_uri: http::Uri = format!(

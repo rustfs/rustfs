@@ -732,6 +732,13 @@ pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts
                 }
             }
         }
+        if name == "x-amz-server-side-encryption-aws-kms-key-id" {
+            // Storage authorizes and records the key id reduced by
+            // `requested_sse_kms_key_id`; conditions must evaluate that same key id.
+            for value in &mut values {
+                *value = rustfs_sse::requested_sse_kms_key_id(std::mem::take(value));
+            }
+        }
         args.insert(name.to_owned(), values);
     }
 

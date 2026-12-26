@@ -63,6 +63,19 @@ fn create_multipart_upload_metadata(
 /// Unlike single PUT there is no `MIN_DISK_COMPRESSIBLE_SIZE` floor here: the total
 /// object size is unknown at CreateMultipartUpload time, so tiny multipart objects pay
 /// the (harmless) framing overhead. This is a deliberate trade-off, not a bug.
+/// Record an explicit Bucket Key opt-out on an SSE-KMS upload so later multipart
+/// requests evaluate the same `"false"` condition value that initiation saw.
+/// An omitted header stays absent rather than being synthesized as `"false"`.
+fn record_explicit_bucket_key_disabled(
+    metadata: &mut HashMap<String, String>,
+    sse_type: rustfs_sse::SSEType,
+    bucket_key_enabled: Option<bool>,
+) {
+    if sse_type == rustfs_sse::SSEType::SseKms && bucket_key_enabled == Some(false) {
+        metadata.insert(rustfs_sse::BUCKET_KEY_HEADER.to_owned(), "false".to_owned());
+    }
+}
+
 fn should_advertise_session_compression(multipart_enabled: bool, ciphertext_passthrough: bool, disk_compressible: bool) -> bool {
     multipart_enabled && !ciphertext_passthrough && disk_compressible
 }
@@ -390,6 +403,7 @@ impl DefaultMultipartUsecase {
                     let ssekms_key_id = material.response_kms_key_id();
 
                     let mut encryption_metadata = encryption_material_to_metadata(&material)?;
+                    record_explicit_bucket_key_disabled(&mut encryption_metadata, material.sse_type, bucket_key_enabled);
                     if material.key_kind == EncryptionKeyKind::Object {
                         mark_encrypted_multipart_metadata(&mut encryption_metadata);
                     }
@@ -690,6 +704,21 @@ mod tests {
             Ok(_) => panic!("invalid storage class must be rejected"),
         };
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidStorageClass);
+    }
+
+    #[test]
+    fn create_multipart_upload_records_explicit_bucket_key_disabled() {
+        let mut metadata = HashMap::new();
+        record_explicit_bucket_key_disabled(&mut metadata, rustfs_sse::SSEType::SseKms, Some(false));
+        assert_eq!(metadata.get(rustfs_sse::BUCKET_KEY_HEADER).map(String::as_str), Some("false"));
+
+        let mut omitted = HashMap::new();
+        record_explicit_bucket_key_disabled(&mut omitted, rustfs_sse::SSEType::SseKms, None);
+        assert!(omitted.is_empty(), "an omitted header must stay absent");
+
+        let mut sse_s3 = HashMap::new();
+        record_explicit_bucket_key_disabled(&mut sse_s3, rustfs_sse::SSEType::SseS3, Some(false));
+        assert!(sse_s3.is_empty(), "bucket-key conditions only apply to SSE-KMS");
     }
 
     #[test]
