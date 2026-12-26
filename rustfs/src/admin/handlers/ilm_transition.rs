@@ -1540,7 +1540,7 @@ fn start_manual_transition_job(
     options: ManualTransitionRunOptions,
 ) -> BoxFuture<'static, S3Result<StartManualTransitionJobResult>> {
     async move {
-        let job_id = Uuid::new_v4();
+        let job_id = options.job_id.unwrap_or_else(Uuid::new_v4);
         let record = ManualTransitionJobRecord::new(job_id, &bucket, &options, manual_transition_owner_id());
         save_manual_transition_job_record(store.clone(), &record)
             .await

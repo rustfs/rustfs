@@ -46,7 +46,7 @@ pub(super) fn etag(deployment: Uuid, name: &str, evidence: &impl Serialize) -> S
     Ok(format!("\"{}\"", faster_hex::hex_string(&Sha256::digest(bytes))))
 }
 
-fn job_view(deployment: Uuid, record: &ManualTransitionJobRecord, lost_lease: bool) -> S3Result<Value> {
+pub(super) fn job_view(deployment: Uuid, record: &ManualTransitionJobRecord, lost_lease: bool) -> S3Result<Value> {
     let name = format!("transitionJobs/{}", record.job_id);
     let state = match record.state {
         ManualTransitionJobState::Running if lost_lease => "UNKNOWN",
