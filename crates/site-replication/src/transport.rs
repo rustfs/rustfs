@@ -417,6 +417,40 @@ pub struct PeerTransport {
 }
 
 impl PeerTransport {
+    /// A registered origin can outlive its deployment. Confirm the live peer
+    /// once per replay batch, before sending any queued changes. The individual
+    /// writes still recheck the local registration and topology.
+    pub(crate) async fn for_replay(
+        host: &'static dyn SiteReplicationHost,
+        peer: &PeerInfo,
+        access_key: &str,
+        secret_key: &str,
+    ) -> S3Result<Self> {
+        let unconfirmed =
+            || S3Error::with_message(S3ErrorCode::PreconditionFailed, "site replication peer identity not confirmed");
+        let expected = Uuid::parse_str(&peer.deployment_id)
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or_else(unconfirmed)?;
+        let transport = Self::for_runtime_peer(host, peer).await?;
+        let (status, body) = PeerAdminRequest::get(
+            host,
+            &transport.connection,
+            "/rustfs/admin/v3/site-replication/metainfo?peer-state=true",
+            access_key,
+        )
+        .with_client(&transport.client)
+        .send_raw::<()>(secret_key, None)
+        .await?;
+        if status != StatusCode::OK
+            || !serde_json::from_slice::<SRInfo>(&body)
+                .is_ok_and(|info| Uuid::parse_str(&info.deployment_id).ok() == Some(expected))
+        {
+            return Err(unconfirmed());
+        }
+        Ok(transport)
+    }
+
     pub fn for_runtime_peer<'a>(host: &'static dyn SiteReplicationHost, peer: &'a PeerInfo) -> BoxFuture<'a, S3Result<Self>> {
         Box::pin(async move {
             let connection = runtime_peer_admin_connection(host, peer).await?;

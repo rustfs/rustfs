@@ -928,7 +928,7 @@ pub const SITE_REPLICATION_RETRY_DRAIN_BASE_BACKOFF_SECS: i64 = 600;
 /// converges at the next tick instead of waiting out this ceiling.
 pub const SITE_REPLICATION_RETRY_DRAIN_MAX_BACKOFF_SECS: i64 = 86_400;
 
-/// Bound a background drain round to one complete bucket bootstrap chain:
+/// Bound replay writes after the peer-state read to one complete bucket bootstrap chain:
 /// make, at most nine metadata records, then replication configuration.
 /// Larger snapshots and topology edits remain queued for operator repair.
 pub const SITE_REPLICATION_RETRY_DRAIN_MAX_REQUESTS_PER_PEER: usize = 11;
@@ -1970,7 +1970,14 @@ fn drain_site_replication_retry_queue_lightweight_locked(
                     if retry_drain_request_count(&action, Some(&plan)) > SITE_REPLICATION_RETRY_DRAIN_MAX_REQUESTS_PER_PEER {
                         return (0, 0);
                     }
-                    let transport = match PeerTransport::for_runtime_peer(host, &peer).await {
+                    let transport = match PeerTransport::for_replay(
+                        host,
+                        &peer,
+                        &runtime.state.service_account_access_key,
+                        &runtime.service_account_secret_key,
+                    )
+                    .await
+                    {
                         Ok(transport) => transport,
                         Err(err) => {
                             enqueue_site_replication_retry_event(host, &peer, &event.path, &err).await;
@@ -2053,7 +2060,14 @@ pub fn drain_site_replication_retry_queue_locked(
             Some(async move {
                 let mut settled = 0usize;
                 let mut failures = 0usize;
-                let transport = match PeerTransport::for_runtime_peer(host, &peer).await {
+                let transport = match PeerTransport::for_replay(
+                    host,
+                    &peer,
+                    &runtime.state.service_account_access_key,
+                    &runtime.service_account_secret_key,
+                )
+                .await
+                {
                     Ok(transport) => transport,
                     Err(err) => {
                         // Record the attempt so backoff advances for an unreachable

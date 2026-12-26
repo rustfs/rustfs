@@ -4340,6 +4340,61 @@ async fn retry_send(peer: &PeerInfo, transport: &PeerTransport) -> S3Result<bool
 
 #[tokio::test]
 #[serial]
+async fn replay_requires_the_registered_deployment_on_the_live_management_connection() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let peer = retry_peer();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let actual = serde_json::json!({"deploymentID": peer.deployment_id});
+    let other = serde_json::json!({"deploymentID": Uuid::new_v4().to_string()});
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        for (status, body, allowed) in [
+            ("403 Forbidden", actual.to_string(), false),
+            ("200 OK", serde_json::json!({"deploymentID": Uuid::nil()}).to_string(), false),
+            ("200 OK", "{}".to_string(), false),
+            ("200 OK", "not json".to_string(), false),
+            ("200 OK", other.to_string(), false),
+            ("200 OK", actual.to_string(), true),
+        ] {
+            let respond = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "GET /minio/admin/v3/site-replication/metainfo?peer-state=true HTTP/1.1\r\n");
+                let mut signed = false;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    signed |= line.to_ascii_lowercase().starts_with("authorization: aws4-hmac-sha256 ");
+                }
+                assert!(signed);
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let request = RETRY_CONFIG.scope(
+                retry_config(&peer, &endpoint, 1),
+                PeerTransport::for_replay(&TEST_HOST, &peer, "test-access", "test-secret"),
+            );
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(request, respond) })
+                .await
+                .expect("signed peer-state read");
+            if allowed {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(error) if error.code() == &S3ErrorCode::PreconditionFailed));
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
 async fn repair_stops_at_a_changed_registration_and_resumes_on_the_new_transport() {
     let (old, reached_old, old_server) = spawn_reached_probe_peer().await;
     let (new, reached_new, new_server) = spawn_reached_probe_peer().await;

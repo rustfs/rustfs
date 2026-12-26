@@ -880,7 +880,16 @@ pub fn execute_site_replication_repair_locked(
             peer.deployment_id != request.local_peer.deployment_id
                 && !same_identity_endpoint(&peer.endpoint, &request.local_peer.endpoint)
         }) {
-            let transport = match PeerTransport::for_runtime_peer(host, peer).await {
+            if operation
+                .sites
+                .get(&peer.deployment_id)
+                .is_some_and(|site| site.families.values().all(|family| family.succeeded == family.planned))
+            {
+                continue;
+            }
+            let verified =
+                PeerTransport::for_replay(host, peer, &state.service_account_access_key, &service_account_secret_key).await;
+            let transport = match verified {
                 Ok(transport) => transport,
                 Err(err) => {
                     let error = err.to_string();
