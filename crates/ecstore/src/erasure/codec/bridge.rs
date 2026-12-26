@@ -169,7 +169,7 @@ impl RustfsCodecDecodeEngine {
         // All slots must be present here: the verification path reconstructs
         // missing parity alongside data (see `reconstruct_into`), so a `None`
         // slot is an internal invariant violation, not a degraded-read state.
-        let mut shard_refs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(self.data_shards + self.parity_shards);
+        let mut shard_refs: SmallVec<&[u8], 16> = SmallVec::with_capacity(self.data_shards + self.parity_shards);
         for (index, shard) in shards.iter().enumerate() {
             let shard = shard.as_ref().ok_or_else(|| {
                 io::Error::new(
@@ -241,7 +241,7 @@ impl ErasureDecodeEngine for RustfsCodecDecodeEngine {
 
         let needs_source_parity_verification = available > self.data_shards;
         let codec = self.codec()?;
-        let mut missing_parity: SmallVec<[usize; 16]> = SmallVec::new();
+        let mut missing_parity: SmallVec<usize, 16> = SmallVec::new();
         if needs_source_parity_verification {
             missing_parity.extend(
                 shards

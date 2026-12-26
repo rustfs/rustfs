@@ -86,6 +86,25 @@ impl ResourceSet {
         false
     }
 
+    pub(crate) async fn is_match_s3_bucket_wildcard_with_unresolved(
+        &self,
+        bucket: &str,
+        conditions: &HashMap<String, Vec<String>>,
+        resolver: Option<&dyn PolicyVariableResolver>,
+        unresolved_matches: bool,
+    ) -> bool {
+        for re in self.0.iter() {
+            if re
+                .is_match_s3_bucket_wildcard_with_unresolved(bucket, conditions, resolver, unresolved_matches)
+                .await
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+
     pub async fn match_resource(&self, resource: &str) -> bool {
         for re in self.0.iter() {
             if re.match_resource(resource).await {
@@ -560,6 +579,38 @@ impl Resource {
         }
 
         false
+    }
+
+    pub(crate) async fn is_match_s3_bucket_wildcard_with_unresolved(
+        &self,
+        bucket: &str,
+        conditions: &HashMap<String, Vec<String>>,
+        resolver: Option<&dyn PolicyVariableResolver>,
+        unresolved_matches: bool,
+    ) -> bool {
+        let pattern = match self {
+            Resource::All => return true,
+            Resource::S3(s) => s.as_str(),
+            Resource::Kms(_) | Resource::S3Vectors(_) => return false,
+        };
+
+        let cp = path::clean(bucket);
+        if cp == "." || cp.contains('/') {
+            return false;
+        }
+        let mut bucket_wildcard = String::with_capacity(cp.len() + 1);
+        bucket_wildcard.push_str(&cp);
+        bucket_wildcard.push('/');
+
+        if !pattern.contains("${") {
+            return resource_bytes_match(pattern.as_bytes(), &bucket_wildcard, true);
+        }
+
+        if let Some(tokens) = resolve_resource_tokens(pattern, conditions, resolver, 0).await {
+            resource_tokens_match(&tokens, &bucket_wildcard, true)
+        } else {
+            unresolved_matches
+        }
     }
 
     pub async fn match_resource(&self, resource: &str) -> bool {

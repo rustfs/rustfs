@@ -3130,7 +3130,11 @@ where
             Action::S3VectorsAction(action) => action != S3VectorsAction::AllActions,
             _ => false,
         };
-        if args.account.is_empty() || args.deny_only || !concrete_action {
+        if args.account.is_empty()
+            || args.deny_only
+            || !concrete_action
+            || (potential && matches!(args.action, Action::S3VectorsAction(_)))
+        {
             return Err(IamError::InvalidArgument);
         }
         let shape_args = Args {
@@ -3187,6 +3191,15 @@ where
             is_owner: false,
             ..args.clone()
         };
+        // Per AWS S3, the owner (root or parent=root) may bypass an explicit bucket-policy
+        // Deny only for the bucket policy APIs so a misconfigured policy stays recoverable.
+        let owner_bypass_policy_deny = auth.owner
+            && matches!(
+                effective_args.action,
+                Action::S3Action(
+                    S3Action::GetBucketPolicyAction | S3Action::PutBucketPolicyAction | S3Action::DeleteBucketPolicyAction
+                )
+            );
         let bucket_args = BucketPolicyArgs {
             account: effective_args.account,
             groups: effective_args.groups,
@@ -3196,7 +3209,9 @@ where
             conditions: effective_args.conditions,
             is_owner: true,
         };
-        if let Some(policy) = resource_policy {
+        if let Some(policy) = resource_policy
+            && !owner_bypass_policy_deny
+        {
             if potential {
                 if bucket_policy_blocks_action_potential(
                     policy,
@@ -4685,6 +4700,100 @@ mod tests {
                 request.is_owner = true;
                 let resource = resource_policy(&session.access_key, "Allow");
                 assert!(matches!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await, Ok(false)));
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn potential_resource_policy_rejects_s3vectors_actions() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let root = crate::root_credentials::credentials().expect("test root credentials");
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(&root.access_key, &claims, &conditions);
+                request.is_owner = true;
+                let allow = resource_policy(&root.access_key, "Allow");
+                let direct = iam.is_allowed_potential_with_resource_policy(&request, Some(&allow)).await;
+                assert!(
+                    matches!(direct, Err(Error::InvalidArgument)),
+                    "direct potential check must reject S3 Vectors actions: {direct:?}"
+                );
+                let prepared = iam
+                    .prepare_resource_policy_auth_for_args(&request)
+                    .await
+                    .expect("prepare resource-policy auth");
+                let prepared_result = iam
+                    .is_allowed_potential_with_prepared_resource_policy(&prepared, &request, Some(&allow))
+                    .await;
+                assert!(
+                    matches!(prepared_result, Err(Error::InvalidArgument)),
+                    "prepared potential check must reject S3 Vectors actions: {prepared_result:?}"
+                );
+                let concrete = iam.is_allowed_with_resource_policy(&request, Some(&allow)).await;
+                assert!(
+                    matches!(concrete, Ok(true)),
+                    "concrete S3 Vectors authorization remains supported: {concrete:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn owner_bucket_policy_actions_bypass_explicit_bucket_policy_deny() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let root = crate::root_credentials::credentials().expect("test root credentials");
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(&root.access_key, &claims, &conditions);
+                request.is_owner = true;
+                request.bucket = "bucket";
+                request.object = "";
+                for (action, name) in [
+                    (S3Action::GetBucketPolicyAction, "s3:GetBucketPolicy"),
+                    (S3Action::PutBucketPolicyAction, "s3:PutBucketPolicy"),
+                    (S3Action::DeleteBucketPolicyAction, "s3:DeleteBucketPolicy"),
+                ] {
+                    request.action = Action::S3Action(action);
+                    let deny: BucketPolicy = serde_json::from_value(json!({
+                        "Version":"2012-10-17",
+                        "Statement":[{"Effect":"Deny","Principal":{"AWS":root.access_key.as_str()},
+                            "Action":name,"Resource":"*"}]
+                    }))
+                    .expect("parse bucket policy Deny");
+                    let concrete = iam.is_allowed_with_resource_policy(&request, Some(&deny)).await;
+                    assert!(matches!(concrete, Ok(true)), "{name}: {concrete:?}");
+                    let prepared = iam
+                        .prepare_resource_policy_auth_for_args(&request)
+                        .await
+                        .expect("prepare resource-policy auth");
+                    let prepared_result = iam
+                        .is_allowed_with_prepared_resource_policy(&prepared, &request, Some(&deny))
+                        .await;
+                    assert!(matches!(prepared_result, Ok(true)), "{name} prepared: {prepared_result:?}");
+                    let potential = iam.is_allowed_potential_with_resource_policy(&request, Some(&deny)).await;
+                    assert!(matches!(potential, Ok(true)), "{name} potential: {potential:?}");
+                }
+                request.action = Action::S3Action(S3Action::PutObjectAction);
+                let deny: BucketPolicy = serde_json::from_value(json!({
+                    "Version":"2012-10-17",
+                    "Statement":[{"Effect":"Deny","Principal":{"AWS":root.access_key.as_str()},
+                        "Action":"s3:PutObject","Resource":"*"}]
+                }))
+                .expect("parse bucket policy Deny");
+                let denied = iam.is_allowed_with_resource_policy(&request, Some(&deny)).await;
+                assert!(
+                    matches!(denied, Ok(false)),
+                    "owner bypass must not extend to other S3 actions: {denied:?}"
+                );
+                let potential = iam.is_allowed_potential_with_resource_policy(&request, Some(&deny)).await;
+                assert!(
+                    matches!(potential, Ok(false)),
+                    "owner bypass must not extend to other S3 actions in potential mode: {potential:?}"
+                );
             })
             .await;
         }

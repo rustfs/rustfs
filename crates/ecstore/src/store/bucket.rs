@@ -22,7 +22,7 @@ use crate::disk::{
     error::DiskError,
     error_reduce::{BUCKET_OP_IGNORED_ERRS, reduce_write_quorum_errs},
 };
-use crate::error::is_err_bucket_not_found;
+use crate::error::{is_err_bucket_not_found, is_err_strict_volume_not_found};
 use crate::runtime::sources as runtime_sources;
 use crate::set_disk::{BucketInfoQuorum, SetDisks, get_lock_acquire_timeout};
 use crate::storage_api_contracts::admin::DiskSetSelector;
@@ -2460,7 +2460,12 @@ impl ECStore {
         let existing_bucket_info = match self.get_bucket_info_from_sets(bucket, &BucketOptions::default()).await {
             Ok(info) => Some(info),
             Err(err) => {
-                if is_err_bucket_not_found(&err) {
+                let missing = if opts.create_only {
+                    is_err_strict_volume_not_found(&err)
+                } else {
+                    is_err_bucket_not_found(&err)
+                };
+                if missing {
                     None
                 } else {
                     return Err(to_object_err(err, vec![bucket]));
@@ -2468,6 +2473,9 @@ impl ECStore {
             }
         };
         let confirmed_missing = existing_bucket_info.is_none();
+        if opts.create_only && !confirmed_missing {
+            return Err(StorageError::BucketExists(bucket.to_string()));
+        }
         let mut retry_metadata = None;
         if confirmed_missing
             && !opts.no_lock

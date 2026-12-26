@@ -93,6 +93,8 @@ validate_numeric_env() {
 }
 
 compose() {
+    RUSTFS_HOST_UID="${RUSTFS_HOST_UID:-$(id -u)}" \
+    RUSTFS_HOST_GID="${RUSTFS_HOST_GID:-$(id -g)}" \
     docker compose -f "$COMPOSE_FILE" "$@"
 }
 
@@ -238,7 +240,7 @@ wait_tier_backend_ready() {
 up() {
     require_bin docker
     require_bin mc
-    mkdir -p deploy/data/decommission deploy/logs/decommission deploy/data/decommission-tier
+    mkdir -p deploy/data/decommission-tier
     compose up -d "$TIER_SERVICE_NAME" "$RUSTFS_SERVICE_NAME"
     wait_container_ready "$TIER_SERVICE_NAME"
     wait_tier_backend_ready

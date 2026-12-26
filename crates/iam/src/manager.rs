@@ -21,7 +21,10 @@ use crate::sys::{
 use crate::{
     cache::{Cache, CacheEntity, LockedCache},
     error::{Error as IamError, is_err_no_such_group, is_err_no_such_policy, is_err_no_such_user},
-    store::{GroupEdit, GroupInfo, MappedPolicy, Store, UserType, object::IAM_CONFIG_PREFIX},
+    store::{
+        GroupEdit, GroupInfo, MappedPolicy, Store, UserType,
+        object::{IAM_CONFIG_PREFIX, validate_iam_policy_name},
+    },
     sys::{
         MAX_SVCSESSION_POLICY_SIZE, SESSION_POLICY_NAME, SESSION_POLICY_NAME_EXTRACTED, SITE_REPLICATOR_CLAIM,
         SITE_REPLICATOR_SERVICE_ACCOUNT, STATUS_DISABLED, STATUS_ENABLED, UpdateServiceAccountOpts,
@@ -514,9 +517,7 @@ where
     }
 
     pub async fn get_policy_doc(&self, name: &str) -> Result<PolicyDoc> {
-        if name.is_empty() {
-            return Err(Error::InvalidArgument);
-        }
+        validate_iam_policy_name(name)?;
 
         self.cache
             .snapshot()
@@ -535,6 +536,9 @@ where
         if name.is_empty() {
             return Err(Error::InvalidArgument);
         }
+        if validate_iam_policy_name(name).is_err() {
+            return Ok(false);
+        }
         if self.cache.snapshot().policy_docs.contains_key(name) {
             return Ok(true);
         }
@@ -548,9 +552,7 @@ where
     }
 
     pub async fn delete_policy(&self, name: &str, is_from_notify: bool) -> Result<()> {
-        if name.is_empty() {
-            return Err(Error::InvalidArgument);
-        }
+        validate_iam_policy_name(name)?;
 
         if is_from_notify {
             let cache = self.cache.snapshot();
@@ -622,7 +624,8 @@ where
     /// local stamp would reject a newer source edit that was merely delivered
     /// later (backlog#2291). The returned stamp is the one persisted.
     pub async fn set_policy_at(&self, name: &str, policy: Policy, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
-        if name.is_empty() || policy.is_empty() {
+        validate_iam_policy_name(name)?;
+        if policy.is_empty() {
             return Err(Error::InvalidArgument);
         }
 
@@ -2500,6 +2503,7 @@ where
     }
 
     pub async fn policy_notification_handler(&self, policy: &str) -> Result<()> {
+        validate_iam_policy_name(policy)?;
         let mut m = HashMap::new();
         let started = tracing::enabled!(target: "rustfs_diag_iam_policy", tracing::Level::DEBUG).then(Instant::now);
         debug!(target: "rustfs_diag_iam_policy", policy, "Policy metadata read started");

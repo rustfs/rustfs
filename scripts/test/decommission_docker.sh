@@ -32,6 +32,7 @@ Environment:
   POOL0_CMDLINE            First pool cmdline. Default: ${POOL0_CMDLINE}
   POOL1_CMDLINE            Second pool cmdline. Default: ${POOL1_CMDLINE}
   HEALTH_TIMEOUT_SECONDS   Wait timeout. Default: ${HEALTH_TIMEOUT_SECONDS}
+  DECOMMISSION_BIND_DIRS   "missing" (default) or "existing": whether to pre-create the RustFS bind directories before compose up.
 
 Smoke flow:
   1. Start a local two-pool RustFS container
@@ -50,6 +51,8 @@ require_bin() {
 }
 
 compose() {
+    RUSTFS_HOST_UID="${RUSTFS_HOST_UID:-$(id -u)}" \
+    RUSTFS_HOST_GID="${RUSTFS_HOST_GID:-$(id -g)}" \
     docker compose -f "${COMPOSE_FILE}" "$@"
 }
 
@@ -87,7 +90,15 @@ configure_alias() {
 up() {
     require_bin docker
     require_bin mc
-    mkdir -p deploy/data/decommission deploy/data/decommission-tier deploy/logs/decommission
+    # By default leave the RustFS bind directories absent so `compose up`
+    # exercises the init service that creates and chowns missing host paths
+    # for the non-root user; "existing" covers the pre-created host path.
+    case "${DECOMMISSION_BIND_DIRS:-missing}" in
+        missing) ;;
+        existing) mkdir -p deploy/data/decommission deploy/logs/decommission ;;
+        *) echo "DECOMMISSION_BIND_DIRS must be missing or existing" >&2; exit 1 ;;
+    esac
+    mkdir -p deploy/data/decommission-tier
     compose up -d
     wait_healthy
     configure_alias

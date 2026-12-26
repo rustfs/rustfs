@@ -6067,8 +6067,47 @@ pub(crate) fn rename_source_is_missing(src_file_path: &Path, publication_root: &
     }
 }
 
+#[cfg(target_os = "macos")]
+fn open_macos_dir_below_publication_root(dir: &Path, publication_root: &PublicationRoot) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let relative = existing_base_directory_suffix(dir, publication_root.path())?;
+    let root_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let component_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current = rustix::fs::open(publication_root.path(), root_flags, Mode::empty()).map_err(io::Error::from)?;
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                current = openat(&current, name, component_flags, Mode::empty()).map_err(io::Error::from)?;
+            }
+            Component::CurDir => {}
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative disk path")),
+        }
+    }
+    Ok(current)
+}
+
 #[cfg(not(windows))]
-pub(crate) fn rename_source_is_missing(src_file_path: &Path, _publication_root: &PublicationRoot) -> bool {
+pub(crate) fn rename_source_is_missing(src_file_path: &Path, publication_root: &PublicationRoot) -> bool {
+    #[cfg(target_os = "macos")]
+    if src_file_path.as_os_str().len() > MACOS_PATH_LIMIT {
+        let Some(parent) = src_file_path.parent() else {
+            return false;
+        };
+        let Some(name) = src_file_path.file_name() else {
+            return false;
+        };
+        let parent_fd = match open_macos_dir_below_publication_root(parent, publication_root) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        };
+        return matches!(
+            rustix::fs::statat(&parent_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW),
+            Err(rustix::io::Errno::NOENT)
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = publication_root;
     matches!(std::fs::symlink_metadata(src_file_path), Err(err) if err.kind() == io::ErrorKind::NotFound)
 }
 
@@ -6397,7 +6436,7 @@ pub(crate) async fn fsync_dir_with_namespace_file_sync_limit(
 
 struct RenamePreparation {
     parent_guard: Option<ExistingBaseDirectoryGuard>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     publication_root: PublicationRoot,
     #[cfg(windows)]
     _source_parent_guard: ExistingBaseDirectoryGuard,
@@ -6434,7 +6473,7 @@ fn prepare_rename_with_retry(
         .transpose()?;
     Ok(RenamePreparation {
         parent_guard,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         publication_root: publication_root.clone(),
     })
 }
@@ -6579,6 +6618,8 @@ fn rename_prepared(_src_file_path: &Path, dst_file_path: &Path, preparation: &Re
                 preparation.parent_guard.as_ref(),
                 #[cfg(target_os = "linux")]
                 &source_parent,
+                #[cfg(target_os = "macos")]
+                &preparation.publication_root,
             );
             match rename_result {
                 Ok(()) => return Ok(()),
@@ -6619,6 +6660,7 @@ fn rename_into_existing_parent(
     dst_file_path: &Path,
     parent_guard: Option<&ExistingBaseDirectoryGuard>,
     #[cfg(target_os = "linux")] source_parent: &std::fs::File,
+    #[cfg(target_os = "macos")] publication_root: &PublicationRoot,
 ) -> io::Result<()> {
     record_native_publication(dst_file_path);
     use rustix::fs::renameat;
@@ -6642,7 +6684,21 @@ fn rename_into_existing_parent(
     let dst_name = dst_file_path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rename destination must have a file name"))?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let src_parent = if src_parent.as_os_str().len() > MACOS_PATH_LIMIT {
+        open_macos_dir_below_publication_root(src_parent, publication_root)?
+    } else {
+        rustix::fs::open(
+            src_parent,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let src_parent = rustix::fs::open(
         src_parent,
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
@@ -7101,13 +7157,16 @@ pub(in crate::disk) fn open_linux_relative(
 }
 
 #[cfg(target_os = "linux")]
-fn open_linux_relative_legacy(
+pub(in crate::disk) fn open_linux_relative_legacy(
     directory: &std::fs::File,
     relative: &Path,
     flags: rustix::fs::OFlags,
     mode: rustix::fs::Mode,
 ) -> io::Result<std::fs::File> {
     use rustix::fs::OFlags;
+    if linux_relative_path_has_invalid_component(relative) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative disk path"));
+    }
 
     let mut parent = None;
     let mut components = relative
@@ -8946,6 +9005,87 @@ pub(crate) fn replace_multipart_source_metadata_with_guard(
     )
 }
 
+#[cfg(target_os = "macos")]
+fn replace_multipart_source_metadata_macos_at(
+    parent: &Path,
+    parent_fd: &std::os::fd::OwnedFd,
+    staged_path: &Path,
+    staged_name: &str,
+    dst_path: &Path,
+    dst_name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat, renameat, statat, unlinkat};
+    use std::os::fd::AsFd;
+
+    record_native_publication(dst_path);
+    #[cfg(test)]
+    multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::Create, dst_path)?;
+    let mut file = std::fs::File::from(
+        openat(
+            parent_fd,
+            staged_name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map_err(io::Error::from)?,
+    );
+    let mut own_staged = true;
+    let write_and_rename = (|| -> io::Result<()> {
+        #[cfg(test)]
+        multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::Write, dst_path)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        #[cfg(test)]
+        multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::FileSync, dst_path)?;
+        #[cfg(test)]
+        {
+            *PREPARED_METADATA_SYNCS.lock().entry(dst_path.to_path_buf()).or_default() += 1;
+        }
+        {
+            let _sync = StageTimer::new(true, "disk_prepared_metadata_fdatasync");
+            file.sync_data()?;
+        }
+        let expected = fstat(&file).map_err(io::Error::from)?;
+        drop(file);
+        #[cfg(test)]
+        multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::Rename, dst_path)?;
+        #[cfg(any(test, feature = "test-util"))]
+        prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::PreparedRename, dst_path);
+        let current = match statat(parent_fd, staged_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(err) => {
+                own_staged = false;
+                return Err(io::Error::from(err));
+            }
+        };
+        if current.st_dev != expected.st_dev || current.st_ino != expected.st_ino {
+            own_staged = false;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "rename source identity changed while publication was prepared",
+            ));
+        }
+        let _listing_ticket = super::dir_listing_cache::DirMutationTicket::begin([staged_path, dst_path]);
+        let rename_started = rustfs_io_metrics::put_stage_timer();
+        let rename_res = renameat(parent_fd, staged_name, parent_fd, dst_name).map_err(io::Error::from);
+        rustfs_io_metrics::record_put_object_stage_duration_from(
+            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_RENAME_SYSCALL,
+            rename_started,
+        );
+        rename_res
+    })();
+    if let Err(err) = write_and_rename {
+        if own_staged {
+            let _ = unlinkat(parent_fd, staged_name, AtFlags::empty());
+        }
+        return Err(err);
+    }
+    #[cfg(test)]
+    fsync_dir_recorder::record_limited(parent);
+    let parent_file = std::fs::File::from(parent_fd.as_fd().try_clone_to_owned()?);
+    fsync_directory_handle_std(parent, Some(&parent_file))
+}
+
 fn replace_multipart_source_metadata_inner(
     path: &Path,
     bytes: &[u8],
@@ -8957,11 +9097,36 @@ fn replace_multipart_source_metadata_inner(
 ) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| io::Error::other("MPU record has no parent"))?;
     #[cfg(not(target_os = "linux"))]
-    let _pinned = if create_base.is_none() {
+    let pinned = if create_base.is_none() {
         Some(pin_multipart_source_directory(parent, base, publication_root)?)
     } else {
         None
     };
+    let staged_name = format!(".mpu-record-{}", uuid::Uuid::new_v4());
+    let staged = parent.join(&staged_name);
+    #[cfg(target_os = "macos")]
+    if staged.as_os_str().len() > MACOS_PATH_LIMIT {
+        let _ = (directory_guard, leaf_fd);
+        let dst_name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "MPU record has no file name"))?;
+        let created_guard = if let Some(staging_base) = create_base {
+            existing_base_directory_suffix(parent, base)?;
+            Some(mkdir_all_below_existing_base_std(parent, staging_base, publication_root)?)
+        } else {
+            None
+        };
+        let parent_guard = created_guard
+            .as_ref()
+            .or(pinned.as_ref())
+            .ok_or_else(|| io::Error::other("missing MPU record parent directory guard"))?;
+        let parent_fd = parent_guard
+            .last()
+            .ok_or_else(|| io::Error::other("missing MPU record parent directory handle"))?;
+        return replace_multipart_source_metadata_macos_at(parent, parent_fd, &staged, &staged_name, path, dst_name, bytes);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _pinned = pinned;
     let guard = same_parent_commit_guard(
         parent,
         create_base,
@@ -8971,7 +9136,6 @@ fn replace_multipart_source_metadata_inner(
         #[cfg(unix)]
         leaf_fd,
     )?;
-    let staged = parent.join(format!(".mpu-record-{}", uuid::Uuid::new_v4()));
     let mut prepared = create_prepared_rename_source_with_commit_guard(&staged, path, &guard)?;
     prepared.write_all(bytes, true)?;
     rename_prepared_source_on_thread(prepared, &staged, path, base, publication_root, &guard).map_err(io::Error::other)?;
@@ -16380,6 +16544,11 @@ mod fd_relative_tests {
         for relative in ["link/data", "parent/link"] {
             assert!(open_linux_relative_legacy(root.directory(), Path::new(relative), flags, Mode::empty()).is_err());
         }
+        for relative in ["../data", "/parent/data", "parent/../data"] {
+            let error = open_linux_relative_legacy(root.directory(), Path::new(relative), flags, Mode::empty())
+                .expect_err("invalid relative component");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]
@@ -16496,5 +16665,173 @@ mod fd_relative_tests {
             );
             assert_eq!(std::fs::read(&dst).expect("old metadata survives"), b"old");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_multipart_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn replace_multipart_source_metadata_macos_preserves_substituted_staged_inode() {
+        use rustix::fs::{AtFlags, Dir, Mode, OFlags, fstat, openat, statat, unlinkat};
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd as _;
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root_path = temp.path().canonicalize().expect("canonical tempdir");
+        let root = PublicationRoot::new(&root_path).expect("publication root");
+        let base = root_path.join("bucket");
+        std::fs::create_dir(&base).expect("bucket dir");
+
+        // Build a parent dir whose `.mpu-record-<uuid>` child exceeds MACOS_PATH_LIMIT.
+        let segment = "a".repeat(120);
+        let mut parent = base.clone();
+        while parent.as_os_str().len() + 1 + 48 <= MACOS_PATH_LIMIT {
+            parent.push(&segment);
+        }
+        let parent_guard = mkdir_all_below_existing_base_std(&parent, &base, &root).expect("create deep parent");
+        let parent_fd = parent_guard.last().expect("parent fd");
+        let dst_name = ".mpu-source-retirement";
+        let dst_path = parent.join(dst_name);
+        assert!(
+            parent
+                .join(".mpu-record-00000000-0000-0000-0000-000000000000")
+                .as_os_str()
+                .len()
+                > MACOS_PATH_LIMIT
+        );
+        {
+            let mut f = std::fs::File::from(
+                openat(
+                    parent_fd,
+                    dst_name,
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create initial dst"),
+            );
+            f.write_all(b"original").expect("write initial dst");
+        }
+
+        // Case 1: Foreign file replaces staged_name before statat -> must fail with
+        // InvalidData and must NOT unlink the substituted foreign file.
+        let parent_fd_for_hook = parent_fd.as_fd().try_clone_to_owned().expect("clone parent fd");
+        let substituted: Arc<Mutex<Option<(String, u64, u64)>>> = Arc::new(Mutex::new(None));
+        let substituted_hook = Arc::clone(&substituted);
+        let _hook = prepared_publication_test_hooks::install(&dst_path, move || {
+            let mut entries = Dir::new(
+                openat(
+                    &parent_fd_for_hook,
+                    ".",
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("reopen parent dir"),
+            )
+            .expect("open dir");
+            let staged_name = entries
+                .find_map(|entry| {
+                    let name = entry.expect("dir entry").file_name().to_str().ok()?.to_owned();
+                    name.starts_with(".mpu-record-").then_some(name)
+                })
+                .expect("staged .mpu-record-* file must exist before PreparedRename");
+            unlinkat(&parent_fd_for_hook, staged_name.as_str(), AtFlags::empty()).expect("unlink original staged");
+            let mut foreign = std::fs::File::from(
+                openat(
+                    &parent_fd_for_hook,
+                    staged_name.as_str(),
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .expect("create foreign file at staged_name"),
+            );
+            foreign.write_all(b"foreign-entry").expect("write foreign file");
+            let st = fstat(&foreign).expect("fstat foreign file");
+            *substituted_hook.lock().expect("lock") = Some((staged_name, st.st_dev as u64, st.st_ino as u64));
+        });
+
+        let err = replace_multipart_source_metadata_with_guard(&dst_path, b"replacement", &base, &root, None)
+            .expect_err("inode mismatch must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let (foreign_name, foreign_dev, foreign_ino) = substituted
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("hook must have substituted staged_name");
+        let after = statat(parent_fd, foreign_name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .expect("substituted foreign file must NOT be unlinked");
+        assert_eq!(after.st_dev as u64, foreign_dev);
+        assert_eq!(after.st_ino as u64, foreign_ino);
+        let mut foreign_bytes = Vec::new();
+        std::fs::File::from(
+            openat(
+                parent_fd,
+                foreign_name.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open surviving foreign file"),
+        )
+        .read_to_end(&mut foreign_bytes)
+        .expect("read foreign file");
+        assert_eq!(foreign_bytes, b"foreign-entry");
+        unlinkat(parent_fd, foreign_name.as_str(), AtFlags::empty()).expect("clean up foreign file");
+
+        let mut dst_bytes = Vec::new();
+        std::fs::File::from(
+            openat(parent_fd, dst_name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).expect("open dst"),
+        )
+        .read_to_end(&mut dst_bytes)
+        .expect("read dst");
+        assert_eq!(dst_bytes, b"original", "dst must remain untouched on mismatch");
+
+        // Case 2: Unlinked staged_name (ENOENT) fails with NotFound without disturbing dst.
+        let parent_fd_for_noent = parent_fd.as_fd().try_clone_to_owned().expect("clone parent fd");
+        let _noent_hook = prepared_publication_test_hooks::install(&dst_path, move || {
+            let mut entries = Dir::new(
+                openat(
+                    &parent_fd_for_noent,
+                    ".",
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .expect("reopen parent dir"),
+            )
+            .expect("open dir");
+            let staged_name = entries
+                .find_map(|entry| {
+                    let name = entry.expect("dir entry").file_name().to_str().ok()?.to_owned();
+                    name.starts_with(".mpu-record-").then_some(name)
+                })
+                .expect("staged file must exist");
+            unlinkat(&parent_fd_for_noent, staged_name.as_str(), AtFlags::empty()).expect("unlink staged");
+        });
+        let err = replace_multipart_source_metadata_with_guard(&dst_path, b"replacement", &base, &root, None)
+            .expect_err("missing staged file must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Case 3: Failure while we still own staged_name must still clean it up.
+        let _fail_guard = multipart_source_syscall_failures::fail_once(
+            multipart_source_syscall_failures::Stage::Rename,
+            &dst_path,
+            io::ErrorKind::Other,
+        );
+        replace_multipart_source_metadata_with_guard(&dst_path, b"replacement", &base, &root, None)
+            .expect_err("injected rename failure must fail");
+        let mut remaining = Vec::new();
+        for entry in Dir::new(
+            openat(parent_fd, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).expect("reopen parent"),
+        )
+        .expect("list parent")
+        {
+            let name = entry.expect("entry").file_name().to_string_lossy().into_owned();
+            if name != "." && name != ".." {
+                remaining.push(name);
+            }
+        }
+        assert_eq!(remaining, vec![dst_name.to_owned()], "owned staged file must be cleaned up on failure");
     }
 }

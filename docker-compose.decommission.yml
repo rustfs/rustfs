@@ -13,8 +13,40 @@
 # limitations under the License.
 
 services:
+  rustfs-decommission-init:
+    image: ${RUSTFS_DOCKER_IMAGE:-rustfs-local:decommission-latest}
+    user: "0:0"
+    environment:
+      RUSTFS_HOST_UID: "${RUSTFS_HOST_UID:-10001}"
+      RUSTFS_HOST_GID: "${RUSTFS_HOST_GID:-10001}"
+    entrypoint:
+      - /bin/sh
+      - -lc
+      - |
+          set -eu
+          uid="$${RUSTFS_HOST_UID:-10001}"
+          gid="$${RUSTFS_HOST_GID:-10001}"
+          case "$$uid" in
+            ""|*[!0-9]*) echo "RUSTFS_HOST_UID must be a non-negative integer" >&2; exit 1 ;;
+          esac
+          case "$$gid" in
+            ""|*[!0-9]*) echo "RUSTFS_HOST_GID must be a non-negative integer" >&2; exit 1 ;;
+          esac
+          mkdir -p /data /logs
+          chown -Rh -- "$$uid:$$gid" /data /logs
+    volumes:
+      - ./deploy/data/decommission:/data
+      - ./deploy/logs/decommission:/logs
+    restart: "no"
+    networks:
+      - rustfs-decommission-network
+
   rustfs-decommission-latest:
     image: ${RUSTFS_DOCKER_IMAGE:-rustfs-local:decommission-latest}
+    user: "${RUSTFS_HOST_UID:-10001}:${RUSTFS_HOST_GID:-10001}"
+    depends_on:
+      rustfs-decommission-init:
+        condition: service_completed_successfully
     entrypoint:
       - /bin/sh
       - -lc

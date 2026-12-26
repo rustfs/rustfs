@@ -64,6 +64,13 @@ pub(crate) fn variable_resolver_for_policy_args(args: &Args<'_>) -> VariableReso
     VariableResolver::new(context)
 }
 
+fn admin_target_escapes_bucket(bucket: &str, object: &str) -> bool {
+    bucket.contains('/')
+        || matches!(bucket, "." | "..")
+        || (!object.is_empty()
+            && (object.split('/').any(|seg| seg == "..") || object.split('/').all(|seg| seg.is_empty() || seg == ".")))
+}
+
 fn build_resource(action: &Action, bucket: &str, object: &str, bucket_resource_only: bool) -> String {
     let bucket_resource_only = matches!(
         action,
@@ -560,26 +567,95 @@ impl Statement {
             args.object,
             self.conditions.references_key_name(&KeyName::S3(S3KeyName::S3Prefix)),
         );
+        // A bucket-scoped admin request (no object) may be named by either the
+        // bucket ARN (`arn:aws:s3:::bucket`) or a bucket wildcard form
+        // (`arn:aws:s3:::bucket/*`) in Resource and NotResource blocks.
         let dyn_resolver = resolver.map(|r| r as &dyn super::variables::PolicyVariableResolver);
+        let skip_resource_match = self.skips_resource_match_for_args(args);
+        let is_scoped_admin_target =
+            matches!(args.action, Action::AdminAction(action) if action.is_resource_scoped()) && !args.bucket.is_empty();
+        let admin_target_escaped = is_scoped_admin_target && admin_target_escapes_bucket(args.bucket, args.object);
 
-        if !self.resources.is_empty()
-            && !self
-                .resources
-                .is_match_with_unresolved(&resource, args.conditions, dyn_resolver, deny)
-                .await
-            && !self.skips_resource_match_for_args(args)
-        {
-            return false;
+        if !self.resources.is_empty() && !skip_resource_match {
+            if !deny && admin_target_escaped {
+                return false;
+            }
+            let mut matched = !admin_target_escaped
+                && self
+                    .resources
+                    .is_match_with_unresolved(&resource, args.conditions, dyn_resolver, deny)
+                    .await;
+            if !matched && is_scoped_admin_target {
+                if args.object.is_empty() {
+                    // A bucket-scoped admin request (no object) may be named by either
+                    // the bucket ARN (`arn:aws:s3:::bucket`) or the bucket wildcard form
+                    // (`arn:aws:s3:::bucket/*`).
+                    matched = self
+                        .resources
+                        .is_match_s3_bucket_wildcard_with_unresolved(args.bucket, args.conditions, dyn_resolver, deny)
+                        .await;
+                } else if deny {
+                    // An explicit Deny on either `arn:aws:s3:::bucket` or
+                    // `arn:aws:s3:::bucket/*` blocks object/prefix-scoped admin requests
+                    // targeting that bucket, even when `object` attempts `..` traversal.
+                    if args.bucket.contains('/') || matches!(args.bucket, "." | "..") {
+                        matched = true;
+                    } else {
+                        let bucket_only = build_resource(&args.action, args.bucket, "", false);
+                        matched = self
+                            .resources
+                            .is_match_with_unresolved(&bucket_only, args.conditions, dyn_resolver, deny)
+                            .await;
+                        if !matched && admin_target_escaped {
+                            matched = self
+                                .resources
+                                .is_match_s3_bucket_wildcard_with_unresolved(args.bucket, args.conditions, dyn_resolver, deny)
+                                .await;
+                        }
+                    }
+                }
+            }
+            if !matched {
+                return false;
+            }
         }
 
-        if !self.not_resources.is_empty()
-            && self
-                .not_resources
-                .is_match_with_unresolved(&resource, args.conditions, dyn_resolver, !deny)
-                .await
-            && !self.skips_resource_match_for_args(args)
-        {
-            return false;
+        if !self.not_resources.is_empty() && !skip_resource_match {
+            if !deny && admin_target_escaped {
+                return false;
+            }
+            let mut matched = !admin_target_escaped
+                && self
+                    .not_resources
+                    .is_match_with_unresolved(&resource, args.conditions, dyn_resolver, !deny)
+                    .await;
+            if !matched && is_scoped_admin_target {
+                if args.object.is_empty() {
+                    matched = self
+                        .not_resources
+                        .is_match_s3_bucket_wildcard_with_unresolved(args.bucket, args.conditions, dyn_resolver, !deny)
+                        .await;
+                } else if !deny {
+                    let bucket_only = build_resource(&args.action, args.bucket, "", false);
+                    matched = self
+                        .not_resources
+                        .is_match_with_unresolved(&bucket_only, args.conditions, dyn_resolver, !deny)
+                        .await;
+                } else if admin_target_escaped && !args.bucket.contains('/') && !matches!(args.bucket, "." | "..") {
+                    let bucket_only = build_resource(&args.action, args.bucket, "", false);
+                    matched = self
+                        .not_resources
+                        .is_match_with_unresolved(&bucket_only, args.conditions, dyn_resolver, !deny)
+                        .await
+                        || self
+                            .not_resources
+                            .is_match_s3_bucket_wildcard_with_unresolved(args.bucket, args.conditions, dyn_resolver, !deny)
+                            .await;
+                }
+            }
+            if matched {
+                return false;
+            }
         }
 
         true
@@ -603,7 +679,9 @@ impl Statement {
                 break 'c false;
             }
 
-            self.conditions.evaluate_with_resolver(args.conditions, Some(&resolver)).await
+            self.conditions
+                .evaluate_for_effect(args.conditions, Some(&resolver), deny)
+                .await
         };
 
         self.effect.is_allowed(check)
@@ -815,12 +893,13 @@ impl BPStatement {
     }
 
     pub async fn is_allowed(&self, args: &BucketPolicyArgs<'_>) -> bool {
+        let deny = matches!(self.effect, Effect::Deny);
         let check = 'c: {
             if !self.request_reaches_condition_eval(args).await {
                 break 'c false;
             }
 
-            self.conditions.evaluate(args.conditions).await
+            self.conditions.evaluate_for_effect(args.conditions, None, deny).await
         };
 
         self.effect.is_allowed(check)

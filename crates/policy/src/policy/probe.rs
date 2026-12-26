@@ -75,7 +75,7 @@ pub async fn policy_probe_decision(policy: &Policy, args: &Args<'_>) -> Option<b
         if conditions_known_for_probe(&statement.conditions, args.conditions) {
             if !statement
                 .conditions
-                .evaluate_with_resolver(args.conditions, Some(&resolver))
+                .evaluate_for_effect(args.conditions, Some(&resolver), deny)
                 .await
             {
                 continue;
@@ -115,7 +115,7 @@ pub async fn bucket_policy_probe_decision(policy: &BucketPolicy, args: &BucketPo
         }
         let deny = matches!(statement.effect, Effect::Deny);
         if conditions_known_for_probe(&statement.conditions, args.conditions) {
-            if !statement.conditions.evaluate(args.conditions).await {
+            if !statement.conditions.evaluate_for_effect(args.conditions, None, deny).await {
                 continue;
             }
             if deny {
@@ -885,7 +885,7 @@ pub async fn bucket_policy_blocks_action_potential(policy: &BucketPolicy, args: 
             s3_deny_covers_target(&statement.resources, &statement.not_resources, target, args.bucket, args.conditions, None)
                 .await
         };
-        if covers && statement.conditions.evaluate(args.conditions).await {
+        if covers && statement.conditions.evaluate_for_effect(args.conditions, None, true).await {
             return true;
         }
     }
@@ -919,7 +919,7 @@ pub async fn policy_blocks_action_potential(policy: &Policy, args: &Args<'_>) ->
         if covers
             && statement
                 .conditions
-                .evaluate_with_resolver(args.conditions, Some(&resolver))
+                .evaluate_for_effect(args.conditions, Some(&resolver), true)
                 .await
         {
             return true;
@@ -941,7 +941,7 @@ async fn policy_action_potential_legacy(policy: &Policy, args: &Args<'_>, resolv
         if known
             && !statement
                 .conditions
-                .evaluate_with_resolver(args.conditions, Some(resolver))
+                .evaluate_for_effect(args.conditions, Some(resolver), deny)
                 .await
         {
             continue;
@@ -980,7 +980,7 @@ pub async fn policy_action_potential(policy: &Policy, args: &Args<'_>) -> bool {
             if !known
                 || !statement
                     .conditions
-                    .evaluate_with_resolver(args.conditions, Some(&resolver))
+                    .evaluate_for_effect(args.conditions, Some(&resolver), deny)
                     .await
             {
                 continue;
@@ -1013,7 +1013,7 @@ pub async fn policy_action_potential(policy: &Policy, args: &Args<'_>) -> bool {
             if known
                 && !statement
                     .conditions
-                    .evaluate_with_resolver(args.conditions, Some(&resolver))
+                    .evaluate_for_effect(args.conditions, Some(&resolver), deny)
                     .await
             {
                 continue;
@@ -1038,7 +1038,7 @@ async fn bucket_policy_action_potential_legacy(policy: &BucketPolicy, args: &Buc
             continue;
         }
         let known = conditions_known_for_probe(&statement.conditions, args.conditions);
-        if known && !statement.conditions.evaluate(args.conditions).await {
+        if known && !statement.conditions.evaluate_for_effect(args.conditions, None, deny).await {
             continue;
         }
         if deny {
@@ -1072,7 +1072,7 @@ pub async fn bucket_policy_action_potential(policy: &BucketPolicy, args: &Bucket
         }
         let known = conditions_known_for_probe(&statement.conditions, args.conditions);
         if deny {
-            if !known || !statement.conditions.evaluate(args.conditions).await {
+            if !known || !statement.conditions.evaluate_for_effect(args.conditions, None, deny).await {
                 continue;
             }
             if s3_deny_covers_target(&statement.resources, &statement.not_resources, target, args.bucket, args.conditions, None)
@@ -1086,7 +1086,7 @@ pub async fn bucket_policy_action_potential(policy: &BucketPolicy, args: &Bucket
             {
                 continue;
             }
-            if known && !statement.conditions.evaluate(args.conditions).await {
+            if known && !statement.conditions.evaluate_for_effect(args.conditions, None, deny).await {
                 continue;
             }
             potential = true;
