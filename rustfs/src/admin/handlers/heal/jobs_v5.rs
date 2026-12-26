@@ -210,8 +210,10 @@ impl Access {
     }
 
     async fn status(&self, job: &Job, items: bool) -> S3Result<HealTaskStatusPayload> {
-        let response = self.query(job, job.path(), items).await?;
-        if !job.bucket.is_empty() && token_mismatch(&response) {
+        let path = job.path();
+        let is_root = path.is_empty();
+        let response = self.query(job, path, items).await?;
+        if !is_root && token_mismatch(&response) {
             // v3 reports a mismatched token when the old report expires while
             // another job still owns this path. Confirm absence by the original
             // ID on the same coordinator. Never expose a result for another path.
