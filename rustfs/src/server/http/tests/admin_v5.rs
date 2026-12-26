@@ -735,7 +735,7 @@ fn admin_v5_empty_bucket_deletion_and_zip_use_the_listed_resources() {
                 .iter()
                 .find(|r| r["bucket"] == bucket)
                 .unwrap();
-            form_urlencoded::Serializer::new(String::new())
+            url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("etag", row["etag"].as_str().unwrap())
                 .finish()
         };
