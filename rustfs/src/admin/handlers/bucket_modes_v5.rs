@@ -45,20 +45,12 @@ use uuid::Uuid;
 const BODY_LIMIT: usize = 16 * 1024;
 const COMMIT_MARKER: &str = "rustfs_mode_commit";
 
-pub(super) enum BucketModeHandler {
-    GetDurability,
-    UpdateDurability,
-    ResetDurability,
-    GetEtag,
-    UpdateEtag,
-    ResetEtag,
-}
-
-pub(super) use BucketModeHandler::{
-    GetDurability as GetBucketDurabilityV5Handler, GetEtag as GetBucketEtagConfigV5Handler,
-    ResetDurability as ResetBucketDurabilityV5Handler, ResetEtag as ResetBucketEtagConfigV5Handler,
-    UpdateDurability as UpdateBucketDurabilityV5Handler, UpdateEtag as UpdateBucketEtagConfigV5Handler,
-};
+pub(super) struct GetBucketDurabilityV5Handler;
+pub(super) struct UpdateBucketDurabilityV5Handler;
+pub(super) struct ResetBucketDurabilityV5Handler;
+pub(super) struct GetBucketEtagConfigV5Handler;
+pub(super) struct UpdateBucketEtagConfigV5Handler;
+pub(super) struct ResetBucketEtagConfigV5Handler;
 
 #[derive(Clone, Copy)]
 enum Section {
@@ -259,66 +251,119 @@ fn update_query(query: Option<&str>) -> S3Result<Option<Uuid>> {
     request_id(query.request_id.as_deref())
 }
 
+fn parameter(params: Params<'_, '_>) -> S3Result<String> {
+    let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
+    check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+    if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket) {
+        return Err(s3_error!(NoSuchBucket));
+    }
+    Ok(bucket.to_owned())
+}
+
+async fn get_mode(req: AdminRequest, params: Params<'_, '_>, section: Section) -> S3Result<AdminResponse> {
+    let bucket = parameter(params)?;
+    authorize(&req, &bucket).await?;
+    if !req.body_is_known_empty() || req.uri().query().is_some_and(|q| !q.is_empty()) {
+        return Err(s3_error!(InvalidRequest));
+    }
+    let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+    let snapshot = read(&store, &bucket).await?;
+    let row = snapshot.metadata().ok_or_else(unavailable)?;
+    let (bytes, revision) = section.stored(row);
+    let (resource, _) = section.project(&snapshot, row, bytes, revision)?;
+    owned_json_response(StatusCode::OK, &resource)
+}
+
+async fn update_mode(mut req: AdminRequest, params: Params<'_, '_>, section: Section) -> S3Result<AdminResponse> {
+    let bucket = parameter(params)?;
+    let caller = authorize(&req, &bucket).await?;
+    let id = update_query(req.uri().query())?;
+    let input: Update = read_json_body_with_validated_query(&mut req, BODY_LIMIT).await?;
+    if input.name != section.name(&bucket) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    section.validate_mode(&input.mode)?;
+    let change = Change {
+        section,
+        bucket,
+        etag: input.etag,
+        mode: Some(input.mode),
+    };
+    mutate(req, change, caller, id).await
+}
+
+async fn reset_mode(mut req: AdminRequest, params: Params<'_, '_>, section: Section) -> S3Result<AdminResponse> {
+    let bucket = parameter(params)?;
+    let caller = authorize(&req, &bucket).await?;
+    let input: Reset = read_limited_json_body(&mut req, BODY_LIMIT).await?;
+    let id = request_id(input.request_id.as_deref())?;
+    let change = Change {
+        section,
+        bucket,
+        etag: input.etag,
+        mode: None,
+    };
+    mutate(req, change, caller, id).await
+}
+
+async fn mutate(req: AdminRequest, change: Change, caller: [u8; 32], id: Option<Uuid>) -> S3Result<AdminResponse> {
+    if !valid_etag(&change.etag) {
+        return Err(s3_error!(InvalidArgument, "invalid bucket mode etag"));
+    }
+    let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+    let Some(id) = id else {
+        return change.commit(&req, &store, None).await;
+    };
+    let path = change.receipt_path(store.id, &caller, id)?;
+    with_config_object_write_lock(store.clone(), format!("{path}:attempt"), move |guard| async move {
+        if authorize(&req, &change.bucket).await? != caller {
+            return Err(s3_error!(AccessDenied));
+        }
+        change.commit(&req, &store, Some((&path, &guard))).await
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
 #[async_trait::async_trait]
-impl Operation for BucketModeHandler {
-    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
-        check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
-        if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket) {
-            return Err(s3_error!(NoSuchBucket));
-        }
-        let caller = authorize(&req, bucket).await?;
-        let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;
-        let section = match self {
-            Self::GetDurability | Self::UpdateDurability | Self::ResetDurability => Section::Durability,
-            Self::GetEtag | Self::UpdateEtag | Self::ResetEtag => Section::Etag,
-        };
-        let (etag, mode, id) = match self {
-            Self::GetDurability | Self::GetEtag => {
-                if !req.body_is_known_empty() || req.uri().query().is_some_and(|q| !q.is_empty()) {
-                    return Err(s3_error!(InvalidRequest));
-                }
-                let snapshot = read(&store, bucket).await?;
-                let row = snapshot.metadata().ok_or_else(unavailable)?;
-                let (bytes, revision) = section.stored(row);
-                let (resource, _) = section.project(&snapshot, row, bytes, revision)?;
-                return owned_json_response(StatusCode::OK, &resource);
-            }
-            Self::UpdateDurability | Self::UpdateEtag => {
-                let id = update_query(req.uri().query())?;
-                let input: Update = read_json_body_with_validated_query(&mut req, BODY_LIMIT).await?;
-                if input.name != section.name(bucket) {
-                    return Err(s3_error!(InvalidArgument));
-                }
-                section.validate_mode(&input.mode)?;
-                (input.etag, Some(input.mode), id)
-            }
-            Self::ResetDurability | Self::ResetEtag => {
-                let input: Reset = read_limited_json_body(&mut req, BODY_LIMIT).await?;
-                (input.etag, None, request_id(input.request_id.as_deref())?)
-            }
-        };
-        if !valid_etag(&etag) {
-            return Err(s3_error!(InvalidArgument, "invalid bucket mode etag"));
-        }
-        let change = Change {
-            section,
-            bucket: bucket.to_owned(),
-            etag,
-            mode,
-        };
-        let Some(id) = id else {
-            return change.commit(&req, &store, None).await;
-        };
-        let path = change.receipt_path(store.id, &caller, id)?;
-        with_config_object_write_lock(store.clone(), format!("{path}:attempt"), move |guard| async move {
-            if authorize(&req, &change.bucket).await? != caller {
-                return Err(s3_error!(AccessDenied));
-            }
-            change.commit(&req, &store, Some((&path, &guard))).await
-        })
-        .await
-        .map_err(|_| unavailable())?
+impl Operation for GetBucketDurabilityV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        get_mode(req, params, Section::Durability).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for UpdateBucketDurabilityV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        update_mode(req, params, Section::Durability).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for ResetBucketDurabilityV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        reset_mode(req, params, Section::Durability).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for GetBucketEtagConfigV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        get_mode(req, params, Section::Etag).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for UpdateBucketEtagConfigV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        update_mode(req, params, Section::Etag).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for ResetBucketEtagConfigV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        reset_mode(req, params, Section::Etag).await
     }
 }
 
