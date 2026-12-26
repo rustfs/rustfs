@@ -204,20 +204,25 @@ fn decode_endpoints(bytes: Option<&[u8]>) -> S3Result<BTreeMap<Uuid, SiteAdminEn
     Ok(bindings)
 }
 
-/// The verified owners of data addresses, independent of the management
-/// transport. The same snapshot covers a topology read and its commit.
-pub struct RegisteredDataOrigins(BTreeMap<String, Uuid>);
+/// The verified owners and bindings from one registry read. Topology validation
+/// and retry delivery must agree on the registration they observed.
+pub struct RegisteredDataOrigins {
+    owners: BTreeMap<String, Uuid>,
+    bindings: BTreeMap<Uuid, SiteAdminEndpoint>,
+}
 
 impl RegisteredDataOrigins {
-    /// Decode the registry once, discarding management addresses and CA data.
+    /// Decode the registry once and index its data addresses.
     ///
     /// # Errors
     /// Invalid registrations or conflicting owners make the snapshot unusable.
     pub fn from_config(bytes: Option<&[u8]>) -> S3Result<Self> {
-        Self::from_bindings(&decode_endpoints(bytes)?)
+        let bindings = decode_endpoints(bytes)?;
+        let owners = Self::index_bindings(&bindings)?;
+        Ok(Self { owners, bindings })
     }
 
-    fn from_bindings(bindings: &BTreeMap<Uuid, SiteAdminEndpoint>) -> S3Result<Self> {
+    fn index_bindings(bindings: &BTreeMap<Uuid, SiteAdminEndpoint>) -> S3Result<BTreeMap<String, Uuid>> {
         let mut owners = BTreeMap::new();
         for (&id, binding) in bindings {
             let address = site_identity_key(binding.data_origin());
@@ -225,7 +230,11 @@ impl RegisteredDataOrigins {
                 return Err(s3_error!(InternalError, "invalid or conflicting registered site data endpoints"));
             }
         }
-        Ok(Self(owners))
+        Ok(owners)
+    }
+
+    pub(crate) fn into_endpoint(self, required: Option<&[u8]>, id: Uuid) -> S3Result<Option<SiteAdminEndpoint>> {
+        checked_endpoint(self.bindings, required, id)
     }
 
     /// Check normalized peers after merging TLS aliases. An unregistered
@@ -234,11 +243,11 @@ impl RegisteredDataOrigins {
     /// # Errors
     /// An address with a verified owner cannot be assigned another identity.
     pub fn validate(&self, peers: &BTreeMap<String, PeerInfo>) -> S3Result<()> {
-        if self.0.is_empty() {
+        if self.owners.is_empty() {
             return Ok(());
         }
         for peer in peers.values() {
-            if let Some(&owner) = self.0.get(&site_identity_key(&peer.endpoint))
+            if let Some(&owner) = self.owners.get(&site_identity_key(&peer.endpoint))
                 && Uuid::parse_str(&peer.deployment_id).ok() != Some(owner)
             {
                 return Err(s3_error!(InternalError, "registered site data endpoint has conflicting deployment IDs"));
@@ -279,7 +288,15 @@ pub fn site_admin_endpoint_from_config(
     required: Option<&[u8]>,
     deployment_id: Uuid,
 ) -> S3Result<Option<SiteAdminEndpoint>> {
-    let binding = decode_endpoints(bytes)?.remove(&deployment_id);
+    checked_endpoint(decode_endpoints(bytes)?, required, deployment_id)
+}
+
+fn checked_endpoint(
+    mut bindings: BTreeMap<Uuid, SiteAdminEndpoint>,
+    required: Option<&[u8]>,
+    deployment_id: Uuid,
+) -> S3Result<Option<SiteAdminEndpoint>> {
+    let binding = bindings.remove(&deployment_id);
     if let Some(revision) = decode_required_revisions(required)?.get(&deployment_id) {
         require_revision(binding.as_ref(), *revision)?;
     }
@@ -398,7 +415,7 @@ async fn save_endpoint_under_lock(
     }
     required.insert(endpoint.deployment_id, endpoint.revision);
     bindings.insert(endpoint.deployment_id, endpoint);
-    RegisteredDataOrigins::from_bindings(&bindings)
+    RegisteredDataOrigins::index_bindings(&bindings)
         .map_err(|_| s3_error!(PreconditionFailed, "site replication data origin is registered to another deployment"))?;
     let bytes = serde_json::to_vec(&bindings)
         .map_err(|_| s3_error!(InternalError, "failed to serialize site replication management endpoint"))?;

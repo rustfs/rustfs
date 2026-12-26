@@ -461,10 +461,16 @@ pub fn site_replication_remote_peer_deployment_ids(
 pub(crate) fn load_site_replication_state_no_lock<'a>(
     tx: &'a dyn ConfigObjectReadTx,
 ) -> BoxFuture<'a, S3Result<SiteReplicationState>> {
+    Box::pin(async move { Ok(load_state_with_origins_no_lock(tx).await?.0) })
+}
+
+pub(crate) fn load_state_with_origins_no_lock(
+    tx: &dyn ConfigObjectReadTx,
+) -> BoxFuture<'_, S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)>> {
     Box::pin(async move {
         match tx.read_no_lock(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => Ok(load_validated_state(&data, tx.read_no_lock(ENDPOINTS_PATH)).await?.0),
-            Ok(None) => Ok(SiteReplicationState::default()),
+            Ok(Some(data)) => load_validated_state(&data, tx.read_no_lock(ENDPOINTS_PATH)).await,
+            Ok(None) => Ok((SiteReplicationState::default(), None)),
             Err(err) => Err(S3Error::with_message(
                 S3ErrorCode::InternalError,
                 format!("failed to load site replication state: {err}"),

@@ -1093,6 +1093,41 @@ pub fn send_retry_task_if_peer_current<'a>(
     })
 }
 
+// The batch transport pins the intended registration, not its pooled client.
+// Read the registration once with the latest topology, checking the independent
+// revision floor without taking another config lock.
+async fn current_retry_connection(
+    tx: &dyn ConfigObjectReadTx,
+    peer: &PeerInfo,
+    expected: &PeerConnection,
+) -> S3Result<Option<PeerConnection>> {
+    let id = Uuid::parse_str(&peer.deployment_id).ok().filter(|id| !id.is_nil());
+    let ((state, origins), required) = tokio::try_join!(state::load_state_with_origins_no_lock(tx), async {
+        if id.is_none() {
+            return Ok(None);
+        }
+        tx.read_no_lock(admin_endpoint::REQUIRED_REVISIONS_PATH).await.map_err(|_| {
+            S3Error::with_message(S3ErrorCode::InternalError, "failed to read site replication registration revisions")
+        })
+    })?;
+    let Some(current) = state
+        .peers
+        .get(&peer.deployment_id)
+        .filter(|current| same_identity_endpoint(&current.endpoint, &peer.endpoint))
+    else {
+        return Ok(None);
+    };
+    let connection = if let Some(id) = id
+        && let Some(origins) = origins
+        && let Some(binding) = origins.into_endpoint(required.as_deref(), id)?
+    {
+        binding.admin_connection(current)?
+    } else {
+        runtime_peer_connection(current)?
+    };
+    Ok((&connection == expected).then_some(connection))
+}
+
 pub fn send_retry_request_if_peer_current<'a>(
     host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
@@ -1104,20 +1139,15 @@ pub fn send_retry_request_if_peer_current<'a>(
 ) -> BoxFuture<'a, S3Result<bool>> {
     Box::pin(async move {
         let peer = peer.clone();
-        let transport = transport.clone();
+        let expected = transport.connection.clone();
         let path = path.to_string();
         let access_key = access_key.to_string();
         let secret_key = secret_key.to_string();
-        with_site_replication_state_read_lock(host, move |state| async move {
-            let current = state
-                .peers
-                .get(&peer.deployment_id)
-                .is_some_and(|current| same_identity_endpoint(&current.endpoint, &peer.endpoint));
-            if !current {
+        state_lock::with_site_replication_read_tx(host, move |tx| async move {
+            let Some(connection) = current_retry_connection(tx.as_ref(), &peer, &expected).await? else {
                 return Ok(false);
-            }
-            PeerAdminRequest::put(host, &transport.connection, &path, &access_key)
-                .with_client(&transport.client)
+            };
+            PeerAdminRequest::put(host, &connection, &path, &access_key)
                 .send(&secret_key, &body)
                 .await?;
             Ok(true)
@@ -1137,23 +1167,20 @@ fn send_peer_edit_retry_if_peer_current<'a>(
 ) -> BoxFuture<'a, S3Result<bool>> {
     Box::pin(async move {
         let peer_owned = peer.clone();
-        let current = with_site_replication_state_read_lock(host, move |state| async move {
-            Ok(state
-                .peers
-                .get(&peer_owned.deployment_id)
-                .is_some_and(|current| same_identity_endpoint(&current.endpoint, &peer_owned.endpoint)))
+        let expected = transport.connection.clone();
+        let current = state_lock::with_site_replication_read_tx(host, move |tx| async move {
+            current_retry_connection(tx.as_ref(), &peer_owned, &expected).await
         })
         .await?;
-        if !current {
+        let Some(connection) = current else {
             return Ok(false);
-        }
+        };
         // A peer-edit handler takes its own site's state write lock. Releasing
         // this site's read lock before the request prevents simultaneous A -> B
         // and B -> A retries from waiting on each other's write lock. The edit
         // generation carried by `path` fences a delivery overtaken by a newer
         // topology commit after this check.
-        PeerAdminRequest::put(host, &transport.connection, path, access_key)
-            .with_client(&transport.client)
+        PeerAdminRequest::put(host, &connection, path, access_key)
             .send(secret_key, &body)
             .await?;
         Ok(true)
@@ -2341,4 +2368,50 @@ pub fn dequeue_site_replication_retry_event_for_generation<'a>(
             );
         }
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[serial_test::serial]
+async fn retry_transport_peer_edit_defers_an_old_registration_and_sends_after_unlock() {
+    use crate::tests::{RETRY_CONFIG, TEST_HOST, retry_config, retry_peer, spawn_reached_probe_peer};
+    use std::sync::atomic::Ordering;
+
+    let (old_endpoint, old_reached, old_server) = spawn_reached_probe_peer().await;
+    let (endpoint, reached, server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let stale = RETRY_CONFIG
+            .scope(retry_config(&peer, &old_endpoint, 1), PeerTransport::for_runtime_peer(&TEST_HOST, &peer))
+            .await
+            .expect("first registration");
+        let mut current = retry_config(&peer, &endpoint, 2);
+        current.edit_received = Some(reached.clone());
+        RETRY_CONFIG
+            .scope(current, async {
+                let fresh = PeerTransport::for_runtime_peer(&TEST_HOST, &peer)
+                    .await
+                    .expect("updated registration");
+                for (transport, expected) in [(&stale, false), (&fresh, true)] {
+                    let sent = send_peer_edit_retry_if_peer_current(
+                        &TEST_HOST,
+                        &peer,
+                        transport,
+                        SITE_REPLICATION_PEER_EDIT_PATH,
+                        "test-access",
+                        "test-secret",
+                        serde_json::json!({}),
+                    )
+                    .await
+                    .expect("check registration before edit");
+                    assert_eq!(sent, expected);
+                    assert_eq!(reached.load(Ordering::SeqCst), sent);
+                    assert!(!old_reached.load(Ordering::SeqCst));
+                }
+            })
+            .await;
+    })
+    .await;
+    old_server.abort();
+    server.abort();
 }

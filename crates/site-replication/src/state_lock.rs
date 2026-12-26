@@ -38,7 +38,9 @@
 //! per-bucket metadata. A path may skip levels, but must not acquire an
 //! earlier level while holding a later one.
 
-use crate::host::{BoxedAny, ConfigLockError, ConfigObjectWriteTx, ConfigReadLockOp, ConfigWriteLockOp, SiteReplicationHost};
+use crate::host::{
+    BoxedAny, ConfigLockError, ConfigObjectReadTx, ConfigObjectWriteTx, ConfigReadLockOp, ConfigWriteLockOp, SiteReplicationHost,
+};
 use crate::state::{SiteReplicationState, load_site_replication_state_no_lock};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -48,8 +50,6 @@ use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 /// retry-event queue. Shared by the typed handler-side accessors and the
 /// byte-level tolerant reload on the service side.
 pub const SITE_REPLICATION_STATE_PATH: &str = "config/site-replication/state.json";
-
-type ErasedReadOp = Box<dyn FnOnce(SiteReplicationState) -> BoxFuture<'static, S3Result<BoxedAny>> + Send>;
 
 fn downcast_erased_result<T: Send + 'static>(boxed: BoxedAny) -> S3Result<T> {
     boxed
@@ -81,17 +81,10 @@ fn with_site_replication_state_lock_erased(
 
 fn with_site_replication_state_read_lock_erased(
     host: &'static dyn SiteReplicationHost,
-    operation: ErasedReadOp,
+    operation: ConfigReadLockOp,
 ) -> BoxFuture<'static, S3Result<BoxedAny>> {
     async move {
-        let read_op: ConfigReadLockOp = Box::new(move |tx| {
-            async move {
-                let state = load_site_replication_state_no_lock(tx.as_ref()).await?;
-                operation(state).await
-            }
-            .boxed()
-        });
-        host.with_config_read_lock(SITE_REPLICATION_STATE_PATH.to_string(), read_op)
+        host.with_config_read_lock(SITE_REPLICATION_STATE_PATH.to_string(), operation)
             .await
             .map_err(map_state_lock_error)?
     }
@@ -136,10 +129,25 @@ where
     F: FnOnce(SiteReplicationState) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
 {
+    with_site_replication_read_tx(host, move |tx| async move {
+        let state = load_site_replication_state_no_lock(tx.as_ref()).await?;
+        operation(state).await
+    })
+}
+
+pub(crate) fn with_site_replication_read_tx<T, F, Fut>(
+    host: &'static dyn SiteReplicationHost,
+    operation: F,
+) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(Box<dyn ConfigObjectReadTx>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
+{
     Box::pin(async move {
-        let erased: ErasedReadOp = Box::new(move |state| {
+        let erased: ConfigReadLockOp = Box::new(move |tx| {
             async move {
-                let value = operation(state).await?;
+                let value = operation(tx).await?;
                 Ok(Box::new(value) as BoxedAny)
             }
             .boxed()

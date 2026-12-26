@@ -45,6 +45,34 @@ pub(crate) struct StubSiteReplicationHost;
 
 pub(crate) static TEST_HOST: StubSiteReplicationHost = StubSiteReplicationHost;
 
+#[derive(Clone, Default)]
+pub(super) struct RetryConfig {
+    objects: HashMap<&'static str, Vec<u8>>,
+    registry_reads: Arc<AtomicU64>,
+    tls_builds: Arc<AtomicU64>,
+    pub(super) edit_received: Option<Arc<AtomicBool>>,
+}
+
+impl RetryConfig {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        if path == admin_endpoint::ENDPOINTS_PATH {
+            self.registry_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.objects.get(path).cloned()
+    }
+}
+
+#[async_trait]
+impl ConfigObjectReadTx for RetryConfig {
+    async fn read_no_lock(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.read(path))
+    }
+}
+
+tokio::task_local! {
+    pub(super) static RETRY_CONFIG: RetryConfig;
+}
+
 #[async_trait]
 impl SiteReplicationHost for StubSiteReplicationHost {
     fn current_region(&self) -> Option<String> {
@@ -76,6 +104,7 @@ impl SiteReplicationHost for StubSiteReplicationHost {
     }
 
     async fn current_outbound_tls_state(&self) -> GlobalPublishedOutboundTlsState {
+        let _ = RETRY_CONFIG.try_with(|config| config.tls_builds.fetch_add(1, Ordering::Relaxed));
         GlobalPublishedOutboundTlsState {
             generation: self.current_outbound_tls_generation(),
             ..empty_outbound_tls_state()
@@ -86,8 +115,10 @@ impl SiteReplicationHost for StubSiteReplicationHost {
         false
     }
 
-    async fn read_config(&self, _path: &str) -> Result<Option<Vec<u8>>, ConfigLockError> {
-        Err(ConfigLockError::NotInit)
+    async fn read_config(&self, path: &str) -> Result<Option<Vec<u8>>, ConfigLockError> {
+        RETRY_CONFIG
+            .try_with(|config| config.read(path))
+            .map_err(|_| ConfigLockError::NotInit)
     }
 
     async fn with_config_write_lock(
@@ -100,10 +131,17 @@ impl SiteReplicationHost for StubSiteReplicationHost {
 
     async fn with_config_read_lock(
         &self,
-        _path: String,
-        _operation: ConfigReadLockOp,
+        path: String,
+        operation: ConfigReadLockOp,
     ) -> Result<S3Result<BoxedAny>, ConfigLockError> {
-        Err(ConfigLockError::NotInit)
+        let config = RETRY_CONFIG.try_with(Clone::clone).map_err(|_| ConfigLockError::NotInit)?;
+        assert_eq!(path, SITE_REPLICATION_STATE_PATH);
+        let edit_received = config.edit_received.clone();
+        let result = operation(Box::new(config)).await;
+        if let Some(received) = edit_received {
+            assert!(!received.load(Ordering::SeqCst), "peer edit sent before the read lock was released");
+        }
+        Ok(result)
     }
 
     async fn get_site_replicator_service_account_secret(&self, _access_key: &str) -> S3Result<String> {
@@ -4189,7 +4227,7 @@ fn test_retry_snapshot_tombstones_removed_service_accounts() {
 
 /// Spawns a one-shot HTTP peer that answers 200 and flips the returned flag
 /// once a request head has arrived.
-async fn spawn_reached_probe_peer() -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+pub(super) async fn spawn_reached_probe_peer() -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind healthy peer");
     let endpoint = format!("http://{}", listener.local_addr().expect("healthy peer address"));
     let reached = Arc::new(AtomicBool::new(false));
@@ -4256,6 +4294,162 @@ fn broadcast_runtime_with_failing_peer_before_healthy(failing_endpoint: &str, he
 
 const BROADCAST_PROBE_DELETE_BUCKET_PATH: &str =
     "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=delete-bucket";
+
+pub(super) fn retry_peer() -> PeerInfo {
+    PeerInfo {
+        deployment_id: Uuid::new_v4().to_string(),
+        endpoint: "http://data.example.com:9000".into(),
+        ..Default::default()
+    }
+}
+
+pub(super) fn retry_config(peer: &PeerInfo, endpoint: &str, revision: u64) -> RetryConfig {
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([(peer.deployment_id.clone(), peer.clone())]),
+        ..Default::default()
+    };
+    let bindings = serde_json::json!({
+        (peer.deployment_id.clone()): {
+            "deployment_id": peer.deployment_id,
+            "revision": revision,
+            "data_origin": peer.endpoint,
+            "admin_origin": endpoint
+        }
+    });
+    RetryConfig {
+        objects: HashMap::from([
+            (SITE_REPLICATION_STATE_PATH, serde_json::to_vec(&state).expect("state")),
+            (admin_endpoint::ENDPOINTS_PATH, serde_json::to_vec(&bindings).expect("bindings")),
+        ]),
+        ..Default::default()
+    }
+}
+
+async fn retry_send(peer: &PeerInfo, transport: &PeerTransport) -> S3Result<bool> {
+    send_retry_request_if_peer_current(
+        &TEST_HOST,
+        peer,
+        transport,
+        BROADCAST_PROBE_DELETE_BUCKET_PATH,
+        "test-access",
+        "test-secret",
+        serde_json::json!({}),
+    )
+    .await
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_transport_stops_on_new_registration_even_with_unchanged_origins() {
+    let (endpoint, reached, server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let transport = RETRY_CONFIG
+            .scope(retry_config(&peer, &endpoint, 1), PeerTransport::for_runtime_peer(&TEST_HOST, &peer))
+            .await
+            .expect("first registration");
+        let second = retry_config(&peer, &endpoint, 2);
+        let sent = RETRY_CONFIG
+            .scope(second.clone(), retry_send(&peer, &transport))
+            .await
+            .expect("defer stale delivery");
+        assert!(!sent, "a new revision must defer the remaining batch");
+        assert!(!reached.load(Ordering::SeqCst));
+        assert_eq!(second.registry_reads.load(Ordering::Relaxed), 1, "reuse the topology registry read");
+        RETRY_CONFIG
+            .scope(second, async {
+                let fresh = PeerTransport::for_runtime_peer(&TEST_HOST, &peer)
+                    .await
+                    .expect("new registration");
+                assert!(retry_send(&peer, &fresh).await.expect("next batch"));
+            })
+            .await;
+        assert!(reached.load(Ordering::SeqCst));
+    })
+    .await;
+    server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_transport_rechecks_tls_generation_before_each_send() {
+    let (endpoint, reached, server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    let config = retry_config(&peer, &endpoint, 1);
+    let generation = TEST_HOST.current_outbound_tls_generation().0;
+    temp_env::async_with_vars(
+        [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+        RETRY_CONFIG.scope(config.clone(), async {
+            let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &peer)
+                .await
+                .expect("first client");
+            set_test_outbound_tls_generation(generation + 1);
+            let result = retry_send(&peer, &transport).await;
+            set_test_outbound_tls_generation(generation);
+            assert!(result.expect("send using the new TLS generation"));
+        }),
+    )
+    .await;
+    assert!(reached.load(Ordering::SeqCst));
+    assert_eq!(config.tls_builds.load(Ordering::Relaxed), 2, "rebuild once for each TLS generation");
+    server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_transport_rechecks_loopback_before_each_send() {
+    let (endpoint, reached, server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    RETRY_CONFIG
+        .scope(retry_config(&peer, &endpoint, 1), async {
+            let transport = temp_env::async_with_vars(
+                [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+                PeerTransport::for_runtime_peer(&TEST_HOST, &peer),
+            )
+            .await
+            .expect("allow loopback initially");
+            let result = temp_env::async_with_vars(
+                [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("false"))],
+                retry_send(&peer, &transport),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(!reached.load(Ordering::SeqCst));
+        })
+        .await;
+    server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_transport_rejects_missing_or_stale_registration_after_a_new_revision_was_reserved() {
+    let (endpoint, reached, server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let mut config = retry_config(&peer, &endpoint, 1);
+        let transport = RETRY_CONFIG
+            .scope(config.clone(), PeerTransport::for_runtime_peer(&TEST_HOST, &peer))
+            .await
+            .expect("first registration");
+        config.objects.insert(
+            admin_endpoint::REQUIRED_REVISIONS_PATH,
+            serde_json::to_vec(&serde_json::json!({(peer.deployment_id.clone()): 2})).expect("revision floor"),
+        );
+        for missing in [false, true] {
+            if missing {
+                config.objects.remove(admin_endpoint::ENDPOINTS_PATH);
+            }
+            let err = RETRY_CONFIG
+                .scope(config.clone(), retry_send(&peer, &transport))
+                .await
+                .expect_err("incomplete registration");
+            assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+            assert!(!reached.load(Ordering::SeqCst));
+        }
+    })
+    .await;
+    server.abort();
+}
 
 /// The generic JSON broadcast (bucket make/delete, bucket-meta hook, bucket
 /// ops) attempts every remote peer: a peer whose request fails must not stop
