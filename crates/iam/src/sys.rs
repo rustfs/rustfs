@@ -2089,6 +2089,22 @@ where
         })
     }
 
+    /// Create an enabled group only if absent, returning the committed record.
+    pub fn create_group<'a>(&'a self, group: &'a str, users: Vec<String>) -> BoxFuture<'a, Result<GroupInfo>> {
+        Box::pin(async move {
+            crate::store::object::validate_iam_record_name(group)?;
+            if group.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                return Err(IamError::InvalidArgument);
+            }
+            if contains_reserved_chars(group) || group.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
+                return Err(IamError::GroupNameContainsReservedChars);
+            }
+            let created = self.store.create_group(group, users).await?;
+            self.notify_for_group(group).await;
+            Ok(created)
+        })
+    }
+
     pub fn add_users_to_group<'a>(&'a self, group: &'a str, users: Vec<String>) -> BoxFuture<'a, Result<OffsetDateTime>> {
         Box::pin(async move { self.add_users_to_group_at(group, users, OffsetDateTime::now_utc()).await })
     }
@@ -6545,6 +6561,117 @@ mod tests {
         })
         .await;
         (store, first, second)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_group_supports_empty_groups_and_never_changes_an_existing_group() {
+        let iam = test_iam_sys().await;
+        let group = "empty";
+        let member = "sts-fallback-test-parent";
+        let created = iam.create_group(group, vec![]).await.expect("create empty group");
+        assert!(created.members.is_empty());
+        assert_eq!(created.status, STATUS_ENABLED);
+        assert!(created.update_at.is_some());
+        let disabled_at = iam.set_group_status(group, false).await.expect("disable empty group");
+
+        assert!(matches!(
+            iam.create_group(group, vec![member.to_owned()]).await,
+            Err(Error::GroupAlreadyExists)
+        ));
+        let unchanged = iam.get_group_info(group).await.expect("existing group");
+        assert!(unchanged.members.is_empty());
+        assert_eq!(unchanged.status, STATUS_DISABLED);
+        assert_eq!(unchanged.update_at, Some(disabled_at));
+        assert!(!iam.store.cache.snapshot().user_group_memberships[member].contains(group));
+
+        iam.add_users_to_group(group, vec![member.to_owned()])
+            .await
+            .expect("legacy add");
+        let updated = iam.get_group_info(group).await.expect("updated group");
+        assert_eq!(updated.members, [member]);
+        assert_eq!(updated.status, STATUS_DISABLED);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_group_rejects_invalid_names_and_stale_or_missing_members_without_publication() {
+        let iam = test_iam_sys().await;
+        let store = &iam.store.api;
+        let member = "sts-fallback-test-parent";
+        let group = "invalid-members";
+        for name in ["", ".", "..", "a/b", "a\\b", "a b", "a,b", "a=b", "g__XLDIR__"] {
+            assert!(matches!(
+                iam.create_group(name, vec![]).await,
+                Err(Error::InvalidArgument | Error::GroupNameContainsReservedChars)
+            ));
+        }
+        assert!(matches!(
+            iam.create_group(group, vec![member.to_owned(), "missing".to_owned()]).await,
+            Err(Error::NoSuchUser(name)) if name == "missing"
+        ));
+        store.saved_sts_users.lock().expect("identities").insert(
+            "derived".to_owned(),
+            UserIdentity::new(Credentials {
+                access_key: "derived".to_owned(),
+                parent_user: member.to_owned(),
+                status: ACCOUNT_ON.into(),
+                ..Default::default()
+            }),
+        );
+        assert!(matches!(
+            iam.create_group(group, vec![member.to_owned(), "derived".to_owned()]).await,
+            Err(Error::IAMActionNotAllowed)
+        ));
+        store.fail_regular_read.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(iam.create_group(group, vec![member.to_owned()]).await, Err(Error::Io(_))));
+        store.fail_regular_read.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.saved_sts_users.lock().expect("identities").remove(member);
+        assert!(iam.store.cache.snapshot().users.contains_key(member));
+        assert!(matches!(
+            iam.create_group(group, vec![member.to_owned()]).await,
+            Err(Error::NoSuchUser(name)) if name == member
+        ));
+        assert!(!store.saved_groups.lock().expect("durable groups").contains_key(group));
+        assert!(iam.get_group_info(group).await.is_none());
+        assert!(!iam.store.cache.snapshot().user_group_memberships[member].contains(group));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_group_race_keeps_only_the_winners_members_across_caches() {
+        let (store, first, second) = shared_iam_caches().await;
+        let group = "shared-create";
+        let winner = "sts-fallback-test-parent";
+        let loser = "second-user";
+        store.saved_sts_users.lock().expect("identities").insert(
+            loser.to_owned(),
+            UserIdentity::new(Credentials {
+                access_key: loser.to_owned(),
+                status: ACCOUNT_ON.into(),
+                ..Default::default()
+            }),
+        );
+        let first = IamSys::new(first);
+        let second = IamSys::new(second);
+        store.block_group_save.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut create = first.create_group(group, vec![winner.to_owned(), winner.to_owned()]);
+        assert!(futures::poll!(&mut create).is_pending());
+        let mut competing = second.create_group(group, vec![loser.to_owned()]);
+        assert!(futures::poll!(&mut competing).is_pending(), "peer must wait for the first commit");
+        assert!(first.get_group_info(group).await.is_none());
+        store.block_group_save.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.group_save_release.notify_one();
+        let created = create.await.expect("first create");
+        assert_eq!(created.members, [winner]);
+        assert!(matches!(competing.await, Err(Error::GroupAlreadyExists)));
+        assert_eq!(store.saved_groups.lock().expect("durable groups")[group].members, [winner]);
+        assert!(first.store.cache.snapshot().user_group_memberships[winner].contains(group));
+        store.load_all(&second.store.cache).await.expect("reload peer");
+        let reloaded = second.get_group_info(group).await.expect("committed group");
+        assert_eq!(reloaded.members, [winner]);
+        assert_eq!(reloaded.update_at, created.update_at);
+        assert!(!second.store.cache.snapshot().user_group_memberships.contains_key(loser));
     }
 
     #[tokio::test]

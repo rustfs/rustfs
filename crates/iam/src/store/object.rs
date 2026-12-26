@@ -100,7 +100,7 @@ impl DelegationOwnerIdentity {
     }
 }
 
-fn validate_iam_record_name(name: &str) -> Result<()> {
+pub(crate) fn validate_iam_record_name(name: &str) -> Result<()> {
     if matches!(name, "" | "." | "..") || name.contains(['/', '\\', '\0']) {
         return Err(Error::InvalidArgument);
     }
@@ -285,6 +285,7 @@ struct ObjectGroupEdit {
     api: Arc<IamStore>,
     path: String,
     policy_path: String,
+    create_only: bool,
     guard: WriteCommitGuard,
 }
 
@@ -306,10 +307,17 @@ impl GroupEdit for ObjectGroupEdit {
         let data = ObjectStore::prepare_data_for_storage(&serde_json::to_vec(group)?)?;
         let opts = self.fenced(IamObjectOptions {
             max_parity: true,
+            // Also guard against writers that do not participate in the group transaction.
+            http_preconditions: self.create_only.then(|| HTTPPreconditions {
+                if_none_match: Some("*".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         })?;
-        save_iam_config_with_opts(self.api.clone(), &self.path, data, &opts).await?;
-        Ok(())
+        match save_iam_config_with_opts(self.api.clone(), &self.path, data, &opts).await {
+            Err(IamStorageError::PreconditionFailed) if self.create_only => Err(Error::GroupAlreadyExists),
+            result => result.map_err(Error::from),
+        }
     }
 
     async fn delete_empty(&self) -> Result<()> {
@@ -1445,6 +1453,7 @@ impl Store for ObjectStore {
             api: self.api(),
             path,
             policy_path: get_mapped_policy_path(name, UserType::Reg, true),
+            create_only: group.is_none(),
             guard,
         };
         Ok((Box::new(edit), group))
@@ -2117,6 +2126,28 @@ mod tests {
         )
         .await;
         (temp, ObjectStore::new(env.ecstore))
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_group_rejects_a_concurrent_direct_object_write() {
+        use crate::store::{GroupInfo, Store};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let group = "direct-write";
+        let (edit, initial) = store.begin_group_edit(group).await.expect("start creation");
+        assert!(initial.is_none());
+        store
+            .save_group_info(group, GroupInfo::new(vec!["winner".into()]))
+            .await
+            .expect("write outside the transaction");
+        assert!(matches!(
+            edit.save(&GroupInfo::new(vec!["loser".into()])).await,
+            Err(Error::GroupAlreadyExists)
+        ));
+        drop(edit);
+        let (_, stored) = store.begin_group_edit(group).await.expect("read winning record");
+        assert_eq!(stored.expect("group still present").members, ["winner"]);
     }
 
     fn plugin_delegation_identity() -> super::UserIdentity {

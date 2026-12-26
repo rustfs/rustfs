@@ -56,6 +56,9 @@ pub enum Error {
     #[error("group not empty")]
     GroupNotEmpty,
 
+    #[error("group already exists")]
+    GroupAlreadyExists,
+
     #[error("invalid arguments specified")]
     InvalidArgument,
 
@@ -129,6 +132,7 @@ impl Clone for Error {
             Error::NoSuchPolicy => Error::NoSuchPolicy,
             Error::PolicyInUse => Error::PolicyInUse,
             Error::GroupNotEmpty => Error::GroupNotEmpty,
+            Error::GroupAlreadyExists => Error::GroupAlreadyExists,
             Error::InvalidArgument => Error::InvalidArgument,
             Error::IamSysNotInitialized => Error::IamSysNotInitialized,
             Error::InvalidAccessKeyLength => Error::InvalidAccessKeyLength,

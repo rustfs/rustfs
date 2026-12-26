@@ -2143,6 +2143,27 @@ where
         }
     }
 
+    pub(crate) async fn create_group(&self, group: &str, mut members: Vec<String>) -> Result<GroupInfo> {
+        let (edit, current) = self.api.begin_group_edit(group).await?;
+        if current.is_some() {
+            return Err(Error::GroupAlreadyExists);
+        }
+
+        // A peer may have created or deleted a user since the last cache refresh.
+        let mut seen = HashSet::new();
+        members.retain(|member| seen.insert(member.clone()));
+        for member in &members {
+            let Some((user, _)) = self.api.regular_user_revision(member).await? else {
+                return Err(Error::NoSuchUser(member.clone()));
+            };
+            if !user.credentials.session_token.is_empty() || !user.credentials.parent_user.is_empty() {
+                return Err(Error::IAMActionNotAllowed);
+            }
+        }
+
+        self.save_group_and_publish(group, &*edit, GroupInfo::new(members)).await
+    }
+
     pub async fn add_users_to_group(&self, group: &str, members: Vec<String>) -> Result<OffsetDateTime> {
         self.add_users_to_group_at(group, members, OffsetDateTime::now_utc()).await
     }
@@ -2389,11 +2410,11 @@ where
         Ok(updated_at)
     }
 
-    async fn save_group_and_publish(&self, group: &str, edit: &dyn GroupEdit, gi: GroupInfo) -> Result<()> {
+    async fn save_group_and_publish(&self, group: &str, edit: &dyn GroupEdit, gi: GroupInfo) -> Result<GroupInfo> {
         edit.save(&gi).await?;
         self.cache
             .with_write_lock(|cache| self.publish_group_unlocked(cache, group, &gi));
-        Ok(())
+        Ok(gi)
     }
 
     fn publish_group_unlocked(&self, cache: &mut LockedCache, group: &str, gi: &GroupInfo) {
