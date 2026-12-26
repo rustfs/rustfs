@@ -220,8 +220,13 @@ pub(crate) fn begin_expiry_usage_accounting(bucket: &str) -> BoxFuture<'_, Expir
 type UsageMemoryCache = Arc<RwLock<HashMap<String, CachedBucketUsage>>>;
 type LiveBucketUsageCache = moka::future::Cache<String, BucketUsageInfo>;
 
+struct ActiveUsageRefresh {
+    rx: watch::Receiver<u64>,
+    started_at: tokio::time::Instant,
+}
+
 static USAGE_MEMORY_CACHE: OnceLock<UsageMemoryCache> = OnceLock::new();
-static USAGE_CACHE_REFRESH: TokioMutex<Option<watch::Receiver<u64>>> = TokioMutex::const_new(None);
+static USAGE_CACHE_REFRESH: TokioMutex<Option<ActiveUsageRefresh>> = TokioMutex::const_new(None);
 static LIVE_BUCKET_USAGE_CACHE: OnceLock<LiveBucketUsageCache> = OnceLock::new();
 static USAGE_MEMORY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -3464,32 +3469,38 @@ where
 {
     // Never hold the refresh slot while waiting, doing I/O or locking the usage map.
     // Only cancellation drops the sole sender without publishing a generation.
-    let deadline = tokio::time::Instant::now() + USAGE_CACHE_REFRESH_WAIT;
+    let wait_deadline = tokio::time::Instant::now() + USAGE_CACHE_REFRESH_WAIT;
     let completion = loop {
         let mut slot = USAGE_CACHE_REFRESH.lock().await;
-        if let Some(current) = slot.as_ref().filter(|rx| !rx.is_closed()) {
+        if let Some(current) = slot.as_ref().filter(|active| !active.rx.is_closed()) {
             if background {
                 return;
             }
-            let mut pending = current.clone();
+            let mut pending = current.rx.clone();
             drop(slot);
-            match tokio::time::timeout_at(deadline, pending.changed()).await {
+            match tokio::time::timeout_at(wait_deadline, pending.changed()).await {
                 Ok(Ok(())) if *pending.borrow() == usage_memory_generation() => return,
                 Ok(_) => continue,
                 Err(_) => {
-                    // Take over a stalled refresh without displacing a newer loader.
+                    // Take over a stalled refresh without displacing a newer or younger loader.
                     slot = USAGE_CACHE_REFRESH.lock().await;
-                    if slot.as_ref().is_some_and(|rx| !rx.same_channel(&pending)) {
+                    if slot.as_ref().filter(|active| !active.rx.is_closed()).is_some_and(|active| {
+                        !active.rx.same_channel(&pending) || active.started_at.elapsed() < USAGE_CACHE_REFRESH_WAIT
+                    }) {
                         break None;
                     }
                 }
             }
         }
         let (tx, rx) = watch::channel(0);
-        *slot = Some(rx);
+        *slot = Some(ActiveUsageRefresh {
+            rx,
+            started_at: tokio::time::Instant::now(),
+        });
         break Some(tx);
     };
 
+    let load_deadline = tokio::time::Instant::now() + USAGE_CACHE_REFRESH_WAIT;
     let refresh = async move {
         let mut retried_failure = false;
         loop {
@@ -3498,12 +3509,12 @@ where
                 replace_bucket_usage_memory_from_info_if_generation(&info, Some(generation)).await;
                 // A discarded snapshot must not let the first writer record a receipt
                 // against an unknown baseline while its peers reload the same bucket.
-                if !background && generation != usage_memory_generation() && tokio::time::Instant::now() < deadline {
+                if !background && generation != usage_memory_generation() && tokio::time::Instant::now() < load_deadline {
                     continue;
                 }
             } else if !retried_failure
                 && completion.as_ref().is_some_and(|tx| tx.receiver_count() > 1)
-                && tokio::time::Instant::now() < deadline
+                && tokio::time::Instant::now() < load_deadline
             {
                 // One receiver belongs to the slot. Share one retry with actual
                 // waiters instead of making each of them retry a persistent error.
@@ -5010,6 +5021,183 @@ mod tests {
             USAGE_CACHE_REFRESH_WAIT,
             "the stalled loader must no longer own the slot"
         );
+        clear_usage_memory_cache_for_test().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn cold_usage_refresh_takeover_reloads_after_namespace_change() {
+        clear_usage_memory_cache_for_test().await;
+        let start = tokio::time::Instant::now();
+        let (release, ready) = tokio::sync::oneshot::channel();
+        let mut ready = Some(ready);
+        refresh_usage_cache(true, move || {
+            let ready = ready.take().expect("background refresh must only run once");
+            async move { ready.await.ok() }
+        })
+        .await;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let takeover_attempts = attempts.clone();
+        let mut takeover = Box::pin(refresh_usage_cache(false, move || {
+            let attempt = takeover_attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if attempt == 0 {
+                    prepare_bucket_usage_for_namespace_change("other", None)
+                        .await
+                        .expect("invalidate the first takeover load");
+                    Some(data_usage_info_for_test("existing", 1, 99, SystemTime::now()))
+                } else {
+                    Some(data_usage_info_for_test("existing", 1, 100, SystemTime::now()))
+                }
+            }
+        }));
+        assert!(futures::poll!(&mut takeover).is_pending());
+
+        tokio::time::advance(USAGE_CACHE_REFRESH_WAIT).await;
+        takeover.await;
+        drop(release);
+        tokio::task::yield_now().await;
+
+        assert_eq!(start.elapsed(), USAGE_CACHE_REFRESH_WAIT);
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            2,
+            "takeover leader must reload after a namespace change"
+        );
+        record_bucket_object_write_memory("existing", None, 42).await;
+        assert_eq!(get_bucket_usage_memory("existing").await, Some(142));
+        assert_eq!(get_bucket_usage_for_statistics("existing").await, Some(142));
+        clear_usage_memory_cache_for_test().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn cold_usage_refresh_takeover_retries_transient_failure_for_waiters() {
+        clear_usage_memory_cache_for_test().await;
+        let start = tokio::time::Instant::now();
+        let (release, ready) = tokio::sync::oneshot::channel();
+        let mut ready = Some(ready);
+        refresh_usage_cache(true, move || {
+            let ready = ready.take().expect("background refresh must only run once");
+            async move { ready.await.ok() }
+        })
+        .await;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let takeover_attempts = attempts.clone();
+        let (fail_gate_tx, fail_gate_rx) = tokio::sync::oneshot::channel();
+        let mut fail_gate_rx = Some(fail_gate_rx);
+        let mut takeover = Box::pin(refresh_usage_cache(false, move || {
+            let attempt = takeover_attempts.fetch_add(1, Ordering::Relaxed);
+            let gate = fail_gate_rx.take();
+            async move {
+                if attempt == 0 {
+                    let _ = gate.expect("first takeover attempt waits for a co-waiter").await;
+                    None
+                } else {
+                    Some(data_usage_info_for_test("takeover-retry", 1, 84, SystemTime::now()))
+                }
+            }
+        }));
+        assert!(futures::poll!(&mut takeover).is_pending());
+
+        tokio::time::advance(USAGE_CACHE_REFRESH_WAIT).await;
+        assert!(futures::poll!(&mut takeover).is_pending());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1, "takeover must have started its first load");
+
+        let mut waiter = Box::pin(refresh_usage_cache(false, || async {
+            panic!("co-waiter must share the takeover leader's retry");
+        }));
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        let _ = fail_gate_tx.send(());
+        takeover.await;
+        waiter.await;
+        drop(release);
+        tokio::task::yield_now().await;
+
+        assert_eq!(start.elapsed(), USAGE_CACHE_REFRESH_WAIT);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2, "takeover leader must perform one shared retry");
+        assert_eq!(memory_cache().read().await["takeover-retry"].usage.size, 84);
+        clear_usage_memory_cache_for_test().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn cold_usage_refresh_timeout_does_not_displace_younger_loader() {
+        clear_usage_memory_cache_for_test().await;
+        let start = tokio::time::Instant::now();
+
+        let mut l0 = Box::pin(refresh_usage_cache(false, std::future::pending));
+        assert!(futures::poll!(&mut l0).is_pending());
+
+        let f1_attempts = Arc::new(AtomicUsize::new(0));
+        let f1_attempts_clone = f1_attempts.clone();
+        let mut f1 = Box::pin(refresh_usage_cache(false, move || {
+            f1_attempts_clone.fetch_add(1, Ordering::Relaxed);
+            async { Some(data_usage_info_for_test("fallback-f1", 1, 11, SystemTime::now())) }
+        }));
+        assert!(futures::poll!(&mut f1).is_pending());
+
+        let almost_wait = USAGE_CACHE_REFRESH_WAIT - Duration::from_millis(3);
+        tokio::time::advance(almost_wait).await;
+        drop(l0);
+
+        let l1_attempts = Arc::new(AtomicUsize::new(0));
+        let l1_attempts_clone = l1_attempts.clone();
+        let (l1_gate_tx, l1_gate_rx) = tokio::sync::oneshot::channel();
+        let mut l1_gate_rx = Some(l1_gate_rx);
+        let mut l1 = Box::pin(refresh_usage_cache(false, move || {
+            let attempt = l1_attempts_clone.fetch_add(1, Ordering::Relaxed);
+            let gate = l1_gate_rx.take();
+            async move {
+                if attempt == 0 {
+                    let _ = gate.expect("l1 first attempt waits on gate").await;
+                    None
+                } else {
+                    Some(data_usage_info_for_test("healthy-l1", 1, 77, SystemTime::now()))
+                }
+            }
+        }));
+        assert!(futures::poll!(&mut l1).is_pending());
+        assert_eq!(l1_attempts.load(Ordering::Relaxed), 1);
+
+        let mut f2 = Box::pin(refresh_usage_cache(false, || async {
+            panic!("co-waiter must share healthy loader l1");
+        }));
+        assert!(futures::poll!(&mut f2).is_pending());
+
+        // f1 wakes from l0's cancellation and attaches to the brand-new l1 with only 3 ms left.
+        assert!(futures::poll!(&mut f1).is_pending());
+        assert_eq!(f1_attempts.load(Ordering::Relaxed), 0);
+
+        tokio::time::advance(Duration::from_millis(3)).await;
+        f1.await;
+        assert_eq!(start.elapsed(), USAGE_CACHE_REFRESH_WAIT);
+        assert_eq!(f1_attempts.load(Ordering::Relaxed), 1, "timed-out follower must run its own fallback");
+        assert_eq!(memory_cache().read().await["fallback-f1"].usage.size, 11);
+
+        // Verify l1 was NOT displaced from the slot by f1's timeout.
+        let mut f3 = Box::pin(refresh_usage_cache(false, || async {
+            panic!("subsequent caller must still share l1 in the slot");
+        }));
+        assert!(
+            futures::poll!(&mut f3).is_pending(),
+            "l1 must remain in the refresh slot after f1's timeout fallback"
+        );
+        drop(f3);
+
+        // Verify l1's slot receiver stayed intact so f2 still triggers l1's single shared retry.
+        let _ = l1_gate_tx.send(());
+        l1.await;
+        f2.await;
+        assert_eq!(
+            l1_attempts.load(Ordering::Relaxed),
+            2,
+            "l1 must keep its slot receiver so its co-waiter still triggers one shared retry"
+        );
+        assert_eq!(memory_cache().read().await["healthy-l1"].usage.size, 77);
         clear_usage_memory_cache_for_test().await;
     }
 
