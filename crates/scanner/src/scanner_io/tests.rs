@@ -5474,6 +5474,36 @@ async fn get_size_treats_missing_metadata_as_skip_file() {
 
 static TEST_METADATA_TIMEOUT_FAULTS: std::sync::LazyLock<StdMutex<HashMap<String, usize>>> =
     std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+static TEST_METADATA_READ_ATTEMPTS: std::sync::LazyLock<StdMutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+type TestMetadataBackoffHook = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+static TEST_METADATA_BACKOFF_HOOKS: std::sync::LazyLock<StdMutex<HashMap<String, TestMetadataBackoffHook>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+pub(super) fn record_test_metadata_read_attempt(bucket: &str) {
+    let mut map = TEST_METADATA_READ_ATTEMPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *map.entry(bucket.to_string()).or_insert(0) += 1;
+}
+
+fn take_test_metadata_read_attempts(bucket: &str) -> usize {
+    TEST_METADATA_READ_ATTEMPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(bucket)
+        .unwrap_or(0)
+}
+
+pub(super) async fn on_test_metadata_timeout_backoff(bucket: &str) {
+    let hook = TEST_METADATA_BACKOFF_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(bucket);
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
 
 pub(super) fn take_test_metadata_timeout_fault(bucket: &str) -> bool {
     let mut map = TEST_METADATA_TIMEOUT_FAULTS
@@ -5491,30 +5521,28 @@ pub(super) fn take_test_metadata_timeout_fault(bucket: &str) -> bool {
     false
 }
 
-#[tokio::test]
-async fn get_size_retries_transient_background_metadata_timeout_on_healthy_drive() {
-    let (_temp_dir, store) = setup_local_scanner_store(1, 1).await;
-    let bucket = format!("transient-timeout-{}", Uuid::new_v4().simple());
+async fn setup_metadata_timeout_item(bucket: &str) -> (tempfile::TempDir, Arc<ECStore>, Arc<Disk>, ScannerItem) {
+    let (temp_dir, store) = setup_local_scanner_store(1, 1).await;
     let object = "shard-0001/obj.bin";
     let set = store.pools[0].disk_set[0].clone();
     store
-        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .make_bucket(bucket, &MakeBucketOptions::default())
         .await
         .expect("create bucket");
     let mut reader = ScannerPutObjReader::from_vec(b"million-scale".to_vec());
-    set.put_object(&bucket, object, &mut reader, &ScannerObjectOptions::default())
+    set.put_object(bucket, object, &mut reader, &ScannerObjectOptions::default())
         .await
         .expect("write object");
 
     let disk = set.disks.read().await[0].clone().expect("online local disk");
     let disk_root = disk.path();
-    let metadata_path = disk_root.join(&bucket).join(object).join(STORAGE_FORMAT_FILE);
+    let metadata_path = disk_root.join(bucket).join(object).join(STORAGE_FORMAT_FILE);
     let relative_path = metadata_path.to_string_lossy().to_string();
     let (_, scanner_path) = path2_bucket_object_with_base_path(disk_root.to_string_lossy().as_ref(), relative_path.as_str());
     let file_type = tokio::fs::metadata(&metadata_path).await.expect("stat xl.meta").file_type();
     let item = ScannerItem {
         path: scanner_path,
-        bucket: bucket.clone(),
+        bucket: bucket.to_string(),
         prefix: object.to_string(),
         object_name: STORAGE_FORMAT_FILE.to_string(),
         file_type,
@@ -5528,14 +5556,23 @@ async fn get_size_retries_transient_background_metadata_timeout_on_healthy_drive
         debug: false,
         notification_bucket_incarnation: None,
     };
+    (temp_dir, store, disk, item)
+}
+
+#[tokio::test]
+async fn get_size_retries_transient_background_metadata_timeout_on_healthy_drive() {
+    let bucket = format!("transient-timeout-{}", Uuid::new_v4().simple());
+    let (_temp_dir, _store, disk, item) = setup_metadata_timeout_item(&bucket).await;
 
     // Two transient DiskError::Timeout stalls must recover cleanly on attempt 3.
+    let _ = take_test_metadata_read_attempts(&bucket);
     TEST_METADATA_TIMEOUT_FAULTS.lock().unwrap().insert(bucket.clone(), 2);
     let summary = disk
         .get_size(item.clone())
         .await
         .expect("healthy drive must recover from transient background metadata timeouts");
     assert_eq!(summary.total_size, 13);
+    assert_eq!(take_test_metadata_read_attempts(&bucket), 3);
 
     // Exhausting all 4 attempts still surfaces scanner_metadata_transient_error cleanly.
     TEST_METADATA_TIMEOUT_FAULTS.lock().unwrap().insert(bucket.clone(), 4);
@@ -5544,6 +5581,86 @@ async fn get_size_retries_transient_background_metadata_timeout_on_healthy_drive
         .await
         .expect_err("persistent metadata timeout must fail closed after bounded retries");
     assert!(is_scanner_metadata_transient_error(&err), "unexpected error: {err:?}");
+    assert_eq!(take_test_metadata_read_attempts(&bucket), 4);
+    TEST_METADATA_TIMEOUT_FAULTS.lock().unwrap().remove(&bucket);
+}
+
+#[tokio::test]
+async fn get_size_metadata_timeout_retry_aborts_on_backoff_cancellation_without_retrying() {
+    let bucket = format!("transient-timeout-cancel-{}", Uuid::new_v4().simple());
+    let (_temp_dir, _store, disk, item) = setup_metadata_timeout_item(&bucket).await;
+    let cancel = CancellationToken::new();
+    let entered_backoff = Arc::new(tokio::sync::Notify::new());
+    let entered_for_hook = entered_backoff.clone();
+
+    let _ = take_test_metadata_read_attempts(&bucket);
+    TEST_METADATA_TIMEOUT_FAULTS.lock().unwrap().insert(bucket.clone(), 2);
+    TEST_METADATA_BACKOFF_HOOKS.lock().unwrap().insert(
+        bucket.clone(),
+        Box::new(move || {
+            Box::pin(async move {
+                entered_for_hook.notify_one();
+            })
+        }),
+    );
+
+    let cancel_task = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            entered_backoff.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cancel.cancel();
+        })
+    };
+
+    let err = crate::workload_admission::scope_scanner_node_operation_cancellation_for_test(cancel, disk.get_size(item))
+        .await
+        .expect_err("cancellation during metadata retry backoff must abort without retrying");
+    cancel_task.await.expect("cancel task");
+    assert!(
+        matches!(&err, StorageError::Io(io_err) if io_err.kind() == std::io::ErrorKind::Interrupted),
+        "expected Interrupted cancellation error, got: {err:?}"
+    );
+    assert_eq!(
+        take_test_metadata_read_attempts(&bucket),
+        1,
+        "cancellation during backoff must not launch a second metadata read"
+    );
+    TEST_METADATA_TIMEOUT_FAULTS.lock().unwrap().remove(&bucket);
+}
+
+#[tokio::test]
+async fn get_size_metadata_timeout_retry_aborts_when_drive_becomes_ineligible_between_attempts() {
+    let bucket = format!("transient-timeout-retire-{}", Uuid::new_v4().simple());
+    let (_temp_dir, _store, disk, item) = setup_metadata_timeout_item(&bucket).await;
+    let disk_to_retire = disk.clone();
+
+    let _ = take_test_metadata_read_attempts(&bucket);
+    TEST_METADATA_TIMEOUT_FAULTS.lock().unwrap().insert(bucket.clone(), 2);
+    TEST_METADATA_BACKOFF_HOOKS.lock().unwrap().insert(
+        bucket.clone(),
+        Box::new(move || {
+            Box::pin(async move {
+                crate::storage_api::owner::EcstoreDiskAPI::close(disk_to_retire.as_ref())
+                    .await
+                    .expect("retire local drive handle during retry backoff");
+            })
+        }),
+    );
+
+    let err = disk
+        .get_size(item)
+        .await
+        .expect_err("retired/ineligible drive must abort metadata retry without a second read");
+    assert!(
+        is_scanner_source_unavailable(&err),
+        "expected scanner source unavailable error after drive retirement, got: {err:?}"
+    );
+    assert_eq!(
+        take_test_metadata_read_attempts(&bucket),
+        1,
+        "loss of drive eligibility between attempts must not launch another metadata read"
+    );
     TEST_METADATA_TIMEOUT_FAULTS.lock().unwrap().remove(&bucket);
 }
 

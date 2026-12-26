@@ -1618,12 +1618,10 @@ async fn post_baseline_observation_only_companion_retains_certified_buckets_and_
         cycle: 1,
         certified_at: t0,
     });
-    let set_states_base: Vec<DataUsageSnapshotSetState> = store
-        .all_set_disks()
-        .into_iter()
-        .map(|s| DataUsageSnapshotSetState {
-            pool_index: u64::try_from(s.pool_index).unwrap(),
-            set_index: u64::try_from(s.set_index).unwrap(),
+    let set_states_base: Vec<DataUsageSnapshotSetState> = (0..2u64)
+        .map(|set_index| DataUsageSnapshotSetState {
+            pool_index: 0,
+            set_index,
             scanner_epoch: Some(1),
             scanner_cycle: Some(1),
             scan_plan_digest: Some(plan),
@@ -1652,7 +1650,7 @@ async fn post_baseline_observation_only_companion_retains_certified_buckets_and_
         .await
         .unwrap();
 
-    // Cycle 2 produces a partial observation companion where live sets are
+    // Cycle 2 produces a 2-set partial observation companion where live sets are
     // marked `observation_only = true` (as emitted on mixed cycles or
     // observation-only multi-set sweeps). Partial `buckets_usage` must be
     // discarded, while full-source `usage_snapshot_bucket_observations` must
@@ -1723,6 +1721,89 @@ async fn post_baseline_observation_only_companion_retains_certified_buckets_and_
                 .collect(),
         },
     );
+
+    let assert_canonical_baseline_retained = |admin: &DataUsageInfo, label: &str| {
+        assert!(
+            admin.is_complete_bucket_usage_snapshot(),
+            "{label}: canonical complete baseline must not be downgraded to partial/admin-projection"
+        );
+        assert_eq!(admin.usage_snapshot_converged, Some(true), "{label}: converged status");
+        assert!(!admin.usage_snapshot_admin_projection, "{label}: admin_projection flag");
+        assert!(!admin.usage_snapshot_partial, "{label}: partial flag");
+        assert_eq!(admin.last_update, Some(t0), "{label}: original baseline timestamp");
+        assert_eq!(admin.scanner_epoch, Some(1), "{label}: original baseline epoch");
+        assert_eq!(admin.scanner_cycle, Some(1), "{label}: original baseline cycle");
+        assert_eq!(admin.objects_total_count, 4, "{label}: original certified object total");
+        assert_eq!(admin.objects_total_size, 400, "{label}: original certified size total");
+        assert_eq!(admin.buckets_usage[cold].size, 400, "{label}: certified cold bucket size");
+        assert_eq!(
+            admin.buckets_usage[cold].usage_value_state,
+            Some(BucketUsageValueState::Certified),
+            "{label}: cold bucket must remain Certified (not Carried)"
+        );
+        assert!(
+            !admin.buckets_usage.contains_key(hot),
+            "{label}: rejected hot observation must stay absent"
+        );
+        assert!(
+            !admin.buckets_usage.contains_key(partial),
+            "{label}: partial-set buckets_usage must never leak"
+        );
+    };
+
+    // Negative case 1 (multi-set missing coverage): matching root identity,
+    // valid version, matching live incarnation, non-empty sources, but missing
+    // set 1 of 2 live sets. Must retain the untouched canonical baseline.
+    let mut missing_set_coverage = observed.clone();
+    missing_set_coverage
+        .usage_snapshot_bucket_observations
+        .get_mut(hot)
+        .unwrap()
+        .sources
+        .pop();
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&missing_set_coverage).unwrap(),
+    )
+    .await
+    .unwrap();
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+    let admin_missing = load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("missing-coverage companion should fall back to canonical baseline");
+    assert_canonical_baseline_retained(&admin_missing, "multi-set missing coverage");
+
+    // Negative case 2 (stale incarnation on cold load): full 2-set coverage and
+    // matching root identity, but the observation is stamped with a superseded
+    // bucket incarnation. Must retain the untouched canonical baseline.
+    let stale_inc = uuid::Uuid::from_u128(0xDEAD_BEEF).to_string();
+    let mut stale_obs = observed.clone();
+    {
+        let obs = stale_obs.usage_snapshot_bucket_observations.get_mut(hot).unwrap();
+        obs.usage.bucket_incarnation = Some(stale_inc.clone());
+        for src in &mut obs.sources {
+            src.bucket_incarnation = stale_inc.clone();
+        }
+    }
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&stale_obs).unwrap(),
+    )
+    .await
+    .unwrap();
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+    let admin_stale = load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("stale-incarnation companion should fall back to canonical baseline");
+    assert_canonical_baseline_retained(&admin_stale, "stale incarnation (cold load)");
+
+    // Positive control: valid 2-set companion with current incarnation projects
+    // full-source hot observation alongside carried cold baseline without
+    // leaking `partial` or polluting the quota baseline.
     save_config(
         store.clone(),
         DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
@@ -1748,6 +1829,15 @@ async fn post_baseline_observation_only_companion_retains_certified_buckets_and_
         "partial-set buckets_usage must never leak over an authoritative baseline"
     );
     assert_eq!(admin.objects_total_size, 400 + 5000);
+
+    // Stale incarnation on cache hit: recreating `hot` without invalidating
+    // the admin snapshot cache must also restore the canonical baseline immediately.
+    store.delete_bucket(hot, &Default::default()).await.unwrap();
+    store.make_bucket(hot, &MakeBucketOptions::default()).await.unwrap();
+    let admin_stale_cached = load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("stale-incarnation cache hit should restore canonical baseline");
+    assert_canonical_baseline_retained(&admin_stale_cached, "stale incarnation (cache hit)");
 
     // Quota baseline must remain completely isolated from observation_only companions:
     // only the authoritative complete baseline bucket (`cold`) may appear, never `partial` or `hot`.

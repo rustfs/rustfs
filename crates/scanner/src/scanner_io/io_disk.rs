@@ -75,6 +75,8 @@ impl ScannerIODisk for Disk {
             metadata_attempt += 1;
             let attempt_result = crate::workload_admission::with_scanner_metadata_io(async {
                 #[cfg(test)]
+                super::tests::record_test_metadata_read_attempt(&item.bucket);
+                #[cfg(test)]
                 if super::tests::take_test_metadata_timeout_fault(&item.bucket) {
                     let read = global_metrics().start_scanner_metadata_read();
                     read.finish(ScannerMetadataReadOutcome::Error, 0);
@@ -109,6 +111,8 @@ impl ScannerIODisk for Disk {
                 && !self.is_faulty()
             {
                 let backoff = std::time::Duration::from_millis(25 * metadata_attempt as u64);
+                #[cfg(test)]
+                super::tests::on_test_metadata_timeout_backoff(&item.bucket).await;
                 match cancellation.as_ref() {
                     Some(token) => {
                         tokio::select! {
