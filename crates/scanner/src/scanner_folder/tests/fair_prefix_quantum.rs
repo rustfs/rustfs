@@ -130,6 +130,269 @@ async fn wide_directory_runtime_budget_reaches_eof() {
     SLOW_DIRECTORY.scope((disk.path().join("bucket"), Cell::new(0)), scan).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn changed_parked_directory_reaches_eof_across_runtime_deadlines() {
+    assert_changed_parked_directory_converges(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn changed_parked_directory_keeps_compacted_child_progress() {
+    assert_changed_parked_directory_converges(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_changed_parked_directory_converges(compact: bool) {
+    const WIDTH: usize = 40;
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let mut cache = seed_flat_bucket(&disk_root, WIDTH).await;
+    let disk = open_fixture_disk(&disk_root).await;
+    let bucket = disk_root.join("bucket");
+    let marker = bucket.join("transient-empty-directory");
+    let parent = CancellationToken::new();
+    let config = ScannerCycleBudgetConfig {
+        max_duration: (!compact).then_some(8 * PHYSICAL_READ_COST),
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    let walk = async {
+        for turn in 0..24 {
+            if turn % 2 == 1 {
+                std::fs::create_dir(&marker).expect("add a direct child between turns");
+            } else if turn != 0 {
+                std::fs::remove_dir(&marker).expect("delete a direct child between turns");
+            }
+            let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, config);
+            let result = scan_data_folder(
+                budget.token(),
+                budget,
+                vec![disk.clone()],
+                disk.clone(),
+                cache,
+                None,
+                HealScanMode::Normal,
+                SCANNER_SLEEPER.clone(),
+            )
+            .await;
+            let Err(ScannerError::PartialCache(partial)) = result else {
+                panic!("turn {turn} must stay uncertified while the directory changes: {result:?}");
+            };
+            assert!(!partial.info.snapshot_complete);
+            assert!(!partial.info.lkg_snapshot_complete);
+            if let Some(observation) = partial.completed_bucket_observation() {
+                assert!(turn >= 2, "the test must cross multiple budget boundaries");
+                assert_eq!((observation.entry.objects, observation.entry.size), (WIDTH, WIDTH));
+                let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, Default::default());
+                let complete = scan_data_folder(
+                    budget.token(),
+                    budget,
+                    vec![disk.clone()],
+                    disk.clone(),
+                    *partial,
+                    None,
+                    HealScanMode::Normal,
+                    SCANNER_SLEEPER.clone(),
+                )
+                .await
+                .expect("verify usage after changes stop");
+                assert!(complete.info.snapshot_complete);
+                let total = complete
+                    .checked_flatten_complete_scope("bucket")
+                    .expect("verified bucket usage");
+                assert_eq!((total.objects, total.size), (WIDTH, WIDTH));
+                return;
+            }
+            cache = DataUsageCache::unmarshal(&partial.marshal_msg().expect("persist partial progress"))
+                .expect("reload partial progress");
+        }
+        panic!("directory mutation prevented an observation across 24 bounded turns (compacted: {compact})");
+    };
+    if compact {
+        super::super::TEST_FORCE_COMPACTION_WIDTH.scope(16, walk).await;
+    } else {
+        SLOW_DIRECTORY.scope((bucket.clone(), Cell::new(0)), walk).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn restart_after_mutation_keeps_linked_child_progress() {
+    assert_restart_after_mutation_converges(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn restart_after_mutation_keeps_compacted_child_progress() {
+    assert_restart_after_mutation_converges(true).await;
+}
+
+/// One process lifetime, and how many native reads it spent on the bucket.
+#[cfg(target_os = "linux")]
+async fn restart_and_count_reads(
+    disk_root: &std::path::Path,
+    cache: DataUsageCache,
+    config: ScannerCycleBudgetConfig,
+) -> (RestartRound, usize) {
+    let bucket = disk_root.join("bucket").canonicalize().expect("physical bucket path");
+    SLOW_DIRECTORY
+        .scope((bucket, Cell::new(0)), async {
+            let round = scan_one_restart_round(disk_root, cache, config).await;
+            (round, SLOW_DIRECTORY.with(|(_, reads)| reads.get()))
+        })
+        .await
+}
+
+/// Every round uses a new disk handle and a decoded cache, so no in-memory
+/// listing can help. A direct child changes before each of them.
+#[cfg(target_os = "linux")]
+async fn assert_restart_after_mutation_converges(compact: bool) {
+    use super::checkpoint_fixture::write_checkpoint_object;
+    const WIDTH: usize = 40;
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let disk_root = temp.path().join("disk");
+    let initial = seed_flat_bucket(&disk_root, WIDTH).await;
+    let marker = disk_root.join("bucket/transient-empty-directory");
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    let walk = async {
+        let first = scan_one_restart_round(&disk_root, initial.clone(), config).await;
+        assert!(!first.finished);
+        assert!(
+            first.outcome.info.scan_directory_work[0].listing_position().1,
+            "the listing must be complete"
+        );
+        let mut cache = first.outcome;
+        // This key sorts inside the counted range and belongs to the next sweep.
+        write_checkpoint_object(&disk_root, "object-0000-late", &[(Some(Uuid::from_u128(900)), 11)]).await;
+        let mut observed = None;
+        for round in 1..12 {
+            if round % 2 == 1 {
+                std::fs::create_dir(&marker).expect("add a direct child between processes");
+            } else {
+                std::fs::remove_dir(&marker).expect("delete a direct child between processes");
+            }
+            let before = cache.durable_scan_progress();
+            let (step, reads) = restart_and_count_reads(&disk_root, cache, config).await;
+            assert!(!step.finished, "a sweep that spans a change must stay uncertified");
+            assert!(!step.outcome.info.snapshot_complete && !step.outcome.info.lkg_snapshot_complete);
+            assert_eq!(reads, 0, "round {round} listed the completed directory again");
+            cache = step.outcome;
+            if let Some(observation) = cache.completed_bucket_observation() {
+                observed = Some((observation.entry.objects, observation.entry.size));
+                break;
+            }
+            assert!(
+                cache.durable_scan_progress().advanced_from(&before),
+                "round {round} lost its counted children"
+            );
+            let progress = cache.info.scan_progress.expect("active sweep");
+            assert_ne!(progress.started_plan, progress.requested_plan, "round {round} saved a clean partial");
+        }
+        assert_eq!(observed, Some((WIDTH, WIDTH)), "the sweep must count its original membership");
+        let settled = run_until_finished(&disk_root, cache, config, 12).await;
+        let fresh = run_until_finished(&disk_root, initial, Default::default(), 1).await;
+        let total = |cache: &DataUsageCache| {
+            let total = cache.checked_flatten("bucket").expect("verified bucket usage");
+            (total.objects, total.size)
+        };
+        assert_eq!(total(&settled), (WIDTH + 1, WIDTH + 11));
+        assert_eq!(total(&settled), total(&fresh));
+    };
+    if compact {
+        super::super::TEST_FORCE_COMPACTION_WIDTH.scope(16, walk).await;
+    } else {
+        walk.await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn restart_after_mutation_rejects_counts_from_an_unproven_directory() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let config = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    super::super::TEST_FORCE_COMPACTION_WIDTH
+        .scope(16, async {
+            for case in ["same", "legacy", "reused-inode", "different-birth-only", "replaced"] {
+                let disk_root = temp.path().join(case);
+                let mut cache = seed_flat_bucket(&disk_root, 40).await;
+                for _ in 0..2 {
+                    cache = scan_one_restart_round(&disk_root, cache, config).await.outcome;
+                }
+                let counted = cache.checked_flatten("bucket").expect("partial bucket").objects;
+                assert!(counted > 6, "{case}: the fixture must hold counted children");
+                let bucket = disk_root.join("bucket");
+                match case {
+                    "legacy" => cache.info.scan_directory_work[0].replace_birth(None),
+                    "reused-inode" | "different-birth-only" => {
+                        cache.info.scan_directory_work[0].replace_birth(Some(std::time::SystemTime::UNIX_EPOCH));
+                    }
+                    "replaced" => {
+                        std::fs::rename(&bucket, disk_root.join("previous")).expect("move the listed directory away");
+                        std::fs::create_dir(&bucket).expect("create its successor");
+                        for entry in std::fs::read_dir(disk_root.join("previous")).expect("previous children") {
+                            let entry = entry.expect("previous child");
+                            std::fs::rename(entry.path(), bucket.join(entry.file_name())).expect("move child");
+                        }
+                    }
+                    _ => {}
+                }
+                if case != "different-birth-only" {
+                    std::fs::create_dir(bucket.join("transient-empty-directory")).expect("change the directory");
+                }
+                let (next, reads) = restart_and_count_reads(&disk_root, cache, config).await;
+                let total = next.outcome.checked_flatten("bucket").expect("resumed bucket").objects;
+                if case == "same" {
+                    assert_eq!(reads, 0);
+                    assert!(total > counted);
+                } else {
+                    assert!(reads > 40, "{case}: the directory must be listed again, not read {reads} times");
+                    assert!(total <= 6, "{case}: kept {total} objects counted for another directory");
+                }
+            }
+        })
+        .await;
+}
+
+/// A native read position is only valid for unchanged contents.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn restart_resumes_an_unfinished_listing_only_without_a_mutation() {
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let config = ScannerCycleBudgetConfig {
+        max_entries: Some(8),
+        ..Default::default()
+    };
+    let mut reads = Vec::new();
+    for changed in [false, true] {
+        let disk_root = temp.path().join(changed.to_string());
+        let cache = seed_flat_bucket(&disk_root, 40).await;
+        let first = scan_one_restart_round(&disk_root, cache, config).await.outcome;
+        let position = |cache: &DataUsageCache| cache.info.scan_directory_work[0].listing_position();
+        assert_eq!(position(&first), (8, false));
+        if changed {
+            std::fs::create_dir(disk_root.join("bucket/transient-empty-directory")).expect("change the directory");
+        }
+        let (next, count) = restart_and_count_reads(&disk_root, first, config).await;
+        assert!(!position(&next.outcome).1);
+        reads.push(count);
+    }
+    assert!(reads[0] <= 10, "an unchanged listing must continue from its position: {reads:?}");
+    assert!(reads[1] >= reads[0] + 8, "a changed listing must start over: {reads:?}");
+}
+
 /// A count budget is the operator's total work limit. It must also stop the
 /// first listing of a directory far wider than that budget, instead of letting
 /// one read_dir pass finish before the first object is charged.
