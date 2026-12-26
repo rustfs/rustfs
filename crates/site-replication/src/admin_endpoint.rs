@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::host::{ConfigLockError, ConfigObjectWriteTx, SiteReplicationHost};
+use crate::identity::site_identity_key;
 use crate::transport::PeerConnection;
 use rustfs_madmin::PeerInfo;
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
@@ -201,6 +202,46 @@ fn decode_endpoints(bytes: Option<&[u8]>) -> S3Result<BTreeMap<Uuid, SiteAdminEn
         ));
     }
     Ok(bindings)
+}
+
+/// The verified owners of data addresses, independent of the management
+/// transport. The same snapshot covers a topology read and its commit.
+pub struct RegisteredDataOrigins(BTreeMap<String, Uuid>);
+
+impl RegisteredDataOrigins {
+    /// Decode the registry once, discarding management addresses and CA data.
+    ///
+    /// # Errors
+    /// Invalid registrations or conflicting owners make the snapshot unusable.
+    pub fn from_config(bytes: Option<&[u8]>) -> S3Result<Self> {
+        let mut owners = BTreeMap::new();
+        for (id, binding) in decode_endpoints(bytes)? {
+            let address = site_identity_key(binding.data_origin());
+            if address.is_empty() || owners.insert(address, id).is_some() {
+                return Err(s3_error!(InternalError, "invalid or conflicting registered site data endpoints"));
+            }
+        }
+        Ok(Self(owners))
+    }
+
+    /// Check normalized peers after merging TLS aliases. An unregistered
+    /// destination remains valid for legacy peers and explicit endpoint moves.
+    ///
+    /// # Errors
+    /// An address with a verified owner cannot be assigned another identity.
+    pub fn validate(&self, peers: &BTreeMap<String, PeerInfo>) -> S3Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        for peer in peers.values() {
+            if let Some(&owner) = self.0.get(&site_identity_key(&peer.endpoint))
+                && Uuid::parse_str(&peer.deployment_id).ok() != Some(owner)
+            {
+                return Err(s3_error!(InternalError, "registered site data endpoint has conflicting deployment IDs"));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn config_error(error: ConfigLockError) -> S3Error {

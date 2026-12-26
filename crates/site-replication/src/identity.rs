@@ -378,11 +378,21 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct StateTx(Mutex<Option<Vec<u8>>>);
+    struct StateTx(Mutex<Option<Vec<u8>>>, Option<Vec<u8>>);
+
+    #[async_trait]
+    impl crate::ConfigObjectReadTx for StateTx {
+        async fn read_no_lock(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            ConfigObjectWriteTx::read_no_lock(self, path).await
+        }
+    }
 
     #[async_trait]
     impl ConfigObjectWriteTx for StateTx {
         async fn read_no_lock(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            if path == crate::admin_endpoint::ENDPOINTS_PATH {
+                return Ok(self.1.clone());
+            }
             assert_eq!(path, SITE_REPLICATION_STATE_PATH);
             Ok(self.0.lock().await.clone())
         }
@@ -427,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn persisted_identity_conflicts_neither_overwrite_nor_clear_the_previous_state() {
         let original = serde_json::to_vec(&SiteReplicationState::default()).expect("serialize original");
-        let tx = StateTx(Mutex::new(Some(original.clone())));
+        let tx = StateTx(Mutex::new(Some(original.clone())), None);
         for state in conflicting_states() {
             let error = persist_site_replication_state_no_lock(&tx, state)
                 .await
@@ -435,6 +445,114 @@ mod tests {
             assert_eq!(error.code(), &S3ErrorCode::InternalError);
             assert_eq!(tx.0.lock().await.as_ref(), Some(&original));
         }
+    }
+
+    const OWNER: &str = "f6866ffd-1b86-4f2c-ad40-353ea4fb08ec";
+
+    fn registered_state(peers: BTreeMap<String, PeerInfo>) -> (StateTx, SiteReplicationState) {
+        let state = SiteReplicationState {
+            peers,
+            retry_queue: vec![SiteReplicationRetryEvent {
+                peer_endpoint: "http://data.example:9000".into(),
+                retry_count: 3,
+                edit_generation: Some(51),
+                ..Default::default()
+            }],
+            applied_edit_generations: BTreeMap::from([(OWNER.into(), 50)]),
+            edit_generation: 51,
+            ..Default::default()
+        };
+        let registry = serde_json::to_vec(&serde_json::json!({
+            (OWNER): {
+                "deployment_id": OWNER, "revision": 1,
+                "data_origin": "http://data.example:9000",
+                "admin_origin": "https://admin.example:9001"
+            }
+        }))
+        .expect("management registration");
+        let bytes = serde_json::to_vec(&state).expect("state");
+        (StateTx(Mutex::new(Some(bytes)), Some(registry)), state)
+    }
+
+    #[tokio::test]
+    async fn registered_identity_rejects_missing_or_wrong_ids_on_load_and_before_mutation() {
+        for id in ["", "a19d8262-7a0d-48df-858d-5606221fb8a3"] {
+            let (tx, state) = registered_state(BTreeMap::from([
+                ("legacy".into(), peer(id, "HTTPS://DATA.example:9000/")),
+                ("local".into(), peer("local", "http://local.example:9000")),
+            ]));
+            if id.is_empty() {
+                let mut legacy = serde_json::to_value(&state).expect("legacy state");
+                legacy["peers"]["legacy"]
+                    .as_object_mut()
+                    .expect("peer")
+                    .remove("deploymentID");
+                *tx.0.lock().await = Some(serde_json::to_vec(&legacy).expect("missing deployment ID"));
+            }
+            let bytes = tx.0.lock().await.clone();
+            assert!(crate::state::load_site_replication_state_no_lock(&tx).await.is_err());
+            assert!(crate::state::load_site_replication_state_no_lock_write(&tx).await.is_err());
+            assert_eq!(*tx.0.lock().await, bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_identity_distinguishes_an_unreadable_registry_from_no_registration() {
+        let (mut tx, state) = registered_state(BTreeMap::from([("legacy".into(), peer("", "http://data.example:9000"))]));
+        let bytes = tx.0.lock().await.clone();
+        tx.1 = Some(b"{".to_vec());
+        assert!(crate::state::load_site_replication_state_no_lock(&tx).await.is_err());
+        assert!(persist_site_replication_state_no_lock(&tx, state).await.is_err());
+        assert_eq!(*tx.0.lock().await, bytes);
+        tx.1 = None;
+        let legacy = crate::state::load_site_replication_state_no_lock(&tx)
+            .await
+            .expect("legacy peer");
+        assert!(
+            legacy
+                .peers
+                .contains_key(&deployment_id_for_endpoint("http://data.example:9000"))
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_identity_rejects_reassignment_before_overwrite_or_delete() {
+        let (tx, mut state) = registered_state(BTreeMap::from([
+            ("legacy".into(), peer(OWNER, "http://data.example:9000")),
+            ("local".into(), peer("local", "http://local.example:9000")),
+        ]));
+        let bytes = tx.0.lock().await.clone();
+        state.peers.get_mut("legacy").expect("registered peer").deployment_id.clear();
+        assert!(persist_site_replication_state_no_lock(&tx, state.clone()).await.is_err());
+        state.peers.remove("local");
+        assert!(persist_site_replication_state_no_lock(&tx, state).await.is_err());
+        assert_eq!(*tx.0.lock().await, bytes);
+    }
+
+    #[tokio::test]
+    async fn registered_identity_allows_tls_aliases_real_id_moves_and_unregistered_legacy_peers() {
+        let tls = "https://DATA.example:9000/";
+        let legacy = "http://legacy.example:9000";
+        let (tx, _) = registered_state(BTreeMap::from([
+            ("plain".into(), peer(OWNER, "http://data.example:9000")),
+            ("tls".into(), peer(&deployment_id_for_endpoint(tls), tls)),
+            ("legacy".into(), peer("", legacy)),
+        ]));
+        let mut state = crate::state::load_site_replication_state_no_lock(&tx)
+            .await
+            .expect("compatible peers");
+        assert_eq!(state.peers[OWNER].endpoint, tls);
+        assert_eq!(state.peers[&deployment_id_for_endpoint(legacy)].endpoint, legacy);
+        state.peers.get_mut(OWNER).expect("owner").endpoint = "https://moved.example:9000".into();
+        persist_site_replication_state_no_lock(&tx, state)
+            .await
+            .expect("same owner may move");
+        let after = crate::state::load_site_replication_state_no_lock(&tx)
+            .await
+            .expect("moved peer");
+        assert_eq!(after.peers[OWNER].endpoint, "https://moved.example:9000");
+        assert_eq!(after.applied_edit_generations[OWNER], 50);
+        assert_eq!(after.retry_queue[0].retry_count, 3);
     }
 
     #[test]

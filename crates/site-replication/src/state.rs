@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::admin_endpoint::{ENDPOINTS_PATH, RegisteredDataOrigins};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustfs_s3_types::s3_error;
@@ -280,10 +281,32 @@ pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationStat
     Ok(state)
 }
 
+// The registry read is lazy: an unconfigured site never needs it. Under a
+// topology lock the caller supplies a no-lock read, never a second lock.
+async fn load_registered_origins<E>(read: impl Future<Output = Result<Option<Vec<u8>>, E>>) -> S3Result<RegisteredDataOrigins> {
+    let bytes = read
+        .await
+        .map_err(|_| s3_error!(InternalError, "failed to read registered site data endpoints"))?;
+    RegisteredDataOrigins::from_config(bytes.as_deref())
+}
+
+async fn load_validated_state<E>(
+    data: &[u8],
+    read: impl Future<Output = Result<Option<Vec<u8>>, E>>,
+) -> S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)> {
+    let state = parse_site_replication_state(data)?;
+    if state.peers.is_empty() {
+        return Ok((state, None));
+    }
+    let origins = load_registered_origins(read).await?;
+    origins.validate(&state.peers)?;
+    Ok((state, Some(origins)))
+}
+
 pub fn load_site_replication_state(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, S3Result<SiteReplicationState>> {
     Box::pin(async move {
         match host.read_config(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => parse_site_replication_state(&data),
+            Ok(Some(data)) => Ok(load_validated_state(&data, host.read_config(ENDPOINTS_PATH)).await?.0),
             Ok(None) => Ok(SiteReplicationState::default()),
             Err(ConfigLockError::NotInit) => Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string())),
             Err(ConfigLockError::Storage { detail, .. }) => Err(S3Error::with_message(
@@ -440,7 +463,7 @@ pub(crate) fn load_site_replication_state_no_lock<'a>(
 ) -> BoxFuture<'a, S3Result<SiteReplicationState>> {
     Box::pin(async move {
         match tx.read_no_lock(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => parse_site_replication_state(&data),
+            Ok(Some(data)) => Ok(load_validated_state(&data, tx.read_no_lock(ENDPOINTS_PATH)).await?.0),
             Ok(None) => Ok(SiteReplicationState::default()),
             Err(err) => Err(S3Error::with_message(
                 S3ErrorCode::InternalError,
@@ -452,11 +475,11 @@ pub(crate) fn load_site_replication_state_no_lock<'a>(
 
 pub(crate) fn load_site_replication_state_no_lock_write<'a>(
     tx: &'a dyn ConfigObjectWriteTx,
-) -> BoxFuture<'a, S3Result<SiteReplicationState>> {
+) -> BoxFuture<'a, S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)>> {
     Box::pin(async move {
         match tx.read_no_lock(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => parse_site_replication_state(&data),
-            Ok(None) => Ok(SiteReplicationState::default()),
+            Ok(Some(data)) => load_validated_state(&data, tx.read_no_lock(ENDPOINTS_PATH)).await,
+            Ok(None) => Ok((SiteReplicationState::default(), None)),
             Err(err) => Err(S3Error::with_message(
                 S3ErrorCode::InternalError,
                 format!("failed to load site replication state: {err}"),
@@ -469,10 +492,25 @@ pub(crate) fn load_site_replication_state_no_lock_write<'a>(
 /// conflicts before either operation, including a collapse to one peer.
 pub fn persist_site_replication_state_no_lock<'a>(
     tx: &'a dyn ConfigObjectWriteTx,
-    mut state: SiteReplicationState,
+    state: SiteReplicationState,
 ) -> BoxFuture<'a, S3Result<()>> {
+    persist_state_with_origins(tx, state, None)
+}
+
+fn persist_state_with_origins(
+    tx: &dyn ConfigObjectWriteTx,
+    mut state: SiteReplicationState,
+    origins: Option<RegisteredDataOrigins>,
+) -> BoxFuture<'_, S3Result<()>> {
     Box::pin(async move {
         state.peers = identity::normalize_persisted_peers(state.peers)?;
+        if !state.peers.is_empty() {
+            let origins = match origins {
+                Some(origins) => origins,
+                None => load_registered_origins(tx.read_no_lock(ENDPOINTS_PATH)).await?,
+            };
+            origins.validate(&state.peers)?;
+        }
         if state.peers.len() <= 1
             && state.pending_rotation.is_none()
             && !state.removal_pending()
@@ -518,10 +556,10 @@ fn update_site_replication_state_when_changed_erased(
     update: ErasedStateUpdate,
 ) -> BoxFuture<'static, S3Result<BoxedStateValue>> {
     with_site_replication_state_lock(host, move |tx| async move {
-        let mut state = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+        let (mut state, origins) = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
         match update(&mut state)? {
             StateCommit::Changed(result) => {
-                persist_site_replication_state_no_lock(tx.as_ref(), state).await?;
+                persist_state_with_origins(tx.as_ref(), state, origins).await?;
                 Ok(result)
             }
             StateCommit::Unchanged(result) => Ok(result),
@@ -567,10 +605,10 @@ where
 {
     Box::pin(async move {
         with_site_replication_state_lock(host, move |tx| async move {
-            let state = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+            let (state, origins) = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
             let (result, changed) = transaction(state).await?;
             if let Some(state) = changed {
-                persist_site_replication_state_no_lock(tx.as_ref(), state).await?;
+                persist_state_with_origins(tx.as_ref(), state, origins).await?;
             }
             Ok(result)
         })

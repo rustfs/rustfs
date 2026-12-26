@@ -19,12 +19,17 @@ use crate::site_replication::state_lock::{SITE_REPLICATION_STATE_PATH, with_site
 use crate::storage::storage_api::{read_config_no_lock, save_config_no_lock};
 use rustfs_madmin::PeerInfo;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
+use rustfs_site_replication::admin_endpoint::{ENDPOINTS_PATH, RegisteredDataOrigins};
 use serde_json::{Map, Value};
 use tracing::info;
 
 const SYNC_STATE_INITIALIZED_FIELD: &str = "sync_state_initialized";
 
-fn normalize_peers_map(peers: &Map<String, Value>, initialize_sync_state: bool) -> S3Result<Map<String, Value>> {
+fn normalize_peers_map(
+    peers: &Map<String, Value>,
+    initialize_sync_state: bool,
+    registry: Option<&[u8]>,
+) -> S3Result<Map<String, Value>> {
     let mut valid_peers = std::collections::BTreeMap::<String, PeerInfo>::new();
     let mut normalized = Map::new();
 
@@ -41,6 +46,7 @@ fn normalize_peers_map(peers: &Map<String, Value>, initialize_sync_state: bool) 
     }
 
     let mut deduped_by_deployment = normalize_persisted_peers(valid_peers)?;
+    RegisteredDataOrigins::from_config(registry)?.validate(&deduped_by_deployment)?;
     if initialize_sync_state && deduped_by_deployment.len() > 1 {
         mark_unknown_peer_sync_enabled(&mut deduped_by_deployment);
     }
@@ -54,7 +60,7 @@ fn normalize_peers_map(peers: &Map<String, Value>, initialize_sync_state: bool) 
     Ok(normalized)
 }
 
-fn normalize_site_replication_state_json(data: &[u8]) -> S3Result<Option<Vec<u8>>> {
+fn normalize_site_replication_state_json(data: &[u8], registry: Option<&[u8]>) -> S3Result<Option<Vec<u8>>> {
     let mut state: Value =
         serde_json::from_slice(data).map_err(|_| s3_error!(InternalError, "invalid site replication state"))?;
     let Some(obj) = state.as_object_mut() else {
@@ -70,7 +76,7 @@ fn normalize_site_replication_state_json(data: &[u8]) -> S3Result<Option<Vec<u8>
     let Some(peers_obj) = obj.get("peers").and_then(|v| v.as_object()) else {
         return Ok(None);
     };
-    let normalized_peers = normalize_peers_map(peers_obj, !sync_state_initialized)?;
+    let normalized_peers = normalize_peers_map(peers_obj, !sync_state_initialized, registry)?;
     if normalized_peers == *peers_obj && sync_state_initialized {
         return Ok(None);
     }
@@ -109,7 +115,12 @@ pub async fn reload_site_replication_runtime_state_for_context(context: Option<&
     with_site_replication_state_lock_on(lock_store, move |write_guard| async move {
         match read_config_no_lock(store.clone(), SITE_REPLICATION_STATE_PATH).await {
             Ok(data) => {
-                if let Some(normalized) = normalize_site_replication_state_json(&data)? {
+                let registry = match read_config_no_lock(store.clone(), ENDPOINTS_PATH).await {
+                    Ok(bytes) => Some(bytes),
+                    Err(StorageError::ConfigNotFound) => None,
+                    Err(_) => return Err(s3_error!(InternalError, "failed to read registered site data endpoints")),
+                };
+                if let Some(normalized) = normalize_site_replication_state_json(&data, registry.as_deref())? {
                     save_config_no_lock(store, SITE_REPLICATION_STATE_PATH, normalized, &write_guard)
                         .await
                         .map_err(|e| {
@@ -164,7 +175,7 @@ mod tests {
         }))
         .unwrap();
 
-        let normalized = normalize_site_replication_state_json(&data)
+        let normalized = normalize_site_replication_state_json(&data, None)
             .unwrap()
             .expect("state should be normalized");
         let value: Value = serde_json::from_slice(&normalized).unwrap();
@@ -196,7 +207,7 @@ mod tests {
             "applied_edit_generations": {"local": 42}
         });
         let data = serde_json::to_vec(&original).expect("serialize legacy state");
-        let first = normalize_site_replication_state_json(&data)
+        let first = normalize_site_replication_state_json(&data, None)
             .expect("upgrade")
             .expect("missing deployment ID should be pinned");
         let upgraded: Value = serde_json::from_slice(&first).expect("upgraded state");
@@ -206,7 +217,7 @@ mod tests {
             assert_eq!(upgraded[field], original[field]);
         }
         assert!(
-            normalize_site_replication_state_json(&first)
+            normalize_site_replication_state_json(&first, None)
                 .expect("second upgrade")
                 .is_none()
         );
@@ -223,7 +234,7 @@ mod tests {
         }))
         .unwrap();
 
-        let normalized = normalize_site_replication_state_json(&data).unwrap();
+        let normalized = normalize_site_replication_state_json(&data, None).unwrap();
         let out = normalized.unwrap_or(data);
         let value: Value = serde_json::from_slice(&out).unwrap();
         let peers = value.get("peers").and_then(Value::as_object).unwrap();
@@ -246,8 +257,43 @@ mod tests {
                 }
             }))
             .expect("serialize conflicting peers");
-            let error = normalize_site_replication_state_json(&data).expect_err("reload must fail before saving");
+            let error = normalize_site_replication_state_json(&data, None).expect_err("reload must fail before saving");
             assert_eq!(error.code(), &S3ErrorCode::InternalError);
+        }
+    }
+
+    #[test]
+    fn test_normalize_state_json_protects_registered_identity_even_without_a_rewrite() {
+        let owner = "f6866ffd-1b86-4f2c-ad40-353ea4fb08ec";
+        let registry = serde_json::to_vec(&serde_json::json!({
+            (owner): {
+                "deployment_id": owner, "revision": 1,
+                "data_origin": "http://data.example:9000",
+                "admin_origin": "https://admin.example:9001"
+            }
+        }))
+        .expect("registration");
+        for id in ["", "a19d8262-7a0d-48df-858d-5606221fb8a3", owner] {
+            let data = serde_json::to_vec(&serde_json::json!({
+                "peers": {"legacy": peer_value("remote", "http://DATA.example:9000/", id)},
+                "retry_queue": [{"retry_count": 3}]
+            }))
+            .expect("legacy state");
+            let canonical = normalize_site_replication_state_json(&data, None)
+                .expect("legacy normalization")
+                .expect("rewrite");
+            if id == owner {
+                assert!(
+                    normalize_site_replication_state_json(&canonical, Some(&registry))
+                        .expect("matching owner")
+                        .is_none()
+                );
+            } else {
+                for input in [&data, &canonical] {
+                    let error = normalize_site_replication_state_json(input, Some(&registry)).expect_err("wrong owner");
+                    assert_eq!(error.code(), &S3ErrorCode::InternalError);
+                }
+            }
         }
     }
 
@@ -262,7 +308,7 @@ mod tests {
         }))
         .expect("serialize legacy state");
 
-        let normalized = normalize_site_replication_state_json(&data)
+        let normalized = normalize_site_replication_state_json(&data, None)
             .expect("normalize legacy state")
             .expect("legacy state should be migrated");
         let value: Value = serde_json::from_slice(&normalized).expect("parse normalized state");
@@ -288,7 +334,7 @@ mod tests {
         }))
         .expect("serialize pending state");
 
-        let normalized = normalize_site_replication_state_json(&data)
+        let normalized = normalize_site_replication_state_json(&data, None)
             .expect("normalize pending state")
             .expect("pending state should receive canonical peer fields");
         let value: Value = serde_json::from_slice(&normalized).expect("parse normalized pending state");
