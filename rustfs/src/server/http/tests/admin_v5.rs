@@ -609,6 +609,107 @@ fn admin_v5_upload_preserves_early_refusals() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_deletion_receipt_is_private_paged_and_never_replays_against_a_replacement() {
+    crate::app::gating_test_env::run_large_stack_test("v5-object-deletion", || async {
+        const BUCKET: &str = "deletion-check";
+        const PATH: &str = "/rustfs/admin/v5/buckets/deletion-check/objectDeletions";
+        let (env, slot, _legacy) = admin_fixture().await;
+        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
+            .await
+            .unwrap();
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        for key in ["one", "one/child", "one-more"] {
+            env.put_object_bytes(BUCKET, key, b"initial".to_vec()).await;
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let request_id = uuid::Uuid::new_v4();
+        let submit = |key: &str, input: &Value| {
+            let mut request = crate::server::gateway_handlers::test_support::signed_body_request(
+                Method::POST,
+                PATH,
+                &format!("requestId={request_id}"),
+                key,
+                if key == ROOT { ROOT_SECRET } else { USER_SECRET },
+                Bytes::from(serde_json::to_vec(input).unwrap()),
+            );
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            answer(edge.clone(), request)
+        };
+        let get =
+            |path: &str, query: &str| answer(edge.clone(), signed(path, query, AUTHORITY, ROOT, ROOT_SECRET, Signed::Header));
+        let input =
+            json!({"scope":"SELECTION","objects":[{"object":"one"},{"object":"missing"}],"confirm":true,"allVersions":false});
+        v5_json(submit(READER, &input).await, StatusCode::FORBIDDEN);
+        let accepted = v5_json(submit(ROOT, &input).await, StatusCode::ACCEPTED);
+        assert_eq!(accepted["done"], false);
+        let name = format!("operations/object-deletion-{request_id}");
+        assert_eq!(accepted["name"], name);
+        let path = format!("/rustfs/admin/v5/{name}");
+        let operation = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let row = v5_json(get(&path, "").await, StatusCode::OK);
+                if row["done"] == true {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("deletion must reach terminal state");
+        assert_eq!(operation["metadata"]["state"], "PARTIAL", "{operation}");
+        assert_eq!(operation["response"]["deletedCount"], "1");
+        assert_eq!(operation["response"]["skippedCount"], "1");
+        assert_eq!(operation["response"]["failedCount"], "0");
+        v5_json(
+            answer(edge.clone(), signed(&path, "", AUTHORITY, READER, USER_SECRET, Signed::Header)).await,
+            StatusCode::NOT_FOUND,
+        );
+        let results = format!("{path}/results");
+        let first = v5_json(get(&results, "pageSize=1").await, StatusCode::OK);
+        assert_eq!(first["results"][0]["state"], "SUCCEEDED");
+        assert_eq!(first["results"][0]["inputIndex"], 0);
+        let token = first["nextPageToken"].as_str().unwrap();
+        let second = v5_json(get(&results, &format!("pageSize=1&pageToken={token}")).await, StatusCode::OK);
+        assert_eq!(second["results"][0]["state"], "SKIPPED");
+        assert_eq!(second["results"][0]["inputIndex"], 1);
+        assert!(second.get("nextPageToken").is_none());
+        assert!(!second.to_string().contains("missing"));
+        let listed = v5_json(get("/rustfs/admin/v5/operations", "target=buckets/deletion-check").await, StatusCode::OK);
+        assert_eq!(listed["operations"], json!([operation]));
+        for key in ["one/child", "one-more"] {
+            let info = env
+                .ecstore
+                .get_object_info_for_delete(BUCKET, key, &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(info.size, 7);
+        }
+        let removed = env
+            .ecstore
+            .get_object_info_for_delete(BUCKET, "one", &Default::default())
+            .await
+            .unwrap_err();
+        assert!(crate::storage::storage_api::is_err_object_not_found(&removed));
+        env.put_object_bytes(BUCKET, "one", b"new".to_vec()).await;
+        assert_eq!(v5_json(submit(ROOT, &input).await, StatusCode::OK), operation);
+        let conflict = json!({"scope":"EXACT","object":"one","confirm":true,"allVersions":false});
+        v5_json(submit(ROOT, &conflict).await, StatusCode::CONFLICT);
+        let current = env
+            .ecstore
+            .get_object_info_for_delete(BUCKET, "one", &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(current.size, 3);
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_empty_bucket_deletion_and_zip_use_the_listed_resources() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-bucket-actions", || async {
         const LIST: &str = "/rustfs/admin/v5/bucketSummaries";
