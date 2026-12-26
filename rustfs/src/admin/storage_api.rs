@@ -247,6 +247,12 @@ pub(crate) mod bucket_target_sys {
 }
 
 pub(crate) mod lifecycle {
+    pub(crate) async fn legacy_transition_reconcile_ready() -> bool {
+        super::ecstore_notification::acquire_legacy_transition_state_reconcile_fleet_proof()
+            .await
+            .is_some()
+    }
+
     pub(crate) use super::ecstore_bucket::lifecycle::manual_transition_job::{
         ManualTransitionJobRecord, ManualTransitionJobState, ManualTransitionScopeAdmission, ManualTransitionScopeAdmissionClaim,
         claim_manual_transition_scope_admission, delete_manual_transition_scope_admission_if_current,
@@ -256,8 +262,8 @@ pub(crate) mod lifecycle {
         update_manual_transition_job_record,
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::lifecycle::legacy_transition_state_reconcile::{
-        LegacyTransitionStateReconcileError, LegacyTransitionStateReconcileRequest, LegacyTransitionStateReconcileResponse,
-        LegacyTransitionStateReconcileSelector,
+        LegacyTransitionStateReconcileError, LegacyTransitionStateReconcileOutcome, LegacyTransitionStateReconcileRequest,
+        LegacyTransitionStateReconcileResponse, LegacyTransitionStateReconcileSelector,
     };
     pub(crate) type ManualTransitionCancelCheck =
         super::ecstore_bucket::lifecycle::bucket_lifecycle_ops::ManualTransitionCancelCheck;

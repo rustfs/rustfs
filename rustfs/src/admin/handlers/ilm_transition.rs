@@ -69,6 +69,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+mod reads_v5;
+pub(super) use reads_v5::{
+    GetRecoveryRecordV5Handler, GetTransitionJobV5Handler, GetTransitionStateV5Handler, GetTransitionTransactionV5Handler,
+    ListRecoveryRecordsV5Handler,
+};
+
 const DEFAULT_MANUAL_TRANSITION_MAX_OBJECTS: u64 = 10_000;
 const MAX_MANUAL_TRANSITION_OBJECTS: u64 = 100_000;
 const MAX_MANUAL_TRANSITION_DURATION_SECONDS: u64 = 3600;
