@@ -332,7 +332,7 @@ mod tests {
     use super::*;
     use crate::admin::handlers::on_demand_migration::tests::fixture_job;
     use crate::storage::storage_api::{
-        contract::bucket::{BucketOperations as _, MakeBucketOptions},
+        contract::bucket::MakeBucketOptions,
         ecstore_bucket::metadata_sys::{
             init_bucket_metadata_sys,
             test_support::{isolated_store_over_temp_disks, open_store_over_temp_disks},
