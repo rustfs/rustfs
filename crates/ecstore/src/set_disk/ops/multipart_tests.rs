@@ -10657,6 +10657,22 @@ mod crash_consistency {
         assert!(complete(opts.clone()).await.is_err());
         assert_eq!(tokio::fs::read(&path).await.expect("read damaged index"), b"damaged");
         tokio::fs::write(&path, []).await.expect("truncate index");
+        let if_none_match = ObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_none_match: Some("*".to_string()),
+                ..Default::default()
+            }),
+            ..opts.clone()
+        };
+        let err = complete(if_none_match)
+            .await
+            .expect_err("If-None-Match must not recover a truncated index");
+        assert!(matches!(err, StorageError::FileCorrupt), "unexpected error: {err:?}");
+        assert_eq!(
+            tokio::fs::metadata(&path).await.expect("truncated index").len(),
+            0,
+            "a failed precondition must leave xl.meta truncated"
+        );
         opts.expected_current_version_id = Some(old_version.to_string());
         assert!(complete(opts.clone()).await.is_err());
         opts.expected_current_version_id = None;
@@ -10687,6 +10703,60 @@ mod crash_consistency {
             .await
             .expect("recovered version should stream");
         assert_eq!(body, b"new multipart body");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn complete_multipart_upload_recovers_empty_single_drive_legacy_upload_history() {
+        let (temp_dirs, disk_stores, set_disks) = hermetic_set_disks(1).await;
+        let bucket = "multipart-empty-single-drive-legacy-upload";
+        let object = "nested/key";
+        make_bucket_on_all(&disk_stores, bucket).await;
+
+        let old_version = {
+            let mut reader = PutObjReader::from_vec(b"old".to_vec());
+            set_disks
+                .put_object(
+                    bucket,
+                    object,
+                    &mut reader,
+                    &ObjectOptions {
+                        versioned: true,
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed versioned object")
+                .version_id
+                .expect("versioned seed assigns a version id")
+        };
+        // Legacy uploads staged a concrete version id without the generated-version marker.
+        let legacy_version = Uuid::new_v4();
+        let create_opts = ObjectOptions {
+            versioned: true,
+            version_id: Some(legacy_version.to_string()),
+            ..Default::default()
+        };
+        let (upload_id, parts) =
+            stage_upload_with_create_opts(&set_disks, bucket, object, b"new multipart body", &create_opts).await;
+        let path = temp_dirs[0].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE);
+        tokio::fs::write(&path, []).await.expect("truncate index");
+        let complete_opts = ObjectOptions {
+            versioned: true,
+            object_lock_config_snapshot: Some(std::sync::Arc::new(ObjectLockConfigSnapshot::new(
+                ObjectLockConfigState::ConfirmedAbsent,
+            ))),
+            ..Default::default()
+        };
+
+        let completed = set_disks
+            .complete_multipart_upload(bucket, object, &upload_id, parts, &complete_opts)
+            .await
+            .expect("a legacy pre-marker upload should recover the truncated single-drive index");
+        assert_eq!(completed.version_id, Some(legacy_version));
+        assert_ne!(completed.version_id, Some(old_version));
+        assert!(tokio::fs::metadata(&path).await.expect("rebuilt index").len() > 0);
     }
 
     #[tokio::test]
