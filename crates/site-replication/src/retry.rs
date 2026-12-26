@@ -2183,6 +2183,33 @@ pub fn drain_site_replication_retry_queue_locked(
     })
 }
 
+/// Deliver a committed topology to one peer, using the same deployment and
+/// current-connection checks as durable replay. The generation and records
+/// come from the same commit. A failed or superseded delivery leaves its
+/// pre-committed retry event in place.
+pub fn deliver_committed_peer_edit<'a>(
+    host: &'static dyn SiteReplicationHost,
+    origin: &'a str,
+    generation: u64,
+    peer: &'a PeerInfo,
+    records: &'a [PeerInfo],
+    access_key: &'a str,
+    secret_key: &'a str,
+) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        let transport = PeerTransport::for_replay(host, peer, access_key, secret_key).await?;
+        let path = peer_edit_path_with_fence(Some(origin), generation);
+        for record in records {
+            let body = serde_json::to_value(record).map_err(|_| s3_error!(InternalError, "serialize peer edit failed"))?;
+            if !send_peer_edit_retry_if_peer_current(host, peer, &transport, &path, access_key, secret_key, body).await? {
+                return Ok(false);
+            }
+        }
+        dequeue_site_replication_retry_event_for_generation(host, peer, SITE_REPLICATION_PEER_EDIT_PATH, Some(generation)).await;
+        Ok(true)
+    })
+}
+
 /// Replay one retry event against its peer. Returns `Ok(true)` when the
 /// event was settled (delivered, or provably stale), `Ok(false)` when it was
 /// skipped, and `Err` after a failed delivery (already re-queued with an

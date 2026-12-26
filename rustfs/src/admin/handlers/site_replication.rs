@@ -113,12 +113,14 @@ mod removal;
 #[cfg(test)]
 mod removal_tests;
 pub(super) mod resync_v5;
+mod update_v5;
 pub(super) use health_v5::{GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler};
 pub(super) use network_v5::TestSiteNetworkV5Handler;
 pub(super) use reads_v5::{
     GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler, GetSiteReplicationMetadataV5Handler, repair_operation,
 };
 use removal::{SiteRemovalV2CapabilitiesHandler, SiteRemovalV2Handler, SiteRemovalV2PeerHandler, resume_site_removal_v2};
+pub(super) use update_v5::{EditSiteReplicationStateV5Handler, UpdateSiteReplicationV5Handler};
 
 // Serializes peer-join admission (staleness check -> IAM upsert -> state
 // commit) across every node of this site; see admit_peer_join. Never an
