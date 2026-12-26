@@ -80,7 +80,7 @@ mod ecstore_metrics {
 mod ecstore_notification {
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_or_probe_cross_pool_fence_fleet_proof,
+        acquire_legacy_transition_state_reconcile_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
     };
 }
 
