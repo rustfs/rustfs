@@ -1574,6 +1574,40 @@ fn test_bucket_retry_settlement_preserves_a_newer_same_path_failure() {
 }
 
 #[test]
+fn successful_make_settles_only_its_observed_configuration() {
+    let peer = drain_peer("east");
+    let make = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=make-with-versioning";
+    let configure = "/rustfs/admin/v3/site-replication/peer/bucket-ops?operation=configure-replication&bucket=photos";
+    let other = "/rustfs/admin/v3/site-replication/peer/bucket-ops?operation=configure-replication&bucket=photos-2";
+    let observed = drain_event("east", make, 2, None);
+    let initial = vec![
+        observed.clone(),
+        drain_event("east", configure, 1, None),
+        drain_event("east", other, 1, None),
+        drain_event("west", configure, 1, None),
+    ];
+    let covered = retry::observed_bucket_configurations(&initial, &peer, "photos");
+    assert_eq!(covered.len(), 1);
+
+    let mut queue = initial.clone();
+    assert!(retry::settle_observed_replay(&mut queue, &peer, &observed, &covered));
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].path, other);
+    assert_eq!(queue[1].peer_deployment_id, "west");
+
+    let mut refreshed = initial.clone();
+    refreshed[1].id = "new-configuration".to_owned();
+    assert!(retry::settle_observed_replay(&mut refreshed, &peer, &observed, &covered));
+    assert_eq!(refreshed.len(), 3);
+    assert_eq!(refreshed[0].id, "new-configuration");
+
+    let mut replaced = initial;
+    replaced[0].id = "new-make".to_owned();
+    assert!(!retry::settle_observed_replay(&mut replaced, &peer, &observed, &covered));
+    assert_eq!(replaced.len(), 4);
+}
+
+#[test]
 fn test_reachable_probe_promotion_is_fenced_by_the_observed_event() {
     let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
     let path = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=make-with-versioning";

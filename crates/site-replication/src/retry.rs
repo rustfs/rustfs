@@ -230,6 +230,40 @@ pub fn settle_observed_site_replication_retry_event(
     before.saturating_sub(queue.len())
 }
 
+pub(super) fn observed_bucket_configurations(
+    queue: &[SiteReplicationRetryEvent],
+    peer: &PeerInfo,
+    bucket: &str,
+) -> Vec<SiteReplicationRetryEvent> {
+    queue
+        .iter()
+        .filter(|event| same_retry_deployment(&event.peer_deployment_id, &peer.deployment_id))
+        .filter(|event| {
+            matches!(
+                classify_site_replication_retry_event(event),
+                Some(RetryDrainAction::BucketOpReplay { operation, bucket: name })
+                    if operation == SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION && name == bucket
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+pub(super) fn settle_observed_replay(
+    queue: &mut Vec<SiteReplicationRetryEvent>,
+    peer: &PeerInfo,
+    observed: &SiteReplicationRetryEvent,
+    covered: &[SiteReplicationRetryEvent],
+) -> bool {
+    if settle_observed_site_replication_retry_event(queue, peer, observed) == 0 {
+        return false;
+    }
+    for event in covered {
+        settle_observed_site_replication_retry_event(queue, peer, event);
+    }
+    true
+}
+
 /// Make sure `peer` has a collapsed entry for `path` without counting the
 /// call as a delivery failure. A bulk local mutation (`import-iam`) needs the
 /// entry to exist so the next drain sends the snapshot; routing it through
@@ -2259,7 +2293,14 @@ pub fn drain_one_site_replication_retry_event<'a>(
                         }
                     }
                 }
-                Ok(dequeue_observed_site_replication_retry_event(host, peer, event).await)
+                // A completed make includes configuration. Acknowledge only the
+                // companion rows seen before sending, in the same state write.
+                let covered = if operation == SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING {
+                    observed_bucket_configurations(&runtime.state.retry_queue, peer, &bucket)
+                } else {
+                    Vec::new()
+                };
+                Ok(dequeue_observed_replay(host, peer, event, covered).await)
             }
             RetryDrainAction::PeerEdit => {
                 // The recorded generation is stale by definition — the receiver
@@ -2329,6 +2370,15 @@ pub fn dequeue_observed_site_replication_retry_event<'a>(
     peer: &'a PeerInfo,
     observed: &'a SiteReplicationRetryEvent,
 ) -> BoxFuture<'a, bool> {
+    dequeue_observed_replay(host, peer, observed, Vec::new())
+}
+
+fn dequeue_observed_replay<'a>(
+    host: &'static dyn SiteReplicationHost,
+    peer: &'a PeerInfo,
+    observed: &'a SiteReplicationRetryEvent,
+    covered: Vec<SiteReplicationRetryEvent>,
+) -> BoxFuture<'a, bool> {
     Box::pin(async move {
         let result = async {
             let mut probe = load_site_replication_state(host).await?;
@@ -2338,7 +2388,7 @@ pub fn dequeue_observed_site_replication_retry_event<'a>(
             let peer_owned = peer.clone();
             let observed_owned = observed.clone();
             update_site_replication_state(host, move |state| {
-                Ok(settle_observed_site_replication_retry_event(&mut state.retry_queue, &peer_owned, &observed_owned) > 0)
+                Ok(settle_observed_replay(&mut state.retry_queue, &peer_owned, &observed_owned, &covered))
             })
             .await
         }
