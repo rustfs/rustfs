@@ -986,57 +986,73 @@ fn read_plain_directory_listing(dir: &Path, limit: usize, cancelled: impl Fn() -
     Some((names, complete))
 }
 
-/// After an object-metadata probe failed on `object_dir` with a missing-metadata
-/// error, lists the plain directory in the probe's own blocking call. When the
-/// listing is complete and at most `prefetch.max_children` entries, the
-/// metadata of its directory children is read too. `None` when the directory
-/// cannot be listed; the caller then reports the original probe error.
-fn prefetch_plain_directory<F, V>(
-    io_root: &Path,
-    volume: &str,
-    object_name: &str,
-    object_dir: &Path,
-    prefetch: PlainDirPrefetch,
-    read_entry: &mut F,
-    validate_child: &V,
-    cancelled: impl Fn() -> bool,
-) -> Option<PrefetchedPlainDir>
+/// Reads a plain directory, and the metadata of its tiny children, from inside
+/// a metadata batch's blocking call. `read_entry` and `validate_child` are the
+/// batch's own object metadata reader and path validator, so a prefetched child
+/// is read and checked exactly like a directly probed object.
+struct PlainDirProbe<'a, F, V> {
+    io_root: &'a Path,
+    volume: &'a str,
+    read_entry: &'a mut F,
+    validate_child: &'a V,
+}
+
+impl<F, V> PlainDirProbe<'_, F, V>
 where
     F: FnMut(&Path) -> core::result::Result<ListingMetadataRead, ReadAllError>,
     V: Fn(&Path, &Path) -> bool,
 {
-    let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled)?;
-    let mut children = Vec::new();
-    if complete && entries.len() <= prefetch.max_children {
-        for entry in &entries {
-            if cancelled() {
-                break;
-            }
-            // Only directories can hold object metadata.
-            let Some(child) = entry.strip_suffix(SLASH_SEPARATOR) else {
-                continue;
-            };
-            if child.is_empty() {
-                continue;
-            }
-            let child_object = path_join_buf(&[object_name, child]);
-            let (child_bucket, child_dir) = build_local_disk_object_path(io_root, volume, &child_object);
-            if !validate_child(&child_bucket, &child_dir) {
-                continue;
-            }
-            if let Ok(read) = read_entry(&child_dir) {
-                children.push(PrefetchedChild {
-                    object_name: child_object,
-                    read,
-                });
+    /// Object metadata of `object_dir`, read or served from the object listing
+    /// cache by the batch's reader.
+    fn read(&mut self, object_dir: &Path) -> core::result::Result<ListingMetadataRead, ReadAllError> {
+        (self.read_entry)(object_dir)
+    }
+
+    /// After an object-metadata probe failed on `object_dir` with a missing-metadata
+    /// error, lists the plain directory in the probe's own blocking call. When the
+    /// listing is complete and at most `prefetch.max_children` entries, the
+    /// metadata of its directory children is read too. `None` when the directory
+    /// cannot be listed; the caller then reports the original probe error.
+    fn list(
+        &mut self,
+        object_name: &str,
+        object_dir: &Path,
+        prefetch: PlainDirPrefetch,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<PrefetchedPlainDir> {
+        let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled)?;
+        let mut children = Vec::new();
+        if complete && entries.len() <= prefetch.max_children {
+            for entry in &entries {
+                if cancelled() {
+                    break;
+                }
+                // Only directories can hold object metadata.
+                let Some(child) = entry.strip_suffix(SLASH_SEPARATOR) else {
+                    continue;
+                };
+                if child.is_empty() {
+                    continue;
+                }
+                let child_object = path_join_buf(&[object_name, child]);
+                let (child_bucket, child_dir) = build_local_disk_object_path(self.io_root, self.volume, &child_object);
+                if !(self.validate_child)(&child_bucket, &child_dir) {
+                    continue;
+                }
+                if let Ok(read) = self.read(&child_dir) {
+                    children.push(PrefetchedChild {
+                        object_name: child_object,
+                        read,
+                    });
+                }
             }
         }
+        Some(PrefetchedPlainDir {
+            entries,
+            complete,
+            children,
+        })
     }
-    Some(PrefetchedPlainDir {
-        entries,
-        complete,
-        children,
-    })
 }
 
 fn parse_listing_metadata_bytes(bytes: &[u8]) -> (Option<FileMeta>, Vec<Uuid>, bool) {
@@ -15126,6 +15142,12 @@ impl LocalDisk {
             #[cfg(not(target_os = "linux"))]
             let validate_child =
                 |bucket_path: &Path, dir: &Path| check_local_disk_valid_object_path(&io_root, bucket_path, dir).is_ok();
+            let mut probe = PlainDirProbe {
+                io_root: &io_root,
+                volume: &volume_str,
+                read_entry: &mut read_entry,
+                validate_child: &validate_child,
+            };
             stream_listing_metadata_batch(&object_names, tx.clone(), |object_name| {
                 let (bucket_path, object_dir) = build_local_disk_object_path(&io_root, &volume_str, object_name);
                 #[cfg(target_os = "linux")]
@@ -15135,7 +15157,7 @@ impl LocalDisk {
                 if let Err(err) = precheck {
                     return ListingMetadataItem::Failed(ReadAllError::Disk(err));
                 }
-                match read_entry(&object_dir) {
+                match probe.read(&object_dir) {
                     Ok(read) => ListingMetadataItem::Object(read),
                     Err(err) => {
                         // A failed read may mean the path is no longer a valid object
@@ -15148,16 +15170,7 @@ impl LocalDisk {
                         }
                         if let Some(prefetch) = plain_dir_prefetch
                             && is_missing_listing_metadata(&err)
-                            && let Some(listing) = prefetch_plain_directory(
-                                &io_root,
-                                &volume_str,
-                                object_name,
-                                &object_dir,
-                                prefetch,
-                                &mut read_entry,
-                                &validate_child,
-                                || tx.is_closed(),
-                            )
+                            && let Some(listing) = probe.list(object_name, &object_dir, prefetch, || tx.is_closed())
                         {
                             return ListingMetadataItem::PlainDirectory(listing);
                         }

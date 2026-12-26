@@ -30520,12 +30520,17 @@ fn plain_dir_prefetch_lists_a_tiny_plain_directory_and_its_children() {
         Ok(listing_batch_fixture(b"xl.meta bytes".to_vec(), false))
     };
     let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
     let prefetch = PlainDirPrefetch {
         max_entries: 8,
         max_children: 4,
     };
-    let listing = prefetch_plain_directory(dir.path(), "bucket", "files/f1", &plain, prefetch, &mut read, &validate, || false)
-        .expect("listing");
+    let listing = probe.list("files/f1", &plain, prefetch, || false).expect("listing");
     assert!(listing.is_complete());
     assert_eq!(listing.entries, vec!["content/".to_owned()]);
     assert_eq!(listing.children.len(), 1);
@@ -30547,13 +30552,18 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
         Ok(listing_batch_fixture(Vec::new(), false))
     };
     let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
     // Complete, but more children than the prefetch allows.
     let prefetch = PlainDirPrefetch {
         max_entries: 8,
         max_children: 2,
     };
-    let listing = prefetch_plain_directory(dir.path(), "bucket", "files/f2", &plain, prefetch, &mut read, &validate, || false)
-        .expect("listing");
+    let listing = probe.list("files/f2", &plain, prefetch, || false).expect("listing");
     assert!(listing.is_complete());
     assert_eq!(listing.entries.len(), 3);
     assert!(listing.children.is_empty());
@@ -30562,8 +30572,7 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
         max_entries: 2,
         max_children: 4,
     };
-    let listing = prefetch_plain_directory(dir.path(), "bucket", "files/f2", &plain, prefetch, &mut read, &validate, || false)
-        .expect("listing");
+    let listing = probe.list("files/f2", &plain, prefetch, || false).expect("listing");
     assert!(!listing.is_complete());
     assert!(listing.children.is_empty());
     assert_eq!(reads.get(), 0, "no child metadata may be read for these listings");
@@ -30575,18 +30584,16 @@ fn plain_dir_prefetch_reports_an_unlistable_directory_as_none() {
     let missing = dir.path().join("files").join("absent");
     let mut read = |_: &Path| Ok(listing_batch_fixture(Vec::new(), false));
     let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
     assert!(
-        prefetch_plain_directory(
-            dir.path(),
-            "bucket",
-            "files/absent",
-            &missing,
-            PlainDirPrefetch::RECURSIVE,
-            &mut read,
-            &validate,
-            || false,
-        )
-        .is_none()
+        probe
+            .list("files/absent", &missing, PlainDirPrefetch::RECURSIVE, || false)
+            .is_none()
     );
 }
 
