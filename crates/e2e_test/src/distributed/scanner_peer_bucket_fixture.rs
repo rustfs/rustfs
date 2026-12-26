@@ -125,7 +125,7 @@ impl PeerBucketRun {
             self.dist
                 .cluster
                 .set_node_env(node, "RUSTFS_SCANNER_ENABLED", old_scanner_enabled.to_string())?;
-            self.dist.cluster.start_node_from_binary(node, &old_binary).await?;
+            self.dist.cluster.start_node_from_previous_binary(node, &old_binary).await?;
             let process = self.process_executable_identity(node, &old_binary, expected_old_sha256)?;
             // A follower restart may invalidate the original fixed-quorum lease.
             // Keep the N process identity here; requalify its role after the fleet is complete.
@@ -853,7 +853,7 @@ impl PeerBucketRun {
 
     pub async fn admin_json(&self, node: usize, path: &str) -> TestResult<Value> {
         let (status, body) = admin_request(
-            &self.dist.cluster.nodes[node].url,
+            &self.dist.cluster.nodes[node].admin_url(),
             Method::GET,
             path,
             None,

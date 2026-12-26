@@ -65,8 +65,9 @@ async fn configure_quota(cluster: &CatalogCluster, foreground: &Account, bucket:
     let path = format!("/rustfs/admin/v3/quota/{storage_bucket}");
     let request = json!({"quota":QUOTA_LIMIT,"quota_type":"HARD","reservation_protocol":2}).to_string();
     let root = &cluster.cluster;
+    let admin = root.nodes[0].admin_url();
     let (denied, body) = admin_request(
-        &root.nodes[0].url,
+        &admin,
         http::Method::PUT,
         &path,
         Some(request.clone()),
@@ -81,15 +82,8 @@ async fn configure_quota(cluster: &CatalogCluster, foreground: &Account, bucket:
         matches!(denied, http::StatusCode::FORBIDDEN | http::StatusCode::UNAUTHORIZED),
         "D10 ordinary SDK account unexpectedly configured quota",
     )?;
-    let (status, body) = admin_request(
-        &root.nodes[0].url,
-        http::Method::PUT,
-        &path,
-        Some(request),
-        &root.access_key,
-        &root.secret_key,
-    )
-    .await?;
+    let (status, body) =
+        admin_request(&admin, http::Method::PUT, &path, Some(request), &root.access_key, &root.secret_key).await?;
     cluster.evidence.record(
         "m4-d10-quota-setup",
         &json!({"storage_bucket_id":storage_bucket,"status":status.as_u16(),"body":body}),
