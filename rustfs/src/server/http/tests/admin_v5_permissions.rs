@@ -320,6 +320,16 @@ fn admin_v5_permissions_reject_malformed_facts_and_enforce_item_and_payload_limi
         config.console_enable = true;
         let edge = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
         let post = |bytes: &[u8]| answer(edge.clone(), signed_json(PATH, "info-allowed", bytes));
+        let request = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/golden/v5/permissions_request.json"));
+        let success = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/golden/v5/permissions_success.json"));
+        let invalid = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/golden/v5/permissions_invalid.json"));
+        assert_eq!(
+            v5_json(post(request).await, StatusCode::OK),
+            serde_json::from_str::<Value>(success).unwrap()
+        );
+        let error = v5_json(post(br#"{"checks":[]}"#).await, StatusCode::BAD_REQUEST);
+        assert_eq!(error, serde_json::from_str::<Value>(invalid).unwrap());
+        assert!(error.get("results").is_none());
         let batch = |count| {
             let checks = (0..count)
                 .map(|id| json!({"id":format!("check-{id}"),"action":"admin:ServerInfo"}))
@@ -338,7 +348,6 @@ fn admin_v5_permissions_reject_malformed_facts_and_enforce_item_and_payload_limi
         v5_json(post(&boundary).await, StatusCode::PAYLOAD_TOO_LARGE);
         v5_json(post(&batch(129)).await, StatusCode::BAD_REQUEST);
         for invalid in [
-            r#"{"checks":[]}"#,
             r#"[[{"id":"x","action":"admin:ServerInfo"}]]"#,
             r#"{"checks":[["x","admin:ServerInfo"]]}"#,
             r#"{"checks":[{"id":"x","action":"s3:GetObject"}],"target":"another-user"}"#,

@@ -1137,6 +1137,56 @@ fn test_reverse_probe_targets_a_registered_devnull_route() {
 }
 
 #[test]
+fn v5_openapi_preserves_header_signing_and_wire_media() {
+    use serde_json::{Value, json};
+
+    let spec: Value = serde_json::from_str(include_str!("openapi.v5.json")).unwrap();
+    let auth = &spec["components"]["securitySchemes"]["SigV4"];
+    assert_eq!(auth["type"], "apiKey");
+    assert_eq!(auth["in"], "header");
+    assert_eq!(auth["name"], "Authorization");
+    assert_eq!(spec["security"], json!([{"SigV4": []}]));
+
+    let check_media = |operation: &str, message: &Value, expected: &str| {
+        let content = message["content"].as_object().expect("wire content");
+        assert_eq!(content.len(), 1, "{operation}");
+        assert!(
+            content.get(expected).is_some_and(|media| media["schema"].is_object()),
+            "{operation}: {expected}"
+        );
+    };
+    check_media("error", &spec["components"]["responses"]["Error"], "application/json");
+    for entry in spec["paths"].as_object().unwrap().values() {
+        for (verb, operation) in entry.as_object().unwrap() {
+            let name = operation["operationId"].as_str().unwrap();
+            assert_eq!(operation.get("security").unwrap_or(&spec["security"]), &spec["security"], "{name}");
+            match (verb.as_str(), name) {
+                ("get" | "delete", _) | (_, "BeginMfaChallenge") => assert!(operation.get("requestBody").is_none(), "{name}"),
+                _ => {
+                    let media = if name == "WriteUpload" {
+                        "application/octet-stream"
+                    } else {
+                        "application/json"
+                    };
+                    let body = &operation["requestBody"];
+                    check_media(name, body, media);
+                    assert_eq!(body["required"].as_bool().unwrap_or(false), name != "CancelOperation", "{name}");
+                }
+            }
+            let media = if name == "DownloadArtifact" {
+                "application/zip"
+            } else {
+                "application/json"
+            };
+            let responses = operation["responses"].as_object().unwrap();
+            let status = if name == "SaveBucketReplicationRule" { "202" } else { "200" };
+            check_media(name, &responses[status], media);
+            assert_eq!(responses["default"]["$ref"], "#/components/responses/Error", "{name}");
+        }
+    }
+}
+
+#[test]
 #[serial]
 fn v5_openapi_matches_registered_methods_and_paths() {
     let spec: serde_json::Value = serde_json::from_str(include_str!("openapi.v5.json")).unwrap();
