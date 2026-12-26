@@ -14,9 +14,11 @@
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{ADMIN_OBJECT_ZIP_DOWNLOADS_PATH, AdminOperation, S3Router};
-use crate::admin::runtime_sources::{ServerContextSlot, current_action_credentials, current_object_store_handle, current_region};
+use crate::admin::runtime_sources::{
+    ServerContextSlot, current_action_credentials, current_object_store_handle, current_region, object_store_from_envelope,
+};
 use crate::admin::storage_api::access::{ReqInfo, authorize_owned_request};
-use crate::admin::storage_api::bucket::utils::check_valid_bucket_name_strict;
+use crate::admin::storage_api::bucket::{metadata_sys::read_scoped_listing_snapshot, utils::check_valid_bucket_name_strict};
 use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions};
 use crate::admin::storage_api::contract::list::ListOperations as _;
 use crate::admin::storage_api::contract::object::{ObjectIO as _, ObjectOperations as _};
@@ -61,6 +63,9 @@ use tokio_util::io::ReaderStream;
 use url::form_urlencoded;
 use uuid::Uuid;
 
+// A v1 ticket cannot identify a recreated bucket. During a rolling upgrade
+// each version must reject tickets issued by the other version.
+const ZIP_TOKEN_PREFIX: &str = "v2.";
 const OBJECT_ZIP_DOWNLOAD_TOKEN_TTL: Duration = Duration::minutes(5);
 /// Maximum number of staged ZIP archives held on local temp storage per node.
 pub(crate) const OBJECT_ZIP_DOWNLOAD_MAX_CONCURRENCY: usize = 4;
@@ -148,6 +153,7 @@ struct ObjectZipDownloadToken {
     principal: String,
     req_info: ReqInfo,
     auth_context: ObjectZipDownloadAuthContext,
+    bucket_incarnation: Uuid,
     request: CreateObjectZipDownloadRequest,
 }
 
@@ -164,6 +170,7 @@ struct ObjectZipDownloadTokenPayload {
     principal: String,
     req_info: ObjectZipDownloadReqInfoSnapshot,
     auth_context: ObjectZipDownloadAuthContextSnapshot,
+    bucket_incarnation: Uuid,
     request: CreateObjectZipDownloadRequest,
     expires_at_unix: i64,
 }
@@ -562,7 +569,7 @@ fn download_token_encryption_key(credentials: &Credentials) -> S3Result<[u8; 32]
         return Err(s3_error!(InternalError, "global action credentials are not initialized"));
     }
     let mut hasher = Sha256::new();
-    hasher.update(b"rustfs-object-zip-download-token-v1");
+    hasher.update(b"rustfs-object-zip-download-token-v2");
     hasher.update(credentials.secret_key.as_bytes());
     Ok(hasher.finalize().into())
 }
@@ -579,14 +586,14 @@ fn encode_download_token(payload: &ObjectZipDownloadTokenPayload, credentials: &
         .encrypt(&nonce, payload_json.as_slice())
         .map_err(|_| s3_error!(InternalError, "failed to encrypt download token"))?;
     Ok(format!(
-        "{}.{}",
+        "{ZIP_TOKEN_PREFIX}{}.{}",
         base64_encode_url_safe_no_pad(&nonce_bytes),
         base64_encode_url_safe_no_pad(&ciphertext)
     ))
 }
 
 fn decode_download_token(token: &str, credentials: &Credentials) -> S3Result<ObjectZipDownloadTokenPayload> {
-    let Some((nonce_part, ciphertext_part)) = token.split_once('.') else {
+    let Some((nonce_part, ciphertext_part)) = token.strip_prefix(ZIP_TOKEN_PREFIX).and_then(|value| value.split_once('.')) else {
         return Err(s3_error!(AccessDenied, "invalid or expired download token"));
     };
     if ciphertext_part.contains('.') {
@@ -614,6 +621,7 @@ fn create_download_token(
     principal: String,
     req_info: ReqInfo,
     auth_context: ObjectZipDownloadAuthContext,
+    bucket_incarnation: Uuid,
     request: CreateObjectZipDownloadRequest,
     now: OffsetDateTime,
     credentials: &Credentials,
@@ -625,6 +633,7 @@ fn create_download_token(
         principal,
         req_info: ObjectZipDownloadReqInfoSnapshot::from(&req_info),
         auth_context: ObjectZipDownloadAuthContextSnapshot::from(&auth_context),
+        bucket_incarnation,
         request,
         expires_at_unix: expires_at.unix_timestamp(),
     };
@@ -661,6 +670,7 @@ fn validate_download_token(
         principal: payload.principal,
         req_info: payload.req_info.into(),
         auth_context: payload.auth_context.try_into()?,
+        bucket_incarnation: payload.bucket_incarnation,
         request: payload.request,
     })
 }
@@ -897,12 +907,25 @@ impl Operation for CreateObjectZipDownloadHandler {
         let request: CreateObjectZipDownloadRequest =
             serde_json::from_slice(&body).map_err(|e| s3_error!(InvalidRequest, "invalid JSON: {}", e))?;
         request.validate()?;
+        // Bind the bucket before evaluating its policy without revealing its
+        // existence through an error until scope authorization has succeeded.
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let snapshot = read_scoped_listing_snapshot(&store, &request.bucket, false).await;
         authorize_object_zip_download_scope(&mut req, &request).await?;
+        let bucket_incarnation = snapshot.map_err(storage_error_to_s3)?.bucket_incarnation;
         let principal = authenticated_zip_download_principal(&req)?;
         let req_info = authenticated_zip_download_req_info(&req)?;
         let auth_context = authenticated_zip_download_auth_context(&req);
         let credentials = current_download_token_credentials()?;
-        let created = create_download_token(principal, req_info, auth_context, request, OffsetDateTime::now_utc(), &credentials)?;
+        let created = create_download_token(
+            principal,
+            req_info,
+            auth_context,
+            bucket_incarnation,
+            request,
+            OffsetDateTime::now_utc(),
+            &credentials,
+        )?;
 
         build_json_response(
             StatusCode::OK,
@@ -1018,6 +1041,17 @@ fn storage_error_to_s3(err: crate::admin::storage_api::error::Error) -> rustfs_s
     ApiError::from(err).into()
 }
 
+async fn verify_zip_download_bucket(record: &ObjectZipDownloadToken) -> S3Result<()> {
+    let store = current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store not initialized"))?;
+    let snapshot = read_scoped_listing_snapshot(&store, &record.request.bucket, false)
+        .await
+        .map_err(storage_error_to_s3)?;
+    if snapshot.bucket_incarnation != record.bucket_incarnation {
+        return Err(s3_error!(AccessDenied, "invalid or expired download token"));
+    }
+    Ok(())
+}
+
 fn validate_zip_download_request(record: &ObjectZipDownloadToken) -> BoxFuture<'_, S3Result<()>> {
     Box::pin(async move {
         check_valid_bucket_name_strict(&record.request.bucket)
@@ -1028,6 +1062,12 @@ fn validate_zip_download_request(record: &ObjectZipDownloadToken) -> BoxFuture<'
             .await
             .map_err(storage_error_to_s3)?;
 
+        verify_zip_download_bucket(record).await?;
+        for prefix in listing_prefixes(&record.request) {
+            let mut auth = zip_download_authorization_request(record, None)?;
+            *auth.uri_mut() = uri_with_prefix_query(auth.uri(), prefix)?;
+            authorize_owned_request(&mut auth, Action::S3Action(S3Action::ListBucketAction), None).await?;
+        }
         validate_zip_download_items(record, &collect_explicit_zip_items(&record.request)?).await?;
         Ok(())
     })
@@ -1197,6 +1237,8 @@ fn prepare_zip_download_archive(record: &ObjectZipDownloadToken) -> BoxFuture<'_
                 }
             }
         })?;
+        // A delete/recreate while staging must not release a mixed archive.
+        verify_zip_download_bucket(record).await?;
         file.seek(std::io::SeekFrom::Start(0))
             .await
             .map_err(|err| s3_error!(InternalError, "failed to rewind ZIP temp file: {}", err))?;
@@ -1447,7 +1489,7 @@ mod tests {
     fn token_redemption_authorizes_each_item_through_real_iam() {
         crate::app::gating_test_env::run_large_stack_test("zip-token-redemption", || async {
             use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
-            use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use crate::storage::storage_api::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
             use rustfs_iam::store::{Store as _, UserType};
             use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
             use rustfs_policy::policy::Policy;
@@ -1496,7 +1538,10 @@ mod tests {
             iam.set_policy(
                 "zip-redeem-policy",
                 Policy::parse_config(
-                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/allowed/*"}]}"#,
+                    br#"{"Version":"2012-10-17","Statement":[
+                        {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/allowed/*"},
+                        {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::photos","Condition":{"StringEquals":{"s3:prefix":"allowed/ + %/"}}}
+                    ]}"#,
                 )
                 .expect("parse policy"),
             )
@@ -1507,9 +1552,17 @@ mod tests {
                 .expect("attach policy");
             let credentials = iam.get_user(access_key).await.expect("load user").credentials;
             // Redemption carries no server context slot, so it resolves the ambient context.
-            publish_test_app_context(Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms))));
+            publish_test_app_context(Arc::new(AppContext::new(
+                Arc::clone(&store),
+                Arc::new(ReadyIam(Arc::clone(&iam))),
+                Arc::new(TestKms),
+            )));
 
-            let record = zip_redemption_record(access_key, credentials, test_auth_context());
+            let mut record = zip_redemption_record(access_key, credentials, test_auth_context());
+            record.bucket_incarnation = read_scoped_listing_snapshot(&store, "photos", false)
+                .await
+                .expect("original bucket")
+                .bucket_incarnation;
 
             authorize_zip_items_for_download(&record, &[zip_item("allowed/one"), zip_item("allowed/two")])
                 .await
@@ -1521,6 +1574,48 @@ mod tests {
             let err = authorize_zip_items_for_download(&record, &[zip_item("denied/one")])
                 .await
                 .expect_err("an unreadable item is denied");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            record.request.prefixes = vec!["allowed/ + %/".to_owned()];
+            validate_zip_download_request(&record)
+                .await
+                .expect("literal prefix is authorized");
+            record.request.prefixes.push("denied/".to_owned());
+            let err = validate_zip_download_request(&record)
+                .await
+                .expect_err("each prefix needs ListBucket");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            record.request.prefixes.pop();
+            iam.set_policy(
+                "zip-redeem-policy",
+                Policy::parse_config(
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/allowed/*"}]}"#,
+                )
+                .expect("object-only policy"),
+            )
+            .await
+            .expect("revoke only listing access");
+            authorize_zip_items_for_download(&record, &[zip_item("allowed/one")])
+                .await
+                .expect("object access remains");
+            let err = validate_zip_download_request(&record)
+                .await
+                .expect_err("revoking ListBucket invalidates the selection");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            record.request.prefixes.clear();
+            record.request.objects.push("allowed/one".to_owned());
+            store
+                .delete_bucket("photos", &DeleteBucketOptions::default())
+                .await
+                .expect("remove original bucket");
+            store
+                .make_bucket("photos", &MakeBucketOptions::default())
+                .await
+                .expect("create replacement");
+            let err = validate_zip_download_request(&record)
+                .await
+                .expect_err("an object-only ticket cannot follow a bucket name");
             assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
 
             if let Some(previous) = previous {
@@ -1558,6 +1653,7 @@ mod tests {
                 ..Default::default()
             },
             auth_context,
+            bucket_incarnation: Uuid::new_v4(),
             request: CreateObjectZipDownloadRequest {
                 bucket: "photos".to_owned(),
                 prefix: None,
@@ -1808,6 +1904,7 @@ mod tests {
         assert_eq!(record.id, created.id);
         assert_eq!(record.principal, "alice");
         assert_eq!(record.request.bucket, "photos");
+        assert_eq!(record.bucket_incarnation, Uuid::from_u128(1));
         assert_eq!(record.req_info.cred.as_ref().map(|cred| cred.access_key.as_str()), Some("alice"));
         assert_eq!(record.req_info.cred.as_ref().map(|cred| cred.secret_key.as_str()), Some(""));
         assert_eq!(
@@ -1829,12 +1926,24 @@ mod tests {
     }
 
     #[test]
+    fn validate_download_token_requires_a_versioned_ticket() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let created = create_test_download_token(now);
+        let credentials = test_signing_credentials();
+        let unversioned = created.token.strip_prefix("v2.").expect("versioned ticket");
+        for input in [unversioned, &format!("v1.{unversioned}"), &format!("v3.{unversioned}")] {
+            let err = validate_download_token(&created.id, input, now, &credentials).expect_err("incompatible format");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        }
+    }
+
+    #[test]
     fn validate_download_token_rejects_tampered_payload() {
         let now = OffsetDateTime::UNIX_EPOCH;
         let created = create_test_download_token(now);
         let (nonce, ciphertext) = created
             .token
-            .split_once('.')
+            .rsplit_once('.')
             .expect("token should contain nonce and ciphertext");
         let mut ciphertext = base64_decode_url_safe_no_pad(ciphertext.as_bytes()).expect("ciphertext should decode");
         let first = ciphertext.first_mut().expect("ciphertext should not be empty");
@@ -2445,6 +2554,7 @@ mod tests {
             "alice".to_string(),
             test_req_info(),
             test_auth_context(),
+            Uuid::from_u128(1),
             valid_request(),
             now,
             &credentials,
