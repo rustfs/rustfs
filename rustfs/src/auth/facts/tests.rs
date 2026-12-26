@@ -1491,9 +1491,10 @@ fn unsigned_headers_cannot_relabel_presigned_post_or_anonymous_auth_type_conditi
 /// are listing query condition keys and must always be refused from HTTP request headers.
 #[test]
 fn ghsa_49rm_list_query_condition_keys_refuse_request_headers() {
-    use crate::storage::authorization::tests::fixture::request;
-    use crate::storage::authorization::{AuthorizationRequest as _, authorization_conditions, request_authz_facts};
-    use crate::storage::request_markers::{PostObjectPolicyHeaders, PostObjectRequestMarker};
+    use crate::storage_api::auth_test::{
+        AuthorizationRequest as _, PostObjectPolicyHeaders, PostObjectRequestMarker, authorization_conditions, request,
+        request_authz_facts,
+    };
 
     let empty = HashMap::new();
     for reserved in [
@@ -1718,10 +1719,10 @@ fn ghsa_49rm_list_query_condition_keys_refuse_request_headers() {
 /// conditioned on `s3:prefix`, `s3:delimiter`, and `s3:max-keys`.
 #[tokio::test]
 async fn ghsa_49rm_spoofed_listing_headers_cannot_satisfy_policy_conditions() {
-    use crate::storage::authorization::tests::fixture::request;
-    use crate::storage::authorization::{authorize_bucket_request, authorize_object_request};
-    use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-    use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
+    use crate::storage_api::auth_test::{
+        BUCKET_POLICY_CONFIG, BucketOperations as _, MakeBucketOptions, ServerContextSlot, authorize_bucket_request,
+        authorize_object_request, request,
+    };
     use rustfs_policy::policy::{BucketPolicy, BucketPolicyArgs, Policy};
     use rustfs_s3_types::S3ErrorCode;
     use std::sync::Arc;
@@ -2009,7 +2010,7 @@ async fn ghsa_49rm_spoofed_listing_headers_cannot_satisfy_policy_conditions() {
     store
         .update_bucket_metadata_config(
             &bucket,
-            crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG,
+            BUCKET_POLICY_CONFIG,
             serde_json::to_vec(&stored_policy).expect("serialize PoC bucket policy"),
         )
         .await
