@@ -424,7 +424,7 @@ test-group = 'e2e-cluster-nightly'
 # does not cross nextest process boundaries, so keep every Vault-backed test in
 # one group.
 [[profile.default.overrides]]
-filter = 'package(e2e_test) & (test(/^kms::kms_vault_test::/) | test(/^kms::kms_rekey_sweep_test::/) | test(/^kms::configured_roundtrip_test::test_configured_vault_kms_admin_and_versioned_cleanup$/))'
+filter = 'package(e2e_test) & (test(/^kms::kms_vault_test::/) | test(/^kms::kms_rekey_sweep_test::/) | test(/^kms::configured_roundtrip_test::test_configured_vault_kms_admin_and_versioned_cleanup$/) | test(/^multipart_sse_policy_conditions_test::/))'
 test-group = 'e2e-vault'
 
 # These server-heavy smoke cases perform 1k+ sequential S3 writes or run the
@@ -1226,7 +1226,7 @@ filter = 'package(e2e_test) & test(=heal_erasure_disk_rebuild_test::tests::test_
 threads-required = "num-test-threads"
 
 [[profile.e2e-full.overrides]]
-filter = 'package(e2e_test) & (test(/^kms::kms_vault_test::/) | test(/^kms::kms_rekey_sweep_test::/) | test(/^kms::configured_roundtrip_test::test_configured_vault_kms_admin_and_versioned_cleanup$/))'
+filter = 'package(e2e_test) & (test(/^kms::kms_vault_test::/) | test(/^kms::kms_rekey_sweep_test::/) | test(/^kms::configured_roundtrip_test::test_configured_vault_kms_admin_and_versioned_cleanup$/) | test(/^multipart_sse_policy_conditions_test::/))'
 test-group = 'e2e-vault'
 
 # Keep the storage-heavy smoke cases isolated in the full suite too. They
