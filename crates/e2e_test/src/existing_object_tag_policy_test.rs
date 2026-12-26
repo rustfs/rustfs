@@ -63,7 +63,8 @@ async fn admin_create_user(
     username: &str,
     password: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    admin_create_user_via(AdminTransport::Awscurl, &env.url, &env.access_key, &env.secret_key, username, password).await
+    let admin = env.management_url()?;
+    admin_create_user_via(AdminTransport::Awscurl, &admin, &env.access_key, &env.secret_key, username, password).await
 }
 
 async fn admin_add_canned_policy(
@@ -73,7 +74,7 @@ async fn admin_add_canned_policy(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     admin_add_canned_policy_via(
         AdminTransport::Awscurl,
-        &env.url,
+        &env.management_url()?,
         &env.access_key,
         &env.secret_key,
         policy_name,
@@ -87,16 +88,19 @@ async fn admin_attach_policy_to_user(
     policy_name: &str,
     username: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    admin_attach_user_policy_via(AdminTransport::Awscurl, &env.url, &env.access_key, &env.secret_key, policy_name, username).await
+    let admin = env.management_url()?;
+    admin_attach_user_policy_via(AdminTransport::Awscurl, &admin, &env.access_key, &env.secret_key, policy_name, username).await
 }
 
 async fn admin_remove_user(env: &RustFSTestEnvironment, username: &str) {
-    let url = format!("{}/rustfs/admin/v3/remove-user?accessKey={}", env.url, username);
+    let admin_url = env.management_url().expect("missing management listener");
+    let url = format!("{admin_url}/rustfs/admin/v3/remove-user?accessKey={username}");
     let _ = awscurl_delete(&url, &env.access_key, &env.secret_key).await;
 }
 
 async fn admin_remove_policy(env: &RustFSTestEnvironment, policy_name: &str) {
-    let url = format!("{}/rustfs/admin/v3/remove-canned-policy?name={}", env.url, policy_name);
+    let admin_url = env.management_url().expect("missing management listener");
+    let url = format!("{admin_url}/rustfs/admin/v3/remove-canned-policy?name={policy_name}");
     let _ = awscurl_delete(&url, &env.access_key, &env.secret_key).await;
 }
 
@@ -160,7 +164,7 @@ async fn test_e2e_iam_policy_existing_object_tag_get_object() -> Result<(), Box<
     let bucket = format!("e2e-iam-tag-bkt-{suffix}");
     let key = "tagged-object.txt";
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let admin = env.create_s3_client();
@@ -219,7 +223,7 @@ async fn test_e2e_bucket_policy_existing_object_tag_get_object() -> Result<(), B
     let bucket = format!("e2e-bp-tag-bkt-{suffix}");
     let key = "obj.txt";
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let admin = env.create_s3_client();
@@ -291,7 +295,7 @@ async fn test_e2e_sts_assume_role_session_policy_existing_object_tag() -> Result
     let bucket = format!("e2e-sts-tag-bkt-{suffix}");
     let key = "sts-obj.txt";
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let admin = env.create_s3_client();
@@ -370,7 +374,7 @@ async fn test_e2e_sts_session_policy_delete_objects_object_prefix_only() -> Resu
     let allowed_key = "allowed/table/data.parquet";
     let denied_key = "denied/table/data.parquet";
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let admin = env.create_s3_client();

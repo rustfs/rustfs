@@ -71,7 +71,7 @@ async fn create_restricted_user(
     username: &str,
     secret_key: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/add-user?accessKey={username}", env.url);
+    let url = format!("{}/rustfs/admin/v3/add-user?accessKey={username}", env.management_url()?);
     let body = serde_json::json!({
         "secretKey": secret_key,
         "status": "enabled"
@@ -1245,7 +1245,7 @@ async fn test_object_creation_operation_in_sts_session_policy() -> Result<(), Bo
     };
     use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, StorageClass};
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
     let admin = env.create_s3_client();
     let bucket = "object-creation-sts";
@@ -1259,8 +1259,9 @@ async fn test_object_creation_operation_in_sts_session_policy() -> Result<(), Bo
         .await?;
 
     let (parent, parent_secret, parent_policy) = ("objcreate-sts-parent", "objcreate-sts-parent-secret", "objcreate-sts-rw");
-    let (url, access_key, secret_key) = (env.url.as_str(), env.access_key.as_str(), env.secret_key.as_str());
-    admin_create_user_via(AdminTransport::Signed, url, access_key, secret_key, parent, parent_secret).await?;
+    let admin_url = env.management_url()?;
+    let (access_key, secret_key) = (env.access_key.as_str(), env.secret_key.as_str());
+    admin_create_user_via(AdminTransport::Signed, &admin_url, access_key, secret_key, parent, parent_secret).await?;
     let read_write = serde_json::json!({
         "Version": "2012-10-17",
         "Statement": [
@@ -1269,8 +1270,8 @@ async fn test_object_creation_operation_in_sts_session_policy() -> Result<(), Bo
         ]
     })
     .to_string();
-    admin_add_canned_policy_via(AdminTransport::Signed, url, access_key, secret_key, parent_policy, &read_write).await?;
-    admin_attach_user_policy_via(AdminTransport::Signed, url, access_key, secret_key, parent_policy, parent).await?;
+    admin_add_canned_policy_via(AdminTransport::Signed, &admin_url, access_key, secret_key, parent_policy, &read_write).await?;
+    admin_attach_user_policy_via(AdminTransport::Signed, &admin_url, access_key, secret_key, parent_policy, parent).await?;
 
     let objects = format!("arn:aws:s3:::{bucket}/*");
     let session_policy = serde_json::json!({
@@ -4011,7 +4012,7 @@ async fn test_signed_put_object_extract_ignore_dirs_skips_unauthorized_directory
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let bucket = "signed-extract-ignore-dirs-auth";
@@ -4938,7 +4939,7 @@ async fn test_signed_put_object_extract_preserves_pax_metadata_and_version_id()
 async fn test_signed_put_object_extract_authorizes_each_pax_privilege_and_retention_conditions()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let bucket = "signed-extract-pax-auth";

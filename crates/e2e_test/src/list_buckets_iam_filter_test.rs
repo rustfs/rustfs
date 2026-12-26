@@ -96,7 +96,7 @@ async fn assert_list_buckets_denial(log_path: &str, start: usize, account: &str,
 #[tokio::test]
 async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.capture_log_path = Some(format!("{}/server.log", env.temp_dir));
     env.start_rustfs_server_with_env(vec![], &[("RUST_LOG", "rustfs=debug,rustfs_notify=debug")])
         .await?;

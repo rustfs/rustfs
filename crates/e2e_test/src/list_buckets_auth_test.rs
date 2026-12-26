@@ -23,7 +23,7 @@ type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 async fn bucket_scoped_policy_returns_only_authorized_bucket() -> TestResult {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let root_client = env.create_s3_client();

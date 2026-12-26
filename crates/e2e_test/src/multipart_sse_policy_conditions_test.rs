@@ -66,16 +66,10 @@ async fn admin_add_and_attach_policy(
     policy_json: &str,
     username: &str,
 ) -> TestResult {
-    admin_add_canned_policy_via(
-        AdminTransport::Signed,
-        &env.url,
-        &env.access_key,
-        &env.secret_key,
-        policy_name,
-        policy_json,
-    )
-    .await?;
-    admin_attach_user_policy_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, policy_name, username).await
+    let admin = env.management_url()?;
+    admin_add_canned_policy_via(AdminTransport::Signed, &admin, &env.access_key, &env.secret_key, policy_name, policy_json)
+        .await?;
+    admin_attach_user_policy_via(AdminTransport::Signed, &admin, &env.access_key, &env.secret_key, policy_name, username).await
 }
 
 async fn create_service_account(
@@ -329,7 +323,7 @@ async fn run_encrypted_multipart_flow(
 #[tokio::test]
 async fn test_sse_s3_put_object_condition_allows_encrypted_multipart_after_initiation() -> TestResult {
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     let master_key = local_sse_master_key_value();
     env.start_rustfs_server_with_env(vec![], &[(SSE_S3_MASTER_KEY_ENV, master_key.as_str())])
         .await?;
