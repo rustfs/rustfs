@@ -185,6 +185,68 @@ async fn durable_progress_checks_unordered_paths_and_each_replica() {
 }
 
 #[tokio::test]
+async fn durable_maintenance_rewind_does_not_replace_unrelated_directory_work() {
+    let mut cache = crate::DataUsageCache {
+        info: checkpoint_info(),
+        ..Default::default()
+    };
+    let [earlier, later] = DirectoryCheckpoint::storage_fixture(&cache.info, 4, [1, 3]).await;
+    let [different_manifest, _] = DirectoryCheckpoint::storage_fixture(&cache.info, 5, [1, 3]).await;
+    let mut rewound = earlier;
+    rewound
+        .maintenance_revisit
+        .record(crate::data_usage_define::MaintenancePolicies {
+            lifecycle: crate::data_usage_define::MaintenancePolicy::Active(crate::DataUsageScanPlanDigest([10; 32])),
+            ..Default::default()
+        });
+    let on_path_and_source = |mut receipt: DirectoryCheckpoint, parent: &str, endpoint: &str| {
+        receipt.parent = parent.to_owned();
+        receipt.endpoint = endpoint.to_owned();
+        receipt.physical.as_mut().expect("fixture physical source").endpoint = endpoint.to_owned();
+        receipt.digest = receipt.checksum(receipt.manifest()).expect("fixture checksum");
+        receipt
+    };
+    let peer = on_path_and_source(later.clone(), "bucket", "disk-b");
+    let sibling = on_path_and_source(later.clone(), "bucket/obj-000003", "disk-a");
+    cache.info.scan_directory_work = vec![later.clone(), peer.clone(), sibling.clone()];
+    let before = cache.durable_scan_progress();
+
+    cache.info.scan_directory_work = vec![rewound.clone(), peer.clone(), sibling.clone()];
+    assert!(cache.durable_scan_progress().advanced_from(&before));
+    cache.info.scan_directory_work.pop();
+    assert!(!cache.durable_scan_progress().advanced_from(&before), "cannot discard a sibling");
+    cache.info.scan_directory_work = vec![rewound.clone(), sibling.clone()];
+    assert!(!cache.durable_scan_progress().advanced_from(&before), "cannot discard another replica");
+    let mut wrong_listing = different_manifest;
+    wrong_listing.maintenance_revisit = rewound.maintenance_revisit;
+    cache.info.scan_directory_work = vec![wrong_listing, peer, sibling];
+    assert!(!cache.durable_scan_progress().advanced_from(&before), "cannot change the sealed listing");
+
+    let make_page = |parent: &str| {
+        let mut page = crate::raw_page_index::RawEnumerationPageIndex::new(parent, 2).expect("fixture raw page");
+        let generation = page.generation().expect("generation");
+        page.ingest_partial_owner_entries(vec!["one".to_owned(), "two".to_owned()], 2, generation)
+            .expect("record the interrupted child");
+        page.commit_building_page(page.generation().expect("updated generation"))
+            .expect("commit the interrupted child");
+        page
+    };
+    let mut prior = cache.clone();
+    prior.info.scan_directory_work = vec![on_path_and_source(later, "bucket/prefix", "disk-a")];
+    cache.info.scan_directory_work = vec![on_path_and_source(rewound, "bucket/prefix", "disk-a")];
+    prior.info.scan_raw_enumeration_page_index = Some(make_page("bucket/prefix/obj-000002"));
+    assert!(
+        cache.durable_scan_progress().advanced_from(&prior.durable_scan_progress()),
+        "the old in-flight child of the rewound directory can be revisited from scratch"
+    );
+    prior.info.scan_raw_enumeration_page_index = Some(make_page("bucket/prefix-other/obj-000002"));
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&prior.durable_scan_progress()),
+        "a rewind may not discard a raw cursor outside the rewound subtree"
+    );
+}
+
+#[tokio::test]
 async fn a_new_writer_generation_reuses_only_the_position_and_membership() {
     let mut info = checkpoint_info();
     let [checkpoint, _] = DirectoryCheckpoint::storage_fixture(&info, 5, [2, 3]).await;

@@ -21,7 +21,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{DirectoryStream, Disk, FolderScanMode, ScannerBucketPrefixScanScope, native_io};
-use crate::data_usage_define::{DataUsageCacheInfo, DataUsageCacheSource, DataUsageScanIdentity, DataUsageScanProgress};
+use crate::data_usage_define::{
+    DataUsageCacheInfo, DataUsageCacheSource, DataUsageScanIdentity, DataUsageScanProgress, MaintenancePolicies,
+    MaintenanceRevisit,
+};
 use crate::scanner_budget::ScannerCycleBudget;
 
 pub(super) const PARKED_DIRECTORIES_PER_DISK: usize = 32;
@@ -268,6 +271,7 @@ pub(super) struct DirectoryWork {
     pub(super) measured_at: Option<u64>,
     pub(super) gap: bool,
     compacted: bool,
+    maintenance_revisit: MaintenanceRevisit,
     recorder: Option<Recorder>,
 }
 
@@ -276,6 +280,9 @@ impl DirectoryWork {
         if self.compacted && !compacted {
             self.rewind();
         }
+    }
+    pub(super) fn start_maintenance_revisit(&mut self, policies: MaintenancePolicies) -> bool {
+        self.maintenance_revisit.record(policies)
     }
     fn maybe_checkpoint(&mut self) {
         if let Some(recorder) = &mut self.recorder
@@ -584,6 +591,7 @@ impl ScannerDirectory {
                         .resume_circular(pivot, saved.aggregate.as_ref().map(|a| a.through.as_str()));
                     work.compacted = true;
                 }
+                work.maintenance_revisit = saved.maintenance_revisit;
                 if let Some(aggregate) = &saved.aggregate {
                     work.compacted = true;
                     work.compacted_total = aggregate.value.clone();

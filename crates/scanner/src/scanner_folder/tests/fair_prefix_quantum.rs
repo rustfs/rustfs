@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 #[cfg(feature = "e2e-test-hooks")]
 mod large_directory;
+pub(in crate::scanner_folder) mod maintenance_revisit;
 
 const PHYSICAL_READ_COST: Duration = Duration::from_secs(60);
 
@@ -197,6 +198,16 @@ async fn scan_one_replica_round(
     cache: DataUsageCache,
     config: ScannerCycleBudgetConfig,
 ) -> RestartRound {
+    scan_one_replica_round_with_policy_reads(disk_root, peer, cache, config, Default::default()).await
+}
+
+async fn scan_one_replica_round_with_policy_reads(
+    disk_root: &std::path::Path,
+    peer: Option<&std::path::Path>,
+    cache: DataUsageCache,
+    config: ScannerCycleBudgetConfig,
+    unavailable: crate::data_usage_define::MaintenanceUnavailable,
+) -> RestartRound {
     let disk = open_fixture_disk(disk_root).await;
     let mut disks = vec![disk.clone()];
     if let Some(peer) = peer {
@@ -205,15 +216,20 @@ async fn scan_one_replica_round(
     let parent = CancellationToken::new();
     let budget = ScannerCycleBudget::new_with_progress_tracking(&parent, config);
     let _observation = install_raw_entry_observer(disk.path());
-    let result = scan_data_folder(
+    let result = scan_data_folder_scoped_with_set_width(
         budget.token(),
         budget.clone(),
         disks,
+        None,
         disk,
-        cache.clone(),
+        cache,
         None,
         HealScanMode::Normal,
         SCANNER_SLEEPER.clone(),
+        None,
+        None,
+        Some(Arc::new(crate::scanner_io::ScannerLocalStop::default())),
+        unavailable,
     )
     .await;
     let observed_entries = observed_raw_entries();

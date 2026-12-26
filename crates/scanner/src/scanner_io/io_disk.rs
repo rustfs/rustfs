@@ -13,7 +13,7 @@
 // limitations under the License.
 use super::*;
 /// ScannerIODisk implementation for Disk: get_size and the per-disk bucket scan.
-use crate::data_usage_define::clone_cache_value;
+use crate::data_usage_define::{MaintenanceUnavailable, clone_cache_value};
 use crate::{DiskError, UNKNOWN_TIER};
 use rustfs_scanner_metrics::scan_observation::ScannerMetadataReadOutcome;
 
@@ -45,6 +45,23 @@ fn ensure_scanner_node_operation_active(cancellation: Option<&CancellationToken>
         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Scanner operation cancelled").into());
     }
     Ok(())
+}
+
+fn maintenance_config<T>(result: Result<T>, unavailable: &mut bool) -> Option<T> {
+    *unavailable = !matches!(&result, Ok(_) | Err(Error::ConfigNotFound));
+    result.ok()
+}
+
+#[cfg(test)]
+#[test]
+fn maintenance_config_distinguishes_missing_rules_from_read_failure() {
+    let mut unavailable = true;
+    assert_eq!(maintenance_config(Ok(7), &mut unavailable), Some(7));
+    assert!(!unavailable, "a successful read clears the error state");
+    assert_eq!(maintenance_config::<u8>(Err(Error::other("config read failed")), &mut unavailable), None);
+    assert!(unavailable, "a read failure leaves policy coverage unverified");
+    assert_eq!(maintenance_config::<u8>(Err(Error::ConfigNotFound), &mut unavailable), None);
+    assert!(!unavailable, "absent configuration is known to have no rules");
 }
 
 #[async_trait::async_trait]
@@ -288,40 +305,39 @@ impl ScannerIODisk for Disk {
 
         let mut cache = cache;
 
-        let (lifecycle_config, _) =
-            crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), get_lifecycle_config(&cache.info.name))
-                .await
-                .unwrap_or_else(|_| (BucketLifecycleConfiguration::default(), OffsetDateTime::now_utc()));
-
-        // Persisted usage caches are not an authority for lifecycle policy.
-        // Clear their old snapshot when configuration is absent, disabled, or unreadable.
-        cache.info.hourly_lifecycle = crate::storage_api::ecstore_with_background_disk_io(
-            ctx.clone(),
-            crate::storage_api::read_hourly_lifecycle_config(&cache.info.name),
+        // The saved usage cache is not an authority for lifecycle, replication,
+        // or Object Lock. Read the current policies before using cached coverage.
+        let info = &mut cache.info;
+        let mut unavailable = MaintenanceUnavailable::default();
+        info.lifecycle = maintenance_config(
+            crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), get_lifecycle_config(&info.name)).await,
+            &mut unavailable.lifecycle,
         )
-        .await
-        .ok()
+        .and_then(|(config, _)| config.has_active_rules("").then(|| Arc::new(config)));
+
+        info.hourly_lifecycle = maintenance_config(
+            crate::storage_api::ecstore_with_background_disk_io(
+                ctx.clone(),
+                crate::storage_api::read_hourly_lifecycle_config(&info.name),
+            )
+            .await,
+            &mut unavailable.hourly,
+        )
         .filter(|config| config.has_active_rules(""));
-        cache.info.lifecycle = lifecycle_config.has_active_rules("").then(|| Arc::new(lifecycle_config));
 
-        let (replication_config, _) =
-            crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), get_replication_config(&cache.info.name))
-                .await
-                .unwrap_or((
-                    PersistedReplicationConfiguration {
-                        role: "".to_string(),
-                        rules: vec![],
-                    },
-                    OffsetDateTime::now_utc(),
-                ));
-
-        // Persisted usage caches are not an authority for replication or
-        // object-lock policy either. Assign the current snapshot on every run so
-        // a removed or disabled configuration clears the stale cached value.
-        cache.info.replication = if replication_config.has_active_rules("", true) {
-            match BucketTargetSys::get().list_bucket_targets(&cache.info.name).await {
-                Ok(targets) => Some(Arc::new(ReplicationConfig::new(Some(replication_config), Some(targets)))),
-                Err(_) => None,
+        let replication_config = maintenance_config(
+            crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), get_replication_config(&info.name)).await,
+            &mut unavailable.replication,
+        )
+        .map(|(config, _)| config)
+        .filter(|config| config.has_active_rules("", true));
+        info.replication = if let Some(config) = replication_config {
+            match BucketTargetSys::get().list_bucket_targets(&info.name).await {
+                Ok(targets) => Some(Arc::new(ReplicationConfig::new(Some(config), Some(targets)))),
+                Err(_) => {
+                    unavailable.replication = true;
+                    None
+                }
             }
         } else {
             None
@@ -365,6 +381,7 @@ impl ScannerIODisk for Disk {
                 prefix_scan_scope,
                 checkpoint_tx,
                 Some(local_stop.clone()),
+                unavailable,
             );
             tokio::pin!(scan);
             loop {

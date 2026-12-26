@@ -24,8 +24,9 @@ use crate::ReplTargetSizeSummary;
 use crate::data_usage_define::{
     DATA_USAGE_SCAN_CHECKPOINT_VERSION, DataUsageCache, DataUsageCacheInfo, DataUsageCacheSource, DataUsageEntry, DataUsageHash,
     DataUsageHashMap, DataUsageRawEnumerationCursor, DataUsageScanCheckpoint, DataUsageScanCheckpointReason,
-    MAX_DATA_USAGE_CACHE_DEPTH, PendingScannerHeal, PendingScannerHealKind, ScannerSizeSummaryExt, SizeReconciliationEntry,
-    SizeSummary, hash_path, scan_frontier_covers_path,
+    MAX_DATA_USAGE_CACHE_DEPTH, MaintenancePolicies, MaintenancePolicy, MaintenanceRevisit, MaintenanceUnavailable,
+    PendingScannerHeal, PendingScannerHealKind, ScannerSizeSummaryExt, SizeReconciliationEntry, SizeSummary, hash_path,
+    scan_frontier_covers_path,
 };
 use crate::error::ScannerError;
 use crate::raw_page_index::{RawEnumerationPageIndex, RawEnumerationPageWriter};
@@ -616,8 +617,87 @@ fn force_compact_limit_for_sweep(interrupted: bool) -> usize {
     }
 }
 
+fn is_mixed_sweep(info: &DataUsageCacheInfo) -> bool {
+    info.scan_progress
+        .is_some_and(|progress| progress.started_plan != progress.requested_plan)
+}
+
+fn has_active_maintenance_rules(info: &DataUsageCacheInfo, prefix: &str) -> bool {
+    info.hourly_lifecycle
+        .as_ref()
+        .is_some_and(|config| config.has_active_rules(prefix))
+        || info.lifecycle.as_ref().is_some_and(|config| config.has_active_rules(prefix))
+        || info
+            .replication
+            .as_ref()
+            .is_some_and(|config| config.has_active_rules(prefix, true))
+}
+
+fn lifecycle_maintenance_encoding(mut policy: BucketLifecycleConfiguration) -> std::io::Result<Vec<u8>> {
+    use rustfs_gateway_types::persistence::{PersistenceCodecError, serialize_lifecycle};
+
+    policy.expiry_updated_at = None;
+    policy.rules.retain(|rule| rule.status != "Disabled");
+    match serialize_lifecycle(&policy) {
+        Ok(xml) => return Ok(xml),
+        Err(PersistenceCodecError::InvalidLifecycleTimestamp) => {}
+        Err(error) => return Err(std::io::Error::other(error)),
+    }
+
+    // Keep legacy timestamp spelling, offsets and precision in the fingerprint
+    // without changing the wire codec or losing each date's position in its rule.
+    let dates = policy
+        .rules
+        .iter_mut()
+        .map(|rule| {
+            let expiration = rule.expiration.as_mut().and_then(|action| action.date.take());
+            let transitions = rule
+                .transitions
+                .iter_mut()
+                .flatten()
+                .map(|action| action.date.take())
+                .collect::<Vec<_>>();
+            (expiration, transitions)
+        })
+        .collect::<Vec<_>>();
+    let xml = serialize_lifecycle(&policy).map_err(std::io::Error::other)?;
+    rmp_serde::to_vec(&(xml, dates)).map_err(std::io::Error::other)
+}
+
+fn maintenance_policies(info: &DataUsageCacheInfo, unavailable: MaintenanceUnavailable) -> MaintenancePolicies {
+    let lifecycle = info
+        .lifecycle
+        .as_ref()
+        .filter(|config| config.has_active_rules(""))
+        .map(|config| lifecycle_maintenance_encoding((**config).clone()));
+    let hourly = info
+        .hourly_lifecycle
+        .as_ref()
+        .filter(|config| config.has_active_rules(""))
+        .map(|config| {
+            let rules = config
+                .rules
+                .iter()
+                .filter(|rule| rule.status == rustfs_lifecycle::HourlyLifecycleStatus::Enabled)
+                .collect::<Vec<_>>();
+            rmp_serde::to_vec(&(config.version, rules))
+        });
+    MaintenancePolicies {
+        lifecycle: MaintenancePolicy::read(unavailable.lifecycle, lifecycle),
+        hourly: MaintenancePolicy::read(unavailable.hourly, hourly),
+        replication: if unavailable.replication {
+            MaintenancePolicy::Unavailable
+        } else {
+            info.replication
+                .as_ref()
+                .map_or(MaintenancePolicy::Inactive, |config| config.maintenance_policy())
+        },
+    }
+}
+
 fn clear_sweep_position(info: &mut DataUsageCacheInfo) {
     info.scan_mutation_origin = None;
+    info.scan_maintenance_revisit = MaintenanceRevisit::default();
     info.scan_resume_after = None;
     info.scan_checkpoint = None;
     info.scan_raw_enumeration_cursor = None;
@@ -957,6 +1037,9 @@ pub struct FolderScanner {
     coverage_frontier: Option<String>,
     circular_root: bool,
     resume_frontier: Option<String>,
+    /// This turn restarts the linked coverage of its source for active maintenance rules.
+    revisit_maintenance: bool,
+    maintenance_policies: MaintenancePolicies,
     resume_failed_paths: Vec<String>,
     coverage_gap: bool,
     raw_enumeration_progress: Vec<RawEnumerationProgress>,
@@ -1316,28 +1399,55 @@ impl FolderScanner {
 
     fn has_maintenance_work_for_prefix(&self, folder_name: &str) -> bool {
         let (_, prefix) = path2_bucket_object_with_base_path(&self.root, folder_name);
-        self.old_cache
-            .info
-            .hourly_lifecycle
-            .as_ref()
-            .is_some_and(|config| config.has_active_rules(&prefix))
-            || self
-                .old_cache
-                .info
+        has_active_maintenance_rules(&self.old_cache.info, &prefix)
+    }
+
+    fn maintenance_policies_for_folder(&self, folder_name: &str) -> MaintenancePolicies {
+        let (_, prefix) = path2_bucket_object_with_base_path(&self.root, folder_name);
+        let info = &self.old_cache.info;
+        MaintenancePolicies {
+            lifecycle: self
+                .maintenance_policies
                 .lifecycle
-                .as_ref()
-                .is_some_and(|config| config.has_active_rules(&prefix))
-            || self
-                .old_cache
+                .for_prefix(info.lifecycle.as_ref().is_some_and(|config| config.has_active_rules(&prefix))),
+            hourly: self.maintenance_policies.hourly.for_prefix(
+                info.hourly_lifecycle
+                    .as_ref()
+                    .is_some_and(|config| config.has_active_rules(&prefix)),
+            ),
+            replication: self.maintenance_policies.replication.for_prefix(
+                info.replication
+                    .as_ref()
+                    .is_some_and(|config| config.has_active_rules(&prefix, true)),
+            ),
+        }
+    }
+
+    fn linked_maintenance_revisit_pending(&self) -> bool {
+        is_mixed_sweep(&self.new_cache.info)
+            && self
+                .new_cache
                 .info
-                .replication
-                .as_ref()
-                .is_some_and(|config| config.has_active_rules(&prefix, true))
+                .scan_maintenance_revisit
+                .needs_revisit(self.maintenance_policies)
+    }
+
+    fn start_linked_maintenance_revisit(&mut self) {
+        if is_mixed_sweep(&self.new_cache.info) && self.new_cache.info.scan_maintenance_revisit.record(self.maintenance_policies)
+        {
+            self.revisit_maintenance = true;
+            self.coverage_frontier = None;
+        }
+    }
+
+    /// Whether this turn must walk a covered linked prefix again because its
+    /// active rules were last applied before the sweep became mixed.
+    fn must_revisit_maintenance(&self, folder_name: &str) -> bool {
+        self.revisit_maintenance && self.has_maintenance_work_for_prefix(folder_name)
     }
 
     fn can_restore_linked_child(&self, folder: &CachedFolder, into: &DataUsageEntry, name: &str) -> bool {
-        let reuse_covered = !(self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(name))
-            && self.can_reuse_covered_namespace(name, false);
+        let reuse_covered = !self.must_revisit_maintenance(name) && self.can_reuse_covered_namespace(name, false);
         reuse_covered
             || (self.prefix_scan_scope.is_some()
                 && self.old_cache.find(name).is_some()
@@ -3403,7 +3513,9 @@ impl FolderScanner {
             // A saved prefix tree must actually contain the contributions
             // the parked queue has consumed. A failed cache save can leave
             // this process's classified names ahead of its durable values.
-            if (into.compacted && self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(&folder.name))
+            if (into.compacted
+                && self.is_mixed_coverage()
+                && work.start_maintenance_revisit(self.maintenance_policies_for_folder(&folder.name)))
                 || (!into.compacted
                     && !work
                         .linked
@@ -3649,6 +3761,7 @@ pub(crate) async fn scan_data_folder_scoped(
         prefix_scan_scope,
         checkpoint_tx,
         local_stop,
+        MaintenanceUnavailable::default(),
     )
     .await
 }
@@ -3667,6 +3780,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
     prefix_scan_scope: Option<ScannerBucketPrefixScanScope>,
     checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
     local_stop: Option<Arc<crate::scanner_io::ScannerLocalStop>>,
+    maintenance_unavailable: MaintenanceUnavailable,
 ) -> Result<DataUsageCache, ScannerError> {
     use crate::data_usage_define::DATA_USAGE_ROOT;
 
@@ -3785,6 +3899,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
     }
     let prefix_scan_scope = prefix_scan_scope.filter(|_| cache.info.size_reconciliation.is_empty());
     let initial_checkpoint_at = sleeper.runtime().now_instant();
+    let maintenance_policies = maintenance_policies(&cache.info, maintenance_unavailable);
     let mut scanner = FolderScanner {
         root: base_path,
         old_cache: cache,
@@ -3828,6 +3943,8 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         coverage_frontier: clone_cache_value(&resume_frontier),
         circular_root,
         resume_frontier,
+        revisit_maintenance: false,
+        maintenance_policies,
         resume_failed_paths,
         coverage_gap: false,
         raw_enumeration_progress: Vec::new(),
@@ -3845,6 +3962,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         partial_heal_discovery_observer: None,
     };
 
+    scanner.start_linked_maintenance_revisit();
     let now = scanner.current_unix_secs();
     prune_size_reconciliation(&mut scanner.new_cache.info, now);
     // Keep pre-scan attempt counts strictly below u32::MAX so any re-observed
@@ -3888,8 +4006,42 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
             let coverage_gap = scanner.coverage_gap;
             scanner.reconcile_failed_objects_after_full_scan();
             scanner.reconcile_size_reconciliation_after_full_scan();
+            // A late mutation can leave already reused work unchecked. Both
+            // linked prefixes and compacted subtotals can supply that work.
+            let late_revisit = resume_position_on_entry && scanner.linked_maintenance_revisit_pending();
+            let revisit_frontier = late_revisit
+                .then(|| scanner.coverage_frontier.as_ref().or(scanner.resume_frontier.as_ref()))
+                .flatten()
+                .map(clone_cache_value);
+            let mut revisit_directories = Vec::new();
+            if late_revisit {
+                revisit_directories = scanner.saved_directories();
+                // A changed reader drops its slot. A receipt from before the
+                // turn can still carry the mixed scope into the next turn;
+                // opening that directory will revalidate its physical stamp.
+                let saved: HashSet<_> = revisit_directories
+                    .iter()
+                    .map(|receipt| (receipt.parent().to_owned(), receipt.endpoint().to_owned()))
+                    .collect();
+                revisit_directories.extend(
+                    scanner
+                        .old_cache
+                        .info
+                        .scan_directory_work
+                        .iter()
+                        .filter(|receipt| !saved.contains(&(receipt.parent().to_owned(), receipt.endpoint().to_owned())))
+                        .filter_map(|receipt| receipt.clone().downgrade_after_mutation(&scanner.old_cache.info)),
+                );
+            }
             let new_cache = scanner.as_mut_new_cache();
-            new_cache.force_compact(force_compact_limit_for_sweep(false));
+            new_cache.force_compact(force_compact_limit_for_sweep(late_revisit));
+            let revisit_frontier = revisit_frontier.filter(|path| path.len() <= 16 * 1024 && new_cache.find(path).is_some());
+            if revisit_frontier.is_some() {
+                // A fresh listing on this replica must not reject the link
+                // cursor because of an obsolete physical directory stamp.
+                revisit_directories.retain(|receipt| Some(receipt.endpoint()) != new_cache.info.scan_directory_source.as_deref());
+            }
+            let revisit_pending = revisit_frontier.is_some() || !revisit_directories.is_empty();
             new_cache.info.last_update = Some(SystemTime::now());
             new_cache.info.next_cycle = next_cycle;
             let unresolved_objects = coverage_gap
@@ -3901,7 +4053,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                 .scan_progress
                 .is_some_and(|progress| progress.started_plan != progress.requested_plan);
             new_cache.info.snapshot_complete = !unresolved_objects && !mixed_coverage;
-            if mixed_coverage && !unresolved_objects {
+            if mixed_coverage && !unresolved_objects && !late_revisit {
                 new_cache.record_completed_bucket_observation();
                 // A companion is not an old-reader LKG or a reusable main value.
                 new_cache.info.lkg_snapshot_complete = false;
@@ -3916,7 +4068,9 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                 } else {
                     // Retain observations, then verify from the beginning under
                     // the latest plan. A clean tail cannot certify an old prefix.
-                    progress.started_plan = progress.requested_plan;
+                    if !revisit_pending {
+                        progress.started_plan = progress.requested_plan;
+                    }
                     new_cache.info.scan_plan_digest = None;
                 }
             } else if coverage_gap {
@@ -3924,7 +4078,21 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                 new_cache.info.scan_plan_digest = None;
             }
             let had_scan_checkpoint = had_scan_checkpoint || new_cache.info.scan_checkpoint.is_some();
+            let mutation_origin = new_cache.info.scan_mutation_origin;
+            let directory_source = new_cache.info.scan_directory_source.take();
+            let source_trees = if revisit_pending {
+                std::mem::take(&mut new_cache.info.scan_source_trees)
+            } else {
+                Default::default()
+            };
             clear_sweep_position(&mut new_cache.info);
+            if revisit_pending {
+                new_cache.info.scan_mutation_origin = mutation_origin;
+                new_cache.info.scan_directory_source = directory_source;
+                new_cache.info.scan_source_trees = source_trees;
+                new_cache.info.scan_directory_work = revisit_directories;
+                new_cache.seal_scan_frontier(revisit_frontier.as_deref())?;
+            }
             if had_scan_checkpoint {
                 global_metrics().record_scanner_checkpoint_cleared();
             }
@@ -4286,6 +4454,8 @@ mod size_reconciliation_reconcile_tests {
             coverage_frontier: None,
             circular_root: false,
             resume_frontier: None,
+            revisit_maintenance: false,
+            maintenance_policies: Default::default(),
             resume_failed_paths: Vec::new(),
             coverage_gap: false,
             raw_enumeration_progress: Vec::new(),

@@ -825,6 +825,8 @@ impl ScannerItem {
         // included). This is reached only for buckets with lifecycle rules; it
         // feeds rustfs_ilm_versions_scanned_total via the Lifecycle source's
         // checked counter.
+        #[cfg(test)]
+        super::tests::fair_prefix_quantum::maintenance_revisit::record_rule_evaluation(&object_path);
         global_metrics().record_scanner_source_work(
             ScannerWorkSource::Lifecycle,
             lifecycle_source_work(object_opts.len(), skipped_already_transitioned),
