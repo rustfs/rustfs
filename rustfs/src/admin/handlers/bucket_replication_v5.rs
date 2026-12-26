@@ -5,8 +5,9 @@
 
 use super::admin_v5::read_json_body;
 use super::bucket_settings_v5::{
-    authenticate_settings_request, iam_access, settings_etag_mismatch, valid_settings_etag, without_nulls,
+    authenticate_settings_request, iam_access, present_value, settings_etag_mismatch, valid_settings_etag, without_nulls,
 };
+use super::mutation_receipt_v5::{Admission, Request};
 use super::pagination_v5::{DirectoryPage, parse_query, valid_id};
 use super::replication::remove_remote_target;
 use super::system::ReplicationCapabilities;
@@ -73,12 +74,15 @@ struct ListQuery {
 struct RemoveRequest {
     rule_id: String,
     etag: String,
+    #[serde(default, deserialize_with = "present_value")]
+    request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeleteTargetQuery {
     etag: String,
+    request_id: Option<String>,
 }
 
 fn state(error: &S3Error) -> Value {
@@ -665,12 +669,21 @@ impl Operation for RemoveBucketReplicationRuleV5Handler {
         authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_RULES, &snapshot).await?;
         let snapshot = snapshot.with_replication_configs();
         let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+        let replay = Request::new(
+            &req,
+            REMOVE_METHOD,
+            body.request_id.as_deref(),
+            &(bucket, row.bucket_incarnation_id, &body.rule_id, &body.etag),
+        )?;
+        if let Some(value) = replay.lookup(&store).await? {
+            return owned_json_response(StatusCode::OK, &value);
+        }
         let name = format!("buckets/{bucket}/replication");
         if revision(row, &name, row.replication_config_updated_at, &row.replication_config_xml) != body.etag {
             return Err(settings_etag_mismatch());
         }
 
-        let _admission = acquire_site_removal_read_admission(store).await?;
+        let _admission = acquire_site_removal_read_admission(store.clone()).await?;
         let (peers, contract) = prepare_replication_config_edit(req.envelope()).await?;
         if contract == OperatorRuleContract::Legacy {
             return Err(s3_error!(InvalidRequest, "site peers must support preserving replication rules"));
@@ -680,6 +693,10 @@ impl Operation for RemoveBucketReplicationRuleV5Handler {
         if !peers.is_empty() && !data.is_empty() {
             item.replication_config = Some(String::from_utf8(data.clone()).map_err(|_| s3_error!(ServiceUnavailable))?);
         }
+        let permit = match replay.begin(&store).await? {
+            Admission::Fresh(permit) => permit,
+            Admission::Replay(value) => return owned_json_response(StatusCode::OK, &value),
+        };
         let targets_guard = lock_bucket_targets_metadata(bucket).await;
         let updated = snapshot.replace_replication(data).await.map_err(|error| match error {
             StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => settings_etag_mismatch(),
@@ -707,7 +724,9 @@ impl Operation for RemoveBucketReplicationRuleV5Handler {
                 steps.push(json!({"step":"SITE_REPLICATION", "state":"SUCCEEDED"}));
             }
         }
-        owned_json_response(StatusCode::OK, &json!({"state":state, "steps":steps, "ruleId":body.rule_id}))
+        let result = json!({"state":state, "steps":steps, "ruleId":body.rule_id});
+        permit.finish(&result).await?;
+        owned_json_response(StatusCode::OK, &result)
     }
 }
 
@@ -749,7 +768,7 @@ fn check_target_deletion(row: &BucketMetadata, arn: &str, etag: &str) -> S3Resul
 impl Operation for DeleteReplicationTargetV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
-        authenticate_settings_request(&mut req).await?;
+        let store = authenticate_settings_request(&mut req).await?;
         valid_bucket(bucket)?;
         authorize_admin(&req, AdminResourceScope::bucket(bucket), AdminAction::SetBucketTargetAction).await?;
         let arn = percent_decode_str(params.get("target").unwrap_or_default())
@@ -762,6 +781,30 @@ impl Operation for DeleteReplicationTargetV5Handler {
         if !valid_settings_etag(&query.etag) {
             return Err(s3_error!(InvalidArgument, "a valid etag is required"));
         }
+        let permit = if let Some(id) = query.request_id.as_deref() {
+            let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket)
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable))?
+                .with_replication_configs();
+            let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+            let replay = Request::new(
+                &req,
+                "DeleteReplicationTarget",
+                Some(id),
+                &(bucket, row.bucket_incarnation_id, arn.as_ref(), &query.etag),
+            )?;
+            if let Some(value) = replay.lookup(&store).await? {
+                return owned_json_response(StatusCode::OK, &value);
+            }
+            // Check before reserving the ID and again under the target transaction lock.
+            check_target_deletion(row, &arn, &query.etag)?;
+            match replay.begin(&store).await? {
+                Admission::Fresh(permit) => Some(permit),
+                Admission::Replay(value) => return owned_json_response(StatusCode::OK, &value),
+            }
+        } else {
+            None
+        };
         let app = app_context_from_envelope(req.envelope());
         remove_remote_target(bucket, &arn, app, |row| check_target_deletion(row, &arn, &query.etag))
             .await
@@ -772,7 +815,11 @@ impl Operation for DeleteReplicationTargetV5Handler {
                     error
                 }
             })?;
-        owned_json_response(StatusCode::OK, &json!({}))
+        let result = json!({});
+        if let Some(permit) = permit {
+            permit.finish(&result).await?;
+        }
+        owned_json_response(StatusCode::OK, &result)
     }
 }
 
@@ -807,6 +854,35 @@ mod tests {
     use super::*;
     use crate::admin::storage_api::bucket::target::{BucketTargets, Credentials};
     use proptest::prelude::*;
+
+    #[test]
+    fn removal_request_ids_are_optional_single_values_on_the_original_wire_surface() {
+        let id = "5bf11a27-968b-4db9-93a2-bd53a014bfaf";
+        let old = json!({"ruleId": "keep", "etag": "version"});
+        let mut body = old.clone();
+        body["requestId"] = json!(id);
+        assert_eq!(serde_json::from_value::<RemoveRequest>(old).unwrap().request_id, None);
+        assert_eq!(
+            serde_json::from_value::<RemoveRequest>(body.clone())
+                .unwrap()
+                .request_id
+                .as_deref(),
+            Some(id)
+        );
+        for invalid in [Value::Null, json!(true), json!([id])] {
+            body["requestId"] = invalid;
+            assert!(serde_json::from_value::<RemoveRequest>(body.clone()).is_err());
+        }
+        assert!(
+            serde_json::from_str::<RemoveRequest>(r#"{"ruleId":"keep","etag":"value","requestId":"a","requestId":"b"}"#).is_err()
+        );
+        assert_eq!(parse_query::<DeleteTargetQuery>(Some("etag=old")).unwrap().request_id, None);
+        let query = format!("etag=version&requestId={id}");
+        assert_eq!(parse_query::<DeleteTargetQuery>(Some(&query)).unwrap().request_id.as_deref(), Some(id));
+        for extra in ["requestId=x", "request%49d=x", "request_id=x", "force=true", "etag=other"] {
+            assert!(parse_query::<DeleteTargetQuery>(Some(&format!("{query}&{extra}"))).is_err());
+        }
+    }
 
     fn rule_xml(id: &str, arn: &str) -> String {
         format!("<Rule><ID>{id}</ID><Destination><Bucket>{arn}</Bucket></Destination><Status>Enabled</Status></Rule>")
