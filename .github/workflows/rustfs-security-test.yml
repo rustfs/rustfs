@@ -156,6 +156,8 @@ jobs:
         # Collect reports and backlog evidence before the final suite verdict.
         continue-on-error: true
         env:
+          RUSTFS_API_ENDPOINT: ${{ secrets.RUSTFS_API_ENDPOINT || vars.RUSTFS_API_ENDPOINT || 'http://rustfs-node1:9000' }}
+          RUSTFS_ADMIN_ENDPOINT: ${{ secrets.RUSTFS_ADMIN_ENDPOINT || vars.RUSTFS_ADMIN_ENDPOINT || 'http://rustfs-node1:9001' }}
           INPUTS_PACKAGE_URL: ${{ inputs.package_url }}
           INPUTS_RUSTFS_VERSION: ${{ inputs.rustfs_version }}
           REPORT_FILE: ${{ env.SECURITY_ARTIFACTS_DIR }}/suite-report.md
