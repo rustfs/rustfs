@@ -94,7 +94,7 @@ fn admin_v5_pools_authenticate_topology_and_rebalance_independently() {
             v5_json(answer(edge.clone(), request).await, StatusCode::BAD_REQUEST);
         }
         config.admin_v5_disabled_methods = vec!["GetRebalance".into(), "GetPoolMaintenance".into(), "ListDecommissions".into()];
-        let reduced = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let reduced = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
         let read =
             |path: &str, query: &str| answer(reduced.clone(), signed(path, query, ADMIN, ROOT, ROOT_SECRET, Signed::Header));
         let out = v5_json(read(POOLS, "view=OPERATIONS").await, StatusCode::OK);
@@ -105,8 +105,19 @@ fn admin_v5_pools_authenticate_topology_and_rebalance_independently() {
         ] {
             assert_eq!(out[format!("{key}Status")], json!({"state":"UNSUPPORTED"}));
             assert!(out.get(key).is_none());
-            v5_json(read(target, "").await, StatusCode::NOT_FOUND);
+            let response = read(target, "").await;
+            if target == RECORDS {
+                // The write route still owns the collection when only its GET is disabled.
+                assert_eq!(response.1[http::header::ALLOW], "POST");
+                v5_json(response, StatusCode::METHOD_NOT_ALLOWED);
+            } else {
+                v5_json(response, StatusCode::NOT_FOUND);
+            }
         }
         assert_eq!(out["pools"], basic["pools"]);
+        config.admin_v5_disabled_methods.push("CreateDecommission".into());
+        let removed = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let request = signed(RECORDS, "", ADMIN, ROOT, ROOT_SECRET, Signed::Header);
+        v5_json(answer(removed, request).await, StatusCode::NOT_FOUND);
     });
 }
