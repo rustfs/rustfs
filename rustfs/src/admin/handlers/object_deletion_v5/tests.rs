@@ -66,7 +66,7 @@ fn deletion_selection_requires_distinct_named_items_and_enforces_the_limit() {
     let mut items: Vec<Value> = (0..1000).map(|index| json!({"object":format!("item-{index}")})).collect();
     let good = selected(json!(items));
     assert!(matches!(parsed(good.clone()),Some(Selection::Items(items)) if items.len()==1000));
-    let mut kv = good.clone();
+    let mut kv = good;
     kv["bindingEtag"] = json!("binding");
     assert!(parsed(kv).is_none());
     items.push(json!({"object":"extra"}));
