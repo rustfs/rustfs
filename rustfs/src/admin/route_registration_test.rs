@@ -1212,7 +1212,9 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
             let name = operation["operationId"].as_str().unwrap();
             assert_eq!(operation.get("security").unwrap_or(&spec["security"]), &spec["security"], "{name}");
             match (verb.as_str(), name) {
-                ("get" | "delete", _) | (_, "BeginMfaChallenge") => assert!(operation.get("requestBody").is_none(), "{name}"),
+                ("get" | "delete", _) | (_, "BeginMfaChallenge" | "VerifyTier") => {
+                    assert!(operation.get("requestBody").is_none(), "{name}");
+                }
                 _ => {
                     let media = if name == "WriteUpload" {
                         "application/octet-stream"
