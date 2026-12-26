@@ -5604,6 +5604,9 @@ async fn get_size_metadata_timeout_retry_aborts_on_backoff_cancellation_without_
         }),
     );
 
+    // Pause Tokio time after setup disk I/O so 5 ms vs 25 ms backoff cannot
+    // race under scheduler contention.
+    tokio::time::pause();
     let cancel_task = {
         let cancel = cancel.clone();
         tokio::spawn(async move {

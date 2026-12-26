@@ -486,6 +486,29 @@ fn cache_data_usage_snapshot_result<T>(
     current_generation: u64,
     project: impl FnOnce(&UsageSnapshot) -> T,
 ) -> Option<Result<T, Error>> {
+    cache_data_usage_snapshot_result_with_admin_metadata(
+        cache,
+        result,
+        loaded_at,
+        refresh_generation,
+        current_generation,
+        None,
+        None,
+        project,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cache_data_usage_snapshot_result_with_admin_metadata<T>(
+    cache: &mut Option<CachedDataUsageSnapshot>,
+    result: Result<LoadedUsageBaseline, Error>,
+    loaded_at: tokio::time::Instant,
+    refresh_generation: u64,
+    current_generation: u64,
+    bootstrap_certified_identity: Option<rustfs_data_usage::DataUsageSnapshotIdentity>,
+    observation_only_baseline: Option<Arc<DataUsageInfo>>,
+    project: impl FnOnce(&UsageSnapshot) -> T,
+) -> Option<Result<T, Error>> {
     if current_generation != refresh_generation {
         return None;
     }
@@ -500,6 +523,8 @@ fn cache_data_usage_snapshot_result<T>(
             // A primary read can fall back to an older backup. Refresh the
             // retry age without replacing a newer snapshot this process has
             // already read; snapshot size itself is not an ordering signal.
+            // Never attach the discarded load's admin fallback metadata onto
+            // the retained newer cached snapshot.
             if let Some(previous) = cache.as_mut()
                 && let Some(cached_snapshot) = previous.snapshot.as_ref()
                 && snapshot_predates(&info, &cached_snapshot.info)
@@ -516,7 +541,9 @@ fn cache_data_usage_snapshot_result<T>(
                     degraded_baseline.entry(bucket.clone()).or_insert(*size);
                 }
             }
-            let snapshot = UsageSnapshot::new(info, invalid_certification_claim);
+            let mut snapshot = UsageSnapshot::new(info, invalid_certification_claim);
+            snapshot.bootstrap_certified_identity = bootstrap_certified_identity;
+            snapshot.observation_only_baseline = observation_only_baseline;
             let projected = project(&snapshot);
             *cache = Some(CachedDataUsageSnapshot {
                 snapshot: Some(snapshot),
@@ -2066,6 +2093,29 @@ fn merge_bootstrap_certified_into_admin_observation(
     (normalized, Some(certified_identity))
 }
 
+fn local_observation_walk_starts(
+    snapshot: &DataUsageInfo,
+    incarnations: &HashMap<String, String>,
+    overlay_authoritative: bool,
+) -> HashMap<String, SystemTime> {
+    if !overlay_authoritative
+        || (snapshot.usage_snapshot_authoritative_baseline.is_none() && !snapshot.is_completed_usage_baseline())
+    {
+        return HashMap::new();
+    }
+    snapshot
+        .usage_snapshot_bucket_observations
+        .iter()
+        .filter_map(|(bucket, observation)| {
+            let start = observation.local_walk_started_at?;
+            let incarnation = incarnations.get(bucket)?;
+            observation
+                .matches_snapshot(snapshot, incarnation)
+                .then(|| (bucket.clone(), start))
+        })
+        .collect()
+}
+
 async fn project_admin_data_usage_for_current_buckets(
     store: Arc<ECStore>,
     entry: AdminUsageCacheEntry,
@@ -2083,62 +2133,43 @@ async fn project_admin_data_usage_for_current_buckets(
         return DataUsageInfo::default();
     }
 
-    let overlay_authoritative = with_memory_overlay
-        && !response.usage_snapshot_admin_projection
-        && bootstrap_certified_identity.is_none()
-        && !runtime_sources::setup_is_dist_erasure().await;
+    let single_process_overlay = with_memory_overlay && !runtime_sources::setup_is_dist_erasure().await;
+    let mut overlay_authoritative =
+        single_process_overlay && !response.usage_snapshot_admin_projection && bootstrap_certified_identity.is_none();
+    let fallback_overlay = single_process_overlay
+        && observation_only_baseline
+            .as_ref()
+            .is_some_and(|baseline| !baseline.usage_snapshot_admin_projection);
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     let mut buckets = response
         .buckets_usage
         .keys()
         .chain(response.usage_snapshot_bucket_observations.keys())
-        .chain(
-            observation_only_baseline
-                .iter()
-                .flat_map(|baseline| baseline.buckets_usage.keys()),
-        )
+        .chain(observation_only_baseline.iter().flat_map(|baseline| {
+            baseline
+                .buckets_usage
+                .keys()
+                .chain(baseline.usage_snapshot_bucket_observations.keys())
+        }))
         .cloned()
         .collect::<HashSet<_>>();
-    if overlay_authoritative {
+    if overlay_authoritative || fallback_overlay {
         // Copy names under the memory lock, then release it before storage I/O.
         buckets.extend(memory_cache().read().await.keys().cloned());
     }
     let incarnations = current_admin_bucket_incarnations(store, buckets.into_iter().collect(), deadline).await;
-    let walk_starts = if overlay_authoritative && response.usage_snapshot_authoritative_baseline.is_some() {
-        response
-            .usage_snapshot_bucket_observations
-            .iter()
-            .filter_map(|(bucket, observation)| {
-                let start = observation.local_walk_started_at?;
-                let incarnation = incarnations.get(bucket)?;
-                observation
-                    .matches_snapshot(&response, incarnation)
-                    .then(|| (bucket.clone(), start))
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let mut walk_starts = local_observation_walk_starts(&response, &incarnations, overlay_authoritative);
     let projected_observations = response.project_bucket_observations_for_admin(&incarnations);
     if projected_observations == 0
         && let Some(baseline) = observation_only_baseline
     {
-        let mut canonical = Arc::unwrap_or_clone(baseline);
         // Zero companion observations survived full source-coverage and live
-        // incarnation validation; retain the untouched canonical baseline
-        // (original certified totals, timestamp, epoch/cycle, and complete/
-        // converged status) rather than downgrading it to a partial view.
-        if apply_bucket_usage_memory_overlay_with_walks(&mut canonical, overlay_authoritative, &HashMap::new()).await {
-            canonical.usage_snapshot_complete = false;
-            canonical.usage_snapshot_partial = true;
-            canonical.usage_snapshot_converged = Some(false);
-            canonical.usage_snapshot_admin_projection = true;
-            canonical.replication_info.clear();
-            canonical.tier_stats = None;
-            canonical.unknown_tier_stats = None;
-        }
-        canonical.retain_current_bucket_usage_for_admin(&incarnations);
-        return canonical;
+        // incarnation validation; restore the untouched canonical baseline and
+        // project any valid embedded observations and walk starts it owns.
+        response = Arc::unwrap_or_clone(baseline);
+        overlay_authoritative = fallback_overlay;
+        walk_starts = local_observation_walk_starts(&response, &incarnations, overlay_authoritative);
+        response.project_bucket_observations_for_admin(&incarnations);
     }
     if let Some(cert_id) = bootstrap_certified_identity {
         let cert_marker = DataUsageInfo {
@@ -2436,7 +2467,6 @@ async fn refresh_admin_data_usage_snapshot(store: Arc<ECStore>) -> Result<AdminU
             return recent_admin_snapshot_entry(&cache, tokio::time::Instant::now()).ok_or(Error::ErasureReadQuorum);
         }
         let loaded = load_admin_data_usage_from_backend(store.clone()).await;
-        let loaded_identity = loaded.as_ref().ok().map(|entry| entry.info.snapshot_identity());
         let bootstrap_certified_identity = loaded.as_ref().ok().and_then(|entry| entry.bootstrap_certified_identity);
         let observation_only_baseline = loaded.as_ref().ok().and_then(|entry| entry.observation_only_baseline.clone());
         let result = loaded.map(|entry| LoadedUsageBaseline {
@@ -2462,28 +2492,16 @@ async fn refresh_admin_data_usage_snapshot(store: Arc<ECStore>) -> Result<AdminU
                 observation_only_baseline: None,
             });
         }
-        if let Some(mut result) = cache_data_usage_snapshot_result(
+        if let Some(result) = cache_data_usage_snapshot_result_with_admin_metadata(
             &mut cache,
             result,
             loaded_at,
             refresh_generation,
             admin_data_usage_snapshot_generation(),
+            bootstrap_certified_identity,
+            observation_only_baseline,
             UsageSnapshot::clone_admin_entry,
         ) {
-            if let Ok(entry) = &mut result
-                && let Some(cached) = cache.as_mut()
-                && let Some(snap) = cached.snapshot.as_mut()
-                && loaded_identity == Some(snap.info.snapshot_identity())
-            {
-                if snap.bootstrap_certified_identity.is_none() && bootstrap_certified_identity.is_some() {
-                    snap.bootstrap_certified_identity = bootstrap_certified_identity;
-                    entry.bootstrap_certified_identity = bootstrap_certified_identity;
-                }
-                if snap.observation_only_baseline.is_none() && observation_only_baseline.is_some() {
-                    entry.observation_only_baseline.clone_from(&observation_only_baseline);
-                    snap.observation_only_baseline = observation_only_baseline;
-                }
-            }
             return result;
         }
         drop(cache);

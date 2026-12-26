@@ -1980,3 +1980,210 @@ async fn strict_snapshot_retains_bootstrap_observation_across_leader_epoch_fence
     invalidate_data_usage_snapshot_cache().await;
     invalidate_admin_data_usage_snapshot_cache().await;
 }
+
+#[tokio::test]
+#[serial]
+async fn observation_only_fallback_preserves_canonical_baseline_embedded_observations_and_walk_starts() {
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+
+    let cold = "cold-canonical";
+    let embedded_pending = "pending-embedded";
+    let invalid_hot = "hot-invalid-companion";
+    for bucket in [cold, embedded_pending, invalid_hot] {
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+    }
+    let cold_id = store.bucket_incarnation_id_from_disk(cold).await.unwrap().to_string();
+    let pending_id = store
+        .bucket_incarnation_id_from_disk(embedded_pending)
+        .await
+        .unwrap()
+        .to_string();
+    let hot_id = store.bucket_incarnation_id_from_disk(invalid_hot).await.unwrap().to_string();
+
+    let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_200);
+    let walk_start = base_time - Duration::from_secs(2);
+    let plan = [0x21; 32];
+    let set_state = DataUsageSnapshotSetState {
+        pool_index: 0,
+        set_index: 0,
+        scanner_epoch: Some(2),
+        scanner_cycle: Some(4),
+        scan_plan_digest: Some(plan),
+        complete: true,
+        tombstone: false,
+        observation_only: false,
+        segment_invalidation_proof: None,
+    };
+    let mut cold_row = BucketUsageInfo {
+        size: 400,
+        objects_count: 4,
+        versions_count: 4,
+        bucket_incarnation: Some(cold_id),
+        ..Default::default()
+    };
+    cold_row.certify(BucketUsageCertification {
+        epoch: 2,
+        cycle: 4,
+        certified_at: base_time,
+    });
+
+    // Non-converged authoritative complete baseline that owns its own valid
+    // embedded observation for `embedded_pending` (with `local_walk_started_at`).
+    let mut baseline = DataUsageInfo {
+        last_update: Some(base_time),
+        scanner_epoch: Some(2),
+        scanner_cycle: Some(4),
+        buckets_count: 1,
+        buckets_usage: HashMap::from([(cold.to_string(), cold_row)]),
+        bucket_sizes: HashMap::from([(cold.to_string(), 400)]),
+        objects_total_count: 4,
+        versions_total_count: 4,
+        objects_total_size: 400,
+        usage_snapshot_complete: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_pending_buckets: vec![embedded_pending.to_string()],
+        usage_snapshot_pending_bucket_count: 1,
+        usage_snapshot_set_states: vec![set_state.clone()],
+        ..Default::default()
+    };
+    let mut embedded_usage = BucketUsageInfo {
+        size: 750,
+        objects_count: 15,
+        versions_count: 15,
+        bucket_incarnation: Some(pending_id.clone()),
+        ..Default::default()
+    };
+    embedded_usage.mark_observed();
+    baseline.usage_snapshot_bucket_observations.insert(
+        embedded_pending.to_string(),
+        DataUsageBucketObservation {
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: embedded_usage,
+            snapshot_identity: baseline.snapshot_identity(),
+            completed_at: base_time,
+            local_walk_started_at: Some(walk_start),
+            sources: vec![DataUsageBucketObservationSource {
+                pool_index: 0,
+                set_index: 0,
+                bucket_incarnation: pending_id.clone(),
+                scanner_epoch: 2,
+                scanner_cycle: 4,
+                scan_plan_digest: plan,
+                requested_plan: [0x22; 32],
+                started_plan: [0x22; 32],
+                completed_at: base_time,
+            }],
+        },
+    );
+    save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), serde_json::to_vec(&baseline).unwrap())
+        .await
+        .unwrap();
+
+    // Newer observation-only companion whose only bucket observation has a stale
+    // incarnation so `projected_observations == 0` triggers fallback to `baseline`.
+    let companion_set_state = DataUsageSnapshotSetState {
+        scanner_cycle: Some(5),
+        complete: false,
+        observation_only: true,
+        ..set_state
+    };
+    let mut companion = DataUsageInfo {
+        last_update: Some(base_time + Duration::from_secs(20)),
+        scanner_epoch: Some(2),
+        scanner_cycle: Some(5),
+        usage_snapshot_complete: false,
+        usage_snapshot_partial: true,
+        usage_snapshot_observational: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: Some(baseline.snapshot_identity()),
+        usage_snapshot_set_states: vec![companion_set_state],
+        ..Default::default()
+    };
+    let stale_hot_id = uuid::Uuid::new_v4().to_string();
+    assert_ne!(stale_hot_id, hot_id);
+    let mut hot_obs = BucketUsageInfo {
+        size: 9999,
+        objects_count: 99,
+        versions_count: 99,
+        bucket_incarnation: Some(stale_hot_id.clone()),
+        ..Default::default()
+    };
+    hot_obs.mark_observed();
+    companion.usage_snapshot_bucket_observations.insert(
+        invalid_hot.to_string(),
+        DataUsageBucketObservation {
+            version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
+            usage: hot_obs,
+            snapshot_identity: companion.snapshot_identity(),
+            completed_at: base_time + Duration::from_secs(20),
+            local_walk_started_at: None,
+            sources: vec![DataUsageBucketObservationSource {
+                pool_index: 0,
+                set_index: 0,
+                bucket_incarnation: stale_hot_id,
+                scanner_epoch: 2,
+                scanner_cycle: 5,
+                scan_plan_digest: plan,
+                requested_plan: [0x33; 32],
+                started_plan: [0x33; 32],
+                completed_at: base_time + Duration::from_secs(20),
+            }],
+        },
+    );
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&companion).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Seed a stale single-process dirty memory entry older than `walk_start` for
+    // `embedded_pending` so we prove `walk_starts` on `baseline` prevents the
+    // older memory entry from overwriting the embedded observation.
+    let mut stale_local = cached_bucket_usage_now(BucketUsageInfo {
+        size: 123,
+        objects_count: 2,
+        bucket_incarnation: Some(pending_id),
+        ..Default::default()
+    });
+    stale_local.authoritative = true;
+    stale_local.dirty = true;
+    stale_local.usage_updated_at = walk_start - Duration::from_secs(1);
+    memory_cache().write().await.insert(embedded_pending.to_string(), stale_local);
+
+    let admin = load_admin_data_usage_with_memory_overlay(store.clone())
+        .await
+        .expect("fallback must project canonical baseline's own embedded observations");
+    assert_eq!(admin.buckets_usage[cold].objects_count, 4);
+    assert_eq!(admin.buckets_usage[cold].size, 400);
+    assert_eq!(admin.buckets_usage[cold].usage_value_state, Some(BucketUsageValueState::Certified));
+    assert!(
+        !admin.buckets_usage.contains_key(invalid_hot),
+        "stale companion observation must stay excluded"
+    );
+    let projected_pending = admin
+        .buckets_usage
+        .get(embedded_pending)
+        .expect("canonical baseline's own valid embedded observation must be projected on fallback");
+    assert_eq!(projected_pending.objects_count, 15);
+    assert_eq!(
+        projected_pending.size, 750,
+        "walk_starts from canonical baseline must prevent older dirty memory (123) from overwriting embedded observation (750)"
+    );
+    assert_eq!(projected_pending.usage_value_state, Some(BucketUsageValueState::Observed));
+    assert_eq!(admin.objects_total_count, 19);
+    assert_eq!(admin.objects_total_size, 1150);
+
+    clear_usage_memory_cache_for_test().await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
+}
