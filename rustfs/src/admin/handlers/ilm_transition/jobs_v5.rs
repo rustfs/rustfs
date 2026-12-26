@@ -38,6 +38,8 @@ struct Create {
     #[serde(default, deserialize_with = "present_value")]
     tier: Option<String>,
     mode: String,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    max_objects: Option<u64>,
     #[serde(default)]
     dry_run: bool,
 }
@@ -65,6 +67,9 @@ impl Create {
         check_valid_bucket_name_strict(&self.bucket).map_err(|_| s3_error!(InvalidArgument))?;
         // A legacy enqueue-only submission has no durable identity to cancel.
         if self.mode != "ASYNC"
+            || self
+                .max_objects
+                .is_some_and(|max| !(1..=MAX_MANUAL_TRANSITION_OBJECTS).contains(&max))
             || is_reserved_or_invalid_bucket(&self.bucket, false)
             || self.prefix.len() > 1024
             || !is_valid_object_prefix(&self.prefix)
@@ -103,7 +108,7 @@ impl Create {
             prefix: self.prefix.clone(),
             tier: self.tier.clone(),
             dry_run: self.dry_run,
-            max_objects: Some(DEFAULT_MANUAL_TRANSITION_MAX_OBJECTS),
+            max_objects: Some(self.max_objects.unwrap_or(DEFAULT_MANUAL_TRANSITION_MAX_OBJECTS)),
             job_id: Some(job),
             ..Default::default()
         }
@@ -402,7 +407,17 @@ mod tests {
         assert_eq!(options.prefix, input.prefix);
         assert_eq!(options.max_objects, Some(DEFAULT_MANUAL_TRANSITION_MAX_OBJECTS));
         assert!(options.dry_run);
+        for max in [1, 1000, MAX_MANUAL_TRANSITION_OBJECTS] {
+            let value = json!({"bucket":"transition-test","mode":"ASYNC","maxObjects":max});
+            let bounded: Create = serde_json::from_value(value).unwrap();
+            bounded.validate().unwrap();
+            assert_eq!(bounded.options(job).max_objects, Some(max));
+        }
         for extra in [
+            json!({"maxObjects":null}),
+            json!({"maxObjects":0}),
+            json!({"maxObjects":MAX_MANUAL_TRANSITION_OBJECTS+1}),
+            json!({"maxObjects":"1000"}),
             json!({"prefix":"../"}),
             json!({"prefix":"a//b"}),
             json!({"prefix":"字".repeat(342)}),
@@ -466,7 +481,10 @@ mod tests {
             .unwrap();
         let mut changed = create();
         changed.dry_run = false;
+        let mut bounded = create();
+        bounded.max_objects = Some(1000);
         for other in [
+            Mutation::Create(bounded, generation),
             Mutation::Create(changed, generation),
             Mutation::Create(create(), id),
             Mutation::Cancel(id, "other".into()),
