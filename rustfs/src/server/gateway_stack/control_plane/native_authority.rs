@@ -82,9 +82,12 @@ pub(super) async fn authorize(
             | ops::get_v5_cluster_snapshot::NAME
             | ops::get_v5_data_usage::NAME
             | ops::get_v5_decommissions::NAME
+            | ops::get_v5_delete_residues::NAME
+            | ops::get_v5_delete_residues_by_residue::NAME
             | ops::get_v5_expiry_status::NAME
             | ops::get_v5_groups::NAME
             | ops::get_v5_groups_by_group::NAME
+            | ops::get_v5_heal_jobs_by_job::NAME
             | ops::get_v5_heal_summary::NAME
             | ops::get_v5_health_report::NAME
             | ops::get_v5_identity_providers::NAME
@@ -96,6 +99,8 @@ pub(super) async fn authorize(
             | ops::get_v5_kms_rekey_status::NAME
             | ops::get_v5_kms_status::NAME
             | ops::get_v5_legacy_replica_metadata::NAME
+            | ops::get_v5_log_entries::NAME
+            | ops::get_v5_metric_samples::NAME
             | ops::get_v5_module_switches::NAME
             | ops::get_v5_notification_targets::NAME
             | ops::get_v5_object_data_cache::NAME
@@ -135,6 +140,7 @@ pub(super) async fn authorize(
             | ops::get_v5_tiers_by_tier_mutations_by_mutation::NAME
             | ops::get_v5_tls_certificate::NAME
             | ops::get_v5_tls_diagnostics::NAME
+            | ops::get_v5_trace_entries::NAME
             | ops::get_v5_transition_jobs_by_job::NAME
             | ops::get_v5_transition_state::NAME
             | ops::get_v5_transition_transactions_by_transaction::NAME
@@ -188,17 +194,24 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_settings_clear::NAME
             | ops::post_v5_buckets_migrate_quota_protocol::NAME
             | ops::post_v5_buckets_provision::NAME
+            | ops::post_v5_delete_residues_by_residue_discard::NAME
             | ops::post_v5_groups::NAME
             | ops::post_v5_groups_batch_modify_members::NAME
             | ops::post_v5_groups_by_group_add_members::NAME
             | ops::post_v5_groups_by_group_disable::NAME
             | ops::post_v5_groups_by_group_enable::NAME
             | ops::post_v5_groups_by_group_remove_members::NAME
+            | ops::post_v5_heal_jobs::NAME
+            | ops::post_v5_heal_jobs_by_job_cancel::NAME
             | ops::post_v5_iam_exports::NAME
             | ops::post_v5_legacy_replica_metadata_repair::NAME
             | ops::post_v5_object_transfers::NAME
             | ops::post_v5_object_zip_downloads::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
+            | ops::post_v5_pools_check_config::NAME
+            | ops::post_v5_pools_enter_maintenance::NAME
+            | ops::post_v5_pools_exit_maintenance::NAME
+            | ops::post_v5_pools_preflight_reload::NAME
             | ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::NAME
             | ops::post_v5_recovery_records_by_record_export::NAME
             | ops::post_v5_recovery_records_by_record_retry_transition::NAME
@@ -397,9 +410,14 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_cluster_snapshot::NAME => Some((ops::get_v5_cluster_snapshot::AUTH, None)),
         ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
         ops::get_v5_decommissions::NAME => Some((ops::get_v5_decommissions::AUTH, None)),
+        ops::get_v5_delete_residues::NAME => Some((ops::get_v5_delete_residues::AUTH, Some(AdminAction::HealAdminAction))),
+        ops::get_v5_delete_residues_by_residue::NAME => {
+            Some((ops::get_v5_delete_residues_by_residue::AUTH, Some(AdminAction::HealAdminAction)))
+        }
         ops::get_v5_expiry_status::NAME => Some((ops::get_v5_expiry_status::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_groups::NAME => Some((ops::get_v5_groups::AUTH, Some(AdminAction::ListGroupsAdminAction))),
         ops::get_v5_groups_by_group::NAME => Some((ops::get_v5_groups_by_group::AUTH, Some(AdminAction::GetGroupAdminAction))),
+        ops::get_v5_heal_jobs_by_job::NAME => Some((ops::get_v5_heal_jobs_by_job::AUTH, Some(AdminAction::HealAdminAction))),
         ops::get_v5_heal_summary::NAME => Some((ops::get_v5_heal_summary::AUTH, Some(AdminAction::HealAdminAction))),
         ops::get_v5_health_report::NAME => Some((ops::get_v5_health_report::AUTH, Some(AdminAction::HealthInfoAdminAction))),
         ops::get_v5_identity_providers::NAME => {
@@ -419,6 +437,8 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_legacy_replica_metadata::NAME => {
             Some((ops::get_v5_legacy_replica_metadata::AUTH, Some(AdminAction::ReplicationDiff)))
         }
+        ops::get_v5_log_entries::NAME => Some((ops::get_v5_log_entries::AUTH, Some(AdminAction::ConsoleLogAdminAction))),
+        ops::get_v5_metric_samples::NAME => Some((ops::get_v5_metric_samples::AUTH, Some(AdminAction::GetMetricsAction))),
         ops::get_v5_module_switches::NAME => Some((ops::get_v5_module_switches::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_notification_targets::NAME => {
             Some((ops::get_v5_notification_targets::AUTH, Some(AdminAction::GetBucketTargetAction)))
@@ -503,6 +523,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::get_v5_tls_certificate::AUTH, Some(AdminAction::TLSCertificateStatusAdminAction)))
         }
         ops::get_v5_tls_diagnostics::NAME => Some((ops::get_v5_tls_diagnostics::AUTH, Some(AdminAction::ProfilingAdminAction))),
+        ops::get_v5_trace_entries::NAME => Some((ops::get_v5_trace_entries::AUTH, Some(AdminAction::TraceAdminAction))),
         ops::get_v5_transition_jobs_by_job::NAME => {
             Some((ops::get_v5_transition_jobs_by_job::AUTH, Some(AdminAction::SetTierAction)))
         }
@@ -537,6 +558,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::SetBucketQuotaAdminAction),
         )),
         ops::post_v5_buckets_provision::NAME => Some((ops::post_v5_buckets_provision::AUTH, None)),
+        ops::post_v5_delete_residues_by_residue_discard::NAME => {
+            Some((ops::post_v5_delete_residues_by_residue_discard::AUTH, Some(AdminAction::HealAdminAction)))
+        }
         ops::post_v5_groups::NAME => Some((ops::post_v5_groups::AUTH, Some(AdminAction::AddUserToGroupAdminAction))),
         ops::post_v5_groups_batch_modify_members::NAME => Some((ops::post_v5_groups_batch_modify_members::AUTH, None)),
         ops::post_v5_groups_by_group_add_members::NAME => Some((
@@ -553,11 +577,27 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             ops::post_v5_groups_by_group_remove_members::AUTH,
             Some(AdminAction::RemoveUserFromGroupAdminAction),
         )),
+        ops::post_v5_heal_jobs::NAME => Some((ops::post_v5_heal_jobs::AUTH, Some(AdminAction::HealAdminAction))),
+        ops::post_v5_heal_jobs_by_job_cancel::NAME => {
+            Some((ops::post_v5_heal_jobs_by_job_cancel::AUTH, Some(AdminAction::HealAdminAction)))
+        }
         ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
         ops::post_v5_legacy_replica_metadata_repair::NAME => Some((ops::post_v5_legacy_replica_metadata_repair::AUTH, None)),
         ops::post_v5_object_transfers::NAME => Some((ops::post_v5_object_transfers::AUTH, None)),
         ops::post_v5_object_zip_downloads::NAME => Some((ops::post_v5_object_zip_downloads::AUTH, None)),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
+        ops::post_v5_pools_check_config::NAME => {
+            Some((ops::post_v5_pools_check_config::AUTH, Some(AdminAction::DecommissionAdminAction)))
+        }
+        ops::post_v5_pools_enter_maintenance::NAME => {
+            Some((ops::post_v5_pools_enter_maintenance::AUTH, Some(AdminAction::DecommissionAdminAction)))
+        }
+        ops::post_v5_pools_exit_maintenance::NAME => {
+            Some((ops::post_v5_pools_exit_maintenance::AUTH, Some(AdminAction::DecommissionAdminAction)))
+        }
+        ops::post_v5_pools_preflight_reload::NAME => {
+            Some((ops::post_v5_pools_preflight_reload::AUTH, Some(AdminAction::DecommissionAdminAction)))
+        }
         ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::NAME => Some((
             ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::AUTH,
             Some(AdminAction::SetTierAction),
@@ -1498,6 +1538,71 @@ mod tests {
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
             (summary::NAME, summary::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::post_v5_pools_check_config::NAME,
+                ops::post_v5_pools_check_config::AUTH,
+                Some(AdminAction::DecommissionAdminAction),
+            ),
+            (
+                ops::post_v5_pools_enter_maintenance::NAME,
+                ops::post_v5_pools_enter_maintenance::AUTH,
+                Some(AdminAction::DecommissionAdminAction),
+            ),
+            (
+                ops::post_v5_pools_exit_maintenance::NAME,
+                ops::post_v5_pools_exit_maintenance::AUTH,
+                Some(AdminAction::DecommissionAdminAction),
+            ),
+            (
+                ops::post_v5_pools_preflight_reload::NAME,
+                ops::post_v5_pools_preflight_reload::AUTH,
+                Some(AdminAction::DecommissionAdminAction),
+            ),
+            (
+                ops::post_v5_heal_jobs::NAME,
+                ops::post_v5_heal_jobs::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::get_v5_heal_jobs_by_job::NAME,
+                ops::get_v5_heal_jobs_by_job::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::post_v5_heal_jobs_by_job_cancel::NAME,
+                ops::post_v5_heal_jobs_by_job_cancel::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::get_v5_delete_residues::NAME,
+                ops::get_v5_delete_residues::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::get_v5_delete_residues_by_residue::NAME,
+                ops::get_v5_delete_residues_by_residue::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::post_v5_delete_residues_by_residue_discard::NAME,
+                ops::post_v5_delete_residues_by_residue_discard::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::get_v5_log_entries::NAME,
+                ops::get_v5_log_entries::AUTH,
+                Some(AdminAction::ConsoleLogAdminAction),
+            ),
+            (
+                ops::get_v5_trace_entries::NAME,
+                ops::get_v5_trace_entries::AUTH,
+                Some(AdminAction::TraceAdminAction),
+            ),
+            (
+                ops::get_v5_metric_samples::NAME,
+                ops::get_v5_metric_samples::AUTH,
+                Some(AdminAction::GetMetricsAction),
+            ),
             (cache::NAME, cache::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (profiling::NAME, profiling::AUTH, Some(AdminAction::ProfilingAdminAction)),
             (recovery::NAME, recovery::AUTH, Some(AdminAction::HealAdminAction)),
