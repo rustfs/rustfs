@@ -1043,8 +1043,12 @@ impl<T> S3Router<T> {
         let mut disabled = methods.to_vec();
         if methods.iter().any(|method| method == "GetOperation") {
             disabled.push("SaveBucketReplicationRule".into());
+            disabled.push("ResumeBucketProvisioning".into());
             disabled.push("CreateIamExport".into());
             disabled.push("BatchModifyGroupMembers".into());
+        }
+        if disabled.iter().any(|method| method == "ResumeBucketProvisioning") {
+            disabled.push("ProvisionBucket".into());
         }
         if !cfg!(feature = "bucket-engines") {
             disabled.push("GetKvOverview".into());

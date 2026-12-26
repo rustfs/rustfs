@@ -161,6 +161,12 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/groups"),
         admin_route(Method::POST, "/v5/groups"),
         admin_route(Method::POST, "/v5/groups:batchModifyMembers"),
+        admin_route(Method::POST, "/v5/buckets:provision"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/bucketSetups/{setup}:resume",
+            "/v5/bucketSetups/b953f371-9337-485b-88e7-55ea90ba3143:resume",
+        ),
         admin_route_sample(Method::GET, "/v5/groups/{group}", "/v5/groups/example"),
         admin_route_sample(Method::POST, "/v5/groups/{group}:addMembers", "/v5/groups/example:addMembers"),
         admin_route_sample(Method::POST, "/v5/groups/{group}:removeMembers", "/v5/groups/example:removeMembers"),

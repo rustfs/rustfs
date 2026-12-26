@@ -6,6 +6,7 @@ use super::{
     authenticate_settings_request, authorize_bucket_setting_read, json, owned_json_response, s3_error, valid_bucket,
 };
 use crate::admin::handlers::artifact_v5::read_export_operation;
+use crate::admin::handlers::bucket_provision_v5 as provisioning;
 use crate::admin::handlers::groups_v5::batch;
 use crate::admin::handlers::iam_directory_v5::authorize;
 use crate::admin::handlers::operation_cancel_v5::{parse_target, read_managed_operation};
@@ -45,6 +46,34 @@ struct ListCursor {
     admitted_by: OffsetDateTime,
     #[serde(default)]
     groups: bool,
+    #[serde(default)]
+    setup: Option<SetupKind>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+enum SetupKind {
+    Provision,
+    Resume,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Family {
+    Groups,
+    Provision,
+    Resume,
+    Replication,
+}
+
+impl ListCursor {
+    fn family(&self) -> Family {
+        // Old tokens only distinguished group and replication receipts.
+        match self.setup {
+            Some(SetupKind::Provision) => Family::Provision,
+            Some(SetupKind::Resume) => Family::Resume,
+            None if self.groups => Family::Groups,
+            None => Family::Replication,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -246,6 +275,9 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = read_export_operation(&mut req, store.clone(), name).await? {
             return Ok(operation);
         }
+        if let Some(operation) = provisioning::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(target) = parse_target(name) {
             let operation = read_managed_operation(&req, &store, name, target).await?;
             return owned_json_response(StatusCode::OK, &operation);
@@ -372,23 +404,34 @@ impl Operation for ListOperationsV5Handler {
             return Err(invalid_page_token());
         }
 
-        // The batch prefix precedes save-replication-rule in operation-name order.
+        // Iterate the receipt prefixes in operation-name order.
         // Only emit a continuation when there is another authorized, matching receipt.
         let mut operations = Vec::with_capacity(size);
         let mut last = None;
         let mut more = false;
-        'kinds: for groups in [true, false] {
-            if (groups && (bucket.is_some() || cursor.as_ref().is_some_and(|c| !c.groups))) || (!groups && groups_only) {
+        'kinds: for family in [Family::Groups, Family::Provision, Family::Resume, Family::Replication] {
+            let groups = family == Family::Groups;
+            if (bucket.is_some() && family != Family::Replication)
+                || (groups_only && !groups)
+                || cursor.as_ref().is_some_and(|c| c.family() > family)
+            {
                 continue;
             }
+            let setup = match family {
+                Family::Provision => Some(SetupKind::Provision),
+                Family::Resume => Some(SetupKind::Resume),
+                _ => None,
+            };
             let Some(owner) = (if groups { group_owner } else { Some(caller_digest) }) else {
                 continue;
             };
-            let start = cursor.as_ref().filter(|c| c.groups == groups).map(|c| c.after);
+            let start = cursor.as_ref().filter(|c| c.family() == family).map(|c| c.after);
             let mut continuation = None;
             loop {
                 let (ids, next) = if groups {
                     batch::list_ids(store.clone(), &owner, start, continuation).await
+                } else if let Some(kind) = setup {
+                    provisioning::list_ids(store.clone(), &owner, kind == SetupKind::Resume, start, continuation).await
                 } else {
                     list_replication_operation_ids(store.clone(), &owner, start, continuation).await
                 }
@@ -399,6 +442,13 @@ impl Operation for ListOperationsV5Handler {
                             Ok(receipt) if receipt.created <= admitted_by => receipt.render()?,
                             Ok(_) => continue,
                             Err(error) if matches!(error.code(), S3ErrorCode::AccessDenied | S3ErrorCode::NoSuchKey) => continue,
+                            Err(error) => return Err(error),
+                        }
+                    } else if let Some(kind) = setup {
+                        match provisioning::visible(&req, &store, id, kind == SetupKind::Resume, Some(admitted_by)).await {
+                            Ok(Some(operation)) => operation,
+                            Ok(None) => continue,
+                            Err(error) if error.code() == &S3ErrorCode::AccessDenied => continue,
                             Err(error) => return Err(error),
                         }
                     } else {
@@ -424,6 +474,7 @@ impl Operation for ListOperationsV5Handler {
                         after: id,
                         admitted_by,
                         groups,
+                        setup,
                     });
                 }
                 if next.is_none() {

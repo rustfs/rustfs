@@ -27,6 +27,7 @@ pub mod batch_job;
 mod bucket_lifecycle_v5;
 pub mod bucket_meta;
 mod bucket_notifications_v5;
+mod bucket_provision_v5;
 pub mod bucket_recovery;
 mod bucket_replication_v5;
 pub(crate) mod bucket_settings_v5;
