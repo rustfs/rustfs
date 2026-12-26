@@ -107,11 +107,13 @@ pub(crate) use crate::site_replication::*;
 
 mod admin_endpoint;
 mod health_v5;
+pub(super) mod network_v5;
 mod reads_v5;
 mod removal;
 #[cfg(test)]
 mod removal_tests;
 pub(super) use health_v5::{GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler};
+pub(super) use network_v5::TestSiteNetworkV5Handler;
 pub(super) use reads_v5::{
     GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler, GetSiteReplicationMetadataV5Handler, repair_operation,
 };
