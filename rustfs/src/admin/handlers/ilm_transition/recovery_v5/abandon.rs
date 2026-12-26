@@ -92,7 +92,8 @@ impl Request {
     }
 
     async fn preview(&self, req: &AdminRequest, store: Arc<ECStore>, record: &str, actor: &str) -> S3Result<ResultView> {
-        let observation = current_evidence(req, store.clone(), record, &self.observation_receipt).await?;
+        let scope = observation_scope(req, record)?;
+        let observation = current_evidence(&scope, store.clone(), record, &self.observation_receipt).await?;
         dry_run_recovery_disposition(store, &observation, &self.export_id, &self.export_sha256, actor, timestamp()?)
             .await
             .map_err(map_recovery_disposition_error)?;
