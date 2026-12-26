@@ -460,8 +460,15 @@ async fn production_cli_writes_a_verifiable_export_with_exact_binary_provenance(
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
         Err(err) => panic!("find free port: {err}"),
     };
+    let management_port = loop {
+        let candidate = find_available_port().expect("find free management port");
+        if candidate != port {
+            break candidate;
+        }
+    };
     let server = RustFSServerBuilder::new()
         .address(format!("127.0.0.1:{port}"))
+        .management_address(format!("127.0.0.1:{management_port}"))
         .access_key("client-perf-access")
         .secret_key("client-perf-secret")
         .build()
@@ -481,11 +488,18 @@ async fn production_cli_writes_a_verifiable_export_with_exact_binary_provenance(
     let current = now();
     let organization = "organizations/019e3ae0-0000-7000-8000-000000000010";
     let cluster = format!("{organization}/clusters/019e3ae0-0000-7000-8000-000000000011");
+    let management_endpoint = server.management_endpoint().expect("management listener");
     let mut command = Command::new(env!("CARGO_BIN_EXE_rustfs"));
     command
         .args(["connect", "performance", "client", "--state-dir"])
         .arg(&state)
-        .args(["--endpoint", &server.endpoint(), "--access-key-file"])
+        .args([
+            "--endpoint",
+            &server.endpoint(),
+            "--admin-endpoint",
+            &management_endpoint,
+            "--access-key-file",
+        ])
         .arg(&access_key_file)
         .arg("--secret-key-file")
         .arg(&secret_key_file)
@@ -522,6 +536,7 @@ async fn production_cli_writes_a_verifiable_export_with_exact_binary_provenance(
     assert!(result.status.success(), "stderr: {}", String::from_utf8_lossy(&result.stderr));
     let stdout = String::from_utf8(result.stdout).expect("UTF-8 stdout");
     assert!(stdout.contains("tool=performance.client outcome=SUCCEEDED reason=COMPLETE\n"));
+    assert!(stdout.contains("measurement_scope=management_endpoint measures_object_bandwidth=false\n"));
     assert!(stdout.contains("upload=not-performed\n"));
     #[cfg(unix)]
     assert_eq!(fs::metadata(&output).expect("output metadata").permissions().mode(), 0o100600);
@@ -572,7 +587,7 @@ async fn production_cli_writes_a_verifiable_export_with_exact_binary_provenance(
                 "--offline-key-id",
                 &offline_key_id,
                 "--endpoint",
-                &server.endpoint(),
+                &management_endpoint,
                 "--access-key-file",
             ])
             .arg(&access_key_file)
@@ -608,7 +623,9 @@ async fn production_cli_writes_a_verifiable_export_with_exact_binary_provenance(
             .expect("offline CLI task")
             .expect("run production rustfs binary");
         assert!(result.status.success(), "stderr: {}", String::from_utf8_lossy(&result.stderr));
-        assert!(String::from_utf8_lossy(&result.stdout).contains("upload=not-performed\n"));
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.contains("measurement_scope=management_endpoint measures_object_bandwidth=false\n"));
+        assert!(stdout.contains("upload=not-performed\n"));
         let bytes = fs::read(&offline_output).expect("offline signed archive");
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).expect("offline archive");
         let envelope_bytes = read_archive_member(&mut archive, "envelope.json");

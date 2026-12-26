@@ -477,7 +477,7 @@ pub struct ConnectPerformanceOpts {
 
 #[derive(Subcommand, Clone)]
 pub enum ConnectPerformanceCommands {
-    /// Measure bounded client-to-deployment transfer performance
+    /// Measure the management endpoint with a bounded transfer. S3 object bandwidth is not measured.
     Client(Box<ConnectClientPerformanceOpts>),
     /// Measure bounded S3 object throughput in a dedicated temporary namespace
     Object(Box<ConnectObjectPerformanceOpts>),
@@ -652,11 +652,15 @@ pub struct ConnectClientPerformanceOpts {
     #[arg(long = "offline-key-id", value_parser = NonEmptyStringValueParser::new())]
     pub offline_key_id: Option<String>,
 
-    /// RustFS deployment endpoint
+    /// RustFS deployment endpoint used for the probe when --admin-endpoint is omitted
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     pub endpoint: String,
 
-    /// Optional PEM root certificate for the deployment endpoint
+    /// Explicit Admin API endpoint for the entire probe on split deployments
+    #[arg(long = "admin-endpoint", value_parser = NonEmptyStringValueParser::new())]
+    pub admin_endpoint: Option<String>,
+
+    /// Optional PEM root certificate for the selected management endpoint
     #[arg(long = "ca-file")]
     pub ca_file: Option<PathBuf>,
 
