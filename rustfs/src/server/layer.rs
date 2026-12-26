@@ -987,6 +987,9 @@ impl RequestLogContext {
     fn log_response<ResBody>(&self, response: &Response<ResBody>) {
         let status = response.status();
         let status_code = status.as_u16();
+        if self.has_s3_accounting {
+            rustfs_obs::observations::record_response(self.method.as_str(), status_code, self.duration_ms());
+        }
 
         if status.is_server_error() {
             if !tracing::enabled!(target: HTTP_SERVER_LOG_TARGET, Level::ERROR) {

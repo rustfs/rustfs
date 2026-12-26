@@ -20,7 +20,7 @@
 //! host telemetry, `StorageInfo` per-drive throughput) and returns
 //! MinIO-compatible request/response semantics — with an explicit,
 //! honestly-labeled capability note — where RustFS does not yet carry the
-//! backing infrastructure (in-process log ring buffer, cross-node object
+//! backing infrastructure (replayable raw console lines, cross-node object
 //! speedtest harness).
 
 use crate::admin::auth::authorize_admin_envelope;
@@ -745,13 +745,9 @@ impl Operation for ConsoleLogHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::ConsoleLogAdminAction).await?;
 
-        // RustFS routes logs to the tracing pipeline (stdout / OTLP sinks) and
-        // does NOT maintain an in-process ring buffer that could be replayed to
-        // an admin client. Rather than fake historical log lines, this honors
-        // the MinIO streaming contract (chunked NDJSON of `LogInfo`) and emits a
-        // single capability record, then a keep-alive heartbeat, so `mc admin
-        // logs` connects and stays open without being misled into believing it
-        // received real buffered logs.
+        // Only static event identifiers are retained for v5, never the raw
+        // console lines expected by this stream. Keep the existing v3 notice
+        // and heartbeat instead of presenting those identifiers as log text.
         let node_name = sysinfo::System::host_name().unwrap_or_else(|_| "rustfs".to_string());
         let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(8);
 

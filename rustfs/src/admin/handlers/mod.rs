@@ -89,6 +89,7 @@ mod object_tags_v5;
 mod object_transfer_v5;
 pub(crate) mod object_versions_v5;
 pub mod object_zip_download;
+mod observations_v5;
 pub mod oidc;
 pub mod on_demand_migration;
 mod operation_cancel_v5;
