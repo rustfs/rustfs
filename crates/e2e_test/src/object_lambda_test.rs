@@ -229,12 +229,14 @@ async fn presigned_get_request(
 
 async fn configure_webhook_target(
     env: &RustFSTestEnvironment,
+    management: &str,
     target_name: &str,
     endpoint: &str,
     auth_token: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     configure_webhook_target_with_key_values(
         env,
+        management,
         target_name,
         vec![
             ("endpoint", endpoint.to_string()),
@@ -247,6 +249,7 @@ async fn configure_webhook_target(
 
 async fn configure_webhook_target_with_key_values(
     env: &RustFSTestEnvironment,
+    management: &str,
     target_name: &str,
     key_values: Vec<(&str, String)>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -259,7 +262,7 @@ async fn configure_webhook_target_with_key_values(
     if !key_values.iter().any(|entry| entry["key"].as_str() == Some("queue_dir")) {
         key_values.push(serde_json::json!({ "key": "queue_dir", "value": queue_dir }));
     }
-    let response = send_configure_webhook_target_request(env, target_name, key_values).await?;
+    let response = send_configure_webhook_target_request(env, management, target_name, key_values).await?;
     if response.status() != StatusCode::OK {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
@@ -271,11 +274,12 @@ async fn configure_webhook_target_with_key_values(
 
 async fn send_configure_webhook_target_request(
     env: &RustFSTestEnvironment,
+    management: &str,
     target_name: &str,
     key_values: Vec<serde_json::Value>,
 ) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
     let payload = serde_json::json!({ "key_values": key_values });
-    let url = format!("{}/rustfs/admin/v3/target/notify_webhook/{}", env.url, target_name);
+    let url = format!("{management}/rustfs/admin/v3/target/notify_webhook/{target_name}");
     signed_request(
         http::Method::PUT,
         &url,
@@ -287,8 +291,11 @@ async fn send_configure_webhook_target_request(
     .await
 }
 
-async fn list_notification_targets(env: &RustFSTestEnvironment) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/target/list", env.url);
+async fn list_notification_targets(
+    env: &RustFSTestEnvironment,
+    management: &str,
+) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+    let url = format!("{management}/rustfs/admin/v3/target/list");
     let response = signed_request(http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
     let status = response.status();
     let body = response.bytes().await?;
@@ -299,8 +306,8 @@ async fn list_notification_targets(env: &RustFSTestEnvironment) -> Result<serde_
     Ok(serde_json::from_slice(&body)?)
 }
 
-async fn list_target_arns(env: &RustFSTestEnvironment) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/target/arns", env.url);
+async fn list_target_arns(env: &RustFSTestEnvironment, management: &str) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+    let url = format!("{management}/rustfs/admin/v3/target/arns");
     let response = signed_request(http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
     let status = response.status();
     let body = response.bytes().await?;
@@ -311,8 +318,12 @@ async fn list_target_arns(env: &RustFSTestEnvironment) -> Result<Vec<String>, Bo
     Ok(serde_json::from_slice(&body)?)
 }
 
-async fn delete_webhook_target(env: &RustFSTestEnvironment, target_name: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let url = format!("{}/rustfs/admin/v3/target/notify_webhook/{target_name}/reset", env.url);
+async fn delete_webhook_target(
+    env: &RustFSTestEnvironment,
+    management: &str,
+    target_name: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let url = format!("{management}/rustfs/admin/v3/target/notify_webhook/{target_name}/reset");
     let response = signed_request(http::Method::DELETE, &url, &env.access_key, &env.secret_key, None, None).await?;
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
@@ -346,14 +357,15 @@ fn notification_target_status<'a>(targets: &'a serde_json::Value, target_name: &
 
 async fn wait_for_target_visibility(
     env: &RustFSTestEnvironment,
+    management: &str,
     target_name: &str,
 ) -> Result<(serde_json::Value, Vec<String>), Box<dyn Error + Send + Sync>> {
     let mut last_targets = serde_json::Value::Null;
     let mut last_arns = Vec::new();
 
     for _ in 0..20 {
-        last_targets = list_notification_targets(env).await?;
-        last_arns = list_target_arns(env).await?;
+        last_targets = list_notification_targets(env, management).await?;
+        last_arns = list_target_arns(env, management).await?;
 
         if notification_target_is_listed(&last_targets, target_name) {
             return Ok((last_targets, last_arns));
@@ -367,14 +379,15 @@ async fn wait_for_target_visibility(
 
 async fn wait_for_target_absence(
     env: &RustFSTestEnvironment,
+    management: &str,
     target_name: &str,
 ) -> Result<(serde_json::Value, Vec<String>), Box<dyn Error + Send + Sync>> {
     let mut last_targets = serde_json::Value::Null;
     let mut last_arns = Vec::new();
 
     for _ in 0..20 {
-        last_targets = list_notification_targets(env).await?;
-        last_arns = list_target_arns(env).await?;
+        last_targets = list_notification_targets(env, management).await?;
+        last_arns = list_target_arns(env, management).await?;
 
         let listed = notification_target_is_listed(&last_targets, target_name);
         let arn_listed = last_arns.iter().any(|arn| arn.ends_with(&format!(":{target_name}:webhook")));
@@ -523,13 +536,14 @@ async fn test_notification_target_persists_across_restart_and_delete() -> Result
 
     let (webhook_url, _request_rx, webhook_handle) = spawn_object_lambda_webhook_server().await?;
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management = env.management_url()?;
     start_rustfs_server_for_endpoint(&mut env, &webhook_url).await?;
 
     let target_name = "restart-target";
-    configure_webhook_target(&env, target_name, &webhook_url, "secret-token").await?;
+    configure_webhook_target(&env, &management, target_name, &webhook_url, "secret-token").await?;
 
-    let (visible_targets, visible_arns) = wait_for_target_visibility(&env, target_name).await?;
+    let (visible_targets, visible_arns) = wait_for_target_visibility(&env, &management, target_name).await?;
     assert!(notification_target_is_listed(&visible_targets, target_name));
     assert!(
         visible_arns
@@ -540,7 +554,7 @@ async fn test_notification_target_persists_across_restart_and_delete() -> Result
 
     restart_rustfs_server(&mut env, &webhook_url).await?;
 
-    let (targets_after_restart, arns_after_restart) = wait_for_target_visibility(&env, target_name).await?;
+    let (targets_after_restart, arns_after_restart) = wait_for_target_visibility(&env, &management, target_name).await?;
     assert!(notification_target_is_listed(&targets_after_restart, target_name));
     assert!(
         arns_after_restart
@@ -549,8 +563,8 @@ async fn test_notification_target_persists_across_restart_and_delete() -> Result
         "target ARN missing after restart: {arns_after_restart:?}"
     );
 
-    delete_webhook_target(&env, target_name).await?;
-    let (targets_after_delete, arns_after_delete) = wait_for_target_absence(&env, target_name).await?;
+    delete_webhook_target(&env, &management, target_name).await?;
+    let (targets_after_delete, arns_after_delete) = wait_for_target_absence(&env, &management, target_name).await?;
     assert!(!notification_target_is_listed(&targets_after_delete, target_name));
     assert!(
         !arns_after_delete
@@ -561,7 +575,8 @@ async fn test_notification_target_persists_across_restart_and_delete() -> Result
 
     restart_rustfs_server(&mut env, &webhook_url).await?;
 
-    let (targets_after_delete_restart, arns_after_delete_restart) = wait_for_target_absence(&env, target_name).await?;
+    let (targets_after_delete_restart, arns_after_delete_restart) =
+        wait_for_target_absence(&env, &management, target_name).await?;
     assert!(!notification_target_is_listed(&targets_after_delete_restart, target_name));
     assert!(
         !arns_after_delete_restart
@@ -582,13 +597,14 @@ async fn test_notification_target_with_path_is_online_via_transport_probe() -> R
 
     let (webhook_url, mut probe_rx, probe_handle) = spawn_http_origin_probe_server().await?;
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management = env.management_url()?;
     start_rustfs_server_for_endpoint(&mut env, &webhook_url).await?;
 
     let target_name = "path-probe";
-    configure_webhook_target(&env, target_name, &webhook_url, "secret-token").await?;
+    configure_webhook_target(&env, &management, target_name, &webhook_url, "secret-token").await?;
 
-    let (visible_targets, visible_arns) = wait_for_target_visibility(&env, target_name).await?;
+    let (visible_targets, visible_arns) = wait_for_target_visibility(&env, &management, target_name).await?;
     assert_eq!(notification_target_status(&visible_targets, target_name), Some("online"));
     let observed_path = timeout(Duration::from_secs(10), probe_rx.recv())
         .await
@@ -614,7 +630,8 @@ async fn test_get_object_lambda_accepts_presigned_requests() -> Result<(), Box<d
 
     let (webhook_url, request_rx, webhook_handle) = spawn_object_lambda_webhook_server().await?;
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management = env.management_url()?;
     start_rustfs_server_for_endpoint(&mut env, &webhook_url).await?;
 
     let bucket = "object-lambda-e2e-presigned";
@@ -632,8 +649,8 @@ async fn test_get_object_lambda_accepts_presigned_requests() -> Result<(), Box<d
         .send()
         .await?;
 
-    configure_webhook_target(&env, "transformer", &webhook_url, "secret-token").await?;
-    wait_for_target_visibility(&env, "transformer").await?;
+    configure_webhook_target(&env, &management, "transformer", &webhook_url, "secret-token").await?;
+    wait_for_target_visibility(&env, &management, "transformer").await?;
 
     let lambda_url = format!("{}/{}/{}?lambdaArn={}", env.url, bucket, key, urlencoding::encode(lambda_arn));
     let response = presigned_get_request(&lambda_url, &env.access_key, &env.secret_key).await?;
@@ -654,7 +671,8 @@ async fn test_get_object_lambda_accepts_named_webhook_target_arn() -> Result<(),
 
     let (webhook_url, request_rx, webhook_handle) = spawn_object_lambda_webhook_server().await?;
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management = env.management_url()?;
     start_rustfs_server_for_endpoint(&mut env, &webhook_url).await?;
 
     let bucket = "object-lambda-e2e-named-target";
@@ -671,8 +689,8 @@ async fn test_get_object_lambda_accepts_named_webhook_target_arn() -> Result<(),
         .send()
         .await?;
 
-    configure_webhook_target(&env, "transformer", &webhook_url, "secret-token").await?;
-    wait_for_target_visibility(&env, "transformer").await?;
+    configure_webhook_target(&env, &management, "transformer", &webhook_url, "secret-token").await?;
+    wait_for_target_visibility(&env, &management, "transformer").await?;
 
     let lambda_url = format!("{}/{}/{}?lambdaArn={}", env.url, bucket, key, urlencoding::encode(lambda_arn));
     let response = signed_request(http::Method::GET, &lambda_url, &env.access_key, &env.secret_key, None, None).await?;
@@ -693,7 +711,8 @@ async fn test_get_object_lambda_invokes_runtime_webhook_target() -> Result<(), B
 
     let (webhook_url, request_rx, webhook_handle) = spawn_object_lambda_webhook_server().await?;
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management = env.management_url()?;
     start_rustfs_server_for_endpoint(&mut env, &webhook_url).await?;
 
     let bucket = "object-lambda-e2e";
@@ -711,10 +730,22 @@ async fn test_get_object_lambda_invokes_runtime_webhook_target() -> Result<(), B
         .send()
         .await?;
 
-    configure_webhook_target(&env, "transformer", &webhook_url, "secret-token").await?;
-    let (visible_targets, visible_arns) = wait_for_target_visibility(&env, "transformer").await?;
+    configure_webhook_target(&env, &management, "transformer", &webhook_url, "secret-token").await?;
+    let (visible_targets, visible_arns) = wait_for_target_visibility(&env, &management, "transformer").await?;
 
-    let lambda_url = format!("{}/{}/{}?lambdaArn={}", env.url, bucket, key, urlencoding::encode(lambda_arn));
+    let lambda_path = format!("/{bucket}/{key}?lambdaArn={}", urlencoding::encode(lambda_arn));
+    let management_response = signed_request(
+        http::Method::GET,
+        &format!("{management}{lambda_path}"),
+        &env.access_key,
+        &env.secret_key,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(management_response.status(), StatusCode::NOT_FOUND);
+
+    let lambda_url = format!("{}{lambda_path}", env.url);
     let response = signed_request(http::Method::GET, &lambda_url, &env.access_key, &env.secret_key, None, None).await?;
     if response.status() != StatusCode::OK {
         let status = response.status();
@@ -737,13 +768,13 @@ async fn test_get_object_lambda_invokes_runtime_webhook_target() -> Result<(), B
     assert_eq!(captured.headers.get("x-rustfs-object-lambda-key").map(String::as_str), Some(key));
 
     assert_eq!(captured.payload["configuration"]["accessPointArn"].as_str(), Some(lambda_arn));
-    let expected_request_url = format!("/{bucket}/{key}?lambdaArn={}", urlencoding::encode(lambda_arn));
-    assert_eq!(captured.payload["userRequest"]["url"].as_str(), Some(expected_request_url.as_str()));
+    assert_eq!(captured.payload["userRequest"]["url"].as_str(), Some(lambda_path.as_str()));
 
     let input_s3_url = captured.payload["getObjectContext"]["inputS3Url"]
         .as_str()
         .ok_or("missing inputS3Url in object lambda payload")?;
     assert!(!input_s3_url.contains("lambdaArn="));
+    assert_eq!(endpoint_origin(input_s3_url)?, env.url);
 
     let source_response = local_http_client().get(input_s3_url).send().await?;
     assert_eq!(source_response.status(), StatusCode::OK);
@@ -773,7 +804,8 @@ async fn test_get_object_lambda_passthroughs_non_success_webhook_response() -> R
     })
     .await?;
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management = env.management_url()?;
     start_rustfs_server_for_endpoint(&mut env, &webhook_url).await?;
 
     let bucket = "object-lambda-e2e-failure";
@@ -790,8 +822,8 @@ async fn test_get_object_lambda_passthroughs_non_success_webhook_response() -> R
         .send()
         .await?;
 
-    configure_webhook_target(&env, "transformer", &webhook_url, "secret-token").await?;
-    wait_for_target_visibility(&env, "transformer").await?;
+    configure_webhook_target(&env, &management, "transformer", &webhook_url, "secret-token").await?;
+    wait_for_target_visibility(&env, &management, "transformer").await?;
 
     let lambda_url = format!("{}/{}/{}?lambdaArn={}", env.url, bucket, key, urlencoding::encode(lambda_arn));
     let response = signed_request(http::Method::GET, &lambda_url, &env.access_key, &env.secret_key, None, None).await?;
@@ -833,6 +865,7 @@ async fn test_console_object_lambda_preserves_representation_and_filters_headers
     })
     .await?;
 
+    // The legacy Console serves Object Lambda on its own origin.
     let mut env = RustFSTestEnvironment::new().await?;
     let console_port = RustFSTestEnvironment::find_available_port().await?;
     let console_address = format!("127.0.0.1:{console_port}");
@@ -863,8 +896,8 @@ async fn test_console_object_lambda_preserves_representation_and_filters_headers
         .send()
         .await?;
 
-    configure_webhook_target(&env, "transformer", &webhook_url, "secret-token").await?;
-    wait_for_target_visibility(&env, "transformer").await?;
+    configure_webhook_target(&env, &console_base, "transformer", &webhook_url, "secret-token").await?;
+    wait_for_target_visibility(&env, &console_base, "transformer").await?;
     let arn = urlencoding::encode("arn:rustfs:s3-object-lambda:us-east-1:transformer:webhook");
     let lambda_url = format!("{console_base}/{bucket}/{key}?lambdaArn={arn}");
     let response = presigned_get_request(&lambda_url, &env.access_key, &env.secret_key).await?;
@@ -907,7 +940,8 @@ async fn test_get_object_lambda_rejects_success_response_without_auth_headers() 
     })
     .await?;
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management = env.management_url()?;
     start_rustfs_server_for_endpoint(&mut env, &webhook_url).await?;
 
     let bucket = "object-lambda-e2e-missing-auth";
@@ -924,8 +958,8 @@ async fn test_get_object_lambda_rejects_success_response_without_auth_headers() 
         .send()
         .await?;
 
-    configure_webhook_target(&env, "transformer", &webhook_url, "secret-token").await?;
-    wait_for_target_visibility(&env, "transformer").await?;
+    configure_webhook_target(&env, &management, "transformer", &webhook_url, "secret-token").await?;
+    wait_for_target_visibility(&env, &management, "transformer").await?;
 
     let lambda_url = format!("{}/{}/{}?lambdaArn={}", env.url, bucket, key, urlencoding::encode(lambda_arn));
     let response = signed_request(http::Method::GET, &lambda_url, &env.access_key, &env.secret_key, None, None).await?;
@@ -953,7 +987,8 @@ async fn test_get_object_lambda_rejects_success_response_with_mismatched_auth_he
     })
     .await?;
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    let management = env.management_url()?;
     start_rustfs_server_for_endpoint(&mut env, &webhook_url).await?;
 
     let bucket = "object-lambda-e2e-mismatched-auth";
@@ -970,8 +1005,8 @@ async fn test_get_object_lambda_rejects_success_response_with_mismatched_auth_he
         .send()
         .await?;
 
-    configure_webhook_target(&env, "transformer", &webhook_url, "secret-token").await?;
-    wait_for_target_visibility(&env, "transformer").await?;
+    configure_webhook_target(&env, &management, "transformer", &webhook_url, "secret-token").await?;
+    wait_for_target_visibility(&env, &management, "transformer").await?;
 
     let lambda_url = format!("{}/{}/{}?lambdaArn={}", env.url, bucket, key, urlencoding::encode(lambda_arn));
     let response = signed_request(http::Method::GET, &lambda_url, &env.access_key, &env.secret_key, None, None).await?;
@@ -1060,7 +1095,7 @@ async fn test_get_object_lambda_rejects_unconfigured_target() -> Result<(), Box<
 async fn test_get_object_lambda_rejects_disabled_target() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[(ENV_NOTIFY_ENABLE, "true")])
         .await?;
 
@@ -1080,7 +1115,7 @@ async fn test_get_object_lambda_rejects_disabled_target() -> Result<(), Box<dyn 
 
     let queue_dir = format!("{}/disabled-target-queue", env.temp_dir);
     tokio::fs::create_dir_all(&queue_dir).await?;
-    let config_url = format!("{}/rustfs/admin/v3/set-config-kv", env.url);
+    let config_url = format!("{}/rustfs/admin/v3/set-config-kv", env.management_url()?);
     let directive = format!(
         "notify_webhook:transformer enable=off endpoint=\"http://127.0.0.1:9/transform\" auth_token=\"secret-token\" queue_dir=\"{queue_dir}\""
     );
@@ -1113,7 +1148,7 @@ async fn test_get_object_lambda_rejects_disabled_target() -> Result<(), Box<dyn 
 async fn test_configure_object_lambda_target_rejects_invalid_endpoint() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[(ENV_NOTIFY_ENABLE, "true")])
         .await?;
 
@@ -1131,6 +1166,7 @@ async fn test_configure_object_lambda_target_rejects_invalid_endpoint() -> Resul
 
     let response = send_configure_webhook_target_request(
         &env,
+        &env.management_url()?,
         "transformer",
         vec![
             serde_json::json!({ "key": "endpoint", "value": "://invalid-endpoint" }),
@@ -1157,12 +1193,13 @@ async fn test_configure_object_lambda_notify_webhook_rejects_response_header_tim
 -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[(ENV_NOTIFY_ENABLE, "true")])
         .await?;
 
     let response = send_configure_webhook_target_request(
         &env,
+        &env.management_url()?,
         "transformer",
         vec![
             serde_json::json!({ "key": "endpoint", "value": "http://127.0.0.1:9/transform" }),
