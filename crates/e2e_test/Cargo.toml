@@ -154,3 +154,4 @@ aws-smithy-http-client = { workspace = true, default-features = false, features 
 rustfs-heal.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true

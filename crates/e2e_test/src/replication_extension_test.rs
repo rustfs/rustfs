@@ -406,6 +406,7 @@ async fn set_replication_target(
     target_env: &RustFSTestEnvironment,
     target_bucket: &str,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let ca_cert_pem = target_env.tls_certificate_pem();
     set_replication_target_with_options(
         source_env,
         source_bucket,
@@ -414,9 +415,9 @@ async fn set_replication_target(
             access_key: &target_env.access_key,
             secret_key: &target_env.secret_key,
             target_bucket,
-            secure: false,
+            secure: ca_cert_pem.is_some(),
             skip_tls_verify: false,
-            ca_cert_pem: None,
+            ca_cert_pem,
         },
     )
     .await
@@ -446,7 +447,8 @@ pub(crate) async fn set_replication_target_with_options(
         source_env.admin_url(),
         urlencoding::encode(source_bucket)
     );
-    let response = signed_request(
+    let response = signed_request_with_client(
+        &source_env.http_client_builder().build()?,
         http::Method::PUT,
         &url,
         &source_env.access_key,
@@ -542,7 +544,8 @@ async fn put_bucket_replication_with_statuses(
 </ReplicationConfiguration>"#
     );
     let url = format!("{}/{bucket}?replication", env.url);
-    let response = signed_request(
+    let response = signed_request_with_client(
+        &env.http_client_builder().build()?,
         http::Method::PUT,
         &url,
         &env.access_key,
@@ -701,6 +704,17 @@ async fn new_replication_source_env() -> Result<RustFSTestEnvironment, Box<dyn E
     RustFSTestEnvironment::new_with_management().await
 }
 
+async fn start_legacy_replication_source() -> Result<RustFSTestEnvironment, Box<dyn Error + Send + Sync>> {
+    // Legacy join must use the TLS settings in PeerSite, not an independent management CA.
+    let mut env = RustFSTestEnvironment::new().await?;
+    let address = env.allocate_management_address().await?;
+    let mut legacy = LOOPBACK_REPLICATION_TARGET_ENV.to_vec();
+    legacy.push(("RUSTFS_CONSOLE_ADDRESS", address.as_str()));
+    legacy.push(("RUSTFS_ADMIN_LEGACY_ON_S3", "true"));
+    env.start_rustfs_server_with_env(vec![], &legacy).await?;
+    Ok(env)
+}
+
 async fn new_replication_https_target_env() -> Result<RustFSTestEnvironment, Box<dyn Error + Send + Sync>> {
     let mut env = RustFSTestEnvironment::new().await?;
     let public_ip = local_ip().map_err(|err| std::io::Error::other(format!("resolve local IP failed: {err}")))?;
@@ -777,6 +791,7 @@ async fn start_https_rustfs_server(env: &mut RustFSTestEnvironment, tls_dir: &Pa
         .env("RUSTFS_TLS_PATH", tls_dir)
         .env("RUSTFS_ADMIN_LEGACY_ON_S3", "true")
         .env("RUSTFS_CONSOLE_ENABLE", "false")
+        .env("RUSTFS_CONSOLE_ADDRESS", env.allocate_management_address().await?)
         .env("RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET", "true")
         .args([
             "--address",
@@ -1388,8 +1403,30 @@ async fn build_sse_replication_pair(
     source_kms: bool,
     target_kms: bool,
 ) -> Result<(RustFSTestEnvironment, RustFSTestEnvironment, String, String), Box<dyn Error + Send + Sync>> {
-    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
-    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
+    let source_env = RustFSTestEnvironment::new_with_management().await?;
+    let target_env = RustFSTestEnvironment::new_with_management().await?;
+    configure_sse_replication_pair(label, source_env, target_env, source_kms, target_kms).await
+}
+
+async fn new_https_replication_env() -> Result<RustFSTestEnvironment, Box<dyn Error + Send + Sync>> {
+    RustFSTestEnvironment::new_https().await?.with_management().await
+}
+
+async fn build_ssec_replication_pair(
+    label: &str,
+) -> Result<(RustFSTestEnvironment, RustFSTestEnvironment, String, String), Box<dyn Error + Send + Sync>> {
+    let source_env = new_https_replication_env().await?;
+    let target_env = new_https_replication_env().await?;
+    configure_sse_replication_pair(label, source_env, target_env, false, false).await
+}
+
+async fn configure_sse_replication_pair(
+    label: &str,
+    mut source_env: RustFSTestEnvironment,
+    mut target_env: RustFSTestEnvironment,
+    source_kms: bool,
+    target_kms: bool,
+) -> Result<(RustFSTestEnvironment, RustFSTestEnvironment, String, String), Box<dyn Error + Send + Sync>> {
     let source_kms_key_dir = format!("{}/kms-keys", source_env.temp_dir);
     let target_kms_key_dir = format!("{}/kms-keys", target_env.temp_dir);
     if source_kms {
@@ -2605,7 +2642,16 @@ pub(crate) async fn start_bucket_replication_reset(
     bucket: &str,
 ) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
     let url = format!("{}/{bucket}?replication-reset", env.url);
-    let response = signed_request(http::Method::PUT, &url, &env.access_key, &env.secret_key, None, None).await?;
+    let response = signed_request_with_client(
+        &env.http_client_builder().build()?,
+        http::Method::PUT,
+        &url,
+        &env.access_key,
+        &env.secret_key,
+        None,
+        None,
+    )
+    .await?;
     if response.status() != StatusCode::OK {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
@@ -2626,7 +2672,16 @@ pub(crate) async fn get_replication_reset_status(
     arn: &str,
 ) -> Result<ReplicationResetStatusResponse, Box<dyn Error + Send + Sync>> {
     let url = format!("{}/{bucket}?replication-reset-status&arn={}", env.url, urlencoding::encode(arn));
-    let response = signed_request(http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
+    let response = signed_request_with_client(
+        &env.http_client_builder().build()?,
+        http::Method::GET,
+        &url,
+        &env.access_key,
+        &env.secret_key,
+        None,
+        None,
+    )
+    .await?;
 
     if response.status() != StatusCode::OK {
         let status = response.status();
@@ -5196,7 +5251,7 @@ async fn test_repl17_failure_observation_helpers() -> TestResult {
 async fn test_bucket_replication_sse_c_contract() -> TestResult {
     init_logging();
 
-    let (source_env, target_env, source_bucket, target_bucket) = build_sse_replication_pair("ssec", false, false).await?;
+    let (source_env, target_env, source_bucket, target_bucket) = build_ssec_replication_pair("ssec").await?;
     let source_client = source_env.create_s3_client();
     let target_client = target_env.create_s3_client();
     let key = "ssec-contract.txt";
@@ -5288,7 +5343,7 @@ async fn test_bucket_replication_sse_c_multipart_passthrough() -> TestResult {
     const PART_SIZE: usize = 5 * 1024 * 1024;
     const PART_COUNT: usize = 3;
 
-    let (source_env, target_env, source_bucket, target_bucket) = build_sse_replication_pair("ssec-mp", false, false).await?;
+    let (source_env, target_env, source_bucket, target_bucket) = build_ssec_replication_pair("ssec-mp").await?;
     let source_client = source_env.create_s3_client();
     let target_client = target_env.create_s3_client();
     let key = "ssec-mp-contract.bin";
@@ -5406,12 +5461,12 @@ async fn test_bucket_replication_sse_c_multipart_passthrough() -> TestResult {
 async fn test_ssec_replication_fails_closed_when_target_drops_passthrough_headers() -> TestResult {
     init_logging();
 
-    let target = FakeS3Target::start().await?;
+    let (target, ca_cert_pem) = FakeS3Target::start_https().await?;
     let target_bucket = "ssec-drop-dst";
     target.create_bucket(target_bucket);
     target.drop_unlisted_replication_headers(true);
 
-    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
+    let mut source_env = new_https_replication_env().await?;
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
@@ -5429,9 +5484,9 @@ async fn test_ssec_replication_fails_closed_when_target_drops_passthrough_header
             access_key: FAKE_ACCESS_KEY,
             secret_key: FAKE_SECRET_KEY,
             target_bucket,
-            secure: false,
+            secure: true,
             skip_tls_verify: false,
-            ca_cert_pem: None,
+            ca_cert_pem: Some(&ca_cert_pem),
         },
     )
     .await?;
@@ -5605,8 +5660,7 @@ async fn test_replication_check_flags_ssec_passthrough_dropping_target() -> Test
 async fn test_bucket_replication_sse_c_heals_after_target_outage() -> TestResult {
     init_logging();
 
-    let (source_env, mut target_env, source_bucket, target_bucket) =
-        build_sse_replication_pair("ssec-heal", false, false).await?;
+    let (source_env, mut target_env, source_bucket, target_bucket) = build_ssec_replication_pair("ssec-heal").await?;
     let source_client = source_env.create_s3_client();
     let key = "ssec-heal-contract.txt";
     let body = b"repl-22 ssec heal payload".to_vec();
@@ -5697,14 +5751,14 @@ async fn test_bucket_replication_sse_c_heals_after_target_outage() -> TestResult
 async fn test_bucket_replication_sse_c_existing_object_resync() -> TestResult {
     init_logging();
 
-    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
+    let mut source_env = new_https_replication_env().await?;
     let mut source_process_env = replication_fast_env();
     source_process_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_process_env.extend_from_slice(FAST_SCANNER_ENV);
     source_process_env.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
     source_env.start_rustfs_server_with_env(vec![], &source_process_env).await?;
 
-    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
+    let mut target_env = new_https_replication_env().await?;
     target_env
         .start_rustfs_server_without_cleanup_with_env(&[
             ("NO_PROXY", "127.0.0.1,localhost"),
@@ -6593,12 +6647,7 @@ async fn test_replication_recovers_after_runtime_target_cache_is_cleared() -> Re
 async fn test_site_replication_allows_self_signed_https_with_skip_tls_verify_real_dual_node() -> TestResult {
     init_logging();
 
-    // The legacy join must validate the TLS settings in PeerSite itself.
-    // Pre-registering the peer would instead use the independent management CA.
-    let mut source_env = RustFSTestEnvironment::new().await?;
-    let mut legacy = LOOPBACK_REPLICATION_TARGET_ENV.to_vec();
-    legacy.push(("RUSTFS_ADMIN_LEGACY_ON_S3", "true"));
-    source_env.start_rustfs_server_with_env(vec![], &legacy).await?;
+    let source_env = start_legacy_replication_source().await?;
 
     let mut target_env = new_replication_https_target_env().await?;
     let tls_dir = std::path::PathBuf::from(&target_env.temp_dir).join("tls");
@@ -6673,12 +6722,7 @@ async fn test_site_replication_allows_self_signed_https_with_skip_tls_verify_rea
 async fn test_site_replication_allows_private_ca_https_with_ca_cert_pem_real_dual_node() -> TestResult {
     init_logging();
 
-    // The legacy join must validate the TLS settings in PeerSite itself.
-    // Pre-registering the peer would instead use the independent management CA.
-    let mut source_env = RustFSTestEnvironment::new().await?;
-    let mut legacy = LOOPBACK_REPLICATION_TARGET_ENV.to_vec();
-    legacy.push(("RUSTFS_ADMIN_LEGACY_ON_S3", "true"));
-    source_env.start_rustfs_server_with_env(vec![], &legacy).await?;
+    let source_env = start_legacy_replication_source().await?;
 
     let mut target_env = new_replication_https_target_env().await?;
     let tls_dir = std::path::PathBuf::from(&target_env.temp_dir).join("tls");
@@ -10722,11 +10766,11 @@ async fn start_read_proxy_lab(
     target_bucket: &str,
     version_delete_status: Option<&str>,
 ) -> Result<(FakeS3Target, RustFSTestEnvironment, Client, Client), Box<dyn Error + Send + Sync>> {
-    let target = FakeS3Target::start().await?;
+    let (target, ca_cert_pem) = FakeS3Target::start_https().await?;
     target.create_bucket(target_bucket);
     target.assign_own_version_ids(true);
 
-    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
+    let mut source_env = new_https_replication_env().await?;
     let mut process_env = replication_fast_env();
     process_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     process_env.extend_from_slice(&[
@@ -10748,22 +10792,22 @@ async fn start_read_proxy_lab(
             access_key: FAKE_ACCESS_KEY,
             secret_key: FAKE_SECRET_KEY,
             target_bucket,
-            secure: false,
+            secure: true,
             skip_tls_verify: false,
-            ca_cert_pem: None,
+            ca_cert_pem: Some(&ca_cert_pem),
         },
     )
     .await?;
     put_bucket_replication_with_delete_statuses(&source_env, source_bucket, &target_arn, "Enabled", version_delete_status)
         .await?;
 
-    let target_client = Client::from_conf(crate::common::build_test_s3_config(
-        target.endpoint(),
-        FAKE_ACCESS_KEY,
-        FAKE_SECRET_KEY,
-        None,
-        "read-proxy-e2e",
-    ));
+    let target_config = build_test_s3_config(target.endpoint(), FAKE_ACCESS_KEY, FAKE_SECRET_KEY, None, "read-proxy-e2e");
+    let target_client = Client::from_conf(
+        target_config
+            .to_builder()
+            .http_client(crate::common::trusted_https_client(ca_cert_pem.into_bytes())?)
+            .build(),
+    );
 
     Ok((target, source_env, source_client, target_client))
 }
@@ -11367,8 +11411,8 @@ async fn test_bucket_replication_sse_c_compressed_passthrough() -> TestResult {
     init_logging();
     const PART_SIZE: usize = 5 * 1024 * 1024;
 
-    let mut source_env = RustFSTestEnvironment::new_with_management().await?;
-    let mut target_env = RustFSTestEnvironment::new_with_management().await?;
+    let mut source_env = new_https_replication_env().await?;
+    let mut target_env = new_https_replication_env().await?;
     let mut source_process_env = replication_fast_env();
     source_process_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source_process_env.extend_from_slice(FAST_SCANNER_ENV);

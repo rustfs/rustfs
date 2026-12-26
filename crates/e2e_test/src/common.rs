@@ -254,7 +254,7 @@ pub(crate) fn capture_command_logs(
     Ok(())
 }
 
-fn trusted_https_client(
+pub(crate) fn trusted_https_client(
     ca_pem: Vec<u8>,
 ) -> Result<aws_sdk_s3::config::SharedHttpClient, Box<dyn std::error::Error + Send + Sync>> {
     use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore, rustls_provider::CryptoMode};
@@ -754,6 +754,7 @@ pub fn init_logging() {
 struct LoopbackTls {
     directory: tempfile::TempDir,
     certificate: reqwest::Certificate,
+    certificate_pem: String,
     client: aws_sdk_s3::config::SharedHttpClient,
 }
 
@@ -788,11 +789,16 @@ impl RustFSTestEnvironment {
     }
 
     pub(crate) async fn with_management(mut self) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        self.management_address = Some(self.allocate_management_address().await?);
+        Ok(self)
+    }
+
+    /// Also allocate a private listener for tests that explicitly keep legacy S3 admin routing.
+    pub(crate) async fn allocate_management_address(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let data_port = self.address.parse::<SocketAddr>()?.port();
         let reserved = [data_port.saturating_sub(1), data_port, data_port.saturating_add(1)];
         let management_port = Self::find_available_port_excluding(&reserved).await?;
-        self.management_address = Some(format!("127.0.0.1:{management_port}"));
-        Ok(self)
+        Ok(format!("127.0.0.1:{management_port}"))
     }
 
     /// Return the configured management endpoint for a split-listener test.
@@ -821,7 +827,8 @@ impl RustFSTestEnvironment {
         env.tls = Some(LoopbackTls {
             directory,
             certificate: reqwest::Certificate::from_pem(pem.as_bytes())?,
-            client: trusted_https_client(pem.into_bytes())?,
+            client: trusted_https_client(pem.as_bytes().to_vec())?,
+            certificate_pem: pem,
         });
         Ok(env)
     }
@@ -1115,6 +1122,10 @@ impl RustFSTestEnvironment {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn tls_certificate_pem(&self) -> Option<&str> {
+        self.tls.as_ref().map(|tls| tls.certificate_pem.as_str())
     }
 
     pub(crate) fn http_client_builder(&self) -> reqwest::ClientBuilder {
