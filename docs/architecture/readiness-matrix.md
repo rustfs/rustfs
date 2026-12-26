@@ -62,7 +62,11 @@ To roll back selected reads, set `RUSTFS_ADMIN_V5_DISABLED_METHODS=GetBucketQuot
 
 ## Probe Semantics
 
-On the management listener, `GET /health` reports only listener status and `GET /health/ready` reports only the readiness boolean. A missing application context or unavailable authentication returns 503 on the readiness path. Both probes support bodyless `HEAD` and use `Cache-Control: no-store`. The existing `/health`, `/health/live` and `/health/ready` aliases under the configured Console prefix keep their original data health responses. `RUSTFS_HEALTH_ENDPOINT_ENABLE=false` disables the management probes and their prefixed aliases. The data listener retains the following probe semantics.
+On the management listener, `GET /health` reports only listener status and `GET /health/ready` reports only the readiness boolean. A missing application context or unavailable authentication returns 503 on the readiness path. Both probes support bodyless `HEAD` and use `Cache-Control: no-store`. The existing `/health`, `/health/live` and `/health/ready` aliases under the configured Console prefix keep their original data health responses.
+
+When `RUSTFS_HEALTH_ENDPOINT_ENABLE=false`, replace anonymous probes on both listeners, including the Console and `/minio/health/` aliases. Keep the setting disabled and let the process supervisor check liveness. Monitor each listener separately with a dedicated, least-privileged identity. On the data listener, sign a `GET` for a known private object and compare its contents. On the management listener, sign `GET /rustfs/admin/v5/apiCapabilities` and verify the JSON resource name `apiCapabilities`. Require HTTP 200, verify TLS when configured, bypass caches, and reject redirects and HTML. A successful read establishes neither write quorum nor the availability of the other listener.
+
+The data listener retains the following probe semantics.
 
 - Liveness reports process availability and must not depend on storage, IAM,
   lock quorum, or peer health.
