@@ -30,6 +30,7 @@ mod metrics;
 mod tests;
 
 pub(in crate::admin::handlers) use diff::CreateReplicationDiffV5Handler;
+pub(in crate::admin::handlers) use legacy::repair as legacy_repair;
 
 pub(crate) struct GetReplicationMetricsV5Handler;
 pub(crate) struct ListReplicationFailuresV5Handler;

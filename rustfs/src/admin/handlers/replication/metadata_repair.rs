@@ -137,6 +137,22 @@ fn request_deployment_id(req: &AdminRequest) -> Option<String> {
     app_context_from_envelope(req.envelope()).and_then(|context| context.deployment_id().get())
 }
 
+pub(super) fn site_resolver(
+    store: Arc<ECStore>,
+) -> impl Fn(rustfs_madmin::PeerInfo) -> BoxFuture<'static, S3Result<Option<SiteReplicaRepairEndpoint>>> + Send + Sync {
+    move |peer| -> BoxFuture<'static, S3Result<Option<SiteReplicaRepairEndpoint>>> {
+        let store = Arc::clone(&store);
+        Box::pin(async move {
+            Ok(registered_peer_admin_connection(store, &peer)
+                .await?
+                .map(|connection| SiteReplicaRepairEndpoint {
+                    origin: connection.endpoint().to_owned(),
+                    ca_cert_pem: connection.ca_cert_pem,
+                }))
+        })
+    }
+}
+
 struct LegacyReplicaQuery {
     bucket: String,
     key: String,
@@ -171,17 +187,7 @@ impl LegacyReplicaQuery {
     ) -> S3Result<AdminResponse> {
         let store = object_store_from_envelope(req.envelope())
             .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is unavailable"))?;
-        let resolve_site_admin = |peer| -> BoxFuture<'static, S3Result<Option<SiteReplicaRepairEndpoint>>> {
-            let store = Arc::clone(&store);
-            Box::pin(async move {
-                Ok(registered_peer_admin_connection(store, &peer)
-                    .await?
-                    .map(|connection| SiteReplicaRepairEndpoint {
-                        origin: connection.endpoint().to_owned(),
-                        ca_cert_pem: connection.ca_cert_pem,
-                    }))
-            })
-        };
+        let resolve_site_admin = site_resolver(store.clone());
         let report = inspect_legacy_replica_metadata_with_site_admin(
             Arc::clone(&store),
             &self.bucket,

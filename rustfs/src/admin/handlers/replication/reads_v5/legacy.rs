@@ -1,6 +1,8 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
+pub(in crate::admin::handlers) mod repair;
+
 use super::super::{REPLICATION_DIFF_MAX_SCAN, REPLICATION_DIFF_PAGE_SIZE};
 use super::*;
 use crate::admin::storage_api::bucket::AdminReplicationConfigExt as _;
@@ -28,6 +30,13 @@ fn parse(raw: Option<&str>) -> S3Result<Query> {
 
 type Candidates = BTreeSet<[u8; 32]>;
 
+struct Candidate {
+    key: String,
+    version: Uuid,
+    arn: String,
+    approval: [u8; 32],
+}
+
 fn digest(value: &impl Serialize) -> S3Result<[u8; 32]> {
     let encoded = serde_json::to_vec(value).map_err(|_| unavailable())?;
     Ok(Sha256::digest(encoded).into())
@@ -44,6 +53,7 @@ async fn inspect(
     key: &str,
     version: Uuid,
     candidates: &mut Candidates,
+    mut selected: Option<&mut Vec<Candidate>>,
 ) -> S3Result<()> {
     let config = row.replication_config.as_ref().ok_or_else(unavailable)?;
     let options = StorageObjectOptions {
@@ -82,13 +92,31 @@ async fn inspect(
                 .map_err(|_| unavailable())?;
         if report.tag_repair_candidate().ok_or_else(unavailable)? {
             let tag_revision = source.tag_revision(row.bucket_incarnation_id).ok_or_else(unavailable)?;
-            candidates.insert(digest(&(key, version, arn, tag_revision, &report))?);
+            let approval = digest(&(key, version, &arn, tag_revision, &report))?;
+            if candidates.insert(approval)
+                && let Some(selected) = selected.as_deref_mut()
+            {
+                if selected.len() >= REPLICATION_DIFF_MAX_SCAN {
+                    return Err(s3_error!(InvalidArgument, "Too many repair candidates. Specify a narrower prefix."));
+                }
+                selected.push(Candidate {
+                    key: key.to_owned(),
+                    version,
+                    arn,
+                    approval,
+                });
+            }
         }
     }
     Ok(())
 }
 
-async fn preview(reader: &Reader<'_>, query: &Query, row: &BucketMetadata) -> S3Result<Candidates> {
+async fn preview(
+    reader: &Reader<'_>,
+    query: &Query,
+    row: &BucketMetadata,
+    mut selected: Option<&mut Vec<Candidate>>,
+) -> S3Result<Candidates> {
     let mut candidates = Candidates::new();
     let mut marker = None;
     let mut version_marker = None;
@@ -122,7 +150,7 @@ async fn preview(reader: &Reader<'_>, query: &Query, row: &BucketMetadata) -> S3
             if entry.delete_marker || entry.is_dir || !reader.visible(&query.bucket, &entry.name).await? {
                 continue;
             }
-            inspect(reader, row, &entry.name, version, &mut candidates).await?;
+            inspect(reader, row, &entry.name, version, &mut candidates, selected.as_deref_mut()).await?;
         }
         if !listing.is_truncated {
             break;
@@ -150,7 +178,7 @@ impl Operation for GetLegacyReplicaMetadataV5Handler {
             return Err(s3_error!(AccessDenied));
         }
         let stamp = Stamp::new(row);
-        let candidates = preview(&reader, &query, row).await?;
+        let candidates = preview(&reader, &query, row, None).await?;
         reader.recheck(&query.bucket, &stamp).await?;
         let etag = revision(reader.store.id, &query, &stamp, &candidates)?;
         // A preview is read-only. Bind its selection and digest to the caller

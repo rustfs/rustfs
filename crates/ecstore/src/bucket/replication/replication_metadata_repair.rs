@@ -16,9 +16,9 @@ use super::replication_audit_repair::{AuditedReplicaRepairKind, LegacyReplicaRep
 use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _};
 use super::replication_error_boundary::{Error, Result};
 use super::replication_filemeta_boundary::{ReplicationStatusType, ReplicationType};
-use super::replication_metadata_boundary::ReplicationMetadataStore;
+use super::replication_metadata_boundary::{BucketMetadata, ReplicationMetadataStore};
 use super::replication_resyncer::{head_object_not_found, replica_identity};
-use super::replication_storage_boundary::{ObjectOperations as _, ObjectOptions, ReplicationObjectStore};
+use super::replication_storage_boundary::{ObjectInfo, ObjectOperations as _, ObjectOptions, ReplicationObjectStore};
 use super::replication_tagging_boundary::ReplicationTagFilter;
 use super::replication_target_boundary::{ReplicaEvidence, ReplicaTagRepairError, ReplicationTargetStore, TargetClient};
 use crate::bucket::target::BucketTarget;
@@ -218,6 +218,71 @@ pub async fn inspect_legacy_replica_metadata_with_site_admin(
     resolve_site_admin: Option<&SiteReplicaRepairEndpointResolver<'_>>,
     evidence: Option<&LegacyReplicaRepairEvidence>,
 ) -> Result<ReplicaMetadataReport> {
+    inspect_replica(
+        store,
+        bucket,
+        key,
+        source_version_id,
+        arn,
+        Inspection {
+            resolve_site_admin,
+            evidence,
+            approved: None,
+        },
+    )
+    .await
+}
+
+type CandidateCheck<'a> = dyn Fn(&ObjectInfo, &BucketMetadata, &ReplicaMetadataReport) -> bool + Sync + 'a;
+
+struct Inspection<'a> {
+    resolve_site_admin: Option<&'a SiteReplicaRepairEndpointResolver<'a>>,
+    evidence: Option<&'a LegacyReplicaRepairEvidence>,
+    approved: Option<&'a CandidateCheck<'a>>,
+}
+
+/// Submit only the exact tag fill accepted in an earlier read-only inspection.
+/// The predicate sees the source version, selected target configuration and
+/// remote facts used to build this particular request. It is never called for
+/// an audited repair or an unverified candidate.
+///
+/// # Errors
+/// Fails on changed preconditions, an unconfirmed remote write or inspection failure.
+pub async fn repair_previewed_replica_tags(
+    store: Arc<ReplicationObjectStore>,
+    bucket: &str,
+    key: &str,
+    source_version_id: Uuid,
+    arn: &str,
+    resolver: &SiteReplicaRepairEndpointResolver<'_>,
+    approved: impl Fn(&ObjectInfo, &BucketMetadata, &ReplicaMetadataReport) -> bool + Send + Sync,
+) -> Result<bool> {
+    let mode = Inspection {
+        resolve_site_admin: Some(resolver),
+        evidence: None,
+        approved: Some(&approved),
+    };
+    let report = inspect_replica(store, bucket, key, source_version_id, arn, mode).await?;
+    match report.tags {
+        ReplicaTagStatus::Repaired => Ok(true),
+        ReplicaTagStatus::TargetRepairUnconfirmed => Err(Error::other("replica tag repair was not confirmed")),
+        _ => Ok(false),
+    }
+}
+
+async fn inspect_replica(
+    store: Arc<ReplicationObjectStore>,
+    bucket: &str,
+    key: &str,
+    source_version_id: Uuid,
+    arn: &str,
+    mode: Inspection<'_>,
+) -> Result<ReplicaMetadataReport> {
+    let Inspection {
+        resolve_site_admin,
+        evidence,
+        approved,
+    } = mode;
     if source_version_id.is_nil() {
         return Err(Error::InvalidArgument(
             bucket.to_owned(),
@@ -390,6 +455,9 @@ pub async fn inspect_legacy_replica_metadata_with_site_admin(
         && report.tags == ReplicaTagStatus::RepairCandidate
         && let (Some(tagging_timestamp), Some(etag)) = (source_tagging_timestamp, head.e_tag())
     {
+        if approved.is_some_and(|check| !check(&source, &metadata, &report)) {
+            return Err(Error::PreconditionFailed);
+        }
         let mut tags: Vec<_> = source_tags
             .iter()
             .map(|(key, value)| PersistedTag {

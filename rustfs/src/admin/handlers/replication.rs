@@ -16,6 +16,7 @@ mod metadata_repair;
 mod reads_v5;
 
 pub(super) use metadata_repair::{RepairReplicaMetadataV5Handler, RepairReplicaTagsV5Handler};
+pub(super) use reads_v5::legacy_repair::{self, RepairLegacyReplicaMetadataV5Handler};
 pub(super) use reads_v5::{
     CreateReplicationDiffV5Handler, GetLegacyReplicaMetadataV5Handler, GetReplicationMetricsV5Handler,
     ListReplicationFailuresV5Handler,
