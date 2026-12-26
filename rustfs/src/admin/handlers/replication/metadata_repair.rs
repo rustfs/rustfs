@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod v5;
+pub(in crate::admin::handlers) use v5::{RepairReplicaMetadataV5Handler, RepairReplicaTagsV5Handler};
+
 use crate::admin::auth::{
     AdminResourceScope, authenticate_envelope_credentials_with_context, authorize_admin_envelope_with_context_and_scope,
 };
@@ -34,6 +37,7 @@ use crate::storage::access_owned::object_meta::{
 use crate::storage::authorization::apply_bucket_generation_guard;
 use crate::storage::storage_api::contract::object::ObjectOperations as _;
 use crate::storage::storage_api::ecstore_object::ReplicaTagRepairCondition;
+use crate::storage::storage_api::{ECStore, StorageObjectOptions};
 use futures::future::BoxFuture;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use matchit::Params;
@@ -41,6 +45,7 @@ use rustfs_ecstore::api::bucket::replication::{
     REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_GUARDED_DIGEST_HEADER, SiteReplicaRepairEndpoint,
     SiteReplicaRepairEndpointResolver,
 };
+use rustfs_gateway_types::cors_tagging::PersistedTag;
 use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
 use rustfs_s3_types::{Body, S3Result, s3_error};
 use std::sync::Arc;
@@ -336,53 +341,22 @@ impl Operation for ApplyReplicaTags {
             .credentials()
             .ok_or_else(|| s3_error!(AccessDenied, "signature is required"))?;
         let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
-        let server = req
-            .envelope()
-            .server_context()
-            .cloned()
-            .ok_or_else(|| s3_error!(ServiceUnavailable, "server context is unavailable"))?;
         let body = read_repair_body(&mut req).await?;
         check_destination_evidence(&req, &body, expected)?;
         let repair = decode_replica_tag_repair(&body)?;
-        crate::storage::storage_api::access_consumer::check_object_args(bucket, &repair.key).map_err(ApiError::from)?;
-        let version_id = repair.version_id.to_string();
-        let requested_tags = RequestedObjectTags(
-            repair
-                .tags
-                .iter()
-                .filter_map(|tag| Some((tag.key.clone()?, tag.value.clone()?)))
-                .collect(),
-        );
         req.install_req_info(ReqInfo {
             cred: Some(cred),
             is_owner,
             region: current_region(),
             ..Default::default()
         });
-        authorize_replica_tag_repair(req.envelope_mut(), &server, bucket, &repair.key, &version_id, requested_tags).await?;
-
-        if let Some(expected) = expected {
-            verify_repair_deployment(expected, request_deployment_id(&req), "destination")?;
-        }
-        let store = object_store_from_envelope(req.envelope())
-            .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is unavailable"))?;
-        reject_veeam_sosapi_mutation(|| Some(store.clone()), bucket, &repair.key).await?;
-        validate_table_catalog_object_mutation(bucket, &repair.key).await?;
-        let mut opts = crate::storage::options::get_opts(bucket, &repair.key, Some(version_id), None, &HeaderMap::new())
-            .await
-            .map_err(ApiError::from)?;
-        apply_bucket_generation_guard(req.envelope(), bucket, &mut opts)?;
-        opts.replication_request = true;
-        opts.replication_tagging_timestamp = Some(repair.tagging_timestamp);
-        opts.replica_tag_repair = Some(ReplicaTagRepairCondition {
-            version_id: repair.version_id,
-            etag: repair.etag,
-        });
-        let info = store
-            .put_object_tags(bucket, &repair.key, &encode_stored_tags(repair.tags), &opts)
-            .await
-            .map_err(ApiError::from)?;
-        repair_response(bucket, &repair.key, repair.version_id, info.version_id)
+        let target = Destination::Tags {
+            key: &repair.key,
+            version: repair.version_id,
+            tags: &repair.tags,
+        };
+        let destination = prepare_destination(&mut req, bucket, target, expected).await?;
+        destination.apply_tags(bucket, repair).await
     }
 }
 
@@ -402,8 +376,53 @@ impl Operation for ApplyAuditedReplicaMetadata {
         let body = read_repair_body(&mut req).await?;
         check_destination_evidence(&req, &body, expected)?;
         let evidence = decode_repair_evidence(&body)?;
-        let key = &evidence.key;
-        crate::storage::storage_api::access_consumer::check_object_args(bucket, key).map_err(ApiError::from)?;
+        req.install_req_info(ReqInfo {
+            cred: Some(cred),
+            is_owner,
+            region: current_region(),
+            ..Default::default()
+        });
+
+        let destination = prepare_destination(&mut req, bucket, Destination::Metadata(&evidence), expected).await?;
+        destination.apply_metadata(bucket, evidence).await
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Destination<'a> {
+    Tags {
+        key: &'a str,
+        version: Uuid,
+        tags: &'a [PersistedTag],
+    },
+    Metadata(&'a LegacyReplicaRepairEvidence),
+}
+
+struct AuthorizedDestination {
+    store: Arc<ECStore>,
+    opts: StorageObjectOptions,
+}
+
+// Both protocols check the final destination and the exact selected version.
+// Only the audited operation requires admin:RepairReplicationMetadata.
+async fn prepare_destination(
+    req: &mut AdminRequest,
+    bucket: &str,
+    destination: Destination<'_>,
+    expected: Option<Uuid>,
+) -> S3Result<AuthorizedDestination> {
+    let (key, version, tags) = match destination {
+        Destination::Tags { key, version, tags } => (key, version, Some(tags)),
+        Destination::Metadata(evidence) => {
+            let tags = match &evidence.repair {
+                AuditedReplicaRepairKind::Tags { .. } => Some(evidence.source.tags.as_slice()),
+                AuditedReplicaRepairKind::Crc32 { .. } => None,
+            };
+            (evidence.key.as_str(), evidence.target.version_id, tags)
+        }
+    };
+    crate::storage::storage_api::access_consumer::check_object_args(bucket, key).map_err(ApiError::from)?;
+    if let Destination::Metadata(evidence) = destination {
         authorize_admin_envelope_with_context_and_scope(
             req.envelope(),
             vec![Action::AdminAction(AdminAction::RepairReplicationMetadata)],
@@ -413,60 +432,70 @@ impl Operation for ApplyAuditedReplicaMetadata {
         if evidence.target.bucket != bucket {
             return Err(s3_error!(PreconditionFailed, "replica evidence does not match the target bucket"));
         }
-        let server = req
-            .envelope()
-            .server_context()
-            .cloned()
-            .ok_or_else(|| s3_error!(ServiceUnavailable, "server context is unavailable"))?;
-        req.install_req_info(ReqInfo {
-            cred: Some(cred),
-            is_owner,
-            region: current_region(),
-            ..Default::default()
-        });
-        let version = evidence.target.version_id;
-        let version_id = version.to_string();
-        match &evidence.repair {
-            AuditedReplicaRepairKind::Tags { .. } => {
-                let requested_tags = RequestedObjectTags(
-                    evidence
-                        .source
-                        .tags
-                        .iter()
-                        .filter_map(|tag| Some((tag.key.clone()?, tag.value.clone()?)))
-                        .collect(),
-                );
-                authorize_replica_tag_repair(req.envelope_mut(), &server, bucket, key, &version_id, requested_tags).await?;
-            }
-            AuditedReplicaRepairKind::Crc32 { .. } => {
-                authorize_replica_checksum_repair(req.envelope_mut(), &server, bucket, key, &version_id).await?;
-            }
-        }
+    }
+    let server = req
+        .envelope()
+        .server_context()
+        .cloned()
+        .ok_or_else(|| s3_error!(ServiceUnavailable, "server context is unavailable"))?;
+    let version_id = version.to_string();
+    if let Some(tags) = tags {
+        let requested_tags = RequestedObjectTags(
+            tags.iter()
+                .filter_map(|tag| Some((tag.key.clone()?, tag.value.clone()?)))
+                .collect(),
+        );
+        authorize_replica_tag_repair(req.envelope_mut(), &server, bucket, key, &version_id, requested_tags).await?;
+    } else {
+        authorize_replica_checksum_repair(req.envelope_mut(), &server, bucket, key, &version_id).await?;
+    }
+    if let Some(expected) = expected {
+        verify_repair_deployment(expected, request_deployment_id(req), "destination")?;
+    }
+    let store =
+        object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable, "object store is unavailable"))?;
+    reject_veeam_sosapi_mutation(|| Some(store.clone()), bucket, key).await?;
+    validate_table_catalog_object_mutation(bucket, key).await?;
+    let mut opts = crate::storage::options::get_opts(bucket, key, Some(version_id), None, &HeaderMap::new())
+        .await
+        .map_err(ApiError::from)?;
+    apply_bucket_generation_guard(req.envelope(), bucket, &mut opts)?;
+    if let Destination::Metadata(evidence) = destination
+        && opts.expected_bucket_incarnation_id != Some(evidence.target.bucket_incarnation_id)
+    {
+        return Err(s3_error!(
+            PreconditionFailed,
+            "replica evidence does not match the target bucket incarnation"
+        ));
+    }
+    Ok(AuthorizedDestination { store, opts })
+}
 
-        if let Some(expected) = expected {
-            verify_repair_deployment(expected, request_deployment_id(&req), "destination")?;
-        }
-        let store = object_store_from_envelope(req.envelope())
-            .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is unavailable"))?;
-        reject_veeam_sosapi_mutation(|| Some(store.clone()), bucket, key).await?;
-        validate_table_catalog_object_mutation(bucket, key).await?;
-        let mut opts = crate::storage::options::get_opts(bucket, key, Some(version_id), None, &HeaderMap::new())
+impl AuthorizedDestination {
+    async fn apply_tags(mut self, bucket: &str, repair: ReplicaTagRepairRequest) -> S3Result<AdminResponse> {
+        self.opts.replication_request = true;
+        self.opts.replication_tagging_timestamp = Some(repair.tagging_timestamp);
+        self.opts.replica_tag_repair = Some(ReplicaTagRepairCondition {
+            version_id: repair.version_id,
+            etag: repair.etag,
+        });
+        let info = self
+            .store
+            .put_object_tags(bucket, &repair.key, &encode_stored_tags(repair.tags), &self.opts)
             .await
             .map_err(ApiError::from)?;
-        apply_bucket_generation_guard(req.envelope(), bucket, &mut opts)?;
-        if opts.expected_bucket_incarnation_id != Some(evidence.target.bucket_incarnation_id) {
-            return Err(s3_error!(
-                PreconditionFailed,
-                "replica evidence does not match the target bucket incarnation"
-            ));
-        }
+        repair_response(bucket, &repair.key, repair.version_id, info.version_id)
+    }
+
+    async fn apply_metadata(mut self, bucket: &str, evidence: LegacyReplicaRepairEvidence) -> S3Result<AdminResponse> {
         let evidence = Arc::new(evidence);
-        opts.audited_replica_repair = Some(Arc::clone(&evidence));
-        let info = store
-            .put_object_metadata(bucket, &evidence.key, &opts)
+        self.opts.audited_replica_repair = Some(Arc::clone(&evidence));
+        let info = self
+            .store
+            .put_object_metadata(bucket, &evidence.key, &self.opts)
             .await
             .map_err(ApiError::from)?;
-        repair_response(bucket, &evidence.key, version, info.version_id)
+        repair_response(bucket, &evidence.key, evidence.target.version_id, info.version_id)
     }
 }
 
