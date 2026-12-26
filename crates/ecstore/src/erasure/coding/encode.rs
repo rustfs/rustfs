@@ -691,11 +691,11 @@ async fn await_write_quorum<F>(
     slot_count: usize,
     post_quorum: PostQuorumPolicy,
     mut futures: FuturesUnordered<F>,
-) -> SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>
+) -> SmallVec<bool, MAX_ERASURE_SET_DRIVE_COUNT>
 where
     F: std::future::Future<Output = (usize, bool)>,
 {
-    let mut saw = smallvec::smallvec![false; slot_count];
+    let mut saw = SmallVec::from_iter(std::iter::repeat_n(false, slot_count));
     let mut successes = 0usize;
     let mut grace = std::pin::pin!(None::<tokio::time::Sleep>);
     loop {

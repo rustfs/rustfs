@@ -123,7 +123,7 @@ pub mod protocol {
 ///
 /// SSH transport overrides. SSH_MAXIMUM_PACKET_SIZE,
 /// SSH_CHANNEL_BUFFER_SIZE, and SSH_EVENT_BUFFER_SIZE override russh
-/// defaults so the inbound mpsc absorbs client pipelining during
+/// defaults so the inbound queues absorb client pipelining during
 /// multi-MB transfers.
 pub mod limits {
     /// Maximum payload size accepted from a single READ request, in bytes.
@@ -225,23 +225,16 @@ pub mod limits {
     /// inactivity close fires first on a healthy idle session.
     pub const WEDGE_FALLBACK_KILL_SILENCE_SECS: u64 = 1800;
 
-    // The three constants below override russh defaults for the SSH
-    // transport the SFTP subsystem runs on. russh defaults
-    // (channel_buffer_size 100, event_buffer_size 10) are tight enough
-    // that the inbound mpsc fills under client pipelining, the
-    // session-loop reading arm blocks on chan.send(...).await, and
-    // inbound CHANNEL_WINDOW_ADJUST stops being drained. PuTTY-derived
-    // stacks (FileZilla, Cyberduck) reach the limit during multi-MB
-    // downloads.
+    // Keep room for pipelined requests and window adjustments during multi-MB
+    // transfers. A full channel queue can stall the entire SSH session.
 
     /// Maximum SSH packet size advertised by the server, in bytes.
     /// Matches russh's default. Set explicitly so behaviour does not
     /// depend on russh's chosen default.
     pub const SSH_MAXIMUM_PACKET_SIZE: u32 = 32 * 1024;
 
-    /// Capacity of the bounded mpsc that russh's session loop uses
-    /// for inbound CHANNEL_DATA. russh default is 100. Raised to
-    /// defer fill past typical client pipelining depths.
+    /// Per-channel queue slots. Consecutive data packets share one slot in
+    /// russh 0.67, and the receive window bounds the total data bytes.
     pub const SSH_CHANNEL_BUFFER_SIZE: usize = 1024;
 
     /// Capacity of the bounded mpsc that russh's session loop uses

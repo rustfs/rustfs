@@ -107,6 +107,14 @@ fn validate_iam_record_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_iam_policy_name(name: &str) -> Result<()> {
+    validate_iam_record_name(name)?;
+    if name.contains(',') || name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
+
 fn validate_regular_user_identity(name: &str, identity: &mut UserIdentity) -> Result<()> {
     // As in load_user_identity_with, legacy records may use the object name as their access key.
     if identity.credentials.access_key.is_empty() {
@@ -136,8 +144,9 @@ fn get_group_info_path(group: &str) -> String {
     path_join_buf(&[&IAM_CONFIG_GROUPS_PREFIX, group, IAM_GROUP_MEMBERS_FILE])
 }
 
-fn get_policy_doc_path(name: &str) -> String {
-    path_join_buf(&[&IAM_CONFIG_POLICIES_PREFIX, name, IAM_POLICY_FILE])
+fn get_policy_doc_path(name: &str) -> Result<String> {
+    validate_iam_policy_name(name)?;
+    Ok(path_join_buf(&[&IAM_CONFIG_POLICIES_PREFIX, name, IAM_POLICY_FILE]))
 }
 
 fn get_mapped_policy_path(name: &str, user_type: UserType, is_group: bool) -> String {
@@ -993,16 +1002,14 @@ impl ObjectStore {
 
     /// Parameterized core of [`Store::load_policy`].
     async fn load_policy_with(&self, name: &str, mode: LoadMode) -> Result<PolicyDoc> {
-        let (data, obj) = self
-            .load_iamconfig_bytes_with_metadata(get_policy_doc_path(name), mode)
-            .await
-            .map_err(|err| {
-                if is_err_config_not_found(&err) {
-                    Error::NoSuchPolicy
-                } else {
-                    err
-                }
-            })?;
+        let path = get_policy_doc_path(name)?;
+        let (data, obj) = self.load_iamconfig_bytes_with_metadata(path, mode).await.map_err(|err| {
+            if is_err_config_not_found(&err) {
+                Error::NoSuchPolicy
+            } else {
+                err
+            }
+        })?;
 
         let mut info = PolicyDoc::try_from(data)?;
 
@@ -1482,10 +1489,12 @@ impl Store for ObjectStore {
     }
 
     async fn save_policy_doc(&self, name: &str, policy_doc: PolicyDoc) -> Result<()> {
-        self.save_iam_config(policy_doc, get_policy_doc_path(name)).await
+        let path = get_policy_doc_path(name)?;
+        self.save_iam_config(policy_doc, path).await
     }
     async fn delete_policy_doc(&self, name: &str) -> Result<()> {
-        self.delete_iam_config(get_policy_doc_path(name)).await.map_err(|err| {
+        let path = get_policy_doc_path(name)?;
+        self.delete_iam_config(path).await.map_err(|err| {
             if is_err_config_not_found(&err) {
                 Error::NoSuchPolicy
             } else {
@@ -2026,6 +2035,71 @@ mod tests {
             .expect("read valid identity");
         assert_eq!(loaded.credentials.access_key, *name);
         assert!(store.load_secret_key(name, UserType::Reg).await.is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ghsa_v9wq_policy_store_rejects_traversal_and_invalid_names() {
+        use crate::store::Store;
+        use rustfs_policy::policy::{Policy, PolicyDoc};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let sample_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::*"]}]}"#,
+        )
+        .expect("parse sample policy");
+        let sample_doc = PolicyDoc::new(sample_policy);
+
+        store
+            .save_policy_doc("custom-target", sample_doc.clone())
+            .await
+            .expect("seed valid policy doc");
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../policies/readwrite",
+            "./readwrite",
+            "readwrite/",
+            "/readwrite",
+            "policies/readwrite",
+            "..\\policies\\readwrite",
+            ".\\readwrite",
+            "readwrite\\",
+            "../policies/custom-target",
+            "./custom-target",
+            "custom-target/",
+            "..\\policies\\custom-target",
+            "policy\0name",
+            "policy,name",
+            "policy name",
+            "policy\tname",
+            "policy\nname",
+            "policy\x7fname",
+        ] {
+            assert!(matches!(super::get_policy_doc_path(invalid), Err(Error::InvalidArgument)), "{invalid:?}");
+            assert!(
+                matches!(store.save_policy_doc(invalid, sample_doc.clone()).await, Err(Error::InvalidArgument)),
+                "{invalid:?}"
+            );
+            assert!(
+                matches!(store.delete_policy_doc(invalid).await, Err(Error::InvalidArgument)),
+                "{invalid:?}"
+            );
+            for mode in [LoadMode::Locked, LoadMode::BootstrapNoLock] {
+                assert!(
+                    matches!(store.load_policy_with(invalid, mode).await, Err(Error::InvalidArgument)),
+                    "{invalid:?} ({mode:?})"
+                );
+            }
+        }
+
+        let loaded = store.load_policy("custom-target").await.expect("seeded policy must survive");
+        assert_eq!(
+            serde_json::to_value(&loaded.policy).expect("loaded"),
+            serde_json::to_value(&sample_doc.policy).expect("expected")
+        );
     }
 
     #[tokio::test]

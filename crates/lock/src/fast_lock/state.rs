@@ -453,7 +453,7 @@ pub struct ObjectLockState {
     /// Current owner of exclusive lock (if any)
     pub current_owner: parking_lot::RwLock<Option<ExclusiveOwnerInfo>>,
     /// Shared owners - optimized for small number of readers
-    pub shared_owners: parking_lot::RwLock<smallvec::SmallVec<[SharedOwnerEntry; 4]>>,
+    pub shared_owners: parking_lot::RwLock<smallvec::SmallVec<SharedOwnerEntry, 4>>,
     /// Lock priority for conflict resolution
     pub priority: parking_lot::RwLock<LockPriority>,
     /// Clock and RNG runtime (zero-sized in production builds).
