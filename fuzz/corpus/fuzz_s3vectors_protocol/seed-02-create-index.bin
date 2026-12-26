@@ -1,0 +1,1 @@
+{"vectorBucketName":"embeddings-prod","indexName":"docs-768","dataType":"float32","dimension":4,"distanceMetric":"cosine"}

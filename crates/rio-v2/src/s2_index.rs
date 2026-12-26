@@ -127,7 +127,7 @@ impl S2Index {
                 let mut offset = info.uncompressed_offset;
                 if idx > 0 {
                     let prev = &self.info[idx - 1];
-                    offset -= prev.uncompressed_offset + self.est_block_uncompressed;
+                    offset = (offset - prev.uncompressed_offset) - self.est_block_uncompressed;
                 }
                 write_varint(&mut out, offset);
             }
@@ -138,7 +138,9 @@ impl S2Index {
             let mut offset = info.compressed_offset;
             if idx > 0 {
                 let prev = &self.info[idx - 1];
-                offset -= prev.compressed_offset + compressed_predict;
+                // A prediction can overshoot i64::MAX even when both offsets fit.
+                // Encode the prediction error relative to the actual distance.
+                offset = (offset - prev.compressed_offset) - compressed_predict;
                 compressed_predict += offset / 2;
             }
             write_varint(&mut out, offset);
@@ -165,7 +167,7 @@ impl S2Index {
                 }
                 continue;
             }
-            if info.uncompressed_offset != self.info[idx - 1].uncompressed_offset + self.est_block_uncompressed {
+            if info.uncompressed_offset - self.info[idx - 1].uncompressed_offset != self.est_block_uncompressed {
                 return true;
             }
         }
@@ -222,9 +224,9 @@ impl S2Index {
 
             if idx > 0 {
                 let prev = info[idx - 1].uncompressed_offset;
-                uncompressed_offset = prev
-                    .checked_add(est_block_uncompressed)
-                    .and_then(|base| base.checked_add(uncompressed_offset))
+                uncompressed_offset = est_block_uncompressed
+                    .checked_add(uncompressed_offset)
+                    .and_then(|distance| prev.checked_add(distance))
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "uncompressed index offset overflow"))?;
                 if uncompressed_offset <= prev {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid uncompressed offset"));
@@ -246,9 +248,9 @@ impl S2Index {
                     .checked_add(compressed_offset / 2)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "compressed index prediction overflow"))?;
                 let prev = info[idx - 1].compressed_offset;
-                compressed_offset = prev
-                    .checked_add(compressed_predict)
-                    .and_then(|base| base.checked_add(compressed_offset))
+                compressed_offset = compressed_predict
+                    .checked_add(compressed_offset)
+                    .and_then(|distance| prev.checked_add(distance))
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "compressed index offset overflow"))?;
                 if compressed_offset <= prev {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid compressed offset"));
@@ -365,6 +367,41 @@ mod tests {
         assert_eq!(decoded.total_uncompressed, source.total_uncompressed);
         assert_eq!(decoded.total_compressed, source.total_compressed);
         assert_eq!(decoded.find(2_097_152).unwrap(), (1_048_576, 2_097_152));
+    }
+
+    #[test]
+    fn prediction_overshoot_preserves_offsets_but_actual_overflow_is_rejected() {
+        let mut source = Index::new();
+        source.add(0, 0).unwrap();
+        source.add(i64::MAX - 1, 1 << 20).unwrap();
+        source.add(i64::MAX, 2 << 20).unwrap();
+        let encoded = minio_index_storage_bytes(&source);
+        let decoded = decode_minio_index_bytes(&encoded).expect("representable offsets");
+        assert_eq!(decoded.to_json().unwrap(), source.to_json().unwrap());
+
+        // Two explicit entries, zero prediction and a compressed step past i64::MAX.
+        let mut overflow = Vec::new();
+        for value in [1, -1, 0, 2] {
+            write_varint(&mut overflow, value);
+        }
+        overflow.push(1);
+        for value in [0, 1, i64::MAX, 1] {
+            write_varint(&mut overflow, value);
+        }
+        assert!(decode_minio_index_bytes(&Bytes::from(overflow)).is_none());
+    }
+
+    #[test]
+    fn last_uncompressed_block_can_be_shorter_than_an_overshooting_estimate() {
+        let mut source = Index::new();
+        let estimate = i64::MAX - (1 << 20);
+        source.add(0, 0).unwrap();
+        source.add(1, estimate).unwrap();
+        source.add(2, i64::MAX).unwrap();
+        let mut index = legacy_index_to_s2_index(&source).unwrap();
+        index.est_block_uncompressed = estimate;
+        let decoded = decode_minio_index_bytes(&index.into_full_bytes()).expect("short final block");
+        assert_eq!(decoded.to_json().unwrap(), source.to_json().unwrap());
     }
 
     #[test]

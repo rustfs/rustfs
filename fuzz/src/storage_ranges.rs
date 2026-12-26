@@ -55,9 +55,10 @@ pub fn fuzz_multipart_read_ranges(data: &[u8]) {
     let Some(part_specs) = body.get(..part_count * 2) else { return };
     let mut next_number = 0_usize;
     let parts: Vec<_> = part_specs
-        .chunks_exact(2)
-        .map(|chunk| {
-            let [gap, encoded_size] = [chunk[0], chunk[1]];
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[gap, encoded_size]| {
             next_number += 1 + usize::from(gap % 4);
             ObjectPartInfo {
                 number: next_number,
@@ -82,11 +83,8 @@ pub fn fuzz_multipart_read_ranges(data: &[u8]) {
     let mut part_start = 0;
     for part in &file.parts {
         let part_end = part_start + part.size;
-        let slice = PartSlice::from_numbered_parts(
-            part.number,
-            file.parts.iter().map(|entry| (entry.number, entry.actual_size)),
-        )
-        .expect("existing part must resolve");
+        let slice = PartSlice::from_numbered_parts(part.number, file.parts.iter().map(|entry| (entry.number, entry.actual_size)))
+            .expect("existing part must resolve");
         if part.size == 0 {
             assert_eq!(slice, PartSlice::Empty, "zero-byte part must resolve to PartSlice::Empty");
         } else {

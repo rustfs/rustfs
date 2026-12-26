@@ -1,0 +1,9 @@
+# libFuzzer dictionary for fuzz_trusted_proxies_forwarding
+"for="
+";proto=https"
+";host="
+"::ffff:"
+"[2001:db8::1]"
+"10.99.0.2"
+"127.0.0.1"
+"unknown"

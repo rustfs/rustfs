@@ -1,0 +1,1 @@
+/v1/AUTH_project1/my-container/sub/object.parquet

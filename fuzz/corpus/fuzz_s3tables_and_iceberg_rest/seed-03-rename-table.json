@@ -1,0 +1,1 @@
+{"source":{"namespace":["bronze"],"name":"raw_clicks"},"destination":{"namespace":["silver"],"name":"clicks"}}

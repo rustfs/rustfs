@@ -83,7 +83,8 @@ pub fn parse_delete_after(value: &str) -> SwiftResult<u64> {
         .map_err(|e| SwiftError::InternalServerError(format!("Time error: {}", e)))?
         .as_secs();
 
-    Ok(now + seconds)
+    now.checked_add(seconds)
+        .ok_or_else(|| SwiftError::BadRequest(format!("X-Delete-After value overflows timestamp: {}", value)))
 }
 
 /// Extract expiration timestamp from request headers
@@ -303,5 +304,10 @@ mod tests {
         let result = extract_expiration(&headers);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), None);
+    }
+
+    #[test]
+    fn test_parse_delete_after_overflow_rejected() {
+        assert!(parse_delete_after(&u64::MAX.to_string()).is_err());
     }
 }

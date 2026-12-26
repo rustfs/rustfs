@@ -16,68 +16,137 @@ path = "src/lib.rs"
 [features]
 default = ["core", "s3-select"]
 core = [
+    "dep:flatbuffers",
+    "dep:ipnetwork",
+    "dep:nkeys",
+    "dep:prost",
+    "dep:rand",
+    "dep:rsa",
+    "dep:russh-sftp",
+    "dep:rustfs-cgroup-resources",
+    "dep:rustfs-checksums",
+    "dep:rustfs-config",
+    "dep:rustfs-credentials",
+    "dep:rustfs-crypto",
     "rustfs-data-usage",
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
     "dep:rustfs-heal",
+    "dep:rustfs-iam",
+    "dep:rustfs-keystone",
     "dep:rustfs-kms",
+    "dep:rustfs-kvcache",
     "dep:rustfs-lifecycle",
+    "dep:rustfs-lock",
+    "dep:rustfs-log-analyzer",
+    "dep:rustfs-madmin",
     "dep:rustfs-notify",
+    "dep:rustfs-object-data-cache",
+    "dep:rustfs-on-demand-migration",
     "dep:rustfs-policy",
+    "dep:rustfs-protocols",
+    "dep:rustfs-protos",
     "rustfs-replication",
     "dep:rustfs-rio",
+    "dep:rustfs-rio-v2",
+    "dep:rustfs-s3-types",
+    "dep:rustfs-s3tables-protocol",
+    "dep:rustfs-s3vectors-protocol",
     "dep:rustfs-scanner",
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
+    "dep:rustfs-site-replication",
     "dep:rustfs-sse",
     "dep:rustfs-storage-api",
+    "dep:rustfs-tls-runtime",
+    "dep:rustfs-trusted-proxies",
     "dep:rustfs-utils",
+    "dep:rustfs-zip",
+    "dep:rustls-pki-types",
+    "dep:tempfile",
+    "dep:tower",
+    "dep:zstd",
 ]
 s3-select = ["dep:rustfs-s3select-api", "dep:rustfs-s3select-query"]
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
 bytes = "1.12.2"
+flatbuffers = { version = "26.12.11", optional = true }
 http = "1.6.0"
 http-body-util = "0.1"
 hyper = { version = "=1.13.1" }
 hyper-util = { version = "0.1.21", features = ["server-auto", "tokio"] }
+ipnetwork = { version = "0.21.1", optional = true }
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
+nkeys = { path = "../vendor/nkeys", features = ["xkeys"], optional = true }
+prost = { version = "0.14.6", optional = true }
 quick-xml = { version = "0.43.0", features = ["serialize", "serde-types", "encoding"] }
+rand = { version = "0.10.5", optional = true }
+rsa = { version = "0.10.0", features = ["pkcs1v15"], optional = true }
+russh-sftp = { version = "4.0.0", optional = true }
+rustfs-cgroup-resources = { path = "../crates/cgroup-resources", features = ["fuzzing"], optional = true }
+rustfs-checksums = { path = "../crates/checksums", optional = true }
 rustfs-common = { path = "../crates/common" }
 rustfs-concurrency = { path = "../crates/concurrency" }
+rustfs-config = { path = "../crates/config", features = ["server-config-model"], optional = true }
+rustfs-credentials = { path = "../crates/credentials", optional = true }
+rustfs-crypto = { path = "../crates/crypto", optional = true }
 rustfs-data-usage = { path = "../crates/data-usage", optional = true }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
 rustfs-heal = { path = "../crates/heal", features = ["test-util"], optional = true }
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }
+rustfs-iam = { path = "../crates/iam", optional = true }
 rustfs-io-metrics = { path = "../crates/io-metrics" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
+rustfs-keystone = { path = "../crates/keystone", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
+rustfs-kvcache = { path = "../crates/kvcache", optional = true }
 rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
+rustfs-lock = { path = "../crates/lock", optional = true }
+rustfs-log-analyzer = { path = "../crates/log-analyzer", optional = true }
+rustfs-madmin = { path = "../crates/madmin", optional = true }
 rustfs-notify = { path = "../crates/notify", optional = true }
+rustfs-object-data-cache = { path = "../crates/object-data-cache", optional = true }
+rustfs-on-demand-migration = { path = "../crates/on-demand-migration", default-features = false, optional = true }
 rustfs-policy = { path = "../crates/policy", optional = true }
+rustfs-protocols = { path = "../crates/protocols", features = ["ftps", "sftp", "webdav", "swift"], optional = true }
+rustfs-protos = { path = "../crates/protos", optional = true }
 rustfs-replication = { path = "../crates/replication", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
+rustfs-rio-v2 = { path = "../crates/rio-v2", optional = true }
 rustfs-scanner = { path = "../crates/scanner", features = ["fuzzing"], optional = true }
 rustfs-s3-ops = { path = "../crates/s3-ops" }
+rustfs-s3-types = { path = "../crates/s3-types", features = ["http-response"], optional = true }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
 rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false, optional = true }
+rustfs-s3tables-protocol = { path = "../crates/s3tables-protocol", optional = true }
+rustfs-s3vectors-protocol = { path = "../crates/s3vectors-protocol", optional = true }
 rustfs-security-governance = { path = "../crates/security-governance", optional = true }
 rustfs-signer = { path = "../crates/signer", optional = true }
-rustfs-sse = { path = "../crates/sse", default-features = false, optional = true }
+rustfs-site-replication = { path = "../crates/site-replication", optional = true }
+rustfs-sse = { path = "../crates/sse", default-features = false, features = ["m-compatible"], optional = true }
 rustfs-storage-api = { path = "../crates/storage-api", optional = true }
-rustfs-utils = { path = "../crates/utils", features = ["compress", "path", "http"], optional = true }
+rustfs-tls-runtime = { path = "../crates/tls-runtime", optional = true }
+rustfs-trusted-proxies = { path = "../crates/trusted-proxies", optional = true }
+rustfs-utils = { path = "../crates/utils", features = ["compress", "path", "http", "string", "obj"], optional = true }
+rustfs-zip = { path = "../crates/zip", optional = true }
+rustls-pki-types = { version = "1.16.0", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
+tempfile = { version = "3.27.0", optional = true }
 time = { version = "0.3.55", features = ["macros"] }
 tokio = { version = "1.54.1", features = ["rt", "io-util", "macros", "time"] }
+tower = { version = "0.5.3", features = ["util"], optional = true }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+zstd = { path = "../crates/zstd-compat", optional = true }
 
 [patch.crates-io]
 hyper = { path = "../vendor/hyper" }
 nkeys = { path = "../vendor/nkeys" }
+openidconnect = { path = "../vendor/openidconnect" }
 zstd = { path = "../crates/zstd-compat" }
 
 [profile.dev]
@@ -93,10 +162,31 @@ debug = false
 [profile.release]
 opt-level = 3
 debug = "line-tables-only"
+overflow-checks = true
 
 [profile.release.package."*"]
 opt-level = 1
 debug = false
+
+[profile.release.package.rustfs-cgroup-resources]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-checksums]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-config]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-credentials]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-crypto]
+opt-level = 3
+debug = "line-tables-only"
 
 [profile.release.package.rustfs-ecstore]
 opt-level = 3
@@ -106,7 +196,19 @@ debug = "line-tables-only"
 opt-level = 3
 debug = "line-tables-only"
 
+[profile.release.package.rustfs-iam]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-keystone]
+opt-level = 3
+debug = "line-tables-only"
+
 [profile.release.package.rustfs-kms]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-kvcache]
 opt-level = 3
 debug = "line-tables-only"
 
@@ -114,7 +216,27 @@ debug = "line-tables-only"
 opt-level = 3
 debug = "line-tables-only"
 
+[profile.release.package.rustfs-lock]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-log-analyzer]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-madmin]
+opt-level = 3
+debug = "line-tables-only"
+
 [profile.release.package.rustfs-notify]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-object-data-cache]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-on-demand-migration]
 opt-level = 3
 debug = "line-tables-only"
 
@@ -122,7 +244,23 @@ debug = "line-tables-only"
 opt-level = 3
 debug = "line-tables-only"
 
+[profile.release.package.rustfs-protocols]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-protos]
+opt-level = 3
+debug = "line-tables-only"
+
 [profile.release.package.rustfs-rio]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-rio-v2]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-s3-types]
 opt-level = 3
 debug = "line-tables-only"
 
@@ -138,6 +276,14 @@ debug = "line-tables-only"
 opt-level = 3
 debug = "line-tables-only"
 
+[profile.release.package.rustfs-s3tables-protocol]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-s3vectors-protocol]
+opt-level = 3
+debug = "line-tables-only"
+
 [profile.release.package.rustfs-security-governance]
 opt-level = 3
 debug = "line-tables-only"
@@ -146,11 +292,27 @@ debug = "line-tables-only"
 opt-level = 3
 debug = "line-tables-only"
 
+[profile.release.package.rustfs-site-replication]
+opt-level = 3
+debug = "line-tables-only"
+
 [profile.release.package.rustfs-sse]
 opt-level = 3
 debug = "line-tables-only"
 
+[profile.release.package.rustfs-tls-runtime]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-trusted-proxies]
+opt-level = 3
+debug = "line-tables-only"
+
 [profile.release.package.rustfs-utils]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-zip]
 opt-level = 3
 debug = "line-tables-only"
 
@@ -362,7 +524,7 @@ bench = false
 
 [[test]]
 name = "corpus_smoke"
-required-features = ["core", "s3-select"]
+required-features = ["core"]
 
 [[bin]]
 name = "grpc_connection_generation"
@@ -419,6 +581,126 @@ bench = false
 [[bin]]
 name = "fuzz_multipart_list_parts_quorum"
 path = "fuzz_targets/fuzz_multipart_list_parts_quorum.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_multiprotocol_wire"
+path = "fuzz_targets/fuzz_multiprotocol_wire.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_s3tables_and_iceberg_rest"
+path = "fuzz_targets/fuzz_s3tables_and_iceberg_rest.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_s3vectors_protocol"
+path = "fuzz_targets/fuzz_s3vectors_protocol.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_internode_protos"
+path = "fuzz_targets/fuzz_internode_protos.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rio_v2_compress_and_dare"
+path = "fuzz_targets/fuzz_rio_v2_compress_and_dare.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kv_and_object_cache"
+path = "fuzz_targets/fuzz_kv_and_object_cache.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_trusted_proxies_forwarding"
+path = "fuzz_targets/fuzz_trusted_proxies_forwarding.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_crypto_jwt_encdec_license"
+path = "fuzz_targets/fuzz_crypto_jwt_encdec_license.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sse_and_tls_material"
+path = "fuzz_targets/fuzz_sse_and_tls_material.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_iam_federation_and_keystone"
+path = "fuzz_targets/fuzz_iam_federation_and_keystone.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_aws_chunked_and_checksums"
+path = "fuzz_targets/fuzz_aws_chunked_and_checksums.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_s3_headers_tagging_and_governance"
+path = "fuzz_targets/fuzz_s3_headers_tagging_and_governance.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_migration_and_site_replication"
+path = "fuzz_targets/fuzz_migration_and_site_replication.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_distributed_lock_and_config"
+path = "fuzz_targets/fuzz_distributed_lock_and_config.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diagnostics_cgroup_and_vendored"
+path = "fuzz_targets/fuzz_diagnostics_cgroup_and_vendored.rs"
 required-features = ["core"]
 test = false
 doc = false
