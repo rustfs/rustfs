@@ -275,14 +275,14 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation and recovery retries. Read export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List receipts owned by the caller after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads and scanner resets. Read export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
           {
             "name": "target",
             "in": "query",
             "schema": {
               "type": "string",
-              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
+              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
             }
           },
           {
@@ -2733,6 +2733,216 @@
             },
             "409": {
               "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pools:reload": {
+        "post": {
+          "operationId": "ReloadPools",
+          "description": "Requires admin:Decommission and deployment-wide ReloadPools support. Send at most 512 KiB of signed JSON without query parameters. Submit the sealed preflight plan from this caller, session and management authority within 15 minutes. The coordinator verifies the current window, topology, startup file revisions, resolved pool membership, stripe width and both parity classes again under the reload lock. New stale plans are rejected before cutover. A durable pending intent is bound to the caller, plan, original topology etag and canonical UUIDv4 requestId. Only that request may resume convergence, even after initial plan expiry. GetOperation and ListOperations with target storage only observe the receipt. A successful operation ends maintenance and returns Storage for the committed layout. Drive states and capacity are unknown until measured separately by GetStorage. Terminal receipts are retained for 30 days.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReloadPoolsRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Terminal operation. Success has a Storage response. A pre-cutover abort has only an error.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "202": {
+              "description": "Pending peer convergence. Reuse the original plan and requestId.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/nodes/{node}:restart": {
+        "post": {
+          "operationId": "RestartNode",
+          "description": "Request graceful shutdown only on the identified serving process. The supervising process manager must relaunch the process. The receipt acknowledges admission only. Requires admin:ServiceRestart and a signed JSON body up to 16 KiB. An optional requestId recovers the original receipt on the same node without stopping a subsequent generation. No forwarding is performed.",
+          "parameters": [
+            {
+              "name": "node",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeControlRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Shutdown requested. Restart requires a process manager.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Receipt"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "412": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/nodes/{node}:stop": {
+        "post": {
+          "operationId": "StopNode",
+          "description": "Request graceful shutdown only on the identified serving process. The receipt acknowledges admission only. Requires admin:ServiceStop and a signed JSON body up to 16 KiB. An optional requestId recovers the original receipt on the same node without stopping a subsequent generation. No forwarding is performed.",
+          "parameters": [
+            {
+              "name": "node",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeControlRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Shutdown requested. Restart requires a process manager.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Receipt"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "412": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/scanner:resetCycle": {
+        "post": {
+          "operationId": "ResetScannerCycle",
+          "description": "Requires admin:ConfigUpdate. Compare a fresh GetScanner etag under the scanner leader lock. A UUIDv4 requestId replays the original operation without issuing another reset. Apply only the current scanner cycle recovery protocol. Do not reset usage snapshots.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetScannerCycleRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "A recovery operation. Its successful response is the required fields of Scanner.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error",
+              "description": "The observed scanner revision changed or requestId was reused with different input."
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/scanner:resetUsage": {
+        "post": {
+          "operationId": "ResetScannerUsage",
+          "description": "Requires admin:ConfigUpdate. Compare a fresh GetScanner etag under the scanner leader lock. A UUIDv4 requestId replays the original operation without issuing another reset. Validate the complete usage rebuild plan without persisting a job or changing scanner state when validateOnly is true. Otherwise publish the existing usage bootstrap fence. The owner can retrieve the committed intent with GetUsageRecoveryIntent.",
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetScannerUsageRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "A recovery operation. Its successful response is RecoveryIntent or a non-persistent ScannerUsagePreview for validation.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error",
+              "description": "The observed scanner revision changed or requestId was reused with different input."
             },
             "default": {
               "$ref": "#/components/responses/Error"
@@ -8826,6 +9036,18 @@
                 "$ref": "#/components/schemas/SiteReplication"
               },
               {
+                "$ref": "#/components/schemas/Storage"
+              },
+              {
+                "$ref": "#/components/schemas/Scanner"
+              },
+              {
+                "$ref": "#/components/schemas/RecoveryIntent"
+              },
+              {
+                "$ref": "#/components/schemas/ScannerUsagePreview"
+              },
+              {
                 "type": "object",
                 "additionalProperties": false
               }
@@ -8877,6 +9099,10 @@
         "type": "object",
         "required": ["target", "state", "resultsAvailable", "cancelable"],
         "properties": {
+          "validateOnly": {
+            "type": "boolean",
+            "description": "True for a scanner reset preview. No scanner state changed."
+          },
           "target": {"type": "string"},
           "state": {"type": "string", "enum": ["PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "UNKNOWN"]},
           "runId": {"type": "string", "format": "uuid", "description": "The backfill run started by this operation."},
@@ -10061,6 +10287,138 @@
             }
           }
         },
+        "ReloadPoolsRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "planId",
+            "etag",
+            "requestId"
+          ],
+          "properties": {
+            "planId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 393216
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$",
+              "description": "Use the snapshotEtag observed at preflight, or planEtag for an admitted pending cutover."
+            },
+            "maintenanceId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "When supplied this must equal the maintenance window in the plan."
+            },
+            "requestId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        "NodeControlRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "etag",
+            "reason"
+          ],
+          "properties": {
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$",
+              "description": "Use the serving node generation from the nodes array in GetCluster."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "description": "A nonblank explanation of at most 512 UTF-8 bytes without control characters."
+            },
+            "requestId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        "ScannerUsagePreview": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "state"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^usageRecoveryIntents/[0-9a-f]{64}$"
+            },
+            "state": {
+              "type": "string",
+              "const": "VALIDATED"
+            }
+          },
+          "description": "Ephemeral validation only. The name is not a persisted recovery intent and cannot be used to retrieve or start a reset."
+        },
+        "ResetScannerCycleRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "etag",
+            "reason"
+          ],
+          "properties": {
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "writeOnly": true,
+              "description": "A non-blank explanation, at most 512 UTF-8 bytes, without control characters."
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "format": "uuid"
+            }
+          }
+        },
+        "ResetScannerUsageRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "etag",
+            "reason",
+            "validateOnly"
+          ],
+          "properties": {
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "writeOnly": true,
+              "description": "A non-blank explanation, at most 512 UTF-8 bytes, without control characters."
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "format": "uuid"
+            },
+            "validateOnly": {
+              "type": "boolean"
+            }
+          }
+        },
         "PoolMaintenance": {
           "type": "object",
           "additionalProperties": false,
@@ -10072,6 +10430,22 @@
             "pendingCommit"
           ],
           "properties": {
+            "operation": {
+              "type": "string",
+              "pattern": "^operations/reload-pools-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "description": "While pending, only the original caller with current admin:Decommission permission can read this name, planId and planEtag. The suffix after reload-pools- is the original requestId."
+            },
+            "planId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 393216,
+              "description": "Sealed preflight plan of the pending cutover. Resubmit only that plan with the original requestId to continue."
+            },
+            "planEtag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$",
+              "description": "The original topology etag for resuming this plan, which can differ from the current topology."
+            },
             "maintenanceId": {
               "type": "string",
               "pattern": "^[0-9a-f]{64}$",

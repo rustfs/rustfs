@@ -60,6 +60,7 @@ use super::{
     kv_verify_v5::VerifyKvEntryReadV5Handler,
     mfa::BeginMfaChallengeV5Handler,
     module_switch::GetModuleSwitchesV5Handler,
+    node_control_v5::{RestartNodeV5Handler, StopNodeV5Handler},
     object_deletion_v5::CreateObjectDeletionV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
     object_tags_v5::ModifyObjectTagsV5Handler,
@@ -75,6 +76,7 @@ use super::{
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pool_actions_v5::{
         CheckPoolConfigV5Handler, EnterPoolMaintenanceV5Handler, ExitPoolMaintenanceV5Handler, PreflightPoolReloadV5Handler,
+        ReloadPoolsV5Handler,
     },
     pools_v5::PoolRead,
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
@@ -87,6 +89,7 @@ use super::{
         RepairReplicaTagsV5Handler,
     },
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
+    scanner::reset_v5::{ResetScannerCycleV5Handler, ResetScannerUsageV5Handler},
     scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
     site_replication::member_v5::UpdateReplicationSiteV5Handler,
@@ -680,6 +683,23 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/pools:preflightReload",
         AdminOperation(&PreflightPoolReloadV5Handler),
     )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/pools:reload", AdminOperation(&ReloadPoolsV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/nodes/{node}:restart",
+        AdminOperation(&RestartNodeV5Handler),
+    )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/nodes/{node}:stop", AdminOperation(&StopNodeV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/scanner:resetCycle",
+        AdminOperation(&ResetScannerCycleV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/scanner:resetUsage",
+        AdminOperation(&ResetScannerUsageV5Handler),
+    )?;
     router.insert(Method::POST, "/rustfs/admin/v5/healJobs", AdminOperation(&CreateHealJobV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/healJobs/{job}", AdminOperation(&GetHealJobV5Handler))?;
     router.insert(
@@ -1269,6 +1289,11 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "EnterPoolMaintenance",
         "ExitPoolMaintenance",
         "PreflightPoolReload",
+        "ReloadPools",
+        "RestartNode",
+        "StopNode",
+        "ResetScannerCycle",
+        "ResetScannerUsage",
         "CreateHealJob",
         "GetHealJob",
         "CancelHealJob",
@@ -1414,6 +1439,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
             !matches!(
                 *name,
                 "SaveBucketReplicationRule"
+                    | "ResetScannerCycle"
+                    | "ResetScannerUsage"
+                    | "ReloadPools"
                     | "CreateIamExport"
                     | "BatchModifyGroupMembers"
                     | "ProvisionBucket"
@@ -1446,6 +1474,18 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     .iter()
                     .any(|disabled| matches!(disabled.as_str(), "ListOperationResults" | "CancelOperation"))
         })
+        .filter(|name| {
+            !matches!(*name, "RestartNode" | "StopNode") || (cfg!(unix) && !disabled.iter().any(|method| method == "GetCluster"))
+        })
+        .filter(|name| {
+            !matches!(*name, "ResetScannerCycle" | "ResetScannerUsage") || !disabled.iter().any(|method| method == "GetScanner")
+        })
+        .filter(|name| {
+            *name != "ReloadPools"
+                || !disabled
+                    .iter()
+                    .any(|method| matches!(method.as_str(), "PreflightPoolReload" | "ListPools" | "GetPoolMaintenance"))
+        })
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
         .filter(|name| {
             !matches!(*name, "EnterPoolMaintenance" | "PreflightPoolReload")
@@ -1477,6 +1517,12 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "EnterPoolMaintenance"
                     | "ExitPoolMaintenance"
                     | "PreflightPoolReload"
+                    | "GetCluster"
+                    | "ReloadPools"
+                    | "RestartNode"
+                    | "StopNode"
+                    | "ResetScannerCycle"
+                    | "ResetScannerUsage"
                     | "CreateHealJob"
                     | "GetHealJob"
                     | "CancelHealJob"
@@ -1751,6 +1797,14 @@ mod tests {
         let local = cluster_methods(&[]);
         for (disabled, start, other) in [
             ("GetHealJob", "CreateHealJob", "CancelHealJob"),
+            ("GetOperation", "ReloadPools", "ExitPoolMaintenance"),
+            ("ListPools", "ReloadPools", "ExitPoolMaintenance"),
+            ("PreflightPoolReload", "ReloadPools", "GetPoolMaintenance"),
+            ("GetPoolMaintenance", "ReloadPools", "ExitPoolMaintenance"),
+            ("GetOperation", "ResetScannerCycle", "GetScanner"),
+            ("GetOperation", "ResetScannerUsage", "GetScanner"),
+            ("GetScanner", "ResetScannerCycle", "GetOperation"),
+            ("GetScanner", "ResetScannerUsage", "GetOperation"),
             ("ListPools", "EnterPoolMaintenance", "ExitPoolMaintenance"),
             ("ListPools", "PreflightPoolReload", "CheckPoolConfig"),
             ("GetPoolMaintenance", "EnterPoolMaintenance", "ExitPoolMaintenance"),
@@ -1762,6 +1816,18 @@ mod tests {
             assert!(!common.contains(&start));
             assert!(common.contains(&other));
         }
+    }
+
+    #[test]
+    fn node_control_discovery_needs_a_generation_on_every_peer() {
+        let all = cluster_methods(&[]);
+        let no_cluster = peer_capabilities(&cluster_methods(&["GetCluster".to_owned()]));
+        let mixed = intersect_peer_methods(all.clone(), &[no_cluster]);
+        for method in ["RestartNode", "StopNode"] {
+            assert_eq!(all.contains(&method), cfg!(unix));
+            assert!(!mixed.contains(&method));
+        }
+        assert!(mixed.contains(&"GetScanner"));
     }
 
     #[test]
