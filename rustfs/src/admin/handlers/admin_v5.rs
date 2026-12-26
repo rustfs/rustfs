@@ -880,6 +880,7 @@ pub(crate) fn error_body(code: StatusCode) -> Bytes {
             "METHOD_NOT_ALLOWED",
             "The HTTP method is not supported for this resource.",
         ),
+        StatusCode::CONFLICT => ("ABORTED", "OPERATION_ABORTED", "The operation conflicts with the current resource state."),
         StatusCode::PRECONDITION_FAILED => ("FAILED_PRECONDITION", "PRECONDITION_FAILED", "A request precondition was not met."),
         StatusCode::PAYLOAD_TOO_LARGE => ("RESOURCE_EXHAUSTED", "PAYLOAD_TOO_LARGE", "The request body is too large."),
         StatusCode::TOO_MANY_REQUESTS => ("RESOURCE_EXHAUSTED", "RATE_LIMITED", "Too many requests."),
@@ -917,7 +918,9 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         let body = error_details(status, "FAILED_PRECONDITION", "BUCKET_NOT_EMPTY", "The bucket is not empty.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
-    if status == StatusCode::CONFLICT && error.code() == &S3ErrorCode::BucketAlreadyExists {
+    if status == StatusCode::CONFLICT
+        && matches!(error.code(), S3ErrorCode::BucketAlreadyExists | S3ErrorCode::BucketAlreadyOwnedByYou)
+    {
         let body = error_details(status, "ALREADY_EXISTS", "BUCKET_ALREADY_EXISTS", "The bucket already exists.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
@@ -1494,6 +1497,14 @@ mod tests {
     fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         let methods = if single_node { local_methods(disabled) } else { Vec::new() };
         render_capabilities(methods)
+    }
+
+    #[test]
+    fn generic_conflicts_do_not_report_an_internal_failure() {
+        let body: Value = serde_json::from_slice(&error_body(StatusCode::CONFLICT)).unwrap();
+        assert_eq!(body["error"]["code"], 409);
+        assert_eq!(body["error"]["status"], "ABORTED");
+        assert_eq!(body["error"]["details"][0]["reason"], "OPERATION_ABORTED");
     }
 
     #[test]

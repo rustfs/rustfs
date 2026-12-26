@@ -609,6 +609,27 @@ fn admin_v5_upload_preserves_early_refusals() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_orphan_recovery_reports_a_live_bucket_as_an_existence_conflict() {
+    crate::app::gating_test_env::run_large_stack_test("v5-orphan-conflict", || async {
+        const BUCKET: &str = "live-recovery";
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        let incarnation = env.ecstore.bucket_incarnation_id_from_disk(BUCKET).await.unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let body = serde_json::to_vec(&json!({"expectedIncarnationId":incarnation})).unwrap();
+        let request = signed_json("/rustfs/admin/v5/buckets/live-recovery:recover", ROOT, &body);
+        let error = v5_json(answer(edge, request).await, StatusCode::CONFLICT);
+        assert_eq!(error["error"]["status"], "ALREADY_EXISTS");
+        assert_eq!(error["error"]["details"][0]["reason"], "BUCKET_ALREADY_EXISTS");
+        assert_eq!(env.ecstore.bucket_incarnation_id_from_disk(BUCKET).await.unwrap(), incarnation);
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_transfer_rejects_an_existing_destination_and_a_stale_source_as_distinct_conflicts() {
     crate::app::gating_test_env::run_large_stack_test("v5-transfer-conflicts", || async {
         use crate::server::gateway_handlers::test_support::signed_body_request;
