@@ -138,6 +138,42 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_heal_and_resync_reads_keep_independent_actions() {
+    use super::admin_v5_users::{policy, request};
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-heal-and-resync", || async {
+        const BACKGROUND: &str = "/rustfs/admin/v5/backgroundHeal";
+        const RESYNC: &str = "/rustfs/admin/v5/siteResyncs/not-present";
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        for (key, action) in [(READER, "admin:Heal"), ("info-unrelated", "admin:SiteReplicationResync")] {
+            iam.set_policy(key, policy(json!([{"Effect":"Allow","Action":action}])))
+                .await
+                .unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = false;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get = |key: &str, path: &str, query: &str| answer(edge.clone(), request(key, path, query));
+        let background = v5_json(get(READER, BACKGROUND, "").await, StatusCode::OK);
+        assert_eq!(background["name"], "backgroundHeal");
+        assert!(background["coverage"]["expected"].is_string());
+        v5_json(get(READER, BACKGROUND, "pageSize=1").await, StatusCode::BAD_REQUEST);
+        v5_json(get("info-unrelated", RESYNC, "").await, StatusCode::NOT_FOUND);
+        v5_json(get("info-unrelated", RESYNC, "pageSize=1&pageSize=2").await, StatusCode::BAD_REQUEST);
+        for (actor, path) in [
+            ("info-allowed", RESYNC),
+            ("info-allowed", BACKGROUND),
+            (READER, RESYNC),
+            ("info-unrelated", BACKGROUND),
+        ] {
+            v5_json(get(actor, path, "").await, StatusCode::FORBIDDEN);
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_method_rollback_updates_discovery_and_existing_signed_clients() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-rollout", || async {
         let (_env, slot, _legacy) = admin_fixture().await;
@@ -465,6 +501,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetClusterSnapshot",
             "GetDataUsage",
             "GetHealthReport",
+            "GetBackgroundHeal",
+            "GetSiteResync",
             "ListBucketSummaries",
             "ListObjectEntries",
             "GetBucketSettings",

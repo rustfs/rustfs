@@ -185,6 +185,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/clusterSnapshot"),
         admin_route(Method::GET, "/v5/dataUsage"),
         admin_route(Method::GET, "/v5/healthReport"),
+        admin_route(Method::GET, "/v5/backgroundHeal"),
+        admin_route_sample(Method::GET, "/v5/siteResyncs/{resync}", "/v5/siteResyncs/resync-example"),
         admin_route(Method::GET, "/v5/bucketSummaries"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/objectEntries"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/settings"),

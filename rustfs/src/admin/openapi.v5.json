@@ -1599,6 +1599,37 @@
           }
         }
       },
+      "/backgroundHeal": {
+        "get": {
+          "operationId": "GetBackgroundHeal",
+          "description": "Read background healing without starting a job. Requires admin:Heal. A partial response identifies gaps in node coverage. Missing counters are unknown.",
+          "responses": {
+            "200": {
+              "description": "Cluster-wide background healing status.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BackgroundHeal"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/siteResyncs/{resync}": {
+        "get": {
+          "operationId": "GetSiteResync",
+          "description": "Read a site resync by job ID without starting, resuming or persisting a job. Requires admin:SiteReplicationResync. Buckets are sorted by name. Progress and counters describe the whole job. The etag binds the job generation, manifest and phase, independent of changing counters.",
+          "parameters": [
+            {"name": "resync", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[-A-Za-z0-9_.]+$", "maxLength": 255}},
+            {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
+            {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
+          ],
+          "responses": {
+            "200": {
+              "description": "The current resync and one page of bucket results.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SiteResync"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/kms": {
         "get": {
           "operationId": "GetKms",
@@ -4159,6 +4190,84 @@
             "pendingTerminalReload": {
               "type": "boolean"
             }
+          }
+        },
+        "BackgroundHeal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "state", "partial", "coverage"],
+          "properties": {
+            "name": {"type": "string", "const": "backgroundHeal"},
+            "state": {"type": "string", "enum": ["DISABLED", "UNINITIALIZED", "IDLE", "ACTIVE", "DEGRADED"]},
+            "partial": {"type": "boolean"},
+            "coverage": {"$ref": "#/components/schemas/BackgroundHealCoverage"},
+            "queueLength": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "activeTasks": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "retryingTasks": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "readRepairCount": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "healedItems": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "bitrotStartTime": {"type": "string", "format": "date-time"},
+            "bitrotStartCycle": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "currentScanMode": {"type": "string", "enum": ["NORMAL", "DEEP"]}
+          }
+        },
+        "BackgroundHealCoverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["expected", "responded", "unknown", "reasons"],
+          "properties": {
+            "expected": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "responded": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "unknown": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "reasons": {"type": "array", "items": {"type": "string", "enum": ["NOTIFICATION_SYSTEM_UNAVAILABLE", "PEER_TOPOLOGY_INCOMPLETE", "PEER_STATUS_UNSUPPORTED", "PEER_STATUS_UNAVAILABLE"]}}
+          }
+        },
+        "SiteResync": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "site", "etag", "progress", "pendingBuckets", "runningBuckets", "failedBuckets", "canceledBuckets", "replicatedObjects", "replicatedBytes", "failedObjects", "failedBytes", "buckets"],
+          "properties": {
+            "name": {"type": "string", "pattern": "^siteResyncs/[-A-Za-z0-9_.]+$"},
+            "site": {"type": "string", "pattern": "^replicationSites/[^/]+$"},
+            "etag": {"$ref": "#/components/schemas/Etag"},
+            "progress": {"$ref": "#/components/schemas/SiteResyncProgress"},
+            "pendingBuckets": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "runningBuckets": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "failedBuckets": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "canceledBuckets": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "replicatedObjects": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "replicatedBytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "failedObjects": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "failedBytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "buckets": {"type": "array", "items": {"$ref": "#/components/schemas/SiteResyncBucket"}, "maxItems": 500},
+            "nextPageToken": {"type": "string", "minLength": 1}
+          }
+        },
+        "SiteResyncProgress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "completed", "total"],
+          "properties": {
+            "state": {"type": "string", "enum": ["PENDING", "RUNNING", "COMPLETED", "FAILED", "CANCELLING", "CANCELLED", "CONFLICT", "UNKNOWN"]},
+            "completed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$", "description": "Successfully completed buckets, excluding failed and cancelled buckets."},
+            "total": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "updateTime": {"type": "string", "format": "date-time"},
+            "lastError": {"$ref": "#/components/schemas/Finding"}
+          }
+        },
+        "SiteResyncBucket": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bucket", "state", "replicatedObjects", "replicatedBytes", "failedObjects", "failedBytes"],
+          "properties": {
+            "bucket": {"type": "string"},
+            "state": {"type": "string", "enum": ["PENDING", "RUNNING", "COMPLETED", "FAILED", "CANCELLING", "CANCELLED", "CONFLICT", "UNKNOWN"]},
+            "reason": {"type": "string", "enum": ["RESYNC_CONFLICT", "REPLICATION_FAILED"]},
+            "replicatedObjects": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "replicatedBytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "failedObjects": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "failedBytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "updateTime": {"type": "string", "format": "date-time"}
           }
         },
         "Kms": {

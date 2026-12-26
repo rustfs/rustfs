@@ -9,6 +9,7 @@ use super::{
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
     artifact_v5::{CreateIamExport, DownloadArtifact, GetArtifact},
+    background_heal_v5::GetBackgroundHealV5Handler,
     bucket_lifecycle_v5::{GetBucketLifecycleV5Handler, RemoveBucketLifecycleRuleV5Handler, SaveBucketLifecycleRuleV5Handler},
     bucket_notifications_v5::{
         GetBucketNotificationsV5Handler, RemoveBucketNotificationRuleV5Handler, SaveBucketNotificationRuleV5Handler,
@@ -42,6 +43,7 @@ use super::{
     quota::{ClearBucketQuotaV5Handler, GetBucketQuotaStatsV5Handler, GetBucketQuotaV5Handler, UpdateBucketQuotaV5Handler},
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
+    site_resync_v5::GetSiteResyncV5Handler,
     storage_units::GetStorageUnitsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     temporary_accounts_v5::GetTemporaryAccountV5Handler,
@@ -265,6 +267,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/dataUsage", AdminOperation(&GetDataUsageV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/healthReport", AdminOperation(&GetHealthReportV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/backgroundHeal",
+        AdminOperation(&GetBackgroundHealV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/siteResyncs/{resync}",
+        AdminOperation(&GetSiteResyncV5Handler),
+    )?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/bucketSummaries",
@@ -695,6 +707,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetClusterSnapshot",
         "GetDataUsage",
         "GetHealthReport",
+        "GetBackgroundHeal",
+        "GetSiteResync",
         "ListBucketSummaries",
         "ListObjectEntries",
         "GetBucketSettings",
