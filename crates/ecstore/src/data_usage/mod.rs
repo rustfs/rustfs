@@ -3450,7 +3450,7 @@ fn update_usage_cache_if_needed() -> BoxFuture<'static, ()> {
             return;
         }
 
-        refresh_usage_cache(age < double_ttl, async {
+        refresh_usage_cache(age < double_ttl, || async {
             let store = runtime_sources::object_store_handle()?;
             load_data_usage_from_backend(store).await.ok()
         })
@@ -3458,9 +3458,12 @@ fn update_usage_cache_if_needed() -> BoxFuture<'static, ()> {
     })
 }
 
-async fn refresh_usage_cache(background: bool, load: impl Future<Output = Option<DataUsageInfo>> + Send + 'static) {
+async fn refresh_usage_cache<F>(background: bool, mut load: impl FnMut() -> F + Send + 'static)
+where
+    F: Future<Output = Option<DataUsageInfo>> + Send,
+{
     // Never hold the refresh slot while waiting, doing I/O or locking the usage map.
-    // The loader owns the only sender. Failure or cancellation wakes waiters to retry.
+    // Only cancellation drops the sole sender without publishing a generation.
     let deadline = tokio::time::Instant::now() + USAGE_CACHE_REFRESH_WAIT;
     let completion = loop {
         let mut slot = USAGE_CACHE_REFRESH.lock().await;
@@ -3487,13 +3490,31 @@ async fn refresh_usage_cache(background: bool, load: impl Future<Output = Option
         break Some(tx);
     };
 
-    let generation = usage_memory_generation();
     let refresh = async move {
-        if let Some(info) = load.await {
-            replace_bucket_usage_memory_from_info_if_generation(&info, Some(generation)).await;
+        let mut retried_failure = false;
+        loop {
+            let generation = usage_memory_generation();
+            if let Some(info) = load().await {
+                replace_bucket_usage_memory_from_info_if_generation(&info, Some(generation)).await;
+                // A discarded snapshot must not let the first writer record a receipt
+                // against an unknown baseline while its peers reload the same bucket.
+                if !background && generation != usage_memory_generation() && tokio::time::Instant::now() < deadline {
+                    continue;
+                }
+            } else if !retried_failure
+                && completion.as_ref().is_some_and(|tx| tx.receiver_count() > 1)
+                && tokio::time::Instant::now() < deadline
+            {
+                // One receiver belongs to the slot. Share one retry with actual
+                // waiters instead of making each of them retry a persistent error.
+                retried_failure = true;
+                continue;
+            }
+            // Completion covers this batch only, including a failed read.
             if let Some(tx) = completion {
                 let _ = tx.send(generation);
             }
+            break;
         }
     };
     if background {
@@ -4826,12 +4847,12 @@ mod tests {
     async fn cold_usage_refresh_shares_an_empty_snapshot_only_while_loading() {
         clear_usage_memory_cache_for_test().await;
         let start = tokio::time::Instant::now();
-        let leader = refresh_usage_cache(false, async {
+        let leader = refresh_usage_cache(false, || async {
             tokio::task::yield_now().await;
             Some(DataUsageInfo::default())
         });
         let followers = futures::future::join_all(
-            (0..16).map(|_| refresh_usage_cache(false, async { panic!("a concurrent miss must share the snapshot read") })),
+            (0..16).map(|_| refresh_usage_cache(false, || async { panic!("a concurrent miss must share the snapshot read") })),
         );
         let writes = futures::future::join_all((0..16).map(|_| record_bucket_object_write_memory("new", None, 42)));
         tokio::join!(biased; leader, followers, writes);
@@ -4842,7 +4863,7 @@ mod tests {
             let usage = &cache["new"].usage;
             assert_eq!((usage.objects_count, usage.versions_count, usage.size), (16, 16, 16 * 42));
         }
-        refresh_usage_cache(false, async { Some(data_usage_info_for_test("later", 1, 24, SystemTime::now())) }).await;
+        refresh_usage_cache(false, || async { Some(data_usage_info_for_test("later", 1, 24, SystemTime::now())) }).await;
         assert_eq!(memory_cache().read().await["later"].usage.size, 24);
         clear_usage_memory_cache_for_test().await;
     }
@@ -4853,12 +4874,17 @@ mod tests {
         for cancel in [true, false] {
             clear_usage_memory_cache_for_test().await;
             let start = tokio::time::Instant::now();
-            let mut leader = Box::pin(refresh_usage_cache(false, async {
-                tokio::task::yield_now().await;
-                None
+            let mut first = true;
+            let mut leader = Box::pin(refresh_usage_cache(false, move || {
+                let fail = std::mem::take(&mut first);
+                async move {
+                    tokio::task::yield_now().await;
+                    (!fail).then(|| data_usage_info_for_test("retry", 1, 42, SystemTime::now()))
+                }
             }));
             assert!(futures::poll!(&mut leader).is_pending());
-            let mut follower = Box::pin(refresh_usage_cache(false, async {
+            let mut follower = Box::pin(refresh_usage_cache(false, move || async move {
+                assert!(cancel, "only cancellation should transfer the load to the follower");
                 Some(data_usage_info_for_test("retry", 1, 42, SystemTime::now()))
             }));
             assert!(futures::poll!(&mut follower).is_pending());
@@ -4876,20 +4902,71 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn cold_usage_refresh_preserves_the_first_write_baseline() {
+        clear_usage_memory_cache_for_test().await;
+        let mut first = true;
+        let load = move || {
+            let stale = std::mem::take(&mut first);
+            async move {
+                if stale {
+                    prepare_bucket_usage_for_namespace_change("other", None)
+                        .await
+                        .expect("invalidate the first load");
+                }
+                Some(data_usage_info_for_test("existing", 1, if stale { 99 } else { 100 }, SystemTime::now()))
+            }
+        };
+        refresh_usage_cache(false, load).await;
+        record_bucket_object_write_memory("existing", None, 42).await;
+        assert_eq!(get_bucket_usage_memory("existing").await, Some(142));
+        assert_eq!(get_bucket_usage_for_statistics("existing").await, Some(142));
+        clear_usage_memory_cache_for_test().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn cold_usage_refresh_bounds_retries_on_persistent_failure() {
+        clear_usage_memory_cache_for_test().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let callers = (0..16).map(|_| {
+            let attempts = attempts.clone();
+            refresh_usage_cache(false, move || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                async {
+                    tokio::task::yield_now().await;
+                    None
+                }
+            })
+        });
+        futures::future::join_all(callers).await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 2, "only one shared retry");
+        assert!(memory_cache().read().await.is_empty());
+        refresh_usage_cache(false, || async { Some(data_usage_info_for_test("later", 1, 24, SystemTime::now())) }).await;
+        assert_eq!(memory_cache().read().await["later"].usage.size, 24);
+        clear_usage_memory_cache_for_test().await;
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn cold_usage_refresh_reloads_after_namespace_change() {
         clear_usage_memory_cache_for_test().await;
-        let mut leader = Box::pin(refresh_usage_cache(false, async {
-            tokio::task::yield_now().await;
-            Some(data_usage_info_for_test("recreated", 1, 99, SystemTime::now()))
+        let mut first = true;
+        let mut leader = Box::pin(refresh_usage_cache(false, move || {
+            let stale = std::mem::take(&mut first);
+            async move {
+                tokio::task::yield_now().await;
+                Some(data_usage_info_for_test("recreated", 1, if stale { 99 } else { 12 }, SystemTime::now()))
+            }
         }));
         assert!(futures::poll!(&mut leader).is_pending());
         prepare_bucket_usage_for_namespace_change("recreated", None).await.unwrap();
-        let mut follower = Box::pin(refresh_usage_cache(false, async {
-            Some(data_usage_info_for_test("recreated", 1, 12, SystemTime::now()))
+        let mut follower = Box::pin(refresh_usage_cache(false, || async {
+            panic!("the leader should share the current generation")
         }));
         assert!(futures::poll!(&mut follower).is_pending());
-        leader.await;
+        assert!(futures::poll!(&mut leader).is_pending());
         assert!(!memory_cache().read().await.contains_key("recreated"));
+        leader.await;
         follower.await;
         assert_eq!(memory_cache().read().await["recreated"].usage.size, 12);
         clear_usage_memory_cache_for_test().await;
@@ -4901,12 +4978,17 @@ mod tests {
         clear_usage_memory_cache_for_test().await;
         let start = tokio::time::Instant::now();
         let (release, ready) = tokio::sync::oneshot::channel();
-        refresh_usage_cache(true, async { ready.await.ok() }).await;
-        refresh_usage_cache(true, async { panic!("a second background load must not start") }).await;
+        let mut ready = Some(ready);
+        refresh_usage_cache(true, move || {
+            let ready = ready.take().expect("background refresh must only run once");
+            async move { ready.await.ok() }
+        })
+        .await;
+        refresh_usage_cache(true, || async { panic!("a second background load must not start") }).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
-        let mut replacement = Box::pin(refresh_usage_cache(false, std::future::pending()));
+        let mut replacement = Box::pin(refresh_usage_cache(false, std::future::pending));
         assert!(futures::poll!(&mut replacement).is_pending());
-        let mut fallback = Box::pin(refresh_usage_cache(false, async {
+        let mut fallback = Box::pin(refresh_usage_cache(false, || async {
             Some(data_usage_info_for_test("fallback", 1, 42, SystemTime::now()))
         }));
         assert!(futures::poll!(&mut fallback).is_pending());
@@ -4916,7 +4998,7 @@ mod tests {
         assert_eq!(start.elapsed(), USAGE_CACHE_REFRESH_WAIT);
         assert_eq!(memory_cache().read().await["fallback"].usage.size, 42);
         drop(release);
-        let mut next = Box::pin(refresh_usage_cache(false, async { Some(DataUsageInfo::default()) }));
+        let mut next = Box::pin(refresh_usage_cache(false, || async { Some(DataUsageInfo::default()) }));
         assert!(
             futures::poll!(&mut next).is_pending(),
             "the second timeout must not evict the replacement"
