@@ -1,0 +1,95 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use crate::admin::handlers::{
+    admin_v5::{etag_mismatch, read_limited_json_body},
+    artifact_v5::export_recovery_record,
+    bucket_settings_v5::present_value,
+    pagination_v5::PageScope,
+    upload_v5::request_id,
+};
+
+pub(in crate::admin::handlers) struct ExportRecoveryRecordV5Handler;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Export {
+    observation_receipt: String,
+    #[serde(default, deserialize_with = "present_value")]
+    request_id: Option<String>,
+}
+
+fn valid_observation(observed: &str, current: &str, expires: i64, now: i64) -> S3Result<()> {
+    if observed != current || expires <= now {
+        return Err(etag_mismatch());
+    }
+    Ok(())
+}
+
+fn check_observation(req: &AdminRequest, method: &'static str, resource: &str, receipt: &str, tag: &str) -> S3Result<()> {
+    let (observed, expires): (String, i64) = PageScope::new(req, method, &resource)?
+        .decode(Some(receipt))
+        .map_err(|_| etag_mismatch())?
+        .ok_or_else(etag_mismatch)?;
+    valid_observation(&observed, tag, expires, OffsetDateTime::now_utc().unix_timestamp())
+}
+
+async fn current_evidence(
+    req: &AdminRequest,
+    store: Arc<ECStore>,
+    record: &str,
+    receipt: &str,
+) -> S3Result<IlmRecoveryExportObservation> {
+    let deployment = store.id;
+    let current = inspect_recovery_export_observation(store, record)
+        .await
+        .map_err(map_recovery_export_error)?;
+    if current.control_id != record {
+        return Err(etag_mismatch());
+    }
+    let name = format!("recoveryRecords/{record}");
+    let tag = reads_v5::etag(deployment, &name, &current)?;
+    check_observation(req, "GetRecoveryRecord", &name, receipt, &tag)?;
+    Ok(current)
+}
+
+#[async_trait::async_trait]
+impl Operation for ExportRecoveryRecordV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let actor = authorize_recovery_admin_request(&req, AdminAction::SetTierAction).await?;
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let record = params.get("record").ok_or_else(|| s3_error!(InvalidArgument))?;
+        validate_recovery_sha256(record, "invalid recovery record")?;
+        let input: Export = read_limited_json_body(&mut req, 16 * 1024).await?;
+        let id = request_id(input.request_id.as_deref())?.unwrap_or_else(Uuid::new_v4);
+        let current = current_evidence(&req, store.clone(), record, &input.observation_receipt).await?;
+        export_recovery_record(&mut req, id, record, &input.observation_receipt, async move {
+            let export = create_recovery_export(store, &current, &actor)
+                .await
+                .map_err(map_recovery_export_error)?;
+            Ok(export.encoded)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_export_requires_a_live_matching_observation() {
+        assert!(valid_observation("seen", "seen", 11, 10).is_ok());
+        assert!(valid_observation("seen", "changed", 11, 10).is_err());
+        assert!(valid_observation("seen", "seen", 10, 10).is_err());
+        assert!(valid_observation("seen", "seen", 9, 10).is_err());
+        for raw in [
+            r#"{"observationReceipt":"token","requestId":null}"#,
+            r#"{"observationReceipt":"one","observationReceipt":"two"}"#,
+            r#"{"observationReceipt":"token","record":"other"}"#,
+        ] {
+            assert!(serde_json::from_str::<Export>(raw).is_err());
+        }
+    }
+}

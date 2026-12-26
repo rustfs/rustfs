@@ -359,7 +359,7 @@ pub(super) async fn export_recovery_record(
     id: Uuid,
     record: &str,
     observation_receipt: &str,
-    json_bytes: Vec<u8>,
+    evidence: impl std::future::Future<Output = S3Result<Vec<u8>>> + Send,
 ) -> S3Result<AdminResponse> {
     let caller = Caller::authenticate(req, Purpose::RecoveryRecord).await?;
     let binding = Zeroizing::new(serde_json::to_vec(&(record, observation_receipt)).map_err(|_| unavailable())?);
@@ -369,7 +369,7 @@ pub(super) async fn export_recovery_record(
     if let Some(operation) = existing(&caller, req, id, &source).await? {
         return Ok(operation);
     }
-    publish(&caller, req, id, source, json_bytes).await
+    publish(&caller, req, id, source, evidence.await?).await
 }
 
 #[async_trait::async_trait]

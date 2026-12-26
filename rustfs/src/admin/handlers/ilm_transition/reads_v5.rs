@@ -41,7 +41,7 @@ fn identifier(raw: Option<&str>) -> S3Result<Uuid> {
         .ok_or_else(invalid)
 }
 
-fn etag(deployment: Uuid, name: &str, evidence: &impl Serialize) -> S3Result<String> {
+pub(super) fn etag(deployment: Uuid, name: &str, evidence: &impl Serialize) -> S3Result<String> {
     let bytes = serde_json::to_vec(&("transition-v5", deployment, name, evidence)).map_err(|_| unavailable())?;
     Ok(format!("\"{}\"", faster_hex::hex_string(&Sha256::digest(bytes))))
 }
