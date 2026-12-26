@@ -354,7 +354,16 @@ where
                 {
                     // The shared rebalance.bin lock orders both v3 and v5
                     // rollovers. Never merge a replay into the live worker.
-                    if merged.id == local_snapshot.id || !super::meta::is_rebalance_meta_replaceable_for_new_id(&merged) {
+                    // A failed stop must remain addressable until the peers
+                    // confirm it. A node's cached receipt may predate that confirmation.
+                    let pending_stop = merged.pool_stats.iter().any(|pool| pool.info.status == RebalStatus::Stopped)
+                        && merged
+                            .stop_propagation_snapshot()?
+                            .is_some_and(|record| record.needs_confirmation());
+                    if pending_stop
+                        || merged.id == local_snapshot.id
+                        || !super::meta::is_rebalance_meta_replaceable_for_new_id(&merged)
+                    {
                         return Err(Error::RebalanceAlreadyRunning);
                     }
                     activation.verify(Some(&merged.id))?;
@@ -1790,6 +1799,23 @@ impl ECStore {
     }
 
     pub fn stop_rebalance_for_id<'a>(self: &'a Arc<Self>, expected_id: Option<&'a str>) -> BoxFuture<'a, Result<()>> {
+        self.stop_rebalance_local(expected_id, None)
+    }
+
+    /// Commit the exact local stop and pending peer acknowledgements together.
+    pub fn stop_rebalance_pending_peers<'a>(
+        self: &'a Arc<Self>,
+        expected_id: &'a str,
+        started: OffsetDateTime,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.stop_rebalance_local(Some(expected_id), Some(started))
+    }
+
+    fn stop_rebalance_local<'a>(
+        self: &'a Arc<Self>,
+        expected_id: Option<&'a str>,
+        propagation_started: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<()>> {
         let span = tracing::info_span!("stop_rebalance_for_id", ?expected_id);
         Box::pin(
             async move {
@@ -1820,7 +1846,12 @@ impl ECStore {
                 let (previous_meta, meta_to_save) = {
                     let mut rebalance_meta = self.rebalance_meta.write().await;
                     let previous_meta = rebalance_meta.clone();
-                    let meta_to_save = stop_rebalance_meta_snapshot_for_id(rebalance_meta.as_mut(), stopped_at, expected_id)?;
+                    let meta_to_save = stop_rebalance_meta_snapshot_for_id(
+                        rebalance_meta.as_mut(),
+                        stopped_at,
+                        expected_id,
+                        propagation_started,
+                    )?;
                     (previous_meta, meta_to_save)
                 };
 
@@ -1892,38 +1923,34 @@ impl ECStore {
         record: RebalanceStopPropagationRecord,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if !record.has_failures() {
+            if !record.has_failures() && record.terminal_reload_attempt_at.is_none() {
                 return Ok(());
             }
 
+            // Order matches local stop: start -> activation -> movement -> rebalance.bin.
             let _start_guard = self.start_gate.lock().await;
             let _activation_guard = self
                 .rebalance_activation_write_guard(Some(expected_id), "record rebalance stop propagation")
                 .await?;
             let movement_gate = self.ctx.data_movement_operation_gate();
             let _movement_guard = movement_gate.write().await;
-            let encoded_error = encode_rebalance_stop_propagation_record(&record);
-            let meta_to_save = {
-                let mut rebalance_meta = self.rebalance_meta.write().await;
-                ensure_rebalance_run_id(rebalance_meta.as_ref(), expected_id, "record rebalance stop propagation")?;
-                record_rebalance_stop_propagation_snapshot(rebalance_meta.as_mut(), encoded_error, OffsetDateTime::now_utc())
+            let mut next = {
+                let current = self.rebalance_meta.read().await;
+                ensure_rebalance_run_id(current.as_ref(), expected_id, "record rebalance stop propagation")?;
+                current.clone().ok_or(Error::CorruptedFormat)?
             };
-
-            if let Some(meta_to_save) = meta_to_save {
-                let pool = clone_first_arc(self.pools.as_slice(), "record_rebalance_stop_propagation: no pools available")?;
-                resolve_rebalance_meta_save_result(
-                    self.save_rebalance_meta_for_id_with_merge(
-                        pool,
-                        &meta_to_save,
-                        "record_rebalance_stop_propagation",
-                        expected_id,
-                    )
+            let encoded = encode_rebalance_stop_propagation_record(&record);
+            record_rebalance_stop_propagation_snapshot(&mut next, &encoded, OffsetDateTime::now_utc());
+            let pool = clone_first_arc(self.pools.as_slice(), "record_rebalance_stop_propagation: no pools available")?;
+            resolve_rebalance_meta_save_result(
+                self.save_rebalance_meta_for_id_with_merge(pool, &next, "record_rebalance_stop_propagation", expected_id)
                     .await,
-                    "record_rebalance_stop_propagation",
-                )?;
-                self.ctx.advance_data_movement_operation_epoch();
-            }
-
+                "record_rebalance_stop_propagation",
+            )?;
+            // A failed persistence attempt must leave the cached pending
+            // receipt intact so that the same generation can still recover.
+            *self.rebalance_meta.write().await = Some(next);
+            self.ctx.advance_data_movement_operation_epoch();
             Ok(())
         })
     }
@@ -2554,6 +2581,97 @@ mod tests {
             .await
             .expect_err("stop racing with a final stats update must cancel that update");
         assert!(matches!(err, Error::OperationCanceled), "operator stop lost its cancellation type: {err}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rebalance_stop_waits_for_durable_peer_and_reload_confirmations() {
+        let generation = Uuid::new_v4().to_string();
+        let id = generation.as_str();
+        let started = OffsetDateTime::now_utc();
+        let (_dirs, store, peer) =
+            crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(Some(RebalanceMeta {
+                id: id.to_owned(),
+                pool_stats: vec![
+                    RebalanceStats {
+                        participating: true,
+                        info: RebalanceInfo {
+                            status: RebalStatus::Started,
+                            start_time: Some(started),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    RebalanceStats::default(),
+                ],
+                ..Default::default()
+            }))
+            .await;
+        assert!(store.cancel_rebalance_admission_for_id(id).await.unwrap());
+        store.stop_rebalance_pending_peers(id, started).await.unwrap();
+        let pending = RebalanceMeta::read_admin_snapshot(&store).await.unwrap().unwrap();
+        assert_eq!(pending.pool_stats[0].info.status, RebalStatus::Stopped);
+        let receipt = pending.stop_propagation_snapshot().unwrap().unwrap();
+        assert_eq!(receipt.stop_attempt_at, Some(started));
+        assert!(receipt.terminal_reload_attempt_at.is_none());
+        assert!(!pending.has_terminal_topology());
+        peer.load_rebalance_meta().await.unwrap();
+        next_noop(&peer);
+        let blocked = peer
+            .init_rebalance_start_for_request(Uuid::new_v4(), Some(id.to_owned()), maintenance_lease(&peer, false))
+            .await;
+        assert!(matches!(blocked, Err(Error::RebalanceAlreadyRunning)));
+
+        let mut update = RebalanceStopPropagationRecord {
+            stop_attempt_at: Some(started),
+            stop_failures: vec!["peer stop timeout".to_owned()],
+            terminal_reload_attempt_at: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        store.record_rebalance_stop_propagation(id, update.clone()).await.unwrap();
+        // A delayed ordinary stop cannot discard a prior failed acknowledgement.
+        store.stop_rebalance_for_id(Some(id)).await.unwrap();
+        let failed = RebalanceMeta::read_admin_snapshot(&store).await.unwrap().unwrap();
+        assert_eq!(failed.stop_propagation_snapshot().unwrap(), Some(update.clone()));
+        update.stop_failures.clear();
+        update.terminal_reload_failures.push("peer reload timeout".to_owned());
+        store.record_rebalance_stop_propagation(id, update.clone()).await.unwrap();
+        let reloading = RebalanceMeta::read_admin_snapshot(&store).await.unwrap().unwrap();
+        assert_eq!(reloading.stop_propagation_snapshot().unwrap(), Some(update.clone()));
+        assert!(!reloading.has_terminal_topology());
+
+        let stale = update.clone();
+        update.terminal_reload_failures.clear();
+        update.terminal_reload_attempt_at = Some(OffsetDateTime::now_utc());
+        assert!(
+            store
+                .record_rebalance_stop_propagation("wrong-generation", update.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            RebalanceMeta::read_admin_snapshot(&store)
+                .await
+                .unwrap()
+                .unwrap()
+                .stop_propagation_snapshot()
+                .unwrap(),
+            Some(stale.clone())
+        );
+        store.record_rebalance_stop_propagation(id, update.clone()).await.unwrap();
+        store.record_rebalance_stop_propagation(id, stale).await.unwrap();
+        let confirmed = RebalanceMeta::read_admin_snapshot(&store).await.unwrap().unwrap();
+        assert!(confirmed.has_terminal_topology());
+        assert_eq!(confirmed.stop_propagation_snapshot().unwrap(), Some(update.clone()));
+        assert_eq!(confirmed.stopped_at, pending.stopped_at);
+
+        // The peer still caches an earlier pending receipt. Only the durable
+        // record under the activation fence decides whether rollover is safe.
+        next_noop(&peer);
+        let successor = peer.init_rebalance_start(Vec::new()).await.unwrap();
+        assert_ne!(successor, id);
+        assert!(store.record_rebalance_stop_propagation(id, update).await.is_err());
+        assert_eq!(RebalanceMeta::read_admin_snapshot(&peer).await.unwrap().unwrap().id, successor);
     }
 
     #[tokio::test]

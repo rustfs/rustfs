@@ -3456,22 +3456,9 @@ impl NotificationSys {
         })
     }
 
-    /// Stop the named run on the request's storage instance and its remote peers.
-    pub fn stop_rebalance_failures_for_store<'a>(
-        &'a self,
-        store: &'a Arc<crate::store::ECStore>,
-        expected_rebalance_id: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Vec<String>>> {
+    /// Propagate a stop without repeating the caller's durable local transition.
+    pub fn stop_rebalance_peer_failures<'a>(&'a self, expected_rebalance_id: Option<&'a str>) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move {
-            info!(
-                event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                action = "stop_rebalance",
-                state = "started",
-                "notification peer propagation"
-            );
-
             let mut failures = Vec::new();
 
             let mut futures = Vec::with_capacity(self.peer_clients.len());
@@ -3523,6 +3510,27 @@ impl NotificationSys {
                 }
             }
 
+            failures
+        })
+    }
+
+    /// Stop the named run on the request's storage instance and its remote peers.
+    pub fn stop_rebalance_failures_for_store<'a>(
+        &'a self,
+        store: &'a Arc<crate::store::ECStore>,
+        expected_rebalance_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            info!(
+                event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                action = "stop_rebalance",
+                state = "started",
+                "notification peer propagation"
+            );
+
+            let failures = self.stop_rebalance_peer_failures(expected_rebalance_id).await;
             let local_rebalance_id = match expected_rebalance_id {
                 Some(expected_id) => Some(expected_id.to_owned()),
                 None => store.current_rebalance_id().await,

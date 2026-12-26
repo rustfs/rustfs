@@ -893,13 +893,21 @@ pub(super) fn should_replace_rebalance_cleanup_warning(
 }
 
 pub(super) fn merge_rebalance_stop_propagation_error(remote: Option<String>, local: Option<String>) -> Option<String> {
-    if is_rebalance_stop_propagation_error(local.as_deref()) {
-        local
-    } else if is_rebalance_stop_propagation_error(remote.as_deref()) {
-        remote
-    } else {
-        None
+    if !is_rebalance_stop_propagation_error(remote.as_deref()) {
+        return local.filter(|message| is_rebalance_stop_propagation_error(Some(message)));
     }
+    // The same run can be observed by late workers and overlapping stop calls.
+    // Neither a stale checkpoint nor a new pending attempt supersedes a receipt.
+    let Some(previous) = remote.as_deref().and_then(decode_rebalance_stop_propagation_record) else {
+        return remote;
+    };
+    let Some(update) = local.as_deref().and_then(decode_rebalance_stop_propagation_record) else {
+        return remote;
+    };
+    if !previous.needs_confirmation() || (update.terminal_reload_attempt_at.is_none() && !update.has_failures()) {
+        return remote;
+    }
+    local
 }
 
 pub(super) fn merge_rebalance_pool_stats(remote: &mut RebalanceStats, local: &RebalanceStats) {
@@ -1079,6 +1087,7 @@ pub(super) fn stop_rebalance_meta_snapshot_for_id(
     meta: Option<&mut RebalanceMeta>,
     now: OffsetDateTime,
     expected_id: Option<&str>,
+    propagation_started: Option<OffsetDateTime>,
 ) -> Result<Option<RebalanceMeta>> {
     let Some(meta) = meta else {
         return Ok(None);
@@ -1094,10 +1103,24 @@ pub(super) fn stop_rebalance_meta_snapshot_for_id(
         )));
     }
 
+    let publish_pending = propagation_started.is_some() && meta.stop_propagation_snapshot()?.is_none();
     stop_rebalance_state(meta, now);
     // The caller holds the activation writer after admission was cancelled,
     // so all entry readers have drained and no later entry can be admitted.
     mark_started_rebalance_pools_stopped(meta, now);
+    if publish_pending {
+        let pending = encode_rebalance_stop_propagation_record(&RebalanceStopPropagationRecord {
+            stop_attempt_at: propagation_started,
+            ..Default::default()
+        });
+        for pool in meta
+            .pool_stats
+            .iter_mut()
+            .filter(|pool| pool.info.status == RebalStatus::Stopped)
+        {
+            pool.info.last_error = Some(pending.clone());
+        }
+    }
     meta.last_refreshed_at = Some(now);
     Ok(Some(meta.clone()))
 }
@@ -1139,20 +1162,18 @@ pub(super) fn stop_rebalance_meta_snapshot(meta: Option<&mut RebalanceMeta>, now
     Some(meta.clone())
 }
 
-pub(super) fn record_rebalance_stop_propagation_snapshot(
-    meta: Option<&mut RebalanceMeta>,
-    encoded_error: String,
-    now: OffsetDateTime,
-) -> Option<RebalanceMeta> {
-    meta.map(|meta| {
-        for pool_stat in meta.pool_stats.iter_mut() {
-            if pool_stat.participating || pool_stat.info.stopping || pool_stat.info.status == RebalStatus::Stopped {
-                pool_stat.info.last_error = Some(encoded_error.clone());
-            }
+pub(super) fn record_rebalance_stop_propagation_snapshot(meta: &mut RebalanceMeta, encoded_error: &str, now: OffsetDateTime) {
+    let stopped = meta.pool_stats.iter().any(|pool| pool.info.status == RebalStatus::Stopped);
+    for pool in &mut meta.pool_stats {
+        if pool.info.status == RebalStatus::Stopped {
+            pool.info.last_error =
+                merge_rebalance_stop_propagation_error(pool.info.last_error.take(), Some(encoded_error.to_owned()));
+        } else if !stopped && (pool.participating || pool.info.stopping) {
+            // Startup rollback may retain a propagation failure on a failed run.
+            pool.info.last_error = Some(encoded_error.to_owned());
         }
-        meta.last_refreshed_at = Some(now);
-        meta.clone()
-    })
+    }
+    meta.last_refreshed_at = Some(now);
 }
 
 #[cfg(test)]

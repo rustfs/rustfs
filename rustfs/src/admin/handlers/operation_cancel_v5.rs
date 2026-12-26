@@ -11,7 +11,7 @@ use super::operation_claims_v5::{
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, current_notification_system_for_context};
-use crate::admin::storage_api::rebalance::{RebalStatus, RebalanceStopPropagationRecord};
+use crate::admin::storage_api::rebalance::{RebalStatus, RebalanceMeta, RebalanceStopPropagationRecord};
 use crate::admin::utils::owned_json_response;
 use crate::kms_rekey;
 use crate::storage::storage_api::{ECStore, ecstore_error::Error as StorageError, with_config_object_write_lock};
@@ -226,51 +226,66 @@ async fn dispatch(
         .cancel_rebalance_admission_for_id(&id)
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))?;
-    if !should_propagate {
-        if !resume || notification.is_none() {
-            return Ok(());
-        }
-        // A prior attempt may have committed the local stop before recording
-        // peer acknowledgements. Resume only a stopped run without that record.
-        let metadata = store.rebalance_meta.read().await;
-        let current = metadata.as_ref().filter(|run| run.id == id).ok_or_else(not_found)?;
-        if !current.pool_stats.iter().any(|pool| pool.info.status == RebalStatus::Stopped)
-            || current
-                .stop_propagation_snapshot()
-                .map_err(|_| s3_error!(ServiceUnavailable))?
-                .is_some()
-        {
-            return Ok(());
-        }
-    }
     let Some(notification) = notification else {
-        return store
-            .stop_rebalance_for_id(Some(&id))
-            .await
-            .map_err(|_| s3_error!(ServiceUnavailable));
+        if should_propagate {
+            store
+                .stop_rebalance_for_id(Some(&id))
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable))?;
+        }
+        return Ok(());
     };
-    let stop_attempt_at = OffsetDateTime::now_utc();
-    let stop_failures = notification
-        .stop_rebalance_failures_for_store(store, Some(&id))
+    if should_propagate {
+        // Publish STOPPING with the local stop, before any peer can observe
+        // terminal metadata or an RPC acknowledgement can be lost.
+        store
+            .stop_rebalance_pending_peers(&id, OffsetDateTime::now_utc())
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+    }
+    let current = RebalanceMeta::read_admin_snapshot(store)
         .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?
+        .filter(|run| run.id == id)
+        .ok_or_else(not_found)?;
+    if !current.pool_stats.iter().any(|pool| pool.info.status == RebalStatus::Stopped) {
+        return Ok(());
+    }
+    let previous = current
+        .stop_propagation_snapshot()
         .map_err(|_| s3_error!(ServiceUnavailable))?;
+    let Some(mut record) = pending_propagation(previous, resume) else {
+        return Ok(());
+    };
+    if needs_peer_stop(&record) {
+        record.stop_attempt_at = Some(OffsetDateTime::now_utc());
+        record.stop_failures = notification.stop_rebalance_peer_failures(Some(&id)).await;
+    }
     let terminal_reload_attempt_at = OffsetDateTime::now_utc();
     let terminal_reload_failures = notification
         .load_rebalance_meta_failures(false)
         .await
         .unwrap_or_else(|_| vec!["terminal rebalance reload propagation failed".to_owned()]);
+    record.terminal_reload_attempt_at = Some(terminal_reload_attempt_at);
+    record.terminal_reload_failures = terminal_reload_failures;
     store
-        .record_rebalance_stop_propagation(
-            &id,
-            RebalanceStopPropagationRecord {
-                stop_attempt_at: Some(stop_attempt_at),
-                stop_failures,
-                terminal_reload_attempt_at: Some(terminal_reload_attempt_at),
-                terminal_reload_failures,
-            },
-        )
+        .record_rebalance_stop_propagation(&id, record)
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))
+}
+
+fn needs_peer_stop(record: &RebalanceStopPropagationRecord) -> bool {
+    !record.stop_failures.is_empty() || record.terminal_reload_attempt_at.is_none()
+}
+
+fn pending_propagation(record: Option<RebalanceStopPropagationRecord>, resume: bool) -> Option<RebalanceStopPropagationRecord> {
+    match record {
+        // A previously admitted cancellation on an older server may have
+        // stopped locally before it had a chance to publish a peer receipt.
+        None if resume => Some(RebalanceStopPropagationRecord::default()),
+        Some(record) if record.needs_confirmation() => Some(record),
+        _ => None,
+    }
 }
 
 pub(super) fn claim_error(error: StorageError) -> S3Error {
@@ -353,6 +368,26 @@ impl Operation for CancelOperationV5Handler {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn rebalance_recovery_only_retries_unconfirmed_stop_phases() {
+        assert!(pending_propagation(None, false).is_none());
+        assert!(needs_peer_stop(&pending_propagation(None, true).unwrap()));
+        let mut receipt = RebalanceStopPropagationRecord {
+            stop_attempt_at: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        assert!(needs_peer_stop(&pending_propagation(Some(receipt.clone()), false).unwrap()));
+        receipt.terminal_reload_attempt_at = Some(OffsetDateTime::now_utc());
+        receipt.stop_failures.push("unconfirmed".to_owned());
+        assert!(needs_peer_stop(&pending_propagation(Some(receipt.clone()), true).unwrap()));
+        receipt.stop_failures.clear();
+        receipt.terminal_reload_failures.push("unconfirmed".to_owned());
+        assert!(!needs_peer_stop(&pending_propagation(Some(receipt.clone()), false).unwrap()));
+        receipt.terminal_reload_failures.clear();
+        assert!(pending_propagation(Some(receipt.clone()), false).is_none());
+        assert!(pending_propagation(Some(receipt), true).is_none());
+    }
 
     #[test]
     fn cancel_request_accepts_an_omitted_request_id_but_not_null_or_duplicate_fields() {
