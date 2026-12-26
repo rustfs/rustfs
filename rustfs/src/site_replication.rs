@@ -1235,16 +1235,21 @@ pub(crate) async fn runtime_peer_admin_connection(peer: &PeerInfo) -> S3Result<P
 }
 
 pub(crate) async fn registered_peer_admin_connection(store: Arc<ECStore>, peer: &PeerInfo) -> S3Result<Option<PeerConnection>> {
-    use rustfs_site_replication::admin_endpoint::{ENDPOINTS_PATH, site_admin_endpoint_from_config};
+    use rustfs_site_replication::admin_endpoint::{ENDPOINTS_PATH, REQUIRED_REVISIONS_PATH, site_admin_endpoint_from_config};
+
+    async fn read_registration(store: Arc<ECStore>, path: &str) -> S3Result<Option<Vec<u8>>> {
+        match read_admin_config(store, path).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StorageError::ConfigNotFound) => Ok(None),
+            Err(err) => Err(ApiError::from(err).into()),
+        }
+    }
 
     let deployment_id =
         Uuid::parse_str(&peer.deployment_id).map_err(|_| s3_error!(InvalidRequest, "invalid site replication deployment ID"))?;
-    let bytes = match read_admin_config(store, ENDPOINTS_PATH).await {
-        Ok(bytes) => bytes,
-        Err(StorageError::ConfigNotFound) => return Ok(None),
-        Err(err) => return Err(ApiError::from(err).into()),
-    };
-    site_admin_endpoint_from_config(Some(&bytes), deployment_id)?
+    let required = read_registration(store.clone(), REQUIRED_REVISIONS_PATH).await?;
+    let bytes = read_registration(store, ENDPOINTS_PATH).await?;
+    site_admin_endpoint_from_config(bytes.as_deref(), required.as_deref(), deployment_id)?
         .map(|registration| registration.admin_connection(peer))
         .transpose()
 }

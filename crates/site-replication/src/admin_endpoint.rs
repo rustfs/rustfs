@@ -96,6 +96,95 @@ pub const SOURCE_DEPLOYMENT_ID: &str = "x-rustfs-source-deployment-id";
 /// Configuration object containing the deployment-keyed management registry.
 pub const ENDPOINTS_PATH: &str = "config/site-replication/admin-endpoints.json";
 
+/// An independent high-water mark lets a missing registry fail closed without
+/// breaking single-address peers, including legacy peers with real UUIDs.
+pub const REQUIRED_REVISIONS_PATH: &str = "config/site-replication/admin-required-revisions.json";
+
+type RequiredRevisions = BTreeMap<Uuid, NonZeroU64>;
+
+fn decode_required_revisions(bytes: Option<&[u8]>) -> S3Result<RequiredRevisions> {
+    let Some(bytes) = bytes else {
+        return Ok(BTreeMap::new());
+    };
+    let revisions: RequiredRevisions =
+        serde_json::from_slice(bytes).map_err(|_| s3_error!(InternalError, "invalid site replication management revisions"))?;
+    if revisions.contains_key(&Uuid::nil()) {
+        return Err(s3_error!(InternalError, "invalid site replication deployment ID"));
+    }
+    Ok(revisions)
+}
+
+fn require_revision(binding: Option<&SiteAdminEndpoint>, required: NonZeroU64) -> S3Result<()> {
+    if binding.is_none_or(|b| b.revision < required) {
+        return Err(s3_error!(
+            PreconditionFailed,
+            "site replication management registration is missing or stale; required revision {}",
+            required
+        ));
+    }
+    Ok(())
+}
+
+fn merge_revisions(required: &mut RequiredRevisions, bindings: &BTreeMap<Uuid, SiteAdminEndpoint>) -> bool {
+    let mut changed = false;
+    for (id, binding) in bindings {
+        if required.get(id).is_none_or(|revision| *revision < binding.revision) {
+            required.insert(*id, binding.revision);
+            changed = true;
+        }
+    }
+    changed
+}
+
+async fn stored_revisions(tx: &dyn ConfigObjectWriteTx) -> S3Result<RequiredRevisions> {
+    let saved = tx
+        .read_no_lock(REQUIRED_REVISIONS_PATH)
+        .await
+        .map_err(|_| s3_error!(InternalError, "failed to read site replication management revisions"))?;
+    decode_required_revisions(saved.as_deref())
+}
+
+async fn save_revisions(tx: &dyn ConfigObjectWriteTx, required: &RequiredRevisions) -> S3Result<()> {
+    let bytes = serde_json::to_vec(required)
+        .map_err(|_| s3_error!(InternalError, "failed to serialize site replication management revisions"))?;
+    tx.save_no_lock(REQUIRED_REVISIONS_PATH, bytes)
+        .await
+        .map_err(|_| s3_error!(InternalError, "failed to save site replication management revisions"))
+}
+
+/// Capture registrations written by peers predating revision tracking. Skip
+/// the write lock on steady-state reconciliation and on single-address sites.
+///
+/// # Errors
+/// Returns an error if storage is unavailable or either record is invalid.
+pub async fn migrate_site_admin_revisions(host: &dyn SiteReplicationHost) -> S3Result<()> {
+    let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
+    let bindings = decode_endpoints(bytes.as_deref())?;
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let saved = host.read_config(REQUIRED_REVISIONS_PATH).await.map_err(config_error)?;
+    let mut preview = decode_required_revisions(saved.as_deref())?;
+    if !merge_revisions(&mut preview, &bindings) {
+        return Ok(());
+    }
+    host.with_config_write_lock(
+        REQUIRED_REVISIONS_PATH.to_owned(),
+        Box::new(move |tx| {
+            Box::pin(async move {
+                let mut current = stored_revisions(tx.as_ref()).await?;
+                if merge_revisions(&mut current, &bindings) {
+                    save_revisions(tx.as_ref(), &current).await?;
+                }
+                Ok(Box::new(()) as crate::host::BoxedAny)
+            })
+        }),
+    )
+    .await
+    .map_err(config_error)??;
+    Ok(())
+}
+
 fn decode_endpoints(bytes: Option<&[u8]>) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
     let Some(bytes) = bytes else {
         return Ok(BTreeMap::new());
@@ -121,8 +210,8 @@ fn config_error(error: ConfigLockError) -> S3Error {
     }
 }
 
-/// Reads the endpoint registered for a deployment. Absence preserves the
-/// single-address peer protocol. Failed reads and invalid records propagate.
+/// Reads the endpoint registered for a deployment. Only peers without a
+/// registration history can fall back to the single-address protocol.
 ///
 /// # Errors
 ///
@@ -131,16 +220,25 @@ pub async fn load_site_admin_endpoint(
     host: &dyn SiteReplicationHost,
     deployment_id: Uuid,
 ) -> S3Result<Option<SiteAdminEndpoint>> {
+    let required = host.read_config(REQUIRED_REVISIONS_PATH).await.map_err(config_error)?;
     let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
-    site_admin_endpoint_from_config(bytes.as_deref(), deployment_id)
+    site_admin_endpoint_from_config(bytes.as_deref(), required.as_deref(), deployment_id)
 }
 
 /// Decodes a registry read by a caller using an explicit storage context.
 ///
 /// # Errors
-/// Returns an error for malformed bytes or a mismatched stored deployment ID.
-pub fn site_admin_endpoint_from_config(bytes: Option<&[u8]>, deployment_id: Uuid) -> S3Result<Option<SiteAdminEndpoint>> {
-    Ok(decode_endpoints(bytes)?.remove(&deployment_id))
+/// Returns an error for malformed records or a missing or stale registration.
+pub fn site_admin_endpoint_from_config(
+    bytes: Option<&[u8]>,
+    required: Option<&[u8]>,
+    deployment_id: Uuid,
+) -> S3Result<Option<SiteAdminEndpoint>> {
+    let binding = decode_endpoints(bytes)?.remove(&deployment_id);
+    if let Some(revision) = decode_required_revisions(required)?.get(&deployment_id) {
+        require_revision(binding.as_ref(), *revision)?;
+    }
+    Ok(binding)
 }
 
 /// Reads a consistent snapshot for operations that validate several peers.
@@ -148,8 +246,13 @@ pub fn site_admin_endpoint_from_config(bytes: Option<&[u8]>, deployment_id: Uuid
 /// # Errors
 /// Returns an error if the registry cannot be read or decoded.
 pub async fn load_site_admin_endpoints(host: &dyn SiteReplicationHost) -> S3Result<BTreeMap<Uuid, SiteAdminEndpoint>> {
+    let required = host.read_config(REQUIRED_REVISIONS_PATH).await.map_err(config_error)?;
     let bytes = host.read_config(ENDPOINTS_PATH).await.map_err(config_error)?;
-    decode_endpoints(bytes.as_deref())
+    let bindings = decode_endpoints(bytes.as_deref())?;
+    for (id, revision) in decode_required_revisions(required.as_deref())? {
+        require_revision(bindings.get(&id), revision)?;
+    }
+    Ok(bindings)
 }
 
 /// Finds the optional registration for the requested S3 connection before add
@@ -169,14 +272,14 @@ pub async fn find_site_admin_endpoint(
 
 /// Saves an operator-supplied management endpoint after the caller has
 /// authenticated and independently probed both origins. A revision of zero
-/// means the deployment must have no prior registration.
+/// means the deployment must have no prior registration or reserved revision.
 ///
 /// # Errors
 ///
 /// Returns an error if either origin fails policy, the probed identities
 /// disagree with the peer, the expected revision is stale, or storage fails.
 pub async fn save_verified_site_admin_endpoint(
-    host: &dyn SiteReplicationHost,
+    host: &'static dyn SiteReplicationHost,
     peer: &PeerInfo,
     admin_origin: &str,
     admin_ca_cert_pem: &str,
@@ -208,8 +311,19 @@ pub async fn save_verified_site_admin_endpoint(
         ENDPOINTS_PATH.to_owned(),
         Box::new(move |tx| {
             Box::pin(async move {
-                save_endpoint_under_lock(tx.as_ref(), expected_revision, endpoint).await?;
-                Ok(Box::new(()) as crate::host::BoxedAny)
+                // Always lock the registry before the revision object. Each
+                // write uses its own namespace's commit guard.
+                host.with_config_write_lock(
+                    REQUIRED_REVISIONS_PATH.to_owned(),
+                    Box::new(move |revisions| {
+                        Box::pin(async move {
+                            save_endpoint_under_lock(tx.as_ref(), revisions.as_ref(), expected_revision, endpoint).await?;
+                            Ok(Box::new(()) as crate::host::BoxedAny)
+                        })
+                    }),
+                )
+                .await
+                .map_err(config_error)?
             })
         }),
     )
@@ -220,6 +334,7 @@ pub async fn save_verified_site_admin_endpoint(
 
 async fn save_endpoint_under_lock(
     tx: &dyn ConfigObjectWriteTx,
+    revisions: &dyn ConfigObjectWriteTx,
     expected_revision: u64,
     endpoint: SiteAdminEndpoint,
 ) -> S3Result<()> {
@@ -228,7 +343,11 @@ async fn save_endpoint_under_lock(
         .await
         .map_err(|_| s3_error!(InternalError, "failed to read site replication management endpoint"))?;
     let mut bindings = decode_endpoints(bytes.as_deref())?;
-    let current = bindings.get(&endpoint.deployment_id).map_or(0, SiteAdminEndpoint::revision);
+    let mut required = stored_revisions(revisions).await?;
+    // Retain previously registered peers even if an older writer rewrites the
+    // registry. Never lower the floor when recovering a missing registration.
+    merge_revisions(&mut required, &bindings);
+    let current = required.get(&endpoint.deployment_id).map_or(0, |rev| rev.get());
     if current != expected_revision {
         return Err(s3_error!(PreconditionFailed, "site replication management endpoint revision changed"));
     }
@@ -241,9 +360,13 @@ async fn save_endpoint_under_lock(
             "site replication data origin is registered to another deployment"
         ));
     }
+    required.insert(endpoint.deployment_id, endpoint.revision);
     bindings.insert(endpoint.deployment_id, endpoint);
     let bytes = serde_json::to_vec(&bindings)
         .map_err(|_| s3_error!(InternalError, "failed to serialize site replication management endpoint"))?;
+    // A crash after reserving the revision blocks fallback. A fresh, verified
+    // registration can resume from that revision.
+    save_revisions(revisions, &required).await?;
     tx.save_no_lock(ENDPOINTS_PATH, bytes)
         .await
         .map_err(|_| s3_error!(InternalError, "failed to save site replication management endpoint"))
@@ -369,8 +492,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_registration_never_restores_legacy_routing_or_resets_the_revision() {
+        let tx = ConfigTx::default();
+        let revisions = ConfigTx::default();
+        let id = Uuid::new_v4();
+        let legacy = Uuid::new_v4();
+        let endpoint = |revision| SiteAdminEndpoint {
+            deployment_id: id,
+            revision: NonZeroU64::new(revision).expect("fixture revision"),
+            data_origin: "https://data.example.com".into(),
+            admin_origin: "https://admin.example.com".into(),
+            admin_ca_cert_pem: String::new(),
+        };
+        save_endpoint_under_lock(&tx, &revisions, 0, endpoint(1))
+            .await
+            .expect("register");
+        let first = tx.read_no_lock(ENDPOINTS_PATH).await.expect("first registry");
+        let old_bindings = decode_endpoints(first.as_deref()).expect("previous registry");
+        let mut upgraded = RequiredRevisions::new();
+        assert!(merge_revisions(&mut upgraded, &old_bindings));
+        assert!(!merge_revisions(&mut upgraded, &old_bindings));
+        assert_eq!(upgraded[&id].get(), 1);
+        save_endpoint_under_lock(&tx, &revisions, 1, endpoint(2))
+            .await
+            .expect("rotate");
+        let floor = revisions
+            .read_no_lock(REQUIRED_REVISIONS_PATH)
+            .await
+            .expect("required revisions");
+        let mut latest = decode_required_revisions(floor.as_deref()).expect("newer revision");
+        assert!(!merge_revisions(&mut latest, &old_bindings), "stale migration must not undo rotation");
+        assert_eq!(latest[&id].get(), 2);
+        for registry in [None, Some(b"{}".as_slice()), first.as_deref()] {
+            let error = site_admin_endpoint_from_config(registry, floor.as_deref(), id)
+                .err()
+                .expect("missing or rolled-back entry");
+            assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+            assert!(
+                site_admin_endpoint_from_config(registry, floor.as_deref(), legacy)
+                    .expect("unrelated legacy peer")
+                    .is_none()
+            );
+        }
+        tx.delete_no_lock(ENDPOINTS_PATH).await.expect("lose registry");
+        assert!(save_endpoint_under_lock(&tx, &revisions, 0, endpoint(1)).await.is_err());
+        assert!(tx.read_no_lock(ENDPOINTS_PATH).await.expect("unchanged registry").is_none());
+        save_endpoint_under_lock(&tx, &revisions, 2, endpoint(3))
+            .await
+            .expect("verified recovery");
+        let restored = tx.read_no_lock(ENDPOINTS_PATH).await.expect("restored registry");
+        let floor = revisions
+            .read_no_lock(REQUIRED_REVISIONS_PATH)
+            .await
+            .expect("updated revisions");
+        assert_eq!(
+            site_admin_endpoint_from_config(restored.as_deref(), floor.as_deref(), id)
+                .expect("read recovery")
+                .expect("registered peer")
+                .revision(),
+            3
+        );
+    }
+
+    #[test]
+    fn corrupt_registration_history_never_enables_legacy_routing() {
+        let id = Uuid::new_v4();
+        for history in [
+            "null".to_owned(),
+            format!(r#"{{"{id}":0}}"#),
+            format!(r#"{{"{}":1}}"#, Uuid::nil()),
+            format!(r#"{{"{id}":18446744073709551616}}"#),
+        ] {
+            assert!(site_admin_endpoint_from_config(None, Some(history.as_bytes()), id).is_err());
+        }
+        assert!(
+            site_admin_endpoint_from_config(None, None, id)
+                .expect("no prior registration")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn persists_both_origins_and_fences_stale_updates() {
         let tx = ConfigTx::default();
+        let revisions = ConfigTx::default();
         let deployment_id = Uuid::new_v4();
         let peer = PeerInfo {
             deployment_id: deployment_id.to_string(),
@@ -385,10 +590,10 @@ mod tests {
             admin_ca_cert_pem: String::new(),
         };
         assert!(decode_endpoints(None).expect("legacy registration is absent").is_empty());
-        save_endpoint_under_lock(&tx, 0, endpoint(1, "https://admin.example.com:9001"))
+        save_endpoint_under_lock(&tx, &revisions, 0, endpoint(1, "https://admin.example.com:9001"))
             .await
             .expect("save initial registration");
-        let stale = save_endpoint_under_lock(&tx, 0, endpoint(1, "https://other.example.com:9001"))
+        let stale = save_endpoint_under_lock(&tx, &revisions, 0, endpoint(1, "https://other.example.com:9001"))
             .await
             .expect_err("stale registration must fail");
         assert_eq!(stale.code(), &S3ErrorCode::PreconditionFailed);
@@ -413,7 +618,10 @@ mod tests {
             ..endpoint(1, "https://elsewhere.example.com:9001")
         };
         assert_eq!(
-            save_endpoint_under_lock(&tx, 0, conflicting).await.unwrap_err().code(),
+            save_endpoint_under_lock(&tx, &revisions, 0, conflicting)
+                .await
+                .unwrap_err()
+                .code(),
             &S3ErrorCode::PreconditionFailed
         );
         let wrong_peer = PeerInfo {

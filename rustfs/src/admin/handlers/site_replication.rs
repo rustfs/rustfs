@@ -2175,6 +2175,19 @@ fn site_replication_reconcile_prerequisites_ready() -> BoxFuture<'static, bool> 
         if current_iam_handle().is_none() || current_object_store_handle().is_none() {
             return false;
         }
+        if rustfs_site_replication::admin_endpoint::migrate_site_admin_revisions(&crate::site_replication::HOST)
+            .await
+            .is_err()
+        {
+            warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                result = "management_revision_migration_failed",
+                "admin site replication state"
+            );
+            return false;
+        }
         if let Err(err) = migrate_collapsed_retry_queue_paths().await {
             warn!(
                 event = EVENT_ADMIN_SITE_REPLICATION_STATE,
