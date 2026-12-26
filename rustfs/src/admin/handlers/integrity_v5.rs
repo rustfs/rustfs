@@ -1,0 +1,213 @@
+// Copyright 2024 RustFS Team
+// Licensed under the Apache License, Version 2.0.
+
+//! Read-only projections of integrity admission, bounded inventory and durable checkpoints.
+
+use super::integrity::map_error;
+use super::pagination_v5::parse_query;
+use super::recovery_identity;
+use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
+use crate::admin::storage_api::bucket::{metadata::BucketMetadata, utils::check_valid_bucket_name_strict};
+use crate::admin::storage_api::integrity as service;
+use crate::admin::utils::owned_json_response;
+use http::{Method, StatusCode};
+use jiff::Timestamp;
+use matchit::Params;
+use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_s3_types::{S3Result, s3_error};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub(super) struct GetIntegrityReadinessV5Handler;
+pub(super) struct GetBucketIntegrityInventoryV5Handler;
+pub(super) struct GetIntegrityJobV5Handler;
+
+async fn authorize_read(req: &AdminRequest, action: AdminAction, bucket: Option<&str>) -> S3Result<Arc<AppContext>> {
+    if req.method() != Method::GET {
+        return Err(s3_error!(MethodNotAllowed));
+    }
+    if !req.body_is_known_empty() || (action != AdminAction::InspectDataAction && req.uri().query().is_some()) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    let scope = if let Some(bucket) = bucket {
+        check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+        if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket) {
+            return Err(s3_error!(NoSuchBucket));
+        }
+        AdminResourceScope::bucket(bucket)
+    } else {
+        AdminResourceScope::bucket_object("", "")
+    };
+    authorize_admin_envelope_with_context_and_scope(req.envelope(), vec![Action::AdminAction(action)], scope).await?;
+    let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    recovery_identity::require_active(req, &app)?;
+    Ok(app)
+}
+
+fn readiness(status: &service::Readiness) -> Value {
+    let mut blockers = Vec::new();
+    for (satisfied, field, reason) in [
+        (status.local_reader_supported, "localReaderSupported", "UNSUPPORTED_READER"),
+        (status.write_requested, "writeRequested", "WRITE_DISABLED"),
+        (status.fleet_operator_attested, "fleetOperatorAttested", "ATTESTATION_REQUIRED"),
+    ] {
+        if !satisfied {
+            blockers.push(json!({"field":field,"reason":reason}));
+        }
+    }
+    if !status.fleet_capability_verified {
+        for requirement in status.unverified_requirements {
+            blockers.push(json!({"field":"fleetCapabilityVerified","reason":requirement.to_ascii_uppercase()}));
+        }
+    }
+    json!({"name":"integrityReadiness","ready":status.new_writes_enabled_here && blockers.is_empty(),"blockers":blockers})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InventoryQuery {
+    prefix: Option<String>,
+}
+
+fn inventory_prefix(query: Option<&str>) -> S3Result<String> {
+    let InventoryQuery { prefix } = parse_query(query)?;
+    let prefix = prefix.unwrap_or_default();
+    if prefix.len() > 1024 || prefix.contains('\0') {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(prefix)
+}
+
+fn inventory(bucket: &str, prefix: &str, truncated: bool, items: impl IntoIterator<Item = service::Protection>) -> Value {
+    use service::Protection;
+    let scope = match (prefix.is_empty(), truncated) {
+        (true, false) => "BUCKET",
+        (true, true) => "BUCKET_FIRST_100_VERSIONS",
+        (false, false) => "PREFIX",
+        (false, true) => "PREFIX_FIRST_100_VERSIONS",
+    };
+    let mut view = json!({
+        "name":format!("buckets/{bucket}/integrityInventory"),
+        "sampleTime":Timestamp::now(),
+        "scope":scope,
+    });
+    // Count payloads without a usable independent commitment. A failed metadata
+    // observation cannot be treated as either a protected or a missing version.
+    let mut missing = 0;
+    for protection in items {
+        match protection {
+            Protection::Legacy | Protection::InvalidDeclaration => missing += 1,
+            Protection::IndependentCommitment | Protection::NoPayload => {}
+            Protection::Unknown => return view,
+        }
+    }
+    view["missingCount"] = json!(missing.to_string());
+    view
+}
+
+fn job_id(raw: &str) -> S3Result<Uuid> {
+    Uuid::parse_str(raw)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == raw)
+        .ok_or_else(|| s3_error!(InvalidArgument))
+}
+
+fn job_view(deployment: Uuid, bucket: &str, id: Uuid, job: &service::Job) -> S3Result<Value> {
+    use service::{ItemState, JobMode, JobState};
+    if job.bucket != bucket || job.id != id {
+        return Err(s3_error!(NoSuchKey));
+    }
+    let mode = match job.request.mode {
+        JobMode::Audit => "AUDIT",
+        JobMode::Migrate => "MIGRATE",
+    };
+    let state = match job.state {
+        JobState::Paused => "PAUSED",
+        JobState::Running => "RUNNING",
+        JobState::PauseRequested => "PAUSE_REQUESTED",
+        JobState::CancelRequested => "CANCEL_REQUESTED",
+        JobState::Cancelled => "CANCELLED",
+        JobState::Complete => "COMPLETED",
+        JobState::Failed => "FAILED",
+    };
+    let mut completed = 0;
+    let mut unverified = false;
+    for item in &job.results {
+        // The runner retries these three states on resume.
+        match item.state {
+            ItemState::Pending | ItemState::Prepared | ItemState::Unavailable => continue,
+            ItemState::Verified | ItemState::Migrated => {}
+            ItemState::Unsupported | ItemState::Mismatch | ItemState::Stale | ItemState::Conflict => unverified = true,
+        }
+        completed += 1;
+    }
+    let mut progress = json!({"state":state,"completed":completed.to_string(),"total":job.results.len().to_string()});
+    if job.state == JobState::Failed || job.last_error.is_some() {
+        progress["lastError"] = json!({"field":"job","reason":"INTEGRITY_JOB_FAILED"});
+    } else if unverified {
+        progress["lastError"] = json!({"field":"results","reason":"INTEGRITY_ITEM_NOT_VERIFIED"});
+    }
+    let revision = serde_json::to_vec(&(
+        "rustfs.admin.v5.integrityJob",
+        deployment,
+        bucket,
+        job.bucket_incarnation,
+        id,
+        job.revision,
+    ))
+    .map_err(|_| s3_error!(InternalError))?;
+    let digest = faster_hex::hex_string(&Sha256::digest(revision));
+    Ok(json!({
+        "name":format!("buckets/{bucket}/integrityJobs/{id}"),
+        "mode":mode,
+        "progress":progress,
+        "etag":format!("\"{digest}\""),
+    }))
+}
+
+#[async_trait::async_trait]
+impl Operation for GetIntegrityReadinessV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        authorize_read(&req, AdminAction::ServerInfoAdminAction, None).await?;
+        owned_json_response(StatusCode::OK, &readiness(&service::readiness()))
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for GetBucketIntegrityInventoryV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidArgument))?;
+        let app = authorize_read(&req, AdminAction::InspectDataAction, Some(bucket)).await?;
+        let prefix = inventory_prefix(req.uri().query())?;
+        let page = service::inventory(app.object_store(), bucket, &prefix, None, None, 100)
+            .await
+            .map_err(map_error)?;
+        recovery_identity::require_active(&req, &app)?;
+        let view = inventory(bucket, &prefix, page.is_truncated, page.items.iter().map(|item| item.protection));
+        owned_json_response(StatusCode::OK, &view)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for GetIntegrityJobV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidArgument))?;
+        let app = authorize_read(&req, AdminAction::DescribeBatchJobAction, Some(bucket)).await?;
+        let id = job_id(params.get("job").ok_or_else(|| s3_error!(InvalidArgument))?)?;
+        let store = app.object_store();
+        let deployment = store.id;
+        recovery_identity::check(req.headers(), req.uri().query(), deployment)?;
+        let job = service::get_job(store, bucket, id).await.map_err(map_error)?;
+        recovery_identity::require_active(&req, &app)?;
+        let view = job_view(deployment, bucket, id, &job)?;
+        owned_json_response(StatusCode::OK, &view).map(|response| recovery_identity::attach(response, deployment))
+    }
+}
+
+#[cfg(test)]
+mod tests;
