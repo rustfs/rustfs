@@ -843,6 +843,28 @@ fn execute_restore_abort<'a>(
     })
 }
 
+/// Check the same prerequisites as export without creating a bundle or
+/// exposing the storage paths, key identifiers or a backend failure message.
+pub(super) async fn export_readiness(manager: &KmsServiceManager, deployment: Option<&str>) -> S3Result<&'static str> {
+    let snapshot = manager.admin_snapshot(false);
+    let config = manager.get_config().await;
+    if manager.admin_snapshot(false).revision != snapshot.revision {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let Some(config) = config else {
+        return Ok("NOT_CONFIGURED");
+    };
+    if !matches!(config.backend, KmsBackend::Local)
+        || declared_responsibility(&config.backend) != Some(BackupResponsibility::FullMaterial)
+    {
+        return Ok("UNSUPPORTED");
+    }
+    if snapshot.service.is_none() || deployment.is_none_or(str::is_empty) || BackupEnvironment::from_env(&config).is_err() {
+        return Ok("UNAVAILABLE");
+    }
+    Ok("READY")
+}
+
 fn backup_status() -> BoxFuture<'static, KmsBackupStatusResponse> {
     Box::pin(async move {
         let Some(service_manager) = current_kms_runtime_service_manager() else {

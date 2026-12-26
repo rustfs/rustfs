@@ -14,9 +14,11 @@
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::{
-    auth::authorize_admin_envelope,
+    auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_context_and_scope},
     router::{AdminOperation, S3Router},
+    runtime_sources::{app_context_from_envelope, current_app_context},
     storage_api::s3::{S3Error, S3ErrorCode, S3Result},
+    utils::owned_json_response,
 };
 use crate::server::{
     ADMIN_PREFIX,
@@ -27,7 +29,10 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::Method;
 use matchit::Params;
 use rustfs_policy::policy::{action::Action, action::AdminAction};
-use rustfs_s3_types::Body;
+use rustfs_s3_types::{Body, s3_error};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub fn register_tls_certificate_routes(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     router.insert(
@@ -44,6 +49,7 @@ pub fn register_tls_certificate_routes(router: &mut S3Router<AdminOperation>) ->
 }
 
 pub struct CertificateStateHandler;
+pub(super) struct GetTlsCertificateV5Handler;
 pub struct PublishCertificateHandler;
 
 fn require_native_tls(req: &AdminRequest) -> S3Result<()> {
@@ -104,6 +110,54 @@ impl Operation for CertificateStateHandler {
 }
 
 #[async_trait::async_trait]
+impl Operation for GetTlsCertificateV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if !req.body_is_known_empty() || req.uri().query().is_some_and(|query| !query.is_empty()) {
+            return Err(s3_error!(InvalidArgument));
+        }
+        authorize_admin_envelope_with_context_and_scope(
+            req.envelope(),
+            vec![Action::AdminAction(AdminAction::TLSCertificateStatusAdminAction)],
+            AdminResourceScope::bucket_object("", ""),
+        )
+        .await?;
+        require_native_tls(&req)?;
+        // The active TLS publication belongs to this process, not to an
+        // independently installed request context.
+        let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let active = || current_app_context().is_some_and(|current| Arc::ptr_eq(&current, &app));
+        if req.envelope().server_context().is_none() || !active() {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        let path = tls_path().map_err(|_| s3_error!(ServiceUnavailable))?;
+        let state = tls_publish::certificate_state(path)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        if !active() {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        owned_json_response(StatusCode::OK, &certificate_view(&state)?)
+    }
+}
+
+fn certificate_view(state: &tls_publish::CertificateState) -> S3Result<Value> {
+    // An issued generation may still be waiting for the listener to reload it.
+    if state.observed_certificate_fingerprint.as_deref() != Some(state.certificate_fingerprint.as_str()) {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let expires = OffsetDateTime::from_unix_timestamp(state.not_after_unix)
+        .map_err(|_| s3_error!(ServiceUnavailable))?
+        .format(&Rfc3339)
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    Ok(json!({
+        "name": "tlsCertificate",
+        "fingerprint": state.certificate_fingerprint,
+        "expireTime": expires,
+        "revision": state.target_revision,
+    }))
+}
+
+#[async_trait::async_trait]
 impl Operation for PublishCertificateHandler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_certificate_request(&req, AdminAction::TLSCertificatePublishAdminAction).await?;
@@ -151,6 +205,31 @@ mod tests {
                 .code(),
             &S3ErrorCode::AccessDenied
         );
+    }
+
+    #[test]
+    fn v5_certificate_state_reports_only_the_observed_leaf_and_matching_revision() {
+        let fingerprint = "ce".repeat(32);
+        let mut state = tls_publish::CertificateState {
+            schema_version: tls_publish::SCHEMA,
+            resource_id: tls_publish::RESOURCE,
+            target_revision: "revision-a".to_string(),
+            certificate_fingerprint: fingerprint.clone(),
+            not_after_unix: 1_735_689_600,
+            last_issuance_id: Some(uuid::Uuid::new_v4()),
+            observed_certificate_fingerprint: Some(fingerprint.clone()),
+        };
+        assert_eq!(
+            certificate_view(&state).unwrap(),
+            json!({"name":"tlsCertificate","fingerprint":fingerprint,"expireTime":"2025-01-01T00:00:00Z","revision":"revision-a"})
+        );
+        for observed in [None, Some("ab".repeat(32))] {
+            state.observed_certificate_fingerprint = observed;
+            assert_eq!(certificate_view(&state).unwrap_err().code(), &S3ErrorCode::ServiceUnavailable);
+        }
+        state.observed_certificate_fingerprint = Some(fingerprint);
+        state.not_after_unix = i64::MAX;
+        assert!(certificate_view(&state).is_err());
     }
 
     #[test]

@@ -1656,6 +1656,45 @@
           }
         }
       },
+      "/kms/config": {
+        "get": {
+          "operationId": "GetKmsConfig",
+          "description": "Read the running service's cache settings and default key with kms:Configure. The revision matches the configuration ETag in GetKms. No credential, endpoint or filesystem path is returned.",
+          "responses": {
+            "200": {
+              "description": "Cache settings and credential presence without secret material.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsConfig"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kms/backupStatus": {
+        "get": {
+          "operationId": "GetKmsBackupStatus",
+          "description": "Read local backup readiness with kms:Backup. READY requires a running supported backend, a deployment identity and a valid backup configuration. No bundle is created or selected.",
+          "responses": {
+            "200": {
+              "description": "Backup readiness without key identifiers, locations or backend errors.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BackupStatus"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/tlsCertificate": {
+        "get": {
+          "operationId": "GetTlsCertificate",
+          "description": "Read the certificate currently observed by the native TLS listener with admin:TLSCertificateStatus. Forwarded protocol headers do not satisfy this requirement. Returns 503 if no active publication matches the listener.",
+          "responses": {
+            "200": {
+              "description": "The observed leaf fingerprint, expiration time and matching target revision.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TlsCertificate"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/kms/rekeyStatus": {
         "get": {
           "operationId": "GetKmsRekeyStatus",
@@ -4286,6 +4325,48 @@
           }
         },
         "KmsProvider": {"type": "string", "enum": ["unknown", "local", "static", "vault-kv2", "vault-transit", "aws"]},
+        "KmsConfig": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "provider", "settings", "credentialsConfigured", "etag"],
+          "properties": {
+            "name": {"type": "string", "const": "kms/config"},
+            "provider": {"$ref": "#/components/schemas/KmsProvider"},
+            "settings": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["cacheEnabled", "cacheMaxKeys", "cacheTtlSeconds"],
+              "properties": {
+                "cacheEnabled": {"type": "boolean"},
+                "cacheMaxKeys": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+                "cacheTtlSeconds": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+              }
+            },
+            "credentialsConfigured": {"type": "boolean", "description": "Whether the backend has an explicit credential source. Ambient AWS credentials are not inspected."},
+            "etag": {"$ref": "#/components/schemas/Etag"},
+            "defaultKey": {"type": "string"}
+          }
+        },
+        "BackupStatus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "state"],
+          "properties": {
+            "name": {"type": "string", "const": "kms/backupStatus"},
+            "state": {"type": "string", "enum": ["NOT_CONFIGURED", "UNSUPPORTED", "UNAVAILABLE", "READY"]}
+          }
+        },
+        "TlsCertificate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "fingerprint", "expireTime", "revision"],
+          "properties": {
+            "name": {"type": "string", "const": "tlsCertificate"},
+            "fingerprint": {"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "SHA-256 of the leaf certificate in DER format."},
+            "expireTime": {"type": "string", "format": "date-time"},
+            "revision": {"type": "string", "minLength": 1}
+          }
+        },
         "KmsConfigurationSummary": {
           "type": "object",
           "additionalProperties": false,
