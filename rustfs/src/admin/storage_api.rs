@@ -285,9 +285,10 @@ pub(crate) mod lifecycle {
         IlmRecoveryExportObservation, create_recovery_export, inspect_recovery_export_observation, load_recovery_export,
     };
     pub(crate) use super::ecstore_bucket::lifecycle::transition_transaction::{
-        TransitionOperatorDeleteResult, TransitionOperatorError, TransitionRecoveryRetryResult, TransitionRecoveryRetryStatus,
-        delete_transition_candidate_for_operator, finalize_missing_transition_transaction_for_operator,
-        inspect_transition_recovery_retry_for_operator, inspect_transition_transaction_for_operator,
+        TransitionOperatorDeleteResult, TransitionOperatorError, TransitionOperatorStatus, TransitionReconcileStep,
+        TransitionRecoveryRetryResult, TransitionRecoveryRetryStatus, delete_transition_candidate_for_operator,
+        finalize_missing_transition_transaction_for_operator, inspect_transition_recovery_retry_for_operator,
+        inspect_transition_transaction_for_operator, reconcile_transition_transaction_if_current,
         retry_transition_recovery_for_operator,
     };
 

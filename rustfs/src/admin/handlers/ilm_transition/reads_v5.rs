@@ -33,7 +33,7 @@ fn reply(req: &AdminRequest, store: &Arc<ECStore>, value: Value) -> S3Result<Adm
     owned_json_response(StatusCode::OK, &value)
 }
 
-fn identifier(raw: Option<&str>) -> S3Result<Uuid> {
+pub(super) fn identifier(raw: Option<&str>) -> S3Result<Uuid> {
     let raw = raw.ok_or_else(invalid)?;
     Uuid::parse_str(raw)
         .ok()
@@ -288,7 +288,7 @@ fn state_name(outcome: crate::admin::storage_api::lifecycle::LegacyTransitionSta
     }
 }
 
-fn transition_state_etag(
+pub(super) fn transition_state_etag(
     deployment: Uuid,
     incarnation: Uuid,
     record: &LegacyTransitionStateReconcileResponse,
