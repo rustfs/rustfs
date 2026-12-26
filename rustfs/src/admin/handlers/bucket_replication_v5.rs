@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Read replication settings and conditionally remove individual rules and unused targets.
+//! Read and conditionally update bucket replication rules and remote targets.
 
 use super::admin_v5::read_json_body;
 use super::bucket_settings_v5::{
@@ -48,6 +48,7 @@ mod save_request;
 
 pub(super) use operation::{GetOperationV5Handler, ListOperationResultsV5Handler, ListOperationsV5Handler};
 pub(super) use save::SaveBucketReplicationRuleV5Handler;
+pub(super) use save_request::target_write::{CreateReplicationTargetV5Handler, UpdateReplicationTargetV5Handler};
 
 pub(super) struct GetBucketReplicationV5Handler;
 pub(super) struct ListReplicationTargetsV5Handler;
@@ -447,8 +448,12 @@ fn target_etag(row: &BucketMetadata, arn: &str) -> String {
 }
 
 fn target(row: &BucketMetadata, target: &BucketTarget) -> Value {
+    target_at(row, target, row.bucket_targets_config_updated_at)
+}
+
+fn target_at(row: &BucketMetadata, target: &BucketTarget, updated: OffsetDateTime) -> Value {
     let name = format!("buckets/{}/replicationTargets/{}", row.name, target.arn);
-    let etag = target_etag(row, &target.arn);
+    let etag = revision(row, &name, updated, &[]);
     let endpoint = target.url().ok().map(|url| url.origin().ascii_serialization());
     without_nulls(json!({
         "name": name,

@@ -22,6 +22,8 @@ use rustfs_gateway_types::persistence::{
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Variant, Version};
 
+pub(super) mod target_write;
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct SaveRuleRequest {

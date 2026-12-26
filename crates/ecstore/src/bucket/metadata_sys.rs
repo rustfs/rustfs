@@ -3304,7 +3304,6 @@ impl BucketSettingsSnapshot {
     ) -> Result<ReplicationRuleCommit> {
         use super::metadata::BUCKET_REPLICATION_CONFIG;
 
-        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
         if request.id.is_nil() || rule_id.is_empty() || target_arn.is_empty() {
             return Err(Error::other("invalid replication commit record"));
         }
@@ -3318,6 +3317,46 @@ impl BucketSettingsSnapshot {
             .map(|targets| serde_json::to_vec(&targets))
             .transpose()
             .map_err(Error::other)?;
+        self.commit_replication_change(targets.is_some(), attempt, move |current| {
+            if let Some(targets) = targets {
+                current.update_config(BUCKET_TARGETS_FILE, targets)?;
+            }
+            let revision = current.update_config(BUCKET_REPLICATION_CONFIG, rules)?;
+            let commit = ReplicationRuleCommit {
+                request,
+                rule_id,
+                target_arn,
+                revision,
+            };
+            set_replication_rule_commit(current, &commit)?;
+            Ok(commit)
+        })
+        .await
+    }
+
+    /// Change only the targets, preserving the rule document and its pending operation receipt.
+    ///
+    /// # Errors
+    /// Rejects stale admission, unreadable configuration, disabled versioning and failed commits.
+    pub async fn replace_replication_targets(
+        &self,
+        targets: &BucketTargets,
+        attempt: Option<&crate::object_api::WriteCommitGuard>,
+    ) -> Result<OffsetDateTime> {
+        let targets = serde_json::to_vec(targets).map_err(Error::other)?;
+        self.commit_replication_change(true, attempt, move |current| current.update_config(BUCKET_TARGETS_FILE, targets))
+            .await
+    }
+
+    async fn commit_replication_change<T: Send>(
+        &self,
+        changes_targets: bool,
+        attempt: Option<&crate::object_api::WriteCommitGuard>,
+        apply: impl FnOnce(&mut BucketMetadata) -> Result<T> + Send,
+    ) -> Result<T> {
+        use super::metadata::BUCKET_REPLICATION_CONFIG;
+
+        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
         let (_topology, sys, guard) = self.lock_for_replace(expected).await?;
         let metadata_sys = sys.read().await.clone();
         let bucket = &self.bucket;
@@ -3344,8 +3383,9 @@ impl BucketSettingsSnapshot {
                         || current.bucket_targets_config_meta_json != expected.bucket_targets_config_meta_json
                         || current.bucket_targets_config_updated_at != expected.bucket_targets_config_updated_at
                         || current.bucket_targets_config_json != expected.bucket_targets_config_json
-                        || (targets.is_some()
-                            && (current.lock_enabled != expected.lock_enabled
+                        || (changes_targets
+                            && (current.versioning_config_xml != expected.versioning_config_xml
+                                || current.lock_enabled != expected.lock_enabled
                                 || current.object_lock_config_xml != expected.object_lock_config_xml))
                     {
                         return Err(Error::PreconditionFailed);
@@ -3364,17 +3404,7 @@ impl BucketSettingsSnapshot {
                     {
                         return Err(Error::ConfigNotFound);
                     }
-                    if let Some(targets) = targets {
-                        current.update_config(BUCKET_TARGETS_FILE, targets)?;
-                    }
-                    let revision = current.update_config(BUCKET_REPLICATION_CONFIG, rules)?;
-                    let commit = ReplicationRuleCommit {
-                        request,
-                        rule_id,
-                        target_arn,
-                        revision,
-                    };
-                    set_replication_rule_commit(&mut current, &commit)?;
+                    let commit = apply(&mut current)?;
                     let mut options = ObjectOptions {
                         max_parity: true,
                         write_completion: crate::object_api::WriteCompletion::TailDrained,
@@ -7176,6 +7206,91 @@ mod tests {
         current.replace_notification(empty.clone()).await.unwrap();
         let updated = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
         assert_eq!(updated.metadata().unwrap().notification_config_xml, empty);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn replication_target_snapshot_preserves_rules_and_fences_concurrent_writes_and_recreation() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-replication-target";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let versioning = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, versioning.to_vec())
+            .await
+            .unwrap();
+        let initial = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let mut targets = BucketTargets {
+            targets: vec![BucketTarget {
+                arn: "arn:rustfs:replication::target:replica".to_owned(),
+                endpoint: "https://destination.example".to_owned(),
+                target_bucket: "replica".to_owned(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            }],
+        };
+        let rules = std::str::from_utf8(NEW_WRITER_REPLICATION_XML)
+            .unwrap()
+            .replace("arn:aws:iam::111122223333:role/replication-role", "")
+            .replace("arn:aws:s3:::replica-bucket", &targets.targets[0].arn)
+            .into_bytes();
+        let commit = initial
+            .replace_replication_with_targets(
+                rules.clone(),
+                Some(targets.clone()),
+                ReplicationRuleRequest {
+                    id: Uuid::new_v4(),
+                    caller_digest: [7; 32],
+                },
+                "example-rule".to_owned(),
+                targets.targets[0].arn.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        let observed = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        targets.targets[0].replication_sync = true;
+        let revision = observed.replace_replication_targets(&targets, None).await.unwrap();
+        assert!(matches!(
+            observed.replace_replication_targets(&targets, None).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let changed = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let row = changed.metadata().unwrap();
+        assert_eq!(row.replication_config_xml, rules);
+        assert_eq!(row.replication_config_updated_at, commit.revision);
+        assert_eq!(changed.replication_rule_commit().unwrap(), Some(commit));
+        assert_eq!(row.bucket_targets_config_json, serde_json::to_vec(&targets).unwrap());
+        assert_eq!(row.bucket_targets_config_updated_at, revision);
+
+        // An external S3 write does not change the target etag, but it does invalidate admission.
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::BUCKET_REPLICATION_CONFIG,
+                NEW_WRITER_REPLICATION_XML.to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            changed.replace_replication_targets(&BucketTargets::default(), None).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let before_delete = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert_eq!(before_delete.metadata().unwrap().bucket_targets_config_updated_at, revision);
+        store.delete_bucket(bucket, &DeleteBucketOptions::default()).await.unwrap();
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, versioning.to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(
+            before_delete.replace_replication_targets(&targets, None).await,
+            Err(Error::PreconditionFailed | Error::BucketNotFound(_))
+        ));
+        let recreated = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert!(recreated.metadata().unwrap().bucket_targets_config_json.is_empty());
     }
 
     #[tokio::test]

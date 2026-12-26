@@ -31,9 +31,9 @@ use url::Host;
 
 pub(in crate::admin::handlers) struct SaveBucketReplicationRuleV5Handler;
 
-impl PreparedSave {
-    async fn validate_target_change(&mut self, bucket: &str) -> S3Result<()> {
-        let PreparedDestination::Replace { targets, index } = &mut self.destination else {
+impl PreparedDestination {
+    pub(super) async fn validate_target_change(&mut self, bucket: &str) -> S3Result<()> {
+        let Self::Replace { targets, index } = self else {
             return Ok(());
         };
         let target = &mut targets.targets[*index];
@@ -182,7 +182,7 @@ async fn save_rule(
     if let PreparedDestination::Replace { targets, index } = &plan.destination {
         check_target_not_owned_by_site(row.bucket_target_config.as_ref(), &targets.targets[*index]).await?;
     }
-    plan.validate_target_change(bucket).await?;
+    plan.destination.validate_target_change(bucket).await?;
 
     authenticate_settings_request(req).await?;
     if caller_digest(req)? != request.caller_digest {
@@ -311,7 +311,7 @@ async fn authorize_save(
     Ok(())
 }
 
-async fn check_target_not_owned_by_site(current: Option<&BucketTargets>, target: &BucketTarget) -> S3Result<()> {
+pub(super) async fn check_target_not_owned_by_site(current: Option<&BucketTargets>, target: &BucketTarget) -> S3Result<()> {
     let previous = current.and_then(|targets| targets.targets.iter().find(|previous| previous.arn == target.arn));
     if configured_peer_target(target).await
         || (match previous {
