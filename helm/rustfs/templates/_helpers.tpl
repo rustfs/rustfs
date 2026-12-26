@@ -413,26 +413,6 @@ Render RUSTFS_SERVER_DOMAINS
 {{- join "," $domains -}}
 {{- end -}}
 
-{{/* Render an mTLS probe command
-*/}}
-
-{{- define "rustfs.probeCommand" -}}
-{{- $root := .root -}}
-{{- $endpointPath := .endpointPath -}}
-{{- $endpoint_port := $root.Values.service.endpoint.port | default 9000 -}}
-{{- $console_port := $root.Values.service.console.port | default 9001 -}}
-{{- $args := "-skf" -}}
-
-{{- if and $root.Values.mtls.enabled -}}
-  {{- $args = printf "%s --cert %s --key %s" $args $root.Values.mtls.clientCertPath $root.Values.mtls.clientKeyPath -}}
-{{- end -}}
-- /bin/sh
-- -c
-- |
-  curl {{ $args }} https://127.0.0.1:{{ $endpoint_port }}{{ $endpointPath }} && \
-  curl {{ $args }} https://127.0.0.1:{{ $console_port }}/rustfs/console/health
-{{- end -}}
-
 {{/*
 Render liveness and readiness probe for http and https
 */}}
@@ -462,7 +442,13 @@ readinessProbe:
   {{- if .Values.mtls.enabled }}
   exec:
     command:
-{{ include "rustfs.probeCommand" (dict "root" . "endpointPath" "/health/ready") | nindent 6 }}
+      - curl
+      - -skf
+      - --cert
+      - {{ .Values.mtls.clientCertPath | quote }}
+      - --key
+      - {{ .Values.mtls.clientKeyPath | quote }}
+      - https://127.0.0.1:{{ .Values.service.endpoint.port | default 9000 }}/health/ready
   {{- else }}
   httpGet:
     path: /health/ready
