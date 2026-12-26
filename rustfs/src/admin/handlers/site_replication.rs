@@ -7091,6 +7091,15 @@ fn apply_iam_item(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
             SR_IAM_ITEM_STS_ACC | SR_IAM_ITEM_STS_ACC_LEGACY => {
                 return apply_iam_sts_account_item(&iam_sys, item.sts_credential).await;
             }
+            rustfs_madmin::SR_IAM_ITEM_CONSOLE_LOGOUT => {
+                let event = item
+                    .console_logout
+                    .ok_or_else(|| s3_error!(InvalidRequest, "consoleLogout is required"))?;
+                return iam_sys
+                    .revoke_console_sessions(&event)
+                    .await
+                    .map_err(|err| ApiError::from(err).into());
+            }
             "policy" | "policy-mapping" | "group-info" | "iam-user" | "service-account" => {}
             _ => {
                 return Err(s3_error!(
@@ -7351,7 +7360,7 @@ fn apply_iam_sts_account_item<'a>(
             ..Default::default()
         };
         iam_sys
-            .set_temp_user(&sts_credential.access_key, &cred, compatibility_policy)
+            .set_replicated_temp_user(&cred, compatibility_policy)
             .await
             .map_err(ApiError::from)?;
         Ok(())

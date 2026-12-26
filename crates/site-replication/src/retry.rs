@@ -508,6 +508,10 @@ pub fn iam_deletion_replay_matches(record: &SiteReplicationIamDeletionReplay, pe
 /// newer revision of one another.
 pub fn iam_item_deletion_entity(item: &SRIAMItem) -> Option<String> {
     match item.r#type.as_str() {
+        rustfs_madmin::SR_IAM_ITEM_CONSOLE_LOGOUT => item
+            .console_logout
+            .as_ref()
+            .map(|event| format!("oidc-console-logout:{}", event.id)),
         "policy" if item.policy.is_none() => Some(iam_policy_deletion_mark_entity(&item.name)),
         "iam-user" => item
             .iam_user
@@ -543,6 +547,11 @@ pub fn iam_item_deletion_entity(item: &SRIAMItem) -> Option<String> {
 /// yields one entity per removed member so a stale re-add of that member can
 /// be judged, and a group delete (no members) yields the group itself.
 pub fn iam_item_deletion_mark_entities(item: &SRIAMItem) -> Vec<String> {
+    // The receiving IAM index keeps the expiring cutoff for late STS grants.
+    // Only failed deliveries need a record in site replication state.
+    if item.r#type == rustfs_madmin::SR_IAM_ITEM_CONSOLE_LOGOUT {
+        return Vec::new();
+    }
     if item.r#type == "group-info" {
         let Some(update) = item
             .group_info

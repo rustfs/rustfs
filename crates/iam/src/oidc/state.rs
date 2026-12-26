@@ -63,7 +63,7 @@ impl OidcStateStore {
         let cache = Cache::builder()
             .max_capacity(OIDC_STATE_CAPACITY)
             .eviction_policy(EvictionPolicy::lru())
-            .time_to_live(Duration::from_secs(300)) // 5 minute TTL
+            .time_to_live(Duration::from_secs(crate::federation::CONSOLE_AUTH_STATE_TTL_SECS))
             .build();
         let logout_cache = Cache::builder()
             .max_capacity(OIDC_STATE_CAPACITY)

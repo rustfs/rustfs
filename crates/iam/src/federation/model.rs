@@ -164,8 +164,35 @@ impl fmt::Debug for OpaqueLogoutContinuation {
     }
 }
 
+/// Additional context from a verified Console ID token. Web identity grants
+/// cannot opt in to Console logout by presenting similarly named claims.
+pub struct ConsoleSession {
+    pub(crate) client_id: String,
+    pub(crate) sid: Option<String>,
+    pub(crate) issued_at: i64,
+}
+
+impl std::fmt::Debug for ConsoleSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleSession").finish_non_exhaustive()
+    }
+}
+
+/// Constructed only after verifying the provider's signed logout event.
+pub struct VerifiedLogout {
+    pub(crate) provider_id: String,
+    pub(crate) issuer: String,
+    pub(crate) client_id: String,
+    pub(crate) subject: Option<String>,
+    pub(crate) sid: Option<String>,
+    pub(crate) issued_at: i64,
+    pub(crate) expires_at: time::OffsetDateTime,
+    pub(crate) jti: String,
+}
+
 #[derive(Debug)]
 pub struct FederatedSessionTransaction {
+    pub console: Option<ConsoleSession>,
     pub authorization: FederatedAuthorization,
     pub duration_seconds: usize,
     pub session_policy: Option<String>,

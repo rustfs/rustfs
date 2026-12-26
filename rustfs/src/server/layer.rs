@@ -167,7 +167,11 @@ fn is_object_zip_download_path(path: &str) -> bool {
 fn is_oidc_sensitive_query_path(path: &str) -> bool {
     path.strip_prefix(ADMIN_PREFIX)
         .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
-        .is_some_and(|path| path.starts_with("/v3/oidc/callback/") || has_path_prefix(path, "/v3/oidc/logout"))
+        .is_some_and(|path| {
+            path.starts_with("/v3/oidc/callback/")
+                || has_path_prefix(path, "/v3/oidc/logout")
+                || has_path_prefix(path, "/v3/oidc/backchannel-logout")
+        })
 }
 
 /// Tower middleware layer that creates a canonical [`RequestContext`] from HTTP headers
@@ -4274,6 +4278,10 @@ pub(in crate::server) mod tests {
                 "/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
                 "/rustfs/admin/v3/oidc/logout?logout_token=redacted",
             ),
+            (
+                "/minio/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/minio/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
+            ),
         ] {
             let request = Request::builder().method(Method::GET).uri(uri).body(()).expect("request");
             let context = RequestLogContext::from_request(&request);
@@ -4322,6 +4330,14 @@ pub(in crate::server) mod tests {
             (
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/minio/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/tools/rustfs/api/minio/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
             ),
             (
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/?logout_token=signed-logout-token",

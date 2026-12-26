@@ -86,6 +86,69 @@ fn host_with_router(mut router: S3Router<AdminOperation>) -> GatewayStack {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn oidc_backchannel_logout_reaches_the_form_handler_without_sigv4() {
+    let mut router = S3Router::new(false);
+    crate::admin::handlers::oidc::register_oidc_route(&mut router).unwrap();
+    let stack = super::super::control_plane::assemble(
+        assembly(),
+        Arc::new(ScriptedIam { ready: true }),
+        root().source(),
+        Arc::new(router),
+    )
+    .unwrap();
+    for prefix in ["/rustfs/admin", "/minio/admin"] {
+        let path = format!("{prefix}/v3/oidc/backchannel-logout/default");
+        for (mime, payload) in [
+            ("application/json", "logout_token=invalid".to_string()),
+            (
+                "application/x-www-form-urlencoded; charset=utf-8",
+                "logout_token=one&logout_token=two".to_string(),
+            ),
+            ("application/x-www-form-urlencoded", "logout_token=invalid".to_string()),
+            ("application/x-www-form-urlencoded", "x".repeat(32769)),
+        ] {
+            let request = super::request(Method::POST, &path)
+                .header("content-type", mime)
+                .header("content-length", payload.len())
+                .body(http_body_util::Full::new(Bytes::from(payload)))
+                .unwrap();
+            let (status, headers, body) = answer_request_full(&stack, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert_eq!(headers[http::header::CACHE_CONTROL], "no-store");
+            assert!(body.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn set_group_status_raw_and_encoded_queries_dispatch_via_control_plane() {
+    let mut router = S3Router::new(false);
+    router
+        .insert(Method::PUT, "/rustfs/admin/v3/set-group-status", AdminOperation(&PROBE))
+        .expect("set-group-status probe route");
+    let stack = host_with_router(router);
+
+    for prefix in ["/rustfs/admin", "/minio/admin"] {
+        let path = format!("{prefix}/v3/set-group-status");
+        for query in [
+            "group=ops&status=enabled",
+            "group=ops&status=%65nabled",
+            "group=ops&status=disabled",
+            "group=ops&status=%64isabled",
+        ] {
+            SEEN.lock().expect("probe lock").clear();
+            let (status, _, body) = answer_request(&stack, signed(Method::PUT, &path, query)).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, "probe"), "{path}?{query}");
+            let seen = std::mem::take(&mut *SEEN.lock().expect("probe lock"));
+            assert_eq!(seen.len(), 1, "{path}?{query}");
+            assert!(seen[0].contains(&format!("{path}?{query}")), "{:?}", seen);
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn only_oidc_redirects_set_and_clear_the_browser_state_cookie() {
     const AUTHORIZE: &str = "/rustfs/admin/v3/oidc/authorize/default";
     const CALLBACK: &str = "/rustfs/admin/v3/oidc/callback/default";

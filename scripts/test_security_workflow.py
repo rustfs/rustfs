@@ -262,6 +262,32 @@ class SecurityWorkflowTests(WorkflowSteps, unittest.TestCase):
                 if missing:
                     self.assertIn(f"missing required STS field: {missing}", result.stderr)
 
+    def test_oidc_revocation_requires_an_unknown_key_before_expiration(self):
+        source = (ROOT / "scripts/test/oidc_keycloak_live.sh").read_text()
+        start = source.index("assert_session_revoked() {")
+        guard = source[start:source.index("\n}", start) + 2]
+        script = guard + """
+s3_list_buckets() {
+  printf 'An error occurred (%s) when calling the ListBuckets operation\\n' "$ERROR_CODE" >"$5.err"
+  return 1
+}
+date() { echo 100; }
+assert_session_revoked localhost access secret token "$EXPIRATION" console
+"""
+        for code, expiration, expected in (
+            ("InvalidAccessKeyId", 101, 0),
+            ("InvalidAccessKeyId", 100, 1),
+            ("ExpiredToken", 101, 1),
+            ("AccessDenied", 101, 1),
+        ):
+            with self.subTest(code=code, expiration=expiration):
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", script],
+                    env={**self.env, "WORK_DIR": str(self.directory), "ERROR_CODE": code, "EXPIRATION": str(expiration)},
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_oidc_docker_access_and_cleanup_use_the_same_privileges(self):
         tools = self.directory / "docker-tools"
         tools.mkdir()

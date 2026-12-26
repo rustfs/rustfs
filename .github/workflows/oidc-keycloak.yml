@@ -21,7 +21,10 @@ on:
       - "crates/config/src/constants/oidc.rs"
       - "crates/iam/src/federation/**"
       - "crates/iam/src/oidc/**"
+      - "crates/iam/src/sys/console_sessions.rs"
+      - "crates/site-replication/src/retry.rs"
       - "rustfs/src/admin/handlers/oidc.rs"
+      - "rustfs/src/admin/service/federated_identity.rs"
       - "rustfs/src/admin/service/oidc_config.rs"
       - "rustfs/src/admin/handlers/sts.rs"
       - "scripts/test/oidc_keycloak_live.sh"
@@ -33,7 +36,10 @@ on:
       - "crates/config/src/constants/oidc.rs"
       - "crates/iam/src/federation/**"
       - "crates/iam/src/oidc/**"
+      - "crates/iam/src/sys/console_sessions.rs"
+      - "crates/site-replication/src/retry.rs"
       - "rustfs/src/admin/handlers/oidc.rs"
+      - "rustfs/src/admin/service/federated_identity.rs"
       - "rustfs/src/admin/service/oidc_config.rs"
       - "rustfs/src/admin/handlers/sts.rs"
       - "scripts/test/oidc_keycloak_live.sh"
@@ -90,7 +96,7 @@ jobs:
           python3 -m pip install --user --upgrade pip "awscurl==0.44"
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
-      - name: Run live Keycloak discovery, JWT and STS checks
+      - name: Run live Keycloak discovery, JWT, STS and multi-site Console back-channel logout checks
         run: bash scripts/test/oidc_keycloak_live.sh ./target/debug/rustfs
 
       - name: Upload service logs

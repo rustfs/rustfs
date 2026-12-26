@@ -54,8 +54,7 @@ const OIDC_STATE_LB_HINT: &str =
 /// Cookie that binds an in-flight login to the browser that started it. It carries the
 /// `state` issued by the authorize handler and is scoped to the callback URL.
 const OIDC_STATE_COOKIE: &str = "rustfs_oidc_state";
-/// Matches the TTL of the in-flight state store in `rustfs_iam::oidc`.
-const OIDC_STATE_COOKIE_MAX_AGE_SECS: u64 = 300;
+const OIDC_STATE_COOKIE_MAX_AGE_SECS: u64 = rustfs_iam::federation::CONSOLE_AUTH_STATE_TTL_SECS;
 const OIDC_STATE_COOKIE_MISMATCH: &str =
     "OIDC login was not started by this browser; start the login again and use the same host for authorize and callback";
 /// Per-client-IP rate limit on `/oidc/authorize/{provider_id}` so a single unauthenticated
@@ -71,7 +70,7 @@ static OIDC_AUTHORIZE_RATE_LIMITER: LazyLock<RateLimiter<Option<IpAddr>>> = Lazy
     })
 });
 
-fn oidc_authorize_client_ip(req: &AdminRequest) -> Option<IpAddr> {
+fn oidc_client_ip(req: &AdminRequest) -> Option<IpAddr> {
     req.policy_source_addr().map(|addr| addr.ip().to_canonical())
 }
 
@@ -80,7 +79,7 @@ fn check_oidc_authorize_rate_limit(
     req: &AdminRequest,
     provider_id: &str,
 ) -> Option<AdminResponse> {
-    let client_ip = oidc_authorize_client_ip(req);
+    let client_ip = oidc_client_ip(req);
     match limiter.check(&client_ip) {
         RateLimitDecision::Allowed => None,
         RateLimitDecision::Limited(throttle) => {
@@ -186,6 +185,11 @@ pub fn register_oidc_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
         AdminOperation(&OidcLogoutHandler {}),
     )?;
     r.insert(
+        Method::POST,
+        &format!("{ADMIN_PREFIX}/v3/oidc/backchannel-logout/{{provider_id}}"),
+        AdminOperation(&OidcBackchannelLogoutHandler {}),
+    )?;
+    r.insert(
         Method::GET,
         &format!("{ADMIN_PREFIX}/v3/oidc/config"),
         AdminOperation(&GetOidcConfigHandler {}),
@@ -209,15 +213,22 @@ pub fn register_oidc_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
     Ok(())
 }
 
-/// Returns true if the given path is an OIDC endpoint (requires unauthenticated access).
-pub fn is_oidc_path(path: &str) -> bool {
-    let public_prefixes = [ADMIN_PREFIX, MINIO_ADMIN_PREFIX];
-
-    public_prefixes.iter().any(|prefix| {
-        path == format!("{prefix}{OIDC_PUBLIC_PROVIDERS_SUFFIX}")
-            || path.starts_with(&format!("{prefix}{OIDC_AUTHORIZE_SUFFIX}"))
-            || path.starts_with(&format!("{prefix}{OIDC_CALLBACK_SUFFIX}"))
-            || path == format!("{prefix}{OIDC_LOGOUT_SUFFIX}")
+/// Public OIDC requests are authenticated by the provider protocol.
+pub fn is_oidc_path(method: &Method, path: &str) -> bool {
+    [ADMIN_PREFIX, MINIO_ADMIN_PREFIX].iter().any(|prefix| {
+        let Some(suffix) = path.strip_prefix(prefix) else { return false };
+        match *method {
+            Method::POST => suffix
+                .strip_prefix("/v3/oidc/backchannel-logout/")
+                .is_some_and(is_valid_provider_id),
+            Method::GET => {
+                matches!(suffix, OIDC_PUBLIC_PROVIDERS_SUFFIX | OIDC_LOGOUT_SUFFIX)
+                    || [OIDC_AUTHORIZE_SUFFIX, OIDC_CALLBACK_SUFFIX]
+                        .iter()
+                        .any(|prefix| suffix.strip_prefix(prefix).is_some_and(is_valid_provider_id))
+            }
+            _ => false,
+        }
     })
 }
 
@@ -631,6 +642,58 @@ impl Operation for OidcCallbackHandler {
             .parse()
             .map_err(|_| s3_error!(InternalError, "failed to construct console redirect URL"))?;
         Ok(AdminResponse::oidc_redirect(location, build_oidc_state_cookie("", &redirect_uri, 0)?))
+    }
+}
+
+const LOGOUT_FORM_LIMIT: usize = 32 * 1024;
+static LOGOUT_LIMITER: LazyLock<RateLimiter<Option<IpAddr>>> = LazyLock::new(|| {
+    RateLimiter::new(RateLimitQuota {
+        requests_per_minute: 600,
+        burst: 100,
+    })
+});
+
+fn logout_form_token(body: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    let mut tokens = url::form_urlencoded::parse(body).filter_map(|(name, value)| (name == "logout_token").then_some(value));
+    let token = tokens.next()?;
+    (!token.trim().is_empty() && tokens.next().is_none()).then_some(token)
+}
+
+pub struct OidcBackchannelLogoutHandler {}
+
+#[async_trait::async_trait]
+impl Operation for OidcBackchannelLogoutHandler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+        if let RateLimitDecision::Limited(throttle) = LOGOUT_LIMITER.check(&oidc_client_ip(&req)) {
+            apply_throttle_headers(&mut headers, LOGOUT_LIMITER.quota().requests_per_minute, &throttle);
+            return Ok(AdminResponse::with_headers(StatusCode::TOO_MANY_REQUESTS, Body::empty(), headers));
+        }
+        let response = |status| AdminResponse::with_headers(status, Body::empty(), headers);
+        let Some(provider_id) = params.get("provider_id").filter(|id| is_valid_provider_id(id)) else {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        };
+        let content_type = req
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        if !content_type.is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded")) {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        }
+        let Ok(body) = req.take_body().store_all_limited(LOGOUT_FORM_LIMIT).await else {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        };
+        let Some(token) = logout_form_token(&body) else {
+            return Ok(response(StatusCode::BAD_REQUEST));
+        };
+        let result = crate::admin::service::federated_identity::backchannel_logout(provider_id, &token).await;
+        Ok(response(if result.is_ok() {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        }))
     }
 }
 
@@ -1069,6 +1132,27 @@ mod tests {
         build_console_redirect_with_policy(None, access_key, secret_key, session_token, expiration, redirect_after, logout_token)
     }
 
+    // Discovery policy, IAM and peer notifications are process-wide. Give
+    // each mock issuer its own runtime, including when tests run together.
+    fn run_in_oidc_child(test: &str) -> bool {
+        const CHILD_ENV: &str = "RUSTFS_TEST_OIDC_HANDLER_CHILD";
+        if std::env::var(CHILD_ENV).as_deref() == Ok(test) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("admin::handlers::oidc::tests::{test}"), "--nocapture"])
+            .env(CHILD_ENV, test)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[tokio::test]
     async fn validate_handler_preserves_workload_null_and_console_endpoints() {
         use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
@@ -1077,24 +1161,7 @@ mod tests {
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // The outbound policy and IAM are initialized once per process.
-        const CHILD_ENV: &str = "RUSTFS_TEST_OIDC_VALIDATE_HANDLER_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "admin::handlers::oidc::tests::validate_handler_preserves_workload_null_and_console_endpoints",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_in_oidc_child("validate_handler_preserves_workload_null_and_console_endpoints") {
             return;
         }
 
@@ -1219,18 +1286,49 @@ mod tests {
 
     #[test]
     fn test_is_oidc_path() {
-        assert!(is_oidc_path("/rustfs/admin/v3/oidc/providers"));
-        assert!(is_oidc_path("/rustfs/admin/v3/oidc/authorize/okta"));
-        assert!(is_oidc_path("/rustfs/admin/v3/oidc/callback/okta"));
-        assert!(is_oidc_path("/minio/admin/v3/oidc/providers"));
-        assert!(is_oidc_path("/minio/admin/v3/oidc/authorize/okta"));
-        assert!(is_oidc_path("/minio/admin/v3/oidc/callback/okta"));
-        assert!(!is_oidc_path("/rustfs/admin/v3/oidc/config"));
-        assert!(!is_oidc_path("/rustfs/admin/v3/oidc/config/default"));
-        assert!(!is_oidc_path("/rustfs/admin/v3/oidc/validate"));
-        assert!(!is_oidc_path("/minio/admin/v3/oidc/config"));
-        assert!(!is_oidc_path("/rustfs/admin/v3/users"));
-        assert!(!is_oidc_path("/health"));
+        for prefix in [ADMIN_PREFIX, MINIO_ADMIN_PREFIX] {
+            let path = format!("{prefix}/v3/oidc/backchannel-logout/okta");
+            assert!(is_oidc_path(&Method::POST, &path));
+            assert!(!is_oidc_path(&Method::GET, &path));
+            assert!(!is_oidc_path(&Method::POST, &format!("{path}/extra")));
+            assert!(!is_oidc_path(&Method::POST, &format!("{prefix}/v3/oidc/logout")));
+        }
+        assert!(is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/providers"));
+        assert!(is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/authorize/okta"));
+        assert!(is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/callback/okta"));
+        assert!(is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/providers"));
+        assert!(is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/authorize/okta"));
+        assert!(is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/callback/okta"));
+        assert!(!is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/config"));
+        assert!(!is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/config/default"));
+        assert!(!is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/validate"));
+        assert!(!is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/config"));
+        assert!(!is_oidc_path(&Method::GET, "/rustfs/admin/v3/users"));
+        assert!(!is_oidc_path(&Method::GET, "/health"));
+    }
+
+    #[test]
+    fn oidc_logout_form_requires_one_token() {
+        assert_eq!(logout_form_token(b"extra=true&logout_token=a%2Eb.c").as_deref(), Some("a.b.c"));
+        for body in [
+            "",
+            "logout_token=",
+            "logout_token=+",
+            "token=a",
+            "logout_token=a&logout_token=b",
+        ] {
+            assert!(logout_form_token(body.as_bytes()).is_none());
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn oidc_duplicate_tokens_are_always_rejected(body in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..256)) {
+            let mut form = b"logout_token=first&".to_vec();
+            form.extend(body);
+            form.extend(b"&logout_token=last");
+            proptest::prop_assert!(logout_form_token(&form).is_none());
+        }
     }
 
     #[test]
@@ -1816,8 +1914,8 @@ mod tests {
 
     #[test]
     fn test_is_oidc_path_includes_logout() {
-        assert!(is_oidc_path("/rustfs/admin/v3/oidc/logout"));
-        assert!(is_oidc_path("/minio/admin/v3/oidc/logout"));
+        assert!(is_oidc_path(&Method::GET, "/rustfs/admin/v3/oidc/logout"));
+        assert!(is_oidc_path(&Method::GET, "/minio/admin/v3/oidc/logout"));
     }
 
     #[test]
@@ -2270,7 +2368,11 @@ mod tests {
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        if run_in_oidc_child("authorize_and_callback_handlers_enforce_browser_state_cookie_lifecycle") {
+            return;
+        }
         let signing_key = SigningKey::generate();
+        let logout_key = signing_key.clone();
         let spki = signing_key
             .verifying_key()
             .to_public_key_der()
@@ -2353,6 +2455,7 @@ mod tests {
                         let payload = serde_json::json!({
                             "iss": server_base,
                             "sub": "alice-cookie-test",
+                            "sid": "console-session",
                             "aud": "rustfs-cookie-test",
                             "nonce": nonce,
                             "iat": now,
@@ -2577,6 +2680,37 @@ mod tests {
                     Some("code exchange failed: invalid or expired OIDC state")
                 );
                 idp_task.await.expect("mock IdP server should complete cleanly");
+
+                // Deliver a signed IdP event twice, without a browser or admin credentials.
+                crate::startup_notification::init_notification_system(Default::default()).await.unwrap();
+                let iam = crate::admin::runtime_sources::current_ready_iam_handle().unwrap();
+                let fragment = console_location.split_once('#').unwrap().1;
+                let access_key = url::form_urlencoded::parse(fragment.as_bytes())
+                    .find(|(key, _)| key == "accessKey").unwrap().1;
+                assert!(iam.get_user(&access_key).await.is_some());
+                let now = OffsetDateTime::now_utc().unix_timestamp();
+                let header = serde_json::json!({"alg": "ES256", "typ": "logout+jwt", "kid": "oidc-cookie-test-key"});
+                let claims = serde_json::json!({
+                    "iss": base, "aud": "rustfs-cookie-test", "sid": "console-session",
+                    "iat": now, "exp": now + 120, "jti": "logout-event",
+                    "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+                });
+                let message = format!("{}.{}", B64URL.encode_to_string(header.to_string()), B64URL.encode_to_string(claims.to_string()));
+                let signature: Signature = logout_key.sign(message.as_bytes());
+                let form = format!("logout_token={message}.{}", B64URL.encode_to_string(signature.to_bytes()));
+                let path = "/rustfs/admin/v3/oidc/backchannel-logout/default";
+                let mut router = matchit::Router::new();
+                router.insert("/rustfs/admin/v3/oidc/backchannel-logout/{provider_id}", ()).unwrap();
+                for _ in 0..2 {
+                    let request = crate::admin::operation::test_support::TestRequest::new(Method::POST, path)
+                        .header("content-type", "application/x-www-form-urlencoded; charset=utf-8")
+                        .body(Body::from(form.clone())).build();
+                    let response = OidcBackchannelLogoutHandler {}.call(request, router.at(path).unwrap().params).await.unwrap();
+                    let (status, headers, _) = response.into_parts();
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(headers[http::header::CACHE_CONTROL], "no-store");
+                    assert!(iam.get_user(&access_key).await.is_none());
+                }
             },
         )
         .await;

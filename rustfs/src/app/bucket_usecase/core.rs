@@ -441,6 +441,7 @@ impl DefaultBucketUsecase {
 
                 Ok(gateway_dto::HeadBucketOutput {
                     bucket_region: head_bucket_region(self.global_region()),
+                    ..Default::default()
                 })
             },
             tracing::debug_span!("execute_head_bucket"),
@@ -511,6 +512,7 @@ mod tests {
             bucket: rustfs_gateway_types::BucketName::new(bucket).expect("valid bucket name"),
             create_bucket_configuration: location.map(|location| gateway_dto::CreateBucketConfiguration {
                 location_constraint: Some(gateway_dto::LocationConstraint::custom(location.to_owned())),
+                ..Default::default()
             }),
             ..Default::default()
         }

@@ -14,6 +14,7 @@
 //! OpenID Connect configuration, provider discovery, runtime flows, and state.
 
 mod config;
+mod logout;
 mod provider;
 mod runtime;
 mod state;

@@ -914,6 +914,55 @@ async fn durable_iam_state_apply_iam_item_create_upsert_converges_expired_servic
 
 #[tokio::test]
 #[serial]
+async fn durable_iam_state_oidc_logout_blocks_late_console_grants() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().unwrap();
+    let now = OffsetDateTime::now_utc();
+    let subject = URL_SAFE_NO_PAD.encode_to_string(Uuid::new_v4().as_bytes().repeat(2));
+    let mut logout = sr_item(rustfs_madmin::SR_IAM_ITEM_CONSOLE_LOGOUT, now);
+    assert!(apply_iam_item(logout.clone()).await.is_err());
+    logout.console_logout = Some(rustfs_madmin::SRConsoleLogout {
+        target: subject.clone(),
+        subject: Some(subject.clone()),
+        id: URL_SAFE_NO_PAD.encode_to_string(Uuid::new_v4().as_bytes().repeat(2)),
+        issued_at: now.unix_timestamp(),
+        expires_at: now.unix_timestamp() + 3600,
+    });
+    apply_iam_item(logout).await.unwrap();
+
+    for delta in [0, 1] {
+        let parent = "replicated-console-parent";
+        let claims = HashMap::from([
+            ("iss".to_owned(), serde_json::json!("rustfs-oidc")),
+            ("oidc_provider".to_owned(), serde_json::json!("default")),
+            ("sub".to_owned(), serde_json::json!("alice")),
+            ("parent".to_owned(), serde_json::json!(parent)),
+            (OIDC_VIRTUAL_PARENT_CLAIM.to_owned(), serde_json::json!(parent)),
+            ("exp".to_owned(), serde_json::json!(now.unix_timestamp() + 3600)),
+            (
+                "x-rustfs-internal-oidc-console".to_owned(),
+                serde_json::json!({
+                    "subject": subject, "sid": null, "issued_at": now.unix_timestamp() + delta,
+                }),
+            ),
+        ]);
+        let cred =
+            rustfs_policy::auth::get_new_credentials_with_metadata(&claims, &current_token_signing_key().unwrap()).unwrap();
+        let mut item = sr_item(SR_IAM_ITEM_STS_ACC, now);
+        item.sts_credential = Some(SRSTSCredential {
+            access_key: cred.access_key.clone(),
+            secret_key: cred.secret_key,
+            session_token: cred.session_token,
+            parent_user: parent.to_owned(),
+            ..Default::default()
+        });
+        apply_iam_item(item).await.unwrap();
+        assert_eq!(iam.check_key(&cred.access_key).await.unwrap().1, delta > 0);
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn durable_iam_state_apply_iam_item_accepts_minio_sts_account_item_type() {
     publish_ready_iam_context().await;
 
