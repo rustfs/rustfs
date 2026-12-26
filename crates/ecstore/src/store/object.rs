@@ -8230,7 +8230,9 @@ impl ECStore {
         tags: &str,
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
-        if opts.replica_tag_repair.is_some() && (opts.no_lock || self.ctx.lock_manager().is_disabled()) {
+        if (opts.replica_tag_repair.is_some() || opts.expected_tag_revision.is_some())
+            && (opts.no_lock || self.ctx.lock_manager().is_disabled())
+        {
             return Err(Error::PreconditionFailed);
         }
         let object = encode_dir_object(object);
@@ -8286,6 +8288,9 @@ impl ECStore {
 
     #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_delete_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
+        if opts.expected_tag_revision.is_some() && (opts.no_lock || self.ctx.lock_manager().is_disabled()) {
+            return Err(Error::PreconditionFailed);
+        }
         let object = encode_dir_object(object);
         let object_name = object.as_str();
 

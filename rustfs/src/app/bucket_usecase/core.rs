@@ -16,6 +16,8 @@
 
 use super::*;
 use crate::app::storage_api::bucket_usecase::access::requested_bucket_force_delete;
+use crate::app::storage_api::bucket_usecase::contract::bucket::NamespaceLocking as _;
+use crate::app::storage_api::set_disk::get_lock_acquire_timeout;
 use rustfs_s3_types::Region;
 
 /// Whether the deployment serves `location`: the server's own region, or
@@ -305,13 +307,22 @@ impl DefaultBucketUsecase {
                 return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
             };
 
+            let expected = match envelope.bucket_config_mutation() {
+                Some(_) => bucket_config_mutation_incarnation(&envelope, &bucket)?,
+                None => None,
+            };
             let force = requested_bucket_force_delete(envelope.headers())?.unwrap_or(false);
+            if force && expected.is_some() {
+                return Err(S3Error::new(S3ErrorCode::InvalidArgument));
+            }
 
             if force {
                 authorize_request(&mut envelope, Action::S3Action(S3Action::ForceDeleteBucketAction)).await?;
             }
 
-            bucket_engine::lifecycle::before_delete_bucket(EngineRegistry::global(), &bucket, force).await?;
+            if expected.is_none() {
+                bucket_engine::lifecycle::before_delete_bucket(EngineRegistry::global(), &bucket, force).await?;
+            }
 
             // Keep the local namespace mutation and its peer hook ordered across
             // every node in this site so an older delete cannot overtake a new
@@ -319,10 +330,43 @@ impl DefaultBucketUsecase {
             let operation_bucket = bucket.clone();
             let operation_store = store.clone();
             let removed_targets = with_site_replication_bucket_mutation_lock(store, &bucket, move || async move {
+                // Match the native lock order: site mutation, publication, then
+                // storage lifecycle and namespace. Compare before reserving any
+                // peer deletes and retain the publication fence through removal.
+                let fence = if let Some(expected) = expected {
+                    let lock = operation_store
+                        .new_ns_lock(&operation_bucket, rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH)
+                        .await
+                        .map_err(ApiError::from)?;
+                    let guard = lock.get_write_lock(get_lock_acquire_timeout()).await
+                        .map_err(|_| S3Error::new(S3ErrorCode::ServiceUnavailable))?;
+                    let current = operation_store.find_live_bucket_incarnation_id_from_disk(&operation_bucket).await
+                        .map_err(ApiError::from)?;
+                    if current != Some(expected) || expected.is_nil() {
+                        return Err(S3Error::new(S3ErrorCode::PreconditionFailed));
+                    }
+                    if !lock.still_holds_write_guard(&guard) {
+                        return Err(S3Error::new(S3ErrorCode::ServiceUnavailable));
+                    }
+                    // An engine purge has a separate confirmation and admission protocol.
+                    bucket_engine::dispatch::refuse_unrouted(&operation_bucket, "DeleteBucket")?;
+                    Some(guard)
+                } else {
+                    None
+                };
                 let intent = prepare_site_replication_delete_bucket(&operation_bucket, force).await?;
-                let delete_result = operation_store
-                    .delete_bucket_with_notification(&operation_bucket, force)
-                    .await;
+                let delete_result = if let Some(guard) = fence {
+                    tokio::select! {
+                        biased;
+                        () = guard.lock_lost_notified() => Err(S3Error::new(S3ErrorCode::ServiceUnavailable)),
+                        result = operation_store.delete_bucket_with_notification_under_publication_lock(&operation_bucket, false) => {
+                            result.map_err(|error| S3Error::from(ApiError::from(error)))
+                        }
+                    }
+                } else {
+                    operation_store.delete_bucket_with_notification(&operation_bucket, force).await
+                        .map_err(|error| S3Error::from(ApiError::from(error)))
+                };
                 match delete_result {
                     Ok(notification) => {
                         if let Some(intent) = intent
@@ -336,7 +380,7 @@ impl DefaultBucketUsecase {
                         if let Some(intent) = intent {
                             cancel_site_replication_delete_bucket(intent).await;
                         }
-                        Err(S3Error::from(ApiError::from(err)))
+                        Err(err)
                     }
                 }
             })
@@ -633,6 +677,38 @@ mod tests {
                 .expect("the missing-bucket lookup must fall through to real creation");
             assert_eq!(info.name, bucket);
         });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn conditional_delete_bucket_rechecks_incarnation_after_same_name_recreation() {
+        use crate::app::object::ManagedEncryption;
+        use crate::app::storage_api::context::{AuthorizationRequest as _, BucketConfigMutationSnapshot};
+
+        let (request, _access, store, _reset) =
+            crate::app::object::managed_request_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let context = request.server_context().unwrap().installed_app_context().unwrap();
+        let usecase = DefaultBucketUsecase::with_context(Some(context));
+        let name = format!("delete-cas-{}", uuid::Uuid::new_v4().simple());
+        store.make_bucket(&name, &MakeBucketOptions::default()).await.unwrap();
+        let old = store.bucket_incarnation_id_from_disk(&name).await.unwrap();
+        let mut auth = request.fork_for_authorization();
+        auth.install_bucket_config_mutation(BucketConfigMutationSnapshot {
+            bucket: name.clone(),
+            incarnation_id: old,
+        });
+        store.delete_bucket(&name, &DeleteBucketOptions::default()).await.unwrap();
+        store.make_bucket(&name, &MakeBucketOptions::default()).await.unwrap();
+        let current = store.bucket_incarnation_id_from_disk(&name).await.unwrap();
+        assert_ne!(old, current);
+        let input = gateway_dto::DeleteBucketInput {
+            bucket: rustfs_gateway_types::BucketName::new(name.as_str()).unwrap(),
+            ..Default::default()
+        };
+        let err = usecase.execute_delete_bucket(auth, input).await.unwrap_err();
+        assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+        assert_eq!(store.find_live_bucket_incarnation_id_from_disk(&name).await.unwrap(), Some(current));
+        store.delete_bucket(&name, &DeleteBucketOptions::default()).await.unwrap();
     }
 
     #[tokio::test]

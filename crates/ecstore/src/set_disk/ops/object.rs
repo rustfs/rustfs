@@ -11285,6 +11285,13 @@ impl SetDisks {
             .await?
             .into_owned();
 
+        if let Some(expected) = opts.expected_tag_revision {
+            let incarnation = opts.expected_bucket_incarnation_id.ok_or(Error::PreconditionFailed)?;
+            let current = ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended);
+            if current.tag_revision(incarnation) != Some(expected) {
+                return Err(Error::PreconditionFailed);
+            }
+        }
         if let Some(repair) = &opts.replica_tag_repair {
             if !apply_replica_tag_repair(&mut fi, tags, opts, repair)? {
                 ensure_lock_held()?;
@@ -11308,6 +11315,9 @@ impl SetDisks {
                 insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP, timestamp);
             }
         }
+        // Rotate even on equal PUTs and repeated DELETEs. Replication clocks
+        // have separate semantics and cannot distinguish all local tag edits.
+        insert_str(&mut fi.metadata, crate::object_api::TAG_REVISION_SUFFIX, Uuid::new_v4().to_string());
         fi.acknowledge_data_movement();
 
         #[cfg(test)]
@@ -32916,6 +32926,68 @@ mod put_object_tags_early_stop_regression_tests {
     use super::hermetic_set_disks_support::hermetic_set_disks_isolated as hermetic_set_disks;
     use super::*;
     use crate::disk::ReadOptions;
+
+    #[tokio::test]
+    async fn conditional_object_tags_fence_equal_s3_put_delete_and_concurrent_edits() {
+        let (_dir, disks, store) = hermetic_set_disks(4).await;
+        let bucket = "object-tag-guard";
+        let key = "one";
+        for disk in &disks {
+            disk.make_volume(bucket).await.unwrap();
+        }
+        let plain = ObjectOptions::default();
+        let mut reader = PutObjReader::from_vec(vec![1; 1024]);
+        store.put_object(bucket, key, &mut reader, &plain).await.unwrap();
+
+        let incarnation = Uuid::new_v4();
+        let conditional = |info: &ObjectInfo| ObjectOptions {
+            expected_tag_revision: Some(info.tag_revision(incarnation).unwrap()),
+            expected_bucket_incarnation_id: Some(incarnation),
+            ..Default::default()
+        };
+        let first = store.put_object_tags(bucket, key, "a=1", &plain).await.unwrap();
+        let second = store.put_object_tags(bucket, key, "a=1", &plain).await.unwrap();
+        assert_ne!(first.tag_revision(incarnation), second.tag_revision(incarnation));
+        assert_ne!(first.tag_revision(incarnation), first.tag_revision(Uuid::new_v4()));
+        assert!(matches!(
+            store.put_object_tags(bucket, key, "b=2", &conditional(&first)).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let opts = conditional(&second);
+        let (left, right) = tokio::join!(
+            store.put_object_tags(bucket, key, "a=2", &opts),
+            store.put_object_tags(bucket, key, "a=3", &opts),
+        );
+        let winner = match (left, right) {
+            (Ok(info), Err(Error::PreconditionFailed)) | (Err(Error::PreconditionFailed), Ok(info)) => info,
+            _ => panic!("exactly one edit must commit"),
+        };
+        let cleared = store.delete_object_tags(bucket, key, &conditional(&winner)).await.unwrap();
+        let repeated = store.delete_object_tags(bucket, key, &plain).await.unwrap();
+        assert_ne!(cleared.tag_revision(incarnation), repeated.tag_revision(incarnation));
+        assert!(matches!(
+            store.delete_object_tags(bucket, key, &conditional(&cleared)).await,
+            Err(Error::PreconditionFailed)
+        ));
+        assert!(matches!(
+            store.put_object_tags(bucket, key, "a=stale", &conditional(&cleared)).await,
+            Err(Error::PreconditionFailed)
+        ));
+        for disk in &disks {
+            let fi = disk.read_version("", bucket, key, "", &ReadOptions::default()).await.unwrap();
+            let committed = ObjectInfo::from_file_info(&fi, bucket, key, false);
+            assert!(committed.user_tags.is_empty());
+            assert_eq!(committed.tag_revision(incarnation), repeated.tag_revision(incarnation));
+            assert!(!rustfs_utils::http::contains_key_str(
+                &fi.metadata,
+                rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP
+            ));
+            let suffix = crate::object_api::TAG_REVISION_SUFFIX;
+            let generation = rustfs_utils::http::get_consistent_str(&fi.metadata, suffix).unwrap();
+            assert_eq!(fi.metadata[&format!("x-rustfs-internal-{suffix}")], generation);
+            assert_eq!(fi.metadata[&format!("x-minio-internal-{suffix}")], generation);
+        }
+    }
 
     #[tokio::test]
     async fn put_object_tags_writes_all_online_disks_under_early_stop() {

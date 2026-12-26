@@ -192,6 +192,20 @@ impl ObjectMetaUsecase {
         version_id: Option<String>,
         tag_set: Vec<Tag>,
     ) -> S3Result<PutObjectTaggingOutput> {
+        self.put_object_tagging_with_options(envelope, bucket, object, version_id, tag_set, None)
+            .await
+            .map(|(output, _)| output)
+    }
+
+    pub(crate) async fn put_object_tagging_with_options(
+        &self,
+        envelope: RequestEnvelope,
+        bucket: &str,
+        object: &str,
+        version_id: Option<String>,
+        tag_set: Vec<Tag>,
+        prepared: Option<ObjectOptions>,
+    ) -> S3Result<(PutObjectTaggingOutput, Option<[u8; 32]>)> {
         let start_time = Instant::now();
         let helper =
             OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectTaggingPut, S3Operation::PutObjectTagging);
@@ -203,20 +217,26 @@ impl ObjectMetaUsecase {
         let persisted_tags = validate_put_tags(&tag_set)?;
         let store = self.object_store()?;
         let tags = encode_stored_tags(persisted_tags);
-        let mut opts = get_opts(bucket, object, version_id.clone(), None, envelope.headers())
-            .await
-            .map_err(ApiError::from)?;
+        let mut opts = match prepared {
+            Some(options) => options,
+            None => get_opts(bucket, object, version_id.clone(), None, envelope.headers())
+                .await
+                .map_err(ApiError::from)?,
+        };
         apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
         let existing = match store.get_object_info_for_delete(bucket, object, &opts).await {
             Ok(info) => info,
             Err(error) => {
                 // A write on a remote target emits no local object event.
-                if (is_err_object_not_found(&error) || is_err_version_not_found(&error)) && proxy_allowed(&envelope) {
+                if (is_err_object_not_found(&error) || is_err_version_not_found(&error))
+                    && opts.expected_tag_revision.is_none()
+                    && proxy_allowed(&envelope)
+                {
                     match proxy_put_object_tagging(&store, bucket, object, &opts, &tag_set).await {
                         Ok(Some(())) => {
                             counter!("rustfs_put_object_tagging_success").increment(1);
                             record_tagging_duration("put", start_time);
-                            return Ok(PutObjectTaggingOutput { version_id });
+                            return Ok((PutObjectTaggingOutput { version_id }, None));
                         }
                         Ok(None) => {}
                         Err(blocked) => return Err(blocked.into_tagging_error(|| ApiError::from(error).into())),
@@ -271,6 +291,10 @@ impl ObjectMetaUsecase {
         }
         counter!("rustfs_put_object_tagging_success").increment(1);
 
+        let next_revision = opts
+            .expected_tag_revision
+            .and(opts.expected_bucket_incarnation_id)
+            .and_then(|incarnation| info.tag_revision(incarnation));
         let event_version_id = version_id
             .as_deref()
             .filter(|value| !value.is_empty())
@@ -288,7 +312,7 @@ impl ObjectMetaUsecase {
             rustfs_scanner::SegmentInvalidationProducerIdentity::ObjectMetadata,
         );
         record_tagging_duration("put", start_time);
-        result
+        result.map(|output| (output, next_revision))
     }
 
     /// Deletes the tag set of the object version `input` names, replicating the change where the
@@ -315,6 +339,19 @@ impl ObjectMetaUsecase {
         object: &str,
         version_id: Option<String>,
     ) -> S3Result<DeleteObjectTaggingOutput> {
+        self.delete_object_tagging_with_options(envelope, bucket, object, version_id, None)
+            .await
+            .map(|(output, _)| output)
+    }
+
+    pub(crate) async fn delete_object_tagging_with_options(
+        &self,
+        envelope: RequestEnvelope,
+        bucket: &str,
+        object: &str,
+        version_id: Option<String>,
+        prepared: Option<ObjectOptions>,
+    ) -> S3Result<(DeleteObjectTaggingOutput, Option<[u8; 32]>)> {
         let start_time = Instant::now();
         let mut helper =
             OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectTaggingDelete, S3Operation::DeleteObjectTagging);
@@ -327,21 +364,27 @@ impl ObjectMetaUsecase {
         let (bucket, object) = (bucket.as_str(), object.as_str());
         let store = self.tagging_store("delete", bucket, object)?;
 
-        let mut opts = get_opts(bucket, object, version_id.clone(), None, envelope.headers())
-            .await
-            .map_err(ApiError::from)?;
+        let mut opts = match prepared {
+            Some(options) => options,
+            None => get_opts(bucket, object, version_id.clone(), None, envelope.headers())
+                .await
+                .map_err(ApiError::from)?,
+        };
         apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
         let existing_object_info = match store.get_object_info_for_delete(bucket, object, &opts).await {
             Ok(info) => info,
             Err(e) => {
                 // No local object exists, so no bucket notification event is emitted for the
                 // proxied write.
-                if (is_err_object_not_found(&e) || is_err_version_not_found(&e)) && proxy_allowed(&envelope) {
+                if (is_err_object_not_found(&e) || is_err_version_not_found(&e))
+                    && opts.expected_tag_revision.is_none()
+                    && proxy_allowed(&envelope)
+                {
                     match proxy_delete_object_tagging(&store, bucket, object, &opts).await {
                         Ok(Some(())) => {
                             counter!("rustfs_delete_object_tagging_success").increment(1);
                             record_tagging_duration("delete", start_time);
-                            return Ok(DeleteObjectTaggingOutput { version_id });
+                            return Ok((DeleteObjectTaggingOutput { version_id }, None));
                         }
                         Ok(None) => {}
                         Err(blocked) => return Err(blocked.into_tagging_error(|| ApiError::from(e).into())),
@@ -388,6 +431,10 @@ impl ObjectMetaUsecase {
             ApiError::from(e)
         })?;
 
+        let next_revision = opts
+            .expected_tag_revision
+            .and(opts.expected_bucket_incarnation_id)
+            .and_then(|incarnation| object_info.tag_revision(incarnation));
         let event_version_id = version_id
             .as_deref()
             .filter(|value| !value.is_empty())
@@ -409,7 +456,7 @@ impl ObjectMetaUsecase {
             rustfs_scanner::SegmentInvalidationProducerIdentity::ObjectMetadata,
         );
         record_tagging_duration("delete", start_time);
-        result
+        result.map(|output| (output, next_revision))
     }
 
     /// The store for a tagging request on `object`, logging when the server has none yet.

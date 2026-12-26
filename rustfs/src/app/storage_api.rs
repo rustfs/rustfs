@@ -1797,7 +1797,9 @@ pub(crate) mod bucket_usecase {
         pub(crate) mod bucket {
             #[cfg(test)]
             pub(crate) use super::super::super::storage_contracts::DeleteBucketOptions;
-            pub(crate) use super::super::super::storage_contracts::{BucketOperations, BucketOptions, MakeBucketOptions};
+            pub(crate) use super::super::super::storage_contracts::{
+                BucketOperations, BucketOptions, MakeBucketOptions, NamespaceLocking,
+            };
         }
 
         pub(crate) mod list {

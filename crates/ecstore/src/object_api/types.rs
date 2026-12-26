@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 /// Internal metadata suffix preserving an object's initial logical body revision
 /// across pool data movement (`rebalance` / `decommission`).
 pub const LOGICAL_BODY_REVISION_SUFFIX: &str = "logical-body-revision-v1";
+pub(crate) const TAG_REVISION_SUFFIX: &str = "tag-revision-v1";
 
 #[derive(Clone)]
 pub struct NamespaceLockFence {
@@ -1561,6 +1562,8 @@ pub struct ObjectOptions {
     /// Restricts the metadata-only repair operation to a confirmed replica.
     /// Must come from the authorized replica tag repair handler.
     pub replica_tag_repair: Option<ReplicaTagRepairCondition>,
+    /// Optional compare-and-swap guard for a local, authorized tag edit.
+    pub expected_tag_revision: Option<[u8; 32]>,
     /// In-process only. A matching target payload and bucket incarnation are required before mutation.
     pub audited_replica_repair: Option<Arc<crate::bucket::replication::LegacyReplicaRepairEvidence>>,
     pub replication_retention_timestamp: Option<OffsetDateTime>,
@@ -2734,6 +2737,30 @@ impl ObjectInfo {
             .or_else(|| self.data_dir.filter(|id| !id.is_nil()))
     }
 
+    /// Revision of the exact tag set within one bucket incarnation and object version.
+    /// Older objects have no marker until their first tag edit. Conflicting aliases
+    /// or a malformed marker must never be mistaken for an older object.
+    pub fn tag_revision(&self, incarnation: Uuid) -> Option<[u8; 32]> {
+        if incarnation.is_nil() || self.delete_marker {
+            return None;
+        }
+        let body = self
+            .logical_body_revision()
+            .or_else(|| self.version_id.filter(|id| !id.is_nil()))?;
+        let generation = match rustfs_utils::http::try_get_consistent_str(&self.user_defined, TAG_REVISION_SUFFIX).ok()? {
+            Some(value) => Uuid::parse_str(value).ok().filter(|id| !id.is_nil())?,
+            None => Uuid::nil(),
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"rustfs-object-tags-v1");
+        hash.update(incarnation.as_bytes());
+        hash.update(body.as_bytes());
+        hash.update(self.version_id.unwrap_or_default().as_bytes());
+        hash.update(generation.as_bytes());
+        hash.update(self.user_tags.as_bytes());
+        Some(hash.finalize().into())
+    }
+
     pub fn from_file_info(fi: &FileInfo, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
         let mut version_id = fi.version_id;
 
@@ -3534,6 +3561,42 @@ mod tests {
             assert!(independent.source_reads.try_acquire().is_ok());
             assert!(independent.journal_publications.try_acquire().is_ok());
         }
+    }
+
+    #[test]
+    fn tag_revision_requires_consistent_generation_and_binds_the_exact_object_version() {
+        let bucket = Uuid::new_v4();
+        let mut info = ObjectInfo {
+            data_dir: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let original = info.tag_revision(bucket).unwrap();
+        info.version_id = Some(Uuid::nil());
+        assert_eq!(info.tag_revision(bucket), Some(original));
+        info.version_id = Some(Uuid::new_v4());
+        assert_ne!(info.tag_revision(bucket), Some(original));
+        info.version_id = None;
+        info.user_tags = Arc::new("a=b".into());
+        assert_ne!(info.tag_revision(bucket), Some(original));
+        info.user_tags = Arc::default();
+        info.data_dir = Some(Uuid::new_v4());
+        assert_ne!(info.tag_revision(bucket), Some(original));
+        assert!(info.tag_revision(Uuid::nil()).is_none());
+        info.delete_marker = true;
+        assert!(info.tag_revision(bucket).is_none());
+        info.delete_marker = false;
+        let suffix = TAG_REVISION_SUFFIX;
+        for malformed in [String::new(), Uuid::nil().to_string(), "invalid".to_owned()] {
+            rustfs_utils::http::insert_str(Arc::make_mut(&mut info.user_defined), suffix, malformed);
+            assert!(info.tag_revision(bucket).is_none());
+        }
+        rustfs_utils::http::insert_str(Arc::make_mut(&mut info.user_defined), suffix, Uuid::new_v4().to_string());
+        assert!(info.tag_revision(bucket).is_some());
+        Arc::make_mut(&mut info.user_defined).insert(
+            format!("{}{}", rustfs_utils::http::MINIO_INTERNAL_PREFIX, suffix),
+            Uuid::new_v4().to_string(),
+        );
+        assert!(info.tag_revision(bucket).is_none());
     }
 
     #[test]

@@ -45,19 +45,19 @@ pub(super) struct InspectObjectV5Handler;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Inspect {
-    object: String,
+pub(super) struct Inspect {
+    pub(super) object: String,
     #[serde(default, deserialize_with = "present_version")]
-    version_id: Option<String>,
+    pub(super) version_id: Option<String>,
 }
 
 // JSON null must not silently change an explicit version read into a current read.
-fn present_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+pub(super) fn present_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
 }
 
 impl Inspect {
-    fn read_options(&self, bucket: &str, versioning_xml: &[u8]) -> S3Result<StorageObjectOptions> {
+    pub(super) fn read_options(&self, bucket: &str, versioning_xml: &[u8]) -> S3Result<StorageObjectOptions> {
         // A process-wide lookup by name may describe another instance's bucket.
         let config = if versioning_xml.is_empty() {
             Default::default()
@@ -72,7 +72,7 @@ impl Inspect {
             .map_err(|_| s3_error!(InvalidArgument))
     }
 
-    fn validate(&self, bucket: &str) -> S3Result<()> {
+    pub(super) fn validate(&self, bucket: &str) -> S3Result<()> {
         if self.object.contains(['\n', '\r'])
             || self.object.contains(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
             || check_object_args(bucket, &self.object).is_err()
@@ -154,6 +154,29 @@ async fn section_access(req: &RequestEnvelope, action: Action) -> &'static str {
         Err(err) if err.code() == &S3ErrorCode::AccessDenied => "PERMISSION_DENIED",
         Err(_) => "UNAVAILABLE",
     }
+}
+
+pub(super) fn bind_tag_conditions(
+    auth: &mut RequestEnvelope,
+    bucket: &str,
+    key: &str,
+    selector: Option<&str>,
+    info: &StorageObjectInfo,
+) -> S3Result<()> {
+    // If the initial read decision consulted tags, the version must still
+    // carry the exact same policy inputs. All optional actions then see
+    // the captured tags, never a newer generation sharing the same name.
+    let values = decode_tags_to_map(&info.user_tags)
+        .into_iter()
+        .map(|(key, value)| (format!("ExistingObjectTag/{key}"), vec![value]))
+        .collect();
+    if let Some(checked) = auth.object_tag_conditions()
+        && (!checked.matches(bucket, key, selector) || checked.values != values)
+    {
+        return Err(s3_error!(AccessDenied));
+    }
+    auth.install_object_tag_conditions(ObjectTagConditions::new(bucket, key, selector, values));
+    Ok(())
 }
 
 fn project_lock(result: &mut Value, field: &str, info: &StorageObjectInfo, enabled: Option<bool>) {
@@ -253,19 +276,7 @@ impl Operation for InspectObjectV5Handler {
         if version.is_some_and(|id| id != s3_response_version_id(info.version_id).as_deref().unwrap_or("null")) {
             return Err(s3_error!(ServiceUnavailable));
         }
-        // If the initial read decision consulted tags, the version must still
-        // carry the exact same policy inputs. All optional actions then see
-        // the captured tags, never a newer generation sharing the same name.
-        let values = decode_tags_to_map(&info.user_tags)
-            .into_iter()
-            .map(|(key, value)| (format!("ExistingObjectTag/{key}"), vec![value]))
-            .collect();
-        if let Some(checked) = auth.object_tag_conditions()
-            && (!checked.matches(bucket, key, selector) || checked.values != values)
-        {
-            return Err(s3_error!(AccessDenied));
-        }
-        auth.install_object_tag_conditions(ObjectTagConditions::new(bucket, key, selector, values));
+        bind_tag_conditions(&mut auth, bucket, key, selector, &info)?;
         validate_sse_headers_for_read(&info.user_defined, req.headers())?;
         validate_ssec_for_read(&info.user_defined, None, None)?;
         let revision = revision(incarnation, key, &info)?;
@@ -278,9 +289,17 @@ impl Operation for InspectObjectV5Handler {
         let tags = section_access(&auth, versioned_tagging_action(S3Action::GetObjectTaggingAction, version)).await;
         result["tags"] = json!({"state":tags});
         if tags == "AVAILABLE" {
-            // A legacy tag overwrite can restore identical bytes on the same
-            // version. A tag digest would silently accept an obsolete edit.
             result["tags"]["canEdit"] = json!(false);
+            if let Some(revision) = info.tag_revision(incarnation)
+                && super::object_tags_v5::edits_enabled(&req, &store).await
+            {
+                let put = versioned_tagging_action(S3Action::PutObjectTaggingAction, version);
+                let delete = versioned_tagging_action(S3Action::DeleteObjectTaggingAction, version);
+                let editable =
+                    section_access(&auth, put).await == "AVAILABLE" || section_access(&auth, delete).await == "AVAILABLE";
+                result["tags"]["canEdit"] = json!(editable);
+                result["tags"]["etag"] = json!(super::object_tags_v5::tag_etag(bucket, key, revision));
+            }
             let values: Vec<_> = decode_stored_tags(&info.user_tags)
                 .into_iter()
                 .map(|tag| json!({"key":tag.key, "value":tag.value}))

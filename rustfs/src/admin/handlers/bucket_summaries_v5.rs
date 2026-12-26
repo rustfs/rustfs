@@ -269,7 +269,7 @@ async fn is_public(policy: &BucketPolicy, bucket: &str, conditions: &HashMap<Str
     bucket_policy_has_unconditional_public_grant(policy, bucket)
 }
 
-fn bucket_etag(deployment: Uuid, bucket: &str, incarnation: Uuid) -> String {
+pub(super) fn bucket_etag(deployment: Uuid, bucket: &str, incarnation: Uuid) -> String {
     let mut digest = Sha256::new();
     digest.update(deployment.as_bytes());
     digest.update(incarnation.as_bytes());
