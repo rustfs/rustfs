@@ -588,7 +588,7 @@ struct SettingsRequest<'a> {
 }
 
 impl SettingsRequest<'_> {
-    async fn read_update<T: serde::de::DeserializeOwned + Serialize>(
+    async fn read_json_body_for_update<T: serde::de::DeserializeOwned + Serialize>(
         &mut self,
         req: &mut AdminRequest,
         limit: usize,
@@ -644,7 +644,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
             update_digest: None,
         };
         let (etag, binding, mutation) = if section == "tags" {
-            let body: UpdateTagsRequest = request.read_update(&mut req, 16 * 1024).await?;
+            let body: UpdateTagsRequest = request.read_json_body_for_update(&mut req, 16 * 1024).await?;
             if body.name != expected_name || body.tags.is_empty() {
                 return Err(s3_error!(InvalidArgument, "a matching settings name and a nonempty tag set are required"));
             }
@@ -660,7 +660,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
             };
             (body.etag, body.binding_etag, SettingsMutation::Tags(Some(tagging)))
         } else if section == "cors" {
-            let body: UpdateCorsRequest = request.read_update(&mut req, 128 * 1024).await?;
+            let body: UpdateCorsRequest = request.read_json_body_for_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name || body.cors.rules.is_empty() {
                 return Err(s3_error!(
                     InvalidArgument,
@@ -682,7 +682,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 .collect();
             (body.etag, None, SettingsMutation::Cors(Some(CorsConfiguration { cors_rules })))
         } else if section == "encryption" {
-            let body: UpdateEncryptionRequest = request.read_update(&mut req, 128 * 1024).await?;
+            let body: UpdateEncryptionRequest = request.read_json_body_for_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name || body.encryption.rules.is_empty() {
                 return Err(s3_error!(
                     InvalidArgument,
@@ -710,13 +710,13 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 SettingsMutation::Encryption(Some(PersistedBucketEncryptionConfiguration { rules })),
             )
         } else if section == "policy" {
-            let body: UpdatePolicyRequest = request.read_update(&mut req, 128 * 1024).await?;
+            let body: UpdatePolicyRequest = request.read_json_body_for_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name || !body.policy.get().trim_start().starts_with('{') {
                 return Err(s3_error!(InvalidArgument, "a matching settings name and a policy object are required"));
             }
             (body.etag, body.binding_etag, SettingsMutation::Policy(Some(body.policy)))
         } else if section == "objectLock" {
-            let body: UpdateObjectLockRequest = request.read_update(&mut req, 128 * 1024).await?;
+            let body: UpdateObjectLockRequest = request.read_json_body_for_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name || !body.object_lock.enabled {
                 return Err(s3_error!(
                     InvalidArgument,
@@ -733,7 +733,7 @@ impl Operation for UpdateBucketSettingsV5Handler {
                 }),
             )
         } else {
-            let body: UpdateVersioningRequest = request.read_update(&mut req, 128 * 1024).await?;
+            let body: UpdateVersioningRequest = request.read_json_body_for_update(&mut req, 128 * 1024).await?;
             if body.name != expected_name {
                 return Err(s3_error!(InvalidArgument, "a matching settings name is required"));
             }
@@ -930,7 +930,7 @@ mod tests {
                 id,
                 update_digest: None,
             };
-            let _: UpdateTagsRequest = update.read_update(&mut req, 16 * 1024).await?;
+            let _: UpdateTagsRequest = update.read_json_body_for_update(&mut req, 16 * 1024).await?;
             Ok(update.update_digest)
         }
         let raw = r#"{"name":"buckets/archive/settings","etag":"old","tags":[{"key":"k","value":"v"}]}"#;
