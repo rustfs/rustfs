@@ -10451,6 +10451,14 @@
               "pattern": "^[0-9a-f]{64}$",
               "description": "The current maintenance window identity. Returned only while the window is active."
             },
+            "controlProtocol": {
+              "type": "string",
+              "enum": [
+                "V3",
+                "V5"
+              ],
+              "description": "Control API for this active window or its pending cutover. A V5 cutover requires the original caller's plan and request ID. Older servers may omit this field."
+            },
             "name": {
               "type": "string",
               "const": "poolMaintenance"
