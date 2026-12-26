@@ -83,6 +83,7 @@ const SITE_REPLICATION_REPAIR_ROUTE: &str = "/rustfs/admin/v3/site-replication/r
 const SITE_REPLICATION_REPAIR_STATUS_ROUTE: &str = "/rustfs/admin/v3/site-replication/repair/status";
 const IAM_POLICY_ATTACH_ROUTE: &str = "/rustfs/admin/v3/idp/builtin/policy/attach";
 const DATA_USAGE_INFO_ROUTE: &str = "/rustfs/admin/v3/datausageinfo";
+const HEALTH_INFO_ROUTE: &str = "/rustfs/admin/v3/healthinfo";
 const IAM_POLICY_DETACH_ROUTE: &str = "/rustfs/admin/v3/idp/builtin/policy/detach";
 const IAM_POLICY_ENTITIES_ROUTE: &str = "/rustfs/admin/v3/idp/builtin/policy-entities";
 const IAM_ACCESS_KEYS_BULK_ROUTE: &str = "/rustfs/admin/v3/list-access-keys-bulk";
@@ -979,7 +980,7 @@ impl DiagnosticProbeCapabilities {
             health_info: DiagnosticProbeCapability {
                 status: CapabilityStatus::supported().with_reason("reports local host telemetry and observed storage state"),
                 mode: "system_observation",
-                route: Some("/rustfs/admin/v3/healthinfo"),
+                route: Some(HEALTH_INFO_ROUTE),
                 max_bytes: None,
                 max_duration_secs: None,
                 max_concurrency: None,
@@ -1199,6 +1200,7 @@ fn advertised_admin_capabilities() -> Vec<AdvertisedAdminCapability> {
         // inferred it from a `1.0.0-rc.` version prefix, which no longer
         // matches once the server reports `1.0.0` (backlog#2367 E-2).
         ("admin.data-usage", HttpMethod::Get, DATA_USAGE_INFO_ROUTE),
+        ("admin.diagnostics.health-snapshot", HttpMethod::Get, HEALTH_INFO_ROUTE),
         (
             "admin.diagnostics.client-devnull",
             HttpMethod::Post,
@@ -1414,6 +1416,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn advertised_health_snapshot_keeps_the_health_info_permission() {
+        let route = super::ADMIN_ROUTE_POLICY_SPECS
+            .iter()
+            .find(|spec| spec.method() == HttpMethod::Get && spec.path() == super::HEALTH_INFO_ROUTE)
+            .expect("health snapshot must resolve to an authenticated GET route");
+        let action = route
+            .access()
+            .admin_action()
+            .expect("a public health probe cannot serve host telemetry");
+        assert_eq!(action.as_str(), "HealthInfoAdminAction");
+        let permission: &str = AdminAction::HealthInfoAdminAction.into();
+        assert_eq!(permission, "admin:OBDInfo");
+    }
+
     /// Wire-contract pin (rustfs/backlog#1900): the rc client keys its
     /// command gates on these exact capability names, and parses each
     /// entry as `{name, status: {state, reason?}}`. Renaming or dropping
@@ -1434,6 +1451,7 @@ mod tests {
             // rc pinned these two by version prefix until 1.0.0 (backlog#2367 E-2).
             "admin.data-usage",
             "listen_notification",
+            "admin.diagnostics.health-snapshot",
             "admin.diagnostics.client-devnull",
         ];
         for name in expected_supported {
