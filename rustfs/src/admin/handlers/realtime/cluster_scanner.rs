@@ -146,10 +146,15 @@ pub(crate) fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], d
         .or_else(|| {
             // A timed-out follower probe must not hide the fenced leader's
             // verified previous attempt while the leader is actively scanning.
-            (state == State::Scanning)
+            // Only fall back when the probe set is incomplete and the leader's
+            // attempt is the latest in the fenced epoch.
+            let head = fence?;
+            (state == State::Scanning && !covered && !tied)
                 .then(|| fenced_leader.and_then(|(_, node)| node.last_attempt.as_ref()))
                 .flatten()
-                .filter(|a| fence.is_some_and(|head| (a.epoch, a.cycle) <= head))
+                .filter(|a| {
+                    a.epoch == head.0 && a.cycle <= head.1 && latest.is_none_or(|l| (l.epoch, l.cycle) <= (a.epoch, a.cycle))
+                })
         })
         .map(|a: &ScannerAttemptSample| LastAttempt {
             epoch: a.epoch,
@@ -422,6 +427,89 @@ mod tests {
         // The leader's own attempt is required; an unrelated follower attempt is not substituted.
         let leader_without_attempt = summarize(2, &[node("scan-leader", leader(40))], durable(9, 40));
         assert!(leader_without_attempt.last_attempt.is_none());
+    }
+
+    #[test]
+    fn cluster_scanner_fallback_ignores_tied_attempts() {
+        let tied = |total| {
+            summarize(
+                total,
+                &[
+                    node(
+                        "scan-leader",
+                        ScannerNodeSample {
+                            last_attempt: Some(partial(9, 39)),
+                            ..leader(40)
+                        },
+                    ),
+                    node(
+                        "peer",
+                        ScannerNodeSample {
+                            last_attempt: Some(partial(9, 39)),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+                durable(9, 40),
+            )
+        };
+        let covered = tied(2);
+        assert_eq!(covered.state, State::Scanning);
+        assert!(covered.last_attempt.is_none());
+        let incomplete = tied(3);
+        assert_eq!(incomplete.state, State::Scanning);
+        assert!(incomplete.last_attempt.is_none());
+    }
+
+    #[test]
+    fn cluster_scanner_fallback_requires_the_fenced_epoch() {
+        let previous_epoch = ScannerNodeSample {
+            epoch: Some(10),
+            last_attempt: Some(partial(9, 39)),
+            ..leader(40)
+        };
+        let stale = summarize(2, &[node("scan-leader", previous_epoch)], durable(10, 40));
+        assert_eq!(stale.state, State::Scanning);
+        assert!(stale.last_attempt.is_none());
+        let stale_with_peer = summarize(
+            3,
+            &[
+                node(
+                    "scan-leader",
+                    ScannerNodeSample {
+                        epoch: Some(10),
+                        last_attempt: Some(partial(9, 39)),
+                        ..leader(40)
+                    },
+                ),
+                node(
+                    "peer",
+                    ScannerNodeSample {
+                        last_attempt: Some(partial(10, 39)),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            durable(10, 40),
+        );
+        assert_eq!(stale_with_peer.state, State::Scanning);
+        assert!(stale_with_peer.last_attempt.is_none());
+    }
+
+    #[test]
+    fn cluster_scanner_fallback_does_not_override_a_newer_same_epoch_peer_attempt() {
+        let scan_leader = ScannerNodeSample {
+            epoch: Some(10),
+            last_attempt: Some(partial(10, 39)),
+            ..leader(41)
+        };
+        let peer = ScannerNodeSample {
+            last_attempt: Some(partial(10, 40)),
+            ..Default::default()
+        };
+        let summary = summarize(3, &[node("scan-leader", scan_leader), node("peer", peer)], durable(10, 41));
+        assert_eq!(summary.state, State::Scanning);
+        assert!(summary.last_attempt.is_none());
     }
 
     #[test]
