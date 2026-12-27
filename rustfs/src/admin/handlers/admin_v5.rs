@@ -1901,6 +1901,15 @@ fn is_conditional_kms_key_write(name: &str) -> bool {
 }
 
 fn local_methods(disabled: &[String]) -> Vec<&'static str> {
+    // Only the build-time method list is shared. Each request filters its own copy for the current deployment.
+    static DEFAULT_METHODS: LazyLock<Vec<&'static str>> = LazyLock::new(|| compute_local_methods(&[]));
+    if disabled.is_empty() {
+        return DEFAULT_METHODS.to_vec();
+    }
+    compute_local_methods(disabled)
+}
+
+fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
     let methods = [
         "GetApiCapabilities",
         "GetOperation",
@@ -2809,6 +2818,23 @@ mod tests {
     fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         let methods = if single_node { local_methods(disabled) } else { Vec::new() };
         render_capabilities(methods)
+    }
+
+    #[test]
+    fn default_methods_are_isolated_from_rollbacks_and_deployment_filters() {
+        let all = compute_local_methods(&[]);
+        assert_eq!(local_methods(&[]), all);
+
+        let disabled = ["GetBucketQuota".to_owned(), "GetScanner".to_owned()];
+        let reduced = local_methods(&disabled);
+        assert_eq!(reduced, compute_local_methods(&disabled));
+        assert!(!reduced.contains(&"GetBucketQuota"));
+        assert!(!reduced.contains(&"ResetScannerCycle"));
+        assert!(reduced.contains(&"GetStorageUnits"));
+
+        assert!(!local_pool_methods(&[], 1).contains(&"CreateDecommission"));
+        assert!(local_pool_methods(&[], 2).contains(&"CreateDecommission"));
+        assert_eq!(local_methods(&[]), all);
     }
 
     #[test]
