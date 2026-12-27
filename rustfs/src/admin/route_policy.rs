@@ -179,6 +179,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/releaseInfo", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/moduleSwitches", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/auditTargets",
@@ -3595,6 +3596,13 @@ mod tests {
             "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/rollback",
             COMMIT_TABLE,
         );
+    }
+
+    #[test]
+    fn route_policy_preserves_storage_unit_update_authority() {
+        assert_action(HttpMethod::Put, "/rustfs/admin/v3/storage-units", CONFIG_UPDATE);
+        assert_action(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", CONFIG_UPDATE);
+        assert_not_action(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", SERVER_INFO);
     }
 
     #[test]
