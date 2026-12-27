@@ -35,7 +35,7 @@ fn body(server: &TestServer, action: &str) -> Value {
     assert_eq!(request.header("x-amz-security-token").as_deref(), Some("test-session"));
     assert_eq!(
         request.header("x-amz-content-sha256"),
-        Some(rustfs_utils::crypto::hex_sha256(request.body.as_bytes(), str::to_owned))
+        Some(rustfs_signer::request_signature_v4::payload_sha256(request.body.as_bytes()))
     );
     assert!(
         request

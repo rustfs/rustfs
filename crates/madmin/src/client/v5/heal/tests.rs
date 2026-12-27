@@ -37,7 +37,7 @@ fn signed_json(server: &TestServer, resource: &str, query: &str) -> Value {
     assert_eq!(request.query, query);
     assert_eq!(request.header("content-type").as_deref(), Some("application/json"));
     assert_eq!(request.header("x-amz-security-token").as_deref(), Some("test-session"));
-    let hash = rustfs_utils::crypto::hex_sha256(request.body.as_bytes(), str::to_owned);
+    let hash = rustfs_signer::request_signature_v4::payload_sha256(request.body.as_bytes());
     assert_eq!(request.header("x-amz-content-sha256"), Some(hash));
     assert!(
         request

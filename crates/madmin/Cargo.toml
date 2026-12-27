@@ -41,7 +41,6 @@ http.workspace = true
 hyper = { workspace = true, features = ["http2", "http1", "server"] }
 reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json"] }
 rustfs-signer.workspace = true
-rustfs-utils = { workspace = true, features = ["crypto"] }
 jiff = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }

@@ -247,7 +247,7 @@ impl AdminClient {
     ) -> Result<T, AdminClientError> {
         let url = self.v5_url(name, query)?;
         let body = serde_json::to_vec(input).map_err(|_| AdminClientError::InvalidEndpoint("invalid JSON input".into()))?;
-        let hash = rustfs_utils::crypto::hex_sha256(&body, str::to_owned);
+        let hash = rustfs_signer::request_signature_v4::payload_sha256(&body);
         let request = self.signed_request(http::Method::POST, url, body, Some("application/json"), &hash)?;
         self.execute(request).await
     }
