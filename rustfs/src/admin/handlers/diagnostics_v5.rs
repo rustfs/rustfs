@@ -28,7 +28,7 @@ async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppC
     cluster_v5::authorize(req, action).await
 }
 
-fn cache_view(node: &str, entries: Option<u64>) -> Value {
+pub(super) fn cache_view(node: &str, entries: Option<u64>) -> Value {
     // The adapter counts entries. It does not measure resident bytes.
     let mut view = json!({"name":"objectDataCache", "node":node});
     if let Some(count) = entries {

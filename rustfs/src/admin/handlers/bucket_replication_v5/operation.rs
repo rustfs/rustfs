@@ -19,6 +19,7 @@ use crate::admin::handlers::{
     artifact_v5::diagnostic_report_v5 as diagnostics,
     bucket_meta_v5 as imports,
     ilm_transition::reconcile_v5 as transitions,
+    object_data_cache::flush_v5 as flushes,
     object_deletion_v5 as deletions, object_transfer_v5 as transfers, on_demand_migration as migrations,
     pool_actions_v5 as reloads, quota_migration_v5 as quotas,
     rebalance::start_v5 as rebalances,
@@ -70,6 +71,7 @@ enum Family {
     Groups,
     Import,
     Diagnostic,
+    CacheFlush,
     Quota,
     Deletion,
     Transfer,
@@ -95,6 +97,7 @@ impl Family {
     fn standalone_target(self) -> Option<&'static str> {
         match self {
             Self::Import => Some("bucketMetadataImports"),
+            Self::CacheFlush => Some("objectDataCache"),
             Self::Quota => Some("buckets"),
             Self::LegacyRepair => Some("legacyReplicaMetadata"),
             Self::Network | Self::Rotation | Self::SiteAdd | Self::SiteRemove | Self::SiteRepair => Some("siteReplication"),
@@ -366,6 +369,9 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = resets::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
+        if let Some(operation) = flushes::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = quotas::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
@@ -498,6 +504,7 @@ impl Operation for ListOperationsV5Handler {
                     | "storage"
                     | "scanner"
                     | "diagnosticReports"
+                    | "objectDataCache"
                     | "rebalance"
                     | "tiers"
                     | "transitionState"
@@ -549,6 +556,7 @@ impl Operation for ListOperationsV5Handler {
             Family::Groups,
             Family::Import,
             Family::Diagnostic,
+            Family::CacheFlush,
             Family::Quota,
             Family::Deletion,
             Family::Transfer,
@@ -602,6 +610,7 @@ impl Operation for ListOperationsV5Handler {
                     Family::ScannerReset => resets::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Diagnostic => diagnostics::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Rebalance => rebalances::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::CacheFlush => flushes::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Quota => quotas::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Network => networks::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Transfer => transfers::list_ids(store.clone(), &owner, start, continuation).await,
@@ -634,6 +643,7 @@ impl Operation for ListOperationsV5Handler {
                         Family::ScannerReset => resets::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Diagnostic => diagnostics::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Rebalance => rebalances::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::CacheFlush => flushes::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Quota => quotas::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Network => networks::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Transfer => transfers::visible(&req, &store, id, Some(admitted_by)).await,
@@ -712,6 +722,7 @@ mod tests {
     fn list_operations_selects_collections_and_preserves_exact_bucket_targets() {
         for (family, resource, filter) in [
             (Family::Retry, "recoveryRecords/record", "recoveryRecords"),
+            (Family::CacheFlush, "objectDataCache", "objectDataCache"),
             (Family::Transaction, "transitionTransactions/transaction", "transitionTransactions"),
             (Family::SiteRepair, "siteReplication/repairStatus", "siteReplication"),
             (Family::Replication, "buckets/source/replication", "buckets/source/replication"),
