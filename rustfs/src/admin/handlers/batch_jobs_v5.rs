@@ -61,12 +61,20 @@ fn job_id(params: Params<'_, '_>) -> S3Result<Uuid> {
     params.get("job").and_then(canonical_id).ok_or_else(invalid)
 }
 
-async fn authorize(req: &mut AdminRequest, action: AdminAction, method: &'static str) -> S3Result<Scope> {
+async fn authenticate(req: &mut AdminRequest) -> S3Result<Arc<ECStore>> {
     if req.credentials().is_none() {
         return Err(s3_error!(AccessDenied));
     }
-    let store = authenticate_settings_request(req).await?;
+    authenticate_settings_request(req).await
+}
+
+async fn authorize(req: &mut AdminRequest, action: AdminAction, method: &'static str) -> S3Result<Scope> {
+    let store = authenticate(req).await?;
     iam_access(req, "", vec![Action::AdminAction(action)]).await?;
+    job_scope(req, store, method).await
+}
+
+async fn job_scope(req: &AdminRequest, store: Arc<ECStore>, method: &'static str) -> S3Result<Scope> {
     if !current_object_store_handle().is_some_and(|current| Arc::ptr_eq(&current, &store))
         || !deployment_methods(req, &store).await.contains(&method)
     {
@@ -200,7 +208,7 @@ impl Job {
 #[async_trait::async_trait]
 impl Operation for CreateBatchJobV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let scope = authorize(&mut req, AdminAction::StartBatchJobAction, "CreateBatchJob").await?;
+        let store = authenticate(&mut req).await?;
         let query: CreateQuery = parse_query(req.uri().query())?;
         let id = request_id(query.request_id.as_deref())?.unwrap_or_else(Uuid::new_v4);
         let input: Create = read_json_body_with_validated_query(&mut req, BODY_LIMIT).await?;
@@ -209,6 +217,8 @@ impl Operation for CreateBatchJobV5Handler {
         }
         let spec = input.specification;
         spec.validate()?;
+        iam_access(&req, &spec.bucket, vec![Action::AdminAction(AdminAction::StartBatchJobAction)]).await?;
+        let scope = job_scope(&req, store, "CreateBatchJob").await?;
         authorize_reset(&mut req, &scope, &spec.bucket).await?;
         let incarnation = spec.incarnation(&scope.store).await?;
         let proposed = Job::new(&scope, id, incarnation, spec);

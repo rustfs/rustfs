@@ -138,6 +138,77 @@ async fn batch_job_records_isolate_caller_run_incarnation_and_deployment() {
     assert_eq!(view["specification"], json!(job.specification));
 }
 
+#[test]
+#[serial_test::serial]
+fn ghsa_cq6h_create_batch_job_checks_the_specification_bucket_before_deployment() {
+    use crate::app::context::{AppContext, ServerContextSlot};
+    use rustfs_iam::store::{
+        Store as _, UserType,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::Policy;
+
+    crate::app::gating_test_env::run_large_stack_test("batch-job-scope", || async {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .unwrap();
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
+        let user = "batch-job-operator";
+        let input = AddOrUpdateUserReq {
+            secret_key: Uuid::new_v4().to_string(),
+            policy: None,
+            status: AccountStatus::Enabled,
+        };
+        iam.create_user(user, &input).await.unwrap();
+        let policy = json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"admin:StartBatchJob","Resource":"*"},
+            {"Effect":"Deny","Action":"admin:StartBatchJob","Resource":"arn:aws:s3:::restricted/*"}
+        ]});
+        iam.set_policy(user, Policy::parse_config(policy.to_string().as_bytes()).unwrap())
+            .await
+            .unwrap();
+        iam.policy_db_set(user, UserType::Reg, false, user).await.unwrap();
+        let slot = ServerContextSlot::new();
+        let app = Arc::new(AppContext::with_default_interfaces(
+            store,
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "batch-job-fixture-root".into(),
+            secret_key: Uuid::new_v4().to_string(),
+            status: "on".into(),
+            ..Default::default()
+        }));
+        assert!(slot.install(app));
+
+        // The isolated store is deliberately not the active deployment. An
+        // allowed source reaches that check, a denied source must stop earlier.
+        for path in ["/rustfs/admin/v5/batchJobs", "/rustfs/admin/v5/batchJobs?validateOnly=true"] {
+            for (bucket, code) in [
+                ("restricted", S3ErrorCode::AccessDenied),
+                ("permitted", S3ErrorCode::ServiceUnavailable),
+            ] {
+                let specification = Specification {
+                    bucket: bucket.into(),
+                    ..spec()
+                };
+                let request = TestRequest::new(Method::POST, path)
+                    .header("content-type", "application/json")
+                    .body(json!({"kind":"REPLICATE","specification":specification}).to_string())
+                    .extension(slot.clone())
+                    .credentials(user, &input.secret_key, None)
+                    .build();
+                let err = CreateBatchJobV5Handler.call(request, Params::new()).await.unwrap_err();
+                assert_eq!(err.code(), &code, "{path} {bucket}");
+            }
+        }
+    });
+}
+
 #[tokio::test]
 async fn batch_jobs_authenticate_before_validating_query_or_body() {
     let unsigned = || {

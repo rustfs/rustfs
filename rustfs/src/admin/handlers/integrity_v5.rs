@@ -12,12 +12,16 @@ pub(super) use changes::{
 use super::integrity::map_error;
 use super::pagination_v5::parse_query;
 use super::recovery_identity;
-use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::auth::{
+    AdminRequestOrigin, AdminResourceScope, action_credentials_from_envelope, authenticate_envelope_credentials_with_context,
+    authorize_admin_envelope_with_context_and_scope, validate_admin_request_with_bucket_object,
+};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
 use crate::admin::storage_api::bucket::{metadata::BucketMetadata, utils::check_valid_bucket_name_strict};
 use crate::admin::storage_api::integrity as service;
 use crate::admin::utils::owned_json_response;
+use crate::storage::storage_api::ecstore_bucket::utils::has_bad_path_component;
 use http::{Method, StatusCode};
 use jiff::Timestamp;
 use matchit::Params;
@@ -41,16 +45,16 @@ fn validate_bucket(bucket: &str) -> S3Result<()> {
     Ok(())
 }
 
-async fn authorize_read(req: &AdminRequest, action: AdminAction, bucket: Option<&str>) -> S3Result<Arc<AppContext>> {
+async fn authorize_read(req: &AdminRequest, action: AdminAction, target: Option<(&str, &str)>) -> S3Result<Arc<AppContext>> {
     if req.method() != Method::GET {
         return Err(s3_error!(MethodNotAllowed));
     }
     if !req.body_is_known_empty() || (action != AdminAction::InspectDataAction && req.uri().query().is_some()) {
         return Err(s3_error!(InvalidArgument));
     }
-    let scope = if let Some(bucket) = bucket {
+    let scope = if let Some((bucket, object)) = target {
         validate_bucket(bucket)?;
-        AdminResourceScope::bucket(bucket)
+        AdminResourceScope::bucket_object(bucket, object)
     } else {
         AdminResourceScope::bucket_object("", "")
     };
@@ -88,7 +92,7 @@ struct InventoryQuery {
 fn inventory_prefix(query: Option<&str>) -> S3Result<String> {
     let InventoryQuery { prefix } = parse_query(query)?;
     let prefix = prefix.unwrap_or_default();
-    if prefix.len() > 1024 || prefix.contains('\0') {
+    if prefix.len() > 1024 || prefix.contains('\0') || has_bad_path_component(&prefix) {
         return Err(s3_error!(InvalidArgument));
     }
     Ok(prefix)
@@ -197,11 +201,34 @@ impl Operation for GetIntegrityReadinessV5Handler {
 impl Operation for GetBucketIntegrityInventoryV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidArgument))?;
-        let app = authorize_read(&req, AdminAction::InspectDataAction, Some(bucket)).await?;
-        let prefix = inventory_prefix(req.uri().query())?;
+        let prefix = inventory_prefix(req.uri().query());
+        let target = (bucket, prefix.as_deref().unwrap_or_default());
+        let app = authorize_read(&req, AdminAction::InspectDataAction, Some(target)).await?;
+        let prefix = prefix?;
         let page = service::inventory(app.object_store(), bucket, &prefix, None, None, 100)
             .await
             .map_err(map_error)?;
+        // A permitted prefix may still contain objects covered by a more specific deny.
+        if !page.items.is_empty() {
+            let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+            let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+            rustfs_iam::sys::with_scoped_root_credentials(action_credentials_from_envelope(req.envelope()), async {
+                for item in &page.items {
+                    validate_admin_request_with_bucket_object(
+                        req.headers(),
+                        &cred,
+                        owner,
+                        true,
+                        vec![Action::AdminAction(AdminAction::InspectDataAction)],
+                        AdminRequestOrigin::with_server_context(req.envelope()),
+                        AdminResourceScope::bucket_object(bucket, &item.key),
+                    )
+                    .await?;
+                }
+                Ok::<(), rustfs_s3_types::S3Error>(())
+            })
+            .await?;
+        }
         recovery_identity::require_active(&req, &app)?;
         let view = inventory(bucket, &prefix, page.is_truncated, page.items.iter().map(|item| item.protection));
         owned_json_response(StatusCode::OK, &view)
@@ -212,7 +239,7 @@ impl Operation for GetBucketIntegrityInventoryV5Handler {
 impl Operation for GetIntegrityJobV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidArgument))?;
-        let app = authorize_read(&req, AdminAction::DescribeBatchJobAction, Some(bucket)).await?;
+        let app = authorize_read(&req, AdminAction::DescribeBatchJobAction, Some((bucket, ""))).await?;
         let id = job_id(params.get("job").ok_or_else(|| s3_error!(InvalidArgument))?)?;
         let store = app.object_store();
         let deployment = store.id;

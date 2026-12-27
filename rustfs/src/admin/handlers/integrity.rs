@@ -345,6 +345,11 @@ mod ghsa_6277_tests {
             .credentials(user, secret, None)
             .build();
             let matched = router.at(bucket_path).expect("params");
+            if uri.starts_with("/rustfs/admin/v5/") {
+                return crate::admin::handlers::integrity_v5::GetBucketIntegrityInventoryV5Handler
+                    .call(request, matched.params)
+                    .await;
+            }
             Handler(Route::Inventory).call(request, matched.params).await
         }
 
@@ -361,6 +366,10 @@ mod ghsa_6277_tests {
                 ("/rustfs/admin/v3/integrity/shared/inventory?prefix=secret%2F", "/shared"),
                 ("/rustfs/admin/v3/integrity/shared/inventory?prefix=sec", "/shared"),
                 ("/rustfs/admin/v3/integrity/shared/inventory", "/shared"),
+                ("/rustfs/admin/v5/buckets/restricted/integrityInventory", "/restricted"),
+                ("/rustfs/admin/v5/buckets/shared/integrityInventory?prefix=secret%2F", "/shared"),
+                ("/rustfs/admin/v5/buckets/shared/integrityInventory?prefix=sec", "/shared"),
+                ("/rustfs/admin/v5/buckets/shared/integrityInventory", "/shared"),
             ] {
                 let error = call_inventory(&router, user, secret, uri, bucket_path)
                     .await
@@ -368,16 +377,15 @@ mod ghsa_6277_tests {
                 assert_eq!(error.code(), &S3ErrorCode::AccessDenied, "{uri}");
             }
 
-            let response = call_inventory(
-                &router,
-                user,
-                secret,
+            for uri in [
                 "/rustfs/admin/v3/integrity/shared/inventory?prefix=public%2F",
-                "/shared",
-            )
-            .await
-            .expect("allowed prefix inventory must succeed");
-            assert_eq!(response.into_parts().0, StatusCode::OK);
+                "/rustfs/admin/v5/buckets/shared/integrityInventory?prefix=public%2F",
+            ] {
+                let response = call_inventory(&router, user, secret, uri, "/shared")
+                    .await
+                    .expect("allowed prefix inventory must succeed");
+                assert_eq!(response.into_parts().0, StatusCode::OK);
+            }
         })
         .await;
     }

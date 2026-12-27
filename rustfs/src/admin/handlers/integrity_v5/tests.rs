@@ -57,6 +57,8 @@ fn integrity_inventory_accepts_one_literal_prefix_and_no_legacy_markers() {
     assert_eq!(inventory_prefix(None).unwrap(), "");
     assert_eq!(inventory_prefix(Some("prefix=logs%2F%2B%20%25")).unwrap(), "logs/+ %");
     for raw in [
+        "prefix=..%2Fprivate",
+        "prefix=public%2F.%2Ffile",
         "limit=1",
         "key-marker=a",
         "version-marker=b",
