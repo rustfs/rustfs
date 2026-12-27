@@ -6,7 +6,7 @@
 use super::admin_v5::{
     etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, single_node_deployment, valid_etag,
 };
-use super::iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, authorize, group_action_id, member, name, page};
+use super::iam_directory_v5::{DirectoryRequest, MAX_IAM_PATH_SEGMENT_BYTES, authorize, group_action_id, member, name, page};
 use super::iam_error::iam_error_to_s3_error;
 use super::pagination_v5::{parse_query, valid_id};
 use super::policies::bindings_v5::PolicyBinding;
@@ -238,13 +238,46 @@ struct Group {
     name: String,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     binding_etag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     member_count: Option<String>,
 }
 
+struct ListedGroupFields {
+    member_count: bool,
+    etag: bool,
+    binding_etag: bool,
+}
+
+impl ListedGroupFields {
+    async fn resolve(directory: &DirectoryRequest<'_>, methods: &[&str]) -> Self {
+        let member_count =
+            methods.contains(&"GetGroup") && directory.require(AdminAction::GetGroupAdminAction, None).await.is_ok();
+        // Conditional writes need a revision, not permission to inspect the group.
+        let batch = methods.contains(&"BatchModifyGroupMembers");
+        let etag = member_count
+            || ((batch || methods.contains(&"AddGroupMembers"))
+                && directory.require(AdminAction::AddUserToGroupAdminAction, None).await.is_ok())
+            || ((batch || methods.contains(&"RemoveGroupMembers") || methods.contains(&"DeleteGroup"))
+                && directory
+                    .require(AdminAction::RemoveUserFromGroupAdminAction, None)
+                    .await
+                    .is_ok());
+        let binding_etag = member_count
+            || ((methods.contains(&"ReplacePolicyBindings") || methods.contains(&"BatchReplacePolicyBindings"))
+                && directory.require(AdminAction::AttachPolicyAdminAction, None).await.is_ok());
+        Self {
+            member_count,
+            etag,
+            binding_etag,
+        }
+    }
+}
+
 impl Group {
-    async fn with_binding(mut self, iam: &IamSys<ObjectStore>, deployment: Uuid) -> Self {
+    async fn with_revision(mut self, iam: &IamSys<ObjectStore>, deployment: Uuid, fields: &ListedGroupFields) -> Self {
         let Some(id) = self.name.strip_prefix("groups/") else {
             return self;
         };
@@ -253,8 +286,14 @@ impl Group {
         if let Ok((description, Some(revision))) = iam.get_group_description_with_revision(id).await
             && Self::from_status(id, &description.status).is_ok_and(|current| current.status == self.status)
         {
-            self.member_count = Some(description.members.into_iter().collect::<BTreeSet<_>>().len().to_string());
-            if id.len() <= 250
+            if fields.etag {
+                self.etag = Some(group_etag(deployment, id, revision));
+            }
+            if fields.member_count {
+                self.member_count = Some(description.members.into_iter().collect::<BTreeSet<_>>().len().to_string());
+            }
+            if fields.binding_etag
+                && id.len() <= 250
                 && let Ok(binding) = iam.policy_binding_record(id, true).await
                 && binding.principal_revision == revision
             {
@@ -273,6 +312,7 @@ impl Group {
         Ok(Self {
             name: name("groups", id),
             status,
+            etag: None,
             binding_etag: None,
             member_count: None,
         })
@@ -292,17 +332,14 @@ struct ListGroupsResponse {
 struct GroupDetails {
     #[serde(flatten)]
     group: Group,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    etag: Option<String>,
     members: Vec<String>,
-    member_count: String,
     policies: Vec<String>,
 }
 
 #[async_trait::async_trait]
 impl Operation for ListGroupsV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let directory = super::iam_directory_v5::DirectoryRequest::resolve(&req).await?;
+        let directory = DirectoryRequest::resolve(&req).await?;
         directory.require(AdminAction::ListGroupsAdminAction, None).await?;
         let iam = directory.context()?.iam().handle();
         let rows = iam
@@ -313,14 +350,20 @@ impl Operation for ListGroupsV5Handler {
             .collect::<S3Result<BTreeMap<_, _>>>()?;
         let (mut groups, next_page_token) = page(&req, "ListGroups", rows)?;
         let store = directory.context()?.object_store();
-        if super::admin_v5::can_write_local_settings(&store)
-            && !directory.disabled("GetGroup")
-            && directory.require(AdminAction::GetGroupAdminAction, None).await.is_ok()
-        {
-            groups = stream::iter(groups.into_iter().map(|group| group.with_binding(&iam, store.id)))
-                .buffered(8)
-                .collect()
-                .await;
+        if super::admin_v5::can_write_local_settings(&store) {
+            let methods = super::admin_v5::local_methods(req.disabled_v5_methods.as_deref().unwrap_or_default());
+            let fields = ListedGroupFields::resolve(&directory, &methods).await;
+            if fields.member_count
+                || ((fields.etag || fields.binding_etag)
+                    && crate::site_replication::site_replication_inactive_on(store.clone())
+                        .await
+                        .unwrap_or(false))
+            {
+                groups = stream::iter(groups.into_iter().map(|group| group.with_revision(&iam, store.id, &fields)))
+                    .buffered(8)
+                    .collect()
+                    .await;
+            }
             directory.context()?;
         }
         owned_json_response(StatusCode::OK, &ListGroupsResponse { groups, next_page_token })
@@ -352,6 +395,8 @@ impl Operation for GetGroupV5Handler {
         policies.sort_unstable();
         policies.dedup();
         let mut group = Group::from_status(&id, &desc.status)?;
+        group.etag = revision.map(|value| group_etag(store.id, &id, value));
+        group.member_count = Some(members.len().to_string());
         if super::admin_v5::can_write_local_settings(&store)
             && id.len() <= 250
             && let Ok(binding) = iam.policy_binding_record(&id, true).await
@@ -368,8 +413,6 @@ impl Operation for GetGroupV5Handler {
             StatusCode::OK,
             &GroupDetails {
                 group,
-                etag: revision.map(|value| group_etag(store.id, &id, value)),
-                member_count: members.len().to_string(),
                 members,
                 policies,
             },

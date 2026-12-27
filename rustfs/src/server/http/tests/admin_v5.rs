@@ -30,6 +30,17 @@ pub(super) fn signed_json(path: &str, key: &str, body: &[u8]) -> HttpRequest<htt
     request
 }
 
+pub(super) fn v5_revision(value: &Value) -> &str {
+    let tag = value.as_str().expect("revision string");
+    let digest = tag
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .expect("quoted revision");
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    tag
+}
+
 pub(super) fn v5_json((status, headers, body): (StatusCode, HeaderMap, Bytes), expected: StatusCode) -> Value {
     assert_eq!(status, expected, "unexpected Admin v5 response: {body:?}");
     assert_eq!(headers[CONTENT_TYPE], "application/json");

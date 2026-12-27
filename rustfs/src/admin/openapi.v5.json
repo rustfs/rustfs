@@ -12179,13 +12179,13 @@
       },
       "Group": {
         "type": "object",
-        "description": "Group summary. Only GetGroup includes both reference arrays, even when empty. Its optional etag covers the group membership and status, never policy bindings.",
+        "description": "Group summary. Only GetGroup includes both reference arrays, even when empty. The optional etag covers membership and status, never policy bindings. On a writable local deployment, ListGroups can return it to callers authorized to read details, change membership or delete the group when the corresponding method is enabled.",
         "required": ["name", "status"],
         "properties": {
           "name": {"type": "string", "pattern": "^groups/.+$"},
           "status": {"type": "string", "enum": ["ENABLED", "DISABLED"]},
           "etag": {"$ref": "#/components/schemas/Etag"},
-          "bindingEtag": {"$ref": "#/components/schemas/Etag", "description": "Direct policy assignment version for this group. On a supported local deployment, ListGroups includes it only with GetGroup permission."},
+          "bindingEtag": {"$ref": "#/components/schemas/Etag", "description": "Direct policy assignment version for this group. On a writable local deployment, ListGroups can include it for callers authorized to read the group or replace its direct policy assignments when the corresponding method is enabled."},
           "members": {"type": "array", "items": {"type": "string", "pattern": "^users/.+$"}, "description": "GetGroup only. Direct member resource names."},
           "memberCount": {
             "type": "string",
@@ -12464,7 +12464,7 @@
       },
       "Policy": {
         "type": "object",
-        "description": "Policy summaries omit the document and etag. Write responses include the committed etag.",
+        "description": "Policy summaries omit the document. On a writable local deployment, ListPolicies can include the stored revision for callers authorized to delete the policy when DeletePolicy is enabled. Write responses include the committed etag.",
         "required": ["name", "builtIn"],
         "properties": {
           "name": {"type": "string", "pattern": "^policies/.+$"},

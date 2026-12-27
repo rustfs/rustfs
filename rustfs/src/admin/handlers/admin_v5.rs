@@ -1900,7 +1900,7 @@ fn is_conditional_kms_key_write(name: &str) -> bool {
     )
 }
 
-fn local_methods(disabled: &[String]) -> Vec<&'static str> {
+pub(super) fn local_methods(disabled: &[String]) -> Vec<&'static str> {
     // Only the build-time method list is shared. Each request filters its own copy for the current deployment.
     static DEFAULT_METHODS: LazyLock<Vec<&'static str>> = LazyLock::new(|| compute_local_methods(&[]));
     if disabled.is_empty() {

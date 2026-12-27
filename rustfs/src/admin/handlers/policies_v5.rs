@@ -4,13 +4,15 @@
 //! Policy enumeration and single-document reads for Admin v5.
 
 use super::admin_v5::can_write_local_settings;
-use super::iam_directory_v5::{authorize, member, name, page};
+use super::iam_directory_v5::{DirectoryRequest, authorize, member, name, page};
 use super::iam_error::iam_error_to_s3_error;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::utils::owned_json_response;
+use futures::{StreamExt as _, stream};
 use http::StatusCode;
 use matchit::Params;
+use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
 use rustfs_policy::policy::{action::AdminAction, default::DEFAULT_POLICIES};
 use rustfs_s3_types::{S3Result, s3_error};
 use serde::Serialize;
@@ -42,6 +44,16 @@ pub(super) fn policy_etag(deployment: Uuid, id: &str, revision: [u8; 16]) -> Str
 }
 
 impl Policy {
+    async fn with_revision(mut self, iam: &IamSys<ObjectStore>, deployment: Uuid) -> Self {
+        if !self.built_in
+            && let Some(id) = self.name.strip_prefix("policies/")
+            && let Ok((_, Some(revision))) = iam.policy_with_revision(id).await
+        {
+            self.etag = Some(policy_etag(deployment, id, revision));
+        }
+        self
+    }
+
     fn summary(id: &str) -> Self {
         Self {
             name: name("policies", id),
@@ -63,7 +75,9 @@ struct ListPoliciesResponse {
 #[async_trait::async_trait]
 impl Operation for ListPoliciesV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let iam = authorize(&req, AdminAction::ListUserPoliciesAdminAction).await?;
+        let directory = DirectoryRequest::resolve(&req).await?;
+        directory.require(AdminAction::ListUserPoliciesAdminAction, None).await?;
+        let iam = directory.context()?.iam().handle();
         let rows = iam
             .policy_names()
             .map_err(|_| s3_error!(ServiceUnavailable))?
@@ -73,7 +87,22 @@ impl Operation for ListPoliciesV5Handler {
                 (id, row)
             })
             .collect();
-        let (policies, next_page_token) = page(&req, "ListPolicies", rows)?;
+        let (mut policies, next_page_token) = page(&req, "ListPolicies", rows)?;
+        let store = directory.context()?.object_store();
+        // A principal may delete a policy without being allowed to read its document.
+        if can_write_local_settings(&store)
+            && !directory.disabled("DeletePolicy")
+            && directory.require(AdminAction::DeletePolicyAdminAction, None).await.is_ok()
+            && crate::site_replication::site_replication_inactive_on(store.clone())
+                .await
+                .unwrap_or(false)
+        {
+            policies = stream::iter(policies.into_iter().map(|row| row.with_revision(&iam, store.id)))
+                .buffered(8)
+                .collect()
+                .await;
+            directory.context()?;
+        }
         owned_json_response(
             StatusCode::OK,
             &ListPoliciesResponse {

@@ -31,7 +31,8 @@ fn admin_v5_policies_keep_documents_behind_get_policy() {
         }]}"#,
         )
         .unwrap();
-        for name in ["team-alpha", "team-beta", "ReadOnly", "team +%组"] {
+        assert!(iam.set_policy("team +%组", doc.clone()).await.is_err());
+        for name in ["team-alpha", "team-beta", "ReadOnly", "team+%组"] {
             iam.set_policy(name, doc.clone()).await.unwrap();
         }
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
@@ -62,8 +63,8 @@ fn admin_v5_policies_keep_documents_behind_get_policy() {
             json!({"name":"policies/team-alpha","builtIn":false,"document":doc.to_export_value().unwrap()})
         );
         assert_eq!(custom["document"]["Statement"][0]["Action"], json!(["s3:GetLifecycleConfiguration"]));
-        let special = v5_json(get(READER, "/rustfs/admin/v5/policies/team%20%2B%25%E7%BB%84", "").await, StatusCode::OK);
-        assert_eq!(special["name"], "policies/team +%组");
+        let special = v5_json(get(READER, "/rustfs/admin/v5/policies/team%2B%25%E7%BB%84", "").await, StatusCode::OK);
+        assert_eq!(special["name"], "policies/team+%组");
         assert_ne!(special["etag"], tag);
         let builtin = v5_json(get(READER, BUILT_IN, "").await, StatusCode::OK);
         assert_eq!(builtin["builtIn"], true);
@@ -94,6 +95,22 @@ fn admin_v5_policies_keep_documents_behind_get_policy() {
         for query in ["bucket=private-bucket", "view=FULL", "orderBy=status", "pageSize=-1"] {
             v5_json(get(LISTER, POLICIES, query).await, StatusCode::BAD_REQUEST);
         }
+
+        let delete_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["admin:ListUserPolicies","admin:DeletePolicy"]},
+                {"Effect":"Deny","Action":"admin:GetPolicy"}
+            ]}"#,
+        )
+        .unwrap();
+        iam.set_policy(LISTER, delete_only).await.unwrap();
+        v5_json(get(LISTER, CUSTOM, "").await, StatusCode::FORBIDDEN);
+        let writable = v5_json(get(LISTER, POLICIES, "").await, StatusCode::OK);
+        let rows = writable["policies"].as_array().unwrap();
+        assert!(rows.contains(&json!({"name":"policies/team-alpha","builtIn":false,"etag":tag})));
+        assert!(rows.contains(&json!({"name":"policies/readonly","builtIn":true})));
+        assert!(rows.iter().all(|row| row.get("document").is_none()));
+        assert!(!writable.to_string().contains("private-bucket"));
 
         let deny = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[

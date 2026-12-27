@@ -201,7 +201,13 @@ mod tests {
             )
             .await
             .unwrap();
-            for (policy, action) in [("inspect", "admin:GetGroup"), ("remove", "admin:RemoveUserFromGroup")] {
+            for (policy, action) in [
+                ("list", "admin:ListGroups"),
+                ("inspect", "admin:GetGroup"),
+                ("add", "admin:AddUserToGroup"),
+                ("assign", "admin:AttachUserOrGroupPolicy"),
+                ("remove", "admin:RemoveUserFromGroup"),
+            ] {
                 let document =
                     json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":[action],"Resource":["*"]}]});
                 iam.set_policy(policy, Policy::parse_config(&serde_json::to_vec(&document).unwrap()).unwrap())
@@ -222,6 +228,49 @@ mod tests {
                     .build()
             };
             let old = revision.unwrap();
+            let list = async |disabled: &[&str]| {
+                let mut req = TestRequest::new(Method::GET, "/rustfs/admin/v5/groups")
+                    .extension(slot.clone())
+                    .credentials(user, secret, None)
+                    .build();
+                req.disabled_v5_methods = Some(disabled.iter().map(|method| (*method).to_owned()).collect());
+                let (_, _, mut body) = super::super::ListGroupsV5Handler
+                    .call(req, Params::new())
+                    .await
+                    .unwrap()
+                    .into_parts();
+                serde_json::from_slice::<Value>(&body.store_all_limited(4096).await.unwrap()).unwrap()
+            };
+            iam.policy_db_set(user, UserType::Reg, false, "list").await.unwrap();
+            assert_eq!(list(&[]).await["groups"][0], json!({"name":"groups/team","status":"ENABLED"}));
+            for grant in ["list,add", "list,remove"] {
+                iam.policy_db_set(user, UserType::Reg, false, grant).await.unwrap();
+                assert_eq!(
+                    list(&[]).await["groups"][0],
+                    json!({"name":"groups/team","status":"ENABLED","etag":group_etag(store.id, group, old)})
+                );
+            }
+            iam.policy_db_set(user, UserType::Reg, false, "list,inspect").await.unwrap();
+            let listed = list(&[]).await;
+            let row = &listed["groups"][0];
+            assert_eq!(row["etag"], group_etag(store.id, group, old));
+            assert_eq!(row["memberCount"], "0");
+            assert!(row.get("members").is_none() && row.get("policies").is_none());
+            assert!(row["bindingEtag"].is_string());
+            iam.policy_db_set(user, UserType::Reg, false, "list,assign").await.unwrap();
+            assert_eq!(
+                list(&[]).await["groups"][0],
+                json!({"name":"groups/team","status":"ENABLED","bindingEtag":row["bindingEtag"]})
+            );
+            assert_eq!(
+                list(&["ReplacePolicyBindings", "SearchPolicyBindings"]).await["groups"][0],
+                json!({"name":"groups/team","status":"ENABLED"})
+            );
+            iam.policy_db_set(user, UserType::Reg, false, "list,remove").await.unwrap();
+            assert_eq!(
+                list(&["RemoveGroupMembers", "DeleteGroup", "GetOperation"]).await["groups"][0],
+                json!({"name":"groups/team","status":"ENABLED"})
+            );
             let remove = |revision| DeleteGroupV5Handler.call(build(revision), Params::new());
             iam.policy_db_set(user, UserType::Reg, false, "inspect").await.unwrap();
             assert_eq!(remove(old).await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));

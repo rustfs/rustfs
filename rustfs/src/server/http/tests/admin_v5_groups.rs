@@ -1,7 +1,7 @@
 // Copyright 2024 RustFS Team
 // Licensed under the Apache License, Version 2.0.
 
-use super::admin_v5::v5_json;
+use super::admin_v5::{v5_json, v5_revision};
 use super::*;
 use serde_json::{Value, json};
 
@@ -106,6 +106,14 @@ fn admin_v5_create_group_requires_a_confirmed_standalone_site() {
                 },
             );
         }
+        iam.create_group("visible", vec![]).await.unwrap();
+        let grants = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":[
+            "admin:ListGroups","admin:RemoveUserFromGroup","admin:AttachUserOrGroupPolicy","admin:ListUserPolicies","admin:DeletePolicy"
+        ]}]});
+        iam.set_policy(LISTER, Policy::parse_config(&serde_json::to_vec(&grants).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.policy_db_set(LISTER, UserType::Reg, false, LISTER).await.unwrap();
         let inactive = serde_json::to_vec(&SiteReplicationState::default()).unwrap();
         for (bytes, offered) in [
             (serde_json::to_vec(&state).unwrap(), false),
@@ -130,6 +138,22 @@ fn admin_v5_create_group_requires_a_confirmed_standalone_site() {
             for name in GROUP_WRITES {
                 assert_eq!(methods.iter().any(|method| method == name), offered, "{name}");
             }
+            let list = |path| answer(edge.clone(), signed(path, "", "localhost:9001", LISTER, USER_SECRET, Signed::Header));
+            let groups = v5_json(list(GROUPS).await, StatusCode::OK);
+            let visible = &groups["groups"][0];
+            assert_eq!(visible["name"], "groups/visible");
+            assert_eq!(visible["etag"].is_string(), offered);
+            assert_eq!(visible["bindingEtag"].is_string(), offered);
+            assert!(visible.get("memberCount").is_none());
+            let policies = v5_json(list("/rustfs/admin/v5/policies").await, StatusCode::OK);
+            let policy = policies["policies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == format!("policies/{LISTER}"))
+                .unwrap();
+            assert_eq!(policy["etag"].is_string(), offered);
+            assert!(policy.get("document").is_none());
             let result = answer(edge.clone(), create_group(ROOT, "groupId=local", b"{}")).await;
             v5_json(
                 result,
@@ -269,7 +293,8 @@ fn admin_v5_groups_separate_directory_and_membership_permissions() {
         v5_json(get(READER, TEAM, "view=FULL").await, StatusCode::BAD_REQUEST);
         let mut detail = v5_json(get(READER, TEAM, "").await, StatusCode::OK);
         let tag = detail.as_object_mut().unwrap().remove("etag").unwrap();
-        assert_eq!(tag.as_str().unwrap().len(), 66);
+        let binding = detail.as_object_mut().unwrap().remove("bindingEtag").unwrap();
+        assert_ne!(v5_revision(&tag), v5_revision(&binding));
         assert_eq!(
             detail,
             json!({
@@ -279,7 +304,9 @@ fn admin_v5_groups_separate_directory_and_membership_permissions() {
         );
         let mut special = v5_json(get(READER, "/rustfs/admin/v5/groups/team%20%2B%25%E7%BB%84", "").await, StatusCode::OK);
         let other = special.as_object_mut().unwrap().remove("etag").unwrap();
-        assert_ne!(tag, other);
+        let other_binding = special.as_object_mut().unwrap().remove("bindingEtag").unwrap();
+        assert_ne!(binding, v5_revision(&other_binding));
+        assert_ne!(tag, v5_revision(&other));
         assert_eq!(
             special,
             json!({
@@ -333,10 +360,16 @@ fn admin_v5_groups_read_only_the_serving_iam_index() {
         crate::runtime_sources::with_test_global_app_context(context, async {
             let get = |path| answer(edge.clone(), signed(path, "", "localhost:9001", ROOT, ROOT_SECRET, Signed::Header));
             let list = v5_json(get(GROUPS).await, StatusCode::OK);
-            assert_eq!(list, json!({"groups":[{"name":"groups/team-alpha","status":"ENABLED"}]}));
             v5_json(get("/rustfs/admin/v5/groups/other-tenant").await, StatusCode::NOT_FOUND);
             let group = v5_json(get(TEAM).await, StatusCode::OK);
             assert_eq!(group["members"], json!(["users/info-allowed"]));
+            assert_eq!(
+                list,
+                json!({"groups":[{
+                    "name":"groups/team-alpha","status":"ENABLED","memberCount":"1",
+                    "etag":v5_revision(&group["etag"]),"bindingEtag":v5_revision(&group["bindingEtag"])
+                }]})
+            );
         })
         .await;
     });
