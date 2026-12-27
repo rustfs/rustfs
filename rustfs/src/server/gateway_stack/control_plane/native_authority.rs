@@ -46,6 +46,7 @@ pub(super) async fn authorize(
         ops::get_v3_storage_units::NAME
             | ops::delete_v5_buckets_by_bucket::NAME
             | ops::delete_v5_buckets_by_bucket_replication_targets_by_target::NAME
+            | ops::delete_v5_groups_by_group::NAME
             | ops::delete_v5_tiers_by_tier::NAME
             | ops::delete_v5_uploads_by_upload::NAME
             | ops::get_media_v5_artifacts_by_artifact::NAME
@@ -162,8 +163,10 @@ pub(super) async fn authorize(
             | ops::patch_v5_buckets_by_bucket_replication_targets_by_target::NAME
             | ops::patch_v5_buckets_by_bucket_settings::NAME
             | ops::patch_v5_kms_config::NAME
+            | ops::patch_v5_module_switches::NAME
             | ops::patch_v5_replication_sites_by_site::NAME
             | ops::patch_v5_site_replication::NAME
+            | ops::patch_v5_storage_units::NAME
             | ops::patch_v5_tiers_by_tier::NAME
             | ops::post_v5_access_keys_search::NAME
             | ops::post_v5_account_begin_mfa_challenge::NAME
@@ -422,6 +425,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     // Aggregate operations authorize the individual sections and their visible buckets in
     // the handler. A successful check for one action never grants another section.
     let v5_service = match request.operation {
+        ops::delete_v5_groups_by_group::NAME => {
+            Some((ops::delete_v5_groups_by_group::AUTH, Some(AdminAction::RemoveUserFromGroupAdminAction)))
+        }
         ops::delete_v5_tiers_by_tier::NAME => Some((ops::delete_v5_tiers_by_tier::AUTH, Some(AdminAction::SetTierAction))),
         ops::delete_v5_uploads_by_upload::NAME => Some((ops::delete_v5_uploads_by_upload::AUTH, None)),
         ops::get_media_v5_artifacts_by_artifact::NAME => Some((ops::get_media_v5_artifacts_by_artifact::AUTH, None)),
@@ -585,11 +591,17 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::get_v5_users_by_user_mfa::NAME => Some((ops::get_v5_users_by_user_mfa::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::patch_v5_kms_config::NAME => Some((ops::patch_v5_kms_config::AUTH, None)),
+        ops::patch_v5_module_switches::NAME => {
+            Some((ops::patch_v5_module_switches::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
         ops::patch_v5_replication_sites_by_site::NAME => {
             Some((ops::patch_v5_replication_sites_by_site::AUTH, Some(AdminAction::SiteReplicationAddAction)))
         }
         ops::patch_v5_site_replication::NAME => {
             Some((ops::patch_v5_site_replication::AUTH, Some(AdminAction::SiteReplicationAddAction)))
+        }
+        ops::patch_v5_storage_units::NAME => {
+            Some((ops::patch_v5_storage_units::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
         ops::patch_v5_tiers_by_tier::NAME => Some((ops::patch_v5_tiers_by_tier::AUTH, Some(AdminAction::SetTierAction))),
         ops::post_v5_access_keys_search::NAME => {
@@ -1665,6 +1677,21 @@ mod tests {
         assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::delete_v5_groups_by_group::NAME,
+                ops::delete_v5_groups_by_group::AUTH,
+                Some(AdminAction::RemoveUserFromGroupAdminAction),
+            ),
+            (
+                ops::patch_v5_storage_units::NAME,
+                ops::patch_v5_storage_units::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::patch_v5_module_switches::NAME,
+                ops::patch_v5_module_switches::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
             (
                 ops::post_v5_speed_tests::NAME,
                 ops::post_v5_speed_tests::AUTH,
