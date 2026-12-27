@@ -1755,7 +1755,7 @@ fn disabling_kms_media_dependencies_keeps_original_backup_and_restore_routes() {
     ] {
         let mut router = registered_admin_router();
         router.disable_v5_methods(&[disabled.into()]).expect("disable one method");
-        let enabled = |path| router.contains_compatible_route(Method::POST, path);
+        let enabled = |path: &str| router.contains_compatible_route(Method::POST, path);
         assert_eq!(
             enabled("/rustfs/admin/v5/kmsBackups"),
             !matches!(disabled, "GetArtifact" | "DownloadArtifact" | "GetOperation")
