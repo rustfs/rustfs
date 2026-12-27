@@ -131,7 +131,7 @@ where
     Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
 {
     with_site_replication_read_tx(host, move |tx| async move {
-        let state = load_site_replication_state_no_lock(tx.as_ref()).await?;
+        let state = load_site_replication_state_no_lock(host, tx.as_ref()).await?;
         operation(state).await
     })
 }
