@@ -151,67 +151,30 @@ struct DirectoryListing {
 }
 
 impl DirectoryListing {
-    fn entries(&mut self, page: ListObjectsV2Output) -> Vec<WebDavDirEntry> {
-        let prefix = self.input.prefix.as_deref().unwrap_or_default();
-        let mut entries = Vec::new();
-        for obj in &page.contents {
-            let key = obj.key.as_str();
-            let Some(name) = key.strip_prefix(prefix) else { continue };
-            if name.is_empty() || name.contains('/') {
-                continue;
+    fn finish_page(&mut self, page: ListObjectsV2Output, mut entries: Vec<WebDavDirEntry>) -> FsResult<Vec<WebDavDirEntry>> {
+        self.input.continuation_token = if page.is_truncated {
+            let token = page.next_continuation_token.ok_or(FsError::GeneralFailure)?;
+            if token.as_str().is_empty() || !self.seen_tokens.insert(token.clone()) {
+                return Err(FsError::GeneralFailure);
             }
+            Some(token)
+        } else {
+            None
+        };
 
-            let modified = timestamp_to_system_time(obj.last_modified);
-            let entry = WebDavDirEntry {
-                name: name.to_owned(),
-                metadata: WebDavMetaData {
-                    size: obj.size.max(0) as u64,
-                    modified,
-                    created: modified,
-                    is_dir: false,
-                    etag: obj.e_tag.as_ref().map(etag_to_string),
-                    content_type: None,
-                },
-            };
-            if obj.size == 0 {
-                self.pending_empty_files.insert(format!("{key}/"), entry);
-            } else {
-                entries.push(entry);
-            }
-        }
-
-        for dir in &page.common_prefixes {
-            self.pending_empty_files.remove(&dir.prefix);
-            let name = dir.prefix.strip_prefix(prefix).unwrap_or(&dir.prefix).trim_end_matches('/');
-            entries.push(WebDavDirEntry {
-                name: name.to_owned(),
-                metadata: WebDavMetaData {
-                    size: 0,
-                    modified: SystemTime::now(),
-                    created: SystemTime::now(),
-                    is_dir: true,
-                    etag: None,
-                    content_type: None,
-                },
-            });
-        }
-
-        // S3 sorts "foo" before "foo/"; keys such as "foo-bar" can span pages in between.
-        // Release empty files once the listing has passed their possible directory prefix.
+        // "foo-bar" can fall between "foo" and "foo/" across S3 pages.
         let last_key = page
             .contents
             .last()
             .map(|obj| obj.key.as_str())
             .max(page.common_prefixes.last().map(|dir| dir.prefix.as_str()));
-        while let Some((key, _)) = self.pending_empty_files.first_key_value() {
-            if page.is_truncated && Some(key.as_str()) > last_key {
+        while let Some(file) = self.pending_empty_files.first_entry() {
+            if page.is_truncated && Some(file.key().as_str()) > last_key {
                 break;
             }
-            if let Some((_, file)) = self.pending_empty_files.pop_first() {
-                entries.push(file);
-            }
+            entries.push(file.remove());
         }
-        entries
+        Ok(entries)
     }
 }
 
@@ -1532,12 +1495,9 @@ where
     }
 
     async fn list_objects(&self, bucket: &str, prefix: Option<&str>) -> FsResult<FsStream<Box<dyn DavDirEntry>>> {
-        let prefix = prefix
-            .map(|p| if p.ends_with('/') { p.to_owned() } else { format!("{p}/") })
-            .unwrap_or_default();
         let input = ListObjectsV2Input::builder()
             .bucket(BucketName::new(bucket.to_string()).map_err(|_| FsError::GeneralFailure)?)
-            .prefix(prefix)
+            .prefix(path::retain_slash(prefix.unwrap_or_default()))
             .delimiter("/".to_string())
             .build();
         let mut listing = DirectoryListing {
@@ -1560,40 +1520,75 @@ where
     }
 
     async fn list_page(&self, listing: &mut DirectoryListing) -> FsResult<Vec<WebDavDirEntry>> {
-        let input = &mut listing.input;
+        let input = &listing.input;
         self.storage
             .authorize_list_objects(&self.session_context, input)
             .await
             .map_err(|_| FsError::Forbidden)?;
 
-        let mut page = self
-            .storage
-            .list_objects_v2(&self.session_context, input.clone())
-            .await
-            .map_err(|e| {
+        let prefix = input.prefix.as_deref().unwrap_or_default();
+        match self.storage.list_objects_v2(&self.session_context, input.clone()).await {
+            Ok(page) => {
+                let mut entries = Vec::new();
+                for obj in &page.contents {
+                    let key = obj.key.as_str();
+                    let Some(name) = key.strip_prefix(prefix) else { continue };
+                    if name.is_empty() || name.contains('/') {
+                        continue;
+                    }
+
+                    let modified = timestamp_to_system_time(obj.last_modified);
+                    let entry = WebDavDirEntry {
+                        name: name.to_owned(),
+                        metadata: WebDavMetaData {
+                            size: obj.size.max(0) as u64,
+                            modified,
+                            created: modified,
+                            is_dir: false,
+                            etag: obj.e_tag.as_ref().map(etag_to_string),
+                            content_type: None,
+                        },
+                    };
+                    if obj.size == 0 {
+                        listing.pending_empty_files.insert(format!("{key}/"), entry);
+                    } else {
+                        entries.push(entry);
+                    }
+                }
+
+                // Add directories (common prefixes)
+                for dir in &page.common_prefixes {
+                    listing.pending_empty_files.remove(&dir.prefix);
+                    let dir_name = dir.prefix.strip_prefix(prefix).unwrap_or(&dir.prefix).trim_end_matches('/');
+                    entries.push(WebDavDirEntry {
+                        name: dir_name.to_owned(),
+                        metadata: WebDavMetaData {
+                            size: 0,
+                            modified: SystemTime::now(),
+                            created: SystemTime::now(),
+                            is_dir: true,
+                            etag: None,
+                            content_type: None,
+                        },
+                    });
+                }
+
+                listing.finish_page(page, entries)
+            }
+            Err(e) => {
                 error!(
                     event = EVENT_WEBDAV_LIST_FAILED,
                     component = LOG_COMPONENT_PROTOCOLS,
                     subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
                     result = "failed",
                     bucket = %input.bucket.as_str(),
-                    prefix = %input.prefix.as_deref().unwrap_or_default(),
+                    prefix = %prefix,
                     error = %e,
                     "webdav list failed"
                 );
-                FsError::GeneralFailure
-            })?;
-
-        input.continuation_token = if page.is_truncated {
-            let token = page.next_continuation_token.take().ok_or(FsError::GeneralFailure)?;
-            if token.as_str().is_empty() || !listing.seen_tokens.insert(token.clone()) {
-                return Err(FsError::GeneralFailure);
+                Err(FsError::GeneralFailure)
             }
-            Some(token)
-        } else {
-            None
-        };
-        Ok(listing.entries(page))
+        }
     }
 
     /// Recursively delete all objects in a bucket, then delete the bucket itself
@@ -1772,17 +1767,14 @@ where
 
     fn read_dir<'a>(&'a self, path: &'a DavPath, _meta: ReadDirMeta) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
         async move {
-            let entries = if self.is_root(path) {
-                self.list_buckets().await?
-            } else {
+            if !self.is_root(path) {
                 let (bucket, prefix) = self.parse_path(path)?;
-                if bucket.is_empty() {
-                    self.list_buckets().await?
-                } else {
+                if !bucket.is_empty() {
                     return self.list_objects(&bucket, prefix.as_deref()).await;
                 }
-            };
+            }
 
+            let entries = self.list_buckets().await?;
             let stream = stream::iter(entries.into_iter().map(|e| Ok(Box::new(e) as Box<dyn DavDirEntry>)));
             Ok(Box::pin(stream) as FsStream<Box<dyn DavDirEntry>>)
         }
