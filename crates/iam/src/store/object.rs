@@ -4333,7 +4333,7 @@ mod tests {
             store::{Store, UserType},
             sys::{IamSys, NewServiceAccountOpts, UpdateServiceAccountOpts},
         };
-        let (_temp, store) = plugin_delegation_store().await;
+        let (_temp, store) = initialized_user_store().await;
         let root = test_cred();
         let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
         let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
@@ -4437,7 +4437,7 @@ mod tests {
             store::Store,
             sys::{IamSys, NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT},
         };
-        let (_temp, store) = plugin_delegation_store().await;
+        let (_temp, store) = initialized_user_store().await;
         let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
         let root = test_cred();
         let parent = "delegated-parent";
