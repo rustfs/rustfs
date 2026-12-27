@@ -4,7 +4,9 @@
 //! Read-only cluster projections. Only independently authorized sections may contribute data.
 
 use super::usage_v5;
-use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::auth::{
+    AdminResourceScope, authenticate_envelope_credentials_with_context, authorize_admin_envelope_with_context_and_scope,
+};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, DefaultAdminUsecase, app_context_from_envelope};
 use crate::admin::storage_api::cluster::{CapabilityState, ClusterControlPlane, get_online_offline_disks_stats};
@@ -77,13 +79,31 @@ pub(super) async fn authorize_with_credentials(
     req: &AdminRequest,
     action: AdminAction,
 ) -> S3Result<(Arc<AppContext>, rustfs_credentials::Credentials)> {
+    authorize_with_scope(req, action, AdminResourceScope::bucket("")).await
+}
+
+/// Resolve the caller before reading a bounded selector from a body or stored record.
+/// The handler must still authorize the resolved resource before returning data or mutating it.
+pub(super) async fn authenticate(req: &AdminRequest) -> S3Result<(Arc<AppContext>, rustfs_credentials::Credentials)> {
     let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-    let credential = authorize_admin_envelope_with_context_and_scope(
-        req.envelope(),
-        vec![Action::AdminAction(action)],
-        AdminResourceScope::bucket_object("", ""),
-    )
-    .await?;
+    let input = req
+        .credentials()
+        .ok_or_else(|| s3_error!(InvalidRequest, "authentication required"))?;
+    let (credential, _) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
+    if !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &context)) {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    Ok((context, credential))
+}
+
+pub(super) async fn authorize_with_scope(
+    req: &AdminRequest,
+    action: AdminAction,
+    scope: AdminResourceScope<'_>,
+) -> S3Result<(Arc<AppContext>, rustfs_credentials::Credentials)> {
+    let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let credential =
+        authorize_admin_envelope_with_context_and_scope(req.envelope(), vec![Action::AdminAction(action)], scope).await?;
     if !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &context)) {
         return Err(s3_error!(ServiceUnavailable));
     }

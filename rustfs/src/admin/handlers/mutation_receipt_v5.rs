@@ -160,21 +160,7 @@ impl Key {
             return Err(request_id_reused());
         }
         let sealed = row.result.ok_or_else(unavailable)?;
-        let ciphertext = base64_decode_url_safe_no_pad(sealed.as_bytes()).map_err(|_| unavailable())?;
-        let keys: Vec<_> = rustfs_iam::keyring::decrypt_keys()
-            .into_iter()
-            .map(Zeroizing::new)
-            .chain(self.fallback.clone())
-            .collect();
-        let response = tokio::task::spawn_blocking(move || {
-            let bytes = keys
-                .iter()
-                .find_map(|key| rustfs_crypto::decrypt_stream_io(key, &ciphertext).ok())?;
-            serde_json::from_slice::<Response>(&Zeroizing::new(bytes)).ok()
-        })
-        .await
-        .map_err(|_| unavailable())?
-        .ok_or_else(unavailable)?;
+        let response: Response = open_record(&sealed, self.fallback.clone()).await?;
         if response.binding != self.binding || !response.value.is_object() {
             return Err(unavailable());
         }
@@ -224,14 +210,7 @@ impl Permit {
             finished: OffsetDateTime::now_utc(),
             value: value.clone(),
         };
-        let sealed = tokio::task::spawn_blocking(move || {
-            let bytes = Zeroizing::new(serde_json::to_vec(&response).ok()?);
-            rustfs_crypto::encrypt_stream_io(&key, &bytes).ok()
-        })
-        .await
-        .map_err(|_| unavailable())?
-        .ok_or_else(unavailable)?;
-        row.result = Some(base64_encode_url_safe_no_pad(&sealed));
+        row.result = Some(seal_record(key, response).await?);
         let options = HTTPPreconditions {
             if_match: Some(revision),
             ..Default::default()
@@ -240,6 +219,38 @@ impl Permit {
             .await
             .map_err(|_| unavailable())
     }
+}
+
+pub(super) async fn seal_record(key: Zeroizing<Vec<u8>>, record: impl Serialize + Send + 'static) -> S3Result<String> {
+    let sealed = tokio::task::spawn_blocking(move || {
+        let bytes = Zeroizing::new(serde_json::to_vec(&record).ok()?);
+        rustfs_crypto::encrypt_stream_io(&key, &bytes).ok()
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unavailable)?;
+    Ok(base64_encode_url_safe_no_pad(&sealed))
+}
+
+pub(super) async fn open_record<T: serde::de::DeserializeOwned + Send + 'static>(
+    sealed: &str,
+    fallback: Option<Zeroizing<Vec<u8>>>,
+) -> S3Result<T> {
+    let ciphertext = base64_decode_url_safe_no_pad(sealed.as_bytes()).map_err(|_| unavailable())?;
+    let keys: Vec<_> = rustfs_iam::keyring::decrypt_keys()
+        .into_iter()
+        .map(Zeroizing::new)
+        .chain(fallback)
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let bytes = keys
+            .iter()
+            .find_map(|key| rustfs_crypto::decrypt_stream_io(key, &ciphertext).ok())?;
+        serde_json::from_slice::<T>(&Zeroizing::new(bytes)).ok()
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unavailable)
 }
 
 #[cfg(test)]

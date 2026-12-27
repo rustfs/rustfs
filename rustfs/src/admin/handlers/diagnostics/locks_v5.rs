@@ -5,11 +5,12 @@
 
 use super::super::admin_v5::{deployment_methods, etag_mismatch, read_limited_json_body, single_node_deployment, valid_etag};
 use super::super::bucket_settings_v5::present_request_id;
-use super::super::cluster_v5::authorize_with_credentials;
+use super::super::cluster_v5::{authenticate, authorize_with_credentials, authorize_with_scope};
 use super::super::mutation_receipt_v5::{Admission, Request};
 use super::super::operation_claims_v5::credential_digest;
 use super::super::pagination_v5::{DirectoryPage, parse_query};
 use super::super::recovery_identity;
+use crate::admin::auth::AdminResourceScope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::{bucket::utils::check_valid_bucket_name_strict, runtime::ECStore};
@@ -186,10 +187,48 @@ fn receipt(value: &Value) -> S3Result<AdminResponse> {
     }
 }
 
+async fn authorize_unlock(
+    req: &AdminRequest,
+    app: &Arc<AppContext>,
+    owner: [u8; 32],
+    bucket: &str,
+    object: &str,
+) -> S3Result<()> {
+    let (active, credential) = authorize_with_scope(
+        req,
+        AdminAction::ForceUnlockAdminAction,
+        AdminResourceScope::bucket_object(bucket, object),
+    )
+    .await?;
+    if !Arc::ptr_eq(&active, app) || credential_digest(&credential) != owner {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
+}
+
+// Once the holder is gone, only the encrypted receipt can identify the
+// resource whose current grant must be checked. Older receipts required a global grant.
+fn replay_parts(value: &Value) -> S3Result<(&str, &str, &Value)> {
+    match (value.get("bucket"), value.get("object"), value.get("result")) {
+        (None, None, None) if value["accepted"].is_boolean() => Ok(("", "", value)),
+        (Some(Value::String(bucket)), Some(Value::String(object)), Some(result)) if !bucket.is_empty() && !object.is_empty() => {
+            Ok((bucket, object, result))
+        }
+        _ => Err(s3_error!(ServiceUnavailable)),
+    }
+}
+
+async fn replay_receipt(req: &AdminRequest, app: &Arc<AppContext>, owner: [u8; 32], value: &Value) -> S3Result<AdminResponse> {
+    let (bucket, object, result) = replay_parts(value)?;
+    authorize_unlock(req, app, owner, bucket, object).await?;
+    receipt(result)
+}
+
 #[async_trait::async_trait]
 impl Operation for ForceUnlockV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let (app, credential) = authorize_with_credentials(&req, AdminAction::ForceUnlockAdminAction).await?;
+        let (app, credential) = authenticate(&req).await?;
+        let owner = credential_digest(&credential);
         if req.method() != Method::POST || req.uri().query().is_some() {
             return Err(s3_error!(InvalidRequest));
         }
@@ -199,32 +238,33 @@ impl Operation for ForceUnlockV5Handler {
         let manager = active(&req, &app, UNLOCK).await?;
         let store = app.object_store();
         recovery_identity::check(req.headers(), None, store.id)?;
-        let replay = Request::for_owner(&req, UNLOCK, body.request_id.as_deref(), &(id, &body.etag, &body.reason), || {
-            Ok(credential_digest(&credential))
-        })?;
-        if let Some(value) = replay.lookup(&store).await? {
-            return receipt(&value);
-        }
-
+        let replay = Request::for_owner(&req, UNLOCK, body.request_id.as_deref(), &(id, &body.etag, &body.reason), || Ok(owner))?;
         let topology = store.topology_generation();
-        let Some(row) = locks(&manager, store.id, topology, *PROCESS)?
-            .remove(id)
-            .filter(|row| row.etag == body.etag)
-        else {
-            // A matching concurrent call may have finished while we read the grants.
-            return receipt(&replay.lookup(&store).await?.ok_or_else(etag_mismatch)?);
+        let row = locks(&manager, store.id, topology, *PROCESS)?.remove(id);
+        let Some(row) = row else {
+            let recorded = replay.lookup(&store).await;
+            if let Ok(Some(value)) = &recorded {
+                return replay_receipt(&req, &app, owner, value).await;
+            }
+            authorize_unlock(&req, &app, owner, "", "").await?;
+            return Err(recorded.err().unwrap_or_else(etag_mismatch));
         };
+        let key = &row.holder.key;
+        authorize_unlock(&req, &app, owner, &key.bucket, &key.object).await?;
+        if let Some(value) = replay.lookup(&store).await? {
+            return replay_receipt(&req, &app, owner, &value).await;
+        }
+        if row.etag != body.etag {
+            return Err(etag_mismatch());
+        }
         let permit = match replay.begin(&store).await? {
-            Admission::Replay(value) => return receipt(&value),
+            Admission::Replay(value) => return replay_receipt(&req, &app, owner, &value).await,
             Admission::Fresh(permit) => permit,
         };
 
         // The claim is durable before revocation. Never hold a shard lock
         // across receipt I/O or call the unconditional v3 release primitive.
-        let (current_app, current_credential) = authorize_with_credentials(&req, AdminAction::ForceUnlockAdminAction).await?;
-        if !Arc::ptr_eq(&app, &current_app) || credential_digest(&current_credential) != credential_digest(&credential) {
-            return Err(s3_error!(AccessDenied));
-        }
+        authorize_unlock(&req, &app, owner, &key.bucket, &key.object).await?;
         let current = active(&req, &app, UNLOCK).await?;
         let released = Arc::ptr_eq(&manager, &current)
             && store.topology_generation() == topology
@@ -234,7 +274,9 @@ impl Operation for ForceUnlockV5Handler {
         } else {
             json!({"accepted":false})
         };
-        permit.finish(&value).await?;
+        permit
+            .finish(&json!({"bucket": key.bucket, "object": key.object, "result": value}))
+            .await?;
         receipt(&value)
     }
 }
@@ -243,6 +285,21 @@ impl Operation for ForceUnlockV5Handler {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn replay_retains_the_literal_lock_resource_only_in_the_sealed_record() {
+        let result = json!({"accepted":true,"state":"RELEASED"});
+        let record = json!({"bucket":"photos","object":"folder/a%2Fb+name","result":result});
+        assert_eq!(replay_parts(&record).unwrap(), ("photos", "folder/a%2Fb+name", &result));
+        assert_eq!(replay_parts(&result).unwrap(), ("", "", &result));
+        for malformed in [
+            json!({"bucket":"photos","result":result}),
+            json!({"object":"key","result":result}),
+            json!({"bucket":"photos","object":"","result":result}),
+        ] {
+            assert!(replay_parts(&malformed).is_err());
+        }
+    }
 
     #[test]
     fn unlock_requires_a_single_canonical_holder_etag_and_reason() {

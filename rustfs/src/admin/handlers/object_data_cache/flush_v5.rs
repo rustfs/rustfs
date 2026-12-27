@@ -7,8 +7,10 @@ mod receipt;
 #[cfg(test)]
 mod tests;
 
+use crate::admin::auth::AdminResourceScope;
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, read_limited_json_body},
+    artifact_v5::root_key,
     bucket_settings_v5::present_value,
     cluster_v5,
     inspection_v5::Inspect,
@@ -57,7 +59,7 @@ struct Request {
     request_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Scope {
     All,
     Bucket(String),
@@ -97,6 +99,14 @@ impl Scope {
         Ok(Self::Object(bucket.into(), selector.object))
     }
 
+    fn resource(&self) -> AdminResourceScope<'_> {
+        match self {
+            Self::All => AdminResourceScope::bucket(""),
+            Self::Bucket(bucket) => AdminResourceScope::bucket(bucket),
+            Self::Object(bucket, object) => AdminResourceScope::bucket_object(bucket, object),
+        }
+    }
+
     async fn invalidate(&self, cache: &ObjectDataCacheAdapter) {
         let reason = ObjectDataCacheInvalidationReason::Manual;
         match self {
@@ -133,8 +143,8 @@ impl Request {
     }
 }
 
-async fn authorize(req: &AdminRequest, store: &Arc<ECStore>, owner: [u8; 32]) -> S3Result<Arc<AppContext>> {
-    let (app, credential) = cluster_v5::authorize_with_credentials(req, AdminAction::ConfigUpdateAdminAction).await?;
+async fn authorize(req: &AdminRequest, store: &Arc<ECStore>, owner: [u8; 32], scope: &Scope) -> S3Result<Arc<AppContext>> {
+    let (app, credential) = cluster_v5::authorize_with_scope(req, AdminAction::ConfigUpdateAdminAction, scope.resource()).await?;
     if credential_digest(&credential) != owner {
         return Err(s3_error!(AccessDenied));
     }
@@ -155,16 +165,16 @@ async fn can_see_entries(req: &AdminRequest, app: &Arc<AppContext>, owner: [u8; 
 
 impl Flush {
     async fn apply(self, req: AdminRequest, store: Arc<ECStore>, lock: WriteCommitGuard) -> S3Result<Value> {
-        let app = authorize(&req, &store, self.key.owner).await?;
+        let app = authorize(&req, &store, self.key.owner, &self.scope).await?;
         if let Some((receipt, _)) = self.key.read(&store).await? {
             receipt.matches(&self)?;
             return receipt.response(&req, &app).await;
         }
-        let mut receipt = Receipt::new(&self);
+        let mut receipt = Receipt::new(&self, root_key(&app)).await?;
         let revision = receipt.save(&store, &lock, None).await?;
         // The cache is process-local and has no transactional write log.
         // Never repeat an admitted invalidation after an ambiguous commit.
-        let active = authorize(&req, &store, self.key.owner).await?;
+        let active = authorize(&req, &store, self.key.owner, &self.scope).await?;
         if !Arc::ptr_eq(&active, &app)
             || !deployment_methods(&req, &store).await.contains(&"FlushObjectDataCache")
             || cluster_v5::local_node_name(&app)? != self.node
@@ -181,7 +191,7 @@ impl Flush {
         };
         receipt.finish(entries);
         receipt.save(&store, &lock, Some(revision)).await?;
-        let active = authorize(&req, &store, self.key.owner).await?;
+        let active = authorize(&req, &store, self.key.owner, &self.scope).await?;
         receipt.response(&req, &active).await
     }
 }
@@ -195,7 +205,7 @@ impl Operation for FlushObjectDataCacheV5Handler {
         if req.uri().query().is_some() {
             return Err(invalid());
         }
-        let (app, credential) = cluster_v5::authorize_with_credentials(&req, AdminAction::ConfigUpdateAdminAction).await?;
+        let (app, credential) = cluster_v5::authenticate(&req).await?;
         let store = app.object_store();
         if !deployment_methods(&req, &store).await.contains(&"FlushObjectDataCache") {
             return Err(unavailable());
@@ -205,6 +215,7 @@ impl Operation for FlushObjectDataCacheV5Handler {
             credential_digest(&credential),
             cluster_v5::local_node_name(&app)?,
         )?;
+        authorize(&req, &store, flush.key.owner, &flush.scope).await?;
         let operation = spawn_detached_mutation_owner(async move {
             with_config_object_write_lock(store.clone(), flush.key.lock(), move |lock| flush.apply(req, store, lock))
                 .await

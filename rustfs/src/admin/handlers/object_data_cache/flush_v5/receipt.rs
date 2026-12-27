@@ -4,7 +4,8 @@
 use super::*;
 use crate::admin::handlers::{
     diagnostics_v5::cache_view,
-    operation_claims_v5::{MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, list_operation_ids, write_operation_record},
+    mutation_receipt_v5::{open_record, seal_record},
+    operation_claims_v5::{TERMINAL_RETENTION, caller_digest, list_operation_ids, write_bounded_operation_record},
     upload_v5::canonical_id,
 };
 use crate::storage::storage_api::{
@@ -12,7 +13,10 @@ use crate::storage::storage_api::{
 };
 use serde_json::json;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+use zeroize::Zeroizing;
 
+// The encrypted selector can include a 1 KiB object name with JSON escapes.
+const MAX_RECORD_BYTES: usize = 16 * 1024;
 const METHOD: &str = "flush-object-data-cache";
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -72,24 +76,51 @@ pub(super) struct Receipt {
     key: Key,
     node: String,
     digest: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed_scope: Option<String>,
     created: OffsetDateTime,
     sample: Option<Sample>,
 }
 
 impl Receipt {
-    pub(super) fn new(flush: &Flush) -> Self {
-        Self {
-            version: 1,
+    pub(super) async fn new(flush: &Flush, fallback: Option<Vec<u8>>) -> S3Result<Self> {
+        let fallback = fallback.map(Zeroizing::new);
+        let sealed_scope = match flush.scope {
+            Scope::All => None,
+            _ => {
+                let key = rustfs_iam::keyring::encrypt_key()
+                    .map(Zeroizing::new)
+                    .or(fallback)
+                    .ok_or_else(unavailable)?;
+                Some(seal_record(key, (flush.key, flush.digest, flush.scope.clone())).await?)
+            }
+        };
+        Ok(Self {
+            version: if sealed_scope.is_some() { 2 } else { 1 },
+            sealed_scope,
             key: flush.key,
             node: flush.node.clone(),
             digest: flush.digest,
             created: OffsetDateTime::now_utc(),
             sample: None,
+        })
+    }
+
+    pub(super) async fn scope(&self, fallback: Option<Vec<u8>>) -> S3Result<Scope> {
+        let fallback = fallback.map(Zeroizing::new);
+        let Some(sealed) = &self.sealed_scope else {
+            // Original receipts had no selector and required a global grant.
+            return Ok(Scope::All);
+        };
+        let (key, digest, scope): (Key, [u8; 32], Scope) = open_record(sealed, fallback).await?;
+        if key != self.key || digest != self.digest || matches!(scope, Scope::All) {
+            return Err(unavailable());
         }
+        Ok(scope)
     }
 
     fn validate(&self, key: Key) -> S3Result<()> {
-        if self.version != 1
+        if !matches!((self.version, self.sealed_scope.is_some()), (1, false) | (2, true))
             || self.key != key
             || !self
                 .node
@@ -130,7 +161,7 @@ impl Receipt {
             if_match: revision,
             ..Default::default()
         };
-        write_operation_record(store.clone(), &self.key.path(), self, conditions)
+        write_bounded_operation_record(store.clone(), &self.key.path(), self, conditions, MAX_RECORD_BYTES)
             .await
             .map_err(|_| unavailable())?;
         let (saved, etag) = self.key.read(store).await?.ok_or_else(unavailable)?;
@@ -193,7 +224,9 @@ pub(in crate::admin::handlers) async fn visible(
     {
         return Ok(None);
     }
-    let app = authorize(req, store, owner).await?;
+    let context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+    let scope = receipt.scope(root_key(&context)).await?;
+    let app = authorize(req, store, owner, &scope).await?;
     receipt.response(req, &app).await.map(Some)
 }
 

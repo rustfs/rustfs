@@ -82,12 +82,19 @@ fn flush_never_broadens_a_malformed_target() {
     }
 }
 
-#[test]
-fn flush_replay_preserves_original_node_and_checks_current_stats_authority() {
+#[tokio::test]
+async fn flush_replay_preserves_original_node_and_checks_current_stats_authority() {
     let id = Uuid::new_v4();
     let body = json!({"scope":"buckets/alpha/objects/private+key","requestId":id});
     let flush = prepare(body.clone()).unwrap();
-    let mut row = Receipt::new(&flush);
+    let key = b"flush-scope-test-key".to_vec();
+    let mut row = Receipt::new(&flush, Some(key.clone())).await.unwrap();
+    assert!(
+        matches!(row.scope(Some(key.clone())).await.unwrap(), Scope::Object(bucket, object) if bucket == "alpha" && object == "private+key")
+    );
+    let mut rebound: Receipt = serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap();
+    rebound.digest[0] ^= 1;
+    assert!(rebound.scope(Some(key)).await.is_err());
     let now = OffsetDateTime::now_utc();
     assert_eq!(row.render(true, now).unwrap()["metadata"]["state"], "RUNNING");
     let uncertain = row.render(true, now + Duration::minutes(16)).unwrap();
@@ -134,7 +141,7 @@ async fn flush_uses_durable_admission_and_only_commits_its_own_revision() {
         .prepare(store.id, [4; 32], node())
         .unwrap();
     let key = flush.key;
-    let mut fresh = Receipt::new(&flush);
+    let mut fresh = Receipt::new(&flush, None).await.unwrap();
     let original = store.clone();
     let operation = with_config_object_write_lock(original.clone(), key.lock(), move |lock| async move {
         let revision = fresh.save(&original, &lock, None).await.unwrap();

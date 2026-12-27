@@ -88,3 +88,94 @@ fn admin_v5_cluster_snapshot_enforces_each_requested_section() {
         assert!(selected.get("inventory").is_none() && selected.get("system").is_none() && selected.get("usage").is_none());
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn ghsa_cq6h_v5_cache_flush_and_unlock_recheck_the_original_object_on_replay() {
+    use super::admin_v5::signed_json;
+    use serde_json::{Value, json};
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-scoped-controls", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let user = "info-no-policy";
+        let actions = json!(["admin:ConfigUpdate", "admin:ForceUnlock"]);
+        let resource = "arn:aws:s3:::photos/shared/*";
+        let grant = json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":actions,"Resource":resource}
+        ]});
+        iam.set_policy(user, Policy::parse_config(&serde_json::to_vec(&grant).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.policy_db_set(user, UserType::Reg, false, user).await.unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let post = |path: &str, body: &Value| answer(edge.clone(), signed_json(path, user, &serde_json::to_vec(body).unwrap()));
+        let flush = "/rustfs/admin/v5/objectDataCache:flush";
+        for scope in ["ALL", "buckets/photos", "buckets/photos/objects/private%2Fitem"] {
+            v5_json(post(flush, &json!({"scope":scope})).await, StatusCode::FORBIDDEN);
+        }
+        let request = json!({"scope":"buckets/photos/objects/shared%2Fitem", "requestId":uuid::Uuid::new_v4()});
+        let operation = v5_json(post(flush, &request).await, StatusCode::OK);
+        let get_operation = || {
+            let path = format!("/rustfs/admin/v5/{}", operation["name"].as_str().unwrap());
+            answer(edge.clone(), signed(&path, "", AUTHORITY, user, USER_SECRET, Signed::Header))
+        };
+        assert_eq!(v5_json(get_operation().await, StatusCode::OK), operation);
+
+        let context = env.ecstore.weak_instance_ctx().upgrade().unwrap();
+        let locks = context.lock_manager().as_fast_lock_manager().expect("local lock manager");
+        let _guard = locks
+            .acquire_write_lock(rustfs_lock::ObjectKey::new("photos", "shared/item"), "test-writer")
+            .await
+            .unwrap();
+        let list = || {
+            answer(
+                edge.clone(),
+                signed("/rustfs/admin/v5/locks", "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header),
+            )
+        };
+        let inventory = v5_json(list().await, StatusCode::OK);
+        let row = inventory["locks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["target"] == "photos/shared/item")
+            .unwrap();
+        let path = format!("/rustfs/admin/v5/{}:forceUnlock", row["name"].as_str().unwrap());
+        let unlock = json!({"etag":row["etag"], "reason":"repair", "requestId":uuid::Uuid::new_v4()});
+        let released = v5_json(post(&path, &unlock).await, StatusCode::OK);
+        assert_eq!(released, json!({"accepted":true,"state":"RELEASED"}));
+        assert_eq!(v5_json(post(&path, &unlock).await, StatusCode::OK), released);
+
+        let deny = json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":actions,"Resource":"*"},
+            {"Effect":"Deny","Action":actions,"Resource":resource}
+        ]});
+        iam.set_policy(user, Policy::parse_config(&serde_json::to_vec(&deny).unwrap()).unwrap())
+            .await
+            .unwrap();
+        v5_json(post(flush, &request).await, StatusCode::FORBIDDEN);
+        v5_json(get_operation().await, StatusCode::FORBIDDEN);
+        v5_json(post(&path, &unlock).await, StatusCode::FORBIDDEN);
+
+        // A new holder at the same target must survive a denied request.
+        let _next = locks
+            .acquire_write_lock(rustfs_lock::ObjectKey::new("photos", "shared/item"), "test-writer")
+            .await
+            .unwrap();
+        let current = v5_json(list().await, StatusCode::OK);
+        let held = current["locks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lock| lock["name"] == row["name"])
+            .unwrap();
+        assert_ne!(held["etag"], row["etag"]);
+        let denied = json!({"etag":held["etag"], "reason":"repair", "requestId":uuid::Uuid::new_v4()});
+        v5_json(post(&path, &denied).await, StatusCode::FORBIDDEN);
+        let after = v5_json(list().await, StatusCode::OK);
+        assert!(after["locks"].as_array().unwrap().contains(held));
+    });
+}
