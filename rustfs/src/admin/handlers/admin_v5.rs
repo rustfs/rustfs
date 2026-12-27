@@ -44,6 +44,7 @@ use super::{
     diagnostics::locks_v5::{ForceUnlockV5Handler, ListLocksV5Handler},
     diagnostics::speed_v5::CreateSpeedTestV5Handler,
     diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
+    gateway_key_inventory::GetGatewayKeyInventoryV5Handler,
     groups_v5::{
         CreateGroupV5Handler, DeleteGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler,
         batch::BatchModifyGroupMembersV5Handler,
@@ -1125,6 +1126,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(
         Method::GET,
+        "/rustfs/admin/v5/gatewayKeyInventory",
+        AdminOperation(&GetGatewayKeyInventoryV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
         "/rustfs/admin/v5/tlsCertificate",
         AdminOperation(&GetTlsCertificateV5Handler),
     )?;
@@ -1846,6 +1852,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "CancelKmsKeyDeletion",
         "RotateKmsKey",
         "GetKmsBackupStatus",
+        "GetGatewayKeyInventory",
         "GetTlsCertificate",
         "GetKmsRekeyStatus",
         "GetStorage",

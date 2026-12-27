@@ -649,6 +649,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     ),
     admin(
         HttpMethod::Get,
+        "/rustfs/admin/v5/gatewayKeyInventory",
+        INSPECT_DATA,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
         "/rustfs/admin/v5/tlsCertificate",
         TLS_CERTIFICATE_STATUS,
         RouteRiskLevel::Sensitive,
@@ -4263,6 +4269,8 @@ mod tests {
 
     #[test]
     fn route_policy_requires_inspect_action_for_gateway_key_inventory() {
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/gatewayKeyInventory", INSPECT_DATA);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/gatewayKeyInventory", SERVER_INFO);
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/gateway-key-inventory", INSPECT_DATA);
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v3/gateway-key-inventory", SERVER_INFO);
     }

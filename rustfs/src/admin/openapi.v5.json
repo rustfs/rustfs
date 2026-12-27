@@ -6042,6 +6042,19 @@
           }
         }
       },
+      "/gatewayKeyInventory": {
+        "get": {
+          "operationId": "GetGatewayKeyInventory",
+          "description": "Scan version listings for stored object names the S3 gateway would refuse. Requires admin:InspectData. Vector storage buckets are excluded. No object bodies or KMS material are read. Each distinct key counts once. The response contains at most 1,000 findings with complete totals.",
+          "responses": {
+            "200": {
+              "description": "Refused object names and the gateway rules that prevent access.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GatewayKeyInventory"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/tlsCertificate": {
         "get": {
           "operationId": "GetTlsCertificate",
@@ -16246,6 +16259,25 @@
           "currentVersion": { "type": "string", "minLength": 1 },
           "availableVersion": { "type": "string", "minLength": 1, "description": "Only present if the cached check found a newer version." },
           "checkTime": { "type": "string", "format": "date-time", "description": "UTC time of the last successful check. Absent if no result has been cached." }
+        }
+      },
+      "GatewayKeyInventory": {
+        "type": "object", "additionalProperties": false,
+        "required": ["name", "keys", "bucketsScanned", "keysScanned", "refusedKeys", "keysTruncated"],
+        "properties": {
+          "name": {"type": "string", "const": "gatewayKeyInventory"},
+          "keys": {
+            "type": "array", "maxItems": 1000,
+            "items": {"allOf": [
+              {"$ref": "#/components/schemas/ResourceRef"},
+              {"type": "object", "required": ["rule"], "properties": {"rule": {"type": "string", "minLength": 1}}}
+            ]},
+            "description": "Each resource uses buckets/{bucket}/objects/{key} with the object key encoded as a single path segment."
+          },
+          "bucketsScanned": {"type": "string", "pattern": "^[0-9]+$"},
+          "keysScanned": {"type": "string", "pattern": "^[0-9]+$"},
+          "refusedKeys": {"type": "string", "pattern": "^[0-9]+$"},
+          "keysTruncated": {"type": "boolean"}
         }
       },
       "ResourceRef": {
