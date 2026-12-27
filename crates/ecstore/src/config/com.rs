@@ -1019,6 +1019,9 @@ fn apply_external_oidc_map(cfg: &mut Config, root: &Map<String, Value>) -> bool 
 }
 
 fn parse_target_scalar_value(key: &str, value: &Value) -> Option<String> {
+    if key == COMMENT_KEY {
+        return value.as_str().map(str::to_owned);
+    }
     match value {
         Value::String(v) => Some(v.trim().to_string()),
         Value::Bool(v) if key == ENABLE_KEY || key == rustfs_config::WEBHOOK_SKIP_TLS_VERIFY => Some(if *v {
@@ -1153,7 +1156,7 @@ fn decode_target_instance_object(instance: &Map<String, Value>, valid_keys: &[&s
     let mut kvs = KVS::new();
 
     for (key, value) in instance {
-        if !valid_keys.contains(&key.as_str()) || key == COMMENT_KEY {
+        if !valid_keys.contains(&key.as_str()) {
             continue;
         }
 
@@ -1162,6 +1165,10 @@ fn decode_target_instance_object(instance: &Map<String, Value>, valid_keys: &[&s
         }
     }
 
+    // A legacy note alone must not create a target inheriting enabled defaults.
+    if matches!(kvs.0.as_slice(), [field] if field.key == COMMENT_KEY) {
+        return KVS::new();
+    }
     kvs
 }
 
@@ -1803,10 +1810,6 @@ fn build_target_instance_diff_object(kvs: &KVS, baseline: &KVS, valid_keys: &[&s
     let mut instance = Map::new();
 
     for key in valid_keys {
-        if *key == COMMENT_KEY {
-            continue;
-        }
-
         let baseline_value = baseline.lookup(key).unwrap_or_default();
         let effective_value = kvs.lookup(key).unwrap_or_else(|| baseline_value.clone());
 
@@ -1814,7 +1817,7 @@ fn build_target_instance_diff_object(kvs: &KVS, baseline: &KVS, valid_keys: &[&s
             continue;
         }
 
-        if effective_value.trim().is_empty() && baseline_value.trim().is_empty() {
+        if *key != COMMENT_KEY && effective_value.trim().is_empty() && baseline_value.trim().is_empty() {
             continue;
         }
 
@@ -1825,6 +1828,13 @@ fn build_target_instance_diff_object(kvs: &KVS, baseline: &KVS, valid_keys: &[&s
         instance.insert((*key).to_string(), encode_target_scalar_value(key, &effective_value));
     }
 
+    // Retain an explicit switch when only the note differs from the defaults.
+    if instance.len() == 1
+        && instance.contains_key(COMMENT_KEY)
+        && let Some(enabled) = kvs.lookup(ENABLE_KEY).or_else(|| baseline.lookup(ENABLE_KEY))
+    {
+        instance.insert(ENABLE_KEY.to_owned(), encode_target_scalar_value(ENABLE_KEY, &enabled));
+    }
     instance
 }
 
@@ -4695,6 +4705,58 @@ mod tests {
     }
 
     #[test]
+    fn target_comments_roundtrip_and_clear_without_changing_delivery_settings() {
+        let seed = br#"{
+          "version":"33",
+          "notify":{"webhook":{"primary":{"enable":true,"endpoint":"https://example.test/hook","auth_token":"sample"}}},
+          "audit":{"webhook":{"primary":{"enable":true,"endpoint":"https://example.test/hook","auth_token":"sample","comment":""}}}
+        }"#;
+        let initial = decode_server_config_blob(seed).unwrap();
+        for subsystem in [NOTIFY_WEBHOOK_SUB_SYS, AUDIT_WEBHOOK_SUB_SYS] {
+            let mut changed = initial.clone();
+            changed
+                .0
+                .get_mut(subsystem)
+                .unwrap()
+                .get_mut("primary")
+                .unwrap()
+                .insert(rustfs_config::COMMENT_KEY.into(), "  routing update  ".into());
+            assert!(!configs_semantically_equal(&initial, &changed));
+            let encoded = encode_server_config_blob(&changed, Some(seed)).unwrap();
+            let mut restored = decode_server_config_blob(&encoded).unwrap();
+            assert!(configs_semantically_equal(&changed, &restored));
+            let instance = restored.0.get_mut(subsystem).unwrap().get_mut("primary").unwrap();
+            assert_eq!(instance.get(rustfs_config::COMMENT_KEY), "  routing update  ");
+            assert_eq!(instance.get(rustfs_config::WEBHOOK_ENDPOINT), "https://example.test/hook");
+            assert_eq!(instance.get(rustfs_config::WEBHOOK_AUTH_TOKEN), "sample");
+            instance.insert(rustfs_config::COMMENT_KEY.into(), String::new());
+            let cleared = encode_server_config_blob(&restored, Some(&encoded)).unwrap();
+            assert!(configs_semantically_equal(&initial, &decode_server_config_blob(&cleared).unwrap()));
+        }
+    }
+
+    #[test]
+    fn target_comments_cannot_materialize_an_instance_from_enabled_defaults() {
+        let seed = br#"{
+          "version":"33",
+          "notify":{"webhook":{
+            "default":{"enable":true,"endpoint":"https://example.test/hook"},
+            "ignored":{"comment":"legacy note"},
+            "primary":{"enable":true,"comment":"explicit instance"}
+          }}
+        }"#;
+        let initial = decode_server_config_blob(seed).unwrap();
+        let encoded = encode_server_config_blob(&initial, Some(seed)).unwrap();
+        let restored = decode_server_config_blob(&encoded).unwrap();
+        for cfg in [&initial, &restored] {
+            assert!(cfg.get_value(NOTIFY_WEBHOOK_SUB_SYS, "ignored").is_none());
+            let primary = cfg.get_value(NOTIFY_WEBHOOK_SUB_SYS, "primary").unwrap();
+            assert_eq!(primary.get(ENABLE_KEY), EnableState::On.to_string());
+            assert_eq!(primary.get(rustfs_config::COMMENT_KEY), "explicit instance");
+        }
+    }
+
+    #[test]
     fn target_kvs_update_preserves_unknown_entries_and_attributes() {
         let seed = br#"{
           "version":"33",
@@ -4702,21 +4764,31 @@ mod tests {
           "notify":{"webhook":{"primary":[
             {"key":"enable","value":"on","hidden_if_empty":false},
             {"key":"endpoint","value":"https://notify.example/old","future_attribute":"keep-endpoint"},
+            {"key":"comment","value":"old","future_attribute":"keep-note"},
             {"key":"future_control","value":"keep","future_attribute":"keep-control"}
           ]}}
         }"#;
         let mut cfg = decode_server_config_blob(seed).expect("target KVS seed should decode");
-        cfg.0
+        let target = cfg
+            .0
             .get_mut(NOTIFY_WEBHOOK_SUB_SYS)
             .and_then(|targets| targets.get_mut("primary"))
-            .expect("primary webhook target should exist")
-            .insert(rustfs_config::WEBHOOK_ENDPOINT.to_string(), "https://notify.example/new".to_string());
+            .expect("primary webhook target should exist");
+        assert_eq!(target.get(rustfs_config::COMMENT_KEY), "old");
+        target.insert(rustfs_config::COMMENT_KEY.to_string(), " new note ".to_string());
+        target.insert(rustfs_config::WEBHOOK_ENDPOINT.to_string(), "https://notify.example/new".to_string());
 
         let encoded = encode_server_config_blob(&cfg, Some(seed)).expect("target KVS update should encode");
         let value: Value = serde_json::from_slice(&encoded).expect("encoded config should be valid json");
         let entries = value["notify"]["webhook"]["primary"]
             .as_array()
             .expect("target KVS shape should be preserved");
+        let note = entries
+            .iter()
+            .find(|entry| entry["key"] == rustfs_config::COMMENT_KEY)
+            .unwrap();
+        assert_eq!(note["value"], " new note ");
+        assert_eq!(note["future_attribute"], "keep-note");
         let endpoint = entries
             .iter()
             .find(|entry| entry["key"].as_str() == Some(rustfs_config::WEBHOOK_ENDPOINT))
