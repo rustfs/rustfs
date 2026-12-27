@@ -1257,6 +1257,10 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             assert_eq!(methods.iter().any(|m| m == method), batch_jobs, "{method}");
         }
         let settings_methods = [
+            "StartKms",
+            "StopKms",
+            "ReloadKms",
+            "ClearKmsCache",
             "UpdateStorageUnits",
             "UpdateModuleSwitches",
             "CreatePluginInstance",
