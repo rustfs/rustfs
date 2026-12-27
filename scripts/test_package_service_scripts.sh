@@ -4,11 +4,12 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 generator="${repo_root}/scripts/release/package_service_scripts.sh"
-test_tmp=$(mktemp -d)
+test_tmp=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$test_tmp"' EXIT
 
 mkdir -p "${test_tmp}/bin"
 mkdir -p "${test_tmp}/run/systemd/system"
+mkdir -p "${test_tmp}/etc/systemd/system/rustfs.service.d"
 cat > "${test_tmp}/bin/getent" <<'SCRIPT'
 #!/bin/sh
 exit 0
@@ -54,6 +55,7 @@ run_script() {
     sed \
       -e "s#/run/systemd/system#${test_tmp}/run/systemd/system#g" \
       -e "s#/run/rustfs-package-upgrade-was-active#${test_tmp}/run/rustfs-package-upgrade-was-active#g" \
+      -e "s#/etc/systemd/system/rustfs.service.d#${test_tmp}/etc/systemd/system/rustfs.service.d#g" \
       -e "s#/etc/default/rustfs#${test_tmp}/etc/default/rustfs#g" \
       > "${test_tmp}/${name}"
   /bin/chmod +x "${test_tmp}/${name}"
@@ -133,6 +135,99 @@ perm_log="${test_tmp}/perms"
 PACKAGE_PERM_LOG="$perm_log" run_script after-install configure
 grep -Fx "chown root:rustfs ${test_tmp}/etc/default/rustfs" "$perm_log" > /dev/null
 grep -Fx "chmod 660 ${test_tmp}/etc/default/rustfs" "$perm_log" > /dev/null
+dropin_file="${test_tmp}/etc/systemd/system/rustfs.service.d/10-rustfs-package-paths.conf"
+[[ ! -e $dropin_file ]]
+
+# Existing custom volume, state, queue, and log paths must stay writable after an upgrade.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_ACCESS_KEY=upgrade-key
+RUSTFS_VOLUMES="/mnt/disk{01...04}/rustfs /srv/rustfs-drive http://node{1...4}:9000/mounts/disk{1...4}"
+RUSTFS_TARGET_STORE_DIR=/srv/rustfs-state
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/notify-webhook
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/notify-webhook-primary
+RUSTFS_AUDIT_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/audit-webhook-primary
+RUSTFS_KMS_KEY_DIR=/srv/kms-keys
+RUSTFS_OBS_LOG_DIRECTORY=/srv/rustfs-logs
+RUSTFS_CONFIG_FILE=/srv/rustfs-config/pool.env
+ENVEOF
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-install configure 1.0.0
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/mnt/disk01/rustfs
+ReadWritePaths=-/mnt/disk02/rustfs
+ReadWritePaths=-/mnt/disk03/rustfs
+ReadWritePaths=-/mnt/disk04/rustfs
+ReadWritePaths=-/mounts/disk1
+ReadWritePaths=-/mounts/disk2
+ReadWritePaths=-/mounts/disk3
+ReadWritePaths=-/mounts/disk4
+ReadWritePaths=-/srv/audit-webhook-primary
+ReadWritePaths=-/srv/kms-keys
+ReadWritePaths=-/srv/notify-webhook
+ReadWritePaths=-/srv/notify-webhook-primary
+ReadWritePaths=-/srv/rustfs-config/pool.env
+ReadWritePaths=-/srv/rustfs-drive
+ReadWritePaths=-/srv/rustfs-logs
+ReadWritePaths=-/srv/rustfs-state
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+grep -Fxq '[Service]' "$dropin_file"
+
+# systemd-analyze verify must accept the generated drop-in; without [Service],
+# ReadWritePaths would be assigned outside a section and verification would fail.
+if command -v systemd-analyze >/dev/null 2>&1; then
+  verify_root="${test_tmp}/verify-units"
+  /bin/mkdir -p "${verify_root}/rustfs-verify.service.d"
+  cp "$dropin_file" "${verify_root}/rustfs-verify.service.d/10-rustfs-package-paths.conf"
+  cat > "${verify_root}/rustfs-verify.service" <<'UNIT'
+[Unit]
+Description=rustfs package drop-in verification
+
+[Service]
+ExecStart=/bin/true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  if ! SYSTEMD_UNIT_PATH="${verify_root}:" systemd-analyze verify rustfs-verify.service > "${test_tmp}/verify.log" 2>&1; then
+    cat "${test_tmp}/verify.log" >&2
+    echo "FAIL: systemd-analyze verify rejected generated drop-in" >&2
+    exit 1
+  fi
+fi
+
+# Upgrades and aborted/failed upgrades preserve the managed drop-in; remove/purge delete it.
+for arg in upgrade abort-upgrade failed-upgrade; do
+  : > "$PACKAGE_SCRIPT_LOG"
+  run_script after-remove "$arg" 1.0.1
+  [[ -f $dropin_file ]]
+  assert_log 'systemctl daemon-reload'
+done
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-remove remove
+[[ ! -e $dropin_file ]]
+assert_log 'systemctl daemon-reload'
+
+# Recreate the drop-in before checking that purge removes it.
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-install configure 1.0.1
+[[ -f $dropin_file ]]
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-remove purge
+[[ ! -e $dropin_file ]]
+assert_log 'systemctl daemon-reload'
+
+# Recreate the drop-in before checking that an unset configuration removes it.
+: > "$PACKAGE_SCRIPT_LOG"
+run_script after-install configure 1.0.1
+[[ -f $dropin_file ]]
+
+# An unset configuration removes only the managed compatibility drop-in.
+: > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure
+[[ ! -e $dropin_file ]]
 
 # Symlinked /etc/default/rustfs must not have its target ownership/mode mutated
 rm -f "${test_tmp}/etc/default/rustfs"
@@ -144,5 +239,425 @@ if grep -Fq "chmod 660" "$perm_log"; then
   echo "FAIL: after-install mutated symlinked /etc/default/rustfs" >&2
   exit 1
 fi
+
+# Unsafe paths must be rejected or safely ignored while zero-padding is preserved.
+rm -f "${test_tmp}/etc/default/rustfs"
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/ /srv/../etc /data /data 226/NAMESPACE -/etc http://node{1...4}:9000/mounts/disk{01...04} /mnt/{9{999999...999999}{999999...999999}...9} /mnt/nested/{1{2...3}} /mnt/unbalanced/{1...2"
+RUSTFS_TARGET_STORE_DIR=/srv/state /etc
+RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs # inline comment
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_PRIMARY=/srv/../escape
+RUSTFS_KMS_KEY_DIR=/srv/kms{1...10001}
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/data
+ReadWritePaths=-/mounts/disk01
+ReadWritePaths=-/mounts/disk02
+ReadWritePaths=-/mounts/disk03
+ReadWritePaths=-/mounts/disk04
+ReadWritePaths=-/srv/kms{1...10001}
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# EnvironmentFile quoting, continuations, escapes, hex/padded ranges, and MinIO aliases.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/mnt/disk{0a...0f} /mnt/pad{1...04} \
+/mnt/zpad{01...04} /mnt/upper{0A...0F} /srv/continued"
+RUSTFS_VOLUMES="/srv/word-a" "/srv/word-b"
+RUSTFS_VOLUMES=/mnt/escaped\{1...2\}
+RUSTFS_TARGET_STORE_DIR="/srv/My State"
+RUSTFS_TLS_PUBLISH_DIR=/srv/tls-publish
+RUSTFS_KMS_BACKUP_DIR=/srv/kms-backup
+RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR=/srv/dial9
+MINIO_VOLUMES=/srv/minio-vol
+MINIO_AUDIT_WEBHOOK_QUEUE_DIR=/srv/minio-audit
+MINIO_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/minio-webhook
+MINIO_NOTIFY_MQTT_QUEUE_DIR=/srv/minio-mqtt
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/mnt/disk0a
+ReadWritePaths=-/mnt/disk0b
+ReadWritePaths=-/mnt/disk0c
+ReadWritePaths=-/mnt/disk0d
+ReadWritePaths=-/mnt/disk0e
+ReadWritePaths=-/mnt/disk0f
+ReadWritePaths=-/mnt/escaped1
+ReadWritePaths=-/mnt/escaped2
+ReadWritePaths=-/mnt/pad1
+ReadWritePaths=-/mnt/pad2
+ReadWritePaths=-/mnt/pad3
+ReadWritePaths=-/mnt/pad4
+ReadWritePaths=-/mnt/upper0A
+ReadWritePaths=-/mnt/upper0B
+ReadWritePaths=-/mnt/upper0C
+ReadWritePaths=-/mnt/upper0D
+ReadWritePaths=-/mnt/upper0E
+ReadWritePaths=-/mnt/upper0F
+ReadWritePaths=-/mnt/zpad01
+ReadWritePaths=-/mnt/zpad02
+ReadWritePaths=-/mnt/zpad03
+ReadWritePaths=-/mnt/zpad04
+ReadWritePaths="-/srv/My State"
+ReadWritePaths=-/srv/continued
+ReadWritePaths=-/srv/dial9
+ReadWritePaths=-/srv/kms-backup
+ReadWritePaths=-/srv/minio-audit
+ReadWritePaths=-/srv/minio-mqtt
+ReadWritePaths=-/srv/minio-vol
+ReadWritePaths=-/srv/minio-webhook
+ReadWritePaths=-/srv/tls-publish
+ReadWritePaths=-/srv/word-a
+ReadWritePaths=-/srv/word-b
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# Hex range padding follows RustFS: leading-zero starts keep the end width,
+# unprefixed starts do not gain a leading zero, and letter case follows the range.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/srv/h{0a...0f} /srv/H{0A...0F} /srv/l{f...1a} /srv/u{F...1A} /srv/p{0a...10}"
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/srv/H0A
+ReadWritePaths=-/srv/H0B
+ReadWritePaths=-/srv/H0C
+ReadWritePaths=-/srv/H0D
+ReadWritePaths=-/srv/H0E
+ReadWritePaths=-/srv/H0F
+ReadWritePaths=-/srv/h0a
+ReadWritePaths=-/srv/h0b
+ReadWritePaths=-/srv/h0c
+ReadWritePaths=-/srv/h0d
+ReadWritePaths=-/srv/h0e
+ReadWritePaths=-/srv/h0f
+ReadWritePaths=-/srv/l10
+ReadWritePaths=-/srv/l11
+ReadWritePaths=-/srv/l12
+ReadWritePaths=-/srv/l13
+ReadWritePaths=-/srv/l14
+ReadWritePaths=-/srv/l15
+ReadWritePaths=-/srv/l16
+ReadWritePaths=-/srv/l17
+ReadWritePaths=-/srv/l18
+ReadWritePaths=-/srv/l19
+ReadWritePaths=-/srv/l1a
+ReadWritePaths=-/srv/lf
+ReadWritePaths=-/srv/p0a
+ReadWritePaths=-/srv/p0b
+ReadWritePaths=-/srv/p0c
+ReadWritePaths=-/srv/p0d
+ReadWritePaths=-/srv/p0e
+ReadWritePaths=-/srv/p0f
+ReadWritePaths=-/srv/p10
+ReadWritePaths=-/srv/u10
+ReadWritePaths=-/srv/u11
+ReadWritePaths=-/srv/u12
+ReadWritePaths=-/srv/u13
+ReadWritePaths=-/srv/u14
+ReadWritePaths=-/srv/u15
+ReadWritePaths=-/srv/u16
+ReadWritePaths=-/srv/u17
+ReadWritePaths=-/srv/u18
+ReadWritePaths=-/srv/u19
+ReadWritePaths=-/srv/u1A
+ReadWritePaths=-/srv/uF
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# A 300-drive range exceeds the old 256-path cap but is valid for the server.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/srv/kms{1...300}"
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fxq -- 'ReadWritePaths=-/srv/kms1' "$dropin_file"
+grep -Fxq -- 'ReadWritePaths=-/srv/kms300' "$dropin_file"
+[[ $(grep -Ec '^ReadWritePaths=.*/srv/kms[0-9]+$' "$dropin_file") -eq 300 ]]
+
+# Single-path variables are literal directory names in RustFS; braces must not
+# be treated as ranges or rejected.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_KMS_KEY_DIR=/srv/kms{1...300}
+RUSTFS_TARGET_STORE_DIR=/srv/data{backup}
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/srv/data{backup}
+ReadWritePaths=-/srv/kms{1...300}
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# Protected system paths and overlong brace-group tokens are rejected; duplicates
+# are deduplicated before consuming path budget.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/etc /etc/systemd/system //etc /var /var/tmp /var/tmp/rustfs /usr /home /root /proc /sys /dev /boot /run /var/log/rustfs /bin /sbin /lib /lib32 /lib64 /libx32 /var/run /var/lock /tmp /var/lib /var/lib/rustfs /var/log /var/spool /var/cache /var/backups /opt /srv /mnt /media /efi /snap /nix /sysroot /ostree"
+RUSTFS_VOLUMES="http://node1:9000/mnt/shared http://node2:9000/mnt/shared http://node3:9000/mnt/shared /mnt/{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}{1...1}"
+RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/mnt/shared
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# Paths already covered by the static unit are skipped; only custom paths are emitted.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/data/rustfs /data/rustfs/vol{1...4} /opt/rustfs /opt/rustfs/deploy/data /srv/custom-static"
+RUSTFS_TARGET_STORE_DIR=/var/lib/rustfs
+RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs
+RUSTFS_TLS_PUBLISH_DIR=/etc/default/rustfs
+ENVEOF
+run_script after-install configure 1.0.1
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/srv/custom-static
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# RUSTFS_CONFIG_FILE hot-reload paths must be a single validated non-protected
+# file path; protected system paths and multi-token values are skipped.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_CONFIG_FILE=/etc/rustfs/pool.env
+RUSTFS_CONFIG_FILE=/srv/a /srv/b
+ENVEOF
+run_script after-install configure 1.0.1
+if [[ -e $dropin_file ]]; then
+  echo "FAIL: protected or multi-token RUSTFS_CONFIG_FILE entered the drop-in" >&2
+  exit 1
+fi
+
+# Overlapping ranges are deduplicated before consuming budget, so the final
+# unique paths still fit even when the token expands past the remaining budget.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/srv/a{1...9995}"
+RUSTFS_VOLUMES="/srv/a{9991...10000}"
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fxq -- 'ReadWritePaths=-/srv/a9996' "$dropin_file"
+grep -Fxq -- 'ReadWritePaths=-/srv/a10000' "$dropin_file"
+[[ $(grep -Ec '^ReadWritePaths=.*/srv/a[0-9]+$' "$dropin_file") -eq 10000 ]]
+
+# Repeating the same large range is expanded once and bounded by input/token caps.
+{
+  i=0
+  while [ "$i" -lt 500 ]; do
+    printf 'RUSTFS_VOLUMES="/srv/dup{1...9000}"\n'
+    i=$((i + 1))
+  done
+} > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+grep -Fxq -- 'ReadWritePaths=-/srv/dup1' "$dropin_file"
+grep -Fxq -- 'ReadWritePaths=-/srv/dup9000' "$dropin_file"
+[[ $(grep -Ec '^ReadWritePaths=.*/srv/dup[0-9]+$' "$dropin_file") -eq 9000 ]]
+
+# Oversized lines and tokens are rejected without replacing the live drop-in.
+driven_before=$(cat "$dropin_file")
+long_line=$(dd if=/dev/zero bs=70000 count=1 2>/dev/null | tr '\0' x)
+printf 'RUSTFS_VOLUMES=/%s\n' "$long_line" > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
+long_token=$(dd if=/dev/zero bs=5000 count=1 2>/dev/null | tr '\0' x)
+printf 'RUSTFS_TARGET_STORE_DIR=/srv/%s\n' "$long_token" > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
+
+# Accept exactly 1 MiB, then preserve that drop-in when the bounded read
+# truncates a CRLF or multibyte configuration.
+LC_ALL=C awk 'BEGIN {
+  printf "RUSTFS_VOLUMES=/srv/boundary\n"
+  printf "#%992s\r\n", ""
+  for (i = 1; i < 1024; i++) printf "#%1021s\r\n", ""
+}' > "${test_tmp}/etc/default/rustfs"
+test "$(wc -c < "${test_tmp}/etc/default/rustfs")" -eq 1048576
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/boundary' "$dropin_file"
+cp "$dropin_file" "${test_tmp}/boundary-dropin"
+for format in crlf utf8; do
+  LC_ALL=C awk -v format="$format" 'BEGIN {
+    for (i = 0; i < 1024; i++) {
+      if (format == "crlf") printf "#%1021s\r\n", ""
+      else printf "#\303\251%1020s\n", ""
+    }
+    print "RUSTFS_VOLUMES=/srv/other"
+  }' > "${test_tmp}/etc/default/rustfs"
+  run_script after-install configure 1.0.1
+  cmp "${test_tmp}/boundary-dropin" "$dropin_file"
+done
+
+# Embedded newlines and backslash continuations share a single logical-line budget.
+awk 'BEGIN {
+  print "RUSTFS_VOLUMES=/srv/partial"
+  printf "UNUSED=\""
+  for (i = 0; i < 33; i++) print ""
+  print "\""
+}' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+cmp "${test_tmp}/boundary-dropin" "$dropin_file"
+
+# Symlink components are rejected while unrelated safe paths remain writable.
+/bin/mkdir -p "${test_tmp}/sandbox/base/safe"
+ln -s /etc "${test_tmp}/sandbox/base/escape"
+cat > "${test_tmp}/etc/default/rustfs" <<ENVEOF
+RUSTFS_VOLUMES="${test_tmp}/sandbox/base/escape ${test_tmp}/sandbox/base/escape/sub ${test_tmp}/sandbox/base/safe /srv/symlink-safe"
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fxq -- 'ReadWritePaths=-/srv/symlink-safe' "$dropin_file"
+if grep -Fq "sandbox/base/escape" "$dropin_file"; then
+  echo "FAIL: symlinked configured path escaped into the drop-in" >&2
+  exit 1
+fi
+if grep -Fq "sandbox/base/safe" "$dropin_file"; then
+  echo "FAIL: path under a non-root-owned or writable ancestor entered the drop-in" >&2
+  exit 1
+fi
+helper_script="${test_tmp}/path_has_symlink_component.sh"
+sed -n '/^path_has_symlink_component()/,/^}/p' "${test_tmp}/after-install" > "$helper_script"
+if ! sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_tmp}/sandbox/base/escape"; then
+  echo "FAIL: path_has_symlink_component missed a symlink component" >&2
+  exit 1
+fi
+if sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "/mnt/root-owned-safe-path"; then
+  echo "FAIL: path_has_symlink_component rejected a path below root-owned ancestors" >&2
+  exit 1
+fi
+if ! sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_tmp}/sandbox/base/safe"; then
+  echo "FAIL: path_has_symlink_component accepted a path below a writable or non-root ancestor" >&2
+  exit 1
+fi
+
+
+# Writable leaf directories below root-owned safe ancestors remain writable;
+# writable strict ancestors and symlink leaves are rejected, and the leaf is not cached.
+mock_stat_dir="${test_tmp}/stat-mock"
+/bin/mkdir -p "$mock_stat_dir" "${test_tmp}/sandbox/root-owned/leaf-volume" "${test_tmp}/sandbox/root-owned/writable-parent/leaf-volume" "${test_tmp}/sandbox/root-owned/cached-leaf"
+cat > "$mock_stat_dir/stat" <<'SCRIPT'
+#!/bin/sh
+for arg in "$@"; do path=$arg; done
+case "$path" in
+    */leaf-volume|*/writable-parent) printf '1000 770\n' ;;
+    *) printf '0 755\n' ;;
+esac
+SCRIPT
+/bin/chmod +x "$mock_stat_dir/stat"
+leaf_path="${test_tmp}/sandbox/root-owned/leaf-volume"
+if env PATH="$mock_stat_dir:/usr/bin:/bin:/usr/sbin:/sbin" /bin/sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "$leaf_path"; then
+  echo "FAIL: writable leaf volume was rejected under root-owned ancestors" >&2
+  exit 1
+fi
+if ! env PATH="$mock_stat_dir:/usr/bin:/bin:/usr/sbin:/sbin" /bin/sh -c '. "$1"; path_has_symlink_component "$2"' _ "$helper_script" "${test_tmp}/sandbox/root-owned/writable-parent/leaf-volume"; then
+  echo "FAIL: writable strict ancestor was accepted" >&2
+  exit 1
+fi
+leaf_cache="${test_tmp}/leaf-cache"
+/bin/mkdir -p "$leaf_cache"
+cached_leaf="${test_tmp}/sandbox/root-owned/cached-leaf"
+if env PATH="$mock_stat_dir:/usr/bin:/bin:/usr/sbin:/sbin" /bin/sh -c '. "$1"; path_check_cache=$3; path_has_symlink_component "$2"' _ "$helper_script" "$cached_leaf" "$leaf_cache"; then
+  echo "FAIL: cached leaf path was rejected before symlink check" >&2
+  exit 1
+fi
+if [ -e "${leaf_cache}${cached_leaf}" ]; then
+  echo "FAIL: path_has_symlink_component cached the leaf component" >&2
+  exit 1
+fi
+rm -rf "$cached_leaf"
+ln -s /etc "$cached_leaf"
+if ! env PATH="$mock_stat_dir:/usr/bin:/bin:/usr/sbin:/sbin" /bin/sh -c '. "$1"; path_check_cache=$3; path_has_symlink_component "$2"' _ "$helper_script" "$cached_leaf" "$leaf_cache"; then
+  echo "FAIL: path_has_symlink_component missed a leaf symlink" >&2
+  exit 1
+fi
+
+# Restore a normal configuration before the parser failure test.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_OBS_LOG_DIRECTORY=/srv/rustfs-logs
+ENVEOF
+run_script after-install configure 1.0.1
+
+# A parser failure must preserve the existing drop-in instead of removing it.
+driven_before=$(cat "$dropin_file")
+/bin/mkdir -p "${test_tmp}/fail-bin"
+cat > "${test_tmp}/fail-bin/awk" <<'SCRIPT'
+#!/bin/sh
+exit 1
+SCRIPT
+chmod +x "${test_tmp}/fail-bin/awk"
+: > "$PACKAGE_SCRIPT_LOG"
+PATH="${test_tmp}/fail-bin:${PATH}" run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
+
+# A NUL byte anywhere in the bounded input fails closed and preserves the drop-in.
+driven_before=$(cat "$dropin_file")
+printf 'RUSTFS_VOLUMES="/e\000tc"\n' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
+
+# A head read failure must preserve the drop-in instead of treating config as empty.
+driven_before=$(cat "$dropin_file")
+/bin/mkdir -p "${test_tmp}/fail-head-bin"
+cat > "${test_tmp}/fail-head-bin/head" <<'SCRIPT'
+#!/bin/sh
+printf 'RUSTFS_OBS_LOG_DIRECTORY=/srv/partial\n'
+exit 1
+SCRIPT
+/bin/chmod +x "${test_tmp}/fail-head-bin/head"
+PATH="${test_tmp}/fail-head-bin:${PATH}" run_script after-install configure 1.0.1
+[[ "$(cat "$dropin_file")" == "$driven_before" ]]
+
+# A failed NUL translation or an incomplete assignment must not publish partial paths.
+cat > "${test_tmp}/fail-bin/tr" <<'SCRIPT'
+#!/bin/sh
+printf 'RUSTFS_OBS_LOG_DIRECTORY=/srv/partial\n'
+exit 1
+SCRIPT
+/bin/chmod +x "${test_tmp}/fail-bin/tr"
+rm -f "${test_tmp}/fail-bin/awk"
+printf 'RUSTFS_VOLUMES=/srv/volume\n' > "${test_tmp}/etc/default/rustfs"
+PATH="${test_tmp}/fail-bin:${PATH}" run_script after-install configure 1.0.1
+if [[ "$(cat "$dropin_file")" != "$driven_before" ]]; then
+  echo "FAIL: failed input translation replaced the live drop-in" >&2
+  exit 1
+fi
+printf 'RUSTFS_TARGET_STORE_DIR="/srv/unfinished\n' >> "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+if [[ "$(cat "$dropin_file")" != "$driven_before" ]]; then
+  echo "FAIL: incomplete assignment replaced the live drop-in" >&2
+  exit 1
+fi
+
+# Backslash and double-quote characters cannot reach ReadWritePaths quoting.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_TARGET_STORE_DIR='/srv/bad"path'
+RUSTFS_KMS_KEY_DIR='/srv/bad\path'
+ENVEOF
+run_script after-install configure 1.0.1
+[[ ! -e "$dropin_file" ]]
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_OBS_LOG_DIRECTORY=/srv/rustfs-logs
+ENVEOF
+run_script after-install configure 1.0.1
+[[ -f "$dropin_file" ]]
+
+# Symlinked drop-in files and directories must not be followed or written.
+rm -f "$dropin_file"
+printf 'keep\n' > "${test_tmp}/dropin-target"
+ln -s "${test_tmp}/dropin-target" "$dropin_file"
+run_script after-install configure 1.0.1
+[[ "$(cat "${test_tmp}/dropin-target")" == "keep" ]]
+rm -f "$dropin_file"
+mv "${test_tmp}/etc/systemd/system/rustfs.service.d" "${test_tmp}/real-dropin-dir"
+ln -s "${test_tmp}/real-dropin-dir" "${test_tmp}/etc/systemd/system/rustfs.service.d"
+run_script after-install configure 1.0.1
+[[ ! -e "${test_tmp}/real-dropin-dir/10-rustfs-package-paths.conf" ]]
 
 echo "PASS package service script contract"

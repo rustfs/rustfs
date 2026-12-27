@@ -30,8 +30,8 @@
 //! config helpers — the locked variants would self-deadlock on the same
 //! object lock. Write-lock closures must not perform peer network calls or
 //! take other config locks. A read-lock closure may carry bounded peer
-//! delivery only when the receiver cannot write this state. Peer-edit
-//! delivery must run after the read lock is released.
+//! delivery only when the receiver cannot write this state. Peer-edit and
+//! retry-replay delivery must run after the read lock is released.
 //!
 //! Lock order: lifecycle -> bucket-mutation admission -> per-bucket mutation
 //! -> bucket operation -> repair admission -> state object lock ->

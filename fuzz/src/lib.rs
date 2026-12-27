@@ -34,6 +34,8 @@ mod lifecycle_version_selection;
 #[cfg(feature = "core")]
 mod list_objects_v1_marker;
 #[cfg(feature = "core")]
+mod mrf_startup_replay_recovery;
+#[cfg(feature = "core")]
 mod multipart_list_parts_quorum;
 #[cfg(feature = "core")]
 mod multipool_and_admin_inputs;
@@ -63,6 +65,8 @@ pub use fleet_capability_protocol::fuzz_fleet_capability_protocol;
 pub use lifecycle_version_selection::fuzz_lifecycle_version_selection;
 #[cfg(feature = "core")]
 pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
+#[cfg(feature = "core")]
+pub use mrf_startup_replay_recovery::fuzz_mrf_startup_replay_recovery;
 #[cfg(feature = "core")]
 pub use multipart_list_parts_quorum::fuzz_multipart_list_parts_quorum;
 #[cfg(feature = "core")]

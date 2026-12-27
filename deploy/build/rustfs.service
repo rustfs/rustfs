@@ -48,17 +48,43 @@ TimeoutStopSec=45s
 
 # security settings
 NoNewPrivileges=true
-ProtectSystem=full
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
+PrivateMounts=true
+# PrivateUsers requires user namespaces. Hosts with user.max_user_namespaces=0 or
+# unprivileged LXC environments must override this drop-in to PrivateUsers=no.
+# PrivateUsers also unmaps supplementary groups (for example ssl-cert on TLS
+# keys); keep TLS files rustfs-owned under RUSTFS_TLS_PATH, or override this
+# drop-in to PrivateUsers=no when supplementary-group access is required.
+PrivateUsers=true
 ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-RestrictSUIDSGID=true
+ProtectProc=invisible
+# ProcSubset=pid is intentionally not set: RustFS reads /proc/mounts, /proc/meminfo and /proc/net/tcp.
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
 RestrictRealtime=true
-ReadWritePaths=/data/rustfs /var/log/rustfs /etc/default/rustfs
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+KeyringMode=private
+# /etc/default/rustfs stays writable for direct config hot-reload; the rest of /etc is read-only.
+# /opt/rustfs keeps the default notification/audit queues and relative volume paths writable.
+# Zero-downtime SIGHUP pool expansion reuses this sandbox, so mount new drives
+# under an existing ReadWritePaths= parent (or extend the drop-in and restart).
+ReadWritePaths=/data/rustfs /var/lib/rustfs /var/log/rustfs /etc/default/rustfs /opt/rustfs
 
 [Install]
 WantedBy=multi-user.target
