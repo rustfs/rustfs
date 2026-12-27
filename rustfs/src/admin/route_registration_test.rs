@@ -271,6 +271,17 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
             "/v5/nodes/{node}:stop",
             "/v5/nodes/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:stop",
         ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/nodes/{node}:freeze",
+            "/v5/nodes/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:freeze",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/nodes/{node}:unfreeze",
+            "/v5/nodes/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:unfreeze",
+        ),
+        admin_route(Method::POST, "/v5/objectDataCache:flush"),
         admin_route(Method::POST, "/v5/scanner:resetCycle"),
         admin_route(Method::POST, "/v5/scanner:resetUsage"),
         admin_route(Method::POST, "/v5/decommissions"),

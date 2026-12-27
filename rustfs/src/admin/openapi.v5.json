@@ -275,14 +275,14 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, diagnostic reports and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, object data cache flushes, diagnostic reports and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
           {
             "name": "target",
             "in": "query",
             "schema": {
               "type": "string",
-              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|rebalance|diagnosticReports|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
+              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|objectDataCache|rebalance|diagnosticReports|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
             }
           },
           {
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -3405,6 +3405,134 @@
             },
             "412": {
               "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/nodes/{node}:freeze": {
+        "post": {
+          "operationId": "FreezeNode",
+          "description": "Stop admitting new S3 mutations on the identified serving process. Reads, in-flight requests and management remain available. This process-local freeze ends on unfreeze or restart. Requires admin:ServiceFreeze, the current control revision from GetCluster and a signed JSON body up to 16 KiB. No forwarding. A repeated requestId returns the original receipt without changing the current state.",
+          "parameters": [
+            {
+              "name": "node",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeControlRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Control applied. The receipt state is FROZEN.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Receipt"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "412": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/nodes/{node}:unfreeze": {
+        "post": {
+          "operationId": "UnfreezeNode",
+          "description": "Resume S3 mutations only on the identified serving process. Other write restrictions still apply. Requires admin:ServiceFreeze, the current control revision from GetCluster and a signed JSON body up to 16 KiB. No forwarding. A repeated requestId returns the original receipt without changing the current state.",
+          "parameters": [
+            {
+              "name": "node",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeControlRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Control applied. The receipt state is UNFROZEN.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Receipt"
+                  }
+                }
+              }
+            },
+            "409": {
+              "$ref": "#/components/responses/Error"
+            },
+            "412": {
+              "$ref": "#/components/responses/Error"
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/objectDataCache:flush": {
+        "post": {
+          "operationId": "FlushObjectDataCache",
+          "description": "Clear the selected object data cache entries on the serving node only. Requires admin:ConfigUpdate. Read the operation with the original identity and permission. Entry counts also require admin:ServerInfo. A repeated requestId returns the first admission.",
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FlushObjectDataCacheRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The operation receipt. Poll by name while unfinished.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
             },
             "default": {
               "$ref": "#/components/responses/Error"
@@ -9888,6 +10016,9 @@
                 "$ref": "#/components/schemas/ScannerUsagePreview"
               },
               {
+                "$ref": "#/components/schemas/ObjectDataCache"
+              },
+              {
                 "type": "object",
                 "additionalProperties": false
               }
@@ -11211,6 +11342,30 @@
             }
           },
           "description": "Ephemeral validation only. The name is not a persisted recovery intent and cannot be used to retrieve or start a reset."
+        },
+        "FlushObjectDataCacheRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "scope"
+          ],
+          "properties": {
+            "scope": {
+              "type": "string",
+              "description": "ALL, buckets/{bucket}, or buckets/{bucket}/objects/{key}. Percent-encode the UTF-8 key as a single segment, including embedded slashes. A literal plus is preserved.",
+              "minLength": 1
+            },
+            "node": {
+              "type": "string",
+              "pattern": "^nodes/[0-9a-f]{64}$",
+              "description": "If specified, must identify the serving node."
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "format": "uuid"
+            }
+          }
         },
         "ResetScannerCycleRequest": {
           "type": "object",
@@ -12995,7 +13150,7 @@
       },
       "ResourceRef": {
         "type":"object", "required":["name"],
-        "properties":{"name":{"type":"string","minLength":1},"etag":{"$ref":"#/components/schemas/Etag"}}
+        "properties":{"name":{"type":"string","minLength":1},"etag":{"$ref":"#/components/schemas/Etag"},"frozen":{"type":"boolean","description":"On the serving cluster node only, indicates a process-local freeze of new S3 writes."}}
       },
       "Cluster": {
         "type":"object","required":["name","deploymentId","version","state","nodes","etag"],

@@ -99,6 +99,7 @@ const REMOVE_SERVICE_ACCOUNT: AdminActionRef = AdminActionRef::new("RemoveServic
 const REMOVE_USER_FROM_GROUP: AdminActionRef = AdminActionRef::new("RemoveUserFromGroupAdminAction");
 const RUN_TABLE_MAINTENANCE: AdminActionRef = AdminActionRef::new("RunTableMaintenanceAction");
 const SERVER_INFO: AdminActionRef = AdminActionRef::new("ServerInfoAdminAction");
+const SERVICE_FREEZE: AdminActionRef = AdminActionRef::new("ServiceFreezeAdminAction");
 const SERVICE_RESTART: AdminActionRef = AdminActionRef::new("ServiceRestartAdminAction");
 const SERVICE_STOP: AdminActionRef = AdminActionRef::new("ServiceStopAdminAction");
 const SERVER_UPDATE: AdminActionRef = AdminActionRef::new("ServerUpdateAdminAction");
@@ -278,6 +279,24 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:stop", SERVICE_STOP, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/nodes/{node}:freeze",
+        SERVICE_FREEZE,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/nodes/{node}:unfreeze",
+        SERVICE_FREEZE,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/objectDataCache:flush",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
     admin(
         HttpMethod::Post,
         "/rustfs/admin/v5/scanner:resetCycle",
@@ -3843,6 +3862,9 @@ mod tests {
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:preflightReload", DECOMMISSION);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/pools:reload", DECOMMISSION);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:restart", SERVICE_RESTART);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:freeze", SERVICE_FREEZE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:unfreeze", SERVICE_FREEZE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/objectDataCache:flush", CONFIG_UPDATE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:stop", SERVICE_STOP);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/scanner:resetCycle", CONFIG_UPDATE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/scanner:resetUsage", CONFIG_UPDATE);

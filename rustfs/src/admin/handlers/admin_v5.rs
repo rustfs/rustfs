@@ -71,7 +71,8 @@ use super::{
     kv_verify_v5::VerifyKvEntryReadV5Handler,
     mfa::BeginMfaChallengeV5Handler,
     module_switch::GetModuleSwitchesV5Handler,
-    node_control_v5::{RestartNodeV5Handler, StopNodeV5Handler},
+    node_control_v5::{FreezeNodeV5Handler, RestartNodeV5Handler, StopNodeV5Handler, UnfreezeNodeV5Handler},
+    object_data_cache::flush_v5::FlushObjectDataCacheV5Handler,
     object_deletion_v5::CreateObjectDeletionV5Handler,
     object_entries_v5::ListObjectEntriesV5Handler,
     object_tags_v5::ModifyObjectTagsV5Handler,
@@ -702,6 +703,17 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&RestartNodeV5Handler),
     )?;
     router.insert(Method::POST, "/rustfs/admin/v5/nodes/{node}:stop", AdminOperation(&StopNodeV5Handler))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/nodes/{node}:freeze", AdminOperation(&FreezeNodeV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/nodes/{node}:unfreeze",
+        AdminOperation(&UnfreezeNodeV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/objectDataCache:flush",
+        AdminOperation(&FlushObjectDataCacheV5Handler),
+    )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/scanner:resetCycle",
@@ -1386,6 +1398,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ReloadPools",
         "RestartNode",
         "StopNode",
+        "FreezeNode",
+        "UnfreezeNode",
+        "FlushObjectDataCache",
         "ResetScannerCycle",
         "ResetScannerUsage",
         "CreateDecommission",
@@ -1551,6 +1566,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
             !matches!(
                 *name,
                 "SaveBucketReplicationRule"
+                    | "FlushObjectDataCache"
                     | "ResetScannerCycle"
                     | "ResetScannerUsage"
                     | "ReloadPools"
@@ -1591,6 +1607,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         .filter(|name| {
             !matches!(*name, "RestartNode" | "StopNode") || (cfg!(unix) && !disabled.iter().any(|method| method == "GetCluster"))
         })
+        .filter(|name| !matches!(*name, "FreezeNode" | "UnfreezeNode") || !disabled.iter().any(|method| method == "GetCluster"))
+        .filter(|name| *name != "FreezeNode" || !disabled.iter().any(|method| method == "UnfreezeNode"))
         .filter(|name| {
             !matches!(*name, "ResetScannerCycle" | "ResetScannerUsage") || !disabled.iter().any(|method| method == "GetScanner")
         })
@@ -1667,6 +1685,9 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ReloadPools"
                     | "RestartNode"
                     | "StopNode"
+                    | "FreezeNode"
+                    | "UnfreezeNode"
+                    | "FlushObjectDataCache"
                     | "ResetScannerCycle"
                     | "ResetScannerUsage"
                     | "GetRebalance"
@@ -1981,6 +2002,10 @@ mod tests {
             ("PreflightPoolReload", "ReloadPools", "GetPoolMaintenance"),
             ("GetPoolMaintenance", "ReloadPools", "ExitPoolMaintenance"),
             ("GetOperation", "ResetScannerCycle", "GetScanner"),
+            ("GetOperation", "FlushObjectDataCache", "GetObjectDataCache"),
+            ("UnfreezeNode", "FreezeNode", "GetCluster"),
+            ("GetCluster", "UnfreezeNode", "GetObjectDataCache"),
+            ("GetCluster", "FreezeNode", "GetObjectDataCache"),
             ("GetOperation", "ResetScannerUsage", "GetScanner"),
             ("GetScanner", "ResetScannerCycle", "GetOperation"),
             ("GetScanner", "ResetScannerUsage", "GetOperation"),
