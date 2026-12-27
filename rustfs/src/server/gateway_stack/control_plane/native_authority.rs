@@ -94,6 +94,7 @@ pub(super) async fn authorize(
             | ops::get_v5_config_revisions::NAME
             | ops::get_v5_config_schemas_by_schema::NAME
             | ops::get_v5_config_sections_by_section::NAME
+            | ops::get_v5_configuration::NAME
             | ops::get_v5_data_usage::NAME
             | ops::get_v5_decommissions::NAME
             | ops::get_v5_delete_residues::NAME
@@ -132,6 +133,9 @@ pub(super) async fn authorize(
             | ops::get_v5_operations_by_operation::NAME
             | ops::get_v5_operations_by_operation_results::NAME
             | ops::get_v5_plugin_delegations_by_delegation::NAME
+            | ops::get_v5_plugin_delegations_by_delegation_runs::NAME
+            | ops::get_v5_plugin_delegations_by_delegation_runs_by_run::NAME
+            | ops::get_v5_plugin_delegations_by_delegation_runs_by_run_events::NAME
             | ops::get_v5_plugin_instances::NAME
             | ops::get_v5_plugin_instances_by_instance::NAME
             | ops::get_v5_plugins::NAME
@@ -186,6 +190,7 @@ pub(super) async fn authorize(
             | ops::patch_v5_buckets_by_bucket_replication_targets_by_target::NAME
             | ops::patch_v5_buckets_by_bucket_settings::NAME
             | ops::patch_v5_config_sections_by_section::NAME
+            | ops::patch_v5_configuration::NAME
             | ops::patch_v5_identity_providers_by_provider::NAME
             | ops::patch_v5_kms_config::NAME
             | ops::patch_v5_kms_keys_by_key::NAME
@@ -242,6 +247,8 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_migrate_quota_protocol::NAME
             | ops::post_v5_buckets_provision::NAME
             | ops::post_v5_cluster_start_rebalance::NAME
+            | ops::post_v5_config_revisions_by_revision_restore::NAME
+            | ops::post_v5_config_revisions_purge::NAME
             | ops::post_v5_config_sections_by_section_reset::NAME
             | ops::post_v5_decommissions::NAME
             | ops::post_v5_decommissions_by_decommission_cancel::NAME
@@ -260,9 +267,11 @@ pub(super) async fn authorize(
             | ops::post_v5_heal_responsibilities_by_responsibility_recheck::NAME
             | ops::post_v5_heal_responsibilities_by_responsibility_refresh::NAME
             | ops::post_v5_iam_exports::NAME
+            | ops::post_v5_iam_imports::NAME
             | ops::post_v5_identity_providers::NAME
             | ops::post_v5_identity_providers_by_provider_revoke_tokens::NAME
             | ops::post_v5_identity_providers_validate::NAME
+            | ops::post_v5_inspection_archives::NAME
             | ops::post_v5_kms_backups::NAME
             | ops::post_v5_kms_clear_cache::NAME
             | ops::post_v5_kms_keys::NAME
@@ -299,6 +308,9 @@ pub(super) async fn authorize(
             | ops::post_v5_plugin_delegations::NAME
             | ops::post_v5_plugin_delegations_by_delegation_issue_attempt::NAME
             | ops::post_v5_plugin_delegations_by_delegation_revoke::NAME
+            | ops::post_v5_plugin_delegations_by_delegation_runs::NAME
+            | ops::post_v5_plugin_delegations_by_delegation_runs_by_run_cancel::NAME
+            | ops::post_v5_plugin_delegations_by_delegation_runs_by_run_replay::NAME
             | ops::post_v5_plugin_instances::NAME
             | ops::post_v5_policies::NAME
             | ops::post_v5_policy_bindings_attach::NAME
@@ -337,6 +349,7 @@ pub(super) async fn authorize(
             | ops::post_v5_tiers_by_tier_retry_cleanup::NAME
             | ops::post_v5_tiers_by_tier_verify::NAME
             | ops::post_v5_tiers_clear::NAME
+            | ops::post_v5_tls_certificate_publish::NAME
             | ops::post_v5_transition_jobs::NAME
             | ops::post_v5_transition_jobs_by_job_cancel::NAME
             | ops::post_v5_transition_state_reconcile::NAME
@@ -348,6 +361,7 @@ pub(super) async fn authorize(
             | ops::post_v5_users_by_user_enable::NAME
             | ops::post_v5_users_by_user_reset_mfa::NAME
             | ops::post_v5_users_by_user_reset_secret::NAME
+            | ops::post_v5_users_by_user_set_access::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
             | ops::put_media_v5_uploads_by_upload::NAME
@@ -572,6 +586,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_config_sections_by_section::NAME => {
             Some((ops::get_v5_config_sections_by_section::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
+        ops::get_v5_configuration::NAME => Some((ops::get_v5_configuration::AUTH, Some(AdminAction::ConfigUpdateAdminAction))),
         ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
         ops::get_v5_decommissions::NAME => Some((ops::get_v5_decommissions::AUTH, None)),
         ops::get_v5_delete_residues::NAME => Some((ops::get_v5_delete_residues::AUTH, Some(AdminAction::HealAdminAction))),
@@ -640,6 +655,18 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_plugin_delegations_by_delegation::NAME => Some((
             ops::get_v5_plugin_delegations_by_delegation::AUTH,
             Some(AdminAction::GetPluginDelegationAction),
+        )),
+        ops::get_v5_plugin_delegations_by_delegation_runs::NAME => Some((
+            ops::get_v5_plugin_delegations_by_delegation_runs::AUTH,
+            Some(AdminAction::ListPluginRunsAction),
+        )),
+        ops::get_v5_plugin_delegations_by_delegation_runs_by_run::NAME => Some((
+            ops::get_v5_plugin_delegations_by_delegation_runs_by_run::AUTH,
+            Some(AdminAction::GetPluginRunAction),
+        )),
+        ops::get_v5_plugin_delegations_by_delegation_runs_by_run_events::NAME => Some((
+            ops::get_v5_plugin_delegations_by_delegation_runs_by_run_events::AUTH,
+            Some(AdminAction::ListPluginRunsAction),
         )),
         ops::get_v5_plugin_instances::NAME => {
             Some((ops::get_v5_plugin_instances::AUTH, Some(AdminAction::GetBucketTargetAction)))
@@ -745,6 +772,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::patch_v5_config_sections_by_section::NAME => {
             Some((ops::patch_v5_config_sections_by_section::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
+        ops::patch_v5_configuration::NAME => {
+            Some((ops::patch_v5_configuration::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
         ops::patch_v5_identity_providers_by_provider::NAME => Some((
             ops::patch_v5_identity_providers_by_provider::AUTH,
             Some(AdminAction::ConfigUpdateAdminAction),
@@ -795,6 +825,13 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_buckets_provision::NAME => Some((ops::post_v5_buckets_provision::AUTH, None)),
         ops::post_v5_cluster_start_rebalance::NAME => {
             Some((ops::post_v5_cluster_start_rebalance::AUTH, Some(AdminAction::RebalanceAdminAction)))
+        }
+        ops::post_v5_config_revisions_by_revision_restore::NAME => Some((
+            ops::post_v5_config_revisions_by_revision_restore::AUTH,
+            Some(AdminAction::ConfigUpdateAdminAction),
+        )),
+        ops::post_v5_config_revisions_purge::NAME => {
+            Some((ops::post_v5_config_revisions_purge::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
         ops::post_v5_config_sections_by_section_reset::NAME => Some((
             ops::post_v5_config_sections_by_section_reset::AUTH,
@@ -848,6 +885,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::HealAdminAction),
         )),
         ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
+        ops::post_v5_iam_imports::NAME => Some((ops::post_v5_iam_imports::AUTH, Some(AdminAction::ImportIAMAction))),
         ops::post_v5_identity_providers::NAME => {
             Some((ops::post_v5_identity_providers::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
@@ -857,6 +895,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         )),
         ops::post_v5_identity_providers_validate::NAME => {
             Some((ops::post_v5_identity_providers_validate::AUTH, Some(AdminAction::ServerInfoAdminAction)))
+        }
+        ops::post_v5_inspection_archives::NAME => {
+            Some((ops::post_v5_inspection_archives::AUTH, Some(AdminAction::InspectDataAction)))
         }
         ops::post_v5_kms_backups::NAME => Some((ops::post_v5_kms_backups::AUTH, None)),
         ops::post_v5_kms_clear_cache::NAME => Some((ops::post_v5_kms_clear_cache::AUTH, None)),
@@ -928,6 +969,18 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_plugin_delegations_by_delegation_revoke::NAME => Some((
             ops::post_v5_plugin_delegations_by_delegation_revoke::AUTH,
             Some(AdminAction::RevokePluginDelegationAction),
+        )),
+        ops::post_v5_plugin_delegations_by_delegation_runs::NAME => Some((
+            ops::post_v5_plugin_delegations_by_delegation_runs::AUTH,
+            Some(AdminAction::SubmitPluginJobAction),
+        )),
+        ops::post_v5_plugin_delegations_by_delegation_runs_by_run_cancel::NAME => Some((
+            ops::post_v5_plugin_delegations_by_delegation_runs_by_run_cancel::AUTH,
+            Some(AdminAction::CancelPluginRunAction),
+        )),
+        ops::post_v5_plugin_delegations_by_delegation_runs_by_run_replay::NAME => Some((
+            ops::post_v5_plugin_delegations_by_delegation_runs_by_run_replay::AUTH,
+            Some(AdminAction::ReplayPluginRunAction),
         )),
         ops::post_v5_plugin_instances::NAME => {
             Some((ops::post_v5_plugin_instances::AUTH, Some(AdminAction::SetBucketTargetAction)))
@@ -1036,6 +1089,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::post_v5_tiers_by_tier_verify::AUTH, Some(AdminAction::ListTierAction)))
         }
         ops::post_v5_tiers_clear::NAME => Some((ops::post_v5_tiers_clear::AUTH, Some(AdminAction::SetTierAction))),
+        ops::post_v5_tls_certificate_publish::NAME => Some((
+            ops::post_v5_tls_certificate_publish::AUTH,
+            Some(AdminAction::TLSCertificatePublishAdminAction),
+        )),
         ops::post_v5_transition_jobs::NAME => Some((ops::post_v5_transition_jobs::AUTH, Some(AdminAction::SetTierAction))),
         ops::post_v5_transition_jobs_by_job_cancel::NAME => {
             Some((ops::post_v5_transition_jobs_by_job_cancel::AUTH, Some(AdminAction::SetTierAction)))
@@ -1064,6 +1121,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_users_by_user_reset_secret::NAME => {
             Some((ops::post_v5_users_by_user_reset_secret::AUTH, Some(AdminAction::CreateUserAdminAction)))
         }
+        ops::post_v5_users_by_user_set_access::NAME => Some((ops::post_v5_users_by_user_set_access::AUTH, None)),
         ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME => Some((
             ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::AUTH,
             None,
@@ -1475,6 +1533,25 @@ mod tests {
             read.route_action = read.action;
             assert!(permission(&read).is_err());
         }
+    }
+
+    #[test]
+    fn user_access_defers_only_the_requested_membership_and_policy_actions() {
+        use ops::post_v5_users_by_user_set_access as batch;
+        let mut request = route(batch::NAME, batch::AUTH, None);
+        for action in [
+            "admin:AttachUserOrGroupPolicy",
+            "admin:AddUserToGroup",
+            "admin:RemoveUserFromGroup",
+        ] {
+            request.action = action;
+            assert_eq!(permission(&request).unwrap(), Permission::SectionRead);
+        }
+        request.subject = Some(&Subject::Caller);
+        assert!(permission(&request).is_err());
+        request.subject = None;
+        request.action = "admin:EnableGroup";
+        assert!(permission(&request).is_err());
     }
 
     #[test]
@@ -2099,6 +2176,71 @@ mod tests {
         assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::get_v5_configuration::NAME,
+                ops::get_v5_configuration::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::patch_v5_configuration::NAME,
+                ops::patch_v5_configuration::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::post_v5_config_revisions_by_revision_restore::NAME,
+                ops::post_v5_config_revisions_by_revision_restore::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::post_v5_config_revisions_purge::NAME,
+                ops::post_v5_config_revisions_purge::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::post_v5_iam_imports::NAME,
+                ops::post_v5_iam_imports::AUTH,
+                Some(AdminAction::ImportIAMAction),
+            ),
+            (
+                ops::post_v5_inspection_archives::NAME,
+                ops::post_v5_inspection_archives::AUTH,
+                Some(AdminAction::InspectDataAction),
+            ),
+            (
+                ops::post_v5_tls_certificate_publish::NAME,
+                ops::post_v5_tls_certificate_publish::AUTH,
+                Some(AdminAction::TLSCertificatePublishAdminAction),
+            ),
+            (
+                ops::post_v5_plugin_delegations_by_delegation_runs::NAME,
+                ops::post_v5_plugin_delegations_by_delegation_runs::AUTH,
+                Some(AdminAction::SubmitPluginJobAction),
+            ),
+            (
+                ops::get_v5_plugin_delegations_by_delegation_runs::NAME,
+                ops::get_v5_plugin_delegations_by_delegation_runs::AUTH,
+                Some(AdminAction::ListPluginRunsAction),
+            ),
+            (
+                ops::get_v5_plugin_delegations_by_delegation_runs_by_run::NAME,
+                ops::get_v5_plugin_delegations_by_delegation_runs_by_run::AUTH,
+                Some(AdminAction::GetPluginRunAction),
+            ),
+            (
+                ops::get_v5_plugin_delegations_by_delegation_runs_by_run_events::NAME,
+                ops::get_v5_plugin_delegations_by_delegation_runs_by_run_events::AUTH,
+                Some(AdminAction::ListPluginRunsAction),
+            ),
+            (
+                ops::post_v5_plugin_delegations_by_delegation_runs_by_run_cancel::NAME,
+                ops::post_v5_plugin_delegations_by_delegation_runs_by_run_cancel::AUTH,
+                Some(AdminAction::CancelPluginRunAction),
+            ),
+            (
+                ops::post_v5_plugin_delegations_by_delegation_runs_by_run_replay::NAME,
+                ops::post_v5_plugin_delegations_by_delegation_runs_by_run_replay::AUTH,
+                Some(AdminAction::ReplayPluginRunAction),
+            ),
             (
                 ops::post_v5_identity_providers::NAME,
                 ops::post_v5_identity_providers::AUTH,
