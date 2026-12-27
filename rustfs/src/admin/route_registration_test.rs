@@ -467,6 +467,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/tlsCertificate"),
         admin_route(Method::GET, "/v5/gatewayKeyInventory"),
         admin_route(Method::GET, "/v5/kms/rekeyStatus"),
+        admin_route(Method::POST, "/v5/kms:rekey"),
         admin_route(Method::GET, "/v5/storage"),
         admin_route(Method::GET, "/v5/clusterSnapshot"),
         admin_route(Method::GET, "/v5/dataUsage"),
@@ -1654,6 +1655,28 @@ fn kms_service_control_stops_do_not_affect_independent_or_legacy_routes() {
             );
             assert!(router.contains_compatible_route(Method::POST, &format!("/rustfs/admin/v3/kms/{legacy}")));
         }
+    }
+}
+
+#[test]
+#[serial]
+fn disabling_rekey_control_routes_keeps_legacy_sweeps_available() {
+    for disabled in [
+        "GetKmsRekeyStatus",
+        "GetOperation",
+        "CancelOperation",
+        "RekeyKms",
+        "RotateKmsKey",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one method");
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/kms:rekey"),
+            disabled == "RotateKmsKey"
+        );
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/rekey"));
+        assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/kms/keys/rekey/status"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/rekey/cancel"));
     }
 }
 

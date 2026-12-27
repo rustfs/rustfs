@@ -61,6 +61,10 @@ fn not_found() -> S3Error {
 
 const KMS_REKEY_ACTION: Action = Action::KmsAction(KmsAction::RekeyAction);
 
+pub(super) async fn authorize_rekey(req: &AdminRequest) -> S3Result<()> {
+    authorize(req, KMS_REKEY_ACTION).await
+}
+
 async fn authorize_target(req: &AdminRequest, store: &Arc<ECStore>, target: CancelTarget) -> S3Result<()> {
     match target {
         CancelTarget::Rebalance(_) => authorize(req, Action::AdminAction(AdminAction::RebalanceAdminAction)).await,
@@ -126,15 +130,29 @@ fn kms_status(snapshot: &kms_rekey::RekeyJobSnapshot) -> (&'static str, Value) {
         RekeyJobState::Completed => "SUCCEEDED",
         RekeyJobState::Cancelled => "CANCELLED",
     };
-    let view = json!({
+    (state, rekey_view(&snapshot.job_id, state, snapshot.scanned))
+}
+
+pub(super) fn rekey_view(id: &str, state: &str, completed: u64) -> Value {
+    json!({
         "name": KMS_REKEY_STATUS,
-        "operation": format!("operations/kms-rekey-{}", snapshot.job_id),
+        "operation": format!("operations/kms-rekey-{id}"),
         "progress": {
             "state": state,
-            "completed": snapshot.scanned.to_string(),
+            "completed": completed.to_string(),
         },
-    });
-    (state, view)
+    })
+}
+
+pub(super) fn live_rekey(snapshot: &kms_rekey::RekeyJobSnapshot) -> Value {
+    let (state, view) = kms_status(snapshot);
+    managed_operation(
+        &format!("operations/kms-rekey-{}", snapshot.job_id),
+        KMS_REKEY_STATUS,
+        view,
+        state,
+        snapshot.state == kms_rekey::RekeyJobState::Running,
+    )
 }
 
 #[async_trait::async_trait]
@@ -163,7 +181,9 @@ pub(super) async fn read_managed_operation(
         CancelTarget::Rebalance(id) => return super::rebalance::start_v5::operation(req, store, id).await,
         CancelTarget::KmsRekey(id) => {
             authorize_target(req, store, target).await?;
-            let snapshot = kms_rekey::status(store, Some(&id.to_string())).ok_or_else(not_found)?;
+            let Some(snapshot) = kms_rekey::status(store, Some(&id.to_string())) else {
+                return super::kms_v5::historical_rekey(req, store, id).await;
+            };
             let (state, view) = kms_status(&snapshot);
             (KMS_REKEY_STATUS, view, state, snapshot.state == kms_rekey::RekeyJobState::Running)
         }

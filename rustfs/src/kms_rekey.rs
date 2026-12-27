@@ -93,9 +93,9 @@ struct RekeyJob {
 }
 
 impl RekeyJob {
-    fn new(store: &ECStore, buckets: Vec<String>) -> Self {
+    fn new(store: &ECStore, buckets: Vec<String>, id: uuid::Uuid) -> Self {
         Self {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: id.to_string(),
             instance: store.weak_instance_ctx(),
             cancel: CancellationToken::new(),
             buckets,
@@ -179,39 +179,62 @@ pub(crate) async fn start(
 ) -> Result<RekeyJobSnapshot, RekeyStartError> {
     let buckets = match buckets {
         Some(buckets) if !buckets.is_empty() => buckets,
-        _ => store
-            .list_bucket(&BucketOptions::default())
-            .await
-            .map_err(|e| RekeyStartError::Storage(format!("failed to list buckets: {e}")))?
-            .into_iter()
-            .map(|bucket| bucket.name)
-            .collect(),
+        _ => all_buckets(&store).await?,
     };
+    let (snapshot, run) = admit().await?.launch(store, uuid::Uuid::new_v4(), buckets, prefix);
+    tokio::spawn(run);
+    Ok(snapshot)
+}
 
-    let job = {
-        let mut slot = ACTIVE_JOB.lock().expect("rekey job slot lock");
-        if let Some(existing) = slot.as_ref()
-            && existing.snapshot().state == RekeyJobState::Running
-        {
-            return Err(RekeyStartError::AlreadyRunning(existing.id.clone()));
-        }
-        let job = Arc::new(RekeyJob::new(&store, buckets));
-        *slot = Some(job.clone());
-        job
-    };
+pub(crate) async fn all_buckets(store: &ECStore) -> Result<Vec<String>, RekeyStartError> {
+    Ok(store
+        .list_bucket(&BucketOptions::default())
+        .await
+        .map_err(|e| RekeyStartError::Storage(format!("failed to list buckets: {e}")))?
+        .into_iter()
+        .map(|bucket| bucket.name)
+        .collect())
+}
 
-    info!(
-        component = LOG_COMPONENT,
-        subsystem = LOG_SUBSYSTEM,
-        event = "kms_rekey_started",
-        job_id = %job.id,
-        buckets = job.buckets.len(),
-        "KMS rekey sweep started"
-    );
-    let task_job = job.clone();
-    tokio::spawn(async move { run_sweep(store, task_job, prefix).await });
+/// Both protocols use the same short admission lock. Persisting a v5 claim
+/// must exclude another launch, but must not block status or cancellation.
+pub(crate) struct SweepAdmission {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
 
-    Ok(job.snapshot())
+pub(crate) async fn admit() -> Result<SweepAdmission, RekeyStartError> {
+    static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = ADMISSION.lock().await;
+    let slot = ACTIVE_JOB.lock().expect("rekey job slot lock");
+    if let Some(existing) = slot.as_ref()
+        && existing.progress.lock().expect("rekey progress lock").0 == RekeyJobState::Running
+    {
+        return Err(RekeyStartError::AlreadyRunning(existing.id.clone()));
+    }
+    Ok(SweepAdmission { _guard: guard })
+}
+
+impl SweepAdmission {
+    /// A resolved empty list is a no-op, never a second all-buckets lookup.
+    pub(crate) fn launch(
+        self,
+        store: Arc<ECStore>,
+        id: uuid::Uuid,
+        buckets: Vec<String>,
+        prefix: String,
+    ) -> (RekeyJobSnapshot, impl Future<Output = RekeyJobSnapshot> + Send + 'static) {
+        let job = Arc::new(RekeyJob::new(&store, buckets, id));
+        *ACTIVE_JOB.lock().expect("rekey job slot lock") = Some(job.clone());
+        info!(
+            component = LOG_COMPONENT,
+            subsystem = LOG_SUBSYSTEM,
+            event = "kms_rekey_started",
+            job_id = %job.id,
+            buckets = job.buckets.len(),
+            "KMS rekey sweep started"
+        );
+        (job.snapshot(), run_sweep(store, job, prefix))
+    }
 }
 
 /// Read progress for this instance, optionally pinned to a specific sweep.
@@ -231,7 +254,7 @@ pub(crate) fn cancel(store: &ECStore, expected_id: Option<&str>) -> Option<Rekey
     slot.as_ref()?.request_cancel(store, expected_id)
 }
 
-async fn run_sweep(store: Arc<ECStore>, job: Arc<RekeyJob>, prefix: String) {
+async fn run_sweep(store: Arc<ECStore>, job: Arc<RekeyJob>, prefix: String) -> RekeyJobSnapshot {
     for bucket in job.buckets.clone() {
         if job.cancel.is_cancelled() {
             break;
@@ -255,6 +278,7 @@ async fn run_sweep(store: Arc<ECStore>, job: Arc<RekeyJob>, prefix: String) {
         failed = snapshot.failed,
         "KMS rekey sweep finished"
     );
+    snapshot
 }
 
 async fn sweep_bucket(store: &Arc<ECStore>, job: &Arc<RekeyJob>, bucket: &str, prefix: &str) {
@@ -392,12 +416,34 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn managed_rekey_and_legacy_start_share_the_same_generation_slot() {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let id = uuid::Uuid::new_v4();
+        let admitter = admit().await.expect("idle");
+        let (accepted, run) = admitter.launch(store.clone(), id, Vec::new(), String::new());
+        assert_eq!(accepted.job_id, id.to_string());
+        let busy = start(store.clone(), Some(vec!["next".into()]), String::new()).await;
+        assert!(matches!(busy,Err(RekeyStartError::AlreadyRunning(other)) if other==id.to_string()));
+        assert!(cancel(&store, Some(&uuid::Uuid::new_v4().to_string())).is_none());
+        assert_eq!(cancel(&store, None).expect("legacy cancel").job_id, id.to_string());
+        assert_eq!(run.await.state, RekeyJobState::Cancelled);
+        let (next, run) =
+            admit()
+                .await
+                .expect("slot returned")
+                .launch(store.clone(), uuid::Uuid::new_v4(), Vec::new(), String::new());
+        assert_ne!(next.job_id, accepted.job_id);
+        assert!(cancel(&store, Some(&accepted.job_id)).is_none());
+        assert_eq!(run.await.state, RekeyJobState::Completed);
+    }
+
+    #[tokio::test]
     async fn rekey_cancel_checks_the_store_and_the_run() {
         let (dirs, store) = isolated_store_over_temp_disks().await;
         let reopened = open_store_over_temp_disks(&dirs).await;
-        let finished = RekeyJob::new(&store, Vec::new());
+        let finished = RekeyJob::new(&store, Vec::new(), uuid::Uuid::new_v4());
         finished.finish();
-        let current = RekeyJob::new(&store, Vec::new());
+        let current = RekeyJob::new(&store, Vec::new(), uuid::Uuid::new_v4());
 
         assert!(current.request_cancel(&store, Some(&finished.id)).is_none());
         assert!(current.request_cancel(&reopened, Some(&current.id)).is_none());

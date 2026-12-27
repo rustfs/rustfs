@@ -75,7 +75,7 @@ use super::{
     kms_v5::{
         CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler, GetKmsStatusV5Handler,
         GetKmsV5Handler, KeyLifecycleV5Handler, KmsMetadataV5Handler, KmsServiceV5Handler, ListKmsKeysV5Handler,
-        OneShotKmsV5Handler, RotateKmsKeyV5Handler, UpdateKmsConfigV5Handler,
+        OneShotKmsV5Handler, RekeyKmsV5Handler, RotateKmsKeyV5Handler, UpdateKmsConfigV5Handler,
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -1175,6 +1175,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/kms/rekeyStatus",
         AdminOperation(&GetKmsRekeyStatusV5Handler),
     )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/kms:rekey", AdminOperation(&RekeyKmsV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/storage", AdminOperation(&GetStorageV5Handler))?;
     router.insert(
         Method::GET,
@@ -1907,6 +1908,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetGatewayKeyInventory",
         "GetTlsCertificate",
         "GetKmsRekeyStatus",
+        "RekeyKms",
         "GetStorage",
         "GetClusterSnapshot",
         "GetDataUsage",
@@ -2076,7 +2078,14 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ResumeBucketProvisioning"
                     | "RotateKmsKey"
                     | "ReloadKms"
+                    | "RekeyKms"
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
+        })
+        .filter(|name| {
+            *name != "RekeyKms"
+                || !disabled
+                    .iter()
+                    .any(|method| matches!(method.as_str(), "CancelOperation" | "GetKmsRekeyStatus"))
         })
         .filter(|name| !matches!(*name, "StopKms" | "ReloadKms") || !disabled.iter().any(|method| method == "GetKms"))
         .filter(|name| {
@@ -2334,6 +2343,9 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
             methods.retain(|method| *method != "RotateKmsKey");
         }
         super::kms_v5::retain_one_shot_methods(req, &mut methods);
+        if !super::kms_v5::rekey_available(req) {
+            methods.retain(|method| *method != "RekeyKms");
+        }
         if !super::groups_v5::can_delete_group(store) {
             methods.retain(|method| *method != "DeleteGroup");
         }
@@ -2352,6 +2364,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "ScheduleKmsKeyDeletion"
                         | "CancelKmsKeyDeletion"
                         | "RotateKmsKey"
+                        | "RekeyKms"
                         | "DestroyKmsKey"
                         | "GenerateDataKey"
                         | "StartKms"
@@ -2609,6 +2622,16 @@ mod tests {
             assert_eq!(local_methods(&["GetOperation".into()]).contains(&method), method != "ReloadKms");
             assert!(local_methods(&["GetKmsConfig".into()]).contains(&method));
         }
+    }
+
+    #[test]
+    fn rekey_requires_status_and_generation_bound_operation_controls() {
+        assert!(local_methods(&[]).contains(&"RekeyKms"));
+        for disabled in ["GetKmsRekeyStatus", "GetOperation", "CancelOperation", "RekeyKms"] {
+            assert!(!local_methods(&[disabled.into()]).contains(&"RekeyKms"));
+        }
+        assert!(local_methods(&["GetKmsKey".into()]).contains(&"RekeyKms"));
+        assert!(!cluster_methods(&[]).contains(&"RekeyKms"));
     }
 
     #[test]

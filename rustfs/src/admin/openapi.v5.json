@@ -6106,6 +6106,24 @@
           }
         }
       },
+      "/kms:rekey": {
+        "post": {
+          "operationId": "RekeyKms",
+          "description": "Start a single-node envelope rewrap with kms:Rekey on a running provider supporting rewrap. GetKmsRekeyStatus, GetOperation and CancelOperation must be enabled. Name one or more buckets, or pass buckets: [] with allBuckets: true. A supplied requestId binds the caller and scope to the original operation. No task is automatically restarted. After a restart, use GetOperation for the persisted result or UNKNOWN if completion was not confirmed.",
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB. Prefix is limited to 1024 UTF-8 bytes.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RekeyKmsRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "The named sweep. The successful or partial result is a RekeyStatus without bucket names, prefixes or key material.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/kms/rekeyStatus": {
         "get": {
           "operationId": "GetKmsRekeyStatus",
@@ -15775,6 +15793,21 @@
             "rewrap": {"type": "boolean"},
             "productionSupported": {"type": "boolean"}
           }
+        },
+        "RekeyKmsRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["buckets"],
+          "properties": {
+            "buckets": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 3, "maxLength": 63}},
+            "prefix": {"type": "string", "maxLength": 1024},
+            "allBuckets": {"type": "boolean", "default": false},
+            "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          },
+          "oneOf": [
+            {"properties": {"buckets": {"minItems": 1}, "allBuckets": {"const": false}}},
+            {"required": ["allBuckets"], "properties": {"buckets": {"maxItems": 0}, "allBuckets": {"const": true}}}
+          ]
         },
         "RekeyStatus": {
           "type": "object",

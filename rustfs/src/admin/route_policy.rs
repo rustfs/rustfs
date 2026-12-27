@@ -672,6 +672,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms/rekeyStatus", KMS_REKEY, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:rekey", KMS_REKEY, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/storage", STORAGE_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/healthReport", HEALTH_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/backgroundHeal", HEAL, RouteRiskLevel::Sensitive),
@@ -3955,6 +3956,8 @@ mod tests {
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:scheduleDeletion", KMS_DELETE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:cancelDeletion", KMS_DELETE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:rotate", KMS_ROTATE_KEY);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kms:rekey", KMS_REKEY);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kms:rekey", KMS_ROTATE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:destroy", KMS_DELETE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:generateDataKey", KMS_GENERATE_DATA_KEY);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:destroy", KMS_GENERATE_DATA_KEY);
