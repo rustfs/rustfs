@@ -94,8 +94,8 @@ pub(super) fn parse(data: &[u8]) -> S3Result<Vec<Change>> {
     let mut members = BTreeMap::new();
     for index in 0..zip.len() {
         let member = zip.by_index(index).map_err(|_| invalid())?;
-        let file = member
-            .name()
+        let name = member.name().map_err(|_| invalid())?;
+        let file = name
             .strip_prefix(IAM_ASSETS_DIR)
             .and_then(|p| p.strip_prefix('/'))
             .ok_or_else(invalid)?;
