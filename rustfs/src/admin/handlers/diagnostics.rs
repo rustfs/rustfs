@@ -24,6 +24,7 @@
 //! speedtest harness).
 
 pub(super) mod locks_v5;
+pub(super) mod speed_v5;
 
 use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};

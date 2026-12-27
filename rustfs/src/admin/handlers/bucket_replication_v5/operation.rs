@@ -18,6 +18,7 @@ use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_
 use crate::admin::handlers::{
     artifact_v5::diagnostic_report_v5 as diagnostics,
     bucket_meta_v5 as imports,
+    diagnostics::speed_v5 as speeds,
     ilm_transition::reconcile_v5 as transitions,
     object_data_cache::flush_v5 as flushes,
     object_deletion_v5 as deletions, object_transfer_v5 as transfers, on_demand_migration as migrations,
@@ -88,6 +89,7 @@ enum Family {
     Rotation,
     Replication,
     ScannerReset,
+    SpeedTest,
     Backfill,
     Network,
     Tier,
@@ -98,6 +100,7 @@ impl Family {
         match self {
             Self::Import => Some("bucketMetadataImports"),
             Self::CacheFlush => Some("objectDataCache"),
+            Self::SpeedTest => Some("speedTests"),
             Self::Quota => Some("buckets"),
             Self::LegacyRepair => Some("legacyReplicaMetadata"),
             Self::Network | Self::Rotation | Self::SiteAdd | Self::SiteRemove | Self::SiteRepair => Some("siteReplication"),
@@ -372,6 +375,9 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = flushes::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
+        if let Some(operation) = speeds::get(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = quotas::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
@@ -505,6 +511,7 @@ impl Operation for ListOperationsV5Handler {
                     | "scanner"
                     | "diagnosticReports"
                     | "objectDataCache"
+                    | "speedTests"
                     | "rebalance"
                     | "tiers"
                     | "transitionState"
@@ -573,6 +580,7 @@ impl Operation for ListOperationsV5Handler {
             Family::Rotation,
             Family::Replication,
             Family::ScannerReset,
+            Family::SpeedTest,
             Family::Backfill,
             Family::Network,
             Family::Tier,
@@ -611,6 +619,7 @@ impl Operation for ListOperationsV5Handler {
                     Family::Diagnostic => diagnostics::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Rebalance => rebalances::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::CacheFlush => flushes::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::SpeedTest => speeds::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Quota => quotas::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Network => networks::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Transfer => transfers::list_ids(store.clone(), &owner, start, continuation).await,
@@ -644,6 +653,7 @@ impl Operation for ListOperationsV5Handler {
                         Family::Diagnostic => diagnostics::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Rebalance => rebalances::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::CacheFlush => flushes::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::SpeedTest => speeds::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Quota => quotas::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Network => networks::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Transfer => transfers::visible(&req, &store, id, Some(admitted_by)).await,
@@ -723,6 +733,7 @@ mod tests {
         for (family, resource, filter) in [
             (Family::Retry, "recoveryRecords/record", "recoveryRecords"),
             (Family::CacheFlush, "objectDataCache", "objectDataCache"),
+            (Family::SpeedTest, "speedTests/one", "speedTests"),
             (Family::Transaction, "transitionTransactions/transaction", "transitionTransactions"),
             (Family::SiteRepair, "siteReplication/repairStatus", "siteReplication"),
             (Family::Replication, "buckets/source/replication", "buckets/source/replication"),
