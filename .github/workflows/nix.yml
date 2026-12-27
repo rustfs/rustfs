@@ -115,10 +115,15 @@ jobs:
 
       - name: Verify development shell
         run: |
-          nix develop --no-update-lock-file --command rustc -Vv
-          export CARGO_TARGET_DIR
-          CARGO_TARGET_DIR="$(mktemp -d)"
-          trap 'rm -rf -- "$CARGO_TARGET_DIR"' EXIT
+          nix develop --no-update-lock-file --command bash -eu -c '
+            test "$AWS_LC_SYS_USE_SYSTEM" = 1
+            test "$ZSTD_SYS_USE_PKG_CONFIG" = 1
+            rustc -Vv
+          '
+          cargo_tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$cargo_tmp"' EXIT
+          export CARGO_HOME="$cargo_tmp/home" CARGO_TARGET_DIR="$cargo_tmp/target"
+          export CARGO_NET_RETRY=5
           nix develop --no-update-lock-file --command cargo check --locked -p rustfs
 
       - name: Build RustFS

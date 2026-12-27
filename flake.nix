@@ -56,7 +56,6 @@
 
           buildInputs = with pkgs; [
             aws-lc
-            openssl
             zstd
           ];
         }
@@ -182,6 +181,10 @@
           default = pkgs.mkShell {
             inherit nativeBuildInputs buildInputs;
             packages = [ rustToolchain ];
+
+            # Match the system library policy of cargoSetupHook in buildRustPackage.
+            AWS_LC_SYS_USE_SYSTEM = "1";
+            ZSTD_SYS_USE_PKG_CONFIG = "1";
 
             PROTOC = "${pkgs.protobuf}/bin/protoc";
           };
