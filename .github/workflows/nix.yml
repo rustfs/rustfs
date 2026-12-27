@@ -63,8 +63,12 @@ jobs:
   nix-validation:
     name: Nix Build & Check
     if: github.event_name != 'pull_request' || github.event.action != 'closed'
-    runs-on: sm-standard-2
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     permissions:
       contents: read
       id-token: write
@@ -97,9 +101,9 @@ jobs:
       - name: Verify Flake
         run: |
           echo "Checking flake structure and evaluation..."
-          nix flake show
+          nix flake show --no-update-lock-file
           for attempt in 1 2 3; do
-            if nix flake check --print-build-logs --fallback --option fallback true; then
+            if nix flake check --no-update-lock-file --print-build-logs --fallback --option fallback true; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -109,11 +113,19 @@ jobs:
             sleep $((attempt * 15))
           done
 
+      - name: Verify development shell
+        run: |
+          nix develop --no-update-lock-file --command rustc -Vv
+          export CARGO_TARGET_DIR
+          CARGO_TARGET_DIR="$(mktemp -d)"
+          trap 'rm -rf -- "$CARGO_TARGET_DIR"' EXIT
+          nix develop --no-update-lock-file --command cargo check --locked -p rustfs
+
       - name: Build RustFS
         run: |
           echo "Building the default package..."
           for attempt in 1 2 3; do
-            if nix build .#default --print-build-logs --fallback --option fallback true; then
+            if nix build .#default --no-update-lock-file --print-build-logs --fallback --option fallback true; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
