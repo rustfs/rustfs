@@ -31332,6 +31332,17 @@ async fn suspended_frames_drop_prefetched_child_metadata() {
 #[cfg(not(windows))]
 #[tokio::test]
 async fn walk_dir_reported_directory_progress_with_local_watch_flushes_before_child_read() {
+    assert_reported_directory_progress_flushes_before_child_read(Some(5000)).await;
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn walk_dir_reported_directory_progress_with_zero_stall_flushes_before_child_read() {
+    assert_reported_directory_progress_flushes_before_child_read(Some(0)).await;
+}
+
+#[cfg(not(windows))]
+async fn assert_reported_directory_progress_flushes_before_child_read(stall_timeout_ms: Option<u64>) {
     use rustfs_filemeta::MetacacheReader;
 
     let root = tempfile::tempdir().expect("temporary disk");
@@ -31349,7 +31360,7 @@ async fn walk_dir_reported_directory_progress_with_local_watch_flushes_before_ch
     let opts = WalkDirOptions {
         bucket: bucket.to_owned(),
         recursive: true,
-        stall_timeout_ms: Some(5000),
+        stall_timeout_ms,
         report_directory_progress: true,
         local_walk_progress: Some(progress_tx),
         ..Default::default()

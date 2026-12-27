@@ -16776,9 +16776,7 @@ impl LocalDisk {
             // A timed RPC reader and a report_directory_progress consumer only observe
             // stream records. Establish non-emptiness before emitting the prefix, then
             // enumerate its children on descent.
-            if stall.is_some_and(|timeout| !timeout.is_zero())
-                && (opts.local_walk_progress.is_none() || opts.report_directory_progress)
-            {
+            if opts.report_directory_progress || (stall.is_some() && opts.local_walk_progress.is_none()) {
                 prefetch.max_entries = 1;
                 prefetch.max_children = 0;
             }
