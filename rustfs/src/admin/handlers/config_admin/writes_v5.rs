@@ -86,7 +86,7 @@ impl Outcome {
         }
         let (status, mut headers, body) = response.into_parts();
         headers.insert(CONFIG_APPLIED_HEADER, HeaderValue::from_static(CONFIG_APPLIED_TRUE));
-        Ok(AdminResponse::with_headers(status, headers, body))
+        Ok(AdminResponse::with_headers(status, body, headers))
     }
 }
 
