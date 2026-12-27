@@ -712,6 +712,50 @@
         }
       }
     },
+    "/users/{user}:setAccess": {
+      "post": {
+        "operationId": "SetUserAccess",
+        "description": "Conditionally replace one local user’s direct policies and edit memberships in one transaction. Requires a standalone deployment with namespace locks and inactive site replication. Supplying policies requires admin:AttachUserOrGroupPolicy. Group additions and removals require admin:AddUserToGroup and admin:RemoveUserFromGroup respectively. Credentials, status and inherited policy bindings are unchanged.",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "description": "Local user ID of at most 250 UTF-8 bytes.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "A signed JSON object no larger than 64 KiB. At most 100 distinct groups in both lists combined, without overlap.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetUserAccessRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The user and the resulting accessEtag, without policy or group inventories.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/users/{user}:resetSecret": {
       "post": {
         "operationId": "ResetUserSecret",
@@ -11289,6 +11333,7 @@
         "description": "The optional etag identifies the local identity generation independently of related policy and group assignments. It is omitted when this generation cannot be confirmed.",
         "required": ["name", "accessKey", "status"],
         "properties": {
+            "accessEtag": {"$ref": "#/components/schemas/Etag", "description": "Conditional direct access version. GetUser DETAIL supplies this only when both direct policies and group memberships are readable and match the current local user."},
           "name": {"type": "string", "pattern": "^users/.+$"},
           "accessKey": {"type": "string", "minLength": 1},
           "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"},
@@ -11456,6 +11501,53 @@
             "items": {
               "$ref": "#/components/schemas/DeletePrincipal"
             }
+          }
+        }
+      },
+      "SetUserAccessRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag"
+        ],
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "The accessEtag from GetUser with view DETAIL."
+          },
+          "policies": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^policies/[^/,]+$"
+            },
+            "description": "Omit to leave direct assignments unchanged. An explicit empty array clears them."
+          },
+          "addGroups": {
+            "type": "array",
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^groups/[^/]+$"
+            }
+          },
+          "removeGroups": {
+            "type": "array",
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^groups/[^/]+$"
+            }
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Canonical UUIDv4 identifying this logical change."
           }
         }
       },

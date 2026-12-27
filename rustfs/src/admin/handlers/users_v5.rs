@@ -4,10 +4,12 @@
 //! User state is versioned by the identity object, independently of direct
 //! or inherited policy changes and the legacy UserInfo timestamp.
 
+mod access;
 mod credentials;
 mod mutations;
 mod reset_mfa;
 use super::admin_v5::can_write_local_settings;
+pub(super) use access::SetUserAccessV5Handler;
 pub(super) use credentials::UserCredentialV5Handler;
 pub(super) use mutations::UserMutationV5Handler;
 pub(super) use reset_mfa::ResetUserMfaV5Handler;
@@ -44,6 +46,8 @@ struct User {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_etag: Option<String>,
 }
 
 pub(super) fn user_etag(deployment: Uuid, id: &str, revision: [u8; 16]) -> String {
@@ -61,6 +65,7 @@ impl User {
             name: iam_directory_v5::name("users", &access_key),
             access_key,
             etag: None,
+            access_etag: None,
             status: match status {
                 AccountStatus::Enabled => "ENABLED",
                 AccountStatus::Disabled => "DISABLED",
@@ -268,7 +273,7 @@ impl Operation for GetUserV5Handler {
             );
         }
         let info = user_info(&directory, &id).await?;
-        let user = User::basic(id.clone(), info.status).with_revision(&iam, deployment).await;
+        let mut user = User::basic(id.clone(), info.status).with_revision(&iam, deployment).await;
         if view == UserView::Basic {
             directory.context()?;
             return owned_json_response(StatusCode::OK, &user);
@@ -315,6 +320,12 @@ impl Operation for GetUserV5Handler {
             )
         })
         .await;
+        if let (Some(deployment), Some(groups), Some(direct)) = (deployment, group_names.as_deref(), policies.as_deref())
+            && !directory.disabled("SetUserAccess")
+            && let Ok(record) = iam.user_access_record(&id).await
+        {
+            user.access_etag = access::matching_revision(deployment, &user, groups, direct, &record);
+        }
         directory.context()?;
         owned_json_response(
             StatusCode::OK,

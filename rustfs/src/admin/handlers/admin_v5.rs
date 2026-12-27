@@ -164,8 +164,8 @@ use super::{
     upload_v5::{CreateUpload, DeleteUpload, GetUpload, WriteUpload},
     usage_v5::GetDataUsageV5Handler,
     users_v5::{
-        GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler, ResetUserMfaV5Handler, UserCredentialV5Handler,
-        UserMutationV5Handler,
+        GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler, ResetUserMfaV5Handler, SetUserAccessV5Handler,
+        UserCredentialV5Handler, UserMutationV5Handler,
     },
     vector_keys_v5::CheckVectorKeysV5Handler,
     vector_query_v5::QueryVectorsByKeyV5Handler,
@@ -641,6 +641,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&CheckAccountPermissionsV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/users", AdminOperation(&ListUsersV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/users/{user}:setAccess",
+        AdminOperation(&SetUserAccessV5Handler),
+    )?;
     router.insert(Method::POST, "/rustfs/admin/v5/users", AdminOperation(&UserCredentialV5Handler::Create))?;
     router.insert(
         Method::POST,
@@ -1857,6 +1862,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListUsers",
         "GetUser",
         "CreateUser",
+        "SetUserAccess",
         "ResetUserSecret",
         "ResetUserMfa",
         "EnableUser",
@@ -2294,6 +2300,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                 .any(|method| matches!(method.as_str(), "SearchPolicyBindings" | "ListOperations")),
             _ => true,
         })
+        .filter(|name| *name != "SetUserAccess" || !disabled.iter().any(|method| method == "GetUser"))
         .filter(|name| *name != "ResetUserMfa" || !disabled.iter().any(|method| method == "GetUserMfa"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
         .filter(|name| {
@@ -2639,6 +2646,7 @@ fn is_local_iam_write(method: &str) -> bool {
     matches!(
         method,
         "CreateUser"
+            | "SetUserAccess"
             | "ResetUserSecret"
             | "ResetUserMfa"
             | "CreateServiceAccount"
@@ -2921,6 +2929,17 @@ mod tests {
         }
         assert!(local_methods(&["GetIdentityProvider".into()]).contains(&"ValidateIdentityProvider"));
         assert!(!requires_inactive_site_replication("ValidateIdentityProvider"));
+    }
+
+    #[test]
+    fn set_user_access_is_local_and_requires_a_user_read() {
+        assert!(local_methods(&[]).contains(&"SetUserAccess"));
+        for method in ["GetUser", "SetUserAccess"] {
+            assert!(!local_methods(&[method.to_string()]).contains(&"SetUserAccess"));
+        }
+        assert!(!cluster_methods(&[]).contains(&"SetUserAccess"));
+        assert!(is_local_iam_write("SetUserAccess"));
+        assert!(requires_inactive_site_replication("SetUserAccess"));
     }
 
     #[test]

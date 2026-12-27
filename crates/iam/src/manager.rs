@@ -2564,6 +2564,10 @@ where
             return Err(Error::InvalidArgument);
         }
 
+        // Like additions and conditional membership changes, serialize a
+        // legacy removal with this user's direct-access transaction. The
+        // deletion path already owns its parent and calls the inner helper.
+        let _parents = self.lock_group_parents(members.iter().cloned().collect()).await;
         let cache = self.cache.snapshot();
         let users_cache = Arc::clone(&cache.users);
         drop(cache);

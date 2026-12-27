@@ -5,6 +5,8 @@
 //! regular identity. A short-lived intent records how to undo just our own
 //! additions if the process exits before that write. It carries no credential.
 
+mod update;
+
 use super::{
     Error, GroupEdit, GroupInfo, GroupWriteMode, HTTPPreconditions, IAM_CONFIG_PREFIX, IamObjectOptions, IamStorageError,
     IamStore, LoadMode, MappedPolicy, NamespaceLocking, ObjectGroupEdit, ObjectStore, Result, UserIdentity, UserType,
@@ -27,6 +29,8 @@ struct Intent {
     generation: [u8; 16],
     groups: Vec<OriginalGroup>,
     policies: Option<MappedPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<update::Replacement>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,6 +156,7 @@ impl ObjectStore {
             user: user.to_owned(),
             generation,
             groups: originals,
+            replacement: None,
             policies: (!policies.is_empty()).then(|| MappedPolicy::new(&policies.join(","))),
         };
         Ok(Activation {
@@ -221,13 +226,18 @@ impl Activation {
         Ok(())
     }
 
-    pub(crate) async fn write(&self, identity: &UserIdentity) -> Result<()> {
+    async fn write_assignments(&self) -> Result<()> {
         for item in &self.groups {
             item.edit.save(&item.group).await?;
         }
         if let (Some(mapping), Some(policies)) = (&self.mapping, &self.intent.policies) {
             mapping.save(self.api.clone(), policies).await?;
         }
+        Ok(())
+    }
+
+    pub(crate) async fn write(&self, identity: &UserIdentity) -> Result<()> {
+        self.write_assignments().await?;
         self.user
             .save_with_assignments(identity, true, &self.assignment_locks()?)
             .await
@@ -254,6 +264,9 @@ impl Activation {
     /// this is our commit, including when the final write response was lost.
     pub(crate) async fn resolve(&self) -> Result<Option<[u8; 16]>> {
         self.assignment_locks()?;
+        if let Some(replacement) = &self.intent.replacement {
+            return self.resolve_update(replacement).await;
+        }
         let revision = match self.user.current(&self.intent.user).await {
             Ok((user, revision)) if user.sts_generation == Some(self.intent.generation) => Some(revision),
             Ok(_) => return Err(Error::other("unexpected initial access owner")),
@@ -314,6 +327,7 @@ impl Activation {
 
 #[cfg(test)]
 mod tests {
+    mod update;
     use super::super::tests::plugin_delegation_store;
     use super::*;
     use crate::{

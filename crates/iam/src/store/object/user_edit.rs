@@ -16,7 +16,7 @@ use std::sync::Arc;
 pub(crate) struct UserEdit {
     api: Arc<IamStore>,
     path: String,
-    guard: WriteCommitGuard,
+    pub(super) guard: WriteCommitGuard,
 }
 
 impl ObjectStore {

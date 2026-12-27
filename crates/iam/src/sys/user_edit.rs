@@ -4,6 +4,9 @@
 //! Conditional mutations of local IAM users only. No endpoint may
 //! turn a stale edit into an upsert or a best-effort cascade.
 
+mod access;
+pub use access::{PreparedUserAccess, UserAccessRecord};
+
 use super::{Credentials, Error, IamSys, OffsetDateTime, Result, SITE_REPLICATOR_SERVICE_ACCOUNT, UserIdentity};
 use crate::cache::MutationLockState;
 use crate::store::object::{ObjectStore, initial_access::Activation, user_edit::UserEdit, validate_iam_record_name};
