@@ -22,7 +22,7 @@ fn node_freeze_preserves_admitted_requests_reads_and_the_management_recovery_pat
         assert!(peer.install(Arc::new(AppContext::new(store.clone(), app.iam(), app.kms()))));
         let inner =
             tower::service_fn(|_: HttpRequest<Empty<Bytes>>| async { Ok::<_, EdgeError>(Response::new(EdgeBody::default())) });
-        let mut service = TopologyCutoverWriteFenceService::new(inner.clone(), slot.clone());
+        let mut service = TopologyCutoverWriteFenceService::new(inner, slot.clone());
         let independent = TopologyCutoverWriteFenceService::new(inner, peer);
         let pending = service.call(request(Method::PUT, "/bucket/key"));
         assert!(!app.s3_writes_frozen());
