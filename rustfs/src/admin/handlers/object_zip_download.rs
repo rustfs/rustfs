@@ -155,6 +155,7 @@ impl CreateObjectZipDownloadRequest {
 struct ObjectZipDownloadToken {
     id: String,
     principal: String,
+    identity_generation: Option<[u8; 16]>,
     req_info: ReqInfo,
     auth_context: ObjectZipDownloadAuthContext,
     bucket_incarnation: Uuid,
@@ -180,11 +181,16 @@ struct ObjectZipDownloadTokenPayload {
     expires_at_unix: i64,
 }
 
-// Keep existing v3 tickets readable. Their strict request schema also makes
-// earlier readers reject an unfamiliar bound selection instead of dropping it.
+// The distinct download field makes earlier readers reject an identity-bound
+// ticket instead of silently discarding its generation on a mixed cluster.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum TicketRequest {
+    IdentityBound {
+        generation: [u8; 16],
+        download: CreateObjectZipDownloadRequest,
+        selection: Option<v5::Selection>,
+    },
     Legacy(CreateObjectZipDownloadRequest),
     Bound {
         request: CreateObjectZipDownloadRequest,
@@ -647,12 +653,17 @@ fn create_download_token(
         req_info: ObjectZipDownloadReqInfoSnapshot::from(&record.req_info),
         auth_context: ObjectZipDownloadAuthContextSnapshot::from(&record.auth_context),
         bucket_incarnation: record.bucket_incarnation,
-        request: match record.selection {
-            Some(selection) => TicketRequest::Bound {
+        request: match (record.identity_generation, record.selection) {
+            (Some(generation), selection) => TicketRequest::IdentityBound {
+                generation,
+                download: record.request,
+                selection,
+            },
+            (None, Some(selection)) => TicketRequest::Bound {
                 request: record.request,
                 selection,
             },
-            None => TicketRequest::Legacy(record.request),
+            (None, None) => TicketRequest::Legacy(record.request),
         },
         expires_at_unix: expires_at.unix_timestamp(),
     };
@@ -684,13 +695,19 @@ fn validate_download_token(
         return Err(s3_error!(AccessDenied, "invalid or expired download token"));
     }
 
-    let (request, selection) = match payload.request {
-        TicketRequest::Legacy(request) => (request, None),
-        TicketRequest::Bound { request, selection } => (request, Some(selection)),
+    let (request, selection, identity_generation) = match payload.request {
+        TicketRequest::IdentityBound {
+            generation,
+            download,
+            selection,
+        } => (download, selection, Some(generation)),
+        TicketRequest::Legacy(request) => (request, None, None),
+        TicketRequest::Bound { request, selection } => (request, Some(selection), None),
     };
     Ok(ObjectZipDownloadToken {
         id: payload.id,
         principal: payload.principal,
+        identity_generation,
         req_info: payload.req_info.into(),
         auth_context: payload.auth_context.try_into()?,
         bucket_incarnation: payload.bucket_incarnation,
@@ -761,6 +778,53 @@ fn authenticated_zip_download_req_info(req: &AdminRequest) -> S3Result<ReqInfo> 
     req.req_info()
         .cloned()
         .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))
+}
+
+// The browser presents a ticket without a new signature. Recheck the identity
+// separately from current object permissions, even when the name is unchanged.
+async fn download_identity_generation(req: &AdminRequest, info: &ReqInfo) -> S3Result<Option<[u8; 16]>> {
+    let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
+    if info.is_owner || cred.access_key.starts_with("keystone:") {
+        return Ok(None);
+    }
+    let app =
+        crate::admin::runtime_sources::app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let iam = app.iam().handle();
+    let generation = if cred.is_service_account() {
+        let root =
+            crate::admin::auth::action_credentials_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        iam.service_account_version(&cred.access_key, &root)
+            .await
+            .map_err(|_| s3_error!(AccessDenied))?
+            .filter(|v| v.summary.enabled && v.summary.parent_user == cred.parent_user)
+            .and_then(|v| v.generation)
+    } else if info
+        .keystone_session_present
+        .unwrap_or_else(|| !cred.session_token.is_empty())
+    {
+        // Session tokens are deliberately absent from the encrypted snapshot.
+        // check_key also validates the issuing parent's current STS generation.
+        let (user, valid) = iam.check_key(&cred.access_key).await.map_err(|_| s3_error!(AccessDenied))?;
+        let current = user.filter(|_| valid).ok_or_else(|| s3_error!(AccessDenied))?.credentials;
+        if !current.is_temp()
+            || current.is_service_account()
+            || current.parent_user != cred.parent_user
+            || current.expiration != cred.expiration
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        return Ok(None);
+    } else {
+        let (status, generation) = iam
+            .user_status_with_revision(&cred.access_key)
+            .await
+            .map_err(|_| s3_error!(AccessDenied))?;
+        if status != rustfs_madmin::AccountStatus::Enabled {
+            return Err(s3_error!(AccessDenied));
+        }
+        generation
+    };
+    generation.map(Some).ok_or_else(|| s3_error!(AccessDenied))
 }
 
 fn authenticated_zip_download_auth_context(req: &AdminRequest) -> ObjectZipDownloadAuthContext {
@@ -922,6 +986,8 @@ pub struct CreateObjectZipDownloadHandler {}
 impl Operation for CreateObjectZipDownloadHandler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authenticate_object_zip_download_request(&mut req).await?;
+        let identity_generation =
+            download_identity_generation(&req, req.req_info().ok_or_else(|| s3_error!(AccessDenied))?).await?;
 
         let body = req
             .take_body()
@@ -940,6 +1006,7 @@ impl Operation for CreateObjectZipDownloadHandler {
         let record = ObjectZipDownloadToken {
             id: Uuid::new_v4().to_string(),
             principal: authenticated_zip_download_principal(&req)?,
+            identity_generation,
             req_info: authenticated_zip_download_req_info(&req)?,
             auth_context: authenticated_zip_download_auth_context(&req),
             bucket_incarnation,
@@ -972,6 +1039,9 @@ impl Operation for DownloadObjectZipHandler {
 
         let credentials = current_download_token_credentials()?;
         let record = validate_download_token(id, &token, OffsetDateTime::now_utc(), &credentials)?;
+        if download_identity_generation(&req, &record.req_info).await? != record.identity_generation {
+            return Err(s3_error!(AccessDenied));
+        }
         let _token_id = &record.id;
         let prepared = prepare_zip_download_archive(&record).await?;
         let body = build_zip_stream_body(prepared);
@@ -1684,6 +1754,7 @@ mod tests {
         ObjectZipDownloadToken {
             id: "zip-redeem-token".to_owned(),
             principal: access_key.to_owned(),
+            identity_generation: None,
             req_info: ReqInfo {
                 cred: Some(credentials),
                 ..Default::default()
@@ -2591,6 +2662,7 @@ mod tests {
             ObjectZipDownloadToken {
                 id: Uuid::new_v4().to_string(),
                 principal: "alice".to_string(),
+                identity_generation: None,
                 req_info: test_req_info(),
                 auth_context: test_auth_context(),
                 bucket_incarnation: Uuid::from_u128(1),

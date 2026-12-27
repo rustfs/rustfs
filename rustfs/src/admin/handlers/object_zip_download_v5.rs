@@ -408,8 +408,12 @@ async fn admit(
     // Persist only the immutable binding and original expiry. The token and
     // the caller's credentials are never saved or returned from a receipt.
     let path = format!("admin-v5/media/object-zip/{}/{}.json", faster_hex::hex_string(&owner), record.id);
-    let bytes = serde_json::to_vec(&(record.bucket_incarnation, &record.request, &record.selection))
-        .map_err(|_| s3_error!(InternalError))?;
+    let scope = (record.bucket_incarnation, &record.request, &record.selection);
+    let bytes = match record.identity_generation {
+        Some(generation) => serde_json::to_vec(&(generation, scope)),
+        None => serde_json::to_vec(&scope),
+    }
+    .map_err(|_| s3_error!(InternalError))?;
     let expected = Receipt {
         binding: Sha256::digest(bytes).into(),
         admitted_at: now.unix_timestamp(),
@@ -440,6 +444,8 @@ async fn admit(
 impl Operation for CreateObjectZipDownloadV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let store = authenticate_settings_request(&mut req).await?;
+        let identity_generation =
+            download_identity_generation(&req, req.req_info().ok_or_else(|| s3_error!(AccessDenied))?).await?;
         license_check().map_err(|e| {
             if e.kind() == io::ErrorKind::PermissionDenied {
                 s3_error!(AccessDenied)
@@ -463,6 +469,7 @@ impl Operation for CreateObjectZipDownloadV5Handler {
         let mut record = ObjectZipDownloadToken {
             id: supplied.unwrap_or_else(Uuid::new_v4).to_string(),
             principal: authenticated_zip_download_principal(&req)?,
+            identity_generation,
             req_info: authenticated_zip_download_req_info(&req)?,
             auth_context: authenticated_zip_download_auth_context(&req),
             bucket_incarnation,
@@ -594,6 +601,7 @@ mod tests {
         let record = ObjectZipDownloadToken {
             id: Uuid::new_v4().to_string(),
             principal: "reader".to_owned(),
+            identity_generation: Some([7; 16]),
             req_info: ReqInfo::default(),
             auth_context: ObjectZipDownloadAuthContext::default(),
             bucket_incarnation: Uuid::new_v4(),
@@ -605,6 +613,7 @@ mod tests {
         };
         let ticket = create_download_token(record, now, &credentials).unwrap();
         let saved = validate_download_token(&ticket.id, &ticket.token, now, &credentials).unwrap();
+        assert_eq!(saved.identity_generation, Some([7; 16]));
         let selection = saved.selection.unwrap();
         assert_eq!(selection.versions["raw + %"], VERSION);
         assert_eq!(selection.digest, [5; 32]);

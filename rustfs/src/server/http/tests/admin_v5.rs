@@ -857,6 +857,79 @@ fn admin_v5_deletion_receipt_is_private_paged_and_never_replays_against_a_replac
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_zip_grants_do_not_follow_an_identically_recreated_user() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-zip-owner", || async {
+        const USER: &str = "info-no-policy";
+        const ZIP: &str = "/rustfs/admin/v5/objectZipDownloads";
+        const LEGACY: &str = "/rustfs/admin/v3/object-zip-downloads";
+        let (env, slot, _legacy) = admin_fixture().await;
+        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
+            .await
+            .unwrap();
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket("zip-owner", false).await;
+        env.put_object_bytes("zip-owner", "photo.txt", b"photo".to_vec()).await;
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let policy = json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::zip-owner/*"}
+        ]});
+        iam.set_policy(USER, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.policy_db_set(USER, UserType::Reg, false, USER).await.unwrap();
+        let config = config::Config::new("127.0.0.1:9001", Vec::new());
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let issue = |legacy| {
+            let (path, selection) = if legacy {
+                (LEGACY, json!({"bucket":"zip-owner","objects":["photo.txt"]}))
+            } else {
+                (ZIP, json!({"bucket":"zip-owner","objects":[{"object":"photo.txt"}]}))
+            };
+            answer(edge.clone(), signed_json(path, USER, &serde_json::to_vec(&selection).unwrap()))
+        };
+        let download = |ticket: &Value| {
+            let url = ticket["artifact"]
+                .as_str()
+                .or_else(|| ticket["download_url"].as_str())
+                .unwrap();
+            let request = HttpRequest::get(url)
+                .header(HOST, AUTHORITY)
+                .body(http_body_util::Full::new(Bytes::new()))
+                .unwrap();
+            answer(edge.clone(), request)
+        };
+        let mut pending = Vec::new();
+        for legacy in [false, true] {
+            let (status, _, bytes) = issue(legacy).await;
+            assert_eq!(status, StatusCode::OK);
+            let ticket: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(download(&ticket).await.0, StatusCode::OK);
+            pending.push(ticket);
+        }
+        iam.delete_user(USER, false).await.unwrap();
+        iam.create_user(
+            USER,
+            &AddOrUpdateUserReq {
+                secret_key: USER_SECRET.to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        iam.policy_db_set(USER, UserType::Reg, false, USER).await.unwrap();
+        for ticket in pending {
+            let (status, _, bytes) = download(&ticket).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(!bytes.starts_with(b"PK"));
+        }
+        let fresh = v5_json(issue(false).await, StatusCode::OK);
+        assert_eq!(download(&fresh).await.0, StatusCode::OK);
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_empty_bucket_deletion_and_zip_use_the_listed_resources() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-bucket-actions", || async {
         const LIST: &str = "/rustfs/admin/v5/bucketSummaries";
