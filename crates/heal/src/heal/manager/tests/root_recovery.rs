@@ -3241,3 +3241,55 @@ async fn owned_terminal_gc_waits_for_actual_native_receipt_read() {
             .is_some()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn root_recovery_transient_startup_read_error_retries_and_recovers_without_restart() {
+    let (temp, disk) = recovery_disk().await;
+    let seed = recovery_manager(vec![disk.clone()]);
+    let request = root_request();
+    seed.root_recovery
+        .persist(&request)
+        .await
+        .expect("persist durable root heal before restart");
+    drop(seed);
+
+    // Block metadata directory traversal across HealManager::start() to induce a
+    // transient startup replay_root_heals() error.
+    let meta_dir = temp.path().join(RUSTFS_META_BUCKET);
+    let held_dir = temp.path().join("held-root-recovery-meta");
+    std::fs::rename(&meta_dir, &held_dir).expect("hold metadata directory across startup");
+    std::fs::write(&meta_dir, b"transient startup read error").expect("block metadata directory");
+
+    let manager = recovery_manager(vec![disk.clone()]);
+    manager
+        .start()
+        .await
+        .expect("HealManager starts even when initial root recovery is transiently deferred");
+
+    // Verify background retry worker slot 4 was registered and the task is not yet active/completed.
+    assert!(
+        manager.workers.registration.lock().unwrap().fixed[4].is_some(),
+        "deferred root recovery must register background retry worker in slot 4"
+    );
+
+    // Restore the metadata directory without restarting HealManager.
+    std::fs::remove_file(&meta_dir).expect("remove blocker file");
+    std::fs::rename(&held_dir, &meta_dir).expect("restore metadata directory");
+
+    // Background retry must restore and execute/complete the persisted root heal without restart.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(status) = manager.get_task_status(&request.id).await
+                && matches!(status, HealTaskStatus::Pending | HealTaskStatus::Running | HealTaskStatus::Completed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("deferred root heal must recover via background retry without restarting HealManager");
+
+    manager.stop().await.expect("HealManager stops cleanly after recovery");
+}

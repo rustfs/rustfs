@@ -42,6 +42,8 @@ mod multipool_and_admin_inputs;
 #[cfg(feature = "s3-select")]
 mod s3_select;
 #[cfg(feature = "core")]
+mod startup_latch_recovery;
+#[cfg(feature = "core")]
 mod storage_ranges;
 #[cfg(feature = "core")]
 mod stream_integrity;
@@ -77,6 +79,8 @@ pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
 pub use rustfs_scanner::fuzz_exports::fuzz_usage_cache_pages;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
+#[cfg(feature = "core")]
+pub use startup_latch_recovery::fuzz_startup_latch_recovery;
 #[cfg(feature = "core")]
 pub use storage_ranges::{fuzz_erasure_range_decode, fuzz_multipart_read_ranges};
 #[cfg(feature = "core")]

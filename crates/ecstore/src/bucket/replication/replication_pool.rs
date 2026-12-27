@@ -2258,59 +2258,13 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         Box::pin(async move {
             let storage = self.storage.clone();
             let handle = tokio::spawn(async move {
-                let data =
-                    match ReplicationConfigStore::read(storage.clone(), ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE)
-                        .await
-                    {
-                        Ok(data) => data,
-                        Err(EcstoreError::ConfigNotFound) => return,
-                        Err(error) => {
-                            warn!(
-                                component = LOG_COMPONENT_ECSTORE,
-                                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                                error = %error,
-                                "Failed to load durable force-delete intents"
-                            );
-                            return;
-                        }
-                    };
-
-                let entries = match decode_mrf_file(&data) {
-                    Ok(entries) => entries,
-                    Err(error) => {
-                        warn!(
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_REPLICATION,
-                            error = %error,
-                            "Failed to decode durable force-delete intents"
-                        );
-                        return;
-                    }
-                };
-
-                for entry in entries {
-                    if !should_replay_force_delete_intent(&entry) {
-                        continue;
-                    }
-                    let Some(operation_id) = entry.force_delete_id else {
-                        continue;
-                    };
-                    schedule_replication_delete(DeletedObjectReplicationInfo {
-                        delete_object: ReplicationDeletedObject {
-                            object_name: entry.object,
-                            force_delete: true,
-                            force_delete_id: Some(operation_id),
-                            force_delete_target_arns: entry.target_arns,
-                            force_delete_generation: entry.force_delete_generation,
-                            ..Default::default()
-                        },
-                        bucket: entry.bucket,
-                        op_type: ReplicationType::Heal,
-                        event_type: REPLICATE_HEAL_DELETE.to_string(),
-                        ..Default::default()
+                let _ =
+                    run_force_delete_replay_with_retry(storage, Duration::from_millis(500), Duration::from_secs(30), |info| {
+                        Box::pin(async move {
+                            let _ = schedule_replication_delete(info).await;
+                        })
                     })
                     .await;
-                }
             });
             self.task_handles.lock().await.push(handle);
         })
@@ -2828,6 +2782,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
             let max_sleep = super::replication_timing::resync_poll_max_sleep();
             let max_sleep_ms = u64::try_from(max_sleep.as_millis()).unwrap_or(u64::MAX).max(1);
             let floor_sleep = Duration::from_secs(1).min(max_sleep);
+            let mut pending_buckets = buckets;
             // Run the replication resync in a loop
             loop {
                 let self_clone = self.clone();
@@ -2836,9 +2791,11 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                     _ = cancellation_token.cancelled() => {
                         return;
                     }
-                    result = self_clone.load_resync(&buckets, ctx) => {
-                        if result.is_ok() {
-                            return;
+                    result = self_clone.load_resync_buckets(&pending_buckets, ctx) => {
+                        match result {
+                            Ok(remaining) if remaining.is_empty() => return,
+                            Ok(remaining) => pending_buckets = remaining,
+                            Err(_) => {}
                         }
                     }
                 }
@@ -2853,17 +2810,21 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                     duration = floor_sleep;
                 }
 
-                tokio::time::sleep(duration).await;
+                tokio::select! {
+                    _ = cancellation_token.cancelled() => return,
+                    _ = tokio::time::sleep(duration) => {}
+                }
             }
         })
     }
 
-    /// Load bucket replication resync statuses into memory
-    fn load_resync(
+    /// Load bucket replication resync statuses into memory, returning any buckets
+    /// whose metadata failed transiently so the caller can retry only those buckets.
+    fn load_resync_buckets(
         self: Arc<Self>,
         buckets: &[String],
         _cancellation_token: CancellationToken,
-    ) -> BoxFuture<'_, Result<(), EcstoreError>> {
+    ) -> BoxFuture<'_, Result<Vec<String>, EcstoreError>> {
         let span = tracing::info_span!("load_resync", bucket_count = buckets.len());
         Box::pin(
             async move {
@@ -2880,9 +2841,9 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                             subsystem = LOG_SUBSYSTEM_REPLICATION,
                             error = ?err,
                             reason = "leader_lock_create_failed",
-                            "Skipped replication resync metadata load"
+                            "Replication resync leader lock creation failed; will retry"
                         );
-                        return Ok(());
+                        return Err(err);
                     }
                 };
                 let _load_resync_guard = match load_resync_lock
@@ -2890,7 +2851,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                     .await
                 {
                     Ok(guard) => guard,
-                    Err(_) => {
+                    Err(rustfs_lock::LockError::AlreadyLocked { .. } | rustfs_lock::LockError::Timeout { .. }) => {
                         debug!(
                             event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
                             component = LOG_COMPONENT_ECSTORE,
@@ -2898,30 +2859,44 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                             reason = "leader_lock_held_by_another_node",
                             "Another node is already loading replication resync metadata"
                         );
-                        return Ok(());
+                        return Ok(Vec::new());
+                    }
+                    Err(err) => {
+                        warn!(
+                            event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION,
+                            error = ?err,
+                            reason = "leader_lock_transient_error",
+                            "Replication resync leader lock acquisition failed transiently; will retry"
+                        );
+                        return Err(EcstoreError::other(format!("failed to acquire load_resync leader lock: {err}")));
                     }
                 };
 
                 let mut recovered_statuses = Vec::new();
                 let mut restart_opts = Vec::new();
+                let mut retry_buckets = Vec::new();
                 let mut recovered_bucket_count = 0usize;
                 let mut skipped_failed_target_count = 0usize;
 
                 for bucket in buckets {
                     let meta = match load_bucket_resync_metadata(bucket, self.storage.clone()).await {
                         Ok(meta) => meta,
+                        Err(EcstoreError::VolumeNotFound | EcstoreError::ConfigNotFound | EcstoreError::FileNotFound) => {
+                            continue;
+                        }
                         Err(err) => {
-                            if !matches!(err, EcstoreError::VolumeNotFound) {
-                                debug!(
-                                    event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_REPLICATION,
-                                    bucket,
-                                    error = ?err,
-                                    reason = "metadata_load_failed",
-                                    "Skipped replication resync metadata load"
-                                );
-                            }
+                            warn!(
+                                event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                                bucket,
+                                error = ?err,
+                                reason = "metadata_load_failed",
+                                "Replication resync metadata load failed; scheduling retry"
+                            );
+                            retry_buckets.push(bucket.clone());
                             continue;
                         }
                     };
@@ -2976,10 +2951,30 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                     });
                 }
 
-                Ok(())
+                Ok(retry_buckets)
             }
             .instrument(span),
         )
+    }
+
+    /// Load bucket replication resync statuses into memory
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn load_resync(
+        self: Arc<Self>,
+        buckets: &[String],
+        cancellation_token: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), EcstoreError>> {
+        Box::pin(async move {
+            let remaining = self.load_resync_buckets(buckets, cancellation_token).await?;
+            if !remaining.is_empty() {
+                return Err(EcstoreError::other(format!(
+                    "replication resync metadata load deferred for {} bucket(s): {}",
+                    remaining.len(),
+                    remaining.join(",")
+                )));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -4089,6 +4084,99 @@ fn append_mrf_entries_to_disk<'a, S: ReplicationStorage>(
 
 fn duration_millis_u64(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Replay durable force-delete intents from `config/replication/force-delete.bin`,
+/// retrying with bounded exponential backoff on transient storage read errors so a
+/// startup glitch never silently abandons remote orphan cleanups.
+async fn run_force_delete_replay_with_retry<S, ScheduleFn>(
+    storage: Arc<S>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut schedule: ScheduleFn,
+) -> usize
+where
+    S: ReplicationObjectIO,
+    ScheduleFn: FnMut(DeletedObjectReplicationInfo) -> BoxFuture<'static, ()>,
+{
+    let mut backoff = initial_backoff.max(Duration::from_millis(1));
+    let max_backoff = max_backoff.max(backoff);
+    let mut attempts: u32 = 0;
+    let mut last_error: Option<String> = None;
+
+    let data = loop {
+        match ReplicationConfigStore::read(storage.clone(), ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE).await {
+            Ok(data) => break data,
+            Err(EcstoreError::ConfigNotFound | EcstoreError::FileNotFound | EcstoreError::VolumeNotFound) => return 0,
+            Err(error) => {
+                attempts = attempts.saturating_add(1);
+                let err_text = error.to_string();
+                if last_error.as_deref() != Some(err_text.as_str()) {
+                    warn!(
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        attempts,
+                        error = %error,
+                        "Failed to load durable force-delete intents; retrying with backoff"
+                    );
+                    last_error = Some(err_text);
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+        }
+    };
+
+    let entries = match decode_mrf_file(&data) {
+        Ok(entries) => entries,
+        Err(error) => {
+            warn!(
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                error = %error,
+                "Failed to decode durable force-delete intents"
+            );
+            return 0;
+        }
+    };
+
+    let mut replayed = 0usize;
+    for entry in entries {
+        if !should_replay_force_delete_intent(&entry) {
+            continue;
+        }
+        let Some(operation_id) = entry.force_delete_id else {
+            continue;
+        };
+        schedule(DeletedObjectReplicationInfo {
+            delete_object: ReplicationDeletedObject {
+                object_name: entry.object,
+                force_delete: true,
+                force_delete_id: Some(operation_id),
+                force_delete_target_arns: entry.target_arns,
+                force_delete_generation: entry.force_delete_generation,
+                ..Default::default()
+            },
+            bucket: entry.bucket,
+            op_type: ReplicationType::Heal,
+            event_type: REPLICATE_HEAL_DELETE.to_string(),
+            ..Default::default()
+        })
+        .await;
+        replayed = replayed.saturating_add(1);
+    }
+
+    if attempts > 0 {
+        info!(
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REPLICATION,
+            attempts,
+            replayed,
+            "Durable force-delete intents recovered after startup read retry"
+        );
+    }
+
+    replayed
 }
 
 /// Load bucket resync metadata from disk
@@ -8201,6 +8289,359 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[derive(Debug)]
+    struct TransientFaultReplicationStore {
+        inner: Arc<LoadResyncNodeStore>,
+        remaining_lock_failures: AtomicUsize,
+        remaining_read_failures: StdMutex<HashMap<String, usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectIO for TransientFaultReplicationStore {
+        type Error = EcstoreError;
+        type RangeSpec = HTTPRangeSpec;
+        type HeaderMap = http::HeaderMap;
+        type ObjectOptions = ObjectOptions;
+        type ObjectInfo = ObjectInfo;
+        type GetObjectReader = GetObjectReader;
+        type PutObjectReader = PutObjReader;
+
+        async fn get_object_reader(
+            &self,
+            bucket: &str,
+            object: &str,
+            range: Option<Self::RangeSpec>,
+            h: Self::HeaderMap,
+            opts: &Self::ObjectOptions,
+        ) -> Result<Self::GetObjectReader, Self::Error> {
+            {
+                let mut failures = self
+                    .remaining_read_failures
+                    .lock()
+                    .expect("read failure map lock should not be poisoned");
+                for (needle, remaining) in failures.iter_mut() {
+                    if object.contains(needle.as_str()) && *remaining > 0 {
+                        *remaining -= 1;
+                        return Err(EcstoreError::Timeout);
+                    }
+                }
+            }
+            self.inner.get_object_reader(bucket, object, range, h, opts).await
+        }
+
+        async fn put_object(
+            &self,
+            bucket: &str,
+            object: &str,
+            data: &mut Self::PutObjectReader,
+            opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo, Self::Error> {
+            self.inner.put_object(bucket, object, data, opts).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectOperations for TransientFaultReplicationStore {
+        type Error = EcstoreError;
+        type ObjectInfo = ObjectInfo;
+        type ObjectOptions = ObjectOptions;
+        type FileInfo = FileInfo;
+        type ObjectToDelete = ObjectToDelete;
+        type DeletedObject = DeletedObject;
+
+        async fn get_object_info(
+            &self,
+            bucket: &str,
+            object: &str,
+            opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo, Self::Error> {
+            self.inner.get_object_info(bucket, object, opts).await
+        }
+
+        async fn verify_object_integrity(
+            &self,
+            bucket: &str,
+            object: &str,
+            opts: &Self::ObjectOptions,
+        ) -> Result<(), Self::Error> {
+            self.inner.verify_object_integrity(bucket, object, opts).await
+        }
+
+        async fn copy_object(
+            &self,
+            src_bucket: &str,
+            src_object: &str,
+            dst_bucket: &str,
+            dst_object: &str,
+            src_info: &mut Self::ObjectInfo,
+            src_opts: &Self::ObjectOptions,
+            dst_opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo, Self::Error> {
+            self.inner
+                .copy_object(src_bucket, src_object, dst_bucket, dst_object, src_info, src_opts, dst_opts)
+                .await
+        }
+
+        async fn delete_object_version(
+            &self,
+            bucket: &str,
+            object: &str,
+            fi: &Self::FileInfo,
+            force_del_marker: bool,
+        ) -> Result<(), Self::Error> {
+            self.inner.delete_object_version(bucket, object, fi, force_del_marker).await
+        }
+
+        async fn delete_object(
+            &self,
+            bucket: &str,
+            object: &str,
+            opts: Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo, Self::Error> {
+            self.inner.delete_object(bucket, object, opts).await
+        }
+
+        async fn delete_objects(
+            &self,
+            bucket: &str,
+            objects: Vec<Self::ObjectToDelete>,
+            opts: Self::ObjectOptions,
+        ) -> (Vec<Self::DeletedObject>, Vec<Option<Self::Error>>) {
+            self.inner.delete_objects(bucket, objects, opts).await
+        }
+
+        async fn put_object_metadata(
+            &self,
+            bucket: &str,
+            object: &str,
+            opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo, Self::Error> {
+            self.inner.put_object_metadata(bucket, object, opts).await
+        }
+
+        async fn get_object_tags(&self, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<String, Self::Error> {
+            self.inner.get_object_tags(bucket, object, opts).await
+        }
+
+        async fn put_object_tags(
+            &self,
+            bucket: &str,
+            object: &str,
+            tags: &str,
+            opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo, Self::Error> {
+            self.inner.put_object_tags(bucket, object, tags, opts).await
+        }
+
+        async fn delete_object_tags(
+            &self,
+            bucket: &str,
+            object: &str,
+            opts: &Self::ObjectOptions,
+        ) -> Result<Self::ObjectInfo, Self::Error> {
+            self.inner.delete_object_tags(bucket, object, opts).await
+        }
+
+        async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<(), Self::Error> {
+            self.inner.add_partial(bucket, object, version_id).await
+        }
+
+        async fn transition_object(&self, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<(), Self::Error> {
+            self.inner.transition_object(bucket, object, opts).await
+        }
+
+        async fn restore_transitioned_object(
+            self: Arc<Self>,
+            bucket: &str,
+            object: &str,
+            opts: &Self::ObjectOptions,
+        ) -> Result<(), Self::Error> {
+            self.inner.clone().restore_transitioned_object(bucket, object, opts).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::replication_storage_boundary::ReplicationVersionHistory for TransientFaultReplicationStore {
+        async fn object_version_history(&self, bucket: &str, object: &str) -> Result<Vec<ObjectInfo>, EcstoreError> {
+            self.inner.object_version_history(bucket, object).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ListOperations for TransientFaultReplicationStore {
+        type Error = EcstoreError;
+        type ListObjectsV2Info = TestListObjectsV2Info;
+        type ListObjectVersionsInfo = TestListObjectVersionsInfo;
+        type ObjectInfoOrErr = TestObjectInfoOrErr;
+        type WalkOptions = WalkOptions;
+        type WalkCancellation = CancellationToken;
+        type WalkResultSender = Sender<TestObjectInfoOrErr>;
+
+        async fn list_objects_v2(
+            self: Arc<Self>,
+            bucket: &str,
+            prefix: &str,
+            continuation_token: Option<String>,
+            delimiter: Option<String>,
+            max_keys: i32,
+            fetch_owner: bool,
+            start_after: Option<String>,
+            incl_deleted: bool,
+        ) -> Result<Self::ListObjectsV2Info, Self::Error> {
+            self.inner
+                .clone()
+                .list_objects_v2(
+                    bucket,
+                    prefix,
+                    continuation_token,
+                    delimiter,
+                    max_keys,
+                    fetch_owner,
+                    start_after,
+                    incl_deleted,
+                )
+                .await
+        }
+
+        async fn list_object_versions(
+            self: Arc<Self>,
+            bucket: &str,
+            prefix: &str,
+            marker: Option<String>,
+            version_marker: Option<String>,
+            delimiter: Option<String>,
+            max_keys: i32,
+        ) -> Result<Self::ListObjectVersionsInfo, Self::Error> {
+            self.inner
+                .clone()
+                .list_object_versions(bucket, prefix, marker, version_marker, delimiter, max_keys)
+                .await
+        }
+
+        async fn walk(
+            self: Arc<Self>,
+            rx: Self::WalkCancellation,
+            bucket: &str,
+            prefix: &str,
+            result: Self::WalkResultSender,
+            opts: Self::WalkOptions,
+        ) -> Result<(), Self::Error> {
+            self.inner.clone().walk(rx, bucket, prefix, result, opts).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageNamespaceLocking for TransientFaultReplicationStore {
+        type Error = EcstoreError;
+        type NamespaceLock = rustfs_lock::NamespaceLockWrapper;
+
+        async fn new_ns_lock(&self, bucket: &str, object: &str) -> Result<Self::NamespaceLock, Self::Error> {
+            if self
+                .remaining_lock_failures
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |rem| rem.checked_sub(1))
+                .is_ok()
+            {
+                return Err(EcstoreError::Lock(rustfs_lock::LockError::QuorumNotReached {
+                    required: 3,
+                    achieved: 1,
+                }));
+            }
+            self.inner.new_ns_lock(bucket, object).await
+        }
+    }
+
+    #[tokio::test]
+    async fn load_resync_transient_lock_and_bucket_read_errors_retry_and_recover() {
+        let shared = empty_resync_shared_state();
+        *shared.data.lock().expect("data lock") = load_resync_test_metadata();
+        let store = Arc::new(TransientFaultReplicationStore {
+            inner: Arc::new(LoadResyncNodeStore::new("node-retry", shared.clone())),
+            remaining_lock_failures: AtomicUsize::new(1),
+            remaining_read_failures: StdMutex::new(HashMap::from([("transient-bucket".to_string(), 1)])),
+        });
+        let pool = ReplicationPool::new(ReplicationPoolOpts::default(), Arc::new(ReplicationStats::new()), store).await;
+
+        let buckets = vec!["healthy-bucket".to_string(), "transient-bucket".to_string()];
+
+        // Attempt 1: transient lock creation/quorum error must return Err (never Ok(())) so retry loop runs.
+        assert!(
+            pool.clone()
+                .load_resync_buckets(&buckets, CancellationToken::new())
+                .await
+                .is_err(),
+            "transient new_ns_lock failure must return Err so start_resync_routine retries"
+        );
+
+        // Attempt 2: lock succeeds; healthy-bucket recovers immediately while transient-bucket is returned for retry.
+        let remaining = pool
+            .clone()
+            .load_resync_buckets(&buckets, CancellationToken::new())
+            .await
+            .expect("partial bucket read failure returns remaining buckets for targeted retry");
+        assert_eq!(remaining, vec!["transient-bucket".to_string()]);
+        assert!(
+            pool.resyncer.status_map.read().await.contains_key("healthy-bucket"),
+            "healthy bucket must recover immediately on first readable pass"
+        );
+        assert!(
+            !pool.resyncer.status_map.read().await.contains_key("transient-bucket"),
+            "transiently failing bucket must not be marked loaded yet"
+        );
+
+        // Attempt 3: retrying remaining bucket succeeds and recovers its resync state.
+        let remaining_after = pool
+            .clone()
+            .load_resync_buckets(&remaining, CancellationToken::new())
+            .await
+            .expect("retry of transient bucket succeeds");
+        assert!(remaining_after.is_empty());
+        assert!(
+            pool.resyncer.status_map.read().await.contains_key("transient-bucket"),
+            "transiently failing bucket must recover once storage read succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn force_delete_replay_transient_read_error_retries_and_recovers() {
+        let op_id = Uuid::new_v4();
+        let entry = MrfReplicateEntry {
+            bucket: "force-del-bucket".to_string(),
+            object: "orphan-key".to_string(),
+            force_delete: true,
+            force_delete_id: Some(op_id),
+            force_delete_local_commit: true,
+            target_arns: vec!["arn:rustfs:replication:remote-a".to_string()],
+            ..Default::default()
+        };
+        let encoded = encode_mrf_file(&[entry]).expect("encode force-delete intent");
+
+        let shared = empty_resync_shared_state();
+        *shared.data.lock().expect("data lock") = encoded;
+        let store = Arc::new(TransientFaultReplicationStore {
+            inner: Arc::new(LoadResyncNodeStore::new("node-force-del", shared.clone())),
+            remaining_lock_failures: AtomicUsize::new(0),
+            remaining_read_failures: StdMutex::new(HashMap::from([("force-delete.bin".to_string(), 2)])),
+        });
+
+        let scheduled = Arc::new(StdMutex::new(Vec::<DeletedObjectReplicationInfo>::new()));
+        let scheduled_cb = Arc::clone(&scheduled);
+        let replayed =
+            run_force_delete_replay_with_retry(store, Duration::from_millis(5), Duration::from_millis(20), move |info| {
+                let scheduled = Arc::clone(&scheduled_cb);
+                Box::pin(async move {
+                    scheduled.lock().expect("scheduled lock").push(info);
+                })
+            })
+            .await;
+
+        assert_eq!(replayed, 1, "force-delete intent must replay after transient read errors clear");
+        let items = scheduled.lock().expect("scheduled lock");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].bucket, "force-del-bucket");
+        assert_eq!(items[0].delete_object.object_name, "orphan-key");
+        assert_eq!(items[0].delete_object.force_delete_id, Some(op_id));
     }
 
     // ── MrfReplicateEntry encode/decode roundtrips ────────────────────────────

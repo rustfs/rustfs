@@ -769,3 +769,194 @@ fn incomplete_legacy_scan_overrides_stale_journal_in_both_orders() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn owned_mrf_guarded_manifest_unknown_recovers_and_fences_deferred_cas() {
+    use crate::heal::storage_api::owner::EcstoreConditionalFileUpdate;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const BUCKET: &str = "mrf-guarded-unknown-recover";
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("mrf_guarded_unknown_recover")
+        .build()
+        .await;
+    env.make_bucket(BUCKET, false).await;
+    let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+    let incarnation = storage
+        .mrf_bucket_incarnation_id(BUCKET)
+        .await
+        .expect("read bucket incarnation")
+        .expect("persisted bucket incarnation");
+
+    // Seed one durable responsibility with unknown source incarnation so a
+    // guarded `Refresh` mutates lifecycle state and triggers a guarded flush.
+    let mut seed_runtime = empty_runtime(8);
+    let mut prior = intent(BUCKET, "guarded-protected", 0);
+    prior.kind = MrfKind::PartialWrite;
+    prior.version_id = None;
+    prior.scope = Some(MrfScope {
+        pool_index: 0,
+        set_index: 0,
+    });
+    seed_runtime
+        .admit_partial_write(prior, Some(incarnation))
+        .expect("seed durable responsibility");
+    assert!(seed_runtime.flush().await, "persist initial committed MRF checkpoint");
+    for item in seed_runtime.partial_writes.intents() {
+        rustfs_common::mrf_channel::release_mrf_intent(item);
+    }
+    drop(seed_runtime);
+
+    let recorder = StartupRetryMetricsRecorder::default();
+    let consumer_recorder = recorder.clone();
+    let fault_armed = Arc::new(AtomicBool::new(false));
+    let (deferred_tx, mut deferred_rx) = mpsc::unbounded_channel();
+    let consumer_fault = snapshot::PublicationFault::DeferWhen(Arc::clone(&fault_armed), deferred_tx);
+
+    let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
+    let (_incoming, receiver) = mpsc::channel(16);
+    let (durable, durable_receiver) = mpsc::channel(16);
+    let (lifecycle, lifecycle_receiver) = mpsc::channel(16);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let consumer_stop = stop.clone();
+    let consumer = tokio::spawn(async move {
+        let mut inner = Box::pin(snapshot::TEST_PUBLICATION_FAULT.scope(
+            consumer_fault,
+            run_mrf_consumer_with_stop(manager, receiver, durable_receiver, lifecycle_receiver, Some(consumer_stop)),
+        ));
+        futures::future::poll_fn(|cx| metrics::with_local_recorder(&consumer_recorder, || inner.as_mut().poll(cx))).await;
+    });
+
+    // Wait for startup replay to publish the initial successor and observe the responsibility.
+    let (responsibility_id, expected_revision, initial_owner) = tokio::time::timeout(StdDuration::from_secs(10), async {
+        loop {
+            if let Ok(snapshot) = query_active_responsibilities(&lifecycle).await
+                && let Some(row) = snapshot.responsibilities.first()
+            {
+                let (get_tx, get_rx) = tokio::sync::oneshot::channel();
+                lifecycle
+                    .send(MrfLifecycleCommand::Get {
+                        id: row.responsibility_id,
+                        response: get_tx,
+                        _permit: crate::heal::mrf_queue::management::read_permit().expect("read permit"),
+                    })
+                    .await
+                    .expect("send Get");
+                if let Ok(obs) = get_rx.await.expect("Get reply")
+                    && let Some(revision) = obs.revision
+                {
+                    return (
+                        row.responsibility_id,
+                        revision,
+                        snapshot.checkpoint_owner.expect("initial checkpoint owner"),
+                    );
+                }
+            }
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("initial durable responsibility becomes readable");
+
+    // Arm manifest defer fault and issue a guarded Recheck -> triggers ManifestOutcomeUnknown!
+    fault_armed.store(true, Ordering::Release);
+    let request_id = Uuid::new_v4();
+    let (act_tx, act_rx) = tokio::sync::oneshot::channel();
+    lifecycle
+        .send(MrfLifecycleCommand::GuardedAction {
+            request: Box::new(MrfManagementActionRequest {
+                responsibility_id,
+                request_id,
+                expected_revision,
+                actor: "operator".into(),
+                action: MrfManagementAction::Recheck {
+                    expected_bucket_incarnation_id: incarnation,
+                },
+            }),
+            response: act_tx,
+            _permit: crate::heal::mrf_queue::management::read_permit().expect("read permit"),
+        })
+        .await
+        .expect("send GuardedAction");
+    assert!(matches!(
+        tokio::time::timeout(StdDuration::from_secs(10), act_rx)
+            .await
+            .expect("GuardedAction responds")
+            .expect("GuardedAction reply"),
+        Err(MrfLifecycleControlError::Persistence)
+    ));
+    assert_eq!(
+        recorder.checkpoint_readable(),
+        0.0,
+        "must fail closed immediately after ManifestOutcomeUnknown"
+    );
+
+    // Collect deferred manifest CASes from the failed guarded publication.
+    let mut deferred_cases = Vec::new();
+    while let Ok(cas) = deferred_rx.try_recv() {
+        deferred_cases.push(cas);
+    }
+    assert!(!deferred_cases.is_empty(), "guarded publish must have produced deferred manifest CAS");
+
+    // Verify immediate query sees CheckpointUnreadable.
+    assert!(matches!(
+        query_active_responsibilities(&lifecycle).await,
+        Err(MrfLifecycleControlError::CheckpointUnreadable)
+    ));
+
+    // Disarm the fault so background backoff retry can read back and publish a fresh fencing owner.
+    fault_armed.store(false, Ordering::Release);
+
+    let recovered_owner = tokio::time::timeout(StdDuration::from_secs(10), async {
+        loop {
+            if let Ok(snapshot) = query_active_responsibilities(&lifecycle).await {
+                return snapshot.checkpoint_owner.expect("fencing owner committed");
+            }
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("MRF consumer recovers from guarded ManifestOutcomeUnknown without restart");
+
+    assert_ne!(recovered_owner, initial_owner, "recovery must rotate checkpoint owner to fence late CAS");
+    assert_eq!(recorder.checkpoint_readable(), 1.0);
+    assert!(recorder.retry_recovered.load(Ordering::Relaxed) >= 1);
+
+    // Every delayed manifest CAS from the aborted guarded publish must now be FENCED!
+    for cas in deferred_cases {
+        let outcome = cas.complete().await;
+        assert!(
+            !matches!(outcome, EcstoreConditionalFileUpdate::Updated),
+            "late manifest CAS from aborted guarded publish must be fenced after recovery, got {outcome:?}"
+        );
+    }
+
+    // Durable admission succeeds again after in-process recovery.
+    let mut post_recovery = intent(BUCKET, "post-guarded-recovery", 0);
+    post_recovery.kind = MrfKind::PartialWrite;
+    post_recovery.version_id = None;
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    durable
+        .send(MrfDurableSubmission {
+            intent: post_recovery,
+            source_bucket_incarnation_id: Some(incarnation),
+            response: reply,
+        })
+        .await
+        .expect("submit durable partial write after recovery");
+    assert!(
+        tokio::time::timeout(StdDuration::from_secs(10), ack)
+            .await
+            .expect("durable ack deadline")
+            .expect("durable reply")
+            .is_ok(),
+        "durable admission must succeed after guarded ManifestOutcomeUnknown recovery"
+    );
+
+    stop.cancel();
+    tokio::time::timeout(StdDuration::from_secs(10), consumer)
+        .await
+        .expect("consumer stops cleanly")
+        .expect("consumer joins cleanly");
+}

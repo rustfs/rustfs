@@ -2239,15 +2239,24 @@ fn active_volumes_from_runtime(runtime: &PoolReloadRuntime, endpoints: &Endpoint
     endpoints.as_ref().iter().map(|pool| pool.cmd_line.clone()).collect()
 }
 
-fn load_persisted_maintenance_state(store: &Arc<ECStore>) -> BoxFuture<'_, Option<PoolMaintenanceState>> {
+fn try_load_persisted_maintenance_state(
+    store: &Arc<ECStore>,
+) -> BoxFuture<'_, Result<Option<PoolMaintenanceState>, PoolReloadError>> {
     Box::pin(async move {
         match read_config(store.clone(), POOL_MAINTENANCE_CONFIG_FILE).await {
             Ok(bytes) => serde_json::from_slice::<PersistedMaintenanceRecord>(&bytes)
-                .ok()
-                .map(PoolMaintenanceState::from),
-            Err(_) => None,
+                .map(|record| Some(PoolMaintenanceState::from(record)))
+                .map_err(|err| PoolReloadError::Internal(format!("failed to decode persisted pool maintenance state: {err}"))),
+            Err(StorageError::ConfigNotFound | StorageError::FileNotFound | StorageError::VolumeNotFound) => Ok(None),
+            Err(err) => Err(PoolReloadError::Internal(format!(
+                "failed to read persisted pool maintenance state: {err}"
+            ))),
         }
     })
+}
+
+fn load_persisted_maintenance_state(store: &Arc<ECStore>) -> BoxFuture<'_, Option<PoolMaintenanceState>> {
+    Box::pin(async move { try_load_persisted_maintenance_state(store).await.ok().flatten() })
 }
 
 fn save_persisted_maintenance_state<'a>(
@@ -2280,14 +2289,8 @@ fn sync_local_sidecar_lock(runtime: &PoolReloadRuntime, active: bool) {
     }
 }
 
-/// Reconcile in-memory maintenance state with durable `config/pool-maintenance.json`
-/// strictly by monotonic `epoch` so older records never resurrect after abort/exit
-/// while restarted nodes immediately adopt active cluster maintenance state.
-fn reconcile_maintenance_state_from_store<'a>(runtime: &'a PoolReloadRuntime, store: &'a Arc<ECStore>) -> BoxFuture<'a, ()> {
-    Box::pin(async move {
-        let Some(mut persisted) = load_persisted_maintenance_state(store).await else {
-            return;
-        };
+fn apply_reconciled_maintenance_state(runtime: &PoolReloadRuntime, persisted: Option<PoolMaintenanceState>) {
+    if let Some(mut persisted) = persisted {
         persisted.config_file_path = Some(runtime.configured_config_path.display().to_string());
         let should_adopt = {
             let local = runtime.maintenance.read();
@@ -2299,7 +2302,33 @@ fn reconcile_maintenance_state_from_store<'a>(runtime: &'a PoolReloadRuntime, st
             *runtime.maintenance.write() = persisted;
             sync_local_sidecar_lock(runtime, active);
             set_cutover_write_fence(runtime, has_pending_commit);
+            return;
         }
+    }
+    // Conclusive read (either no file on disk or local epoch is already >= persisted):
+    // align the write fence strictly with local `pending_commit` (releasing any
+    // startup fail-closed fence when no cutover commit is pending).
+    let has_pending_commit = runtime.maintenance.read().pending_commit.is_some();
+    set_cutover_write_fence(runtime, has_pending_commit);
+}
+
+fn reconcile_maintenance_state_from_store_checked<'a>(
+    runtime: &'a PoolReloadRuntime,
+    store: &'a Arc<ECStore>,
+) -> BoxFuture<'a, Result<(), PoolReloadError>> {
+    Box::pin(async move {
+        let persisted = try_load_persisted_maintenance_state(store).await?;
+        apply_reconciled_maintenance_state(runtime, persisted);
+        Ok(())
+    })
+}
+
+/// Reconcile in-memory maintenance state with durable `config/pool-maintenance.json`
+/// strictly by monotonic `epoch` so older records never resurrect after abort/exit
+/// while restarted nodes immediately adopt active cluster maintenance state.
+fn reconcile_maintenance_state_from_store<'a>(runtime: &'a PoolReloadRuntime, store: &'a Arc<ECStore>) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let _ = reconcile_maintenance_state_from_store_checked(runtime, store).await;
     })
 }
 
@@ -6525,14 +6554,94 @@ pub(crate) async fn notify_peers_rolling_expansion_committed(
     let _: Vec<_> = stream::iter(futs).buffer_unordered(PEER_FANOUT_CONCURRENCY).collect().await;
 }
 
+const STARTUP_MAINTENANCE_RECONCILE_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const STARTUP_MAINTENANCE_RECONCILE_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+async fn run_startup_maintenance_reconcile_retry_with<LoadFn, LoadFut>(
+    runtime: Arc<PoolReloadRuntime>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut load_state: LoadFn,
+) where
+    LoadFn: FnMut() -> LoadFut,
+    LoadFut: std::future::Future<Output = Result<Option<PoolMaintenanceState>, PoolReloadError>>,
+{
+    let mut backoff = initial_backoff.max(Duration::from_millis(1));
+    let max_backoff = max_backoff.max(backoff);
+    let mut attempts: u32 = 0;
+    let mut last_error: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = runtime.shutdown_token.cancelled() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        if runtime.shutdown_token.is_cancelled() {
+            break;
+        }
+        attempts = attempts.saturating_add(1);
+        match load_state().await {
+            Ok(persisted) => {
+                apply_reconciled_maintenance_state(&runtime, persisted);
+                let fence_active = runtime.cutover_write_fence.load(Ordering::Acquire);
+                info!(
+                    event = "pool_maintenance_startup_reconcile_recovered",
+                    attempts, fence_active, "Startup pool maintenance state reconciliation recovered"
+                );
+                break;
+            }
+            Err(err) => {
+                let err_text = err.to_string();
+                if last_error.as_deref() != Some(err_text.as_str()) {
+                    warn!(
+                        event = "pool_maintenance_startup_reconcile_retry_failed",
+                        attempts,
+                        error = %err,
+                        "Startup pool maintenance state read retry failed; keeping S3 cutover write fence active"
+                    );
+                    last_error = Some(err_text);
+                }
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+        }
+    }
+}
+
 /// Reconcile persisted pool maintenance metadata after `ECStore` initialization.
+///
+/// Fails closed if `config/pool-maintenance.json` cannot be conclusively read at
+/// startup: arms `cutover_write_fence` so the restarted node cannot accept
+/// conflicting-generation S3 writes during an in-flight pool cutover, and retries
+/// in the background until a conclusive read either clears the fence or adopts
+/// the durable maintenance / `pending_commit` state.
 pub(crate) fn reconcile_startup_maintenance_state<'a>(
     slot: &'a Arc<ServerContextSlot>,
     store: &'a Arc<ECStore>,
 ) -> BoxFuture<'a, ()> {
     Box::pin(async move {
-        if let Ok(runtime) = resolve_runtime(Some(slot)) {
-            reconcile_maintenance_state_from_store(&runtime, store).await;
+        let Ok(runtime) = resolve_runtime(Some(slot)) else {
+            return;
+        };
+        if let Err(err) = reconcile_maintenance_state_from_store_checked(&runtime, store).await {
+            set_cutover_write_fence(&runtime, true);
+            error!(
+                event = "pool_maintenance_startup_reconcile_deferred",
+                error = %err,
+                "Failed to read persisted pool maintenance state at startup; fencing S3 writes fail-closed and retrying"
+            );
+            if !runtime.shutdown_token.is_cancelled() {
+                let dynamic_store = store.dynamic_handle();
+                tokio::spawn(run_startup_maintenance_reconcile_retry_with(
+                    runtime,
+                    STARTUP_MAINTENANCE_RECONCILE_INITIAL_BACKOFF,
+                    STARTUP_MAINTENANCE_RECONCILE_MAX_BACKOFF,
+                    move || {
+                        let current = dynamic_store.current();
+                        async move { try_load_persisted_maintenance_state(&current).await }
+                    },
+                ));
+            }
         }
     })
 }
@@ -8072,5 +8181,112 @@ RUSTFS_REGION="us-west-2"
         assert!(JOINING_PEER_STANDBY_WAIT >= Duration::from_secs(180));
         assert!(PEER_COMMIT_TIMEOUT > JOINING_PEER_STANDBY_WAIT);
         assert!(ELECTED_WRITER_COMMIT_TIMEOUT > PEER_COMMIT_TIMEOUT + PEER_RPC_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_maintenance_read_error_fences_s3_writes_until_conclusive_none_clears_fence() {
+        use std::sync::atomic::AtomicUsize;
+
+        let slot = ServerContextSlot::new();
+        register_test_runtime_for_cutover_fence(slot.clone());
+        let runtime = resolve_runtime(Some(&slot)).expect("registered test runtime");
+
+        // Simulate startup transient read failure -> fail-closed fence MUST be armed!
+        set_cutover_write_fence(&runtime, true);
+        assert!(runtime.cutover_write_fence.load(Ordering::Acquire));
+
+        let slot_for_write = slot.clone();
+        let mut s3_write = tokio::spawn(async move { wait_or_fence_s3_write_during_cutover(Some(&slot_for_write)).await });
+        tokio::task::yield_now().await;
+        assert!(!s3_write.is_finished(), "S3 write must wait while startup maintenance fence is armed");
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let retry_attempts = Arc::clone(&attempts);
+        let retry = tokio::spawn(run_startup_maintenance_reconcile_retry_with(
+            runtime.clone(),
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+            move || {
+                let retry_attempts = Arc::clone(&retry_attempts);
+                async move {
+                    let n = retry_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        Err(PoolReloadError::Internal("transient quorum read timeout".to_string()))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            },
+        ));
+
+        // After first failed attempt, fence must stay active.
+        tokio::time::advance(Duration::from_millis(25)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            runtime.cutover_write_fence.load(Ordering::Acquire),
+            "fence must remain active after transient retry error"
+        );
+
+        // After second attempt returns conclusive Ok(None), fence clears and S3 write unblocks.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        retry.await.expect("startup maintenance retry task finishes");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(!runtime.cutover_write_fence.load(Ordering::Acquire));
+        assert!(
+            (&mut s3_write).await.expect("S3 write task joins").is_ok(),
+            "S3 write must unblock transparently once conclusive absence clears startup fence"
+        );
+
+        unregister_runtime(&slot);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_maintenance_read_error_adopts_pending_commit_and_keeps_fence_active() {
+        let slot = ServerContextSlot::new();
+        register_test_runtime_for_cutover_fence(slot.clone());
+        let runtime = resolve_runtime(Some(&slot)).expect("registered test runtime");
+
+        set_cutover_write_fence(&runtime, true);
+
+        let pending_state = PoolMaintenanceState {
+            active: true,
+            epoch: 7,
+            pending_commit: Some(PendingReloadCommit {
+                target_generation: 2,
+                target_volumes: vec!["http://pool-0-{1...4}/data".to_string()],
+                mode: TopologyReloadMode::Expand,
+                unacknowledged_peers: vec!["pool-0-2:9000".to_string()],
+                started_at: "2026-12-25T00:00:00Z".to_string(),
+                persist_config: true,
+                expected_topologies: Vec::new(),
+            }),
+            ..Default::default()
+        };
+
+        run_startup_maintenance_reconcile_retry_with(
+            runtime.clone(),
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            move || {
+                let state = pending_state.clone();
+                async move { Ok(Some(state)) }
+            },
+        )
+        .await;
+
+        assert_eq!(runtime.maintenance.read().epoch, 7);
+        assert!(runtime.maintenance.read().pending_commit.is_some());
+        assert!(
+            runtime.cutover_write_fence.load(Ordering::Acquire),
+            "fence must stay active when recovered maintenance state has pending_commit"
+        );
+
+        // Writes exceeding CUTOVER_WRITE_FENCE_WAIT must fail closed (never split-brain!).
+        let fence_err = wait_or_fence_s3_write_during_cutover(Some(&slot))
+            .await
+            .expect_err("pending_commit must reject S3 writes fail-closed");
+        assert!(fence_err.contains("fenced"));
+
+        unregister_runtime(&slot);
     }
 }

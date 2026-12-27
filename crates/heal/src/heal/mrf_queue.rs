@@ -2517,7 +2517,7 @@ impl MrfRuntime {
                         owner = %self.checkpoint_owner,
                         sequence = self.next_checkpoint_sequence,
                         %error,
-                        "MRF dispatch and durable admission stopped pending restart"
+                        "MRF dispatch and durable admission stopped pending replay recovery"
                     );
                     return false;
                 }
@@ -3754,13 +3754,14 @@ pub fn probe_startup_replay(attempts: u32, base: Duration, replicas: &[u8]) -> (
     (compute_mrf_replay_retry_backoff(attempts, base), select_legacy_journal(results).is_ok())
 }
 
-/// Only created after a failed initial read.
-/// A guarded publication with an
-/// unknown outcome must remain halted until restart, even on peer recovery.
+/// Created after a failed initial read, or after a guarded publication hits
+/// `ManifestOutcomeUnknown` (`requires_fence = true`, requiring owner rotation
+/// and a mandatory fencing checkpoint flush before resuming).
 struct StartupReplayRetry {
     attempts: u32,
     next_retry: HealInstant,
     last_error: String,
+    requires_fence: bool,
 }
 
 fn spawn_mrf_replay_retry_probe(
@@ -3791,6 +3792,22 @@ async fn complete_mrf_replay_retry(
             while let Some(intent) = runtime.queue.pop_front() {
                 buffered_live.push(intent);
             }
+            if retry.requires_fence {
+                // Re-adopting after an ambiguous guarded publication must discard
+                // stale in-memory state, rotate checkpoint ownership, and publish a
+                // successor checkpoint so any delayed manifest CAS from the prior
+                // owner is fenced before dispatch or durable admission resumes.
+                for intent in runtime.partial_writes.intents() {
+                    rustfs_common::mrf_channel::release_mrf_intent(intent);
+                }
+                runtime.partial_writes = PartialWrites::with_runtime(manager.runtime().clone());
+                runtime.queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.queue_max_bytes);
+                runtime.durable_replay_anchors.clear();
+                runtime.checkpoint_owner = runtime.clock().gen_uuid_v4();
+                runtime.runtime_checkpoint = None;
+                runtime.backoff_until = None;
+                runtime.dirty = false;
+            }
             let replay = apply_replay_source(
                 source,
                 manager,
@@ -3802,10 +3819,34 @@ async fn complete_mrf_replay_retry(
             let replayed = replay.replayed;
             runtime.adopt_replay_outcome(replay);
             runtime.new_since_flush = 0;
+            if retry.requires_fence {
+                runtime.dirty = true;
+                let flushed = runtime.flush().await;
+                if runtime.runtime_checkpoint.is_none() && !flushed {
+                    // A delayed manifest CAS may have committed between readback and
+                    // fencing publication, or the disk failed transiently again. Stay
+                    // failed-closed, preserve live intents in the queue, and retry
+                    // until a fresh owner checkpoint fences it.
+                    for intent in buffered_live {
+                        let _ = runtime.queue.try_push_typed(intent);
+                    }
+                    runtime.replay_readable = false;
+                    retry.attempts = retry.attempts.saturating_add(1);
+                    retry.next_retry = runtime.clock().now_instant()
+                        + compute_mrf_replay_retry_backoff(retry.attempts, runtime.config.flush_interval);
+                    counter!("rustfs_heal_mrf_replay_retry_total", "result" => "failed").increment(1);
+                    runtime.publish_metrics();
+                    return;
+                }
+                retry.requires_fence = false;
+            }
             for intent in buffered_live {
                 runtime.admit_best_effort(intent);
             }
             runtime.dirty |= runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0;
+            if runtime.dirty {
+                runtime.flush().await;
+            }
             let attempts = retry.attempts.saturating_add(1);
             *startup_retry = None;
             counter!("rustfs_heal_mrf_replay_retry_total", "result" => "recovered").increment(1);
@@ -3817,11 +3858,8 @@ async fn complete_mrf_replay_retry(
                 state = "recovered",
                 attempts,
                 replayed,
-                "MRF committed replay checkpoint recovered after startup retry"
+                "MRF committed replay checkpoint recovered after retry"
             );
-            if runtime.dirty {
-                runtime.flush().await;
-            }
             runtime.dispatch(manager.as_ref()).await;
             runtime.publish_metrics();
             return;
@@ -3900,6 +3938,7 @@ async fn run_mrf_consumer_with_stop(
         attempts: 0,
         next_retry: heal_runtime.now_instant() + compute_mrf_replay_retry_backoff(0, runtime.config.flush_interval),
         last_error,
+        requires_fence: false,
     });
     runtime.adopt_replay_outcome(replay);
     // Publish the first successor immediately instead of waiting for the
@@ -3976,7 +4015,17 @@ async fn run_mrf_consumer_with_stop(
                         }
                         return;
                     };
+                    let was_readable = runtime.replay_readable;
                     runtime.handle_lifecycle_command(&manager, command).await;
+                    if was_readable && !runtime.replay_readable {
+                        startup_retry = Some(StartupReplayRetry {
+                            attempts: 0,
+                            next_retry: heal_runtime.now_instant()
+                                + compute_mrf_replay_retry_backoff(0, runtime.config.flush_interval),
+                            last_error: String::new(),
+                            requires_fence: true,
+                        });
+                    }
                 }
                 _ = flush_tick.tick() => {
                     runtime.flush().await;
@@ -4057,7 +4106,17 @@ async fn run_mrf_consumer_with_stop(
                     }
                     return;
                 };
+                let was_readable = runtime.replay_readable;
                 runtime.handle_lifecycle_command(&manager, command).await;
+                if was_readable && !runtime.replay_readable {
+                    startup_retry = Some(StartupReplayRetry {
+                        attempts: 0,
+                        next_retry: heal_runtime.now_instant()
+                            + compute_mrf_replay_retry_backoff(0, runtime.config.flush_interval),
+                        last_error: String::new(),
+                        requires_fence: true,
+                    });
+                }
             }
             _ = peer_recovery_notify.notified() => {
                 if !runtime.replay_readable {

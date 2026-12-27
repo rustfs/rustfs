@@ -1689,77 +1689,96 @@ impl RootHealRecovery {
     }
 }
 
+pub(super) async fn replay_root_heals_with_handles(
+    root_recovery: &RootHealRecovery,
+    storage: &Arc<dyn HealStorageAPI>,
+    active_heals: &Mutex<HashMap<String, Arc<HealTask>>>,
+    heal_queue: &Mutex<PriorityHealQueue>,
+    retrying_heals: &Mutex<HashMap<String, RetryingHeal>>,
+) -> Result<usize> {
+    // Decode every record before admitting anything. These are already
+    // accepted responsibilities, so restore distinct IDs even when their
+    // paths overlap or the configured admission capacity has changed.
+    let inventory = root_recovery.inventory().await?;
+    for (task_id, reason) in &inventory.conflicted {
+        warn!(
+            target: "rustfs::heal::manager",
+            event = EVENT_HEAL_MANAGER_STATE,
+            component = LOG_COMPONENT_HEAL,
+            subsystem = LOG_SUBSYSTEM_MANAGER,
+            task_id,
+            result = "conflicting_record_skipped",
+            reason,
+            "Root heal recovery record skipped; operator repair required"
+        );
+    }
+    let pending = inventory.requests;
+    let mut requests = Vec::with_capacity(pending.len());
+    for request in pending {
+        if let HealType::Bucket { bucket } = &request.heal_type {
+            match storage
+                .validate_bucket_incarnation(bucket, request.bucket_incarnation_id)
+                .await
+            {
+                Ok(()) => {}
+                Err(error @ Error::StaleBucketIncarnation { .. }) => {
+                    let mut terminal = RootHealTerminal::cancelled(&request.id, &request.heal_type, request.options.clone())?;
+                    terminal.status = HealTaskStatus::Failed {
+                        error: error.to_string(),
+                    };
+                    root_recovery
+                        .persist_terminal(&request.id, &request.heal_type, request.source, &terminal.into_completed())
+                        .await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        requests.push(request);
+    }
+    let active = active_heals.lock().await;
+    let mut queue = heal_queue.lock().await;
+    let retrying = retrying_heals.lock().await;
+    let mut restored = 0usize;
+    for mut request in requests {
+        request.force_start = true;
+        let existing = active
+            .get(&request.id)
+            .map(|task| request_matches_task(&request, task))
+            .or_else(|| {
+                queue
+                    .requests()
+                    .find(|queued| queued.id == request.id)
+                    .map(|queued| request_matches_request(&request, queued))
+            })
+            .or_else(|| {
+                retrying
+                    .get(&request.id)
+                    .map(|retrying| request_matches_request(&request, &retrying.request))
+            });
+        match existing {
+            Some(true) => continue,
+            Some(false) => return Err(Error::Other(format!("Conflicting root heal recovery task {}", request.id))),
+            None => {}
+        }
+        queue.push(request);
+        restored += 1;
+    }
+    publish_heal_queue_length(&queue);
+    Ok(restored)
+}
+
 impl HealManager {
     pub(super) async fn replay_root_heals(&self) -> Result<()> {
-        // Decode every record before admitting anything. These are already
-        // accepted responsibilities, so restore distinct IDs even when their
-        // paths overlap or the configured admission capacity has changed.
-        let inventory = self.root_recovery.inventory().await?;
-        for (task_id, reason) in &inventory.conflicted {
-            warn!(
-                target: "rustfs::heal::manager",
-                event = EVENT_HEAL_MANAGER_STATE,
-                component = LOG_COMPONENT_HEAL,
-                subsystem = LOG_SUBSYSTEM_MANAGER,
-                task_id,
-                result = "conflicting_record_skipped",
-                reason,
-                "Root heal recovery record skipped; operator repair required"
-            );
-        }
-        let pending = inventory.requests;
-        let mut requests = Vec::with_capacity(pending.len());
-        for request in pending {
-            if let HealType::Bucket { bucket } = &request.heal_type {
-                match self
-                    .storage
-                    .validate_bucket_incarnation(bucket, request.bucket_incarnation_id)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(error @ Error::StaleBucketIncarnation { .. }) => {
-                        let mut terminal = RootHealTerminal::cancelled(&request.id, &request.heal_type, request.options.clone())?;
-                        terminal.status = HealTaskStatus::Failed {
-                            error: error.to_string(),
-                        };
-                        self.root_recovery
-                            .persist_terminal(&request.id, &request.heal_type, request.source, &terminal.into_completed())
-                            .await?;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            requests.push(request);
-        }
-        let active = self.active_heals.lock().await;
-        let mut queue = self.heal_queue.lock().await;
-        let retrying = self.retrying_heals.lock().await;
-        for mut request in requests {
-            request.force_start = true;
-            let existing = active
-                .get(&request.id)
-                .map(|task| request_matches_task(&request, task))
-                .or_else(|| {
-                    queue
-                        .requests()
-                        .find(|queued| queued.id == request.id)
-                        .map(|queued| request_matches_request(&request, queued))
-                })
-                .or_else(|| {
-                    retrying
-                        .get(&request.id)
-                        .map(|retrying| request_matches_request(&request, &retrying.request))
-                });
-            match existing {
-                Some(true) => continue,
-                Some(false) => return Err(Error::Other(format!("Conflicting root heal recovery task {}", request.id))),
-                None => {}
-            }
-            queue.push(request);
-        }
-        publish_heal_queue_length(&queue);
-        Ok(())
+        replay_root_heals_with_handles(
+            &self.root_recovery,
+            &self.storage,
+            &self.active_heals,
+            &self.heal_queue,
+            &self.retrying_heals,
+        )
+        .await
+        .map(|_| ())
     }
 }
 

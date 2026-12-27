@@ -478,4 +478,8 @@ mod ephyra_s3_stateful_model_test;
 #[cfg(test)]
 mod ephyra_v2_metamorphic_budget_test;
 
+// Real-binary E2E regression tests for startup/transition transient-error latch recovery.
+#[cfg(test)]
+mod startup_latch_recovery_e2e_test;
+
 pub mod tls_gen;

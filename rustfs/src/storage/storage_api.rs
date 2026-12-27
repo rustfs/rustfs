@@ -1434,39 +1434,75 @@ fn acquire_bucket_resync_transaction_lock<'a>(
     })
 }
 
-pub(crate) fn reconcile_bucket_resync_target_intents<'a>(
+async fn reconcile_single_bucket_resync_target_intents(
+    pool: &Arc<ecstore_bucket::replication::DynReplicationPool>,
+    bucket: &str,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    let status = pool.read_durable_bucket_resync_status(bucket).await?;
+    if status.targets_map.is_empty() {
+        return Ok(());
+    }
+    let transaction_guard = acquire_bucket_resync_transaction_lock(bucket, shutdown).await?;
+    let status = pool.read_durable_bucket_resync_status(bucket).await?;
+    if status.targets_map.is_empty() {
+        return Ok(());
+    }
+    let metadata = ecstore_bucket::metadata_sys::get_config_from_disk(bucket).await?;
+    let mut targets = if metadata.bucket_targets_config_json.is_empty() {
+        ecstore_bucket::target::BucketTargets::default()
+    } else {
+        serde_json::from_slice(&metadata.bucket_targets_config_json).map_err(Error::other)?
+    };
+    if !apply_active_resync_intents(bucket, &mut targets, &status) {
+        return Ok(());
+    }
+    let encoded = serde_json::to_vec(&targets).map_err(Error::other)?;
+    ecstore_bucket::metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, bucket, encoded).await?;
+    Ok(())
+}
+
+pub(crate) type BucketResyncReconcilePartial = (Vec<String>, Vec<(String, Error)>);
+
+/// Reconcile active resync target intents across all `buckets`, isolating per-bucket
+/// errors so one transiently failing bucket never aborts healthy buckets.
+/// Returns `(reconciled_buckets, failed_buckets)`.
+pub(crate) fn reconcile_bucket_resync_target_intents_partial<'a>(
     buckets: &'a [String],
     shutdown: &'a CancellationToken,
-) -> BoxFuture<'a, Result<()>> {
+) -> BoxFuture<'a, Result<BucketResyncReconcilePartial>> {
     Box::pin(async move {
         let Some(pool) = ecstore_bucket::replication::get_global_replication_pool() else {
             return Err(Error::other("replication pool is not initialized"));
         };
 
+        let mut reconciled = Vec::with_capacity(buckets.len());
+        let mut failed = Vec::new();
         for bucket in buckets {
-            let status = pool.read_durable_bucket_resync_status(bucket).await?;
-            if status.targets_map.is_empty() {
-                continue;
+            if shutdown.is_cancelled() {
+                return Err(Error::OperationCanceled);
             }
-            let transaction_guard = acquire_bucket_resync_transaction_lock(bucket, shutdown).await?;
-            let status = pool.read_durable_bucket_resync_status(bucket).await?;
-            if status.targets_map.is_empty() {
-                continue;
+            match reconcile_single_bucket_resync_target_intents(&pool, bucket, shutdown).await {
+                Ok(()) => reconciled.push(bucket.clone()),
+                Err(Error::OperationCanceled) => return Err(Error::OperationCanceled),
+                Err(err) => failed.push((bucket.clone(), err)),
             }
-            let metadata = ecstore_bucket::metadata_sys::get_config_from_disk(bucket).await?;
-            let mut targets = if metadata.bucket_targets_config_json.is_empty() {
-                ecstore_bucket::target::BucketTargets::default()
-            } else {
-                serde_json::from_slice(&metadata.bucket_targets_config_json).map_err(Error::other)?
-            };
-            if !apply_active_resync_intents(bucket, &mut targets, &status) {
-                continue;
-            }
-            let encoded = serde_json::to_vec(&targets).map_err(Error::other)?;
-            ecstore_bucket::metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, bucket, encoded)
-                .await?;
         }
 
+        Ok((reconciled, failed))
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn reconcile_bucket_resync_target_intents<'a>(
+    buckets: &'a [String],
+    shutdown: &'a CancellationToken,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let (_, failed) = reconcile_bucket_resync_target_intents_partial(buckets, shutdown).await?;
+        if let Some((_, first_err)) = failed.into_iter().next() {
+            return Err(first_err);
+        }
         Ok(())
     })
 }
