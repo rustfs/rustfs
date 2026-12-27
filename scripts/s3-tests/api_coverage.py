@@ -41,7 +41,7 @@ def project_root() -> pathlib.Path:
 
 
 def parse_s3s_pin(cargo_toml: pathlib.Path) -> tuple[str, str]:
-    """Return (git url, rev) of the s3s dependency from the workspace Cargo.toml."""
+    """Return (git url, rev) of the s3s dependency from rustfs/Cargo.toml."""
     for line in cargo_toml.read_text(encoding="utf-8").splitlines():
         if re.match(r"^s3s\s*=", line):
             git = re.search(r'git\s*=\s*"([^"]+)"', line)
@@ -112,14 +112,19 @@ def main() -> int:
     parser.add_argument(
         "--s3s-trait",
         type=pathlib.Path,
-        help=f"path to s3s {TRAIT_RELPATH} (default: auto-locate from Cargo.toml pin)",
+        help=f"path to s3s {TRAIT_RELPATH} (default: auto-locate from rustfs/Cargo.toml pin)",
     )
     parser.add_argument("--output", type=pathlib.Path, help="write the markdown report to this path")
     args = parser.parse_args()
 
     root = project_root()
-    git_url, rev = parse_s3s_pin(root / "Cargo.toml")
-    trait_source = args.s3s_trait or locate_trait_source(git_url, rev)
+    if args.s3s_trait is None:
+        git_url, rev = parse_s3s_pin(root / "rustfs/Cargo.toml")
+        trait_source = locate_trait_source(git_url, rev)
+        reference = f"s3s trait revision: `{rev}`"
+    else:
+        trait_source = args.s3s_trait
+        reference = f"s3s trait from local file: `{trait_source}`"
 
     all_ops = trait_operations(trait_source)
     impl_ops = implemented_operations(root)
@@ -133,7 +138,7 @@ def main() -> int:
     lines = [
         "# S3 API surface coverage",
         "",
-        f"s3s trait revision: `{rev}` — {len(all_ops)} operations.",
+        f"{reference} — {len(all_ops)} operations.",
         "",
         f"**{covered}/{len(all_ops)} reference operations registered ({pct:.0f}%)**",
         "",
@@ -158,7 +163,7 @@ def main() -> int:
 
     print(
         f"[INFO] {covered}/{len(all_ops)} S3 operations covered ({pct:.0f}%): "
-        f"{len(implemented)} registered, {len(missing)} missing"
+        f"{len(impl_ops)} registered, {len(missing)} missing"
     )
     for op in missing:
         print(f"[MISSING] {op}")
