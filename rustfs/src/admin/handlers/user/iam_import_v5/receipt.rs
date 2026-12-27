@@ -9,6 +9,10 @@ use time::format_description::well_known::Rfc3339;
 
 const MAX_RECEIPT: usize = 256 * 1024;
 
+// A writer keeps the lifecycle lock while applying entries. A concurrent
+// retry only needs the first durable receipt, never another worker.
+pub(super) static PUBLISHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Key {
@@ -24,6 +28,21 @@ fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
 impl Key {
     fn path(self) -> String {
         format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
+    }
+
+    pub(super) async fn wait_for_claim(
+        self,
+        store: &Arc<ECStore>,
+        mut published: tokio::sync::futures::Notified<'static>,
+    ) -> S3Result<Receipt> {
+        loop {
+            published.await;
+            // Subscribe before reading. A different import can wake us too.
+            published = PUBLISHED.notified();
+            if let Some((receipt, _)) = self.load(store).await? {
+                return Ok(receipt);
+            }
+        }
     }
 
     pub(super) async fn load(self, store: &Arc<ECStore>) -> S3Result<Option<(Receipt, String)>> {
@@ -135,8 +154,9 @@ impl Receipt {
         if lock.is_lock_lost() || self.key.deployment != store.id {
             return Err(unavailable());
         }
+        let initial = previous.is_none();
         let conditions = HTTPPreconditions {
-            if_none_match: previous.is_none().then(|| "*".to_owned()),
+            if_none_match: initial.then(|| "*".to_owned()),
             if_match: previous,
             ..Default::default()
         };
@@ -146,6 +166,9 @@ impl Receipt {
         let (stored, etag) = self.key.load(store).await?.ok_or_else(unavailable)?;
         if stored != *self || lock.is_lock_lost() {
             return Err(unavailable());
+        }
+        if initial {
+            PUBLISHED.notify_waiters();
         }
         Ok(etag)
     }

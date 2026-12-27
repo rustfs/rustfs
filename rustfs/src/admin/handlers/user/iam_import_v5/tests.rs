@@ -133,6 +133,44 @@ fn iam_import_decodes_legacy_members_once_and_rejects_ambiguous_maps() {
 }
 
 #[tokio::test]
+async fn iam_import_retry_observes_only_its_claim_before_the_writer_finishes() {
+    use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+    use tokio::time::{Duration, timeout};
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    let mut row = preview();
+    row.key.deployment = store.id;
+    row.key.id = Uuid::new_v4();
+    row.validate_only = false;
+    for (_, state) in &mut row.entries {
+        *state = Outcome::Pending;
+    }
+    let key = row.key;
+    let other = Key { owner: [42; 32], ..key };
+    let published = receipt::PUBLISHED.notified();
+    let unrelated = receipt::PUBLISHED.notified();
+    assert!(key.load(&store).await.unwrap().is_none());
+    let target = store.clone();
+    with_config_object_write_lock(store, format!("admin-v5/iam-import-test/{}", key.id), move |guard| async move {
+        // Both retries missed the initial read. Publication precedes the
+        // first poll of either waiter, and the writer still holds the lock.
+        row.save(&target, &guard, None).await.unwrap();
+        let observed = timeout(Duration::from_secs(5), key.wait_for_claim(&target, published))
+            .await
+            .expect("retry must not wait for execution")
+            .unwrap();
+        assert!(observed == row);
+        assert!(
+            timeout(Duration::from_millis(100), other.wait_for_claim(&target, unrelated))
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn iam_import_claim_survives_reopen_and_never_retries_an_in_flight_item() {
     use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::{
         isolated_store_over_temp_disks, open_store_over_temp_disks,

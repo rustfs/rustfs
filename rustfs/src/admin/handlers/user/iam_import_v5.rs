@@ -78,6 +78,20 @@ fn unavailable() -> S3Error {
 }
 
 impl Import {
+    async fn replay(&self, req: &mut AdminRequest, uploads: &ArchiveUploads, upload: Uuid, receipt: Receipt) -> S3Result<Value> {
+        uploads.reauthorize(req).await?;
+        let store = uploads.store();
+        if !deployment_methods(req, store).await.contains(&"CreateIamImport")
+            || !crate::site_replication::site_replication_inactive_on(store.clone()).await?
+        {
+            return Err(unavailable());
+        }
+        if !receipt.matches(self, upload) {
+            return Err(request_id_reused());
+        }
+        get(req, store, receipt.key.id).await?.render()
+    }
+
     fn upload_id(&self) -> S3Result<Uuid> {
         match (self.validate_only, self.plan_id.as_deref()) {
             (true, None) => {}
@@ -210,30 +224,33 @@ impl Operation for CreateIamImportV5Handler {
             return Err(unavailable());
         }
         authorize(&req, AdminAction::ImportIAMAction).await?;
-        // A live import can hold the mutation lock for many entries. A retry
-        // may observe its durable receipt immediately, but cannot start a worker.
+        let published = receipt::PUBLISHED.notified();
         if let Some((receipt, _)) = key.load(&store).await? {
-            if !crate::site_replication::site_replication_inactive_on(store.clone()).await? {
-                return Err(unavailable());
-            }
-            if !receipt.matches(&input, upload) {
-                return Err(request_id_reused());
-            }
-            return owned_json_response(StatusCode::OK, &get(&req, &store, key.id).await?.render()?);
+            let operation = input.replay(&mut req, &uploads, upload, receipt).await?;
+            return owned_json_response(StatusCode::OK, &operation);
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut task = spawn_detached_mutation_owner(async move {
-            let guards = standalone_write(store.clone()).await?;
+            let guards = tokio::select! {
+                biased;
+                receipt = key.wait_for_claim(&store, published) => {
+                    return input.replay(&mut req, &uploads, upload, receipt?).await;
+                }
+                result = standalone_write(store.clone()) => match result {
+                    Ok(guards) => guards,
+                    Err(error) => {
+                        // The lock deadline can race with publication.
+                        let Some((receipt, _)) = key.load(&store).await? else { return Err(error) };
+                        return input.replay(&mut req, &uploads, upload, receipt).await;
+                    }
+                },
+            };
             with_config_object_write_lock(store.clone(), uploads.lock(), move |lock| async move {
                 let _guards = guards;
-                uploads.reauthorize(&mut req).await?;
-                if let Some((mut receipt, _)) = key.load(&store).await? {
-                    if !receipt.matches(&input, upload) {
-                        return Err(request_id_reused());
-                    }
-                    receipt.observe(&store)?;
-                    return receipt.render();
+                if let Some((receipt, _)) = key.load(&store).await? {
+                    return input.replay(&mut req, &uploads, upload, receipt).await;
                 }
+                uploads.reauthorize(&mut req).await?;
                 let worker = batch::Worker::reserve()?;
                 let plan = Plan::inspect(&mut req, &uploads, key, input, upload, worker.id()).await?;
                 uploads.reauthorize(&mut req).await?;
