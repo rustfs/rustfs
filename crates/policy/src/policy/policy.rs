@@ -2875,7 +2875,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn bucket_metadata_actions_match_selected_buckets_and_preserve_legacy_unscoped_calls() -> Result<()> {
+    async fn bucket_metadata_actions_distinguish_global_and_bucket_grants() -> Result<()> {
         use crate::policy::action::{Action, AdminAction};
 
         let conditions = HashMap::new();
@@ -2915,8 +2915,8 @@ mod test {
                     deny_only: false,
                 };
                 assert!(global.is_allowed(&args).await);
-                assert_eq!(scoped.is_allowed(&args).await, bucket != "other-bucket", "{action_name} allow {bucket}");
-                assert_eq!(denied.is_allowed(&args).await, bucket == "allowed-bucket", "{action_name} deny {bucket}");
+                assert_eq!(scoped.is_allowed(&args).await, bucket == "allowed-bucket", "{action_name} allow {bucket}");
+                assert_eq!(denied.is_allowed(&args).await, bucket != "other-bucket", "{action_name} deny {bucket}");
             }
         }
         Ok(())

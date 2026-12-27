@@ -329,7 +329,7 @@ impl Statement {
             return false;
         }
 
-        !matches!(args.action, Action::AdminAction(action) if action.is_resource_scoped(args.bucket))
+        !matches!(args.action, Action::AdminAction(action) if action.is_resource_scoped())
     }
 
     fn is_kms(&self) -> bool {
