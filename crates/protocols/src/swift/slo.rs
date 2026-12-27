@@ -74,12 +74,21 @@ impl SLOManifest {
                 "SLO manifest exceeds maximum of {MAX_SLO_SEGMENTS} segments"
             )));
         }
+        manifest.checked_total_size()?;
         Ok(manifest)
     }
 
-    /// Calculate total assembled size
+    /// Calculate total assembled size, failing closed if cumulative segment sizes overflow `u64`
+    pub fn checked_total_size(&self) -> Result<u64, SwiftError> {
+        self.segments.iter().try_fold(0u64, |acc, s| {
+            acc.checked_add(s.size_bytes)
+                .ok_or_else(|| SwiftError::BadRequest("SLO manifest total size overflows u64".to_string()))
+        })
+    }
+
+    /// Calculate total assembled size (saturating fallback for pure callers)
     pub fn total_size(&self) -> u64 {
-        self.segments.iter().map(|s| s.size_bytes).sum()
+        self.checked_total_size().unwrap_or(u64::MAX)
     }
 
     /// Calculate SLO ETag: "{MD5(concat_etags)}-{count}"
@@ -106,6 +115,7 @@ impl SLOManifest {
         if self.segments.is_empty() {
             return Err(SwiftError::BadRequest("SLO manifest must contain at least one segment".to_string()));
         }
+        self.checked_total_size()?;
 
         authorize_slo_segment_containers(account, self, credentials, headers, false).await?;
 
@@ -199,6 +209,7 @@ fn calculate_segments_for_range(
     start: u64,
     end: u64,
 ) -> Result<Vec<(usize, u64, u64, SLOSegment)>, SwiftError> {
+    manifest.checked_total_size()?;
     let mut result = Vec::new();
     let mut current_offset = 0u64;
 
@@ -210,7 +221,10 @@ fn calculate_segments_for_range(
         }
 
         let segment_start = current_offset;
-        let segment_end = current_offset + segment.size_bytes - 1;
+        let next_offset = current_offset
+            .checked_add(segment.size_bytes)
+            .ok_or_else(|| SwiftError::BadRequest("SLO segment offset overflows u64".to_string()))?;
+        let segment_end = next_offset - 1;
 
         // Check if this segment overlaps with requested range
         if segment_end >= start && segment_start <= end {
@@ -226,7 +240,7 @@ fn calculate_segments_for_range(
             result.push((idx, byte_start, byte_end, segment.clone()));
         }
 
-        current_offset += segment.size_bytes;
+        current_offset = next_offset;
 
         // Stop if we've passed the requested range
         if current_offset > end {
@@ -423,10 +437,10 @@ async fn handle_slo_get_internal(
 
     // 1. Load manifest
     let manifest = load_slo_manifest(account, container, object, creds).await?;
-
     if let Some(allowed_container) = allowed_container {
         validate_slo_container_scope(&manifest, allowed_container)?;
     }
+    let total_size = manifest.checked_total_size()?;
 
     // Every segment container in the manifest is authorized separately from the
     // manifest container; segments may live in other containers of the account.
@@ -434,14 +448,10 @@ async fn handle_slo_get_internal(
 
     // 2. Parse Range header if present
     let range = if let Some(value) = headers.get("range") {
-        match value
-            .to_str()
-            .ok()
-            .map(|r| object::parse_range_request(r, manifest.total_size()))
-        {
+        match value.to_str().ok().map(|r| object::parse_range_request(r, total_size)) {
             Some(object::RangeRequest::Satisfied { start, end, .. }) => Some((start, end)),
             Some(object::RangeRequest::Unsatisfiable) => {
-                return super::handler::range_not_satisfiable_response(manifest.total_size());
+                return super::handler::range_not_satisfiable_response(total_size);
             }
             Some(object::RangeRequest::Ignored) | None => None,
         }
@@ -461,15 +471,18 @@ async fn handle_slo_get_internal(
         .header("x-openstack-request-id", &trans_id);
 
     if let Some((start, end)) = range {
-        let length = end - start + 1;
+        let length = end
+            .checked_sub(start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| SwiftError::BadRequest("Invalid SLO byte range length".to_string()))?;
         response = response
             .status(StatusCode::PARTIAL_CONTENT)
-            .header("content-range", format!("bytes {}-{}/{}", start, end, manifest.total_size()))
+            .header("content-range", format!("bytes {}-{}/{}", start, end, total_size))
             .header("content-length", length.to_string());
     } else {
         response = response
             .status(StatusCode::OK)
-            .header("content-length", manifest.total_size().to_string());
+            .header("content-length", total_size.to_string());
     }
 
     // The segment fetches hold storage futures that are Send but not Sync.
@@ -1250,5 +1263,31 @@ mod tests {
             .await
             .expect_err("manifest exceeding MAX_SLO_SEGMENTS must fail");
         assert!(matches!(err, SwiftError::BadRequest(_)));
+    }
+
+    #[test]
+    fn test_slo_total_size_saturates_on_overflow() {
+        let manifest = SLOManifest {
+            segments: vec![
+                SLOSegment {
+                    path: "/c/s1".to_string(),
+                    size_bytes: u64::MAX,
+                    etag: "a".to_string(),
+                    range: None,
+                },
+                SLOSegment {
+                    path: "/c/s2".to_string(),
+                    size_bytes: 1,
+                    etag: "b".to_string(),
+                    range: None,
+                },
+            ],
+            created_at: None,
+        };
+        assert_eq!(manifest.total_size(), u64::MAX);
+        assert!(manifest.checked_total_size().is_err());
+        assert!(calculate_segments_for_range(&manifest, 0, 10).is_err());
+        let json = serde_json::to_vec(&manifest).expect("serialize overflowing manifest");
+        assert!(matches!(SLOManifest::from_json(&json), Err(SwiftError::BadRequest(_))));
     }
 }

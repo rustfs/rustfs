@@ -928,7 +928,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         Box::pin(async move {
             use crate::table_catalog::{
                 VectorDiagnosticResourceRef, VectorIndexKind, VectorQueryDiagnosticInput, VectorQueryFallbackReason,
-                VectorQueryIndexState, VectorQueryMode, VectorQueryOutcome,
+                VectorQueryIndexState, VectorQueryMode, VectorQueryOutcome, VectorTextQueryStats,
             };
 
             let started = std::time::Instant::now();
@@ -957,6 +957,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             let mut index_used = false;
             let mut fallback_reason = VectorQueryFallbackReason::None;
             let mut rows_read: u64 = 0;
+            let mut text = VectorTextQueryStats::default();
             let mut bytes_read: u64 = 0;
             let mut io_read_ops: u64 = 0;
             let mut catalog_generation: Option<u64> = None;
@@ -970,6 +971,16 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             };
 
             let execution: Result<PreparedVectorQuery<B>, VectorServiceError> = async {
+                let text_permit = if input.next_token.is_none() && !fields.is_empty() {
+                    Some(
+                        self.numeric_proof_cache
+                            .acquire_text_query_upfront()
+                            .await
+                            .map_err(text_query_error)?,
+                    )
+                } else {
+                    None
+                };
                 let issued_at = context.pagination_now();
                 let bound = self.bind_current_index(context).await?;
                 resource_ref =
@@ -1066,6 +1077,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                             &fields,
                             top_k,
                             filter,
+                            text_permit,
                         )
                         .await;
                     let (mut candidates, obs) = match query_result {
@@ -1074,7 +1086,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                             let io = snapshot.io_snapshot();
                             bytes_read = bytes_read.saturating_add(io.read_bytes);
                             io_read_ops = io_read_ops.saturating_add(io.read_ops);
-                            return Err(err.into());
+                            return Err(text_query_error(err));
                         }
                     };
                     mode = obs.mode;
@@ -1084,6 +1096,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     index_used = obs.index_used;
                     fallback_reason = obs.fallback_reason;
                     rows_read = obs.rows_read;
+                    text = obs.text;
                     let next = if candidates.len() > pagination::QUERY_PAGE_SIZE {
                         let matches = candidates
                             .iter()
@@ -1169,12 +1182,22 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 top_k: top_k_requested,
                 returned_count,
                 rows_read,
+                text,
                 bytes_read,
                 io_read_ops,
                 duration_ns,
             });
             execution
         })
+    }
+}
+
+fn text_query_error(error: VectorDatasetError) -> VectorServiceError {
+    match error {
+        VectorDatasetError::TextQuerySaturated => {
+            ProtocolError::new(ErrorCode::ServiceUnavailable, "Vector service is temporarily overloaded").into()
+        }
+        other => other.into(),
     }
 }
 
