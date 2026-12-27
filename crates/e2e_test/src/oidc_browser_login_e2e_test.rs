@@ -393,8 +393,8 @@ fn console_session(response: &reqwest::Response, context: &str) -> TestResult<Pa
     Ok(session)
 }
 
-/// Assert that a callback was refused with `status` and handed out no session.
-async fn assert_login_refused(response: reqwest::Response, status: StatusCode, context: &str) -> TestResult {
+/// Assert that a callback was refused with `status` and handed out no session. Returns the error body.
+async fn assert_login_refused(response: reqwest::Response, status: StatusCode, context: &str) -> TestResult<String> {
     assert_eq!(response.status(), status, "{context}: unexpected status");
     assert!(
         !response.headers().contains_key(header::LOCATION),
@@ -404,7 +404,7 @@ async fn assert_login_refused(response: reqwest::Response, status: StatusCode, c
     for leak in ["accessKey", "sessionToken", CLIENT_SECRET] {
         assert!(!body.contains(leak), "{context}: response exposes {leak}");
     }
-    Ok(())
+    Ok(body)
 }
 
 fn assert_access_denied<T: std::fmt::Debug, E: ProvideErrorMetadata + std::fmt::Debug>(
@@ -573,7 +573,11 @@ async fn browser_login_requires_a_mapped_policy() -> TestResult {
         ("group path", json!([format!("/{TEAM_POLICY}")])),
     ] {
         let response = harness.login(json!({"groups": groups})).await?;
-        assert_login_refused(response, StatusCode::BAD_REQUEST, context).await?;
+        let body = assert_login_refused(response, StatusCode::BAD_REQUEST, context).await?;
+        assert!(
+            body.contains("OIDC policy mapping did not resolve to current policies"),
+            "{context}: unexpected error: {body}"
+        );
     }
 
     let response = harness.login(json!({"groups": ["no-such-policy", TEAM_POLICY]})).await?;
