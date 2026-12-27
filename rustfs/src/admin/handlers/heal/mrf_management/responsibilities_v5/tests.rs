@@ -77,7 +77,9 @@ fn filtered_pages_continue_without_reusing_stale_owner_or_generation() {
             generation,
             ..next.clone()
         };
-        let error = consume_page(&node, changed, Some(&position), None, &mut rows).expect_err("generation changed");
+        let Err(error) = consume_page(&node, changed, Some(&position), None, &mut rows) else {
+            panic!("accepted a page from a different owner or generation");
+        };
         assert_eq!(error.code().as_str(), "InvalidPageToken");
         assert!(rows.is_empty());
     }
