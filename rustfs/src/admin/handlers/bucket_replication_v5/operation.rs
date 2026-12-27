@@ -454,7 +454,9 @@ impl Operation for ListOperationResultsV5Handler {
         }
         if let Some((kind, id)) = batch::parse_operation(name) {
             let receipt = batch::get(&req, &store, kind, id).await?;
-            authorize(&req, AdminAction::GetGroupAdminAction).await?;
+            if kind == batch::Kind::Groups {
+                authorize(&req, AdminAction::GetGroupAdminAction).await?;
+            }
             let state = query
                 .filter
                 .as_deref()
