@@ -7,8 +7,9 @@
 use super::{
     admin_v5::{etag_mismatch, read_json_body, read_json_body_with_validated_query},
     mutation_receipt_v5::{Admission, Request},
+    operation_claims_v5::credential_digest,
     pagination_v5::parse_query,
-    plugin_delegation::{owner, response, storage_error},
+    plugin_delegation::{authorized_owner, owner, response, storage_error},
 };
 use crate::admin::{
     operation::{AdminRequest, AdminResponse, Operation},
@@ -154,7 +155,10 @@ fn delegation_view(record: &Delegation) -> S3Result<Value> {
 }
 
 async fn create(req: &mut AdminRequest) -> S3Result<AdminResponse> {
-    let (iam, user) = owner(req, AdminAction::CreatePluginDelegationAction).await?;
+    let (iam, credentials) = authorized_owner(req, AdminAction::CreatePluginDelegationAction).await?;
+    // Original-user authorization resolves IAM directly, without populating ReqInfo.
+    let caller = credential_digest(&credentials);
+    let user = credentials.access_key;
     let query: CreateQuery = parse_query(req.uri().query())?;
     let signed = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
     // Take the same durable signing snapshot as the compatible endpoint before
@@ -168,7 +172,7 @@ async fn create(req: &mut AdminRequest) -> S3Result<AdminResponse> {
     let created = now()?;
     scope.validate(created).map_err(storage_error)?;
     let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-    let receipt = Request::new(req, "CreatePluginDelegation", query.request_id.as_deref(), &scope)?;
+    let receipt = Request::for_owner(req, "CreatePluginDelegation", query.request_id.as_deref(), &scope, || Ok(caller))?;
     let record = match receipt.begin(&store).await? {
         Admission::Replay(reference) => {
             let id = reference["id"].as_str().ok_or_else(|| s3_error!(ServiceUnavailable))?;
@@ -217,7 +221,9 @@ impl Operation for PluginDelegationV5Handler {
                 if req.method() != Method::POST {
                     return Err(s3_error!(MethodNotAllowed));
                 }
-                let (iam, user) = owner(&req, AdminAction::RevokePluginDelegationAction).await?;
+                let (iam, credentials) = authorized_owner(&req, AdminAction::RevokePluginDelegationAction).await?;
+                let caller = credential_digest(&credentials);
+                let user = credentials.access_key;
                 let body: Revoke = read_json_body(&mut req).await?;
                 let id = delegation_id(req.uri().path(), ":revoke")?;
                 let record = iam.read_owned_plugin_delegation(&user, id).await.map_err(storage_error)?;
@@ -225,7 +231,13 @@ impl Operation for PluginDelegationV5Handler {
                     return Err(etag_mismatch());
                 }
                 let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-                let receipt = Request::new(&req, "RevokePluginDelegation", body.request_id.as_deref(), &(id, &body.revision))?;
+                let receipt = Request::for_owner(
+                    &req,
+                    "RevokePluginDelegation",
+                    body.request_id.as_deref(),
+                    &(id, &body.revision),
+                    || Ok(caller),
+                )?;
                 let empty = json!({});
                 if let Admission::Fresh(permit) = receipt.begin(&store).await? {
                     iam.revoke_plugin_delegation(&user, id).await.map_err(storage_error)?;
