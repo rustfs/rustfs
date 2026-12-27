@@ -2371,6 +2371,14 @@ impl MrfRuntime {
     }
 
     async fn flush(&mut self) -> bool {
+        self.flush_with_options(false).await
+    }
+
+    async fn flush_fencing_checkpoint(&mut self) -> bool {
+        self.flush_with_options(true).await
+    }
+
+    async fn flush_with_options(&mut self, force_checkpoint_publication: bool) -> bool {
         let flush_started = Instant::now();
         // A new snapshot or compatibility mirror must never replace an owner
         // whose lifecycle records this process could not read completely.
@@ -2493,7 +2501,10 @@ impl MrfRuntime {
         histogram!("rustfs_heal_mrf_flush_component_bytes", "component" => "lifecycle")
             .record(metric_f64(lifecycle_checkpoint.as_ref().map_or(0, |bytes| bytes.len())));
         let checkpoint_started = Instant::now();
-        let checkpoint_needed = !authoritative.is_empty() || history.is_some() || self.partial_writes.admission_log.has_segments;
+        let checkpoint_needed = force_checkpoint_publication
+            || !authoritative.is_empty()
+            || history.is_some()
+            || self.partial_writes.admission_log.has_segments;
         let (committed_persisted, committed_on_disk) = if !checkpoint_needed {
             (true, false)
         } else {
@@ -3819,14 +3830,22 @@ async fn complete_mrf_replay_retry(
             let replayed = replay.replayed;
             runtime.adopt_replay_outcome(replay);
             runtime.new_since_flush = 0;
+            let had_buffered_live = !buffered_live.is_empty();
             if retry.requires_fence {
                 runtime.dirty = true;
-                let flushed = runtime.flush().await;
-                if runtime.runtime_checkpoint.is_none() && !flushed {
+                let _ = runtime.flush_fencing_checkpoint().await;
+                if runtime.runtime_checkpoint.is_none() {
                     // A delayed manifest CAS may have committed between readback and
-                    // fencing publication, or the disk failed transiently again. Stay
-                    // failed-closed, preserve live intents in the queue, and retry
-                    // until a fresh owner checkpoint fences it.
+                    // fencing publication, or disks failed transiently again. Release
+                    // uncommitted replayed leases, discard replayed queue entries so
+                    // retries never duplicate or crowd out live intents, and stay
+                    // failed-closed until a rotated fencing manifest commits on disk.
+                    for intent in runtime.partial_writes.intents() {
+                        rustfs_common::mrf_channel::release_mrf_intent(intent);
+                    }
+                    runtime.partial_writes = PartialWrites::with_runtime(manager.runtime().clone());
+                    runtime.queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.queue_max_bytes);
+                    runtime.durable_replay_anchors.clear();
                     for intent in buffered_live {
                         let _ = runtime.queue.try_push_typed(intent);
                     }
@@ -3839,13 +3858,21 @@ async fn complete_mrf_replay_retry(
                     return;
                 }
                 retry.requires_fence = false;
-            }
-            for intent in buffered_live {
-                runtime.admit_best_effort(intent);
-            }
-            runtime.dirty |= runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0;
-            if runtime.dirty {
-                runtime.flush().await;
+                for intent in buffered_live {
+                    runtime.admit_best_effort(intent);
+                }
+                if had_buffered_live {
+                    runtime.dirty = true;
+                    runtime.flush().await;
+                }
+            } else {
+                for intent in buffered_live {
+                    runtime.admit_best_effort(intent);
+                }
+                runtime.dirty |= runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0;
+                if runtime.dirty {
+                    runtime.flush().await;
+                }
             }
             let attempts = retry.attempts.saturating_add(1);
             *startup_retry = None;

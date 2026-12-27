@@ -1434,30 +1434,71 @@ fn acquire_bucket_resync_transaction_lock<'a>(
     })
 }
 
+fn is_benign_missing_bucket_resync_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::BucketNotFound(_)
+            | Error::VolumeNotFound
+            | Error::ConfigNotFound
+            | Error::FileNotFound
+            | Error::ObjectNotFound(_, _)
+            | Error::FileVersionNotFound
+    )
+}
+
+fn is_permanent_bucket_resync_reconcile_error(error: &Error) -> bool {
+    match error {
+        Error::CorruptedFormat
+        | Error::CorruptedBackend
+        | Error::FileCorrupt
+        | Error::BucketNameInvalid(_)
+        | Error::InvalidArgument(_, _, _) => true,
+        Error::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
 async fn reconcile_single_bucket_resync_target_intents(
     pool: &Arc<ecstore_bucket::replication::DynReplicationPool>,
     bucket: &str,
     shutdown: &CancellationToken,
 ) -> Result<()> {
-    let status = pool.read_durable_bucket_resync_status(bucket).await?;
+    let status = match pool.read_durable_bucket_resync_status(bucket).await {
+        Ok(status) => status,
+        Err(err) if is_benign_missing_bucket_resync_error(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
     if status.targets_map.is_empty() {
         return Ok(());
     }
     let transaction_guard = acquire_bucket_resync_transaction_lock(bucket, shutdown).await?;
-    let status = pool.read_durable_bucket_resync_status(bucket).await?;
+    let status = match pool.read_durable_bucket_resync_status(bucket).await {
+        Ok(status) => status,
+        Err(err) if is_benign_missing_bucket_resync_error(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
     if status.targets_map.is_empty() {
         return Ok(());
     }
-    let metadata = ecstore_bucket::metadata_sys::get_config_from_disk(bucket).await?;
+    let metadata = match ecstore_bucket::metadata_sys::get_config_from_disk(bucket).await {
+        Ok(metadata) => metadata,
+        Err(err) if is_benign_missing_bucket_resync_error(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
     let mut targets = if metadata.bucket_targets_config_json.is_empty() {
         ecstore_bucket::target::BucketTargets::default()
     } else {
-        serde_json::from_slice(&metadata.bucket_targets_config_json).map_err(Error::other)?
+        serde_json::from_slice(&metadata.bucket_targets_config_json)
+            .map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))?
     };
     if !apply_active_resync_intents(bucket, &mut targets, &status) {
         return Ok(());
     }
-    let encoded = serde_json::to_vec(&targets).map_err(Error::other)?;
+    let encoded =
+        serde_json::to_vec(&targets).map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))?;
     ecstore_bucket::metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, bucket, encoded).await?;
     Ok(())
 }
@@ -1465,8 +1506,9 @@ async fn reconcile_single_bucket_resync_target_intents(
 pub(crate) type BucketResyncReconcilePartial = (Vec<String>, Vec<(String, Error)>);
 
 /// Reconcile active resync target intents across all `buckets`, isolating per-bucket
-/// errors so one transiently failing bucket never aborts healthy buckets.
-/// Returns `(reconciled_buckets, failed_buckets)`.
+/// errors so one transiently failing bucket never aborts healthy buckets, while
+/// logging and dropping permanently corrupt bucket metadata so retries remain bounded.
+/// Returns `(reconciled_buckets, retryable_failed_buckets)`.
 pub(crate) fn reconcile_bucket_resync_target_intents_partial<'a>(
     buckets: &'a [String],
     shutdown: &'a CancellationToken,
@@ -1485,6 +1527,13 @@ pub(crate) fn reconcile_bucket_resync_target_intents_partial<'a>(
             match reconcile_single_bucket_resync_target_intents(&pool, bucket, shutdown).await {
                 Ok(()) => reconciled.push(bucket.clone()),
                 Err(Error::OperationCanceled) => return Err(Error::OperationCanceled),
+                Err(err) if is_permanent_bucket_resync_reconcile_error(&err) => {
+                    tracing::error!(
+                        bucket,
+                        error = %err,
+                        "Skipping permanent bucket resync target intent reconciliation failure; operator repair required"
+                    );
+                }
                 Err(err) => failed.push((bucket.clone(), err)),
             }
         }

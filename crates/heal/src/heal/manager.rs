@@ -2098,20 +2098,17 @@ impl HealManager {
                     break;
                 }
                 attempts = attempts.saturating_add(1);
-                let result = {
-                    let _admin_start_guard = admin_start_shutdown.lock().await;
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    root_recovery::replay_root_heals_with_handles(
-                        &root_recovery,
-                        &storage,
-                        &active_heals,
-                        &heal_queue,
-                        &retrying_heals,
-                    )
-                    .await
-                };
+                // Disk/quorum inventory and bucket-incarnation checks run outside
+                // `admin_start_shutdown` so concurrent admin heals and `stop()` never stall.
+                let result = root_recovery::replay_root_heals_with_handles(
+                    &root_recovery,
+                    &storage,
+                    &active_heals,
+                    &heal_queue,
+                    &retrying_heals,
+                    Some((&admin_start_shutdown, &cancel)),
+                )
+                .await;
                 match result {
                     Ok(restored) => {
                         if restored > 0 {
@@ -2127,6 +2124,20 @@ impl HealManager {
                             attempts,
                             restored,
                             "Root heal restart recovery succeeded after retry"
+                        );
+                        break;
+                    }
+                    Err(error) if root_recovery::is_permanent_root_recovery_error(&error) => {
+                        counter!("rustfs_heal_root_recovery_retry_total", "result" => "permanent_failure").increment(1);
+                        error!(
+                            target: "rustfs::heal::manager",
+                            event = EVENT_HEAL_MANAGER_STATE,
+                            component = LOG_COMPONENT_HEAL,
+                            subsystem = LOG_SUBSYSTEM_MANAGER,
+                            state = "root_recovery_permanent_failure",
+                            attempts,
+                            error = %error,
+                            "Root heal restart recovery stopped due to permanent error"
                         );
                         break;
                     }

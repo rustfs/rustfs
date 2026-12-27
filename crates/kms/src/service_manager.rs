@@ -180,6 +180,9 @@ pub struct KmsServiceManager {
     state: ArcSwap<RuntimeState>,
     /// Version counter (monotonically increasing)
     version_counter: Arc<AtomicU64>,
+    /// Monotonic configuration/lifecycle revision counter incremented on explicit
+    /// `configure`, `reconfigure`, and `stop` transitions (never on `start` retries).
+    config_revision: AtomicU64,
     /// Mutex to protect lifecycle operations (start, stop, reconfigure)
     /// This ensures only one lifecycle operation happens at a time
     lifecycle_mutex: Arc<Mutex<()>>,
@@ -199,10 +202,21 @@ impl KmsServiceManager {
                 current_service: None,
             }),
             version_counter: Arc::new(AtomicU64::new(0)),
+            config_revision: AtomicU64::new(0),
             lifecycle_mutex: Arc::new(Mutex::new(())),
             deletion_reference_checker: std::sync::RwLock::new(None),
             audit_sink: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Monotonic revision counter incremented on every `configure`, `reconfigure`, or `stop`.
+    pub fn config_revision(&self) -> u64 {
+        self.config_revision.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check of whether a live KMS service version is currently running.
+    pub fn is_running(&self) -> bool {
+        self.state.load().current_service.is_some()
     }
 
     /// Install the sink that receives an audit record for every KMS
@@ -316,6 +330,7 @@ impl KmsServiceManager {
             status: KmsServiceStatus::Configured,
             current_service: None,
         }));
+        self.config_revision.fetch_add(1, Ordering::AcqRel);
 
         debug!(
             event = EVENT_KMS_SERVICE_STATE,
@@ -325,6 +340,43 @@ impl KmsServiceManager {
             "KMS service configured"
         );
         Ok(())
+    }
+
+    /// Configure KMS only if no lifecycle revision has occurred since `expected_revision`
+    /// and no service is currently running. Returns `Ok(Some(new_revision))` when applied,
+    /// or `Ok(None)` when superseded by a concurrent operator lifecycle action.
+    pub async fn configure_if_revision(&self, expected_revision: u64, new_config: KmsConfig) -> Result<Option<u64>> {
+        new_config.validate()?;
+        let _guard = self.lifecycle_mutex.lock().await;
+        if self.config_revision.load(Ordering::Acquire) != expected_revision {
+            return Ok(None);
+        }
+        let current = self.state.load_full();
+        if current.current_service.is_some() {
+            return Ok(None);
+        }
+        validate_local_transition(current.config.as_ref(), &new_config)?;
+        self.state.store(Arc::new(RuntimeState {
+            config: Some(new_config),
+            status: KmsServiceStatus::Configured,
+            current_service: None,
+        }));
+        let next_revision = self.config_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok(Some(next_revision))
+    }
+
+    /// Start KMS only if `config_revision` still matches `expected_revision`.
+    /// Returns `Ok(false)` when superseded by a concurrent `configure`, `reconfigure`, or `stop`.
+    pub async fn start_if_revision(&self, expected_revision: u64) -> Result<bool> {
+        let _guard = self.lifecycle_mutex.lock().await;
+        if self.config_revision.load(Ordering::Acquire) != expected_revision {
+            return Ok(false);
+        }
+        if self.state.load().current_service.is_some() {
+            return Ok(true);
+        }
+        self.start_internal().await?;
+        Ok(true)
     }
 
     /// Start KMS service with current configuration
@@ -442,6 +494,7 @@ impl KmsServiceManager {
             },
             current_service: None,
         }));
+        self.config_revision.fetch_add(1, Ordering::AcqRel);
 
         // Shut down the stopped version's credential renewal task before
         // reporting stopped, so stop deterministically recycles the background
@@ -510,6 +563,7 @@ impl KmsServiceManager {
                 persist().await?;
 
                 self.publish_running(new_config, new_service_version.clone());
+                self.config_revision.fetch_add(1, Ordering::AcqRel);
 
                 if let Some(old_ver) = old_version {
                     info!(

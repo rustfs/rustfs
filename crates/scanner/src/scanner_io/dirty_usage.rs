@@ -350,30 +350,78 @@ pub fn replay_durable_dirty_usage_producer_record(
     replay_decoded_dirty_usage_record(&record)
 }
 
+fn merge_replayed_dirty_usage_scope(target: &mut DirtyUsageBucketScope, incoming: DirtyUsageBucketScope) {
+    let escalate = match (&mut *target, incoming) {
+        (DirtyUsageBucketScope::WholeBucket, _) => false,
+        (slot, DirtyUsageBucketScope::WholeBucket) => {
+            *slot = DirtyUsageBucketScope::WholeBucket;
+            false
+        }
+        (DirtyUsageBucketScope::TopLevelEntries(existing), DirtyUsageBucketScope::TopLevelEntries(more)) => {
+            existing.extend(more);
+            existing.len() > MAX_DIRTY_USAGE_TOP_LEVEL_ENTRIES_PER_BUCKET
+        }
+    };
+    if escalate {
+        *target = DirtyUsageBucketScope::WholeBucket;
+    }
+}
+
 fn replay_decoded_dirty_usage_record(
     record: &ScannerDurableDirtyUsageReplayRecord,
 ) -> std::result::Result<ScannerDirtyUsageState, ScannerDurableDirtyUsageReplayError> {
     let replay = validate_durable_dirty_usage_replay_record(record)?;
     let max_generation = replay.iter().map(|entry| entry.generation).max().unwrap_or(0);
+    let prior_global_generation = DIRTY_USAGE_BUCKET_GENERATION.load(Ordering::Acquire);
     set_dirty_usage_generation_floor(max_generation)?;
     let pending = {
         let mut dirty_buckets = dirty_usage_buckets();
         let mut dirty_scopes = dirty_usage_bucket_scopes();
         let mut producer_identities = dirty_usage_producer_identities();
         let mut coverage = 0_u64;
+        // When deferred startup replay runs while live mutations are already
+        // buffered in `dirty_buckets`, keep per-bucket generations strictly
+        // monotonic above `prior_global_generation` and merge scopes/identities
+        // instead of clobbering live state. When `dirty_buckets` is empty (cold
+        // startup), preserve exact persisted generations (`DIRTY_USAGE_REMOVAL_GENERATION`
+        // below fences any concurrent listing window).
+        let deferred_with_live_buckets = !dirty_buckets.is_empty();
         for entry in replay {
-            dirty_buckets.insert(entry.bucket.clone(), entry.generation);
-            dirty_scopes.insert(entry.bucket.clone(), entry.scope);
+            let effective_generation = if deferred_with_live_buckets
+                && (dirty_buckets.contains_key(&entry.bucket) || entry.generation <= prior_global_generation)
+            {
+                advance_generation(&DIRTY_USAGE_BUCKET_GENERATION)
+            } else {
+                entry.generation
+            };
+            dirty_buckets
+                .entry(entry.bucket.clone())
+                .and_modify(|current_gen| *current_gen = (*current_gen).max(effective_generation))
+                .or_insert(effective_generation);
+            match dirty_scopes.get_mut(&entry.bucket) {
+                Some(existing_scope) => merge_replayed_dirty_usage_scope(existing_scope, entry.scope),
+                None => {
+                    dirty_scopes.insert(entry.bucket.clone(), entry.scope);
+                }
+            }
             coverage |= entry.coverage;
-            producer_identities.insert(
-                entry.bucket,
-                DirtyUsageProducerIdentityState {
-                    first_generation: entry.generation,
-                    last_generation: entry.generation,
-                    fully_identified: true,
-                    durable_replayed: true,
-                },
-            );
+            match producer_identities.get_mut(&entry.bucket) {
+                Some(existing_id) => {
+                    existing_id.first_generation = existing_id.first_generation.min(entry.generation);
+                    existing_id.last_generation = existing_id.last_generation.max(effective_generation);
+                }
+                None => {
+                    producer_identities.insert(
+                        entry.bucket,
+                        DirtyUsageProducerIdentityState {
+                            first_generation: entry.generation,
+                            last_generation: effective_generation,
+                            fully_identified: true,
+                            durable_replayed: true,
+                        },
+                    );
+                }
+            }
         }
         DIRTY_USAGE_PRODUCER_COVERAGE.fetch_or(coverage, Ordering::AcqRel);
         advance_generation(&DIRTY_USAGE_REMOVAL_GENERATION);

@@ -25,6 +25,17 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{LazyLock, Mutex};
+
+#[cfg(feature = "core")]
+static PROD_FUZZ_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+#[cfg(feature = "core")]
+static PROD_FUZZ_RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread fuzz tokio runtime")
+});
 
 const MIN_BACKOFF_MS: u64 = 250;
 const MAX_BACKOFF_MS: u64 = 30_000;
@@ -531,15 +542,238 @@ fn check_bug9b_pool_maintenance_fail_closed_fence(seed: MaintenanceSeed, boot_tr
     let _ = accepted_writes;
 }
 
+#[cfg(feature = "core")]
+fn map_fuzz_producer(idx: u8) -> rustfs_scanner::SegmentInvalidationProducerIdentity {
+    use rustfs_scanner::SegmentInvalidationProducerIdentity as P;
+    match idx % 7 {
+        0 => P::PutObject,
+        1 => P::DeleteObject,
+        2 => P::DeleteMarker,
+        3 => P::CompleteMultipartUpload,
+        4 => P::ObjectMetadata,
+        5 => P::Replication,
+        _ => P::DirectoryObject,
+    }
+}
+
+#[cfg(feature = "core")]
+fn check_production_scanner_dirty_replay_monotonicity(raw: &[u8], persisted_dirty_mask: u8, ops: &[DirtyJournalOp]) {
+    let _serial = PROD_FUZZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Raw byte decoder resilience against production `replay_durable_dirty_usage_producer_record`.
+    let _ = rustfs_scanner::replay_durable_dirty_usage_producer_record(raw);
+
+    // Clear any prior dirty-usage state before exercising deterministic merge semantics.
+    let initial = rustfs_scanner::scanner_dirty_usage_state();
+    if initial.generation > 0 {
+        let _ = rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), initial.generation);
+    }
+
+    // 2. Build a real persisted replay payload via `encode_durable_dirty_usage_producer_replay_record`.
+    let mut persisted_entries = Vec::new();
+    let mut expected_buckets = BTreeSet::new();
+    for b in 0..4u8 {
+        if (persisted_dirty_mask & (1 << b)) != 0 {
+            let bucket = format!("fuzz-dirty-bucket-{b}");
+            expected_buckets.insert(bucket.clone());
+            let mut producers = BTreeSet::new();
+            producers.insert(map_fuzz_producer(b));
+            let scope = if b % 2 == 0 {
+                let mut entries = BTreeSet::new();
+                entries.insert(format!("persisted-p{b}"));
+                rustfs_scanner::ScannerDurableDirtyUsageReplayScope::TopLevelEntries { entries }
+            } else {
+                rustfs_scanner::ScannerDurableDirtyUsageReplayScope::WholeBucket
+            };
+            persisted_entries.push(rustfs_scanner::ScannerDurableDirtyUsageReplayEntry {
+                bucket,
+                generation: u64::from(b) + 1,
+                scope,
+                producers,
+            });
+        }
+    }
+    let encoded_persisted = if persisted_entries.is_empty() {
+        None
+    } else {
+        Some(
+            rustfs_scanner::encode_durable_dirty_usage_producer_replay_record(persisted_entries)
+                .expect("valid persisted replay entries must encode"),
+        )
+    };
+
+    // 3. Drive real `record_dirty_usage_object_from_producer` calls BEFORE and AFTER
+    // deferred `replay_durable_dirty_usage_producer_record`, verifying monotonic
+    // per-bucket generations (same-bucket live generation NEVER regresses!).
+    let mut replay_done = encoded_persisted.is_none();
+    let mut max_seen_bucket_gen: BTreeMap<String, u64> = BTreeMap::new();
+
+    for op in ops.iter().take(24) {
+        match *op {
+            DirtyJournalOp::LiveMutateBucket { bucket_id } => {
+                let b = bucket_id % 4;
+                let bucket = format!("fuzz-dirty-bucket-{b}");
+                let obj = format!("live-p{}/obj-{}", bucket_id % 5, bucket_id);
+                rustfs_scanner::record_dirty_usage_object_from_producer(&bucket, &obj, map_fuzz_producer(bucket_id));
+                expected_buckets.insert(bucket.clone());
+                let cur_gen = rustfs_scanner::scanner_dirty_usage_bucket_generation(&bucket)
+                    .expect("mutated bucket must have an active dirty generation");
+                if let Some(&prev) = max_seen_bucket_gen.get(&bucket) {
+                    assert!(cur_gen >= prev, "live dirty generation regressed for {bucket}: {cur_gen} < {prev}");
+                }
+                max_seen_bucket_gen.insert(bucket, cur_gen);
+            }
+            DirtyJournalOp::StartupReplayRetry { disk_healthy } if !replay_done && disk_healthy => {
+                if let Some(bytes) = encoded_persisted.as_deref() {
+                    let before_global = rustfs_scanner::scanner_dirty_usage_state().generation;
+                    let after_state = rustfs_scanner::replay_durable_dirty_usage_producer_record(bytes)
+                        .expect("encoded durable dirty replay record must replay cleanly");
+                    assert!(
+                        after_state.generation >= before_global,
+                        "global dirty generation regressed during deferred replay"
+                    );
+                    for (bucket, &prev_gen) in &max_seen_bucket_gen {
+                        let post_gen = rustfs_scanner::scanner_dirty_usage_bucket_generation(bucket)
+                            .expect("live dirty bucket must remain dirty after deferred replay");
+                        assert!(
+                            post_gen >= prev_gen,
+                            "deferred dirty replay regressed live bucket generation for {bucket}: {post_gen} < {prev_gen}"
+                        );
+                    }
+                    replay_done = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !replay_done && let Some(bytes) = encoded_persisted.as_deref() {
+        let _ = rustfs_scanner::replay_durable_dirty_usage_producer_record(bytes)
+            .expect("terminal durable dirty replay must succeed");
+    }
+
+    for bucket in &expected_buckets {
+        assert!(
+            rustfs_scanner::scanner_dirty_usage_bucket_generation(bucket).is_some(),
+            "expected dirty bucket {bucket} missing after deferred replay + live mutations"
+        );
+    }
+
+    let end_state = rustfs_scanner::scanner_dirty_usage_state();
+    if end_state.generation > 0 {
+        let _ =
+            rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), end_state.generation);
+    }
+}
+
+#[cfg(feature = "core")]
+fn check_production_kms_revision_guard(ops: &[ServiceOverrideOp]) {
+    use rustfs_kms::{KmsConfig, KmsServiceManager, KmsServiceStatus};
+
+    PROD_FUZZ_RT.block_on(async {
+        let sm = KmsServiceManager::new();
+        let boot_cfg = KmsConfig::static_kms("boot-key".to_string(), "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_string());
+        let admin_cfg =
+            KmsConfig::static_kms("admin-key".to_string(), "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=".to_string());
+
+        let mut expected_rev = sm.config_revision();
+        let mut boot_applied = false;
+        let mut admin_took_over = false;
+
+        for op in ops.iter().take(16) {
+            match *op {
+                ServiceOverrideOp::AdminConfigureOverride => {
+                    if sm.is_running() {
+                        sm.reconfigure(admin_cfg.clone())
+                            .await
+                            .expect("admin reconfigure static KMS succeeds");
+                    } else {
+                        let _ = sm.stop().await;
+                        sm.reconfigure(admin_cfg.clone())
+                            .await
+                            .expect("admin reconfigure from non-running state succeeds");
+                    }
+                    admin_took_over = true;
+                    assert_ne!(sm.config_revision(), expected_rev);
+                }
+                ServiceOverrideOp::RetryTick { storage_ok, start_ok } => {
+                    if !storage_ok {
+                        sm.record_initialization_error("transient storage read error").await;
+                        continue;
+                    }
+                    if !boot_applied {
+                        match sm
+                            .configure_if_revision(expected_rev, boot_cfg.clone())
+                            .await
+                            .expect("valid static cfg")
+                        {
+                            Some(next_rev) => {
+                                assert!(!admin_took_over, "boot configure must never succeed after admin takeover");
+                                expected_rev = next_rev;
+                                boot_applied = true;
+                            }
+                            None => {
+                                assert!(admin_took_over || sm.is_running());
+                                continue;
+                            }
+                        }
+                    }
+                    if start_ok {
+                        let started = sm.start_if_revision(expected_rev).await.expect("valid static start");
+                        if admin_took_over {
+                            assert!(!started, "boot start_if_revision must yield after admin takeover");
+                        } else {
+                            assert!(started);
+                            assert!(sm.is_running());
+                            assert_eq!(sm.get_status().await, KmsServiceStatus::Running);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = sm.stop().await;
+    });
+}
+
+#[cfg(feature = "core")]
+fn check_production_replication_wire_and_force_delete(raw: &[u8]) {
+    let _ = rustfs_replication::decode_resync_file(raw);
+    let _ = rustfs_replication::decode_mrf_file(raw);
+
+    let local_commit = raw.first().copied().unwrap_or(0) & 1 == 1;
+    let has_op_id = raw.get(1).copied().unwrap_or(0) & 1 == 1;
+    let entry = rustfs_replication::MrfReplicateEntry {
+        bucket: "fuzz-repl-bucket".to_string(),
+        object: "fuzz-repl-obj".to_string(),
+        force_delete: true,
+        force_delete_id: has_op_id.then(uuid::Uuid::nil),
+        force_delete_local_commit: local_commit,
+        target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+        ..Default::default()
+    };
+    let encoded = rustfs_replication::encode_mrf_file(std::slice::from_ref(&entry)).expect("encode MRF entry");
+    let decoded = rustfs_replication::decode_mrf_file(&encoded).expect("decode MRF entry");
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].force_delete_id.is_some(), has_op_id);
+    assert_eq!(decoded[0].force_delete_local_commit, local_commit);
+    assert_eq!(
+        decoded[0].force_delete_id.is_some() && decoded[0].force_delete_local_commit && !decoded[0].target_arns.is_empty(),
+        local_commit && has_op_id
+    );
+}
+
 pub fn fuzz_startup_latch_recovery(data: &[u8]) {
+    #[cfg(feature = "core")]
+    check_production_replication_wire_and_force_delete(data);
+
     // Property 0: capped exponential backoff bounds & monotonicity across all retry loops.
-    for triple in data.chunks_exact(3).take(64) {
+    for triple in data.as_chunks::<3>().0.iter().take(64) {
         let base = u64::from(triple[0]).max(1).saturating_mul(10).max(MIN_BACKOFF_MS);
         let attempt = u32::from(triple[1]);
         let max_cap = MAX_BACKOFF_MS.max(base);
         let d0 = capped_backoff_ms(base, attempt, max_cap);
         let d1 = capped_backoff_ms(base, attempt.saturating_add(1), max_cap);
-        assert!(d0 >= base && d0 <= max_cap);
+        assert!((base..=max_cap).contains(&d0));
         assert!(d1 >= d0);
     }
 
@@ -547,6 +781,12 @@ pub fn fuzz_startup_latch_recovery(data: &[u8]) {
     let Ok(input) = SiblingLatchFuzzInput::arbitrary(&mut u) else {
         return;
     };
+
+    #[cfg(feature = "core")]
+    {
+        check_production_scanner_dirty_replay_monotonicity(data, input.persisted_dirty_mask, &input.journal_ops);
+        check_production_kms_revision_guard(&input.kms_ops);
+    }
 
     check_bug1_mrf_guarded_fence(&input.mrf_ops);
     check_bug3_root_heal_retry(input.root_heal_initial_failures, input.root_heal_count);

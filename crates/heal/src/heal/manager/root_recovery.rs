@@ -22,7 +22,7 @@ use super::*;
 use crate::heal::outcome::HealExecutionOutcome;
 use crate::heal::resume::CheckpointManager;
 use crate::heal::storage_api::owner::{EcstoreConditionalFileUpdate, EcstoreDiskAPI, EcstoreDiskBytes};
-use crate::heal::{DiskStore, RUSTFS_META_BUCKET};
+use crate::heal::{DiskStore, EcstoreError, RUSTFS_META_BUCKET};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -1689,16 +1689,28 @@ impl RootHealRecovery {
     }
 }
 
+pub(super) fn is_permanent_root_recovery_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Config(_)
+            | Error::Serialization(_)
+            | Error::InvalidCheckpoint(_)
+            | Error::InvalidClientToken
+            | Error::Disk(DiskError::FileCorrupt | DiskError::FileAccessDenied)
+    )
+}
+
 pub(super) async fn replay_root_heals_with_handles(
     root_recovery: &RootHealRecovery,
     storage: &Arc<dyn HealStorageAPI>,
     active_heals: &Mutex<HashMap<String, Arc<HealTask>>>,
     heal_queue: &Mutex<PriorityHealQueue>,
     retrying_heals: &Mutex<HashMap<String, RetryingHeal>>,
+    admin_gate: Option<(&Mutex<()>, &CancellationToken)>,
 ) -> Result<usize> {
-    // Decode every record before admitting anything. These are already
-    // accepted responsibilities, so restore distinct IDs even when their
-    // paths overlap or the configured admission capacity has changed.
+    // Phase 1 (lock-free I/O): decode durable records and validate bucket
+    // incarnations WITHOUT holding `admin_start_shutdown` or runtime state locks,
+    // so concurrent admin heals and `HealManager::stop()` never block on disk I/O.
     let inventory = root_recovery.inventory().await?;
     for (task_id, reason) in &inventory.conflicted {
         warn!(
@@ -1731,11 +1743,28 @@ pub(super) async fn replay_root_heals_with_handles(
                         .await?;
                     continue;
                 }
+                Err(Error::Storage(EcstoreError::BucketNotFound(_) | EcstoreError::VolumeNotFound))
+                | Err(Error::Disk(DiskError::VolumeNotFound)) => {
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
         }
         requests.push(request);
     }
+
+    // Phase 2 (microsecond in-memory commit): acquire `admin_start_shutdown`
+    // only across the in-memory duplicate/overlap checks and queue insertion.
+    let _admin_guard = match admin_gate {
+        Some((gate, cancel)) => {
+            let guard = gate.lock().await;
+            if cancel.is_cancelled() {
+                return Ok(0);
+            }
+            Some(guard)
+        }
+        None => None,
+    };
     let active = active_heals.lock().await;
     let mut queue = heal_queue.lock().await;
     let retrying = retrying_heals.lock().await;
@@ -1758,8 +1787,53 @@ pub(super) async fn replay_root_heals_with_handles(
             });
         match existing {
             Some(true) => continue,
-            Some(false) => return Err(Error::Other(format!("Conflicting root heal recovery task {}", request.id))),
+            Some(false) => {
+                if admin_gate.is_some() {
+                    warn!(
+                        target: "rustfs::heal::manager",
+                        event = EVENT_HEAL_MANAGER_STATE,
+                        component = LOG_COMPONENT_HEAL,
+                        subsystem = LOG_SUBSYSTEM_MANAGER,
+                        task_id = %request.id,
+                        result = "conflicting_live_task_skipped",
+                        "Skipping delayed root heal recovery task due to conflicting live task id"
+                    );
+                    continue;
+                }
+                return Err(Error::Other(format!("Conflicting root heal recovery task {}", request.id)));
+            }
             None => {}
+        }
+        // During delayed background retry, a newer admin heal may have already
+        // been admitted for an overlapping scope. Yield to the newer live admin
+        // heal instead of admitting an overlapping stale pre-boot task.
+        if admin_gate.is_some() {
+            let overlapped_by_live_admin = active
+                .values()
+                .map(|task| (&task.heal_type, &task.options, task.source))
+                .chain(
+                    queue
+                        .requests()
+                        .chain(retrying.values().map(|r| &r.request))
+                        .map(|req| (&req.heal_type, &req.options, req.source)),
+                )
+                .any(|(live_type, live_opts, live_source)| {
+                    live_source == HealRequestSource::Admin
+                        && heal_scopes_overlap(&request.heal_type, &request.options, live_type, live_opts)
+                            != OverlapVerdict::Disjoint
+                });
+            if overlapped_by_live_admin {
+                info!(
+                    target: "rustfs::heal::manager",
+                    event = EVENT_HEAL_MANAGER_STATE,
+                    component = LOG_COMPONENT_HEAL,
+                    subsystem = LOG_SUBSYSTEM_MANAGER,
+                    task_id = %request.id,
+                    result = "superseded_by_live_admin_heal",
+                    "Delayed root heal recovery task yielded to overlapping live admin heal"
+                );
+                continue;
+            }
         }
         queue.push(request);
         restored += 1;
@@ -1776,6 +1850,7 @@ impl HealManager {
             &self.active_heals,
             &self.heal_queue,
             &self.retrying_heals,
+            None,
         )
         .await
         .map(|_| ())

@@ -1322,7 +1322,8 @@ mod tests {
         let env = journal_test_env().await;
         let owner = durable_dirty_usage_owner("startup-read-retry:9000").expect("owner");
 
-        // Persist a valid dirty journal prior to simulated node restart.
+        // Persist a valid dirty journal prior to simulated node restart, including
+        // a shared bucket that will also receive live mutations while replay is deferred.
         let mut persisted = JournalState::default();
         persisted.record_mutation(
             "persisted-bucket".to_string(),
@@ -1330,13 +1331,23 @@ mod tests {
             11,
             SegmentInvalidationProducerIdentity::PutObject,
         );
+        persisted.record_mutation(
+            "shared-bucket".to_string(),
+            "persisted-shared/obj",
+            2,
+            SegmentInvalidationProducerIdentity::DeleteObject,
+        );
         assert!(flush_durable_dirty_usage_journal(env.ecstore.clone(), &owner, &persisted).await);
 
         // Clear in-memory scanner dirty state to simulate a fresh process boot.
+        // Under isolated nextest execution `dirty.generation` starts at 0.
         let dirty = rustfs_scanner::scanner_dirty_usage_state();
-        rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), dirty.generation)
-            .expect("clear in-memory dirty state");
+        if dirty.generation > 0 {
+            rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), dirty.generation)
+                .expect("clear in-memory dirty state");
+        }
         assert!(rustfs_scanner::scanner_dirty_usage_bucket_generation("persisted-bucket").is_none());
+        assert!(rustfs_scanner::scanner_dirty_usage_bucket_generation("shared-bucket").is_none());
 
         // Block journal directory traversal across startup to induce a transient read error.
         let mut blocked = Vec::new();
@@ -1378,13 +1389,32 @@ mod tests {
         ));
         changed.notify_one();
 
-        // Record a live mutation while startup replay is still blocked; worker must NOT clobber disk with replay: null.
+        // Record live mutations (including multiple mutations on `shared-bucket` so its
+        // live generation exceeds persisted generation 2) while startup replay is blocked.
+        for idx in 0..4 {
+            rustfs_scanner::record_dirty_usage_object_from_producer(
+                "shared-bucket",
+                &format!("live-shared-{idx}/obj"),
+                SegmentInvalidationProducerIdentity::PutObject,
+            );
+            handle.record_committed_mutation(
+                "shared-bucket",
+                &format!("live-shared-{idx}/obj"),
+                SegmentInvalidationProducerIdentity::PutObject,
+            );
+        }
         rustfs_scanner::record_dirty_usage_object_from_producer(
             "live-bucket",
             "live-prefix/obj",
             SegmentInvalidationProducerIdentity::PutObject,
         );
         handle.record_committed_mutation("live-bucket", "live-prefix/obj", SegmentInvalidationProducerIdentity::PutObject);
+        let live_shared_gen_before_replay =
+            rustfs_scanner::scanner_dirty_usage_bucket_generation("shared-bucket").expect("live shared-bucket generation");
+        assert!(
+            live_shared_gen_before_replay > 2,
+            "live generation ({live_shared_gen_before_replay}) must exceed persisted generation 2 before deferred replay"
+        );
 
         tokio::time::timeout(Duration::from_secs(20), async {
             while shared.failed_attempts.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -1404,7 +1434,7 @@ mod tests {
             std::fs::rename(backup, path).expect("restore journal directory");
         }
 
-        // Worker must replay persisted-bucket, clear replay_pending, merge live-bucket, and flush cleanly.
+        // Worker must replay persisted buckets, clear replay_pending, merge live mutations monotonically, and flush cleanly.
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let done = {
@@ -1424,6 +1454,13 @@ mod tests {
             rustfs_scanner::scanner_dirty_usage_bucket_generation("persisted-bucket").is_some(),
             "persisted dirty bucket must be replayed into scanner once storage recovers"
         );
+        let shared_gen_after_replay =
+            rustfs_scanner::scanner_dirty_usage_bucket_generation("shared-bucket").expect("merged shared-bucket generation");
+        assert!(
+            shared_gen_after_replay >= live_shared_gen_before_replay,
+            "deferred replay must never regress live generation ({shared_gen_after_replay} < {live_shared_gen_before_replay})"
+        );
+
         let bytes = super::super::read_config(env.ecstore.clone(), &durable_dirty_usage_replay_object(&owner))
             .await
             .expect("read recovered journal");
@@ -1432,6 +1469,25 @@ mod tests {
         assert!(!decoded.invalidated);
         assert!(decoded.buckets.contains_key("persisted-bucket"));
         assert!(decoded.buckets.contains_key("live-bucket"));
+        let shared_decoded = decoded.buckets.get("shared-bucket").expect("merged shared-bucket in journal");
+        assert!(shared_decoded.generation >= live_shared_gen_before_replay);
+        match &shared_decoded.scope {
+            super::JournalScope::TopLevelEntries(entries) => {
+                assert!(entries.contains("persisted-shared"), "persisted scope must be preserved");
+                assert!(entries.contains("live-shared-0"), "live scope must be preserved");
+            }
+            super::JournalScope::WholeBucket => {}
+        }
+        assert!(
+            shared_decoded
+                .producers
+                .contains(&SegmentInvalidationProducerIdentity::DeleteObject)
+        );
+        assert!(
+            shared_decoded
+                .producers
+                .contains(&SegmentInvalidationProducerIdentity::PutObject)
+        );
 
         drop(shared);
         drop(handle);
@@ -1440,8 +1496,10 @@ mod tests {
             .expect("worker stops")
             .expect("worker task");
         let dirty = rustfs_scanner::scanner_dirty_usage_state();
-        rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), dirty.generation)
-            .expect("cleanup dirty state");
+        if dirty.generation > 0 {
+            rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), dirty.generation)
+                .expect("cleanup dirty state");
+        }
         assert!(flush_durable_dirty_usage_journal(env.ecstore.clone(), &owner, &JournalState::default()).await);
     }
 }

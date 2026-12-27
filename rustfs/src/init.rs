@@ -619,6 +619,8 @@ pub async fn init_kms_system_with_cancel(
         );
 
         let mut schedule_recovery = false;
+        let mut boot_revision = service_manager.config_revision();
+        let mut boot_config_applied = false;
         match admin::handlers::kms_dynamic::load_kms_config_from_store(store.clone()).await {
             Ok(Some(persisted_config)) => {
                 info!(
@@ -630,19 +632,51 @@ pub async fn init_kms_system_with_cancel(
                     "Loaded persisted KMS configuration"
                 );
 
-                if let Err(e) = configure_and_start_kms(&service_manager, persisted_config, "persisted configuration").await {
-                    let message = format!("Failed to apply persisted KMS configuration: {e}");
-                    service_manager.record_initialization_error(message.clone()).await;
-                    error!(
-                        target: "rustfs::init",
-                        event = "kms_service_state",
-                        component = LOG_COMPONENT_INIT,
-                        subsystem = LOG_SUBSYSTEM_KMS,
-                        state = "persisted_config_failed",
-                        error = %e,
-                        "KMS service state changed; scheduling background recovery"
-                    );
-                    schedule_recovery = true;
+                match service_manager.configure_if_revision(boot_revision, persisted_config).await {
+                    Ok(Some(next_rev)) => {
+                        boot_revision = next_rev;
+                        boot_config_applied = true;
+                        match service_manager.start_if_revision(boot_revision).await {
+                            Ok(true) => {
+                                info!(
+                                    target: "rustfs::init",
+                                    event = "kms_service_state",
+                                    component = LOG_COMPONENT_INIT,
+                                    subsystem = LOG_SUBSYSTEM_KMS,
+                                    state = "started",
+                                    config_source = "persisted configuration",
+                                    "KMS service state changed"
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                error!(
+                                    target: "rustfs::init",
+                                    event = "kms_service_state",
+                                    component = LOG_COMPONENT_INIT,
+                                    subsystem = LOG_SUBSYSTEM_KMS,
+                                    state = "persisted_config_failed",
+                                    error = %e,
+                                    "KMS backend startup failed transiently; scheduling background recovery"
+                                );
+                                schedule_recovery = true;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let message = format!("Failed to validate persisted KMS configuration: {e}");
+                        service_manager.record_initialization_error(message).await;
+                        error!(
+                            target: "rustfs::init",
+                            event = "kms_service_state",
+                            component = LOG_COMPONENT_INIT,
+                            subsystem = LOG_SUBSYSTEM_KMS,
+                            state = "persisted_config_invalid",
+                            error = %e,
+                            "Persisted KMS configuration is invalid"
+                        );
+                    }
                 }
             }
             Ok(None) => {
@@ -680,36 +714,16 @@ pub async fn init_kms_system_with_cancel(
         if schedule_recovery && !cancel.is_cancelled() {
             let dynamic_store = store.dynamic_handle();
             drop(store);
-            tokio::spawn(run_persisted_kms_recovery_with_retry(
+            tokio::spawn(recover_persisted_kms_service_with_retry(
+                service_manager,
+                boot_revision,
+                boot_config_applied,
                 cancel,
                 std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(60),
-                {
-                    let sm = Arc::clone(&service_manager);
-                    move || {
-                        let sm = Arc::clone(&sm);
-                        async move { sm.get_config().await.is_some() }
-                    }
-                },
                 move || {
                     let current = dynamic_store.current();
                     admin::handlers::kms_dynamic::load_kms_config_from_store(current)
-                },
-                {
-                    let sm = Arc::clone(&service_manager);
-                    move |cfg| {
-                        let sm = Arc::clone(&sm);
-                        async move { configure_and_start_kms(&sm, cfg, "persisted configuration").await }
-                    }
-                },
-                {
-                    let sm = Arc::clone(&service_manager);
-                    move |msg| {
-                        let sm = Arc::clone(&sm);
-                        async move {
-                            sm.record_initialization_error(msg).await;
-                        }
-                    }
                 },
             ));
         }
@@ -718,33 +732,18 @@ pub async fn init_kms_system_with_cancel(
     Ok(())
 }
 
-async fn run_persisted_kms_recovery_with_retry<
-    IsConfiguredFn,
-    IsConfiguredFut,
-    LoadFn,
-    LoadFut,
-    StartFn,
-    StartFut,
-    RecordErrFn,
-    RecordErrFut,
->(
+async fn recover_persisted_kms_service_with_retry<LoadFn, LoadFut>(
+    service_manager: std::sync::Arc<rustfs_kms::KmsServiceManager>,
+    mut expected_revision: u64,
+    mut config_applied: bool,
     cancel: tokio_util::sync::CancellationToken,
     initial_backoff: std::time::Duration,
     max_backoff: std::time::Duration,
-    mut is_configured: IsConfiguredFn,
     mut load_config: LoadFn,
-    mut start_kms: StartFn,
-    mut record_error: RecordErrFn,
 ) where
-    IsConfiguredFn: FnMut() -> IsConfiguredFut,
-    IsConfiguredFut: std::future::Future<Output = bool>,
     LoadFn: FnMut() -> LoadFut,
     LoadFut:
         std::future::Future<Output = Result<Option<rustfs_kms::KmsConfig>, admin::handlers::kms_dynamic::KmsConfigLoadError>>,
-    StartFn: FnMut(rustfs_kms::KmsConfig) -> StartFut,
-    StartFut: std::future::Future<Output = std::io::Result<()>>,
-    RecordErrFn: FnMut(String) -> RecordErrFut,
-    RecordErrFut: std::future::Future<Output = ()>,
 {
     let mut backoff = initial_backoff.max(std::time::Duration::from_millis(1));
     let max_backoff = max_backoff.max(backoff);
@@ -757,86 +756,115 @@ async fn run_persisted_kms_recovery_with_retry<
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(backoff) => {}
         }
-        if cancel.is_cancelled() || is_configured().await {
+        if cancel.is_cancelled() || service_manager.is_running() || service_manager.config_revision() != expected_revision {
             break;
         }
         attempts = attempts.saturating_add(1);
-        match load_config().await {
-            Ok(Some(persisted_config)) => {
-                if is_configured().await || cancel.is_cancelled() {
-                    break;
-                }
-                match start_kms(persisted_config).await {
-                    Ok(()) => {
-                        info!(
-                            target: "rustfs::init",
-                            event = "kms_service_state",
-                            component = LOG_COMPONENT_INIT,
-                            subsystem = LOG_SUBSYSTEM_KMS,
-                            state = "persisted_config_recovered",
-                            attempts,
-                            "Persisted KMS configuration recovered after startup retry"
-                        );
-                        break;
-                    }
-                    Err(e) => {
-                        let message = format!("Failed to apply persisted KMS configuration: {e}");
-                        record_error(message.clone()).await;
-                        if last_error.as_deref() != Some(message.as_str()) {
-                            warn!(
+
+        if !config_applied {
+            match load_config().await {
+                Ok(Some(persisted_config)) => {
+                    match service_manager
+                        .configure_if_revision(expected_revision, persisted_config)
+                        .await
+                    {
+                        Ok(Some(next_rev)) => {
+                            expected_revision = next_rev;
+                            config_applied = true;
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let message = format!("Failed to validate persisted KMS configuration: {e}");
+                            service_manager.record_initialization_error(message).await;
+                            error!(
                                 target: "rustfs::init",
                                 event = "kms_service_state",
                                 component = LOG_COMPONENT_INIT,
                                 subsystem = LOG_SUBSYSTEM_KMS,
-                                state = "persisted_config_retry_failed",
+                                state = "persisted_config_invalid_on_retry",
                                 attempts,
                                 error = %e,
-                                "Persisted KMS startup recovery attempt failed"
+                                "Persisted KMS configuration failed validation on retry"
                             );
-                            last_error = Some(message);
+                            break;
                         }
                     }
                 }
-            }
-            Ok(None) => {
-                info!(
-                    target: "rustfs::init",
-                    event = "kms_persisted_config_lookup",
-                    component = LOG_COMPONENT_INIT,
-                    subsystem = LOG_SUBSYSTEM_KMS,
-                    state = "not_found_on_retry",
-                    attempts,
-                    "No persisted KMS configuration present after retry"
-                );
-                break;
-            }
-            Err(e) => {
-                let transient = matches!(
-                    e,
-                    admin::handlers::kms_dynamic::KmsConfigLoadError::StorageUnavailable
-                        | admin::handlers::kms_dynamic::KmsConfigLoadError::StorageRead(_)
-                );
-                let message = format!("Failed to load persisted KMS configuration: {e}");
-                record_error(message.clone()).await;
-                if last_error.as_deref() != Some(message.as_str()) {
-                    warn!(
+                Ok(None) => {
+                    info!(
                         target: "rustfs::init",
                         event = "kms_persisted_config_lookup",
                         component = LOG_COMPONENT_INIT,
                         subsystem = LOG_SUBSYSTEM_KMS,
-                        state = "load_retry_failed",
+                        state = "not_found_on_retry",
                         attempts,
-                        transient,
-                        error = %e,
-                        "Persisted KMS configuration load retry failed"
+                        "No persisted KMS configuration present after retry"
                     );
-                    last_error = Some(message);
-                }
-                if !transient {
                     break;
+                }
+                Err(e) => {
+                    let transient = matches!(
+                        e,
+                        admin::handlers::kms_dynamic::KmsConfigLoadError::StorageUnavailable
+                            | admin::handlers::kms_dynamic::KmsConfigLoadError::StorageRead(_)
+                    );
+                    let message = format!("Failed to load persisted KMS configuration: {e}");
+                    service_manager.record_initialization_error(message.clone()).await;
+                    if last_error.as_deref() != Some(message.as_str()) {
+                        warn!(
+                            target: "rustfs::init",
+                            event = "kms_persisted_config_lookup",
+                            component = LOG_COMPONENT_INIT,
+                            subsystem = LOG_SUBSYSTEM_KMS,
+                            state = "load_retry_failed",
+                            attempts,
+                            transient,
+                            error = %e,
+                            "Persisted KMS configuration load retry failed"
+                        );
+                        last_error = Some(message);
+                    }
+                    if !transient {
+                        break;
+                    }
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                    continue;
                 }
             }
         }
+
+        match service_manager.start_if_revision(expected_revision).await {
+            Ok(true) => {
+                info!(
+                    target: "rustfs::init",
+                    event = "kms_service_state",
+                    component = LOG_COMPONENT_INIT,
+                    subsystem = LOG_SUBSYSTEM_KMS,
+                    state = "persisted_config_recovered",
+                    attempts,
+                    "Persisted KMS configuration recovered after startup retry"
+                );
+                break;
+            }
+            Ok(false) => break,
+            Err(e) => {
+                let message = format!("Failed to start persisted KMS service: {e}");
+                if last_error.as_deref() != Some(message.as_str()) {
+                    warn!(
+                        target: "rustfs::init",
+                        event = "kms_service_state",
+                        component = LOG_COMPONENT_INIT,
+                        subsystem = LOG_SUBSYSTEM_KMS,
+                        state = "persisted_config_retry_failed",
+                        attempts,
+                        error = %e,
+                        "Persisted KMS startup recovery attempt failed"
+                    );
+                    last_error = Some(message);
+                }
+            }
+        }
+
         backoff = backoff.saturating_mul(2).min(max_backoff);
     }
 }
@@ -2002,99 +2030,146 @@ mod tests {
         });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn persisted_kms_recovery_retries_transient_load_and_start_errors_until_recovered() {
-        use super::{Error, run_persisted_kms_recovery_with_retry};
+    #[tokio::test]
+    async fn persisted_kms_recovery_retries_transient_load_and_real_start_failure_until_running() {
+        use super::recover_persisted_kms_service_with_retry;
         use crate::admin::handlers::kms_dynamic::KmsConfigLoadError;
-        use rustfs_kms::KmsConfig;
+        use rustfs_kms::{KmsConfig, KmsServiceManager, KmsServiceStatus};
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        let cancel = tokio_util::sync::CancellationToken::new();
+        // Case 1: `configure` ALREADY succeeded at boot (`config_applied == true`,
+        // `get_config().is_some() == true`), while `start()` failed transiently because
+        // the local key directory parent was temporarily blocked by a regular file.
+        let temp = tempfile::TempDir::new().expect("temp dir for KMS recovery test");
+        let blocker = temp.path().join("blocked-parent");
+        std::fs::write(&blocker, b"not-a-dir").expect("create blocker file");
+        let key_dir = blocker.join("keys");
+        let mut cfg = KmsConfig::local(key_dir.clone());
+        cfg.allow_insecure_dev_defaults = true;
+
+        let sm = Arc::new(KmsServiceManager::new());
+        let boot_rev = sm
+            .configure_if_revision(sm.config_revision(), cfg.clone())
+            .await
+            .expect("configure succeeds in memory")
+            .expect("boot revision assigned");
+        assert!(sm.get_config().await.is_some());
+        assert!(
+            sm.start_if_revision(boot_rev).await.is_err(),
+            "initial start must fail while parent path is blocked by a file"
+        );
+        assert!(!sm.is_running());
+
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let lc = Arc::clone(&load_calls);
+        let sm_bg = Arc::clone(&sm);
+        let handle = tokio::spawn(recover_persisted_kms_service_with_retry(
+            sm_bg,
+            boot_rev,
+            true,
+            tokio_util::sync::CancellationToken::new(),
+            Duration::from_millis(15),
+            Duration::from_millis(60),
+            move || {
+                lc.fetch_add(1, Ordering::SeqCst);
+                async { Ok(None) }
+            },
+        ));
+
+        // Let one retry attempt fail while blocked, then unblock the filesystem path.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!sm.is_running());
+        std::fs::remove_file(&blocker).expect("remove blocker file");
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("background KMS recovery completes")
+            .expect("background KMS recovery joins");
+        assert!(sm.is_running(), "real KmsServiceManager must transition to Running");
+        assert_eq!(sm.get_status().await, KmsServiceStatus::Running);
+        assert_eq!(
+            load_calls.load(Ordering::SeqCst),
+            0,
+            "when boot configure already succeeded, retry must start directly without re-reading disk"
+        );
+
+        // Case 2: initial load failed transiently (`config_applied == false`), then loads & starts.
+        let sm2 = Arc::new(KmsServiceManager::new());
+        let initial_rev2 = sm2.config_revision();
+        let key_dir2 = temp.path().join("recovered-keys");
+        let mut cfg2 = KmsConfig::local(key_dir2);
+        cfg2.allow_insecure_dev_defaults = true;
         let load_attempts = Arc::new(AtomicUsize::new(0));
-        let start_attempts = Arc::new(AtomicUsize::new(0));
-        let recovered = Arc::new(AtomicBool::new(false));
-        let recorded_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-
         let la = Arc::clone(&load_attempts);
-        let sa = Arc::clone(&start_attempts);
-        let rec = Arc::clone(&recovered);
-        let errs = Arc::clone(&recorded_errors);
-
-        run_persisted_kms_recovery_with_retry(
-            cancel,
-            Duration::from_millis(10),
-            Duration::from_millis(40),
-            || async { false },
+        recover_persisted_kms_service_with_retry(
+            Arc::clone(&sm2),
+            initial_rev2,
+            false,
+            tokio_util::sync::CancellationToken::new(),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
             move || {
                 let la = Arc::clone(&la);
+                let cfg2 = cfg2.clone();
                 async move {
                     let n = la.fetch_add(1, Ordering::SeqCst) + 1;
                     if n == 1 {
                         Err(KmsConfigLoadError::StorageUnavailable)
                     } else {
-                        Ok(Some(KmsConfig::default()))
+                        Ok(Some(cfg2))
                     }
-                }
-            },
-            move |_cfg| {
-                let sa = Arc::clone(&sa);
-                let rec = Arc::clone(&rec);
-                async move {
-                    let n = sa.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 1 {
-                        Err(Error::other("vault cold-start timeout"))
-                    } else {
-                        rec.store(true, Ordering::SeqCst);
-                        Ok(())
-                    }
-                }
-            },
-            move |msg| {
-                let errs = Arc::clone(&errs);
-                async move {
-                    errs.lock().expect("errors lock").push(msg);
                 }
             },
         )
         .await;
-
-        assert!(
-            recovered.load(Ordering::SeqCst),
-            "KMS startup recovery must converge after transient errors"
-        );
-        assert_eq!(load_attempts.load(Ordering::SeqCst), 3);
-        assert_eq!(start_attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(recorded_errors.lock().expect("errors lock").len(), 2);
+        assert!(sm2.is_running());
+        assert_eq!(load_attempts.load(Ordering::SeqCst), 2);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn persisted_kms_recovery_stops_if_admin_already_configured_kms() {
-        use super::run_persisted_kms_recovery_with_retry;
+    #[tokio::test]
+    async fn persisted_kms_recovery_yields_when_admin_reconfigures_or_stops_kms() {
+        use super::recover_persisted_kms_service_with_retry;
+        use rustfs_kms::{KmsConfig, KmsServiceManager};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
+        let temp = tempfile::TempDir::new().expect("temp dir for KMS admin override test");
+        let admin_dir = temp.path().join("admin-keys");
+        let mut admin_cfg = KmsConfig::local(admin_dir);
+        admin_cfg.allow_insecure_dev_defaults = true;
+
+        let sm = Arc::new(KmsServiceManager::new());
+        let boot_rev = sm.config_revision();
+        // Admin configures KMS before background startup retry fires.
+        sm.configure(admin_cfg).await.expect("admin configure succeeds");
+        assert_ne!(sm.config_revision(), boot_rev);
+
         let load_attempts = Arc::new(AtomicUsize::new(0));
         let la = Arc::clone(&load_attempts);
-        run_persisted_kms_recovery_with_retry(
+        recover_persisted_kms_service_with_retry(
+            Arc::clone(&sm),
+            boot_rev,
+            false,
             tokio_util::sync::CancellationToken::new(),
-            Duration::from_millis(10),
-            Duration::from_millis(40),
-            || async { true },
+            Duration::from_millis(5),
+            Duration::from_millis(20),
             move || {
                 la.fetch_add(1, Ordering::SeqCst);
                 async { Ok(None) }
             },
-            |_| async { Ok(()) },
-            |_| async {},
         )
         .await;
         assert_eq!(
             load_attempts.load(Ordering::SeqCst),
             0,
             "background KMS recovery must exit without overwriting an admin-configured KMS"
+        );
+        assert!(
+            !sm.is_running(),
+            "admin-configured (unstarted) KMS must not be auto-started by stale boot task"
         );
     }
 }

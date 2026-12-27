@@ -1677,14 +1677,28 @@ pub async fn init_scanner_with_recovery(
     drop(hotpath::MeasurementGuardSync::new("cache_model.owned_copy", false, false));
 
     if enabled {
+        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
         let runtime_guard = ScannerRuntimeGuard::new();
-        // Run startup recovery probes on isolated tasks so heavy debug async frames
-        // inside ECStore/cycle_state cannot stack-overflow caller threads.
-        let intents_result =
-            match tokio::spawn(run_scanner_usage_recovery_intents_for_startup(ctx.clone(), storeapi.clone())).await {
-                Ok(res) => res,
-                Err(join_err) => Err(ScannerError::Other(format!("scanner recovery intent startup task failed: {join_err}"))),
-            };
+        // Run both startup recovery probes concurrently in a single parallel window
+        // on isolated tasks so heavy debug async frames cannot stack-overflow caller
+        // threads, while RAII abort-on-drop cancels them cleanly if startup is dropped.
+        let mut intents_task = AbortOnDrop(tokio::spawn(run_scanner_usage_recovery_intents_for_startup(
+            ctx.clone(),
+            storeapi.clone(),
+        )));
+        let mut cleanup_task = AbortOnDrop(tokio::spawn(resume_scanner_cycle_cleanup(ctx.clone(), storeapi.clone())));
+        let (intents_join, cleanup_join) = tokio::join!(&mut intents_task.0, &mut cleanup_task.0);
+
+        let intents_result = match intents_join {
+            Ok(res) => res,
+            Err(join_err) => Err(ScannerError::Other(format!("scanner recovery intent startup task failed: {join_err}"))),
+        };
         let intents_failed = match intents_result {
             Ok(_) => false,
             Err(error) => {
@@ -1700,7 +1714,7 @@ pub async fn init_scanner_with_recovery(
                 true
             }
         };
-        let cleanup_result = match tokio::spawn(resume_scanner_cycle_cleanup(ctx.clone(), storeapi.clone())).await {
+        let cleanup_result = match cleanup_join {
             Ok(res) => res,
             Err(join_err) => Err(ScannerError::Other(format!("scanner cleanup resume startup task failed: {join_err}"))),
         };

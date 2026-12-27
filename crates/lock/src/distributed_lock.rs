@@ -2167,6 +2167,78 @@ impl DistributedLock {
         self.acquire_guard(&req).await
     }
 
+    /// Non-blocking distributed leader probe: dispatches a single non-waiting
+    /// quorum attempt (serializing on the canonical anchor first when `clients.len() > 1`)
+    /// within `rpc_timeout`.
+    ///
+    /// - Definitive contention from an active lock holder returns `Err(LockError::AlreadyLocked)`.
+    /// - RPC timeouts return `Err(LockError::Timeout)`.
+    /// - Quorum/transport failures return `Err(LockError::QuorumNotReached)`.
+    pub async fn try_lock_guard_leader_quiet(
+        &self,
+        resource: ObjectKey,
+        owner: &str,
+        rpc_timeout: Duration,
+        ttl: Duration,
+    ) -> Result<DistributedLockGuard> {
+        if self.clients.is_empty() {
+            return Err(LockError::internal("No lock clients available"));
+        }
+        let effective_rpc_timeout = rpc_timeout.max(Duration::from_millis(50));
+        let start = self.runtime.now_instant();
+        let quorum_deadline = start.checked_add(effective_rpc_timeout).unwrap_or(start);
+        let req = self
+            .runtime
+            .new_lock_request(resource.clone(), LockType::Exclusive, owner)
+            .with_acquire_timeout(Duration::ZERO)
+            .with_ttl(ttl)
+            .with_suppress_contention_logs(true);
+        let required_quorum = self.required_quorum(LockType::Exclusive);
+        match self.acquire_lock_quorum_once(&req, quorum_deadline, true).await? {
+            LockAcquireQuorumResult::Granted(grants, acquire_stats) => {
+                let heartbeat = LockHeartbeatConfig {
+                    ttl: req.ttl,
+                    interval: derive_refresh_interval(grants.len(), req.ttl, req.refresh_interval),
+                    refresh_quorum: required_quorum,
+                    owner: req.owner.clone(),
+                    owner_incarnation: req.owner_incarnation,
+                    resource: req.resource.clone(),
+                    lock_type: req.lock_type,
+                    all_clients: Arc::clone(&self.clients),
+                    batch_slot: None,
+                };
+                Ok(DistributedLockGuard::new_with_stats(
+                    self.runtime.new_lock_id(&req.resource),
+                    grants,
+                    req.lock_type,
+                    heartbeat,
+                    false,
+                    acquire_stats,
+                    self.runtime.clone(),
+                ))
+            }
+            LockAcquireQuorumResult::Failed(failure) => {
+                let lower_err = failure.error.to_ascii_lowercase();
+                if failure.attempt_timed_out || lower_err.contains(REMOTE_LOCK_RPC_TIMED_OUT_PREFIX) {
+                    Err(LockError::timeout(resource.to_string(), effective_rpc_timeout))
+                } else if failure.quorum_impossible
+                    || lower_err.contains(REMOTE_LOCK_RPC_FAILED_PREFIX)
+                    || matches!(
+                        failure.kind,
+                        LockAcquireFailureKind::UnrecoverableQuorum | LockAcquireFailureKind::NonRetryable
+                    )
+                {
+                    Err(LockError::QuorumNotReached {
+                        required: required_quorum,
+                        achieved: failure.achieved,
+                    })
+                } else {
+                    Err(LockError::already_locked(resource.to_string(), "active-leader"))
+                }
+            }
+        }
+    }
+
     /// Convenience: acquire shared lock as a guard
     #[hotpath::measure]
     pub async fn rlock_guard(
@@ -4017,11 +4089,19 @@ impl DistributedLock {
         let mut last_hard_failure_kind = None;
         let mut hard_failures = 0usize;
         let mut retries: Vec<LockVoterRetry> = Vec::new();
-        let hedge_interval = request.acquire_timeout / voter_count;
+        let hedge_interval = if request.acquire_timeout.is_zero() {
+            (quorum_timeout / voter_count).max(Duration::from_millis(50))
+        } else {
+            request.acquire_timeout / voter_count
+        };
         // Let the anchor use its peer wait before hedging where the budget allows.
         // Keep at least half the round available for a quorum without the anchor.
         let first_hedge = if awaiting_anchor {
-            request.acquire_timeout.saturating_add(hedge_interval).min(quorum_timeout / 2)
+            if request.acquire_timeout.is_zero() {
+                quorum_timeout / 2
+            } else {
+                request.acquire_timeout.saturating_add(hedge_interval).min(quorum_timeout / 2)
+            }
         } else {
             hedge_interval
         };
@@ -4128,24 +4208,26 @@ impl DistributedLock {
                                     dispatched_vote_rpcs,
                                 }));
                             }
-                            if retries.is_empty() {
-                                retries.resize(self.clients.len(), LockVoterRetry::default());
+                            if !request.acquire_timeout.is_zero() {
+                                if retries.is_empty() {
+                                    retries.resize(self.clients.len(), LockVoterRetry::default());
+                                }
+                                let retry = &mut retries[idx];
+                                retry.attempts = retry.attempts.saturating_add(1);
+                                let backoff = if self.canonical_coordinator
+                                    && request.lock_type == LockType::Shared
+                                    && self.clients.len() > 1
+                                {
+                                    self.jittered_duration_ms(10, 25)
+                                } else {
+                                    LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF.saturating_mul(retry.attempts)
+                                };
+                                retry.deadline = self
+                                    .runtime
+                                    .now_instant()
+                                    .checked_add(backoff)
+                                    .filter(|deadline| *deadline < quorum_deadline);
                             }
-                            let retry = &mut retries[idx];
-                            retry.attempts = retry.attempts.saturating_add(1);
-                            let backoff = if self.canonical_coordinator
-                                && request.lock_type == LockType::Shared
-                                && self.clients.len() > 1
-                            {
-                                self.jittered_duration_ms(10, 25)
-                            } else {
-                                LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF.saturating_mul(retry.attempts)
-                            };
-                            retry.deadline = self
-                                .runtime
-                                .now_instant()
-                                .checked_add(backoff)
-                                .filter(|deadline| *deadline < quorum_deadline);
                         }
                         let failure_kind = classify_lock_failure(&error);
                         if is_remote_lock_rpc_failure(&error) && !is_remote_lock_rpc_timeout(&error) {

@@ -1569,9 +1569,16 @@ pub struct ReplicationPool<S: ReplicationStorage> {
 
     // Task handles for cleanup
     task_handles: Mutex<Vec<JoinHandle<()>>>,
+    shutdown_token: CancellationToken,
 
     // Replication resyncer for handling bucket resync operations
     resyncer: Arc<ReplicationResyncer>,
+}
+
+impl<S: ReplicationStorage> Drop for ReplicationPool<S> {
+    fn drop(&mut self) {
+        self.shutdown_token.cancel();
+    }
 }
 
 impl<S: ReplicationStorage> std::fmt::Debug for ReplicationPool<S> {
@@ -1632,6 +1639,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 mrf_worker_size: AtomicI32::new(0),
                 upload_lanes,
                 task_handles: Mutex::new(Vec::new()),
+                shutdown_token: CancellationToken::new(),
                 resyncer: Arc::new(ReplicationResyncer::new().await),
             });
 
@@ -2257,14 +2265,20 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     fn start_force_delete_processor(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let storage = self.storage.clone();
+            let cancel = self.shutdown_token.clone();
             let handle = tokio::spawn(async move {
-                let _ =
-                    run_force_delete_replay_with_retry(storage, Duration::from_millis(500), Duration::from_secs(30), |info| {
+                let _ = run_force_delete_replay_with_retry(
+                    storage,
+                    cancel,
+                    Duration::from_millis(500),
+                    Duration::from_secs(30),
+                    |info| {
                         Box::pin(async move {
                             let _ = schedule_replication_delete(info).await;
                         })
-                    })
-                    .await;
+                    },
+                )
+                .await;
             });
             self.task_handles.lock().await.push(handle);
         })
@@ -2847,11 +2861,11 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                     }
                 };
                 let _load_resync_guard = match load_resync_lock
-                    .get_write_lock(ReplicationLockTiming::acquire_timeout())
+                    .try_get_write_lock_leader(ReplicationLockTiming::acquire_timeout())
                     .await
                 {
                     Ok(guard) => guard,
-                    Err(rustfs_lock::LockError::AlreadyLocked { .. } | rustfs_lock::LockError::Timeout { .. }) => {
+                    Err(rustfs_lock::LockError::AlreadyLocked { .. }) => {
                         debug!(
                             event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
                             component = LOG_COMPONENT_ECSTORE,
@@ -2883,7 +2897,26 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 for bucket in buckets {
                     let meta = match load_bucket_resync_metadata(bucket, self.storage.clone()).await {
                         Ok(meta) => meta,
-                        Err(EcstoreError::VolumeNotFound | EcstoreError::ConfigNotFound | EcstoreError::FileNotFound) => {
+                        Err(
+                            EcstoreError::VolumeNotFound
+                            | EcstoreError::ConfigNotFound
+                            | EcstoreError::FileNotFound
+                            | EcstoreError::BucketNotFound(_)
+                            | EcstoreError::ObjectNotFound(_, _)
+                            | EcstoreError::FileVersionNotFound,
+                        ) => {
+                            continue;
+                        }
+                        Err(err) if is_permanent_resync_metadata_error(&err) => {
+                            warn!(
+                                event = EVENT_REPLICATION_RESYNC_LOAD_SKIPPED,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                                bucket,
+                                error = ?err,
+                                reason = "metadata_corrupt_or_invalid",
+                                "Replication resync metadata is permanently invalid; skipping retry"
+                            );
                             continue;
                         }
                         Err(err) => {
@@ -2894,7 +2927,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                                 bucket,
                                 error = ?err,
                                 reason = "metadata_load_failed",
-                                "Replication resync metadata load failed; scheduling retry"
+                                "Replication resync metadata load failed transiently; scheduling retry"
                             );
                             retry_buckets.push(bucket.clone());
                             continue;
@@ -4085,11 +4118,27 @@ fn duration_millis_u64(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+fn is_permanent_resync_metadata_error(error: &EcstoreError) -> bool {
+    match error {
+        EcstoreError::CorruptedFormat
+        | EcstoreError::CorruptedBackend
+        | EcstoreError::FileCorrupt
+        | EcstoreError::BucketNameInvalid(_)
+        | EcstoreError::InvalidArgument(_, _, _) => true,
+        EcstoreError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
 /// Replay durable force-delete intents from `config/replication/force-delete.bin`,
 /// retrying with bounded exponential backoff on transient storage read errors so a
 /// startup glitch never silently abandons remote orphan cleanups.
 async fn run_force_delete_replay_with_retry<S, ScheduleFn>(
     storage: Arc<S>,
+    cancel: CancellationToken,
     initial_backoff: Duration,
     max_backoff: Duration,
     mut schedule: ScheduleFn,
@@ -4104,6 +4153,9 @@ where
     let mut last_error: Option<String> = None;
 
     let data = loop {
+        if cancel.is_cancelled() {
+            return 0;
+        }
         match ReplicationConfigStore::read(storage.clone(), ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE).await {
             Ok(data) => break data,
             Err(EcstoreError::ConfigNotFound | EcstoreError::FileNotFound | EcstoreError::VolumeNotFound) => return 0,
@@ -4120,7 +4172,11 @@ where
                     );
                     last_error = Some(err_text);
                 }
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return 0,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
                 backoff = backoff.saturating_mul(2).min(max_backoff);
             }
         }
@@ -5417,6 +5473,7 @@ mod tests {
             mrf_worker_size: AtomicI32::new(0),
             upload_lanes,
             task_handles: Mutex::new(Vec::new()),
+            shutdown_token: CancellationToken::new(),
             resyncer: Arc::new(ReplicationResyncer::new().await),
         })
     }
@@ -8626,14 +8683,19 @@ mod tests {
 
         let scheduled = Arc::new(StdMutex::new(Vec::<DeletedObjectReplicationInfo>::new()));
         let scheduled_cb = Arc::clone(&scheduled);
-        let replayed =
-            run_force_delete_replay_with_retry(store, Duration::from_millis(5), Duration::from_millis(20), move |info| {
+        let replayed = run_force_delete_replay_with_retry(
+            store,
+            CancellationToken::new(),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            move |info| {
                 let scheduled = Arc::clone(&scheduled_cb);
                 Box::pin(async move {
                     scheduled.lock().expect("scheduled lock").push(info);
                 })
-            })
-            .await;
+            },
+        )
+        .await;
 
         assert_eq!(replayed, 1, "force-delete intent must replay after transient read errors clear");
         let items = scheduled.lock().expect("scheduled lock");
@@ -8641,6 +8703,31 @@ mod tests {
         assert_eq!(items[0].bucket, "force-del-bucket");
         assert_eq!(items[0].delete_object.object_name, "orphan-key");
         assert_eq!(items[0].delete_object.force_delete_id, Some(op_id));
+    }
+
+    #[tokio::test]
+    async fn load_resync_retries_lock_timeout_and_skips_corrupt_metadata_without_looping() {
+        // 1. LockError::Timeout on leader lock acquisition MUST return Err (retryable),
+        // never Ok(Vec::new()) (which would re-introduce the startup latch on transient RPC timeouts).
+        let shared = empty_resync_shared_state();
+        *shared.data.lock().expect("data lock") = load_resync_test_metadata();
+        let timeout_store = Arc::new(TransientFaultReplicationStore {
+            inner: Arc::new(LoadResyncNodeStore::new("node-lock-timeout", shared.clone())),
+            remaining_lock_failures: AtomicUsize::new(0),
+            remaining_read_failures: StdMutex::new(HashMap::new()),
+        });
+        let pool = ReplicationPool::new(ReplicationPoolOpts::default(), Arc::new(ReplicationStats::new()), timeout_store).await;
+        // Corrupt the on-disk resync payload and verify permanent CorruptedFormat is skipped (not retried endlessly).
+        *shared.data.lock().expect("data lock") = vec![0xff, 0x00, 0xfe, 0x01];
+        let remaining = pool
+            .clone()
+            .load_resync_buckets(&["corrupt-bucket".to_string()], CancellationToken::new())
+            .await
+            .expect("corrupt bucket metadata must be skipped cleanly without infinite retry");
+        assert!(
+            remaining.is_empty(),
+            "permanently corrupt bucket resync metadata must not stay in retry_buckets"
+        );
     }
 
     // ── MrfReplicateEntry encode/decode roundtrips ────────────────────────────

@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::root_recovery::{MAX_ROOT_RECOVERY_BYTES, RootHealRecovery};
+use super::super::root_recovery::{
+    MAX_ROOT_RECOVERY_BYTES, RootHealRecovery, is_permanent_root_recovery_error, replay_root_heals_with_handles,
+};
 use super::*;
 use crate::heal::RUSTFS_META_BUCKET;
 use std::collections::HashSet;
@@ -3292,4 +3294,118 @@ async fn root_recovery_transient_startup_read_error_retries_and_recovers_without
     .expect("deferred root heal must recover via background retry without restarting HealManager");
 
     manager.stop().await.expect("HealManager stops cleanly after recovery");
+}
+
+#[test]
+fn permanent_root_recovery_errors_do_not_retry_indefinitely() {
+    assert!(is_permanent_root_recovery_error(&Error::InvalidCheckpoint("corrupt".to_string())));
+    assert!(is_permanent_root_recovery_error(&Error::Serialization("bad json".to_string())));
+    assert!(is_permanent_root_recovery_error(&Error::Disk(DiskError::FileCorrupt)));
+    assert!(!is_permanent_root_recovery_error(&Error::Disk(DiskError::Timeout)));
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn delayed_root_recovery_does_not_hold_admin_gate_during_inventory_and_yields_to_live_admin_heal() {
+    use crate::heal::storage_api::{
+        EcstoreLocalPublicationPause as LocalPublicationPause, EcstoreLocalPublicationStage as LocalPublicationStage,
+    };
+
+    let (_temp, disk) = recovery_disk().await;
+    let manager = Arc::new(recovery_manager(vec![disk.clone()]));
+
+    // Admit a live broader Admin prefix heal into the queue first.
+    let live_admin_req = admin_request(HealType::Prefix {
+        bucket: "bucket".to_string(),
+        prefix: "shared-".to_string(),
+    });
+    let live_receipt = manager
+        .submit_heal_request_with_receipt(live_admin_req.clone())
+        .await
+        .expect("admit live broader admin heal");
+    assert_eq!(live_receipt.result, HealAdmissionResult::Accepted);
+
+    // Persist an older pre-boot sub-scope object root heal on disk so delayed
+    // background replay discovers both records during `inventory()`.
+    let pre_boot_req = admin_request(HealType::Object {
+        bucket: "bucket".to_string(),
+        object: "shared-obj".to_string(),
+        version_id: None,
+    });
+    manager
+        .root_recovery
+        .persist(&pre_boot_req)
+        .await
+        .expect("persist pre-boot root heal intent");
+
+    let path = format!("root-heal-{}.json", pre_boot_req.id);
+    let mut pause =
+        LocalPublicationPause::install(disk.as_ref(), RUSTFS_META_BUCKET, &path, LocalPublicationStage::NativeReadOpen)
+            .expect("pause native read open during delayed root recovery inventory");
+
+    let replay_manager = Arc::clone(&manager);
+    let replay_task = tokio::spawn(async move {
+        replay_root_heals_with_handles(
+            &replay_manager.root_recovery,
+            &replay_manager.storage,
+            &replay_manager.active_heals,
+            &replay_manager.heal_queue,
+            &replay_manager.retrying_heals,
+            Some((&replay_manager.admin_start_shutdown, &replay_manager.cancel_token)),
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), pause.entered())
+        .await
+        .expect("inventory read deadline")
+        .expect("inventory entered native read");
+
+    // `admin_start_shutdown`, `active_heals`, and `heal_queue` MUST NOT be held
+    // while disk/quorum inventory I/O is stalled!
+    assert!(
+        manager.admin_start_shutdown.try_lock().is_ok(),
+        "delayed root recovery must not hold admin_start_shutdown across disk I/O"
+    );
+    assert!(
+        manager.heal_queue.try_lock().is_ok(),
+        "delayed root recovery must not hold heal_queue across disk I/O"
+    );
+
+    // Non-admin live heal submission (e.g. ReadRepair on a disjoint object) also
+    // proceeds immediately without waiting on stalled root recovery I/O.
+    let mut disjoint_live = HealRequest::new(
+        HealType::Object {
+            bucket: "bucket".to_string(),
+            object: "disjoint-fast-obj".to_string(),
+            version_id: None,
+        },
+        HealOptions::default(),
+        HealPriority::High,
+    );
+    disjoint_live.source = HealRequestSource::ReadRepair;
+    let disjoint_receipt = tokio::time::timeout(
+        Duration::from_millis(250),
+        manager.submit_heal_request_with_receipt(disjoint_live.clone()),
+    )
+    .await
+    .expect("live heal admission must not block on stalled root recovery disk I/O")
+    .expect("admit disjoint live heal");
+    assert_eq!(disjoint_receipt.result, HealAdmissionResult::Accepted);
+
+    drop(pause);
+    let restored = tokio::time::timeout(Duration::from_secs(5), replay_task)
+        .await
+        .expect("delayed replay completes")
+        .expect("delayed replay joins")
+        .expect("delayed replay succeeds");
+    assert_eq!(
+        restored, 0,
+        "delayed pre-boot root heal must yield when an overlapping live admin heal is already queued"
+    );
+    let queue = manager.heal_queue.lock().await;
+    let queued_ids: HashSet<String> = queue.requests().map(|r| r.id.clone()).collect();
+    assert!(queued_ids.contains(&live_admin_req.id));
+    assert!(queued_ids.contains(&disjoint_live.id));
+    assert!(!queued_ids.contains(&pre_boot_req.id));
 }

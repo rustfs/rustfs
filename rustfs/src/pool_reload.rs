@@ -2290,26 +2290,33 @@ fn sync_local_sidecar_lock(runtime: &PoolReloadRuntime, active: bool) {
 }
 
 fn apply_reconciled_maintenance_state(runtime: &PoolReloadRuntime, persisted: Option<PoolMaintenanceState>) {
-    if let Some(mut persisted) = persisted {
-        persisted.config_file_path = Some(runtime.configured_config_path.display().to_string());
-        let should_adopt = {
-            let local = runtime.maintenance.read();
-            persisted.epoch > local.epoch || (local.epoch == 0 && persisted.active && !local.active)
-        };
-        if should_adopt {
-            let active = persisted.active;
-            let has_pending_commit = persisted.pending_commit.is_some();
-            *runtime.maintenance.write() = persisted;
-            sync_local_sidecar_lock(runtime, active);
+    let mut adopted_active = None;
+    {
+        let mut local = runtime.maintenance.write();
+        if let Some(mut persisted) = persisted {
+            persisted.config_file_path = Some(runtime.configured_config_path.display().to_string());
+            let should_adopt = persisted.epoch > local.epoch || (local.epoch == 0 && persisted.active && !local.active);
+            if should_adopt {
+                let active = persisted.active;
+                let has_pending_commit = persisted.pending_commit.is_some();
+                *local = persisted;
+                set_cutover_write_fence(runtime, has_pending_commit);
+                adopted_active = Some(active);
+            } else {
+                let has_pending_commit = local.pending_commit.is_some();
+                set_cutover_write_fence(runtime, has_pending_commit);
+            }
+        } else {
+            // Conclusive read (`None`): align the write fence atomically under the
+            // same write lock with local `pending_commit` so a concurrent live
+            // maintenance transition can never have its fence disarmed by a stale read.
+            let has_pending_commit = local.pending_commit.is_some();
             set_cutover_write_fence(runtime, has_pending_commit);
-            return;
         }
     }
-    // Conclusive read (either no file on disk or local epoch is already >= persisted):
-    // align the write fence strictly with local `pending_commit` (releasing any
-    // startup fail-closed fence when no cutover commit is pending).
-    let has_pending_commit = runtime.maintenance.read().pending_commit.is_some();
-    set_cutover_write_fence(runtime, has_pending_commit);
+    if let Some(active) = adopted_active {
+        sync_local_sidecar_lock(runtime, active);
+    }
 }
 
 fn reconcile_maintenance_state_from_store_checked<'a>(
@@ -6557,6 +6564,13 @@ pub(crate) async fn notify_peers_rolling_expansion_committed(
 const STARTUP_MAINTENANCE_RECONCILE_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const STARTUP_MAINTENANCE_RECONCILE_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
+fn is_permanent_maintenance_reconcile_error(err: &PoolReloadError) -> bool {
+    matches!(
+        err,
+        PoolReloadError::Internal(msg) if msg.contains("failed to decode persisted pool maintenance state:")
+    )
+}
+
 async fn run_startup_maintenance_reconcile_retry_with<LoadFn, LoadFut>(
     runtime: Arc<PoolReloadRuntime>,
     initial_backoff: Duration,
@@ -6577,7 +6591,7 @@ async fn run_startup_maintenance_reconcile_retry_with<LoadFn, LoadFut>(
             _ = runtime.shutdown_token.cancelled() => break,
             _ = tokio::time::sleep(backoff) => {}
         }
-        if runtime.shutdown_token.is_cancelled() {
+        if runtime.shutdown_token.is_cancelled() || runtime.maintenance.read().epoch > 0 {
             break;
         }
         attempts = attempts.saturating_add(1);
@@ -6588,6 +6602,15 @@ async fn run_startup_maintenance_reconcile_retry_with<LoadFn, LoadFut>(
                 info!(
                     event = "pool_maintenance_startup_reconcile_recovered",
                     attempts, fence_active, "Startup pool maintenance state reconciliation recovered"
+                );
+                break;
+            }
+            Err(err) if is_permanent_maintenance_reconcile_error(&err) => {
+                error!(
+                    event = "pool_maintenance_startup_reconcile_permanent_failure",
+                    attempts,
+                    error = %err,
+                    "Persisted pool maintenance state is permanently corrupt; keeping S3 cutover write fence active until operator repair"
                 );
                 break;
             }
@@ -6625,12 +6648,14 @@ pub(crate) fn reconcile_startup_maintenance_state<'a>(
         };
         if let Err(err) = reconcile_maintenance_state_from_store_checked(&runtime, store).await {
             set_cutover_write_fence(&runtime, true);
+            let permanent = is_permanent_maintenance_reconcile_error(&err);
             error!(
                 event = "pool_maintenance_startup_reconcile_deferred",
+                permanent,
                 error = %err,
-                "Failed to read persisted pool maintenance state at startup; fencing S3 writes fail-closed and retrying"
+                "Failed to read persisted pool maintenance state at startup; fencing S3 writes fail-closed"
             );
-            if !runtime.shutdown_token.is_cancelled() {
+            if !permanent && !runtime.shutdown_token.is_cancelled() {
                 let dynamic_store = store.dynamic_handle();
                 tokio::spawn(run_startup_maintenance_reconcile_retry_with(
                     runtime,
@@ -8286,6 +8311,74 @@ RUSTFS_REGION="us-west-2"
             .await
             .expect_err("pending_commit must reject S3 writes fail-closed");
         assert!(fence_err.contains("fenced"));
+
+        unregister_runtime(&slot);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_maintenance_reconcile_preserves_newer_live_epoch_fence_and_stops_on_corrupt_json() {
+        use std::sync::atomic::AtomicUsize;
+
+        let slot = ServerContextSlot::new();
+        register_test_runtime_for_cutover_fence(slot.clone());
+        let runtime = resolve_runtime(Some(&slot)).expect("registered test runtime");
+
+        // 1. Corrupt persisted JSON fails closed and stops retrying immediately.
+        set_cutover_write_fence(&runtime, true);
+        let corrupt_attempts = Arc::new(AtomicUsize::new(0));
+        let ca = Arc::clone(&corrupt_attempts);
+        run_startup_maintenance_reconcile_retry_with(
+            runtime.clone(),
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            move || {
+                let ca = Arc::clone(&ca);
+                async move {
+                    ca.fetch_add(1, Ordering::SeqCst);
+                    Err(PoolReloadError::Internal(
+                        "failed to decode persisted pool maintenance state: expected value at line 1 column 1".to_string(),
+                    ))
+                }
+            },
+        )
+        .await;
+        assert_eq!(corrupt_attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            runtime.cutover_write_fence.load(Ordering::Acquire),
+            "corrupt pool-maintenance.json must stay failed-closed without spinning forever"
+        );
+
+        // 2. A newer live epoch with `pending_commit` cannot have its fence disarmed
+        // by a stale `apply_reconciled_maintenance_state(..., Some(older_without_commit))`.
+        *runtime.maintenance.write() = PoolMaintenanceState {
+            active: true,
+            epoch: 12,
+            pending_commit: Some(PendingReloadCommit {
+                target_generation: 3,
+                target_volumes: vec!["http://pool-0-{1...4}/data".to_string()],
+                mode: TopologyReloadMode::Expand,
+                unacknowledged_peers: vec!["pool-0-2:9000".to_string()],
+                started_at: "2026-12-25T00:00:00Z".to_string(),
+                persist_config: true,
+                expected_topologies: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        set_cutover_write_fence(&runtime, true);
+        apply_reconciled_maintenance_state(
+            &runtime,
+            Some(PoolMaintenanceState {
+                active: false,
+                epoch: 9,
+                pending_commit: None,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(runtime.maintenance.read().epoch, 12);
+        assert!(
+            runtime.cutover_write_fence.load(Ordering::Acquire),
+            "stale lower-epoch reconcile must never disarm a newer live cutover fence"
+        );
 
         unregister_runtime(&slot);
     }
