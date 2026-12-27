@@ -2414,6 +2414,538 @@
           }
         }
       },
+      "/healResponsibilities": {
+        "get": {
+          "operationId": "ListHealResponsibilities",
+          "description": "Read a revision-bound page with admin:Heal. A bounded page may be empty and still carry a next token.",
+          "parameters": [
+            {
+              "name": "filter",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "description": "A single state predicate such as state = \"ACTIVE\". Omit to list parked responsibilities."
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 500,
+                "description": "Defaults to 50 for zero or omitted."
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Records ordered by source node and responsibility ID.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListHealResponsibilitiesResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/nodes/{node}/healResponsibilities": {
+        "get": {
+          "operationId": "ListNodeHealResponsibilities",
+          "description": "Read a revision-bound page with admin:Heal. A bounded page may be empty and still carry a next token.",
+          "parameters": [
+            {
+              "name": "node",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^(?:[0-9a-f]{64}|-)$",
+                "description": "Node ID or - for the cluster view."
+              }
+            },
+            {
+              "name": "filter",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "description": "A single state predicate such as state = \"ACTIVE\". Omit to list parked responsibilities."
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 500,
+                "description": "Defaults to 50 for zero or omitted."
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Records ordered by source node and responsibility ID.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListHealResponsibilitiesResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/nodes/{node}/healResponsibilities/{responsibility}": {
+        "get": {
+          "operationId": "GetNodeHealResponsibility",
+          "description": "Read the current responsibility and revision at the specified node with admin:Heal.",
+          "parameters": [
+            {
+              "name": "node",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            {
+              "name": "responsibility",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Current observation.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HealResponsibility"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/locks": {
+        "get": {
+          "operationId": "ListLocks",
+          "description": "Read eligible S3 object lock holders with admin:TopLocksInfo. Requires a single node and locally observable guard generations.",
+          "parameters": [
+            {
+              "name": "filter",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "description": "Exact name equality or a name : \"term\" search."
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 500,
+                "description": "Defaults to 50 for zero or omitted."
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Current holders without internal ownership metadata.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListLocksResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/locks/{lock}:forceUnlock": {
+        "post": {
+          "operationId": "ForceUnlock",
+          "description": "Release only the observed holder generation with admin:ForceUnlock. A missing or replaced holder conflicts. Never releases all holders on a resource.",
+          "parameters": [
+            {
+              "name": "lock",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 4 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForceUnlockRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Confirmed conditional release.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Receipt"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/healResponsibilities/{responsibility}:refresh": {
+        "post": {
+          "operationId": "RefreshHealResponsibility",
+          "description": "Refresh available evidence with admin:Heal. Supply the observed revision. Reuse a request ID only for an identical action.",
+          "parameters": [
+            {
+              "name": "responsibility",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefreshHealResponsibilityRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Action result bound to the processed revision. Read the current observation before another action.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HealResponsibility"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/healResponsibilities/{responsibility}:recheck": {
+        "post": {
+          "operationId": "RecheckHealResponsibility",
+          "description": "Recheck the responsibility against its bucket generation with admin:Heal. Supply the observed revision. Reuse a request ID only for an identical action.",
+          "parameters": [
+            {
+              "name": "responsibility",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecheckHealResponsibilityRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Action result bound to the processed revision. Read the current observation before another action.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HealResponsibility"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/healResponsibilities/{responsibility}:acceptUnverifiedRisk": {
+        "post": {
+          "operationId": "AcceptHealUnverifiedRisk",
+          "description": "Accept the stated risk with an explicit acknowledgement and reason with admin:Heal. Supply the observed revision. Reuse a request ID only for an identical action.",
+          "parameters": [
+            {
+              "name": "responsibility",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptHealUnverifiedRiskRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Action result bound to the processed revision. Read the current observation before another action.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HealResponsibility"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/nodes/{node}/healResponsibilities/{responsibility}:refresh": {
+        "post": {
+          "operationId": "RefreshNodeHealResponsibility",
+          "description": "Refresh available evidence with admin:Heal. Supply the observed revision. Reuse a request ID only for an identical action.",
+          "parameters": [
+            {
+              "name": "node",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            {
+              "name": "responsibility",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefreshHealResponsibilityRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Action result bound to the processed revision. Read the current observation before another action.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HealResponsibility"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/nodes/{node}/healResponsibilities/{responsibility}:recheck": {
+        "post": {
+          "operationId": "RecheckNodeHealResponsibility",
+          "description": "Recheck the responsibility against its bucket generation with admin:Heal. Supply the observed revision. Reuse a request ID only for an identical action.",
+          "parameters": [
+            {
+              "name": "node",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            {
+              "name": "responsibility",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecheckHealResponsibilityRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Action result bound to the processed revision. Read the current observation before another action.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HealResponsibility"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk": {
+        "post": {
+          "operationId": "AcceptNodeHealUnverifiedRisk",
+          "description": "Accept the stated risk with an explicit acknowledgement and reason with admin:Heal. Supply the observed revision. Reuse a request ID only for an identical action.",
+          "parameters": [
+            {
+              "name": "node",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            {
+              "name": "responsibility",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptHealUnverifiedRiskRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Action result bound to the processed revision. Read the current observation before another action.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HealResponsibility"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/deleteResidues": {
         "get": {
           "operationId": "ListDeleteResidues",
@@ -3576,7 +4108,100 @@
           }
         }
       },
+      "/kmsKeys": {
+        "post": {
+          "operationId": "CreateKmsKey",
+          "description": "Create a provider key with kms:Configure. Use a fresh UUIDv4 per intent and reuse it only to check the identical request. An unresolved provider attempt is never repeated. Supplying defaultConfigEtag requires a matching, writable persisted configuration. Omit it to leave the default unchanged.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateKmsKeyRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Created key. A failed default assignment leaves the key available for a conditional update.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/KmsKey"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/kms/config": {
+        "patch": {
+          "operationId": "UpdateKmsConfig",
+          "description": "Set only the default key with kms:Configure and the current configuration etag. The key must already exist and be usable for encryption. Cannot replace provider settings or credentials.",
+          "parameters": [
+            {
+              "name": "updateMask",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "const": "defaultKey"
+              }
+            },
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateKmsConfigRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The running configuration after applying the default reference.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/KmsConfig"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        },
         "get": {
           "operationId": "GetKmsConfig",
           "description": "Read the running service's cache settings and default key with kms:Configure. The revision matches the configuration ETag in GetKms. No credential, endpoint or filesystem path is returned.",
@@ -11333,6 +11958,339 @@
           }
         },
         "KmsProvider": {"type": "string", "enum": ["unknown", "local", "static", "vault-kv2", "vault-transit", "aws"]},
+        "CreateKmsKeyRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "keyUsage": {
+              "type": "string",
+              "enum": [
+                "ENCRYPT_DECRYPT",
+                "SIGN_VERIFY"
+              ]
+            },
+            "description": {
+              "type": "string",
+              "maxLength": 8192
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "key",
+                  "value"
+                ],
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "value": {
+                    "type": "string",
+                    "maxLength": 256
+                  }
+                }
+              },
+              "maxItems": 50,
+              "description": "Unique tag keys. The name tag selects a provider key name where supported."
+            },
+            "defaultConfigEtag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            }
+          }
+        },
+        "UpdateKmsConfigRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "etag",
+            "defaultKey"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "const": "kms/config"
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "defaultKey": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "description": "Raw provider key ID, not a resource name."
+            }
+          }
+        },
+        "DefaultAssignment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "APPLIED",
+                "FAILED"
+              ]
+            },
+            "configEtag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "error": {
+              "$ref": "#/components/schemas/RpcStatus"
+            }
+          }
+        },
+        "KmsKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "state"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^kmsKeys/[^/]+$",
+              "description": "The key ID encoded as one URI path segment."
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "ENABLED",
+                "DISABLED",
+                "PENDING_DELETION",
+                "PENDING_IMPORT",
+                "UNAVAILABLE"
+              ]
+            },
+            "keyUsage": {
+              "type": "string",
+              "enum": [
+                "ENCRYPT_DECRYPT",
+                "SIGN_VERIFY"
+              ]
+            },
+            "defaultAssignment": {
+              "$ref": "#/components/schemas/DefaultAssignment"
+            }
+          }
+        },
+        "HealResponsibility": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "node",
+            "state",
+            "revision"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^nodes/[0-9a-f]{64}/healResponsibilities/[^/]+$"
+            },
+            "node": {
+              "type": "string",
+              "pattern": "^nodes/[0-9a-f]{64}$"
+            },
+            "state": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "bucketIncarnationId": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        },
+        "ListHealResponsibilitiesResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "healResponsibilities"
+          ],
+          "properties": {
+            "healResponsibilities": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/HealResponsibility"
+              }
+            },
+            "nextPageToken": {
+              "type": "string"
+            }
+          }
+        },
+        "RefreshHealResponsibilityRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "expectedRevision"
+          ],
+          "properties": {
+            "expectedRevision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "expectedBucketIncarnationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        "RecheckHealResponsibilityRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "expectedRevision",
+            "expectedBucketIncarnationId"
+          ],
+          "properties": {
+            "expectedRevision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "expectedBucketIncarnationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        "AcceptHealUnverifiedRiskRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "expectedRevision",
+            "expectedBucketIncarnationId",
+            "acknowledgeUnverifiedDataRisk",
+            "reason",
+            "reference"
+          ],
+          "properties": {
+            "expectedRevision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "expectedBucketIncarnationId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "acknowledgeUnverifiedDataRisk": {
+              "type": "boolean",
+              "const": true
+            },
+            "acknowledgeUnknownSourceIncarnation": {
+              "type": "boolean"
+            },
+            "acknowledgeBucketIncarnationMismatch": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "reference": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        },
+        "Lock": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "target",
+            "generation",
+            "etag"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^locks/[0-9a-f]{64}$"
+            },
+            "target": {
+              "type": "string"
+            },
+            "generation": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            }
+          }
+        },
+        "ListLocksResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "locks"
+          ],
+          "properties": {
+            "locks": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Lock"
+              }
+            },
+            "nextPageToken": {
+              "type": "string"
+            }
+          }
+        },
+        "ForceUnlockRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "etag",
+            "reason"
+          ],
+          "properties": {
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
         "KmsConfig": {
           "type": "object",
           "additionalProperties": false,

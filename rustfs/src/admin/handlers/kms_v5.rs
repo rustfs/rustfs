@@ -24,21 +24,28 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod write;
+pub(super) use write::{CreateKmsKeyV5Handler, UpdateKmsConfigV5Handler};
+
 pub(super) struct GetKmsV5Handler;
 pub(super) struct GetKmsStatusV5Handler;
 pub(super) struct GetKmsConfigV5Handler;
 pub(super) struct GetKmsBackupStatusV5Handler;
 
-enum Read {
+enum Access {
     Overview,
     Diagnostics,
     Configuration,
     BackupStatus,
+    CreateKey,
+    SetDefault,
 }
 
-async fn authorize(req: &mut AdminRequest, read: Read) -> S3Result<(Arc<AppContext>, bool, KmsAdminAudit)> {
+async fn authorize(req: &mut AdminRequest, access: Access) -> S3Result<(Arc<AppContext>, bool, KmsAdminAudit)> {
     authenticate_settings_request(req).await?;
-    if !req.body_is_known_empty() || req.uri().query().is_some_and(|query| !query.is_empty()) {
+    if !matches!(access, Access::CreateKey | Access::SetDefault)
+        && (!req.body_is_known_empty() || req.uri().query().is_some_and(|query| !query.is_empty()))
+    {
         return Err(s3_error!(InvalidArgument));
     }
     let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
@@ -53,15 +60,20 @@ async fn authorize(req: &mut AdminRequest, read: Read) -> S3Result<(Arc<AppConte
             AdminResourceScope::bucket_object("", ""),
         )
     };
-    let (required, operation) = match read {
-        Read::Overview | Read::Diagnostics => (KmsAction::ServiceControlAction, KmsAdminOperation::Status),
-        Read::Configuration => (KmsAction::ConfigureAction, KmsAdminOperation::Status),
-        Read::BackupStatus => (KmsAction::BackupAction, KmsAdminOperation::BackupStatus),
-    };
     let audit = KmsAdminAudit::from_envelope(req.envelope(), caller);
-    audit.gate_admin(check(required).await, operation, None)?;
+    match access {
+        Access::Overview | Access::Diagnostics => {
+            audit.gate_admin(check(KmsAction::ServiceControlAction).await, KmsAdminOperation::Status, None)?
+        }
+        Access::Configuration => audit.gate_admin(check(KmsAction::ConfigureAction).await, KmsAdminOperation::Status, None)?,
+        Access::BackupStatus => audit.gate_admin(check(KmsAction::BackupAction).await, KmsAdminOperation::BackupStatus, None)?,
+        Access::CreateKey => {
+            audit.gate(check(KmsAction::ConfigureAction).await, rustfs_kms::KmsAuditOperation::CreateKey, None)?
+        }
+        Access::SetDefault => audit.gate_admin(check(KmsAction::ConfigureAction).await, KmsAdminOperation::Reconfigure, None)?,
+    }
     // A denied optional section is absent. Never turn a failed policy lookup into a successful read.
-    let include_configuration = if matches!(read, Read::Overview) {
+    let include_configuration = if matches!(access, Access::Overview) {
         match check(KmsAction::ConfigureAction).await {
             Ok(()) => true,
             Err(error) if error.code() == &S3ErrorCode::AccessDenied => false,
@@ -221,7 +233,7 @@ fn overview(snapshot: &KmsAdminSnapshot, healthy: Option<bool>) -> Value {
 #[async_trait::async_trait]
 impl Operation for GetKmsV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let (app, include_configuration, _) = authorize(&mut req, Read::Overview).await?;
+        let (app, include_configuration, _) = authorize(&mut req, Access::Overview).await?;
         let snapshot = app.kms().handle().admin_snapshot(include_configuration);
         let healthy = match &snapshot.service {
             Some(service) => Some(service.health_check().await.unwrap_or(false)),
@@ -266,7 +278,7 @@ fn config_view(summary: &KmsConfigSummary, revision: Uuid, default_key: Option<&
 #[async_trait::async_trait]
 impl Operation for GetKmsConfigV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let (app, _, _) = authorize(&mut req, Read::Configuration).await?;
+        let (app, _, _) = authorize(&mut req, Access::Configuration).await?;
         let snapshot = app.kms().handle().admin_snapshot(true);
         // Match the existing configuration read, which requires a running service.
         let service = snapshot.service.as_ref().ok_or_else(|| s3_error!(InternalError))?;
@@ -279,7 +291,7 @@ impl Operation for GetKmsConfigV5Handler {
 #[async_trait::async_trait]
 impl Operation for GetKmsBackupStatusV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let (app, _, audit) = authorize(&mut req, Read::BackupStatus).await?;
+        let (app, _, audit) = authorize(&mut req, Access::BackupStatus).await?;
         let manager = app.kms().handle();
         let deployment = app.deployment_id().get();
         let state = super::kms_backup::export_readiness(&manager, deployment.as_deref()).await?;
@@ -354,7 +366,7 @@ fn diagnostics(
 #[async_trait::async_trait]
 impl Operation for GetKmsStatusV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let (app, _, _) = authorize(&mut req, Read::Diagnostics).await?;
+        let (app, _, _) = authorize(&mut req, Access::Diagnostics).await?;
         let manager = app.kms().handle();
         let snapshot = manager.admin_snapshot(false);
         let service = snapshot.service.as_ref().ok_or_else(|| s3_error!(InternalError))?;

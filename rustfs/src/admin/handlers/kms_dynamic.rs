@@ -47,6 +47,8 @@ use tracing::{Instrument, error, info, warn};
 
 /// Path to store KMS configuration in the cluster metadata
 const KMS_CONFIG_PATH: &str = "config/kms_config.json";
+
+pub(super) mod default_key;
 const STATIC_KMS_LOCAL_CONFIG_REQUIRED: &str =
     "Static KMS must be configured through RUSTFS_KMS_STATIC_SECRET_KEY or RUSTFS_KMS_STATIC_SECRET_KEY_FILE";
 const LOG_COMPONENT_ADMIN: &str = "admin";
@@ -777,7 +779,7 @@ fn broadcast_kms_config_reload() -> BoxFuture<'static, Vec<String>> {
     })
 }
 
-fn broadcast_kms_config_reload_for_context(context: Option<&AppContext>) -> BoxFuture<'_, Vec<String>> {
+pub(super) fn broadcast_kms_config_reload_for_context(context: Option<&AppContext>) -> BoxFuture<'_, Vec<String>> {
     Box::pin(async move {
         let Some(notification_sys) = current_notification_system_for_context(context) else {
             return Vec::new();

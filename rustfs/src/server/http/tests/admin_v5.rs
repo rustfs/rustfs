@@ -101,6 +101,43 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
         config.console_enable = true;
         let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
         let get = |key: &str, path: &str, query: &str| answer(edge.clone(), request(key, path, query));
+        let write = |key: &str, method, path: &str, query: &str, body: Value| {
+            let mut req = crate::server::gateway_handlers::test_support::signed_body_request(
+                method,
+                path,
+                query,
+                key,
+                USER_SECRET,
+                Bytes::from(serde_json::to_vec(&body).unwrap()),
+            );
+            req.headers_mut().insert(CONTENT_TYPE, "application/json".parse().unwrap());
+            answer(edge.clone(), req)
+        };
+        let request_id = "requestId=11d78956-51d2-42df-9060-4df0b465733f";
+        let create_path = "/rustfs/admin/v5/kmsKeys";
+        for user in [READER, "info-denied", "quota-writer"] {
+            v5_json(write(user, Method::POST, create_path, request_id, json!({})).await, StatusCode::FORBIDDEN);
+            let update = json!({"name":"kms/config","etag":format!("\"{}\"", "a".repeat(64)),"defaultKey":"existing"});
+            v5_json(
+                write(user, Method::PATCH, CONFIG, "updateMask=defaultKey", update).await,
+                StatusCode::FORBIDDEN,
+            );
+        }
+        v5_json(
+            write("info-unrelated", Method::POST, create_path, "", json!({})).await,
+            StatusCode::BAD_REQUEST,
+        );
+        v5_json(
+            write(
+                "info-unrelated",
+                Method::PATCH,
+                CONFIG,
+                "updateMask=defaultKey",
+                json!({"provider":"LOCAL"}),
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+        );
         let empty = v5_json(get(READER, OVERVIEW, "").await, StatusCode::OK);
         assert_eq!(empty["state"], "NOT_CONFIGURED");
         assert_eq!(empty["provider"], "unknown");
@@ -998,6 +1035,15 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "CreateHealJob",
             "GetHealJob",
             "CancelHealJob",
+            "ListHealResponsibilities",
+            "ListNodeHealResponsibilities",
+            "GetNodeHealResponsibility",
+            "RefreshHealResponsibility",
+            "RecheckHealResponsibility",
+            "AcceptHealUnverifiedRisk",
+            "RefreshNodeHealResponsibility",
+            "RecheckNodeHealResponsibility",
+            "AcceptNodeHealUnverifiedRisk",
             "ListDeleteResidues",
             "GetDeleteResidue",
             "DiscardDeleteResidue",
@@ -1008,6 +1054,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetKms",
             "GetKmsStatus",
             "GetKmsConfig",
+            "UpdateKmsConfig",
+            "CreateKmsKey",
             "GetKmsBackupStatus",
             "GetTlsCertificate",
             "GetKmsRekeyStatus",
@@ -1133,6 +1181,16 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             assert!(methods.iter().any(|m| m == method), "missing {method}");
         }
         let node_methods = ["RestartNode", "StopNode"];
+        let lock_methods = ["ListLocks", "ForceUnlock"];
+        let local_locks = !env.ecstore.setup_is_dist_erasure().await
+            && env
+                .ecstore
+                .weak_instance_ctx()
+                .upgrade()
+                .is_some_and(|ctx| ctx.lock_manager().as_fast_lock_manager().is_some());
+        for method in lock_methods {
+            assert_eq!(methods.iter().any(|m| m == method), local_locks);
+        }
         for method in node_methods {
             assert_eq!(methods.iter().any(|m| m == method), cfg!(unix));
         }
@@ -1143,6 +1201,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         assert_eq!(
             methods.len(),
             expected_methods.len()
+                + lock_methods.len() * usize::from(local_locks)
                 + engine_methods.len() * usize::from(cfg!(feature = "bucket-engines"))
                 + node_methods.len() * usize::from(cfg!(unix))
         );

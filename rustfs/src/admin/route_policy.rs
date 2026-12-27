@@ -313,6 +313,62 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/healJobs/{job}", HEAL, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs/{job}:cancel", HEAL, RouteRiskLevel::High),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/healResponsibilities", HEAL, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities",
+        HEAL,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}",
+        HEAL,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/healResponsibilities/{responsibility}:refresh",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/healResponsibilities/{responsibility}:recheck",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:refresh",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:recheck",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/locks", TOP_LOCKS, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/locks/{lock}:forceUnlock",
+        FORCE_UNLOCK,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/deleteResidues", HEAL, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Get,
@@ -338,6 +394,8 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Patch, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys", KMS_CONFIGURE, RouteRiskLevel::High),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/kms/backupStatus",
@@ -3520,6 +3578,10 @@ mod tests {
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/kms/backupStatus", KMS_BACKUP);
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE);
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_SERVICE_CONTROL);
+        assert_action(HttpMethod::Patch, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys", KMS_CONFIGURE);
+        assert_not_action(HttpMethod::Patch, "/rustfs/admin/v5/kms/config", KMS_SERVICE_CONTROL);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys", KMS_SERVICE_CONTROL);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/restore", KMS_RESTORE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/restore/dry-run", KMS_RESTORE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/restore/abort", KMS_RESTORE);

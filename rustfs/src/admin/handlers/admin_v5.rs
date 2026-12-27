@@ -34,12 +34,18 @@ use super::{
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
     decommission_v5::{CancelDecommissionV5Handler, ClearDecommissionV5Handler, CreateDecommissionV5Handler},
     delete_residue_v5::{DiscardDeleteResidueV5Handler, GetDeleteResidueV5Handler, ListDeleteResiduesV5Handler},
+    diagnostics::locks_v5::{ForceUnlockV5Handler, ListLocksV5Handler},
     diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
     groups_v5::{
         CreateGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler,
         batch::BatchModifyGroupMembersV5Handler,
     },
     heal::jobs_v5::{CancelHealJobV5Handler, CreateHealJobV5Handler, GetHealJobV5Handler},
+    heal::responsibilities_v5::{
+        AcceptHealUnverifiedRiskV5Handler, AcceptNodeHealUnverifiedRiskV5Handler, GetNodeHealResponsibilityV5Handler,
+        ListHealResponsibilitiesV5Handler, ListNodeHealResponsibilitiesV5Handler, RecheckHealResponsibilityV5Handler,
+        RecheckNodeHealResponsibilityV5Handler, RefreshHealResponsibilityV5Handler, RefreshNodeHealResponsibilityV5Handler,
+    },
     heal_summary_v5::GetHealSummaryV5Handler,
     health_report_v5::GetHealthReportV5Handler,
     hourly_v5::{GetHourlyLifecycleV5Handler, UpdateHourlyLifecycleV5Handler},
@@ -57,7 +63,10 @@ use super::{
         CancelIntegrityJobV5Handler, CreateIntegrityJobV5Handler, GetBucketIntegrityInventoryV5Handler, GetIntegrityJobV5Handler,
         GetIntegrityReadinessV5Handler, PauseIntegrityJobV5Handler, ResumeIntegrityJobV5Handler,
     },
-    kms_v5::{GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsStatusV5Handler, GetKmsV5Handler},
+    kms_v5::{
+        CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsStatusV5Handler, GetKmsV5Handler,
+        UpdateKmsConfigV5Handler,
+    },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
     mfa::BeginMfaChallengeV5Handler,
@@ -737,6 +746,57 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(
         Method::GET,
+        "/rustfs/admin/v5/healResponsibilities",
+        AdminOperation(&ListHealResponsibilitiesV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities",
+        AdminOperation(&ListNodeHealResponsibilitiesV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}",
+        AdminOperation(&GetNodeHealResponsibilityV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/healResponsibilities/{responsibility}:refresh",
+        AdminOperation(&RefreshHealResponsibilityV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/healResponsibilities/{responsibility}:recheck",
+        AdminOperation(&RecheckHealResponsibilityV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
+        AdminOperation(&AcceptHealUnverifiedRiskV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:refresh",
+        AdminOperation(&RefreshNodeHealResponsibilityV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:recheck",
+        AdminOperation(&RecheckNodeHealResponsibilityV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
+        AdminOperation(&AcceptNodeHealUnverifiedRiskV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/locks", AdminOperation(&ListLocksV5Handler {}))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/locks/{lock}:forceUnlock",
+        AdminOperation(&ForceUnlockV5Handler {}),
+    )?;
+    router.insert(
+        Method::GET,
         "/rustfs/admin/v5/deleteResidues",
         AdminOperation(&ListDeleteResiduesV5Handler),
     )?;
@@ -769,6 +829,8 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     router.insert(Method::GET, "/rustfs/admin/v5/kms", AdminOperation(&GetKmsV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/kms/status", AdminOperation(&GetKmsStatusV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/kms/config", AdminOperation(&GetKmsConfigV5Handler))?;
+    router.insert(Method::PATCH, "/rustfs/admin/v5/kms/config", AdminOperation(&UpdateKmsConfigV5Handler))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/kmsKeys", AdminOperation(&CreateKmsKeyV5Handler))?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/kms/backupStatus",
@@ -1099,6 +1161,10 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         let body = error_details(status, "ABORTED", "TIER_MUTATION_CANCELLED", "The tier mutation was cancelled.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "KmsKeyAlreadyExists" {
+        let body = error_details(status, "ALREADY_EXISTS", "KMS_KEY_ALREADY_EXISTS", "The KMS key already exists.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "GroupAlreadyExists" {
         let body = error_details(status, "ALREADY_EXISTS", "GROUP_ALREADY_EXISTS", "The group already exists.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -1330,6 +1396,17 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "CreateHealJob",
         "GetHealJob",
         "CancelHealJob",
+        "ListHealResponsibilities",
+        "ListNodeHealResponsibilities",
+        "GetNodeHealResponsibility",
+        "RefreshHealResponsibility",
+        "RecheckHealResponsibility",
+        "AcceptHealUnverifiedRisk",
+        "RefreshNodeHealResponsibility",
+        "RecheckNodeHealResponsibility",
+        "AcceptNodeHealUnverifiedRisk",
+        "ListLocks",
+        "ForceUnlock",
         "ListDeleteResidues",
         "GetDeleteResidue",
         "DiscardDeleteResidue",
@@ -1340,6 +1417,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetKms",
         "GetKmsStatus",
         "GetKmsConfig",
+        "UpdateKmsConfig",
+        "CreateKmsKey",
         "GetKmsBackupStatus",
         "GetTlsCertificate",
         "GetKmsRekeyStatus",
@@ -1540,6 +1619,20 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     .any(|method| matches!(method.as_str(), "GetArtifact" | "DownloadArtifact"))
         })
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
+        .filter(|name| *name != "UpdateKmsConfig" || !disabled.iter().any(|method| method == "GetKmsConfig"))
+        .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
+        .filter(|name| {
+            let required = match *name {
+                "RefreshHealResponsibility" | "RecheckHealResponsibility" | "AcceptHealUnverifiedRisk" => {
+                    "ListHealResponsibilities"
+                }
+                "RefreshNodeHealResponsibility" | "RecheckNodeHealResponsibility" | "AcceptNodeHealUnverifiedRisk" => {
+                    "GetNodeHealResponsibility"
+                }
+                _ => return true,
+            };
+            !disabled.iter().any(|method| method == required)
+        })
         .filter(|name| {
             !matches!(*name, "EnterPoolMaintenance" | "PreflightPoolReload")
                 || !disabled.iter().any(|method| method == "ListPools")
@@ -1585,6 +1678,15 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "CreateHealJob"
                     | "GetHealJob"
                     | "CancelHealJob"
+                    | "ListHealResponsibilities"
+                    | "ListNodeHealResponsibilities"
+                    | "GetNodeHealResponsibility"
+                    | "RefreshHealResponsibility"
+                    | "RecheckHealResponsibility"
+                    | "AcceptHealUnverifiedRisk"
+                    | "RefreshNodeHealResponsibility"
+                    | "RecheckNodeHealResponsibility"
+                    | "AcceptNodeHealUnverifiedRisk"
                     | "ListDeleteResidues"
                     | "GetDeleteResidue"
                     | "DiscardDeleteResidue"
@@ -1649,7 +1751,11 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
     };
     let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
     if all_endpoints_local(&endpoints) {
-        return local_pool_methods(disabled, store.pools.len());
+        let mut methods = local_pool_methods(disabled, store.pools.len());
+        if !super::diagnostics::locks_v5::supported(store).await {
+            methods.retain(|method| !matches!(*method, "ListLocks" | "ForceUnlock"));
+        }
+        return methods;
     }
 
     let context = app_context_from_envelope(req.envelope());
