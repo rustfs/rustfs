@@ -13645,6 +13645,11 @@
         "properties": {
           "name": { "type": "string", "pattern": "^buckets/[^/]+/settings$" },
           "sections": { "$ref": "#/components/schemas/SettingsStatus" },
+          "allowedActions": {
+            "type": "array", "uniqueItems": true,
+            "description": "Current caller's settings actions when sections is omitted. An empty list enables no controls. These hints never authorize a later request. Ignore unrecognized actions.",
+            "items": {"type": "string"}
+          },
           "policy": { "type": "object", "description": "Original policy document with AWS key spelling preserved.", "additionalProperties": true },
           "encryption": {
             "type": "object", "required": ["rules"],

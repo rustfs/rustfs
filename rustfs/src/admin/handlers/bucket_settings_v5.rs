@@ -32,7 +32,7 @@ use rustfs_gateway_types::persistence::{
     PersistedDefaultRetention, PersistedEncryptionByDefault, PersistedObjectLockConfiguration, PersistedObjectLockRule,
     parse_bucket_encryption, parse_versioning,
 };
-use rustfs_policy::policy::action::{Action, S3Action};
+use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
 use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -467,6 +467,40 @@ fn settings_binding_etag(row: &BucketMetadata, store: &Arc<crate::admin::storage
     Some(super::kv_overview::binding_etag(&row.name, &snapshot))
 }
 
+// Only the full settings view needs the editing controls. These are display
+// hints for this caller and revision. Every mutation authorizes again.
+async fn allowed_actions(req: &mut AdminRequest, bucket: &str, snapshot: &BucketSettingsSnapshot) -> Vec<&'static str> {
+    let mut allowed = Vec::new();
+    for action in [
+        S3Action::PutBucketPolicyAction,
+        S3Action::DeleteBucketPolicyAction,
+        S3Action::PutBucketEncryptionAction,
+        S3Action::PutBucketCorsAction,
+        S3Action::DeleteBucketCorsAction,
+        S3Action::PutBucketTaggingAction,
+        S3Action::PutBucketObjectLockConfigurationAction,
+        S3Action::PutBucketVersioningAction,
+    ] {
+        if authorize_bucket_setting_write(req.envelope_mut(), bucket, action, snapshot)
+            .await
+            .is_ok()
+        {
+            allowed.push(action.into());
+        }
+    }
+    // Match the quota write's bucket scope and the migration status reader's
+    // service scope. A quota read alone does not imply permission to edit.
+    for (scope, action) in [
+        (bucket, AdminAction::SetBucketQuotaAdminAction),
+        ("", AdminAction::GetBucketOnDemandMigrationAction),
+    ] {
+        if iam_access(req, scope, vec![Action::AdminAction(action)]).await.is_ok() {
+            allowed.push(action.into());
+        }
+    }
+    allowed
+}
+
 #[async_trait::async_trait]
 impl Operation for GetBucketSettingsV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -521,6 +555,9 @@ impl Operation for GetBucketSettingsV5Handler {
                 return unavailable(&req, bucket, &failed).await;
             }
             return Err(s3_error!(AccessDenied));
+        }
+        if req.uri().query().is_none_or(str::is_empty) {
+            result["allowedActions"] = json!(allowed_actions(&mut req, bucket, &snapshot).await);
         }
         #[cfg(feature = "bucket-engines")]
         if ["policy", "tags"]

@@ -36,6 +36,10 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
         let policy = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[
             {"Effect":"Allow","Action":"s3:GetBucketTagging","Resource":"arn:aws:s3:::settings-*"},
+            {"Effect":"Allow","Action":["s3:PutBucketTagging","s3:PutBucketCors"],"Resource":"arn:aws:s3:::settings-test"},
+            {"Effect":"Allow","Action":"s3:DeleteBucketCors","Resource":"arn:aws:s3:::settings-other"},
+            {"Effect":"Allow","Action":"s3:PutBucketVersioning","Resource":"arn:aws:s3:::settings-test",
+                "Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}},
             {"Effect":"Allow","Action":"s3:GetBucketVersioning","Resource":"arn:aws:s3:::settings-test",
                 "Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}},
             {"Effect":"Deny","Action":"s3:GetBucketPolicy","Resource":"arn:aws:s3:::settings-test"}
@@ -70,6 +74,11 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
             v5_json(get(READER, SETTINGS, invalid).await, StatusCode::BAD_REQUEST);
         }
         let partial = v5_json(get(READER, SETTINGS, "sections=tags&sections=policy").await, StatusCode::OK);
+        assert!(partial.get("allowedActions").is_none());
+        let full = v5_json(get(READER, SETTINGS, "").await, StatusCode::OK);
+        assert_eq!(full["allowedActions"], json!(["s3:PutBucketCors", "s3:PutBucketTagging"]));
+        let quota_reader = v5_json(get("quota-allowed", SETTINGS, "").await, StatusCode::OK);
+        assert_eq!(quota_reader["allowedActions"], json!([]));
         assert_eq!(partial["sections"].as_object().unwrap().len(), 2);
         assert_eq!(partial["sections"]["tags"]["state"], "AVAILABLE");
         assert_eq!(partial["sections"]["policy"], json!({"state":"PERMISSION_DENIED"}));
@@ -87,10 +96,19 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
                 .extensions_mut()
                 .insert(rustfs_trusted_proxies::ClientInfo::direct(client.parse().unwrap()));
             v5_json(answer(edge.clone(), request).await, status);
+            let mut request = signed(SETTINGS, "", AUTHORITY, READER, USER_SECRET, Signed::Header);
+            request.extensions_mut().insert(Some(RemoteAddr(peer.parse().unwrap())));
+            request
+                .extensions_mut()
+                .insert(rustfs_trusted_proxies::ClientInfo::direct(client.parse().unwrap()));
+            let result = v5_json(answer(edge.clone(), request).await, StatusCode::OK);
+            let actions = result["allowedActions"].as_array().unwrap();
+            assert_eq!(actions.contains(&json!("s3:PutBucketVersioning")), status == StatusCode::OK);
         }
 
         let deny = json!({"Version":"2012-10-17","Statement":[
             {"Effect":"Deny","Principal":{"AWS":["*"]},"Action":"s3:GetBucketTagging","Resource":"arn:aws:s3:::settings-test"},
+            {"Effect":"Deny","Principal":{"AWS":["*"]},"Action":"s3:PutBucketTagging","Resource":"arn:aws:s3:::settings-test"},
             {"Effect":"Allow","Principal":{"AWS":["*"]},"Action":"s3:GetBucketPolicy","Resource":"arn:aws:s3:::settings-test"}
         ]});
         env.ecstore
@@ -109,6 +127,13 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
         assert_eq!(owner["policy"], deny);
         assert_eq!(owner["sections"]["tags"], json!({"state":"PERMISSION_DENIED"}));
         assert!(owner.get("tags").is_none());
+        let owner = v5_json(get(ROOT, SETTINGS, "").await, StatusCode::OK);
+        assert!(
+            !owner["allowedActions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("s3:PutBucketTagging"))
+        );
 
         env.ecstore
             .update_bucket_metadata_config(BUCKET, BUCKET_POLICY_CONFIG, b"{bad-policy".to_vec())
@@ -173,6 +198,21 @@ fn admin_v5_settings_project_only_selected_sections_and_bind_each_revision() {
                 .unwrap();
         }
         let full = v5_json(get(SETTINGS, "").await, StatusCode::OK);
+        assert_eq!(
+            full["allowedActions"],
+            json!([
+                "s3:PutBucketPolicy",
+                "s3:DeleteBucketPolicy",
+                "s3:PutBucketEncryption",
+                "s3:PutBucketCors",
+                "s3:DeleteBucketCors",
+                "s3:PutBucketTagging",
+                "s3:PutBucketObjectLockConfiguration",
+                "s3:PutBucketVersioning",
+                "admin:SetBucketQuota",
+                "admin:GetBucketOnDemandMigration"
+            ])
+        );
         assert_eq!(
             full["encryption"],
             json!({"rules":[{"sseAlgorithm":"aws:kms","kmsMasterKeyId":"settings-key-id","bucketKeyEnabled":true}]})
