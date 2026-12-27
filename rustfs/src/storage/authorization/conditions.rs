@@ -737,7 +737,7 @@ fn multipart_sse_condition_values(metadata: &HashMap<String, String>) -> HashMap
         return values;
     }
     let inherited_bucket_key =
-        rustfs_utils::http::get_str(metadata, rustfs_utils::http::SUFFIX_BUCKET_KEY_INHERITED).as_deref() == Some("true");
+        rustfs_utils::http::get_consistent_str(metadata, rustfs_utils::http::SUFFIX_BUCKET_KEY_INHERITED) == Some("true");
     for header in MULTIPART_SSE_CONDITION_HEADERS {
         if header == MULTIPART_SSE_BUCKET_KEY_HEADER && inherited_bucket_key {
             continue;
@@ -1262,6 +1262,14 @@ mod multipart_sse_tests {
         assert!(
             !inherited_values.contains_key("x-amz-server-side-encryption-bucket-key-enabled"),
             "a Bucket Key inherited from the bucket default must not add a condition key that initiation did not send"
+        );
+        let mut conflicting_inherited = inherited_bucket_key.clone();
+        conflicting_inherited.insert("x-minio-internal-bucket-key-inherited".to_owned(), "false".to_owned());
+        let conflicting_values = multipart_sse_condition_values(&conflicting_inherited);
+        assert_eq!(
+            conflicting_values.get("x-amz-server-side-encryption-bucket-key-enabled"),
+            Some(&vec!["true".to_owned()]),
+            "conflicting inheritance aliases must not suppress the bucket-key condition"
         );
         let sse_s3 = HashMap::from([("x-amz-server-side-encryption".to_owned(), "AES256".to_owned())]);
         assert!(

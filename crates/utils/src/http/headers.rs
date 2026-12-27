@@ -166,6 +166,7 @@ pub const AMZ_OBJECT_ATTRIBUTES: &str = "X-Amz-Object-Attributes";
 pub const AMZ_SERVER_SIDE_ENCRYPTION: &str = "X-Amz-Server-Side-Encryption";
 pub const AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID: &str = "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id";
 pub const AMZ_SERVER_SIDE_ENCRYPTION_KMS_CONTEXT: &str = "X-Amz-Server-Side-Encryption-Context";
+pub const AMZ_SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED: &str = "X-Amz-Server-Side-Encryption-Bucket-Key-Enabled";
 pub const AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM: &str = "X-Amz-Server-Side-Encryption-Customer-Algorithm";
 pub const AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY: &str = "X-Amz-Server-Side-Encryption-Customer-Key";
 pub const AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5: &str = "X-Amz-Server-Side-Encryption-Customer-Key-Md5";
@@ -295,6 +296,7 @@ const SSE_HEADERS: &[&str] = &[
     AMZ_SERVER_SIDE_ENCRYPTION,
     AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID,
     AMZ_SERVER_SIDE_ENCRYPTION_KMS_CONTEXT,
+    AMZ_SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED,
     AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM,
     AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
     AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
@@ -391,6 +393,7 @@ mod tests {
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
         "x-amz-server-side-encryption-context",
+        "x-amz-server-side-encryption-bucket-key-enabled",
         "x-amz-server-side-encryption-customer-algorithm",
         "x-amz-server-side-encryption-customer-key",
         "x-amz-server-side-encryption-customer-key-md5",

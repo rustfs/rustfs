@@ -222,8 +222,9 @@ fn is_specific_etag(value: Option<&str>) -> bool {
     value.is_some_and(|value| value != "*")
 }
 
-// The legacy form grammar preserves raw KMS qualifiers, but the PUT input drops
-// context and bucket-key settings. Validate them before projecting the form.
+// The legacy form grammar preserves raw KMS qualifiers, and the PUT input drops
+// the KMS encryption context. Validate every projected qualifier first so an
+// unsupported KMS combination cannot fall through to execution.
 fn validate_post_kms_fields(fields: &dto::PostObjectFields) -> S3Result<()> {
     let algorithm = fields.server_side_encryption.as_ref().map(|algorithm| algorithm.as_str());
     if matches!(algorithm, None | Some("AES256"))
