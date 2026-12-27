@@ -14488,7 +14488,30 @@
           },
           "validateOnly": {
             "type": "boolean",
-            "description": "True for a scanner reset or configuration restore preview. No state changed."
+            "description": "True for a preview. The requested changes were not applied."
+          },
+          "targetProtocol": {
+            "type": "integer",
+            "const": 2,
+            "description": "Target reservation protocol for a bucket quota migration."
+          },
+          "buckets": {
+            "type": "array",
+            "description": "Quota migration outcomes in request order.",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "type": "object",
+              "required": ["bucket", "outcome"],
+              "additionalProperties": false,
+              "properties": {
+                "bucket": {"type": "string", "minLength": 3, "maxLength": 63, "pattern": "^[a-z0-9][a-z0-9.-]+[a-z0-9]$"},
+                "outcome": {
+                  "type": "string",
+                  "enum": ["WOULD_MIGRATE", "PENDING", "MIGRATED", "ALREADY_DURABLE", "NO_QUOTA", "NOT_FOUND", "UNSUPPORTED_BUCKET", "UNSUPPORTED_PROTOCOL", "ACCESS_DENIED", "QUOTA_CHANGED", "UNAVAILABLE", "COMMIT_UNCONFIRMED"]
+                }
+              }
+            }
           },
           "target": {"type": "string"},
           "state": {"type": "string", "enum": ["PENDING", "RUNNING", "STOPPING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "UNKNOWN"]},
@@ -14497,10 +14520,13 @@
           "updateTime": {"type": "string", "format": "date-time"},
           "resultsAvailable": {"type": "boolean"},
           "cancelable": {"type": "boolean"},
-          "totalCount": {"type": "integer", "minimum": 1, "maximum": 100},
+          "totalCount": {"type": "integer", "description": "Number of IAM archive entries or requests in a batch."},
           "succeededCount": {"type": "integer", "minimum": 0, "maximum": 100},
           "failedRequests": {"type": "object", "description": "Zero-based input indices. An absent index does not imply success until the operation is done.", "additionalProperties": {"$ref": "#/components/schemas/RpcStatus"}}
-        }
+        },
+        "if": {"properties": {"target": {"const": "iamImports"}}},
+        "then": {"properties": {"totalCount": {"minimum": 0, "maximum": 4096}}},
+        "else": {"properties": {"totalCount": {"minimum": 1, "maximum": 100}}}
       },
       "RpcStatus": {
         "type": "object",
