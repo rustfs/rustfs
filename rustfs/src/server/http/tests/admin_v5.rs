@@ -176,9 +176,11 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
         assert!(with_impact["impact"]["completeness"].is_string());
         assert!(with_impact["impact"]["coverage"]["notScanned"].is_array());
         assert!(!with_impact.to_string().contains(&material));
+        let mut repeated = request("info-denied", detail, "includeImpact=true");
+        *repeated.uri_mut() = format!("{detail}?includeImpact=true&includeImpact=false").parse().unwrap();
+        v5_json(answer(edge.clone(), repeated).await, StatusCode::BAD_REQUEST);
         for (path, query) in [
             (detail, "includeImpact=1"),
-            (detail, "includeImpact=true&includeImpact=false"),
             (create_path, "pageSize=-1"),
             (create_path, "filter=unknown"),
             (create_path, "pageToken=not-a-cursor"),
@@ -1229,14 +1231,29 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             .is_some_and(|ctx| !ctx.lock_manager().is_disabled());
         assert_eq!(methods.iter().any(|method| method == "DeleteGroup"), namespace_locks);
         let settings_write = namespace_locks && !env.ecstore.id.is_nil();
-        for method in [
+        let settings_methods = [
             "UpdateStorageUnits",
             "UpdateModuleSwitches",
             "CreatePluginInstance",
             "UpdatePluginInstance",
             "DeletePluginInstance",
-        ] {
-            assert_eq!(methods.iter().any(|m| m == method), settings_write);
+        ];
+        let policy_methods = [
+            "CreatePolicy",
+            "UpdatePolicy",
+            "DeletePolicy",
+            "AttachPolicies",
+            "DetachPolicies",
+            "ReplacePolicyBindings",
+        ];
+        // The fixture has no active site replication.
+        for method in settings_methods.into_iter().chain(policy_methods) {
+            assert_eq!(methods.iter().any(|m| m == method), settings_write, "{method}");
+        }
+        let profile_methods = ["CreateProfile", "StopProfile"];
+        let sampling = !env.ecstore.id.is_nil() && rustfs_connect::diagnostics::RuntimeThreadSampler::supported();
+        for method in profile_methods {
+            assert_eq!(methods.iter().any(|m| m == method), sampling, "{method}");
         }
         let lock_methods = ["ListLocks", "ForceUnlock"];
         let local_locks = !env.ecstore.setup_is_dist_erasure().await
@@ -1259,7 +1276,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             methods.len(),
             expected_methods.len()
                 + usize::from(namespace_locks)
-                + 2 * usize::from(settings_write)
+                + (settings_methods.len() + policy_methods.len()) * usize::from(settings_write)
+                + profile_methods.len() * usize::from(sampling)
                 + lock_methods.len() * usize::from(local_locks)
                 + engine_methods.len() * usize::from(cfg!(feature = "bucket-engines"))
                 + node_methods.len() * usize::from(cfg!(unix))
