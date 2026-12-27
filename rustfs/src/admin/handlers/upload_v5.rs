@@ -305,7 +305,9 @@ impl Caller {
         }
         let owner = faster_hex::hex_string(&match purpose {
             Purpose::IamImport => super::groups_v5::batch::owner(req).await?,
-            Purpose::BucketMetadataImport | Purpose::KmsRestore | Purpose::TlsCertificatePublish => caller_digest(req)?,
+            Purpose::BucketMetadataImport | Purpose::KmsRestore | Purpose::TlsCertificatePublish | Purpose::InspectionPublicKey => {
+                caller_digest(req)?
+            }
         });
         Ok(Self {
             store,

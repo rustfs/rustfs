@@ -1258,6 +1258,11 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         }
         let settings_methods = [
             "UpdateStorageUnits",
+            "GetConfiguration",
+            "UpdateConfiguration",
+            "RestoreConfigRevision",
+            "PurgeConfigRevisions",
+            "CreateInspectionArchive",
             "UpdateModuleSwitches",
             "CreatePluginInstance",
             "UpdatePluginInstance",
