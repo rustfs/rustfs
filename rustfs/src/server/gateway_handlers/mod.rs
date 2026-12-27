@@ -478,6 +478,7 @@ mod tests {
         let encoded = rustfs_gateway::dto::HeadBucket::encode(
             rustfs_gateway::dto::HeadBucketOutput {
                 bucket_region: "eu-west-1".to_owned(),
+                ..Default::default()
             },
             &view,
             200,

@@ -485,6 +485,7 @@ impl DefaultBucketUsecase {
 
                 Ok(gateway_dto::HeadBucketOutput {
                     bucket_region: head_bucket_region(self.global_region()),
+                    ..Default::default()
                 })
             },
             tracing::debug_span!("execute_head_bucket"),
