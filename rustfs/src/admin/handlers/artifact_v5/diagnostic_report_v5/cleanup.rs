@@ -14,19 +14,21 @@ fn report_key(name: &str, root: &str) -> bool {
     valid_digest(owner) && file.strip_suffix(".json").and_then(canonical_id).is_some()
 }
 
-async fn retire(store: &Arc<ECStore>, name: &str, now: OffsetDateTime) -> Result<(), StorageError> {
+async fn retire(store: &Arc<ECStore>, name: &str, now: OffsetDateTime, purpose: Purpose) -> Result<(), StorageError> {
     let info = store
         .get_object_info(RUSTFS_META_BUCKET, name, &StorageObjectOptions::default())
         .await?;
     if info.size <= 1 {
         return Ok(());
     }
-    let metadata = get_str_ref(&info.user_defined, KIND.metadata_key()).ok_or(StorageError::CorruptedFormat)?;
-    let artifact = Artifact::from_metadata(metadata, KIND).map_err(|_| StorageError::CorruptedFormat)?;
-    let Source::DiagnosticReport { report } = &artifact.source else {
-        return Err(StorageError::CorruptedFormat);
+    let metadata = get_str_ref(&info.user_defined, purpose.metadata_key()).ok_or(StorageError::CorruptedFormat)?;
+    let artifact = Artifact::from_metadata(metadata, purpose).map_err(|_| StorageError::CorruptedFormat)?;
+    let deployment = match &artifact.source {
+        Source::DiagnosticReport { report } => report.deployment,
+        Source::Profile { deployment, .. } => *deployment,
+        _ => return Err(StorageError::CorruptedFormat),
     };
-    if report.deployment != store.id || artifact.expiration().map_err(|_| StorageError::CorruptedFormat)? > now {
+    if deployment != store.id || artifact.expiration().map_err(|_| StorageError::CorruptedFormat)? > now {
         return Ok(());
     }
     let etag = info.etag.filter(|tag| !tag.is_empty()).ok_or(StorageError::CorruptedFormat)?;
@@ -39,7 +41,7 @@ async fn retire(store: &Arc<ECStore>, name: &str, now: OffsetDateTime) -> Result
         }),
         ..Default::default()
     };
-    insert_str(&mut opts.user_defined, KIND.metadata_key(), metadata.to_owned());
+    insert_str(&mut opts.user_defined, purpose.metadata_key(), metadata.to_owned());
     com::save_config_with_opts_quiet(store.clone(), name, vec![0], &opts).await
 }
 
@@ -53,11 +55,17 @@ pub(super) async fn sweep(
         .clone()
         .list_objects_v2(RUSTFS_META_BUCKET, &root, cursor.clone(), None, 64, false, None, false)
         .await?;
+    let profile_root = profile_v5::prefix(store.id);
     for object in &page.objects {
-        if object.size > 1 && report_key(&object.name, &root) {
+        let (prefix, purpose) = if object.name.starts_with(&profile_root) {
+            (&profile_root, Purpose::Profile)
+        } else {
+            (&root, KIND)
+        };
+        if object.size > 1 && report_key(&object.name, prefix) {
             // Concurrent nodes may have retired the same object. An unreadable
             // item must not block subsequent reports; retry it on the next pass.
-            let _ = retire(&store, &object.name, now).await;
+            let _ = retire(&store, &object.name, now, purpose).await;
         }
     }
     if page.is_truncated {

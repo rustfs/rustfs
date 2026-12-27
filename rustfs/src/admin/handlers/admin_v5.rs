@@ -9,6 +9,7 @@ use super::{
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
     artifact_v5::diagnostic_report_v5::CreateDiagnosticReportV5Handler,
+    artifact_v5::profile_v5::{self, CreateProfileV5Handler, StopProfileV5Handler},
     artifact_v5::{CreateBucketMetadataExportV5Handler, CreateIamExport, DownloadArtifact, GetArtifact},
     background_heal_v5::GetBackgroundHealV5Handler,
     bucket_delete_v5::DeleteBucketV5Handler,
@@ -981,6 +982,12 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/profilingStatus",
         AdminOperation(&GetProfilingStatusV5Handler),
     )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/profiles", AdminOperation(&CreateProfileV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/profiles/{profile}:stop",
+        AdminOperation(&StopProfileV5Handler),
+    )?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/tlsDiagnostics",
@@ -1606,6 +1613,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetReplacementRecovery",
         "GetObjectDataCache",
         "GetProfilingStatus",
+        "CreateProfile",
+        "StopProfile",
         "GetTlsDiagnostics",
         "GetScanner",
         "GetExpiryStatus",
@@ -1797,6 +1806,18 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     .iter()
                     .any(|method| matches!(method.as_str(), "GetArtifact" | "DownloadArtifact"))
         })
+        .filter(|name| {
+            !matches!(*name, "CreateProfile" | "StopProfile")
+                || !disabled
+                    .iter()
+                    .any(|method| matches!(method.as_str(), "GetOperation" | "GetArtifact" | "DownloadArtifact"))
+        })
+        .filter(|name| {
+            *name != "CreateProfile"
+                || !disabled
+                    .iter()
+                    .any(|method| matches!(method.as_str(), "GetProfilingStatus" | "StopProfile"))
+        })
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
         .filter(|name| *name != "UpdateKmsConfig" || !disabled.iter().any(|method| method == "GetKmsConfig"))
         .filter(|name| {
@@ -1941,6 +1962,9 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
     let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
     if all_endpoints_local(&endpoints) {
         let mut methods = local_pool_methods(disabled, store.pools.len());
+        if !profile_v5::supported(store) {
+            methods.retain(|method| !matches!(*method, "CreateProfile" | "StopProfile"));
+        }
         if !super::groups_v5::can_delete_group(store) {
             methods.retain(|method| *method != "DeleteGroup");
         }
@@ -2160,6 +2184,22 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn local_profile_sampling_requires_stop_and_the_complete_artifact_read_path() {
+        for name in ["CreateProfile", "StopProfile"] {
+            assert!(local_methods(&[]).contains(&name));
+            assert!(!cluster_methods(&[]).contains(&name));
+            for dependency in ["StopProfile", "GetOperation", "GetArtifact", "DownloadArtifact"] {
+                assert!(!local_methods(&[dependency.to_owned()]).contains(&name));
+            }
+        }
+        for disabled in ["CreateProfile", "GetProfilingStatus"] {
+            let methods = local_methods(&[disabled.to_owned()]);
+            assert!(!methods.contains(&"CreateProfile"));
+            assert!(methods.contains(&"StopProfile"));
+        }
     }
 
     #[test]

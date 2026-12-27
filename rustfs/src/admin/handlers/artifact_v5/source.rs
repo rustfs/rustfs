@@ -13,13 +13,15 @@ pub(super) const MAX_BUCKETS: usize = 1000;
 pub(super) enum Purpose {
     Iam,
     DiagnosticReport,
+    Profile,
     BucketMetadata,
     RecoveryRecord,
     ReplicationDiff,
 }
 
 impl Purpose {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
+        Self::Profile,
         Self::DiagnosticReport,
         Self::BucketMetadata,
         Self::RecoveryRecord,
@@ -30,6 +32,7 @@ impl Purpose {
     pub(super) fn artifact_prefix(self) -> &'static str {
         match self {
             Self::DiagnosticReport => "diagnostic-report-",
+            Self::Profile => "profile-",
             Self::Iam => "",
             Self::BucketMetadata => "bucket-metadata-",
             Self::RecoveryRecord => "recovery-record-",
@@ -40,6 +43,7 @@ impl Purpose {
     pub(super) fn operation_prefix(self) -> &'static str {
         match self {
             Self::DiagnosticReport => "create-diagnostic-report-",
+            Self::Profile => "stop-profile-",
             Self::Iam => "create-iam-export-",
             Self::BucketMetadata => "create-bucket-metadata-export-",
             Self::RecoveryRecord => "export-recovery-record-",
@@ -65,6 +69,7 @@ impl Purpose {
     pub(super) fn target(self) -> &'static str {
         match self {
             Self::DiagnosticReport => "diagnosticReports",
+            Self::Profile => "profiles",
             Self::Iam => "iamExports",
             Self::BucketMetadata => "bucketMetadataExports",
             Self::RecoveryRecord => "recoveryRecords",
@@ -74,7 +79,7 @@ impl Purpose {
 
     pub(super) fn media_type(self) -> &'static str {
         match self {
-            Self::DiagnosticReport => "application/json",
+            Self::DiagnosticReport | Self::Profile => "application/json",
             Self::Iam | Self::BucketMetadata => "application/zip",
             Self::RecoveryRecord | Self::ReplicationDiff => "application/json",
         }
@@ -83,6 +88,7 @@ impl Purpose {
     pub(super) fn disposition(self) -> &'static str {
         match self {
             Self::DiagnosticReport => "attachment; filename=diagnostic-report.json",
+            Self::Profile => "attachment; filename=profile.json",
             Self::Iam => "attachment; filename=iam-assets.zip",
             Self::BucketMetadata => "attachment; filename=bucket-meta.zip",
             Self::RecoveryRecord => "attachment; filename=recovery-record.json",
@@ -93,6 +99,7 @@ impl Purpose {
     pub(super) fn metadata_key(self) -> &'static str {
         match self {
             Self::DiagnosticReport => "admin-v5-diagnostic-report",
+            Self::Profile => "admin-v5-profile",
             Self::Iam => "admin-v5-iam-export",
             Self::BucketMetadata => "admin-v5-bucket-metadata-export",
             Self::RecoveryRecord => "admin-v5-recovery-record-export",
@@ -111,6 +118,7 @@ impl Purpose {
     pub(super) fn limit(self) -> usize {
         match self {
             Self::DiagnosticReport => 16 * 1024,
+            Self::Profile => 256 * 1024,
             Self::Iam | Self::RecoveryRecord => MAX_IAM_IMPORT_SIZE,
             Self::BucketMetadata => MAX_BUCKET_METADATA_IMPORT_SIZE,
             Self::ReplicationDiff => 64 * 1024 * 1024,
@@ -133,6 +141,7 @@ impl Purpose {
     pub(super) async fn authorize_key(self, req: &AdminRequest, bucket: &str, key: &str) -> S3Result<()> {
         let action = match self {
             Self::DiagnosticReport => AdminAction::HealthInfoAdminAction,
+            Self::Profile => AdminAction::ProfilingAdminAction,
             Self::Iam => AdminAction::ExportIAMAction,
             Self::ReplicationDiff if !bucket.is_empty() => AdminAction::ReplicationDiff,
             Self::BucketMetadata if !bucket.is_empty() => AdminAction::ExportBucketMetadataAction,
@@ -162,6 +171,10 @@ pub(super) enum Source {
     DiagnosticReport {
         report: Binding,
     },
+    Profile {
+        deployment: Uuid,
+        profile: Uuid,
+    },
     BucketMetadata {
         buckets: Vec<(String, Uuid)>,
     },
@@ -187,6 +200,7 @@ impl Source {
         match self {
             Self::Iam(_) => Purpose::Iam,
             Self::DiagnosticReport { .. } => Purpose::DiagnosticReport,
+            Self::Profile { .. } => Purpose::Profile,
             Self::BucketMetadata { .. } => Purpose::BucketMetadata,
             Self::RecoveryRecord { .. } => Purpose::RecoveryRecord,
             Self::ReplicationDiff { .. } => Purpose::ReplicationDiff,
@@ -195,6 +209,11 @@ impl Source {
 
     pub(super) fn validate(&self, purpose: Purpose) -> S3Result<()> {
         if self.purpose() != purpose || matches!(self,Self::DiagnosticReport{report} if !report.valid()) {
+            return Err(unavailable());
+        }
+        if let Self::Profile { deployment, profile } = self
+            && (deployment.is_nil() || canonical_id(&profile.to_string()).is_none())
+        {
             return Err(unavailable());
         }
         if let Self::ReplicationDiff {
@@ -249,6 +268,11 @@ impl Source {
     }
 
     pub(super) async fn authorize_buckets(&self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
+        if let Self::Profile { deployment, .. } = self
+            && *deployment != store.id
+        {
+            return Err(not_found());
+        }
         if let Self::DiagnosticReport { report } = self
             && report.deployment != store.id
         {

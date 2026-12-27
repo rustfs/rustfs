@@ -213,7 +213,7 @@ fn operation_id(deployment: Uuid, owner: &str, request: Uuid) -> Uuid {
     uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
-fn prefix(deployment: Uuid) -> String {
+pub(super) fn prefix(deployment: Uuid) -> String {
     format!("admin-v5/media/diagnostic-reports/{deployment}/")
 }
 
@@ -237,7 +237,17 @@ pub(in crate::admin::handlers) async fn visible(
     id: Uuid,
     admitted_by: Option<OffsetDateTime>,
 ) -> S3Result<Option<Value>> {
-    let caller = Caller::authorize(req, store.clone(), KIND).await?;
+    visible_export(req, store, id, admitted_by, KIND).await
+}
+
+pub(super) async fn visible_export(
+    req: &AdminRequest,
+    store: &Arc<ECStore>,
+    id: Uuid,
+    admitted_by: Option<OffsetDateTime>,
+    purpose: Purpose,
+) -> S3Result<Option<Value>> {
+    let caller = Caller::authorize(req, store.clone(), purpose).await?;
     let row = match caller.read(id).await {
         Ok(Some(row)) => row,
         Ok(None) => return Ok(None),

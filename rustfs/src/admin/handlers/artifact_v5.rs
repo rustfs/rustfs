@@ -5,6 +5,7 @@
 
 mod bucket_metadata;
 pub(super) mod diagnostic_report_v5;
+pub(super) mod profile_v5;
 mod source;
 pub(super) use bucket_metadata::CreateBucketMetadataExportV5Handler;
 use source::{Purpose, Source};
@@ -199,6 +200,9 @@ impl Caller {
     }
 
     fn path(&self, id: Uuid) -> String {
+        if self.purpose == Purpose::Profile {
+            return format!("{}{}/{id}.json", profile_v5::prefix(self.store.id), self.owner);
+        }
         if self.purpose == Purpose::DiagnosticReport {
             return diagnostic_report_v5::path(self.store.id, &self.owner, id);
         }
@@ -211,7 +215,9 @@ impl Caller {
             .get_object_info(RUSTFS_META_BUCKET, &self.path(id), &StorageObjectOptions::default())
             .await
         {
-            Ok(info) if self.purpose == Purpose::DiagnosticReport && info.size == 1 => Err(not_found()),
+            Ok(info) if matches!(self.purpose, Purpose::DiagnosticReport | Purpose::Profile) && info.size == 1 => {
+                Err(not_found())
+            }
             Ok(info) => get_str_ref(&info.user_defined, self.purpose.metadata_key())
                 .ok_or_else(unavailable)
                 .and_then(|data| Artifact::from_metadata(data, self.purpose))

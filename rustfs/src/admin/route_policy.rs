@@ -531,6 +531,13 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/profilingStatus", PROFILING, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/profiles", PROFILING, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/profiles/{profile}:stop",
+        PROFILING,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/tlsDiagnostics", PROFILING, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/scanner", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/expiryStatus", SERVER_INFO, RouteRiskLevel::Sensitive),
@@ -3981,6 +3988,8 @@ mod tests {
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/decommissions/{decommission}:clear", DECOMMISSION);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/cluster:startRebalance", REBALANCE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/diagnosticReports", HEALTH_INFO);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/profiles", PROFILING);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/profiles/{profile}:stop", PROFILING);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL);
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/healJobs/{job}", HEAL);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/healJobs/{job}:cancel", HEAL);

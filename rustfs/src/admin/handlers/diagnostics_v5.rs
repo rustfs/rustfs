@@ -3,7 +3,7 @@
 
 //! Read-only diagnostics for the responding management node.
 
-use super::{cluster_v5, profile_admin::LOCAL_PPROF_STATUS};
+use super::{artifact_v5::profile_v5, cluster_v5, operation_claims_v5::credential_digest};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, current_app_context, current_outbound_tls_state};
 use crate::admin::utils::owned_json_response;
@@ -18,13 +18,18 @@ pub(super) struct GetObjectDataCacheV5Handler;
 pub(super) struct GetProfilingStatusV5Handler;
 pub(super) struct GetTlsDiagnosticsV5Handler;
 
-async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppContext>> {
+fn validate_read(req: &AdminRequest) -> S3Result<()> {
     if req.method() != Method::GET {
         return Err(s3_error!(MethodNotAllowed));
     }
     if req.uri().query().is_some() || !req.body_is_known_empty() {
         return Err(s3_error!(InvalidArgument));
     }
+    Ok(())
+}
+
+async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppContext>> {
+    validate_read(req)?;
     cluster_v5::authorize(req, action).await
 }
 
@@ -35,10 +40,6 @@ pub(super) fn cache_view(node: &str, entries: Option<u64>) -> Value {
         view["entries"] = json!(count.to_string());
     }
     view
-}
-
-fn profiling_status() -> Value {
-    json!({"name":"profilingStatus", "state":LOCAL_PPROF_STATUS.to_ascii_uppercase()})
 }
 
 fn tls_diagnostics(native_tls: Option<bool>, roots: bool, identity: bool) -> Value {
@@ -71,8 +72,11 @@ impl Operation for GetObjectDataCacheV5Handler {
 #[async_trait::async_trait]
 impl Operation for GetProfilingStatusV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        authorize(&req, AdminAction::ProfilingAdminAction).await?;
-        owned_json_response(StatusCode::OK, &profiling_status())
+        validate_read(&req)?;
+        let (app, credential) = cluster_v5::authorize_with_credentials(&req, AdminAction::ProfilingAdminAction).await?;
+        let store = app.object_store();
+        let owner = faster_hex::hex_string(&credential_digest(&credential));
+        owned_json_response(StatusCode::OK, &profile_v5::status(store.id, &owner, profile_v5::supported(&store))?)
     }
 }
 
@@ -115,7 +119,7 @@ mod tests {
 
     #[test]
     fn diagnostics_report_only_local_support_and_observed_tls_facts() {
-        super::super::assert_v5_golden("profiling_unsupported.json", &profiling_status());
+        super::super::assert_v5_golden("profiling_unsupported.json", &profile_v5::status(uuid::Uuid::nil(), "", false).unwrap());
         super::super::assert_v5_golden("tls_diagnostics.json", &tls_diagnostics(Some(true), true, true));
         assert_eq!(
             tls_diagnostics(None, false, false),

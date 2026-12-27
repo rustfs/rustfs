@@ -16,7 +16,7 @@ use crate::admin::handlers::operation_claims_v5::{
 };
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use crate::admin::handlers::{
-    artifact_v5::diagnostic_report_v5 as diagnostics,
+    artifact_v5::{diagnostic_report_v5 as diagnostics, profile_v5 as profiles},
     bucket_meta_v5 as imports,
     diagnostics::speed_v5 as speeds,
     ilm_transition::reconcile_v5 as transitions,
@@ -93,6 +93,7 @@ enum Family {
     Backfill,
     Network,
     Tier,
+    Profile,
 }
 
 impl Family {
@@ -110,6 +111,7 @@ impl Family {
             Self::PoolReload => Some("storage"),
             Self::ScannerReset => Some("scanner"),
             Self::Diagnostic => Some("diagnosticReports"),
+            Self::Profile => Some("profiles"),
             Self::Rebalance => Some("rebalance"),
             Self::Tier => Some("tiers"),
             _ => None,
@@ -510,6 +512,7 @@ impl Operation for ListOperationsV5Handler {
                     | "storage"
                     | "scanner"
                     | "diagnosticReports"
+                    | "profiles"
                     | "objectDataCache"
                     | "speedTests"
                     | "rebalance"
@@ -584,6 +587,7 @@ impl Operation for ListOperationsV5Handler {
             Family::Backfill,
             Family::Network,
             Family::Tier,
+            Family::Profile,
         ] {
             let groups = family == Family::Groups;
             if (replication_only && family != Family::Replication)
@@ -617,6 +621,7 @@ impl Operation for ListOperationsV5Handler {
                     Family::PoolReload => reloads::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::ScannerReset => resets::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Diagnostic => diagnostics::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Profile => profiles::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Rebalance => rebalances::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::CacheFlush => flushes::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::SpeedTest => speeds::list_ids(store.clone(), &owner, start, continuation).await,
@@ -651,6 +656,7 @@ impl Operation for ListOperationsV5Handler {
                         Family::PoolReload => reloads::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::ScannerReset => resets::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Diagnostic => diagnostics::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::Profile => profiles::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Rebalance => rebalances::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::CacheFlush => flushes::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::SpeedTest => speeds::visible(&req, &store, id, Some(admitted_by)).await,
@@ -734,6 +740,7 @@ mod tests {
             (Family::Retry, "recoveryRecords/record", "recoveryRecords"),
             (Family::CacheFlush, "objectDataCache", "objectDataCache"),
             (Family::SpeedTest, "speedTests/one", "speedTests"),
+            (Family::Profile, "profiles/one", "profiles"),
             (Family::Transaction, "transitionTransactions/transaction", "transitionTransactions"),
             (Family::SiteRepair, "siteReplication/repairStatus", "siteReplication"),
             (Family::Replication, "buckets/source/replication", "buckets/source/replication"),

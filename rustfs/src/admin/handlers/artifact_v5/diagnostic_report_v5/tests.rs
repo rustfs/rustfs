@@ -208,3 +208,70 @@ proptest! {
         prop_assert_eq!(duration_ns(&raw),Some(value));
     }
 }
+
+#[tokio::test]
+async fn profile_artifacts_are_owner_bound_replayable_and_retired_after_reopen() {
+    let (dirs, store) = isolated_store_over_temp_disks().await;
+    let owner = [24; 32];
+    let caller = Caller {
+        store,
+        owner: faster_hex::hex_string(&owner),
+        purpose: Purpose::Profile,
+    };
+    let deployment = caller.store.id;
+    let profile = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let source = Source::Profile { profile, deployment };
+    let now = OffsetDateTime::now_utc();
+    let row = Artifact {
+        source,
+        size: 4,
+        sha256: "0".repeat(64),
+        created: now,
+    };
+    let bytes = vec![1, 2, 3, 4];
+    caller.store(id, &row, bytes.clone()).await.unwrap();
+    drop(caller);
+    let store = open_store_over_temp_disks(&dirs).await;
+    let caller = Caller {
+        store: store.clone(),
+        owner: faster_hex::hex_string(&owner),
+        purpose: Purpose::Profile,
+    };
+    let other = Caller {
+        store: store.clone(),
+        owner: "c".repeat(64),
+        purpose: Purpose::Profile,
+    };
+    assert!(other.read(id).await.unwrap().is_none());
+    let artifact = caller.read(id).await.unwrap().unwrap();
+    assert!(reissue(&artifact, id, &row.source).is_ok());
+    assert_eq!(
+        reissue(
+            &artifact,
+            id,
+            &Source::Profile {
+                deployment,
+                profile: Uuid::new_v4()
+            }
+        )
+        .unwrap_err()
+        .status_code(),
+        Some(StatusCode::CONFLICT)
+    );
+    let metadata = serde_json::to_string(&artifact).unwrap();
+    assert!(Artifact::from_metadata(&metadata, Purpose::DiagnosticReport).is_err());
+    let op = artifact.operation_value(id).unwrap();
+    assert_eq!(op["metadata"]["target"], "profiles");
+    assert_eq!(op["name"], format!("operations/stop-profile-{id}"));
+    assert_eq!(op["response"]["name"], format!("artifacts/profile-{id}"));
+    assert_eq!(op["response"]["mediaType"], "application/json");
+    assert!(Purpose::parse_operation(&format!("stop-profile-{id}")).unwrap() == Some((Purpose::Profile, id)));
+    assert!(Purpose::parse_artifact(&format!("profile-{id}")) == Some((Purpose::Profile, id)));
+    assert_eq!(profile_v5::list_ids(store.clone(), &owner, None, None).await.unwrap().0, vec![id]);
+    assert!(list_ids(store.clone(), &owner, None, None).await.unwrap().0.is_empty());
+    cleanup::sweep(store.clone(), None, now + LIFETIME).await.unwrap();
+    assert_eq!(com::read_config(store.clone(), &caller.path(id)).await.unwrap(), vec![0]);
+    assert!(matches!(caller.read(id).await, Err(e) if e.status_code()==Some(StatusCode::NOT_FOUND)));
+    assert!(caller.store(id, &row, bytes).await.is_err());
+}

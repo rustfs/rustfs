@@ -208,7 +208,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -245,7 +245,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -282,7 +282,7 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|objectDataCache|speedTests|rebalance|diagnosticReports|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
+              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|objectDataCache|speedTests|rebalance|diagnosticReports|profiles|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
             }
           },
           {
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -4799,10 +4799,50 @@
           }
         }
       },
+      "/profiles": {
+        "post": {
+          "operationId": "CreateProfile",
+          "description": "Requires admin:Profiling. Start one bounded thread sample on a supported single-node server. The two observations use the serving Tokio runtime, not CPU stacks. Signed JSON up to 16 KiB. An identical requestId identifies the original session and never starts another capture.",
+          "parameters": [
+            {"name": "requestId", "in": "query", "required": false, "schema": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateProfileRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "The caller's capture and its stable session revision.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Profile"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/profiles/{profile}:stop": {
+        "post": {
+          "operationId": "StopProfile",
+          "description": "Requires admin:Profiling and the original session owner. Stop early or collect a completed sample, using the original revision. Signed JSON up to 16 KiB. The completed operation references encrypted JSON available to the owner for 15 minutes, after authorization is rechecked.",
+          "parameters": [
+            {"name": "profile", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StopProfileRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "A completed stop operation with the original Artifact reference.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/profilingStatus": {
         "get": {
           "operationId": "GetProfilingStatus",
-          "description": "Read the local CPU profiler status without starting a capture. Requires admin:Profiling. The current implementation does not support collection.",
+          "description": "Read local runtime thread sampling status without starting a capture. Requires admin:Profiling. Only the owner sees the current profile reference. Legacy CPU profiling remains unsupported.",
           "responses": {
             "200": {
               "description": "Local profiling support.",
@@ -9343,7 +9383,7 @@
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
-            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for replication diffs and 10485760 otherwise."
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for replication diffs, 262144 for thread profiles, 16384 for diagnostic reports and 10485760 otherwise."
           },
           "sha256": {
             "type": "string",
@@ -13314,13 +13354,42 @@
             "bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
           }
         },
+        "CreateProfileRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "duration"],
+          "properties": {
+            "kind": {"type": "string", "enum": ["THREADS"]},
+            "duration": {"type": "string", "pattern": "^([1-9]|[12][0-9]|30)s$"}
+          }
+        },
+        "StopProfileRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["etag"],
+          "properties": {
+            "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"},
+            "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          }
+        },
+        "Profile": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "kind", "state", "etag"],
+          "properties": {
+            "name": {"type": "string", "pattern": "^profiles/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+            "kind": {"type": "string", "enum": ["THREADS"]},
+            "state": {"type": "string", "enum": ["RUNNING", "STOPPED"]},
+            "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"}
+          }
+        },
         "ProfilingStatus": {
           "type": "object",
           "additionalProperties": false,
           "required": ["name", "state"],
           "properties": {
             "name": {"type": "string", "const": "profilingStatus"},
-            "state": {"type": "string", "enum": ["NOT_SUPPORTED"]},
+            "state": {"type": "string", "enum": ["NOT_SUPPORTED", "IDLE", "RUNNING", "STOPPED"]},
             "profile": {"$ref": "#/components/schemas/ResourceRef"}
           }
         },
