@@ -109,7 +109,7 @@ async fn response(result: S3Result<AdminResponse>) -> Value {
 #[test]
 #[serial_test::serial]
 fn policy_mutations_require_current_grants_and_replay_only_the_original_revision() {
-    use crate::app::context::{AppContext, IamHandle, KmsHandle, ServerContextSlot};
+    use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
     use rustfs_iam::store::{
         Store as _, UserType,
         object::{IAM_CONFIG_PREFIX, ObjectStore},
@@ -124,10 +124,10 @@ fn policy_mutations_require_current_grants_and_replay_only_the_original_revision
             .unwrap();
         let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
         let slot = ServerContextSlot::new();
-        let app = Arc::new(AppContext::new(
+        let app = Arc::new(AppContext::with_default_interfaces(
             store.clone(),
-            Arc::new(IamHandle::new(iam.clone())),
-            Arc::new(KmsHandle::new(Arc::new(rustfs_kms::KmsServiceManager::new()))),
+            iam.clone(),
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
         ));
         assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
             access_key: "policy-test-admin".into(),

@@ -1646,7 +1646,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn policy_binding_changes_are_scoped_versioned_and_replay_only_with_current_grants() {
-        use crate::app::context::ServerContextSlot;
+        use crate::admin::runtime_sources::ServerContextSlot;
         use bindings_v5::edit::{AttachPoliciesV5Handler, DetachPoliciesV5Handler, ReplacePolicyBindingsV5Handler};
         use serde_json::{Value, json};
 
@@ -1765,7 +1765,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn search_policy_bindings_only_lists_direct_local_rows_and_rechecks_each_page() {
-        use crate::app::context::ServerContextSlot;
+        use crate::admin::runtime_sources::ServerContextSlot;
         use serde_json::{Value, json};
 
         let fixture = service_account_admin_fixture(

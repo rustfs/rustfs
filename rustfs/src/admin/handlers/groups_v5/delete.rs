@@ -162,7 +162,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn delete_group_authorizes_remove_and_replays_only_the_original_generation() {
-        use crate::app::context::{AppContext, IamHandle, KmsHandle, ServerContextSlot};
+        use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
         use rustfs_iam::store::{
             Store as _, UserType,
             object::{IAM_CONFIG_PREFIX, ObjectStore},
@@ -177,10 +177,10 @@ mod tests {
                 .unwrap();
             let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
             let slot = ServerContextSlot::new();
-            let app = Arc::new(AppContext::new(
+            let app = Arc::new(AppContext::with_default_interfaces(
                 store.clone(),
-                Arc::new(IamHandle::new(iam.clone())),
-                Arc::new(KmsHandle::new(Arc::new(rustfs_kms::KmsServiceManager::new()))),
+                iam.clone(),
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
             ));
             assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
                 access_key: "group-test-admin".into(),

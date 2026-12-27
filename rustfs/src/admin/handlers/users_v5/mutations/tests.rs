@@ -103,7 +103,7 @@ async fn value(response: S3Result<AdminResponse>) -> Value {
 #[test]
 #[serial_test::serial]
 fn user_mutations_use_distinct_actions_and_never_replay_a_write_on_a_successor() {
-    use crate::app::context::{AppContext, IamHandle, KmsHandle, ServerContextSlot};
+    use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
     use rustfs_iam::store::{
         Store as _, UserType,
         object::{IAM_CONFIG_PREFIX, ObjectStore},
@@ -118,10 +118,10 @@ fn user_mutations_use_distinct_actions_and_never_replay_a_write_on_a_successor()
             .unwrap();
         let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
         let slot = ServerContextSlot::new();
-        let app = Arc::new(AppContext::new(
+        let app = Arc::new(AppContext::with_default_interfaces(
             store.clone(),
-            Arc::new(IamHandle::new(iam.clone())),
-            Arc::new(KmsHandle::new(Arc::new(rustfs_kms::KmsServiceManager::new()))),
+            iam.clone(),
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
         ));
         let root = "user-test-admin";
         assert!(app.publish_action_credentials(rustfs_credentials::Credentials {

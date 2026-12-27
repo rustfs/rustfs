@@ -191,7 +191,7 @@ proptest! {
 #[serial_test::serial]
 fn delete_residue_scope_follows_the_filter_and_sealed_object() {
     use crate::admin::operation::test_support::TestRequest;
-    use crate::app::context::{AppContext, ServerContextSlot};
+    use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
     use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
     use rustfs_iam::store::{
         Store as _, UserType,

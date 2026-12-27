@@ -141,7 +141,7 @@ async fn batch_job_records_isolate_caller_run_incarnation_and_deployment() {
 #[test]
 #[serial_test::serial]
 fn ghsa_cq6h_create_batch_job_checks_the_specification_bucket_before_deployment() {
-    use crate::app::context::{AppContext, ServerContextSlot};
+    use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
     use rustfs_iam::store::{
         Store as _, UserType,
         object::{IAM_CONFIG_PREFIX, ObjectStore},

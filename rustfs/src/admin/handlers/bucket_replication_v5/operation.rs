@@ -868,12 +868,11 @@ mod tests {
     #[serial_test::serial]
     fn replication_operation_reads_authorized_original_bucket_only() {
         use super::super::{revision, save::SaveBucketReplicationRuleV5Handler};
+        use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
         use crate::admin::storage_api::bucket::target::{BucketTarget, BucketTargetType, BucketTargets};
-        use crate::app::context::{AppContext, IamHandle, ServerContextSlot};
         use crate::storage::access_owned::bucket_replication_lifecycle::{
             SITE_REPLICATION_GATE_FORCE_DISABLED, SITE_REPLICATION_GATE_TEST_OVERRIDE,
         };
-        use crate::storage::authorization::tests::fixture::TestKms;
         use crate::storage::storage_api::ecstore_bucket::metadata::{
             BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG,
         };
@@ -929,10 +928,10 @@ mod tests {
             let bucket = "replication-operation-read";
             store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
             let slot = ServerContextSlot::new();
-            assert!(slot.install(Arc::new(AppContext::new(
+            assert!(slot.install(Arc::new(AppContext::with_default_interfaces(
                 Arc::clone(&store),
-                Arc::new(IamHandle::new(Arc::clone(&iam))),
-                Arc::new(TestKms),
+                Arc::clone(&iam),
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
             ))));
             assert!(
                 slot.installed_app_context()
