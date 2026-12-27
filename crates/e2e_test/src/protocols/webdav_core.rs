@@ -108,6 +108,59 @@ async fn admin_attach_policy_to_user(base_url: &str, policy_name: &str, username
     .map_err(|e| anyhow::anyhow!(e))
 }
 
+async fn check_move_overwrite(client: &Client, s3_url: &str) -> Result<()> {
+    let s3 = crate::protocols::sftp_helpers::build_test_s3_client(s3_url);
+    let bucket = "dav-test";
+    s3.create_bucket().bucket(bucket).send().await?;
+    let objects = [("a/x", "x"), ("a/y", "y"), ("other/sub/data", "data")];
+    for (key, body) in objects {
+        s3.put_object()
+            .bucket(bucket)
+            .key(key)
+            .metadata("origin", key)
+            .content_type("text/plain")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(body.as_bytes()))
+            .send()
+            .await?;
+    }
+
+    let move_request = |from: &str, to: &str| {
+        client
+            .request(
+                Method::from_bytes(b"MOVE").expect("valid MOVE method"),
+                format!("http://{WEBDAV_ADDRESS}/{bucket}/{from}"),
+            )
+            .header("Authorization", basic_auth_header())
+            .header("Destination", format!("/{bucket}/{to}"))
+    };
+    let response = move_request("a/", "a/x").header("Overwrite", "F").send().await?;
+    anyhow::ensure!(response.status() == 412, "Overwrite: F returned {}", response.status());
+
+    for (from, to) in [("a/", "a/x"), ("other/", "other/sub/")] {
+        let response = move_request(from, to).send().await?;
+        anyhow::ensure!(response.status() == 403, "MOVE {from} to {to} returned {}", response.status());
+
+        let listing = s3.list_objects_v2().bucket(bucket).send().await?;
+        let keys: Vec<_> = listing.contents().iter().filter_map(|object| object.key()).collect();
+        anyhow::ensure!(keys == objects.map(|(key, _)| key), "MOVE to {to} left keys {keys:?}");
+        for (key, body) in objects {
+            let object = s3.get_object().bucket(bucket).key(key).send().await?;
+            anyhow::ensure!(object.content_type() == Some("text/plain"), "content type changed for {key}");
+            anyhow::ensure!(
+                object.metadata().and_then(|m| m.get("origin")).map(String::as_str) == Some(key),
+                "metadata changed for {key}"
+            );
+            anyhow::ensure!(object.body.collect().await?.into_bytes() == body, "bytes changed for {key}");
+        }
+    }
+
+    let response = move_request("a/y", "a/x").send().await?;
+    anyhow::ensure!(response.status().is_success(), "sibling overwrite returned {}", response.status());
+    let replaced = s3.get_object().bucket(bucket).key("a/x").send().await?;
+    anyhow::ensure!(replaced.body.collect().await?.into_bytes() == "y", "overwrite did not replace a/x");
+    Ok(())
+}
+
 /// Test WebDAV: MKCOL (create bucket), PUT, GET, DELETE, PROPFIND operations
 pub async fn test_webdav_core_operations() -> Result<()> {
     let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -596,6 +649,8 @@ pub async fn test_webdav_core_operations() -> Result<()> {
             "File content in renamed nested directory should match"
         );
         info!("PASS: File in renamed nested directory has correct content");
+
+        check_move_overwrite(&client, &admin_base_url).await?;
 
         // Test directory MOVE authz failure does not create partial destination writes
         info!("Testing WebDAV: directory MOVE denied by missing DeleteObject must not create partial writes");

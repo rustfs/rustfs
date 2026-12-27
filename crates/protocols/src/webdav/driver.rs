@@ -1376,6 +1376,22 @@ where
         Ok((bucket, key))
     }
 
+    fn parse_rename_paths(&self, from: &DavPath, to: &DavPath) -> FsResult<(String, String, String, String)> {
+        let (src_bucket, src_key) = self.parse_path(from)?;
+        let (dst_bucket, dst_key) = self.parse_path(to)?;
+
+        if src_bucket.is_empty() || dst_bucket.is_empty() {
+            return Err(FsError::Forbidden);
+        }
+
+        let src_key = src_key.ok_or(FsError::Forbidden)?;
+        let dst_key = dst_key.ok_or(FsError::Forbidden)?;
+        if rename_targets_own_descendant(&src_bucket, &src_key, &dst_bucket, &dst_key) {
+            return Err(FsError::Forbidden);
+        }
+        Ok((src_bucket, src_key, dst_bucket, dst_key))
+    }
+
     /// Check if path is root
     fn is_root(&self, path: &DavPath) -> bool {
         let path_str = path.as_url_string();
@@ -2185,20 +2201,18 @@ where
         .boxed()
     }
 
+    fn rename_replace<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        async move {
+            // dav-server deletes the existing destination before falling back to rename.
+            self.parse_rename_paths(from, to)?;
+            Err(FsError::NotImplemented)
+        }
+        .boxed()
+    }
+
     fn rename<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
-            let (src_bucket, src_key) = self.parse_path(from)?;
-            let (dst_bucket, dst_key) = self.parse_path(to)?;
-
-            if src_bucket.is_empty() || dst_bucket.is_empty() {
-                return Err(FsError::Forbidden);
-            }
-
-            let src_key = src_key.ok_or(FsError::Forbidden)?;
-            let dst_key = dst_key.ok_or(FsError::Forbidden)?;
-            if rename_targets_own_descendant(&src_bucket, &src_key, &dst_bucket, &dst_key) {
-                return Err(FsError::Forbidden);
-            }
+            let (src_bucket, src_key, dst_bucket, dst_key) = self.parse_rename_paths(from, to)?;
             let credentials = self.credentials();
             let resolved_src = self.resolve_path(&src_bucket, &src_key).await?;
             let (src_prefix, include_src_marker) = match resolved_src {
