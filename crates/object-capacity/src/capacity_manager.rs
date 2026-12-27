@@ -1557,11 +1557,21 @@ async fn run_scheduled_capacity_refresh_with_shutdown(
 pub struct CapacityBackgroundTasks {
     shutdown: CancellationToken,
     tasks: JoinSet<()>,
+    cancel_on_drop: bool,
 }
 
 impl CapacityBackgroundTasks {
+    fn new(shutdown: CancellationToken, tasks: JoinSet<()>) -> Self {
+        Self {
+            shutdown,
+            tasks,
+            cancel_on_drop: true,
+        }
+    }
+
     /// Leave the schedulers running without lifecycle ownership.
     pub fn detach(mut self) {
+        self.cancel_on_drop = false;
         self.tasks.detach_all();
     }
 
@@ -1577,6 +1587,14 @@ impl CapacityBackgroundTasks {
             }
         }
         join_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for CapacityBackgroundTasks {
+    fn drop(&mut self) {
+        if self.cancel_on_drop {
+            self.shutdown.cancel();
+        }
     }
 }
 
@@ -1648,7 +1666,7 @@ where
         }
     });
 
-    CapacityBackgroundTasks { shutdown, tasks }
+    CapacityBackgroundTasks::new(shutdown, tasks)
 }
 
 /// Start capacity refresh and metrics schedulers using a dynamic local-disk
@@ -2382,7 +2400,7 @@ mod tests {
             release_tx.send(()).expect("scheduler should still be joinable");
         });
 
-        let background_tasks = CapacityBackgroundTasks { shutdown, tasks };
+        let background_tasks = CapacityBackgroundTasks::new(shutdown, tasks);
         assert!(background_tasks.shutdown().await.is_err());
         release_task.await.expect("scheduler release task should join");
     }
@@ -2390,6 +2408,8 @@ mod tests {
     #[tokio::test]
     async fn background_tasks_detach_keeps_schedulers_running() {
         let shutdown = CancellationToken::new();
+        let shutdown_observer = shutdown.clone();
+        let task_shutdown = shutdown.clone();
         let mut tasks = JoinSet::new();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -2397,13 +2417,43 @@ mod tests {
         tasks.spawn(async move {
             ready_tx.send(()).expect("test should observe scheduler start");
             release_rx.await.expect("test should release detached scheduler");
+            assert!(
+                !task_shutdown.is_cancelled(),
+                "detaching background tasks must leave shutdown token uncancelled"
+            );
             completed_tx.send(()).expect("test should observe scheduler completion");
         });
 
-        CapacityBackgroundTasks { shutdown, tasks }.detach();
+        CapacityBackgroundTasks::new(shutdown, tasks).detach();
+        assert!(
+            !shutdown_observer.is_cancelled(),
+            "detaching background tasks must not cancel the shutdown token"
+        );
         ready_rx.await.expect("detached scheduler should start");
         release_tx.send(()).expect("detached scheduler should still be running");
         completed_rx.await.expect("detached scheduler should complete");
+    }
+
+    #[tokio::test]
+    async fn background_tasks_drop_cancels_shutdown_token() {
+        let shutdown = CancellationToken::new();
+        let shutdown_observer = shutdown.clone();
+        let mut tasks = JoinSet::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let background_tasks = CapacityBackgroundTasks::new(shutdown, tasks);
+        started_rx.await.expect("managed task should start");
+        assert!(!shutdown_observer.is_cancelled());
+
+        drop(background_tasks);
+        assert!(
+            shutdown_observer.is_cancelled(),
+            "dropping CapacityBackgroundTasks without detach() must cancel the shutdown token"
+        );
     }
 
     #[test]

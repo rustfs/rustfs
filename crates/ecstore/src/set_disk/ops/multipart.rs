@@ -7133,8 +7133,8 @@ impl SetDisks {
                 None if order_single_pool => {
                     // Replay returns above without assigning a new time. The namespace
                     // lock still protects any head read for a conditional completion.
-                    let head = match conditional_local_head {
-                        Some(head) => head,
+                    let (head, recovered_empty_index) = match conditional_local_head {
+                        Some(head) => (head, false),
                         None => {
                             let predecessor = self.single_pool_put_predecessor(bucket, object, opts, None).boxed().await;
                             self.recover_empty_single_drive_put_head(bucket, object, opts, predecessor, &disks)
@@ -7144,7 +7144,9 @@ impl SetDisks {
                     // Only Create may have named a historical UUID. A legacy upload
                     // can also lack the generation marker, so check that exact slot.
                     // A suspended completion always publishes the current null slot.
+                    // A recovered empty index has no historical records to read.
                     let historical = if opts.versioned
+                        && !recovered_empty_index
                         && generated_version.is_none()
                         && let Some(id) = source_condition.lineage.original_version_id.filter(|id| !id.is_nil())
                         && head.version_id != Some(id)

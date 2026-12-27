@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::account::{EVENT_ADMIN_ACCOUNT_STATE, LOG_COMPONENT_ADMIN, LOG_SUBSYSTEM_ACCOUNT};
 use crate::admin::auth::{
     action_credentials_from_envelope, authenticate_envelope_credentials_with_context, ready_iam_handle_from_envelope,
 };
@@ -35,10 +36,13 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use matchit::Params;
+use rustfs_credentials::Credentials;
 use rustfs_data_usage::{BucketScanStage, BucketUsageInfo, BucketUsageValueState};
 use rustfs_gateway_types::dto::Status;
 use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration as ObjectLockConfiguration;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
+use rustfs_iam::store::object::ObjectStore;
+use rustfs_iam::sys::{IamSys, PreparedResourcePolicyAuth};
 use rustfs_policy::policy::BucketPolicy;
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use rustfs_policy::policy::{Args, action::Action, action::S3Action};
@@ -96,6 +100,125 @@ fn resolve_bucket_access(can_list_bucket: bool, can_get_bucket_location: bool, c
     (can_list_bucket || can_get_bucket_location, can_put_object)
 }
 
+#[cfg(test)]
+async fn bucket_action_allowed(
+    iam: &IamSys<ObjectStore>,
+    cred: &Credentials,
+    conditions: &HashMap<String, Vec<String>>,
+    owner: bool,
+    bucket: &str,
+    resource_policy: Option<&BucketPolicy>,
+    action: S3Action,
+) -> bool {
+    let default_claims = HashMap::new();
+    let claims = cred.claims.as_ref().unwrap_or(&default_claims);
+    iam.is_allowed_with_resource_policy(
+        &Args {
+            account: &cred.access_key,
+            groups: &cred.groups,
+            action: Action::S3Action(action),
+            bucket,
+            conditions,
+            is_owner: owner,
+            object: "",
+            claims,
+            deny_only: false,
+        },
+        resource_policy,
+    )
+    .await
+    .unwrap_or(false)
+}
+
+/// AccountInfo has one boolean write summary per bucket, so it reports whether
+/// the principal may write at least one object in the bucket, including a
+/// prefix-scoped `s3:PutObject` grant; exact object authorization still runs on
+/// every write.
+#[cfg(test)]
+async fn bucket_write_potential(
+    iam: &IamSys<ObjectStore>,
+    cred: &Credentials,
+    conditions: &HashMap<String, Vec<String>>,
+    owner: bool,
+    bucket: &str,
+    resource_policy: Option<&BucketPolicy>,
+) -> bool {
+    let default_claims = HashMap::new();
+    let claims = cred.claims.as_ref().unwrap_or(&default_claims);
+    iam.is_allowed_potential_with_resource_policy(
+        &Args {
+            account: &cred.access_key,
+            groups: &cred.groups,
+            action: Action::S3Action(S3Action::PutObjectAction),
+            bucket,
+            conditions,
+            is_owner: owner,
+            object: "",
+            claims,
+            deny_only: false,
+        },
+        resource_policy,
+    )
+    .await
+    .unwrap_or(false)
+}
+
+struct PreparedBucketPolicyCheck<'a> {
+    iam: &'a IamSys<ObjectStore>,
+    prepared: &'a PreparedResourcePolicyAuth,
+    cred: &'a Credentials,
+    conditions: &'a HashMap<String, Vec<String>>,
+    owner: bool,
+}
+
+impl PreparedBucketPolicyCheck<'_> {
+    async fn action_allowed(&self, bucket: &str, resource_policy: Option<&BucketPolicy>, action: S3Action) -> bool {
+        let default_claims = HashMap::new();
+        let claims = self.cred.claims.as_ref().unwrap_or(&default_claims);
+        self.iam
+            .is_allowed_with_prepared_resource_policy(
+                self.prepared,
+                &Args {
+                    account: &self.cred.access_key,
+                    groups: &self.cred.groups,
+                    action: Action::S3Action(action),
+                    bucket,
+                    conditions: self.conditions,
+                    is_owner: self.owner,
+                    object: "",
+                    claims,
+                    deny_only: false,
+                },
+                resource_policy,
+            )
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn write_potential(&self, bucket: &str, resource_policy: Option<&BucketPolicy>) -> bool {
+        let default_claims = HashMap::new();
+        let claims = self.cred.claims.as_ref().unwrap_or(&default_claims);
+        self.iam
+            .is_allowed_potential_with_prepared_resource_policy(
+                self.prepared,
+                &Args {
+                    account: &self.cred.access_key,
+                    groups: &self.cred.groups,
+                    action: Action::S3Action(S3Action::PutObjectAction),
+                    bucket,
+                    conditions: self.conditions,
+                    is_owner: self.owner,
+                    object: "",
+                    claims,
+                    deny_only: false,
+                },
+                resource_policy,
+            )
+            .await
+            .unwrap_or(false)
+    }
+}
+
 fn apply_usage_to_bucket_access_info(bucket_info: &mut rustfs_madmin::BucketAccessInfo, usage: Option<&BucketUsageInfo>) {
     // No snapshot coverage for this bucket: leave the stats absent so clients
     // render "unknown" instead of confirmed zeros (rustfs/backlog#1306).
@@ -150,6 +273,30 @@ fn snapshot_bucket_scan_progress(
         }
     });
     (progress, initial_scan)
+}
+
+fn is_keystone_claims(claims: &HashMap<String, serde_json::Value>) -> bool {
+    claims.get("auth_source").and_then(|value| value.as_str()) == Some("keystone")
+        || claims.contains_key("keystone_user_id")
+        || claims.contains_key("keystone_username")
+}
+
+/// A derived credential acts as the root account in AccountInfo only when its
+/// parent matches the action's admin access key through both `parent_user` and
+/// the signed `parent` claim. OIDC and Keystone identities never promote.
+fn effective_account_info_owner(owner: bool, cred: &Credentials, admin_access_key: &str) -> bool {
+    if owner {
+        return true;
+    }
+    let Some(claims) = cred.claims.as_ref() else {
+        return false;
+    };
+    if rustfs_iam::sys::is_rustfs_oidc_claims(claims) || is_keystone_claims(claims) {
+        return false;
+    }
+    let signed_parent = claims.get("parent").and_then(|value| value.as_str());
+    crate::auth::constant_time_eq(&cred.parent_user, admin_access_key)
+        && signed_parent.is_some_and(|parent| crate::auth::constant_time_eq(parent, admin_access_key))
 }
 
 fn apply_snapshot_view_to_account_info(account_info: &mut rustfs_madmin::AccountInfo, view: AdminUsageSnapshot) {
@@ -256,6 +403,13 @@ impl Operation for AccountInfoHandler {
 
         let default_claims = HashMap::new();
         let claims = cred.claims.as_ref().unwrap_or(&default_claims);
+        let Some(admin_cred) = action_credentials_from_envelope(req.envelope()) else {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InternalError,
+                "action credentials are not initialized".to_string(),
+            ));
+        };
+        let effective_owner = effective_account_info_owner(owner, &cred, &admin_cred.access_key);
 
         let cred_clone = cred.clone();
         let remote_addr = req.policy_source_addr();
@@ -264,58 +418,59 @@ impl Operation for AccountInfoHandler {
         let cred_clone = Arc::new(cred_clone);
         let conditions = Arc::new(conditions);
 
+        let prepared_resource_policy_auth = iam_store
+            .prepare_resource_policy_auth_for_args(&Args {
+                account: &cred.access_key,
+                groups: &cred.groups,
+                action: Action::S3Action(S3Action::ListBucketAction),
+                bucket: "",
+                conditions: conditions.as_ref(),
+                is_owner: effective_owner,
+                object: "",
+                claims,
+                deny_only: false,
+            })
+            .await
+            .ok()
+            .map(Arc::new);
+
         let is_allow = Box::new({
             let iam_clone = Arc::clone(&iam_store);
             let cred_clone = Arc::clone(&cred_clone);
             let conditions = Arc::clone(&conditions);
+            let store_clone = Arc::clone(&store);
+            let prepared_auth = prepared_resource_policy_auth.clone();
             move |name: String| {
                 let iam_clone = Arc::clone(&iam_clone);
                 let cred_clone = Arc::clone(&cred_clone);
                 let conditions = Arc::clone(&conditions);
+                let store_clone = Arc::clone(&store_clone);
+                let prepared_auth = prepared_auth.clone();
                 async move {
-                    let can_list_bucket = iam_clone
-                        .is_allowed(&Args {
-                            account: &cred_clone.access_key,
-                            groups: &cred_clone.groups,
-                            action: Action::S3Action(S3Action::ListBucketAction),
-                            bucket: &name,
-                            conditions: &conditions,
-                            is_owner: owner,
-                            object: "",
-                            claims,
-                            deny_only: false,
-                        })
+                    let Some(prepared_auth) = prepared_auth else {
+                        return Some((false, false));
+                    };
+                    let resource_policy = match store_clone.get_bucket_policy(&name).await {
+                        Ok((policy, _)) => Some(policy),
+                        Err(StorageError::ConfigNotFound) => None,
+                        Err(_) => return None,
+                    };
+                    let check = PreparedBucketPolicyCheck {
+                        iam: &iam_clone,
+                        prepared: prepared_auth.as_ref(),
+                        cred: &cred_clone,
+                        conditions: &conditions,
+                        owner: effective_owner,
+                    };
+                    let can_list_bucket = check
+                        .action_allowed(&name, resource_policy.as_ref(), S3Action::ListBucketAction)
                         .await;
-
-                    let can_get_bucket_location = iam_clone
-                        .is_allowed(&Args {
-                            account: &cred_clone.access_key,
-                            groups: &cred_clone.groups,
-                            action: Action::S3Action(S3Action::GetBucketLocationAction),
-                            bucket: &name,
-                            conditions: &conditions,
-                            is_owner: owner,
-                            object: "",
-                            claims,
-                            deny_only: false,
-                        })
+                    let can_get_bucket_location = check
+                        .action_allowed(&name, resource_policy.as_ref(), S3Action::GetBucketLocationAction)
                         .await;
+                    let can_put_object = check.write_potential(&name, resource_policy.as_ref()).await;
 
-                    let can_put_object = iam_clone
-                        .is_allowed(&Args {
-                            account: &cred_clone.access_key,
-                            groups: &cred_clone.groups,
-                            action: Action::S3Action(S3Action::PutObjectAction),
-                            bucket: &name,
-                            conditions: &conditions,
-                            is_owner: owner,
-                            object: "",
-                            claims,
-                            deny_only: false,
-                        })
-                        .await;
-
-                    resolve_bucket_access(can_list_bucket, can_get_bucket_location, can_put_object)
+                    Some(resolve_bucket_access(can_list_bucket, can_get_bucket_location, can_put_object))
                 }
             }
         });
@@ -324,13 +479,6 @@ impl Operation for AccountInfoHandler {
             cred.parent_user.clone()
         } else {
             cred.access_key.clone()
-        };
-
-        let Some(admin_cred) = action_credentials_from_envelope(req.envelope()) else {
-            return Err(S3Error::with_message(
-                S3ErrorCode::InternalError,
-                "action credentials are not initialized".to_string(),
-            ));
         };
 
         let mut effective_policy: rustfs_policy::policy::Policy = Default::default();
@@ -374,7 +522,6 @@ impl Operation for AccountInfoHandler {
             ..Default::default()
         };
 
-        // TODO: bucket policy
         let buckets = store
             .list_bucket(&BucketOptions {
                 cached: true,
@@ -383,11 +530,15 @@ impl Operation for AccountInfoHandler {
             .await
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 
+        let mut policy_load_failures = 0usize;
         for bucket in buckets.iter() {
             if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
                 continue;
             }
-            let (rd, wr) = is_allow(bucket.name.clone()).await;
+            let Some((rd, wr)) = is_allow(bucket.name.clone()).await else {
+                policy_load_failures += 1;
+                continue;
+            };
             if rd || wr {
                 let bucket_info = rustfs_madmin::BucketAccessInfo {
                     name: bucket.name.clone(),
@@ -404,6 +555,17 @@ impl Operation for AccountInfoHandler {
                 };
                 account_info.buckets.push(bucket_info);
             }
+        }
+
+        if policy_load_failures > 0 {
+            tracing::warn!(
+                event = EVENT_ADMIN_ACCOUNT_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_ACCOUNT,
+                state = "bucket_policy_load_failed",
+                policy_load_failures,
+                "Account info omitted buckets with unreadable policies"
+            );
         }
 
         let visible_buckets = account_info
@@ -446,8 +608,10 @@ impl Operation for AccountInfoHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::storage_api::contract::bucket::MakeBucketOptions;
     use rustfs_gateway_types::persistence::{PersistedReplicationDestination, PersistedReplicationRule};
-    use rustfs_madmin::BackendInfo;
+    use rustfs_iam::store::{Store as _, UserType};
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq, BackendInfo};
     use rustfs_policy::policy::BucketPolicy;
 
     #[test]
@@ -473,6 +637,79 @@ mod tests {
         for key in ["username", "email", "display_name", "picture"] {
             assert!(!legacy_shape.as_object().unwrap().contains_key(key), "{key} must be omitted");
         }
+    }
+
+    #[test]
+    fn account_info_owner_requires_signed_root_parent_and_excludes_keystone() {
+        use serde_json::Value;
+
+        let admin_key = "root-access-key";
+        let claims = |pairs: &[(&str, Value)]| {
+            Some(
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), value.clone()))
+                    .collect::<HashMap<String, Value>>(),
+            )
+        };
+        let parent = Value::String(admin_key.to_string());
+        let sts = Credentials {
+            access_key: "sts-session".to_string(),
+            parent_user: admin_key.to_string(),
+            claims: claims(&[("parent", parent.clone())]),
+            ..Default::default()
+        };
+        assert!(effective_account_info_owner(false, &sts, admin_key));
+
+        let no_parent_claim = Credentials {
+            parent_user: admin_key.to_string(),
+            claims: claims(&[]),
+            ..Default::default()
+        };
+        assert!(!effective_account_info_owner(false, &no_parent_claim, admin_key));
+
+        let mismatched_parent_claim = Credentials {
+            parent_user: admin_key.to_string(),
+            claims: claims(&[("parent", Value::String("other-parent".to_string()))]),
+            ..Default::default()
+        };
+        assert!(!effective_account_info_owner(false, &mismatched_parent_claim, admin_key));
+
+        let keystone_colliding_username = Credentials {
+            access_key: "keystone:uid".to_string(),
+            parent_user: admin_key.to_string(),
+            claims: claims(&[
+                ("parent", parent.clone()),
+                ("auth_source", Value::String("keystone".to_string())),
+            ]),
+            ..Default::default()
+        };
+        assert!(
+            !effective_account_info_owner(false, &keystone_colliding_username, admin_key),
+            "Keystone credentials must never be promoted to the root account"
+        );
+        let keystone_claim_only = Credentials {
+            parent_user: admin_key.to_string(),
+            claims: claims(&[
+                ("parent", parent.clone()),
+                ("keystone_username", Value::String(admin_key.to_string())),
+            ]),
+            ..Default::default()
+        };
+        assert!(!effective_account_info_owner(false, &keystone_claim_only, admin_key));
+
+        let oidc = Credentials {
+            parent_user: admin_key.to_string(),
+            claims: claims(&[
+                ("parent", parent),
+                ("iss", Value::String("rustfs-oidc".to_string())),
+                ("oidc_provider", Value::String("provider".to_string())),
+                ("sub", Value::String("subject".to_string())),
+            ]),
+            ..Default::default()
+        };
+        assert!(!effective_account_info_owner(false, &oidc, admin_key));
+        assert!(effective_account_info_owner(true, &Credentials::default(), admin_key));
     }
 
     #[test]
@@ -1049,5 +1286,300 @@ mod tests {
                 status: status.to_owned(),
             }],
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn accountinfo_bucket_access_combines_identity_and_bucket_policies() {
+        use crate::admin::storage_api::contract::bucket::BucketOperations as _;
+        use rustfs_policy::policy::Policy;
+
+        crate::app::gating_test_env::run_large_stack_test("account-info-bucket-policy", || async {
+            let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed isolated IAM format");
+            let iam = rustfs_iam::build_iam_sys(store.clone())
+                .await
+                .expect("initialize isolated IAM");
+            iam.create_user(
+                "account-info-policy-user",
+                &AddOrUpdateUserReq {
+                    secret_key: "account-info-policy-secret".to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create account info user");
+            let cred = iam
+                .get_user("account-info-policy-user")
+                .await
+                .expect("load account info user")
+                .credentials;
+            let bucket = format!("account-info-policy-{}", uuid::Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let conditions = HashMap::new();
+            let bucket_arn = format!("arn:aws:s3:::{bucket}");
+            let objects_arn = format!("{bucket_arn}/*");
+
+            let allow_bucket_policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": "account-info-policy-user"},
+                    "Action": ["s3:ListBucket", "s3:PutObject"],
+                    "Resource": [bucket_arn.clone(), objects_arn.clone()]
+                }]
+            });
+            store
+                .update_bucket_metadata_config(
+                    &bucket,
+                    crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&allow_bucket_policy).expect("serialize allow bucket policy"),
+                )
+                .await
+                .expect("store allow bucket policy");
+            let (policy, _) = store.get_bucket_policy(&bucket).await.expect("load allow bucket policy");
+            assert!(
+                bucket_action_allowed(&iam, &cred, &conditions, false, &bucket, Some(&policy), S3Action::ListBucketAction).await,
+                "a bucket-policy Allow alone must grant read access"
+            );
+            assert!(
+                bucket_action_allowed(&iam, &cred, &conditions, false, &bucket, Some(&policy), S3Action::PutObjectAction).await,
+                "a bucket-policy Allow alone must grant write access"
+            );
+
+            let identity_policy = Policy::parse_config(
+                serde_json::to_vec(&serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": ["s3:ListBucket", "s3:PutObject"],
+                        "Resource": [bucket_arn.clone(), objects_arn.clone()]
+                    }]
+                }))
+                .expect("serialize identity policy")
+                .as_slice(),
+            )
+            .expect("parse identity policy");
+            iam.set_policy("account-info-identity", identity_policy)
+                .await
+                .expect("store identity policy");
+            iam.policy_db_set("account-info-policy-user", UserType::Reg, false, "account-info-identity")
+                .await
+                .expect("attach identity policy");
+
+            let deny_bucket_policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Deny",
+                    "Principal": {"AWS": "account-info-policy-user"},
+                    "Action": "s3:ListBucket",
+                    "Resource": bucket_arn
+                }]
+            });
+            store
+                .update_bucket_metadata_config(
+                    &bucket,
+                    crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&deny_bucket_policy).expect("serialize deny bucket policy"),
+                )
+                .await
+                .expect("store deny bucket policy");
+            let (policy, _) = store.get_bucket_policy(&bucket).await.expect("load deny bucket policy");
+            assert!(
+                !bucket_action_allowed(&iam, &cred, &conditions, false, &bucket, Some(&policy), S3Action::ListBucketAction).await,
+                "a bucket-policy Deny must clear an identity-policy read grant"
+            );
+            assert!(
+                bucket_action_allowed(&iam, &cred, &conditions, false, &bucket, Some(&policy), S3Action::PutObjectAction).await,
+                "the unrelated identity grant must remain visible"
+            );
+
+            let wildcard_identity = Policy::parse_config(
+                serde_json::to_vec(&serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": "s3:PutObject",
+                        "Resource": "arn:aws:s3:::*"
+                    }]
+                }))
+                .expect("serialize wildcard identity policy")
+                .as_slice(),
+            )
+            .expect("parse wildcard identity policy");
+            iam.set_policy("account-info-identity", wildcard_identity)
+                .await
+                .expect("store wildcard identity policy");
+            let deny_put_bucket_policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Deny",
+                    "Principal": {"AWS": "account-info-policy-user"},
+                    "Action": "s3:PutObject",
+                    "Resource": objects_arn
+                }]
+            });
+            store
+                .update_bucket_metadata_config(
+                    &bucket,
+                    crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&deny_put_bucket_policy).expect("serialize deny write bucket policy"),
+                )
+                .await
+                .expect("store deny write bucket policy");
+            let (policy, _) = store.get_bucket_policy(&bucket).await.expect("load deny write bucket policy");
+            assert!(
+                !bucket_write_potential(&iam, &cred, &conditions, false, &bucket, Some(&policy)).await,
+                "bucket-policy object deny must clear a wildcard identity write grant"
+            );
+
+            let deny_put_identity = Policy::parse_config(
+                serde_json::to_vec(&serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Deny",
+                        "Action": "s3:PutObject",
+                        "Resource": objects_arn
+                    }]
+                }))
+                .expect("serialize deny write identity policy")
+                .as_slice(),
+            )
+            .expect("parse deny write identity policy");
+            iam.set_policy("account-info-identity", deny_put_identity)
+                .await
+                .expect("store deny write identity policy");
+            let allow_put_bucket_policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": "account-info-policy-user"},
+                    "Action": "s3:PutObject",
+                    "Resource": objects_arn
+                }]
+            });
+            store
+                .update_bucket_metadata_config(
+                    &bucket,
+                    crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&allow_put_bucket_policy).expect("serialize allow write bucket policy"),
+                )
+                .await
+                .expect("store allow write bucket policy");
+            let (policy, _) = store
+                .get_bucket_policy(&bucket)
+                .await
+                .expect("load allow write bucket policy");
+            assert!(
+                !bucket_write_potential(&iam, &cred, &conditions, false, &bucket, Some(&policy)).await,
+                "identity object deny must block bucket-policy write potential"
+            );
+        });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn accountinfo_reports_prefix_scoped_write_grant() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, IamInterface};
+        use crate::admin::storage_api::contract::bucket::BucketOperations as _;
+        use crate::runtime_sources::ServerContextSlot;
+
+        struct ReadyIam(Arc<IamSys<ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<IamSys<ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+
+        crate::app::gating_test_env::run_large_stack_test("account-info-prefix-write", || async {
+            let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed isolated IAM format");
+            let iam = rustfs_iam::build_iam_sys(store.clone())
+                .await
+                .expect("initialize isolated IAM");
+            iam.create_user(
+                "account-info-prefix-writer",
+                &AddOrUpdateUserReq {
+                    secret_key: "account-info-prefix-secret".to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create prefix writer");
+            let bucket = format!("account-info-prefix-{}", uuid::Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let prefix_policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": {"AWS": "account-info-prefix-writer"},
+                    "Action": "s3:PutObject",
+                    "Resource": format!("arn:aws:s3:::{bucket}/logs/*")
+                }]
+            });
+            store
+                .update_bucket_metadata_config(
+                    &bucket,
+                    crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&prefix_policy).expect("serialize prefix bucket policy"),
+                )
+                .await
+                .expect("store prefix bucket policy");
+            let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+            let context = Arc::new(AppContext::new(store.clone(), Arc::new(ReadyIam(Arc::clone(&iam))), ambient.kms()));
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "account-info-prefix-root".to_owned(),
+                secret_key: "account-info-prefix-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(context));
+            let response = AccountInfoHandler {}
+                .call(
+                    TestRequest::new(Method::GET, "/rustfs/admin/v3/accountinfo")
+                        .extension(Arc::clone(&slot))
+                        .credentials("account-info-prefix-writer", "account-info-prefix-secret", None)
+                        .build(),
+                    Params::new(),
+                )
+                .await
+                .expect("account info response");
+            let (status, _headers, mut body) = response.into_parts();
+            assert_eq!(status, StatusCode::OK);
+            let payload = body.store_all_limited(1 << 20).await.expect("account info body");
+            let info: rustfs_madmin::AccountInfo = serde_json::from_slice(&payload).expect("decode account info");
+            let access = info
+                .buckets
+                .iter()
+                .find(|entry| entry.name == bucket)
+                .unwrap_or_else(|| panic!("prefix-scoped write bucket must be listed"));
+            assert!(access.access.write, "prefix-scoped PutObject must set the write summary");
+            assert!(!access.access.read, "no bucket read grant is present");
+        });
     }
 }

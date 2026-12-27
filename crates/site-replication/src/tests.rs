@@ -52,6 +52,28 @@ struct StubStateLockProbe {
 
 static STUB_STATE_LOCK_PROBE: std::sync::Mutex<Option<Arc<StubStateLockProbe>>> = std::sync::Mutex::new(None);
 
+/// Installs [`StubStateLockProbe`] and clears it (plus any stub server) on drop,
+/// so a panicking assertion cannot leak the process-global probe into sibling tests.
+struct StubStateLockProbeGuard {
+    server: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StubStateLockProbeGuard {
+    fn install(probe: Arc<StubStateLockProbe>, server: Option<tokio::task::JoinHandle<()>>) -> Self {
+        *STUB_STATE_LOCK_PROBE.lock().expect("state lock probe") = Some(probe);
+        Self { server }
+    }
+}
+
+impl Drop for StubStateLockProbeGuard {
+    fn drop(&mut self) {
+        *STUB_STATE_LOCK_PROBE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        if let Some(server) = self.server.take() {
+            server.abort();
+        }
+    }
+}
+
 struct StubConfigReadTx {
     state_json: Vec<u8>,
 }
@@ -4291,7 +4313,6 @@ async fn test_retry_delivery_releases_state_read_lock_before_sending() {
         lock: tokio::sync::RwLock::new(()),
         state_json: serde_json::to_vec(&state).expect("serialize test state"),
     });
-    *STUB_STATE_LOCK_PROBE.lock().expect("state lock probe") = Some(probe);
     let receiver_write_acquired = Arc::new(AtomicBool::new(false));
     let acquired_by_server = receiver_write_acquired.clone();
     let server = tokio::spawn(async move {
@@ -4327,6 +4348,7 @@ async fn test_retry_delivery_releases_state_read_lock_before_sending() {
             .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
             .await;
     });
+    let _probe_guard = StubStateLockProbeGuard::install(probe, Some(server));
     let result = temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
         let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &peer_info)
             .await
@@ -4346,8 +4368,6 @@ async fn test_retry_delivery_releases_state_read_lock_before_sending() {
         .await
     })
     .await;
-    *STUB_STATE_LOCK_PROBE.lock().expect("state lock probe") = None;
-    server.abort();
     assert!(
         result
             .expect("retry delivery must finish without waiting on its own state read lock")
@@ -4357,6 +4377,24 @@ async fn test_retry_delivery_releases_state_read_lock_before_sending() {
     assert!(
         receiver_write_acquired.load(Ordering::SeqCst),
         "the receiver must take its state write transaction while the sender delivers"
+    );
+}
+
+#[test]
+#[serial]
+fn stub_state_lock_probe_guard_clears_probe_on_unwind() {
+    let probe = Arc::new(StubStateLockProbe {
+        lock: tokio::sync::RwLock::new(()),
+        state_json: Vec::new(),
+    });
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = StubStateLockProbeGuard::install(probe, None);
+        panic!("simulated assertion failure");
+    }));
+    assert!(panic.is_err(), "the simulated assertion must unwind");
+    assert!(
+        STUB_STATE_LOCK_PROBE.lock().expect("state lock probe").is_none(),
+        "dropping the guard during unwind must clear the process-global probe"
     );
 }
 

@@ -383,6 +383,15 @@ where
             }
         }
 
+        if users_map.is_empty()
+            && user_policy_map.is_empty()
+            && sts_users_map.is_empty()
+            && sts_policy_map.is_empty()
+            && policy_docs_map.is_empty()
+        {
+            return Ok(());
+        }
+
         self.cache.with_write_lock(|cache| {
             let now = OffsetDateTime::now_utc();
             for (key, user) in users_map.iter() {
