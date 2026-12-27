@@ -51,8 +51,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
-#[cfg(test)]
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -1246,6 +1244,7 @@ mod tests {
     use super::*;
     use http::{Extensions, Uri};
     use rustfs_s3_types::S3ErrorCode;
+    use tokio_stream::wrappers::ReceiverStream;
 
     fn build_request(method: Method, uri: &'static str) -> AdminRequest {
         crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
