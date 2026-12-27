@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-use super::admin_v5::v5_json;
+use super::admin_v5::{v5_json, v5_revision};
 use super::*;
 use crate::admin::storage_api::config::{read_optional_admin_server_config, save_admin_config};
 use rustfs_config::ENABLE_KEY;
@@ -158,26 +158,31 @@ fn admin_v5_providers_return_only_effective_public_fields_and_exact_typed_names(
             ],
             async {
                 let override_path = "/rustfs/admin/v5/identityProviders/oidc%3Aenv-w10";
-                let from_env = checked(get(override_path, "").await, StatusCode::OK);
+                let mut from_env = checked(get(override_path, "").await, StatusCode::OK);
+                let initial_revision = v5_revision(&from_env["etag"]).to_owned();
                 assert_eq!(from_env, json!({
                     "name":"identityProviders/oidc:env-w10","providerType":"OIDC","enabled":true,"credentialsConfigured":false,
-                    "settings":{"source":"ENV","displayName":"SSO","hideFromUi":false,"redirectUriDynamic":true}
+                    "etag":initial_revision,"settings":{"source":"ENV","displayName":"SSO","hideFromUi":false,"redirectUriDynamic":true}
                 }));
                 assert!(read_optional_admin_server_config(env.ecstore.clone()).await.unwrap().is_none());
                 // The legacy KVS form preserves the LDAP subsystem alongside native OIDC.
                 save_admin_config(env.ecstore.clone(), CONFIG_PATH, configured_providers().marshal().unwrap()).await.unwrap();
                 let read = || read_optional_admin_server_config(env.ecstore.clone());
                 let before = read().await.unwrap().unwrap().generation.unwrap();
-                assert_eq!(checked(get(override_path, "").await, StatusCode::OK), from_env);
+                let refreshed = checked(get(override_path, "").await, StatusCode::OK);
+                // A config generation change invalidates the revision even for a stable environment override.
+                assert_ne!(v5_revision(&refreshed["etag"]), initial_revision);
+                from_env["etag"] = refreshed["etag"].clone();
+                assert_eq!(refreshed, from_env);
                 let oidc = checked(get(OIDC, "").await, StatusCode::OK);
                 assert_eq!(oidc, json!({
                     "name":"identityProviders/oidc:same","providerType":"OIDC","enabled":false,"credentialsConfigured":true,
-                    "settings":{"source":"PERSISTED","displayName":"Disabled","hideFromUi":true,"redirectUriDynamic":false}
+                    "etag":v5_revision(&oidc["etag"]),"settings":{"source":"PERSISTED","displayName":"Disabled","hideFromUi":true,"redirectUriDynamic":false}
                 }));
                 let ldap = checked(get(LDAP, "").await, StatusCode::OK);
                 assert_eq!(ldap, json!({
                     "name":"identityProviders/ldap:same","providerType":"LDAP","enabled":true,"credentialsConfigured":true,
-                    "settings":{}
+                    "etag":v5_revision(&ldap["etag"]),"settings":{}
                 }));
                 checked(get("/rustfs/admin/v5/identityProviders/ldap%3ASame", "").await, StatusCode::NOT_FOUND);
                 let special = checked(get("/rustfs/admin/v5/identityProviders/ldap%3Ateam%20%2B%25%E7%BB%84", "").await, StatusCode::OK);

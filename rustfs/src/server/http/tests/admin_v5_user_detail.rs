@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-use super::admin_v5::{signed_json, v5_json};
+use super::admin_v5::{signed_json, v5_json, v5_revision};
 use super::admin_v5_users::{policy, request};
 use super::*;
 use crate::admin::storage_api::config::{read_admin_config, save_admin_config};
@@ -74,6 +74,7 @@ fn admin_v5_user_detail_checks_each_section_and_counts_only_owned_service_accoun
             .unwrap();
         let partial = v5_json(get(READER).await, StatusCode::OK);
         assert_eq!(partial["mfaStatus"]["state"], "AVAILABLE");
+        assert!(partial.get("accessEtag").is_none());
         let mfa_revision = assert_mfa_projection(&partial["mfa"], false);
         assert_ne!(mfa_revision, revision);
         for (status, field) in [
@@ -93,13 +94,15 @@ fn admin_v5_user_detail_checks_each_section_and_counts_only_owned_service_accoun
         .await
         .unwrap();
         let full = v5_json(get(READER).await, StatusCode::OK);
+        let access_revision = v5_revision(&full["accessEtag"]);
+        assert_ne!(access_revision, revision);
         assert_eq!(
             full,
             json!({
                 "name":"users/info-allowed","accessKey":USER,"status":"ENABLED","etag":revision,
                 "mfaStatus":{"state":"AVAILABLE"},"mfa":{"name":"users/info-allowed/mfa","enabled":false,"etag":mfa_revision},
                 "keyStatus":{"state":"AVAILABLE"},"serviceAccountCount":"1",
-                "groupStatus":{"state":"AVAILABLE"},"groupNames":["groups/private-team"],
+                "groupStatus":{"state":"AVAILABLE"},"groupNames":["groups/private-team"],"accessEtag":access_revision,
                 "policyStatus":{"state":"AVAILABLE"},"policies":["policies/info-allowed"]
             })
         );

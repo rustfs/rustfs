@@ -59,9 +59,14 @@ fn admin_v5_switches_require_server_info_and_check_update_separately() {
         let bad = signed(PATH, "", AUTHORITY, "info-allowed", "wrong-secret", Signed::Header);
         v5_json(answer(edge.clone(), bad).await, StatusCode::UNAUTHORIZED);
         v5_json(get("info-allowed", "refresh=true").await, StatusCode::BAD_REQUEST);
-        let headers = HeaderMap::from_iter([(HOST, HeaderValue::from_static(AUTHORITY))]);
-        let patch = signed_request_with_headers(Signed::Header, Method::PATCH, PATH, "", ROOT, ROOT_SECRET, headers);
-        v5_json(answer(edge.clone(), patch).await, StatusCode::METHOD_NOT_ALLOWED);
+        for (method, status) in [
+            (Method::PUT, StatusCode::METHOD_NOT_ALLOWED),
+            (Method::PATCH, StatusCode::BAD_REQUEST),
+        ] {
+            let headers = HeaderMap::from_iter([(HOST, HeaderValue::from_static(AUTHORITY))]);
+            let request = signed_request_with_headers(Signed::Header, method, PATH, "", ROOT, ROOT_SECRET, headers);
+            v5_json(answer(edge.clone(), request).await, status);
+        }
 
         for (client, peer, status) in [
             ("10.8.7.6:7890", "203.0.113.9:4567", StatusCode::OK),
@@ -92,6 +97,23 @@ fn admin_v5_switches_require_server_info_and_check_update_separately() {
                     {"module":"AUDIT","source":"DEFAULT","enabled":false,"canUpdate":false,"reason":"PERMISSION_DENIED"}
                 ])
             );
+
+            let patch = json!({
+                "name":"moduleSwitches","etag":viewer["etag"],"switches":[{"module":"NOTIFY","enabled":true}]
+            });
+            let mut request = crate::server::gateway_handlers::test_support::signed_body_request(
+                Method::PATCH,
+                PATH,
+                "updateMask=switches",
+                "info-allowed",
+                USER_SECRET,
+                Bytes::from(serde_json::to_vec(&patch).unwrap()),
+            );
+            request
+                .headers_mut()
+                .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            v5_json(answer(edge.clone(), request).await, StatusCode::FORBIDDEN);
+            assert_eq!(v5_json(get("info-allowed", "").await, StatusCode::OK), viewer);
 
             for (policy_name, statements, status, can_update) in [
                 (

@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-use super::admin_v5::v5_json;
+use super::admin_v5::{v5_json, v5_revision};
 use super::admin_v5_users::{policy, request};
 use super::*;
 use rustfs_iam::sys::{NewServiceAccountOpts, with_scoped_root_credentials};
@@ -52,9 +52,10 @@ fn admin_v5_service_accounts_keep_owner_delegation_and_pagination_scoped() {
         let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
         let get = |key: &str, path: &str, query: &str| answer(edge.clone(), request(key, path, query));
         let first = v5_json(get(OWNER, LIST, "pageSize=1").await, StatusCode::OK);
+        let listed = v5_revision(&first["serviceAccounts"][0]["etag"]);
         let summary = json!({
             "accessKey":"sa-read-first", "name":"serviceAccounts/sa-read-first", "parent":"users/info-no-policy",
-            "enabled":true, "impliedPolicy":false, "displayName":"sa-read-first"
+            "enabled":true, "impliedPolicy":false, "displayName":"sa-read-first", "etag":listed
         });
         assert_eq!(first["serviceAccounts"], json!([summary]));
         let continuation = format!("pageToken={}", first["nextPageToken"].as_str().unwrap());
@@ -80,9 +81,7 @@ fn admin_v5_service_accounts_keep_owner_delegation_and_pagination_scoped() {
         let mut detail = v5_json(get(OWNER, OWN_ACCOUNT, "view=BASIC").await, StatusCode::OK);
         assert_eq!(detail, v5_json(get(DELEGATE, OWN_ACCOUNT, "").await, StatusCode::OK));
         let detail = detail.as_object_mut().unwrap();
-        let revision = detail.remove("etag").unwrap();
-        let revision = revision.as_str().unwrap();
-        assert!(revision.starts_with('"') && revision.ends_with('"') && revision.len() > 2);
+        assert_eq!(detail["etag"], listed);
         assert_eq!(detail.remove("policy").unwrap(), serde_json::to_value(&own_policy).unwrap());
         assert_eq!(json!(detail), summary);
         let inherited = v5_json(get(DELEGATE, OTHER_ACCOUNT, "").await, StatusCode::OK);

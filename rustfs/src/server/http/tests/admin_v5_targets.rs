@@ -1,7 +1,7 @@
 // Copyright 2024 RustFS Team
 // Licensed under the Apache License, Version 2.0.
 
-use super::admin_v5::v5_json;
+use super::admin_v5::{v5_json, v5_revision};
 use super::*;
 use crate::admin::storage_api::config::{
     read_admin_server_config_snapshot, read_optional_admin_server_config, save_admin_config, save_admin_server_config,
@@ -257,7 +257,7 @@ fn admin_v5_targets_redact_configuration_and_isolate_failure_without_probing() {
             ]) {
                 let mut expected = json!({
                     "name":format!("{field}/webhook:{id}"),"kind":"webhook","source":"CONFIG",
-                    "enabled":enabled,"state":state,"settings":{}
+                    "enabled":enabled,"state":state,"settings":{},"etag":v5_revision(&row["etag"])
                 });
                 if path == NOTIFY {
                     expected["arn"] = json!(format!("arn:rustfs:sqs:us-east-1:{id}:webhook"));
