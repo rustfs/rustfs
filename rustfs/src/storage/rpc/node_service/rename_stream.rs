@@ -202,8 +202,15 @@ impl RenameStreamService for Service {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rustfs_protos::proto_gen::node_service::{RenameDataBatchItem, RenameDataBatchRequest};
+    use super::{scheduled_replies, validate};
+    use futures::{StreamExt, stream};
+    use rustfs_protos::{
+        RENAME_STREAM_LIMIT, RENAME_STREAM_WINDOW,
+        proto_gen::node_service::{
+            RenameDataBatchItem, RenameDataBatchRequest, RenameStreamRequest, RenameStreamResponse,
+            rename_stream_response::Result as Outcome,
+        },
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_stream::wrappers::ReceiverStream;
 
