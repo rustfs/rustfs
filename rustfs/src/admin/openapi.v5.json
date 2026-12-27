@@ -20,7 +20,7 @@
     "/uploads": {
       "post": {
         "operationId": "CreateUpload",
-        "description": "Reserve an encrypted 15-minute upload for the caller. IAM_IMPORT uses target iamImports and admin:ImportIAM. BUCKET_METADATA_IMPORT uses target bucketMetadataImports and admin:ImportBucketMetadata. KMS_RESTORE uses target kmsRestores, at most 64 MiB and global kms:Restore. Reusing a request ID with another binding is a conflict. TLS_CERTIFICATE_PUBLISH requires target tlsCertificate, at most 128 KiB and admin:TLSCertificatePublish over native TLS. Its body is the sealed v3 JSON envelope described by PublishTlsCertificate.",
+        "description": "Reserve an encrypted 15-minute upload for the caller. IAM_IMPORT uses target iamImports and admin:ImportIAM. BUCKET_METADATA_IMPORT uses target bucketMetadataImports and admin:ImportBucketMetadata. KMS_RESTORE uses target kmsRestores, at most 64 MiB and global kms:Restore. Reusing a request ID with another binding is a conflict. TLS_CERTIFICATE_PUBLISH requires target tlsCertificate, at most 128 KiB and admin:TLSCertificatePublish over native TLS. Its body is the sealed v3 JSON envelope described by PublishTlsCertificate. INSPECTION_PUBLIC_KEY requires target inspectionArchives, admin:InspectData and a single RSA public key in PEM format (2048 to 8192 bits, at most 16 KiB).",
         "parameters": [
           {
             "name": "requestId",
@@ -70,7 +70,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|kms-restore-|tls-certificate-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|kms-restore-|tls-certificate-|inspection-public-key-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -100,7 +100,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|kms-restore-|tls-certificate-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|kms-restore-|tls-certificate-|inspection-public-key-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           },
           {
@@ -148,7 +148,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|kms-restore-|tls-certificate-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|kms-restore-|tls-certificate-|inspection-public-key-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -200,7 +200,7 @@
     "/artifacts/{artifact}": {
       "get": {
         "operationId": "GetArtifact",
-        "description": "Read the description of an unexpired archive owned by the caller. Requires permission to export its source.",
+        "description": "Read the description of an unexpired archive owned by the caller. Requires permission to export its source. Each inspection archive read requires current admin:InspectData on every original target and the same bucket incarnations and object generations.",
         "parameters": [
           {
             "name": "artifact",
@@ -208,7 +208,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-|kms-backup-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-|kms-backup-|inspection-archive-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -232,7 +232,7 @@
     "/{artifact}": {
       "get": {
         "operationId": "DownloadArtifact",
-        "description": "Download an unexpired archive with a newly signed request from its owner. Requires current permission to export its source.",
+        "description": "Download an unexpired archive with a newly signed request from its owner. Requires current permission to export its source. Each inspection archive read requires current admin:InspectData on every original target and the same bucket incarnations and object generations.",
         "servers": [
           {
             "url": "/rustfs/admin/media/v5/artifacts"
@@ -245,7 +245,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-|kms-backup-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-|kms-backup-|inspection-archive-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -253,6 +253,9 @@
           "200": {
             "description": "Uncached export bytes. A replication-diff artifact is an application/json ReplicationDiffReport.",
             "content": {
+              "application/vnd.rustfs.inspect-archive.v1": {
+                "schema": {"type": "string", "format": "binary"}
+              },
               "application/zip": {
                 "schema": {
                   "type": "string",
@@ -330,7 +333,7 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read an authorized operation by its returned name. Configuration restore results require the original caller, admin:ConfigUpdate and any federation authority required by that restore. Recheck the original permissions, resource and credential, including transition recovery and site membership. A missing or expired receipt returns 404. TLS publication results require the original caller and admin:TLSCertificatePublish on the native TLS listener.",
+        "description": "Read an authorized operation by its returned name. Configuration restore results require the original caller, admin:ConfigUpdate and any federation authority required by that restore. Recheck the original permissions, resource and credential, including transition recovery and site membership. A missing or expired receipt returns 404. TLS publication results require the original caller and admin:TLSCertificatePublish on the native TLS listener. Each inspection archive read requires current admin:InspectData on every original target and the same bucket incarnations and object generations.",
         "parameters": [
           {
             "name": "operation",
@@ -338,7 +341,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|restore-config-revision|publish-tls-certificate|create-iam-export|create-iam-import|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|restore-config-revision|publish-tls-certificate|create-inspection-archive|create-iam-export|create-iam-import|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -6549,6 +6552,49 @@
           }
         }
       },
+      "/inspectionArchives": {
+        "post": {
+          "operationId": "CreateInspectionArchive",
+          "description": "Single node. Requires admin:InspectData globally and on every exact target. Supports 1 to 16 unique object generations. No prefixes, paths, arbitrary files, raw metadata, identifiers, object payload or unrequested versions are archived. The 16 MiB output and 30 second creation limits are shared by all targets. Uses the v4 RFSINSP1 encrypted tar framing with its authenticated final record. A multi-target archive uses zero-based ordinal paths targets/NNNN/drives/NNNN.json. The original operation, not a new capture, is returned for the same requestId and ordered input.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 32 KiB. Omit versionId to pin the current generation at admission.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateInspectionArchiveRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "A completed operation containing a caller-owned, encrypted Artifact. Both descriptor and download expire in 15 minutes.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/tlsCertificate": {
         "get": {
           "operationId": "GetTlsCertificate",
@@ -11016,7 +11062,8 @@
               "IAM_IMPORT",
               "BUCKET_METADATA_IMPORT",
               "KMS_RESTORE",
-              "TLS_CERTIFICATE_PUBLISH"
+              "TLS_CERTIFICATE_PUBLISH",
+              "INSPECTION_PUBLIC_KEY"
             ]
           },
           "target": {
@@ -11025,13 +11072,14 @@
               "iamImports",
               "bucketMetadataImports",
               "kmsRestores",
-              "tlsCertificate"
+              "tlsCertificate",
+              "inspectionArchives"
             ]
           },
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
-            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for a KMS restore, and 10485760 for IAM."
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for a KMS restore, 131072 for a TLS publication, 16384 for an inspection public key and 10485760 for IAM."
           },
           "sha256": {
             "type": "string",
@@ -11078,6 +11126,16 @@
                 "const": "tlsCertificate"
               }
             }
+          },
+          {
+            "properties": {
+              "purpose": {
+                "const": "INSPECTION_PUBLIC_KEY"
+              },
+              "target": {
+                "const": "inspectionArchives"
+              }
+            }
           }
         ]
       },
@@ -11104,7 +11162,8 @@
               "IAM_IMPORT",
               "BUCKET_METADATA_IMPORT",
               "KMS_RESTORE",
-              "TLS_CERTIFICATE_PUBLISH"
+              "TLS_CERTIFICATE_PUBLISH",
+              "INSPECTION_PUBLIC_KEY"
             ]
           },
           "target": {
@@ -11113,13 +11172,14 @@
               "iamImports",
               "bucketMetadataImports",
               "kmsRestores",
-              "tlsCertificate"
+              "tlsCertificate",
+              "inspectionArchives"
             ]
           },
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
-            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for a KMS restore, and 10485760 for IAM."
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for a KMS restore, 131072 for a TLS publication, 16384 for an inspection public key and 10485760 for IAM."
           },
           "sha256": {
             "type": "string",
@@ -11182,6 +11242,16 @@
                 "const": "tlsCertificate"
               }
             }
+          },
+          {
+            "properties": {
+              "purpose": {
+                "const": "INSPECTION_PUBLIC_KEY"
+              },
+              "target": {
+                "const": "inspectionArchives"
+              }
+            }
           }
         ]
       },
@@ -11201,7 +11271,7 @@
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
-            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for a KMS restore, and 10485760 for IAM."
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for a KMS restore, 131072 for a TLS publication, 16384 for an inspection public key and 10485760 for IAM."
           },
           "sha256": {
             "type": "string",
@@ -11243,13 +11313,14 @@
             "type": "string",
             "enum": [
               "application/zip",
-              "application/json"
+              "application/json",
+              "application/vnd.rustfs.inspect-archive.v1"
             ]
           },
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
-            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for replication diffs, 262144 for thread profiles, 16384 for diagnostic reports and 10485760 otherwise."
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for replication diffs and KMS backups, 16777216 for inspection archives, 262144 for thread profiles, 16384 for diagnostic reports and 10485760 otherwise."
           },
           "sha256": {
             "type": "string",
@@ -16867,6 +16938,30 @@
           "properties": {
             "name": {"type": "string", "const": "kms/backupStatus"},
             "state": {"type": "string", "enum": ["NOT_CONFIGURED", "UNSUPPORTED", "UNAVAILABLE", "READY"]}
+          }
+        },
+        "CreateInspectionArchiveRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "targets",
+            "encryptionKeyRef"
+          ],
+          "properties": {
+            "targets": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/components/schemas/ObjectRef"
+              }
+            },
+            "encryptionKeyRef": {
+              "type": "string",
+              "pattern": "^uploads/inspection-public-key-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "description": "A READY, unexpired INSPECTION_PUBLIC_KEY upload owned by this caller. Both generation and media reads use the original admin identity. This reference is consumed once. Never use a key path or inline PEM."
+            }
           }
         },
         "PublishTlsCertificateRequest": {

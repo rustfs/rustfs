@@ -3,6 +3,7 @@
 
 //! Admin v5 operations. Legacy clients retain their own wire formats.
 
+use super::artifact_v5::inspection::CreateInspectionArchiveV5Handler;
 use super::{
     access_keys_v5::{GetAccessKeyV5Handler, ListAccessKeysV5Handler, SearchAccessKeysV5Handler},
     account::{ChangeOwnPasswordHandler, GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
@@ -1263,6 +1264,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetGatewayKeyInventoryV5Handler),
     )?;
     router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/inspectionArchives",
+        AdminOperation(&CreateInspectionArchiveV5Handler),
+    )?;
+    router.insert(
         Method::GET,
         "/rustfs/admin/v5/tlsCertificate",
         AdminOperation(&GetTlsCertificateV5Handler),
@@ -2051,6 +2057,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "RevokePluginDelegation",
         "IssuePluginAttempt",
         "GetGatewayKeyInventory",
+        "CreateInspectionArchive",
         "GetTlsCertificate",
         "PublishTlsCertificate",
         "GetKmsRekeyStatus",
@@ -2232,6 +2239,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })
         .filter(|name| !super::kms_backup::v5::dependency_disabled(name, disabled))
+        .filter(|name| *name != "CreateInspectionArchive" || !super::inspect_archive::v5::dependency_disabled(disabled))
         .filter(|name| *name != "PublishTlsCertificate" || !tls_publication::dependency_disabled(disabled))
         .filter(|name| {
             *name != "RekeyKms"
@@ -2540,6 +2548,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                     "UpdateStorageUnits"
                         | "GetConfiguration"
                         | "UpdateConfiguration"
+                        | "CreateInspectionArchive"
                         | "RestoreConfigRevision"
                         | "PurgeConfigRevisions"
                         | "UpdateConfigSection"
@@ -2880,6 +2889,24 @@ mod tests {
         }
         assert!(local_methods(&["UpdateKmsKey".into()]).contains(&"RotateKmsKey"));
         assert!(!cluster_methods(&[]).contains(&"RotateKmsKey"));
+    }
+
+    #[test]
+    fn inspection_archive_needs_local_key_upload_and_complete_artifact_routes() {
+        assert!(local_methods(&[]).contains(&"CreateInspectionArchive"));
+        assert!(!cluster_methods(&[]).contains(&"CreateInspectionArchive"));
+        for disabled in [
+            "GetArtifact",
+            "DownloadArtifact",
+            "GetOperation",
+            "CreateUpload",
+            "GetUpload",
+            "WriteUpload",
+            "DeleteUpload",
+            "CreateInspectionArchive",
+        ] {
+            assert!(!local_methods(&[disabled.into()]).contains(&"CreateInspectionArchive"));
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 mod bucket_metadata;
 pub(super) mod diagnostic_report_v5;
+pub(super) mod inspection;
 pub(super) mod profile_v5;
 mod source;
 pub(super) use bucket_metadata::CreateBucketMetadataExportV5Handler;

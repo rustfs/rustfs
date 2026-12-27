@@ -18,16 +18,18 @@ pub(super) enum Purpose {
     RecoveryRecord,
     ReplicationDiff,
     KmsBackup,
+    Inspection,
 }
 
 impl Purpose {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Profile,
         Self::DiagnosticReport,
         Self::BucketMetadata,
         Self::RecoveryRecord,
         Self::ReplicationDiff,
         Self::KmsBackup,
+        Self::Inspection,
         Self::Iam,
     ];
 
@@ -40,6 +42,7 @@ impl Purpose {
             Self::RecoveryRecord => "recovery-record-",
             Self::ReplicationDiff => "replication-diff-",
             Self::KmsBackup => "kms-backup-",
+            Self::Inspection => "inspection-archive-",
         }
     }
 
@@ -52,6 +55,7 @@ impl Purpose {
             Self::RecoveryRecord => "export-recovery-record-",
             Self::ReplicationDiff => "create-replication-diff-",
             Self::KmsBackup => "create-kms-backup-",
+            Self::Inspection => "create-inspection-archive-",
         }
     }
 
@@ -79,6 +83,7 @@ impl Purpose {
             Self::RecoveryRecord => "recoveryRecords",
             Self::ReplicationDiff => "replicationDiffs",
             Self::KmsBackup => "kmsBackups",
+            Self::Inspection => "inspectionArchives",
         }
     }
 
@@ -86,6 +91,7 @@ impl Purpose {
         match self {
             Self::DiagnosticReport | Self::Profile => "application/json",
             Self::Iam | Self::BucketMetadata | Self::KmsBackup => "application/zip",
+            Self::Inspection => super::super::inspect_archive::INSPECT_ARCHIVE_CONTENT_TYPE,
             Self::RecoveryRecord | Self::ReplicationDiff => "application/json",
         }
     }
@@ -99,6 +105,7 @@ impl Purpose {
             Self::RecoveryRecord => "attachment; filename=recovery-record.json",
             Self::ReplicationDiff => "attachment; filename=replication-diff.json",
             Self::KmsBackup => "attachment; filename=kms-backup.zip",
+            Self::Inspection => "attachment; filename=rustfs-inspect-v1.rfsa",
         }
     }
 
@@ -111,12 +118,14 @@ impl Purpose {
             Self::RecoveryRecord => "admin-v5-recovery-record-export",
             Self::ReplicationDiff => "admin-v5-replication-diff",
             Self::KmsBackup => "admin-v5-kms-backup",
+            Self::Inspection => "admin-v5-inspection-archive",
         }
     }
 
     pub(super) fn max_record(self) -> usize {
         match self {
             Self::BucketMetadata => 128 * 1024,
+            Self::Inspection => 64 * 1024,
             Self::ReplicationDiff => 8 * 1024,
             _ => 2048,
         }
@@ -130,12 +139,13 @@ impl Purpose {
             Self::BucketMetadata => MAX_BUCKET_METADATA_IMPORT_SIZE,
             Self::ReplicationDiff => 64 * 1024 * 1024,
             Self::KmsBackup => super::super::kms_backup::v5::MAX_ARCHIVE_BYTES,
+            Self::Inspection => super::super::inspect_archive::INSPECT_ARCHIVE_MAX_BYTES,
         }
     }
 
     pub(super) fn sealed_limit(self) -> usize {
         self.limit()
-            + if matches!(self, Self::BucketMetadata | Self::ReplicationDiff | Self::KmsBackup) {
+            + if matches!(self, Self::BucketMetadata | Self::ReplicationDiff | Self::KmsBackup | Self::Inspection) {
                 128 * 1024
             } else {
                 16 * 1024
@@ -156,6 +166,7 @@ impl Purpose {
             Self::BucketMetadata | Self::ReplicationDiff => return Err(s3_error!(AccessDenied)),
             Self::RecoveryRecord => Action::AdminAction(AdminAction::SetTierAction),
             Self::KmsBackup => Action::KmsAction(rustfs_policy::policy::action::KmsAction::BackupAction),
+            Self::Inspection => Action::AdminAction(AdminAction::InspectDataAction),
         };
         let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
         let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
@@ -190,6 +201,9 @@ pub(super) enum Source {
     RecoveryRecord {
         observation: [u8; 32],
     },
+    Inspection {
+        inspection: super::inspection::Binding,
+    },
     KmsBackup {
         backup: super::super::kms_backup::v5::Backup,
     },
@@ -217,11 +231,17 @@ impl Source {
             Self::RecoveryRecord { .. } => Purpose::RecoveryRecord,
             Self::ReplicationDiff { .. } => Purpose::ReplicationDiff,
             Self::KmsBackup { .. } => Purpose::KmsBackup,
+            Self::Inspection { .. } => Purpose::Inspection,
         }
     }
 
     pub(super) fn validate(&self, purpose: Purpose) -> S3Result<()> {
         if self.purpose() != purpose || matches!(self,Self::DiagnosticReport{report} if !report.valid()) {
+            return Err(unavailable());
+        }
+        if let Self::Inspection { inspection } = self
+            && !inspection.valid()
+        {
             return Err(unavailable());
         }
         if let Self::KmsBackup { backup } = self
@@ -286,6 +306,9 @@ impl Source {
     }
 
     pub(super) async fn authorize_buckets(&self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
+        if let Self::Inspection { inspection } = self {
+            return inspection.authorize(req, store).await;
+        }
         if let Self::KmsBackup { backup } = self
             && backup.deployment != store.id
         {

@@ -58,6 +58,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
+pub(in crate::admin) mod v5;
+
 pub const INSPECT_ARCHIVE_ROUTE_SUFFIX: &str = "/v4/inspect/archive";
 pub const INSPECT_ARCHIVE_CONTENT_TYPE: &str = "application/vnd.rustfs.inspect-archive.v1";
 pub const INSPECT_ARCHIVE_VERSION: u16 = 1;
@@ -66,7 +68,7 @@ pub const INSPECT_ARCHIVE_MAX_DURATION: Duration = Duration::from_secs(30);
 
 const FORMAT_MAGIC: &[u8; 8] = b"RFSINSP1";
 const ARCHIVE_CHUNK_SIZE: usize = 64 * 1024;
-const MAX_PUBLIC_KEY_PEM_BYTES: usize = 16 * 1024;
+pub(super) const MAX_PUBLIC_KEY_PEM_BYTES: usize = 16 * 1024;
 const MIN_RSA_BITS: usize = 2048;
 const MAX_RSA_BITS: usize = 8192;
 const MAX_METADATA_BYTES_PER_DRIVE: usize = 4 * 1024 * 1024;
@@ -242,6 +244,16 @@ fn summarize_drive_metadata(drive_index: usize, metadata: &[u8]) -> DriveMetadat
         };
     };
 
+    summarize_versions(drive_index, metadata_bytes, metadata_sha256, format, &parsed)
+}
+
+fn summarize_versions(
+    drive_index: usize,
+    metadata_bytes: usize,
+    metadata_sha256: String,
+    format: Option<XlFormatSummary>,
+    parsed: &FileMeta,
+) -> DriveMetadataArtifact {
     let mut object_versions = 0;
     let mut delete_markers = 0;
     let mut legacy_versions = 0;
@@ -610,7 +622,7 @@ mod tests {
     use std::task::{Context, Poll};
     use tokio::io::AsyncWriteExt;
 
-    fn test_keypair() -> (PrivateKey, PublicKey, String) {
+    pub(super) fn test_keypair() -> (PrivateKey, PublicKey, String) {
         let private = PrivateKey::new(&mut rand::rng(), MIN_RSA_BITS).expect("generate test RSA key");
         let public = PublicKey::from(&private);
         let pem = public.to_public_key_pem(LineEnding::LF).expect("encode test public key");
@@ -625,7 +637,7 @@ mod tests {
         }
     }
 
-    fn decode_hex_fixture(value: &str) -> Vec<u8> {
+    pub(super) fn decode_hex_fixture(value: &str) -> Vec<u8> {
         value
             .split_ascii_whitespace()
             .flat_map(|line| line.as_bytes().as_chunks::<2>().0.iter())
@@ -671,7 +683,7 @@ mod tests {
         Ok(chunks.into_iter().flatten().collect())
     }
 
-    fn decrypt_stream(private: &PrivateKey, encrypted: &[u8]) -> io::Result<Vec<u8>> {
+    pub(super) fn decrypt_stream(private: &PrivateKey, encrypted: &[u8]) -> io::Result<Vec<u8>> {
         if encrypted.len() < 24 || &encrypted[..8] != FORMAT_MAGIC {
             return Err(io::Error::other("invalid inspect archive header"));
         }

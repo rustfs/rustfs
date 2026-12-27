@@ -509,6 +509,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
             "/v5/pluginDelegations/0123456789abcdef0123456789abcdef:issueAttempt",
         ),
         admin_route(Method::GET, "/v5/gatewayKeyInventory"),
+        admin_route(Method::POST, "/v5/inspectionArchives"),
         admin_route(Method::GET, "/v5/kms/rekeyStatus"),
         admin_route(Method::POST, "/v5/kms:rekey"),
         admin_route(Method::GET, "/v5/storage"),
@@ -1520,8 +1521,12 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
                 if code.starts_with('2') {
                     if name == "DownloadArtifact" {
                         let content = response["content"].as_object().expect("artifact media");
-                        assert_eq!(content.len(), 2);
-                        for media in ["application/zip", "application/json"] {
+                        assert_eq!(content.len(), 3);
+                        for media in [
+                            "application/zip",
+                            "application/json",
+                            "application/vnd.rustfs.inspect-archive.v1",
+                        ] {
                             assert!(content[media]["schema"].is_object(), "{name}: {media}");
                         }
                     } else {
@@ -1808,6 +1813,26 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
         assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/kms/keys/delete"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/cancel-deletion"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/rotate"));
+    }
+}
+
+#[test]
+#[serial]
+fn inspection_archive_disabled_dependency_never_hides_v4() {
+    for disabled in [
+        "GetArtifact",
+        "DownloadArtifact",
+        "GetOperation",
+        "CreateUpload",
+        "GetUpload",
+        "WriteUpload",
+        "DeleteUpload",
+        "CreateInspectionArchive",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).unwrap();
+        assert!(!router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/inspectionArchives"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v4/inspect/archive"));
     }
 }
 

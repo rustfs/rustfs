@@ -98,7 +98,7 @@ fn utc(value: OffsetDateTime) -> S3Result<String> {
         .map_err(|_| s3_error!(ServiceUnavailable))
 }
 
-fn revision(incarnation: Uuid, key: &str, info: &StorageObjectInfo) -> S3Result<String> {
+pub(super) fn revision(incarnation: Uuid, key: &str, info: &StorageObjectInfo) -> S3Result<String> {
     // Use the write-unique logical body identity even if two uploads share the
     // same bytes. Do not expose a disk directory or use a content ETag as CAS.
     let identity = info

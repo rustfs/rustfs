@@ -742,6 +742,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/inspectionArchives",
+        INSPECT_DATA,
+        RouteRiskLevel::High,
+    ),
+    admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/tlsCertificate",
         TLS_CERTIFICATE_STATUS,
@@ -4434,6 +4440,7 @@ mod tests {
     #[test]
     fn route_policy_requires_dedicated_inspect_action_for_encrypted_archive() {
         assert_action(HttpMethod::Post, "/rustfs/admin/v4/inspect/archive", INSPECT_DATA);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/inspectionArchives", INSPECT_DATA);
     }
 
     #[test]

@@ -1072,6 +1072,9 @@ impl<T> S3Router<T> {
                 disabled.push(method.into());
             }
         }
+        if super::handlers::inspect_archive::v5::dependency_disabled(methods) {
+            disabled.push("CreateInspectionArchive".into());
+        }
         if super::handlers::tls_certificate::publish_v5::dependency_disabled(methods) {
             disabled.push("PublishTlsCertificate".into());
         }

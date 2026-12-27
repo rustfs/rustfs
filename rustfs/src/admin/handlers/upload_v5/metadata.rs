@@ -34,7 +34,18 @@ pub(in crate::admin::handlers) fn parse_tls_name(name: &str) -> S3Result<Uuid> {
         .ok_or_else(|| s3_error!(InvalidArgument, "expected a TLS certificate upload"))
 }
 
+pub(in crate::admin::handlers) fn parse_inspection_name(name: &str) -> S3Result<Uuid> {
+    name.strip_prefix("uploads/")
+        .and_then(|value| value.strip_prefix(INSPECTION_UPLOAD_PREFIX))
+        .and_then(canonical_id)
+        .ok_or_else(|| s3_error!(InvalidArgument, "expected an inspection public key upload"))
+}
+
 impl ArchiveUploads {
+    pub(in crate::admin::handlers) async fn inspection(req: &mut AdminRequest) -> S3Result<Self> {
+        Caller::authenticate(req, Purpose::InspectionPublicKey).await.map(Self)
+    }
+
     pub(in crate::admin::handlers) async fn tls_publish(req: &mut AdminRequest) -> S3Result<Self> {
         Caller::authenticate(req, Purpose::TlsCertificatePublish).await.map(Self)
     }

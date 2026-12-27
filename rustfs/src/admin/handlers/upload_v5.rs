@@ -41,6 +41,7 @@ const UPLOAD_LIFETIME: Duration = Duration::minutes(15);
 const BUCKET_UPLOAD_PREFIX: &str = "bucket-metadata-";
 const KMS_UPLOAD_PREFIX: &str = "kms-restore-";
 const TLS_UPLOAD_PREFIX: &str = "tls-certificate-";
+const INSPECTION_UPLOAD_PREFIX: &str = "inspection-public-key-";
 
 pub(super) struct CreateUpload;
 pub(super) struct GetUpload;
@@ -54,6 +55,7 @@ enum Purpose {
     BucketMetadataImport,
     KmsRestore,
     TlsCertificatePublish,
+    InspectionPublicKey,
 }
 
 impl Purpose {
@@ -63,6 +65,7 @@ impl Purpose {
             Self::BucketMetadataImport => "bucketMetadataImports",
             Self::KmsRestore => "kmsRestores",
             Self::TlsCertificatePublish => "tlsCertificate",
+            Self::InspectionPublicKey => "inspectionArchives",
         }
     }
 
@@ -72,6 +75,7 @@ impl Purpose {
             Self::BucketMetadataImport => Action::AdminAction(AdminAction::ImportBucketMetadataAction),
             Self::KmsRestore => Action::KmsAction(KmsAction::RestoreAction),
             Self::TlsCertificatePublish => Action::AdminAction(AdminAction::TLSCertificatePublishAdminAction),
+            Self::InspectionPublicKey => Action::AdminAction(AdminAction::InspectDataAction),
         }
     }
 
@@ -81,6 +85,7 @@ impl Purpose {
             Self::BucketMetadataImport => MAX_BUCKET_METADATA_IMPORT_SIZE,
             Self::KmsRestore => super::kms_backup::v5::MAX_ARCHIVE_BYTES,
             Self::TlsCertificatePublish => 128 * 1024,
+            Self::InspectionPublicKey => super::inspect_archive::MAX_PUBLIC_KEY_PEM_BYTES,
         }
     }
 
@@ -90,6 +95,7 @@ impl Purpose {
             Self::BucketMetadataImport => format!("uploads/{BUCKET_UPLOAD_PREFIX}{id}"),
             Self::KmsRestore => format!("uploads/{KMS_UPLOAD_PREFIX}{id}"),
             Self::TlsCertificatePublish => format!("uploads/{TLS_UPLOAD_PREFIX}{id}"),
+            Self::InspectionPublicKey => format!("uploads/{INSPECTION_UPLOAD_PREFIX}{id}"),
         }
     }
 }
@@ -231,6 +237,8 @@ fn upload_id(params: &Params<'_, '_>) -> S3Result<(Purpose, Uuid)> {
         (Purpose::KmsRestore, id)
     } else if let Some(id) = raw.strip_prefix(TLS_UPLOAD_PREFIX) {
         (Purpose::TlsCertificatePublish, id)
+    } else if let Some(id) = raw.strip_prefix(INSPECTION_UPLOAD_PREFIX) {
+        (Purpose::InspectionPublicKey, id)
     } else {
         (Purpose::IamImport, raw)
     };
@@ -440,6 +448,7 @@ impl Operation for CreateUpload {
             Purpose::BucketMetadataImport => Some("CreateBucketMetadataImport"),
             Purpose::KmsRestore => Some("ValidateKmsRestore"),
             Purpose::TlsCertificatePublish => Some("PublishTlsCertificate"),
+            Purpose::InspectionPublicKey => Some("CreateInspectionArchive"),
         };
         if let Some(method) = required
             && !deployment_methods(&req, &caller.store).await.contains(&method)
@@ -490,6 +499,13 @@ impl Operation for WriteUpload {
         let caller = Caller::authenticate(&mut req, purpose).await?;
         no_query(&req)?;
         let StoredUpload { upload, .. } = caller.active_upload(id).await?;
+        if purpose == Purpose::InspectionPublicKey
+            && !deployment_methods(&req, &caller.store)
+                .await
+                .contains(&"CreateInspectionArchive")
+        {
+            return Err(unavailable());
+        }
         if purpose == Purpose::TlsCertificatePublish
             && !deployment_methods(&req, &caller.store)
                 .await
@@ -686,6 +702,31 @@ mod tests {
         assert!(binding.size().is_err());
         binding.size_bytes = "1".into();
         binding.target = "bucketMetadataImports".into();
+        assert!(binding.size().is_err());
+    }
+
+    #[test]
+    fn inspection_archive_key_upload_is_purpose_scoped_and_bounded() {
+        let id = Uuid::new_v4();
+        let purpose = Purpose::InspectionPublicKey;
+        assert_eq!(purpose.action(), Action::AdminAction(AdminAction::InspectDataAction));
+        assert_eq!(metadata::parse_inspection_name(&purpose.name(id)).unwrap(), id);
+        for other in [
+            Purpose::IamImport,
+            Purpose::BucketMetadataImport,
+            Purpose::KmsRestore,
+            Purpose::TlsCertificatePublish,
+        ] {
+            assert!(metadata::parse_inspection_name(&other.name(id)).is_err());
+        }
+        let mut binding = Binding {
+            purpose,
+            target: "inspectionArchives".into(),
+            size_bytes: "16384".into(),
+            sha256: "a".repeat(64),
+        };
+        assert_eq!(binding.size().unwrap(), 16 * 1024);
+        binding.size_bytes = "16385".into();
         assert!(binding.size().is_err());
     }
 

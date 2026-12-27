@@ -53,22 +53,22 @@ struct Query {
 
 #[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ObjectRef {
-    bucket: String,
-    object: String,
+pub(super) struct ObjectRef {
+    pub(super) bucket: String,
+    pub(super) object: String,
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
-    version_id: Option<String>,
+    pub(super) version_id: Option<String>,
 }
 
 impl ObjectRef {
-    fn selector(&self) -> Inspect {
+    pub(super) fn selector(&self) -> Inspect {
         Inspect {
             object: self.object.clone(),
             version_id: self.version_id.clone(),
         }
     }
 
-    fn validate(&self) -> S3Result<()> {
+    pub(super) fn validate(&self) -> S3Result<()> {
         check_valid_bucket_name_strict(&self.bucket).map_err(|_| s3_error!(InvalidBucketName))?;
         self.selector().validate(&self.bucket)?;
         if self.object.starts_with('/') || self.object.ends_with('/') || self.object.len() > 1024 {
