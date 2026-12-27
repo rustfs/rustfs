@@ -222,6 +222,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Post, "/rustfs/admin/v5/groups", ADD_USER_TO_GROUP, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/groups/{group}", GET_GROUP, RouteRiskLevel::Sensitive),
     admin(
+        HttpMethod::Delete,
+        "/rustfs/admin/v5/groups/{group}",
+        REMOVE_USER_FROM_GROUP,
+        RouteRiskLevel::High,
+    ),
+    admin(
         HttpMethod::Post,
         "/rustfs/admin/v5/groups/{group}:addMembers",
         ADD_USER_TO_GROUP,

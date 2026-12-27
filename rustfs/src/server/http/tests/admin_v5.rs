@@ -1187,6 +1187,12 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             assert!(methods.iter().any(|m| m == method), "missing {method}");
         }
         let node_methods = ["RestartNode", "StopNode"];
+        let group_delete = env
+            .ecstore
+            .weak_instance_ctx()
+            .upgrade()
+            .is_some_and(|ctx| !ctx.lock_manager().is_disabled());
+        assert_eq!(methods.iter().any(|method| method == "DeleteGroup"), group_delete);
         let lock_methods = ["ListLocks", "ForceUnlock"];
         let local_locks = !env.ecstore.setup_is_dist_erasure().await
             && env
@@ -1207,6 +1213,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         assert_eq!(
             methods.len(),
             expected_methods.len()
+                + usize::from(group_delete)
                 + lock_methods.len() * usize::from(local_locks)
                 + engine_methods.len() * usize::from(cfg!(feature = "bucket-engines"))
                 + node_methods.len() * usize::from(cfg!(unix))

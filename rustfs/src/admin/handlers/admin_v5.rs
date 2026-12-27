@@ -38,7 +38,7 @@ use super::{
     diagnostics::speed_v5::CreateSpeedTestV5Handler,
     diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
     groups_v5::{
-        CreateGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler,
+        CreateGroupV5Handler, DeleteGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler,
         batch::BatchModifyGroupMembersV5Handler,
     },
     heal::jobs_v5::{CancelHealJobV5Handler, CreateHealJobV5Handler, GetHealJobV5Handler},
@@ -611,6 +611,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&BatchModifyGroupMembersV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/groups/{group}", AdminOperation(&GetGroupV5Handler))?;
+    router.insert(Method::DELETE, "/rustfs/admin/v5/groups/{group}", AdminOperation(&DeleteGroupV5Handler))?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/groups/{group}:addMembers",
@@ -1156,6 +1157,15 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::PRECONDITION_FAILED && error.code().as_str() == "GroupNotEmpty" {
+        let body = error_details(
+            status,
+            "FAILED_PRECONDITION",
+            "GROUP_NOT_EMPTY",
+            "Remove all members before deleting the group.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::PRECONDITION_FAILED && error.code().as_str() == "LdapBindingSourceUnavailable" {
         let body = error_details(
             status,
@@ -1392,6 +1402,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetIdentityProvider",
         "ListGroups",
         "CreateGroup",
+        "DeleteGroup",
         "BatchModifyGroupMembers",
         "AddGroupMembers",
         "RemoveGroupMembers",
@@ -1801,6 +1812,9 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
     let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
     if all_endpoints_local(&endpoints) {
         let mut methods = local_pool_methods(disabled, store.pools.len());
+        if !super::groups_v5::can_delete_group(store) {
+            methods.retain(|method| *method != "DeleteGroup");
+        }
         if !super::diagnostics::locks_v5::supported(store).await {
             methods.retain(|method| !matches!(*method, "ListLocks" | "ForceUnlock"));
         }
@@ -1979,6 +1993,9 @@ mod tests {
     fn site_replication_keeps_recovery_but_disables_new_bucket_setup_and_group_writes() {
         assert!(requires_inactive_site_replication("ProvisionBucket"));
         assert!(requires_inactive_site_replication("CreateGroup"));
+        assert!(requires_inactive_site_replication("DeleteGroup"));
+        assert!(!cluster_methods(&[]).contains(&"DeleteGroup"));
+        assert!(!local_methods(&["DeleteGroup".to_owned()]).contains(&"DeleteGroup"));
         assert!(!requires_inactive_site_replication("ResumeBucketProvisioning"));
     }
 

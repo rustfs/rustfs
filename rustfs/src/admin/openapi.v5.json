@@ -618,6 +618,55 @@
       }
     },
     "/groups/{group}": {
+      "delete": {
+        "operationId": "DeleteGroup",
+        "description": "Delete an empty local group with admin:RemoveUserFromGroup. Requires a single-node deployment with namespace locks and inactive site replication. No request body. The observed group generation and membership are checked under the deletion lock. A non-empty group returns 412 GROUP_NOT_EMPTY. A stale generation returns 409 ETAG_MISMATCH.",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "required": true,
+            "description": "Encode the original ID once as a single UTF-8 path segment (at most 255 bytes after decoding).",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "etag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Group deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
       "get": {
         "operationId": "GetGroup",
         "description": "Read one group with admin:GetGroup. Includes member and policy references, without expanding user profiles or policy documents.",
@@ -8699,6 +8748,11 @@
         "type": "object",
         "required": ["users"],
         "properties": {"users": {"type": "array", "items": {"$ref": "#/components/schemas/User"}}, "nextPageToken": {"type": "string", "minLength": 1}}
+      },
+      "Empty": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
       },
       "Group": {
         "type": "object",
