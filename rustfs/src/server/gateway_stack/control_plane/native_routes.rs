@@ -442,16 +442,39 @@ mod tests {
             .collect();
         let deferred: Vec<_> = added.iter().copied().filter(|record| !contains(record.operation)).collect();
 
-        // Tier mutations use the control-plane route so the status and cancel
-        // handlers retain their instance-scoped IAM and request lifecycle.
-        let mut fallback_routes: Vec<_> = deferred.iter().map(|route| (route.method, route.path)).collect();
+        // Tier mutations and status changes use the host's contextual checks.
+        // Gateway also describes scanner and logout routes for hosts that implement them.
+        let mut fallback_routes: Vec<_> = deferred
+            .iter()
+            .map(|route| (route.method, route.path, route.operation))
+            .collect();
         fallback_routes.sort_unstable();
         assert_eq!(
             fallback_routes,
             [
-                ("DELETE", "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}"),
-                ("GET", "/rustfs/admin/v3/tier/{tier}/mutation"),
-                ("GET", "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}"),
+                (
+                    "DELETE",
+                    "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
+                    "rustfs:DeleteV3TierByTierMutationsByMutationId"
+                ),
+                ("GET", "/rustfs/admin/v3/scanner/config", "rustfs:GetV3ScannerConfig"),
+                ("GET", "/rustfs/admin/v3/scanner/progress", "rustfs:GetV3ScannerProgress"),
+                ("GET", "/rustfs/admin/v3/tier/{tier}/mutation", "rustfs:GetV3TierByTierMutation"),
+                (
+                    "GET",
+                    "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
+                    "rustfs:GetV3TierByTierMutationsByMutationId"
+                ),
+                (
+                    "POST",
+                    "/rustfs/admin/v3/oidc/backchannel-logout/{provider_id}",
+                    "rustfs:PostV3OidcBackchannelLogoutByProviderId"
+                ),
+                ("PUT", "/rustfs/admin/v3/scanner/config", "rustfs:PutV3ScannerConfig"),
+                ("PUT", "/rustfs/admin/v3/set-group-status", "rustfs:PutV3SetGroupStatusDisabled"),
+                ("PUT", "/rustfs/admin/v3/set-group-status", "rustfs:PutV3SetGroupStatusEnabled"),
+                ("PUT", "/rustfs/admin/v3/set-user-status", "rustfs:PutV3SetUserStatusDisabled"),
+                ("PUT", "/rustfs/admin/v3/set-user-status", "rustfs:PutV3SetUserStatusEnabled"),
             ],
             "unexpected routes on the control-plane catch-all"
         );
@@ -459,8 +482,8 @@ mod tests {
             .iter()
             .copied()
             .partition::<Vec<&RouteRecord>, _>(|record| crate::admin::route_table::is_admin_v5_path(record.path));
-        assert_eq!(legacy.iter().filter(|record| record.method == "GET").count(), 14);
-        assert_eq!(legacy.iter().filter(|record| record.method != "GET").count(), 19);
+        assert_eq!(legacy.iter().filter(|record| record.method == "GET").count(), 16);
+        assert_eq!(legacy.iter().filter(|record| record.method != "GET").count(), 25);
 
         // A newly declared method must reach the native dialect on its exact verb and path.
         let spec: serde_json::Value = serde_json::from_str(include_str!("../../../admin/openapi.v5.json")).unwrap();
@@ -503,7 +526,10 @@ mod tests {
             if !contains(record.operation) {
                 assert!(!dialect.claimed_operations().iter().any(|op| op.name() == record.operation));
                 for template in [record.path, record.alias.expect("MinIO alias")] {
-                    let path = template.replace("{tier}", "COLD").replace("{mutation_id}", "example");
+                    let path = template
+                        .replace("{tier}", "COLD")
+                        .replace("{mutation_id}", "example")
+                        .replace("{provider_id}", "example");
                     assert!(fallback.entries().iter().any(|entry| entry.template().matches(&path)), "{path}");
                 }
                 continue;
