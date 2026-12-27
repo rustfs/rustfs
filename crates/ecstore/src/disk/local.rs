@@ -1003,20 +1003,35 @@ fn is_missing_listing_metadata(err: &ReadAllError) -> bool {
 /// Lists at most `limit` entries of `dir`, encoding subdirectories with a
 /// trailing `/` like `read_dir_entries_with_walk_stall`. `None` when the
 /// directory cannot be listed; the caller then reports the original error.
-fn read_plain_directory_listing(dir: &Path, limit: usize, cancelled: impl Fn() -> bool) -> Option<(Vec<String>, bool)> {
-    let entries = std::fs::read_dir(dir).ok()?;
+fn read_plain_directory_listing(
+    dir: &Path,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(),
+) -> Option<(Vec<String>, bool)> {
+    #[cfg(all(test, not(windows)))]
+    os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::ListingReadDir, dir);
+    let mut entries = std::fs::read_dir(dir).ok()?;
+    progress();
     let mut names = Vec::new();
-    let mut complete = true;
-    for entry in entries {
+    loop {
         if cancelled() {
             return None;
         }
+        // Match the normal walker: a directory step and a file-type lookup
+        // can each block independently. Only completed I/O renews the budget.
+        let Some(entry) = entries.next() else {
+            progress();
+            return Some((names, true));
+        };
         let entry = entry.ok()?;
+        progress();
         let name = entry.file_name().to_string_lossy().to_string();
         if name.is_empty() || name == "." || name == ".." {
             continue;
         }
         let file_type = entry.file_type().ok()?;
+        progress();
         if file_type.is_file() {
             names.push(name);
         } else if file_type.is_dir() {
@@ -1025,11 +1040,9 @@ fn read_plain_directory_listing(dir: &Path, limit: usize, cancelled: impl Fn() -
             continue;
         }
         if names.len() >= limit {
-            complete = false;
-            break;
+            return Some((names, false));
         }
     }
-    Some((names, complete))
 }
 
 /// Reads a plain directory, and the metadata of its tiny children, from inside
@@ -1067,8 +1080,7 @@ where
         cancelled: impl Fn() -> bool,
         progress: impl Fn(),
     ) -> Option<PrefetchedPlainDir> {
-        let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled)?;
-        progress();
+        let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled, &progress)?;
         let mut children = Vec::new();
         if complete && entries.len() <= prefetch.max_children {
             for entry in &entries {
@@ -15254,6 +15266,10 @@ impl LocalDisk {
                 match probe.read(&object_dir) {
                     Ok(read) => ListingMetadataItem::Object(read),
                     Err(err) => {
+                        let prefetch = plain_dir_prefetch.filter(|_| is_missing_listing_metadata(&err));
+                        if prefetch.is_some() {
+                            report_progress();
+                        }
                         // A failed read may mean the path is no longer a valid object
                         // path; confirm that before treating it as missing metadata.
                         #[cfg(target_os = "linux")]
@@ -15262,8 +15278,7 @@ impl LocalDisk {
                         {
                             return ListingMetadataItem::Failed(ReadAllError::Disk(path_err));
                         }
-                        if let Some(prefetch) = plain_dir_prefetch
-                            && is_missing_listing_metadata(&err)
+                        if let Some(prefetch) = prefetch
                             && let Some(listing) =
                                 probe.list(object_name, &object_dir, prefetch, || tx.is_closed(), report_progress)
                         {
@@ -16758,11 +16773,11 @@ impl LocalDisk {
         let may_read_ahead = !current_disk_io_context().is_some_and(|context| context.class == DiskIoClass::Background);
         let plain_dir_prefetch = (opts.recursive && opts.identifier_tree_leaf.is_none()).then(|| {
             let mut prefetch = PlainDirPrefetch::for_recursive_walk(may_read_ahead);
-            // RPC readers observe stream bytes, not the producer's local progress.
-            // Flush the prefix before reading multiple children on timed streams.
-            // A single-entry directory still gets the fused small-object path.
+            // A timed RPC reader only sees stream bytes. Establish non-emptiness
+            // before emitting the prefix, then enumerate its children on descent.
             if opts.local_walk_progress.is_none() && stall.is_some_and(|timeout| !timeout.is_zero()) {
-                prefetch.max_children = 1;
+                prefetch.max_entries = 1;
+                prefetch.max_children = 0;
             }
             prefetch
         });

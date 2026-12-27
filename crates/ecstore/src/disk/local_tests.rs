@@ -30989,20 +30989,23 @@ async fn listing_metadata_batch_wait_resets_stall_deadline_on_own_progress() {
 }
 
 #[cfg(not(windows))]
+use os::prepared_publication_test_hooks::Stage::{ListingReadDir, NativeReadOpen};
+
+#[cfg(not(windows))]
 fn pause_listing_read(
     disk: &LocalDisk,
     bucket: &str,
     key: &str,
+    stage: os::prepared_publication_test_hooks::Stage,
 ) -> (
     os::prepared_publication_test_hooks::Guard,
     tokio::sync::oneshot::Receiver<()>,
     std::sync::mpsc::Sender<()>,
 ) {
-    use os::prepared_publication_test_hooks::{Stage, install_at};
     let path = disk.io_get_object_path(bucket, key).expect("listing path");
     let (entered, ready) = tokio::sync::oneshot::channel();
     let (resume, release) = std::sync::mpsc::channel();
-    let guard = install_at(Stage::NativeReadOpen, &path, move || {
+    let guard = os::prepared_publication_test_hooks::install_at(stage, &path, move || {
         let _ = entered.send(());
         let _ = release.recv_timeout(Duration::from_secs(15));
     });
@@ -31021,8 +31024,9 @@ async fn listing_metadata_batch_renews_its_deadline_without_a_walk_observer() {
     }
     let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
     let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
-    let (_parent, parent_ready, resume_parent) = pause_listing_read(&disk, bucket, "dir");
-    let (_child, child_ready, resume_child) = pause_listing_read(&disk, bucket, "dir/a");
+    let (_parent, parent_ready, resume_parent) = pause_listing_read(&disk, bucket, "dir", NativeReadOpen);
+    let (_listing, listing_ready, resume_listing) = pause_listing_read(&disk, bucket, "dir", ListingReadDir);
+    let (_child, child_ready, resume_child) = pause_listing_read(&disk, bucket, "dir/a", NativeReadOpen);
     let stall = Some(Duration::from_secs(5));
     let mut batch = disk
         .spawn_listing_metadata_batch(bucket, vec!["dir".to_owned()], 0, stall, Some(PlainDirPrefetch::RECURSIVE), None)
@@ -31038,9 +31042,20 @@ async fn listing_metadata_batch_renews_its_deadline_without_a_walk_observer() {
     assert!(futures::poll!(&mut wait).is_pending());
     tokio::time::advance(Duration::from_secs(3)).await;
     resume_parent.send(()).expect("complete parent probe");
+    tokio::time::timeout(Duration::from_secs(1), listing_ready)
+        .await
+        .expect("directory probe must start before the original deadline")
+        .expect("directory probe after missing metadata");
+    assert!(futures::poll!(&mut wait).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(
+        futures::poll!(&mut wait).is_pending(),
+        "the completed metadata miss must renew the deadline before read_dir"
+    );
+    resume_listing.send(()).expect("complete directory probe");
     tokio::time::timeout(Duration::from_secs(1), child_ready)
         .await
-        .expect("child must start before the original deadline")
+        .expect("child must start before the renewed deadline")
         .expect("child read after directory progress");
     assert!(futures::poll!(&mut wait).is_pending());
     tokio::time::advance(Duration::from_secs(3)).await;
@@ -31063,9 +31078,9 @@ async fn walk_dir_read_ahead_progress_cannot_extend_a_stalled_active_batch() {
     }
     let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
     let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
-    let (_active, active_ready, resume_active) = pause_listing_read(&disk, bucket, "key-000");
+    let (_active, active_ready, resume_active) = pause_listing_read(&disk, bucket, "key-000", NativeReadOpen);
     let sibling = format!("key-{LISTING_READ_AHEAD_BATCH_SIZE:03}");
-    let (_ahead, ahead_ready, resume_ahead) = pause_listing_read(&disk, bucket, &sibling);
+    let (_ahead, ahead_ready, resume_ahead) = pause_listing_read(&disk, bucket, &sibling, NativeReadOpen);
     let (progress, mut observed) = tokio::sync::watch::channel(());
     let opts = WalkDirOptions {
         bucket: bucket.to_owned(),
@@ -31101,11 +31116,21 @@ async fn walk_dir_read_ahead_progress_cannot_extend_a_stalled_active_batch() {
 #[cfg(not(windows))]
 #[tokio::test]
 async fn walk_dir_wire_options_flush_the_prefix_before_multiple_child_reads() {
+    assert_wire_prefix_before_child_reads(["dir/a", "dir/b"]).await;
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn walk_dir_wire_options_flush_the_prefix_before_a_single_child_read() {
+    assert_wire_prefix_before_child_reads(["dir/a"]).await;
+}
+
+#[cfg(not(windows))]
+async fn assert_wire_prefix_before_child_reads<const N: usize>(keys: [&str; N]) {
     use rustfs_filemeta::MetacacheReader;
 
     let root = tempfile::tempdir().expect("temporary disk");
     let bucket = "wire-walk";
-    let keys = ["dir/a", "dir/b"];
     for key in keys {
         let path = root.path().join(bucket).join(key);
         std::fs::create_dir_all(&path).expect("child directory");
@@ -31113,7 +31138,7 @@ async fn walk_dir_wire_options_flush_the_prefix_before_multiple_child_reads() {
     }
     let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
     let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
-    let (_guard, entered, resume) = pause_listing_read(&disk, bucket, "dir/a");
+    let (_guard, entered, resume) = pause_listing_read(&disk, bucket, "dir/a", NativeReadOpen);
     let wire = serde_json::to_vec(&WalkDirOptions {
         bucket: bucket.to_owned(),
         recursive: true,
@@ -31148,6 +31173,20 @@ async fn walk_dir_wire_options_flush_the_prefix_before_multiple_child_reads() {
         .map(|entry| (entry.name, entry.metadata))
         .collect();
     assert_eq!(objects, keys.map(|key| (key.to_owned(), key.as_bytes().to_vec())));
+}
+
+#[test]
+fn plain_dir_prefetch_reports_progress_between_entries_and_at_the_limit() {
+    let dir = tempfile::tempdir().expect("plain directory");
+    for key in ["a", "b", "c"] {
+        std::fs::create_dir(dir.path().join(key)).expect("child directory");
+    }
+    let progress = std::cell::Cell::new(0);
+    let (entries, complete) =
+        read_plain_directory_listing(dir.path(), 2, || false, || progress.set(progress.get() + 1)).expect("truncated listing");
+    assert!(!complete);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(progress.get(), 5, "one open and two completed entry and type reads");
 }
 
 #[tokio::test]
