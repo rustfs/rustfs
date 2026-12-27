@@ -2669,6 +2669,9 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     if enabled.contains(&"ListNotificationTargets") {
         views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN"]}));
     }
+    if enabled.contains(&"GetKmsRekeyStatus") {
+        views.push(json!({"method": "GetKmsRekeyStatus", "views": ["BASIC", "FULL"]}));
+    }
     if enabled.contains(&"GetBucketMigrationStatus") {
         views.push(json!({"method": "GetBucketMigrationStatus", "views": ["BASIC", "MANAGEMENT"]}));
     }

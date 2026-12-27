@@ -7150,11 +7150,14 @@
       "/kms/rekeyStatus": {
         "get": {
           "operationId": "GetKmsRekeyStatus",
-          "description": "Read the serving instance's KMS rekey progress and named run. Requires kms:Rekey.",
+          "description": "Read the serving instance's KMS rekey progress and named run. Requires kms:Rekey. Only the negotiated FULL view includes bucket scope and counters. Operation receipts and the default BASIC view omit details.",
+          "parameters": [
+            {"name": "view", "in": "query", "schema": {"type": "string", "enum": ["BASIC", "FULL"], "default": "BASIC"}}
+          ],
           "responses": {
             "200": {
               "description": "The current KMS rekey run.",
-              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RekeyStatus"}}}
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveRekeyStatus"}}}
             },
             "default": {"$ref": "#/components/responses/Error"}
           }
@@ -17537,6 +17540,15 @@
             {"required": ["allBuckets"], "properties": {"buckets": {"maxItems": 0}, "allBuckets": {"const": true}}}
           ]
         },
+        "RekeyProgress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "completed"],
+          "properties": {
+            "state": {"type": "string", "enum": ["RUNNING", "SUCCEEDED", "PARTIAL", "CANCELLED"]},
+            "completed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+          }
+        },
         "RekeyStatus": {
           "type": "object",
           "additionalProperties": false,
@@ -17544,15 +17556,31 @@
           "properties": {
             "name": {"type": "string", "const": "kms/rekeyStatus"},
             "operation": {"type": "string", "pattern": "^operations/kms-rekey-[^/]+$"},
-            "progress": {
+            "progress": {"$ref": "#/components/schemas/RekeyProgress"}
+          }
+        },
+        "LiveRekeyStatus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "operation", "progress"],
+          "properties": {
+            "name": {"type": "string", "const": "kms/rekeyStatus"},
+            "operation": {"type": "string", "pattern": "^operations/kms-rekey-[^/]+$"},
+            "details": {
               "type": "object",
+              "description": "Only on GetKmsRekeyStatus with view=FULL. Bucket names follow sweep order. Counters are unsigned decimal strings.",
               "additionalProperties": false,
-              "required": ["state", "completed"],
+              "required": ["buckets", "rewrapped", "alreadyCurrent", "notApplicable", "failed"],
               "properties": {
-                "state": {"type": "string", "enum": ["RUNNING", "SUCCEEDED", "PARTIAL", "CANCELLED"]},
-                "completed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+                "buckets": {"type": "array", "items": {"type": "string"}},
+                "currentBucket": {"type": "string"},
+                "rewrapped": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+                "alreadyCurrent": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+                "notApplicable": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+                "failed": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
               }
-            }
+            },
+            "progress": {"$ref": "#/components/schemas/RekeyProgress"}
           }
         },
         "Rebalance": {

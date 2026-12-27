@@ -8,6 +8,7 @@ use super::object_deletion_v5 as deletions;
 use super::operation_claims_v5::{
     CancelAdmission, CancelRequestKey, CancelTarget, caller_digest, finish_cancel_claim, lookup_cancel_claim, start_cancel_claim,
 };
+use super::pagination_v5::parse_query;
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, current_notification_system_for_context};
@@ -159,16 +160,49 @@ pub(super) fn live_rekey(snapshot: &kms_rekey::RekeyJobSnapshot) -> Value {
     )
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum RekeyView {
+    #[default]
+    Basic,
+    Full,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RekeyQuery {
+    #[serde(default)]
+    view: RekeyView,
+}
+
+fn rekey_status(snapshot: &kms_rekey::RekeyJobSnapshot, view: RekeyView) -> Value {
+    let mut status = kms_status(snapshot).1;
+    // Only the live, explicitly requested detail view carries bucket names.
+    // Keep operation receipts and historical results independent of this projection.
+    if matches!(view, RekeyView::Full) {
+        let mut details = json!({
+            "buckets": snapshot.buckets,
+            "rewrapped": snapshot.rewrapped.to_string(),
+            "alreadyCurrent": snapshot.already_current.to_string(),
+            "notApplicable": snapshot.not_applicable.to_string(),
+            "failed": snapshot.failed.to_string(),
+        });
+        if let Some(bucket) = &snapshot.current_bucket {
+            details["currentBucket"] = json!(bucket);
+        }
+        status["details"] = details;
+    }
+    status
+}
+
 #[async_trait::async_trait]
 impl Operation for GetKmsRekeyStatusV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let store = authenticate_settings_request(&mut req).await?;
-        if req.uri().query().is_some_and(|query| !query.is_empty()) {
-            return Err(s3_error!(InvalidArgument));
-        }
         authorize(&req, KMS_REKEY_ACTION).await?;
+        let query: RekeyQuery = parse_query(req.uri().query())?;
         let snapshot = kms_rekey::status(&store, None).ok_or_else(not_found)?;
-        owned_json_response(StatusCode::OK, &kms_status(&snapshot).1)
+        owned_json_response(StatusCode::OK, &rekey_status(&snapshot, query.view))
     }
 }
 
@@ -469,7 +503,52 @@ mod tests {
         assert!(cancelled.get("response").is_none());
     }
 
+    #[test]
+    fn rekey_bucket_details_are_explicit_and_never_part_of_a_receipt() {
+        let snapshot = kms_rekey::RekeyJobSnapshot {
+            job_id: Uuid::new_v4().to_string(),
+            state: kms_rekey::RekeyJobState::Running,
+            buckets: vec!["first".into(), "second".into()],
+            current_bucket: Some("second".into()),
+            scanned: u64::MAX,
+            rewrapped: 3,
+            already_current: 4,
+            not_applicable: 5,
+            failed: 1,
+        };
+        for query in [None, Some("view=BASIC")] {
+            let status = rekey_status(&snapshot, parse_query::<RekeyQuery>(query).unwrap().view);
+            assert_eq!(status, rekey_view(&snapshot.job_id, "RUNNING", u64::MAX));
+        }
+        let full = rekey_status(&snapshot, parse_query::<RekeyQuery>(Some("view=FULL")).unwrap().view);
+        assert_eq!(
+            full["details"],
+            json!({
+                "buckets":["first","second"], "currentBucket":"second",
+                "rewrapped":"3", "alreadyCurrent":"4", "notApplicable":"5", "failed":"1"
+            })
+        );
+        assert_eq!(full["progress"]["completed"], u64::MAX.to_string());
+        assert!(!live_rekey(&snapshot).to_string().contains("second"));
+        for query in [
+            "view=",
+            "view=full",
+            "view=FULL&view=BASIC",
+            "bucket=first",
+            "view=FULL&extra",
+            "view=%FF",
+        ] {
+            assert!(parse_query::<RekeyQuery>(Some(query)).is_err());
+        }
+    }
+
     proptest! {
+        #[test]
+        fn rekey_view_rejects_unknown_options(field in "extra[A-Za-z0-9]{0,20}") {
+            let query = format!("view=FULL&{field}=1");
+            prop_assert!(parse_query::<RekeyQuery>(Some(&query)).is_err());
+        }
+
         #[test]
         fn cancel_request_rejects_unknown_fields(key in "extra[A-Za-z0-9]{0,20}") {
             let body = format!(r#"{{"{key}":true}}"#);

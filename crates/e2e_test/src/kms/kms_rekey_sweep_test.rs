@@ -252,6 +252,21 @@ async fn kms_rekey_sweep_recovers_only_failed_versions_after_rotation() -> Resul
         assert_eq!(summary["operation"], name);
         assert_eq!(summary["progress"]["state"], state);
         assert_eq!(summary["progress"]["completed"], "2");
+        assert!(summary.get("details").is_none());
+        let mut full: serde_json::Value =
+            serde_json::from_str(&admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kms/rekeyStatus?view=FULL", None).await?)?;
+        let details = full
+            .as_object_mut()
+            .and_then(|row| row.remove("details"))
+            .ok_or("missing rekey details")?;
+        assert_eq!(full, summary);
+        assert_eq!(
+            details,
+            serde_json::json!({
+                "buckets":[TEST_BUCKET], "rewrapped":rewrapped.to_string(), "alreadyCurrent":already_current.to_string(),
+                "notApplicable":"0", "failed":failed.to_string()
+            })
+        );
         let operation: serde_json::Value =
             serde_json::from_str(&admin_ok(env, http::Method::GET, &format!("/rustfs/admin/v5/{name}"), None).await?)?;
         assert_eq!(operation["name"], name);

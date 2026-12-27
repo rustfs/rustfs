@@ -1474,6 +1474,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "GetServiceAccount", "views": ["BASIC", "WITH_PARENT_POLICY"]
         })));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "GetKmsRekeyStatus", "views": ["BASIC", "FULL"]
+        })));
         assert_eq!(v5_json(get("info-no-policy", CAPABILITIES, "").await, StatusCode::OK), capabilities);
 
         let account = v5_json(get(READER, ACCOUNT, "view=BASIC").await, StatusCode::OK);
