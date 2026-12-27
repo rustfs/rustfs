@@ -278,6 +278,7 @@ pub(crate) mod server {
         }
 
         pub(crate) mod tonic_service {
+            pub(crate) use crate::storage::storage_api::tonic_service_consumer::RenameStreamPeer;
             #[cfg(test)]
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::make_scanner_control_server;
             #[cfg(test)]

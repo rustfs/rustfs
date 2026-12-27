@@ -274,10 +274,11 @@ pub(crate) const TONIC_PREFIX: &str = "/node_service.NodeService";
 
 /// Every internode HTTP and gRPC path prefix the server registers. Request prefixes never
 /// overlap or strip these paths.
-const INTERNODE_PATH_PREFIXES: [&str; 7] = [
+const INTERNODE_PATH_PREFIXES: [&str; 8] = [
     RPC_PREFIX,
     TONIC_PREFIX,
     rustfs_protos::READ_STREAM_PATH,
+    rustfs_protos::RENAME_STREAM_PATH,
     "/rustfs/peer",
     "/node_service.HealControlService",
     "/node_service.ScannerControlService",
@@ -346,6 +347,7 @@ mod console_prefix_tests {
             "/rustfs/peer",
             "/node_service.NodeService",
             "/node_service.ReadVersionService",
+            "/node_service.RenameStreamService",
             "/profile",
             "/index.html",
             "/favicon.ico",

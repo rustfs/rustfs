@@ -2264,7 +2264,15 @@ impl NodeService {
         }
         crate::storage::storage_api::verify_tonic_canonical_body_digest(&request, &canonical_body)
             .map_err(|_| Status::permission_denied("rename batch requires body-bound authentication"))?;
-        let request = request.into_inner();
+        self.dispatch_verified_rename_batch(request.into_inner(), None)
+    }
+
+    pub(super) fn dispatch_verified_rename_batch(
+        &self,
+        request: RenameDataBatchRequest,
+        permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    ) -> Result<Response<super::ResponseStream<RenameDataBatchResult>>, Status> {
+        const MAX_BATCH_ITEMS: usize = 16;
         if request.src_volume == RUSTFS_META_MULTIPART_BUCKET {
             return Err(Status::invalid_argument("multipart source requires RenameMultipartData"));
         }
@@ -2289,6 +2297,9 @@ impl NodeService {
             }
             let file_info = decode_batch_rename_file_info(&item.file_info_msgpack)
                 .map_err(|_| Status::invalid_argument("invalid rename batch FileInfo"))?;
+            if permit.is_some() && file_info.deleted {
+                return Err(Status::invalid_argument("delete markers require their original rename method"));
+            }
             if file_info.is_canonical_delete_marker() {
                 file_info
                     .validate_for_metadata_read()
@@ -2308,28 +2319,31 @@ impl NodeService {
             }
             prepared.push((item.item_index, item.disk, file_info));
         }
-        let src_volume = Arc::<str>::from(request.src_volume);
-        let src_path = Arc::<str>::from(request.src_path);
-        let dst_volume = Arc::<str>::from(request.dst_volume);
-        let dst_path = Arc::<str>::from(request.dst_path);
         let (tx, rx) = tokio::sync::mpsc::channel(prepared.len());
         let prepared_items = prepared.len();
         let resource_context = crate::storage::storage_api::RemoteBackgroundIo::take_current();
+        let queued_at = permit.as_ref().and_then(|_| rustfs_io_metrics::put_stage_timer());
         tokio::spawn(crate::storage::storage_api::with_remote_background_io(resource_context, async move {
+            // Keep the process-wide limit charged even if a stream loses its response consumer.
+            let _permit = permit;
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_STREAM_DISPATCH_QUEUE,
+                queued_at,
+            );
             let dispatch_started_at = rustfs_io_metrics::put_stage_metrics_enabled().then(Instant::now);
             let mut first_item_at = None;
             let mut completed_items = 0usize;
+            // All disk futures live within this detached task. Borrow the
+            // common paths and target once instead of cloning four Arcs per slot.
+            let source = (request.src_volume.as_str(), request.src_path.as_str());
+            let destination = (request.dst_volume.as_str(), request.dst_path.as_str());
+            let target = &target;
             let mut pending = FuturesUnordered::new();
             for (item_index, disk, file_info) in prepared {
-                let target = target.clone();
-                let src_volume = Arc::clone(&src_volume);
-                let src_path = Arc::clone(&src_path);
-                let dst_volume = Arc::clone(&dst_volume);
-                let dst_path = Arc::clone(&dst_path);
                 pending.push(async move {
                     let result = std::panic::AssertUnwindSafe(async {
                         let result = target
-                            .rename_local_data(&disk, (&src_volume, &src_path), &file_info, (&dst_volume, &dst_path), None, None)
+                            .rename_local_data(&disk, source, &file_info, destination, None, None)
                             .await;
                         match result.and_then(|value| encode_msgpack_named(&value, "RenameDataResp")) {
                             Ok(payload) => RenameDataBatchResult {
@@ -2383,10 +2397,22 @@ impl NodeService {
                         }
                     }
                 }
-                let _ = tx.send(Ok(response)).await;
+                // The channel has exactly one place per slot, even if the
+                // response consumer stalls. No disk completion waits on HTTP/2.
+                let ready = (queued_at.is_some() && completed_items == 1)
+                    .then_some(first_item_at)
+                    .flatten();
+                let _ = tx.send((response, ready)).await;
             }
         }));
-        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
+        let output = tokio_stream::wrappers::ReceiverStream::new(rx).map(|(response, ready)| {
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_STREAM_FIRST_READY,
+                ready,
+            );
+            Ok(response)
+        });
+        Ok(Response::new(Box::pin(output)))
     }
 
     pub(super) async fn handle_list_dir(&self, request: Request<ListDirRequest>) -> Result<Response<ListDirResponse>, Status> {

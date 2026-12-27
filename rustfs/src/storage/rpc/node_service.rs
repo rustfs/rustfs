@@ -637,6 +637,8 @@ mod health;
 mod lock;
 mod metrics;
 mod read_version_stream;
+mod rename_stream;
+pub(crate) use rename_stream::RenameStreamPeer;
 
 pub struct NodeService {
     local_peer: LocalPeerS3Client,
