@@ -556,6 +556,7 @@ mod tests {
             bucket: rustfs_gateway_types::BucketName::new(bucket).expect("valid bucket name"),
             create_bucket_configuration: location.map(|location| gateway_dto::CreateBucketConfiguration {
                 location_constraint: Some(gateway_dto::LocationConstraint::custom(location.to_owned())),
+                ..Default::default()
             }),
             ..Default::default()
         }
