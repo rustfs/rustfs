@@ -119,7 +119,7 @@ use super::{
         repair_v5::RepairSiteReplicationV5Handler,
     },
     site_resync_v5::{CancelSiteResyncV5Handler, CreateSiteResyncV5Handler, GetSiteResyncV5Handler},
-    storage_units::GetStorageUnitsV5Handler,
+    storage_units::{GetStorageUnitsV5Handler, UpdateStorageUnitsV5Handler},
     target_lists_v5::subscriptions::ListTargetSubscriptionsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     temporary_accounts_v5::GetTemporaryAccountV5Handler,
@@ -640,6 +640,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&SearchPolicyBindingsV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/storageUnits",
+        AdminOperation(&UpdateStorageUnitsV5Handler),
+    )?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/moduleSwitches",
@@ -1413,6 +1418,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetPolicy",
         "SearchPolicyBindings",
         "GetStorageUnits",
+        "UpdateStorageUnits",
         "GetModuleSwitches",
         "ListAuditTargets",
         "ListNotificationTargets",
@@ -1676,6 +1682,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         })
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
         .filter(|name| *name != "UpdateKmsConfig" || !disabled.iter().any(|method| method == "GetKmsConfig"))
+        .filter(|name| *name != "UpdateStorageUnits" || !disabled.iter().any(|method| method == "GetStorageUnits"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
         .filter(|name| {
             let required = match *name {
@@ -1814,6 +1821,9 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
         let mut methods = local_pool_methods(disabled, store.pools.len());
         if !super::groups_v5::can_delete_group(store) {
             methods.retain(|method| *method != "DeleteGroup");
+        }
+        if !super::storage_units::can_update_storage_units(store) {
+            methods.retain(|method| *method != "UpdateStorageUnits");
         }
         if !super::diagnostics::locks_v5::supported(store).await {
             methods.retain(|method| !matches!(*method, "ListLocks" | "ForceUnlock"));
@@ -2201,6 +2211,14 @@ mod tests {
             assert_eq!(methods.iter().any(|method| method == "GetOperation"), reads_available);
             assert!(!methods.iter().any(|method| method == "SaveBucketReplicationRule"));
         }
+    }
+
+    #[test]
+    fn storage_units_write_needs_the_read_and_a_local_deployment() {
+        assert!(local_methods(&[]).contains(&"UpdateStorageUnits"));
+        assert!(!local_methods(&["GetStorageUnits".to_owned()]).contains(&"UpdateStorageUnits"));
+        assert!(local_methods(&["UpdateStorageUnits".to_owned()]).contains(&"GetStorageUnits"));
+        assert!(!cluster_methods(&[]).contains(&"UpdateStorageUnits"));
     }
 
     #[test]

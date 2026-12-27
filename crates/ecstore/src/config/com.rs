@@ -6041,7 +6041,7 @@ mod tests {
                 expected
             );
         }
-        let stale = snapshot.prepare_storage_unit_mode("binary").expect("prepare stale patch");
+        let stale = snapshot.prepare_storage_unit_mode("decimal").expect("prepare stale patch");
         assert!(matches!(stale.save(store.clone()).await, Err(Error::PreconditionFailed)));
         assert_eq!(store.write_calls.load(Ordering::SeqCst), 1);
         drop(snapshot);

@@ -4845,6 +4845,58 @@
       }
     },
     "/storageUnits": {
+      "patch": {
+        "operationId": "UpdateStorageUnits",
+        "description": "Change the persisted display preference with admin:ConfigUpdate on a single-node deployment with namespace locks. Read the current etag with GetStorageUnits. A concurrent configuration change returns 409 ETAG_MISMATCH. The update preserves unrelated settings and refuses legacy encrypted documents that cannot be rewritten in place. An unchanged mode keeps its original generation.",
+        "parameters": [
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "mode"
+              ]
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 KiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateStorageUnitsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Persisted preference and configuration generation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageUnits"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
       "get": {
         "operationId": "GetStorageUnits",
         "description": "Read the display preference. Only admin:ConfigUpdate grants permission to change it.",
@@ -8687,6 +8739,32 @@
             }
           }
         ]
+      },
+      "UpdateStorageUnitsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "mode",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "storageUnits"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "BINARY",
+              "DECIMAL"
+            ]
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"storageUnits-(?:unconfigured|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\"$"
+          }
+        }
       },
       "StorageUnits": {
         "type": "object",
