@@ -2815,6 +2815,85 @@ impl ServerConfigSnapshot {
     pub fn generation(&self) -> Option<Uuid> {
         self.generation
     }
+
+    /// Prepare a change to the console's display mode without rendering any
+    /// other section through the server configuration compatibility codec.
+    ///
+    /// # Errors
+    /// Rejects unknown modes, ambiguous legacy settings, lost locks, or a
+    /// legacy encrypted document that cannot be rewritten in its original form.
+    pub fn prepare_storage_unit_mode(&self, mode: &str) -> Result<StorageUnitModePatch<'_>> {
+        self.ensure_lock_held()?;
+        if self.raw != self.seed {
+            return Err(Error::other("storage units cannot rewrite an encrypted server configuration"));
+        }
+        let data = patch_storage_unit_mode(self.seed.as_deref(), mode)?;
+        Ok(StorageUnitModePatch { snapshot: self, data })
+    }
+}
+
+/// Validated configuration bytes bound to their original transaction.
+pub struct StorageUnitModePatch<'a> {
+    snapshot: &'a ServerConfigSnapshot,
+    data: Vec<u8>,
+}
+
+impl StorageUnitModePatch<'_> {
+    /// Persist the validated mode under the same conditional write as v3.
+    ///
+    /// # Errors
+    /// Returns storage failures, including lost locks and concurrent writes.
+    pub async fn save<S>(self, api: Arc<S>) -> Result<ServerConfigSaveResult>
+    where
+        S: ObjectIO<
+                Error = Error,
+                RangeSpec = HTTPRangeSpec,
+                HeaderMap = HeaderMap,
+                ObjectOptions = ObjectOptions,
+                ObjectInfo = ObjectInfo,
+                GetObjectReader = GetObjectReader,
+                PutObjectReader = PutObjReader,
+            >,
+    {
+        save_server_config_snapshot_bytes(api, self.data, self.snapshot).await
+    }
+}
+
+fn patch_storage_unit_mode(seed: Option<&[u8]>, mode: &str) -> Result<Vec<u8>> {
+    use rustfs_config::{CONSOLE_STORAGE_UNITS_MODE as KEY, CONSOLE_STORAGE_UNITS_SUB_SYS as SECTION};
+    if !matches!(mode, "binary" | "decimal") {
+        return Err(Error::other("invalid storage unit mode"));
+    }
+    let mut root = match seed {
+        Some(bytes) => serde_json::from_slice::<Map<String, Value>>(bytes)?,
+        None => Map::from_iter([("version".to_owned(), Value::String("33".to_owned()))]),
+    };
+    let section = root
+        .entry(SECTION)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| Error::other("invalid storage unit section"))?;
+    if seed.is_some_and(|bytes| Config::unmarshal(bytes).is_ok()) {
+        // The older KVS document must stay in KVS form. Converting just one
+        // section to object form would make the other sections unreadable.
+        let entries = section
+            .entry(DEFAULT_DELIMITER)
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| Error::other("invalid storage unit target"))?;
+        let mut matches = entries.iter_mut().filter(|entry| entry["key"] == KEY);
+        if let Some(entry) = matches.next() {
+            if matches.next().is_some() {
+                return Err(Error::other("ambiguous storage unit mode"));
+            }
+            entry["value"] = Value::String(mode.to_owned());
+        } else {
+            entries.push(serde_json::json!({"key":KEY,"value":mode}));
+        }
+    } else {
+        section.insert(KEY.to_owned(), Value::String(mode.to_owned()));
+    }
+    Ok(serde_json::to_vec(&root)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2923,7 +3002,6 @@ where
         > + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     snapshot.ensure_lock_held()?;
-    let config_file = server_config_path();
     if let Some(seed) = snapshot.seed.as_deref()
         && is_standard_object_server_config(seed)
         && configs_semantically_equal(&snapshot.config, cfg)
@@ -2936,6 +3014,27 @@ where
     }
 
     let data = encode_server_config_blob(cfg, snapshot.seed.as_deref())?;
+    save_server_config_snapshot_bytes(api, data, snapshot).await
+}
+
+async fn save_server_config_snapshot_bytes<S>(
+    api: Arc<S>,
+    data: Vec<u8>,
+    snapshot: &ServerConfigSnapshot,
+) -> Result<ServerConfigSaveResult>
+where
+    S: ObjectIO<
+            Error = Error,
+            RangeSpec = HTTPRangeSpec,
+            HeaderMap = HeaderMap,
+            ObjectOptions = ObjectOptions,
+            ObjectInfo = ObjectInfo,
+            GetObjectReader = GetObjectReader,
+            PutObjectReader = PutObjReader,
+        >,
+{
+    snapshot.ensure_lock_held()?;
+    let config_file = server_config_path();
     if snapshot.raw.as_deref().is_some_and(|current| current == data.as_slice()) {
         debug!("server config bytes unchanged after encode, skip write");
         return Ok(ServerConfigSaveResult {
@@ -2962,17 +3061,13 @@ where
     };
 
     snapshot.ensure_lock_held()?;
-    let object_info = save_config_with_opts_and_metadata(
-        api,
-        &config_file,
-        data,
-        &ObjectOptions {
-            max_parity: true,
-            http_preconditions: Some(http_preconditions),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let mut options = ObjectOptions {
+        max_parity: true,
+        http_preconditions: Some(http_preconditions),
+        ..Default::default()
+    };
+    options.add_namespace_lock_guard(&snapshot._guard);
+    let object_info = save_config_with_opts_and_metadata(api, &config_file, data, &options).await?;
     Ok(ServerConfigSaveResult {
         persisted: true,
         generation: object_info.data_dir.filter(|generation| !generation.is_nil()),
@@ -5907,6 +6002,123 @@ mod tests {
 
         assert!(result.persisted());
         assert_eq!(result.generation(), Some(uuid::Uuid::from_u128(2)));
+    }
+
+    #[tokio::test]
+    async fn console_storage_units_patch_preserves_aliases_unknown_sections_and_conditional_generation() {
+        use serde_json::json;
+        let original = json!({
+            "version":"33",
+            "scanner":{"default":{"cycle":"61","extra":"preferred"},"_":{"cycle":"59","extra":"alternate"}},
+            "storage_class":{"standard":"EC:4", "rrs":"EC:2"},
+            "unknown":{"opaque":[1,true,null]},
+            "console_storage_units":{"mode":"binary","extension":true}
+        });
+        let seed = serde_json::to_vec(&original).expect("encode seed");
+        let store = Arc::new(RecoveryMockStore::new(RecoveryReadState::Blob(seed), None));
+        let snapshot = read_server_config_snapshot(store.clone()).await.expect("read settings");
+        let prepared = snapshot.prepare_storage_unit_mode("decimal").expect("prepare narrow patch");
+        let saved = prepared.save(store.clone()).await.expect("commit narrow patch");
+        assert!(saved.persisted());
+        assert_eq!(saved.generation(), Some(uuid::Uuid::from_u128(2)));
+        assert_eq!(
+            store
+                .last_put_preconditions
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .if_match_value(),
+            Some("config-1")
+        );
+        let mut expected = original;
+        expected["console_storage_units"]["mode"] = json!("decimal");
+        {
+            let state = store.state.lock().expect("read storage");
+            let RecoveryReadState::Blob(bytes) = &*state else { panic!("expected persisted config") };
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(bytes).expect("decode saved document"),
+                expected
+            );
+        }
+        let stale = snapshot.prepare_storage_unit_mode("binary").expect("prepare stale patch");
+        assert!(matches!(stale.save(store.clone()).await, Err(Error::PreconditionFailed)));
+        assert_eq!(store.write_calls.load(Ordering::SeqCst), 1);
+        drop(snapshot);
+        let observed = read_server_config_snapshot(store).await.expect("read committed generation");
+        assert_eq!(observed.generation(), saved.generation());
+    }
+
+    #[tokio::test]
+    async fn console_storage_units_patch_initializes_conditionally_and_keeps_legacy_kvs() {
+        let store = Arc::new(RecoveryMockStore::new(RecoveryReadState::Missing, None));
+        let snapshot = read_server_config_snapshot(store.clone()).await.expect("read absence");
+        assert!(!snapshot.object_exists());
+        snapshot
+            .prepare_storage_unit_mode("decimal")
+            .expect("valid setting")
+            .save(store.clone())
+            .await
+            .expect("first save");
+        assert_eq!(
+            store
+                .last_put_preconditions
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .if_none_match_value(),
+            Some("*")
+        );
+        let stale = snapshot.prepare_storage_unit_mode("binary").expect("stale copy");
+        assert!(matches!(stale.save(store.clone()).await, Err(Error::PreconditionFailed)));
+        drop(snapshot);
+        let reloaded = read_server_config_snapshot(store).await.expect("reload setting");
+        assert_eq!(
+            reloaded
+                .config
+                .get_value(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("storage units")
+                .get(rustfs_config::CONSOLE_STORAGE_UNITS_MODE),
+            "decimal"
+        );
+
+        let input = br#"{"scanner":{"_":[{"key":"cycle","value":"61"}]},"console_storage_units":{"_":[{"key":"mode","value":"binary","future":true}]}}"#;
+        let patched = super::patch_storage_unit_mode(Some(input), "decimal").expect("preserve legacy layout");
+        let mut expected: serde_json::Value = serde_json::from_slice(input).expect("decode KVS");
+        expected["console_storage_units"]["_"][0]["value"] = serde_json::json!("decimal");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&patched).expect("decode patched KVS"),
+            expected
+        );
+        let config = Config::unmarshal(&patched).expect("old KVS reader");
+        assert_eq!(
+            config
+                .get_value(SCANNER_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("scanner")
+                .get(SCANNER_CYCLE),
+            "61"
+        );
+        let duplicate = br#"{"console_storage_units":{"_":[{"key":"mode","value":"binary"},{"key":"mode","value":"decimal"}]}}"#;
+        assert!(super::patch_storage_unit_mode(Some(duplicate), "decimal").is_err());
+        assert!(super::patch_storage_unit_mode(None, "bogus").is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn console_storage_units_patch_never_downgrades_an_encrypted_config() {
+        let store = Arc::new(RecoveryMockStore::new(
+            RecoveryReadState::Blob(encrypted_current_server_config_blob()),
+            None,
+        ));
+        let decrypt_fn: crate::bucket::migration::LegacyBlobDecryptFn =
+            Arc::new(|data: &[u8]| rustfs_crypto::decrypt_data(b"root-secret-key", data).ok());
+        let _hook = ServerConfigDecryptHookGuard::replace(decrypt_fn);
+        let snapshot = read_server_config_snapshot(store.clone())
+            .await
+            .expect("read encrypted configuration");
+        assert!(snapshot.prepare_storage_unit_mode("decimal").is_err());
+        assert_eq!(store.write_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
