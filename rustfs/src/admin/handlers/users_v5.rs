@@ -174,28 +174,19 @@ async fn user_info(directory: &DirectoryRequest<'_>, id: &str) -> S3Result<UserI
         })
 }
 
-async fn user_mfa(directory: &DirectoryRequest<'_>, id: &str) -> S3Result<UserMfa> {
-    let context = directory.context()?;
-    let store = context.object_store();
-    // Capture the identity first. Replacing the account while its enrollment
-    // is being read must invalidate this token, even with identical factors.
-    let user_revision = if can_write_local_settings(&store) && !directory.disabled("ResetUserMfa") {
-        context
-            .iam()
-            .handle()
-            .user_status_with_revision(id)
-            .await
-            .ok()
-            .and_then(|(_, revision)| revision)
-    } else {
-        None
-    };
-    let (enrollment, revision) = admin_enrollment_with_revision(store.clone(), id)
+async fn user_mfa(directory: &DirectoryRequest<'_>, user: &User) -> S3Result<UserMfa> {
+    let id = &user.access_key;
+    let (enrollment, revision) = admin_enrollment_with_revision(directory.context()?.object_store(), id)
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))?;
-    let etag = user_revision
+    // Use the identity actually displayed by this response. A second user
+    // read could bind a stale profile to a replacement account's MFA.
+    let etag = user
+        .etag
+        .as_deref()
+        .filter(|_| !directory.disabled("ResetUserMfa"))
         .zip(revision)
-        .map(|(user, mfa)| reset_mfa::etag(store.id, id, user, mfa));
+        .map(|(user, mfa)| reset_mfa::etag(user, mfa));
     let activated_at = enrollment
         .activated_at
         .map(|time| {
@@ -283,8 +274,14 @@ impl Operation for GetUserV5Handler {
             return owned_json_response(StatusCode::OK, &user);
         }
 
-        let (mfa_status, mfa) =
-            section(&directory, "GetUserMfa", AdminAction::GetUserAdminAction, None, user_mfa(&directory, &id)).await;
+        let (mfa_status, mfa) = section(
+            &directory,
+            "GetUserMfa",
+            AdminAction::GetUserAdminAction,
+            None,
+            user_mfa(&directory, &user),
+        )
+        .await;
         let (key_status, service_account_count) = section(
             &directory,
             "ListServiceAccounts",
@@ -342,8 +339,14 @@ impl Operation for GetUserMfaV5Handler {
         let id = iam_directory_v5::mfa_user(&req)?;
         let directory = DirectoryRequest::resolve(&req).await?;
         directory.require(AdminAction::GetUserAdminAction, None).await?;
-        user_info(&directory, &id).await?;
-        let mfa = user_mfa(&directory, &id).await?;
+        let info = user_info(&directory, &id).await?;
+        let context = directory.context()?;
+        let store = context.object_store();
+        let iam = context.iam().handle();
+        let user = User::basic(id, info.status)
+            .with_revision(&iam, can_write_local_settings(&store).then_some(store.id))
+            .await;
+        let mfa = user_mfa(&directory, &user).await?;
         directory.context()?;
         owned_json_response(StatusCode::OK, &mfa)
     }

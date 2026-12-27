@@ -1,23 +1,25 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
+use super::super::user_etag;
 use super::*;
 use crate::admin::operation::test_support::TestRequest;
 use proptest::prelude::*;
 use serde_json::json;
+use uuid::Uuid;
 
 #[tokio::test]
 async fn reset_user_mfa_requires_a_named_limited_body_and_the_exact_mfa_etag() {
     let path = "/rustfs/admin/v5/users/example:resetMfa";
     let deployment = Uuid::new_v4();
-    let current = etag(deployment, "example", [1; 16], EnrollmentRevision::Absent);
+    let current = etag(&user_etag(deployment, "example", [1; 16]), EnrollmentRevision::Absent);
     assert!(valid_etag(&current));
     for stale in [
-        etag(Uuid::new_v4(), "example", [1; 16], EnrollmentRevision::Absent),
-        etag(deployment, "different", [1; 16], EnrollmentRevision::Absent),
-        etag(deployment, "example", [2; 16], EnrollmentRevision::Absent),
-        etag(deployment, "example", [1; 16], EnrollmentRevision::Stored([3; 16])),
-        super::super::user_etag(deployment, "example", [1; 16]),
+        etag(&user_etag(Uuid::new_v4(), "example", [1; 16]), EnrollmentRevision::Absent),
+        etag(&user_etag(deployment, "different", [1; 16]), EnrollmentRevision::Absent),
+        etag(&user_etag(deployment, "example", [2; 16]), EnrollmentRevision::Absent),
+        etag(&user_etag(deployment, "example", [1; 16]), EnrollmentRevision::Stored([3; 16])),
+        user_etag(deployment, "example", [1; 16]),
     ] {
         assert_ne!(stale, current);
     }

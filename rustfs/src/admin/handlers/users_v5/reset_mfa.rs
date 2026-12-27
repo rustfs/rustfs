@@ -24,15 +24,13 @@ use rustfs_s3_types::{S3Result, s3_error};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use uuid::Uuid;
 
 pub(in crate::admin::handlers) struct ResetUserMfaV5Handler;
 
-pub(super) fn etag(deployment: Uuid, id: &str, user: [u8; 16], mfa: EnrollmentRevision) -> String {
+pub(super) fn etag(user: &str, mfa: EnrollmentRevision) -> String {
     let mut digest = Sha256::new();
     digest.update(b"users/mfa/");
-    digest.update(deployment.as_bytes());
-    digest.update(user);
+    digest.update(user.as_bytes());
     match mfa {
         EnrollmentRevision::Absent => digest.update([0]),
         EnrollmentRevision::Stored(revision) => {
@@ -40,7 +38,6 @@ pub(super) fn etag(deployment: Uuid, id: &str, user: [u8; 16], mfa: EnrollmentRe
             digest.update(revision);
         }
     }
-    digest.update(id.as_bytes());
     format!("\"{}\"", faster_hex::hex_string(&digest.finalize()))
 }
 
@@ -117,7 +114,7 @@ impl Operation for ResetUserMfaV5Handler {
         tokio::spawn(async move {
             let _guards = guards;
             let result = iam
-                .reset_user_mfa_if_revision(&id, |user, mfa| etag(store.id, &id, user, mfa) == expected)
+                .reset_user_mfa_if_revision(&id, |user, mfa| etag(&super::user_etag(store.id, &id, user), mfa) == expected)
                 .await;
             let record = match &result {
                 Ok(()) => AccountAuditRecord::success(operation, &id, kind),
