@@ -69,6 +69,26 @@ fn rotation_exposes_a_minimal_terminal_key_and_never_reports_an_unconfirmed_writ
 }
 
 #[test]
+fn rotation_baseline_refusal_is_terminal_without_resolving_an_earlier_lost_reply() {
+    let mut first = Record::new(attempt(), "one".into(), [1; 32]);
+    first.finish(rotation_error(&KmsError::io_error("lost reply")));
+    let mut second = Record::new(attempt(), "one".into(), [1; 32]);
+    second.finish(rotation_error(&KmsError::baseline_version_lost("one", 1)));
+
+    let saved: Record = serde_json::from_slice(&serde_json::to_vec(&second).expect("serialize")).expect("read receipt");
+    assert_eq!(saved.reply().expect_err("refused before write").code().as_str(), "PreconditionFailed");
+    let refused = saved.operation().expect("refusal");
+    assert_eq!(refused["done"], true);
+    assert_eq!(refused["metadata"]["state"], "FAILED");
+    assert_eq!(refused["error"]["code"], 9);
+    assert!(refused.get("response").is_none());
+    let unresolved = first.reply().expect("lost receipt");
+    assert_eq!(unresolved["done"], false);
+    assert_eq!(unresolved["metadata"]["state"], "UNKNOWN");
+    assert!(unresolved.get("error").is_none() && unresolved.get("response").is_none());
+}
+
+#[test]
 fn rotation_failures_keep_the_original_status_and_only_expose_rpc_codes() {
     for (outcome, code) in [
         (Outcome::Conflict, 10),

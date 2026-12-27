@@ -72,6 +72,21 @@ async fn authorize(req: &AdminRequest, id: &str) -> S3Result<KmsAdminAudit> {
     Ok(audit)
 }
 
+fn rotation_error(error: &KmsError) -> Outcome {
+    match error {
+        KmsError::KeyNotFound { .. } => Outcome::Missing,
+        // Vault KV2 checks for missing baseline metadata before the first
+        // write of this attempt, even when a previous attempt lost its reply.
+        KmsError::BaselineVersionLost { .. } | KmsError::InvalidOperation { .. } | KmsError::UnsupportedCapability { .. } => {
+            Outcome::Rejected
+        }
+        KmsError::AccessDenied { .. } => Outcome::Denied,
+        KmsError::InvalidKey { .. } | KmsError::ValidationError { .. } => Outcome::Invalid,
+        // A provider or transport error can follow a successful CAS.
+        _ => Outcome::Unknown,
+    }
+}
+
 impl Record {
     async fn apply(mut self, req: AdminRequest, store: Arc<ECStore>, lock: WriteCommitGuard) -> S3Result<Value> {
         let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
@@ -102,13 +117,8 @@ impl Record {
                 Outcome::Committed(key.revision)
             }
             Ok(None) => Outcome::Conflict,
-            Err(KmsError::KeyNotFound { .. }) => Outcome::Missing,
-            Err(KmsError::InvalidOperation { .. } | KmsError::UnsupportedCapability { .. }) => Outcome::Rejected,
-            Err(KmsError::AccessDenied { .. }) => Outcome::Denied,
-            Err(KmsError::InvalidKey { .. } | KmsError::ValidationError { .. }) => Outcome::Invalid,
-            // A provider or transport error can follow a successful CAS.
-            // Never infer failure or attempt another rotation on this ID.
-            _ => Outcome::Unknown,
+            Ok(Some(_)) => Outcome::Unknown,
+            Err(error) => rotation_error(&error),
         };
         drop(guard);
         self.finish(outcome);
