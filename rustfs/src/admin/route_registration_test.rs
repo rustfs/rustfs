@@ -169,6 +169,20 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         ),
         admin_route(Method::GET, "/v5/auditTargets"),
         admin_route(Method::GET, "/v5/notificationTargets"),
+        admin_route(Method::POST, "/v5/auditTargets"),
+        admin_route_sample(Method::PATCH, "/v5/auditTargets/{target}", "/v5/auditTargets/webhook:primary"),
+        admin_route_sample(Method::DELETE, "/v5/auditTargets/{target}", "/v5/auditTargets/webhook:primary"),
+        admin_route(Method::POST, "/v5/notificationTargets"),
+        admin_route_sample(
+            Method::PATCH,
+            "/v5/notificationTargets/{target}",
+            "/v5/notificationTargets/webhook:primary",
+        ),
+        admin_route_sample(
+            Method::DELETE,
+            "/v5/notificationTargets/{target}",
+            "/v5/notificationTargets/webhook:primary",
+        ),
         admin_route_sample(
             Method::GET,
             "/v5/notificationTargets/{target}/subscriptions",
@@ -1419,6 +1433,25 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
                 }
             }
             assert_eq!(responses["default"]["$ref"], "#/components/responses/Error", "{name}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn disabling_a_target_list_removes_its_conditional_writes_only() {
+    for (method, collection, other) in [
+        ("ListAuditTargets", "auditTargets", "notificationTargets"),
+        ("ListNotificationTargets", "notificationTargets", "auditTargets"),
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[method.into()]).unwrap();
+        let path = format!("/rustfs/admin/v5/{collection}");
+        assert!(!router.contains_compatible_route(Method::GET, &path));
+        assert!(router.contains_compatible_route(Method::POST, &path));
+        for verb in [Method::PATCH, Method::DELETE] {
+            assert!(!router.contains_compatible_route(verb.clone(), &format!("{path}/webhook:primary")));
+            assert!(router.contains_compatible_route(verb, &format!("/rustfs/admin/v5/{other}/webhook:primary")));
         }
     }
 }

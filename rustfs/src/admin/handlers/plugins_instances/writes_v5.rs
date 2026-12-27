@@ -5,6 +5,7 @@
 
 mod commit;
 mod request;
+pub(in crate::admin::handlers) mod targets;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +51,7 @@ fn blocked() -> S3Error {
 struct Target {
     id: String,
     resolved: ResolvedPluginInstanceTarget,
+    resource: Option<targets::Resource>,
 }
 
 enum Edit {
@@ -100,8 +102,12 @@ async fn execute(
     request_id: Option<String>,
 ) -> S3Result<AdminResponse> {
     let caller = caller_digest(&req)?;
-    let intent = edit.binding(&target.id, &revision_key(&app)?)?;
-    let receipt = Request::new(&req, edit.method(), request_id.as_deref(), &intent)?;
+    let (name, method) = match &target.resource {
+        Some(resource) => (resource.name.as_str(), resource.method(&edit)),
+        None => (target.id.as_str(), edit.method()),
+    };
+    let intent = edit.binding(name, &revision_key(&app)?)?;
+    let receipt = Request::new(&req, method, request_id.as_deref(), &intent)?;
     let response = supervise_admin_mutation("plugin instance mutation", async move {
         crate::pool_reload::wait_or_fence_s3_write_during_cutover(req.envelope().server_context())
             .await

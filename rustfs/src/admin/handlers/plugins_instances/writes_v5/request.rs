@@ -46,7 +46,7 @@ pub(super) struct DeleteQuery {
 
 // A Tag is an object. Serde's derived struct deserializer also accepts
 // positional arrays, which have no field names for the caller to sign.
-struct Tag(KeyValue);
+pub(super) struct Tag(pub(super) KeyValue);
 
 impl<'de> Deserialize<'de> for Tag {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
@@ -71,10 +71,10 @@ fn present_tags<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<Ta
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct CreateBody {
-    plugin: String,
-    key_values: Vec<Tag>,
+    pub(super) plugin: String,
+    pub(super) key_values: Vec<Tag>,
     #[serde(default, deserialize_with = "present_tags")]
-    secrets: Option<Vec<Tag>>,
+    pub(super) secrets: Option<Vec<Tag>>,
 }
 
 #[derive(Deserialize)]
@@ -89,8 +89,14 @@ pub(super) struct UpdateBody {
 }
 
 pub(super) fn path_id(path: &str) -> S3Result<String> {
+    member_id(path, "pluginInstances")
+}
+
+pub(super) fn member_id(path: &str, collection: &str) -> S3Result<String> {
     let raw = path
-        .strip_prefix("/rustfs/admin/v5/pluginInstances/")
+        .strip_prefix("/rustfs/admin/v5/")
+        .and_then(|tail| tail.strip_prefix(collection))
+        .and_then(|tail| tail.strip_prefix('/'))
         .filter(|id| valid_escapes(id))
         .ok_or_else(invalid)?;
     let id = percent_decode_str(raw).decode_utf8().map_err(|_| invalid())?;
@@ -111,7 +117,11 @@ impl Target {
         {
             return Err(invalid());
         }
-        Ok(Self { id, resolved })
+        Ok(Self {
+            id,
+            resolved,
+            resource: None,
+        })
     }
 
     pub(super) async fn authorized(req: &AdminRequest, id: String) -> S3Result<Self> {
@@ -120,7 +130,7 @@ impl Target {
         Ok(target)
     }
 
-    fn fields(&self, values: Option<Vec<Tag>>, secrets: Option<Vec<Tag>>) -> S3Result<Vec<KeyValue>> {
+    pub(super) fn fields(&self, values: Option<Vec<Tag>>, secrets: Option<Vec<Tag>>) -> S3Result<Vec<KeyValue>> {
         let spec = &self.resolved.target_spec;
         let mut fields = Vec::new();
         for (secret, selection) in [(false, values), (true, secrets)] {
@@ -197,6 +207,10 @@ impl Edit {
             Self::Update(..) => "UpdatePluginInstance",
             Self::Delete(_) => "DeletePluginInstance",
         }
+    }
+
+    pub(super) fn disables_only(&self) -> bool {
+        matches!(self,Self::Update(_,fields) if matches!(fields.as_slice(),[flag] if flag.key==rustfs_config::ENABLE_KEY && flag.value=="off"))
     }
 
     pub(super) fn delete(etag: String) -> S3Result<Self> {

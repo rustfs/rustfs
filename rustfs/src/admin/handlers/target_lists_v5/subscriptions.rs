@@ -5,6 +5,7 @@
 //! picker never enumerate buckets or inspect their notification documents.
 
 use super::*;
+use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::handlers::{
     admin_v5::single_node_deployment,
     bucket_notifications_v5::revision,
@@ -21,7 +22,7 @@ use crate::storage::authorization::authorize_bucket_setting_read;
 use http::Method;
 use percent_encoding::percent_decode_str;
 use rustfs_gateway_types::persistence::parse_notification;
-use rustfs_policy::policy::action::S3Action;
+use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_types::S3Error;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;

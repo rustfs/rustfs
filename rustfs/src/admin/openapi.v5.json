@@ -1107,39 +1107,110 @@
     "/auditTargets": {
       "get": {
         "operationId": "ListAuditTargets",
-        "description": "Read configured targets with admin:GetBucketTarget. Configuration values, credentials and runtime-only instances are omitted. UNKNOWN does not indicate connectivity. The response cannot authorize changes.",
+        "description": "Read configured targets with admin:GetBucketTarget. Configuration values, credentials and runtime-only instances are omitted. UNKNOWN does not indicate connectivity. The response cannot authorize changes. Explicit denies on each canonical plugin instance also filter this list. Only full entries include the revision for a conditional change.",
         "parameters": [
           {
             "name": "filter",
             "in": "query",
             "description": "Use name = \"auditTargets/webhook:primary\" for an exact resource or name : \"primary\" for an ASCII case-insensitive substring of the target ID.",
-            "schema": {"type": "string"}
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "includeModuleState",
             "in": "query",
             "description": "Request the module state separately authorized by admin:ServerInfo, including on empty pages.",
-            "schema": {"type": "boolean", "default": false}
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           },
           {
             "name": "pageSize",
             "in": "query",
             "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
-            "schema": {"type": "integer", "minimum": 0, "default": 50}
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
           },
           {
             "name": "pageToken",
             "in": "query",
             "description": "Opaque token from the previous page. Page size may change.",
-            "schema": {"type": "string", "minLength": 1}
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "A page ordered by target ID. Only an available module has a value.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListAuditTargetsResponse"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListAuditTargetsResponse"
+                }
+              }
+            }
           },
-          "default": {"$ref": "#/components/responses/Error"}
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "CreateAuditTarget",
+        "description": "Create and enable a named target. A duplicate returns 409 TARGET_ALREADY_EXISTS. Requires admin:SetBucketTarget globally and on the canonical plugin instance. Only single-node deployments with namespace locks and an enabled module can change server-managed instances. A post-commit 503 does not undo a persisted change. Reuse the same requestId for an identical retry.",
+        "parameters": [
+          {
+            "name": "targetId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Canonical <kind>:<instance> such as webhook:primary. The kind must equal the body field. Existing instances cannot be overwritten."
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTargetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current redacted target and persisted revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditTarget"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -1545,6 +1616,228 @@
         }
       }
     },
+    "/auditTargets/{target}": {
+      "patch": {
+        "operationId": "UpdateAuditTarget",
+        "description": "Apply only the named changes. Changing a destination or trust settings requires explicit credentials. Disabling alone does not contact the endpoint. Requires admin:SetBucketTarget globally and on the canonical plugin instance. Only single-node deployments with namespace locks and an enabled module can change server-managed instances. A post-commit 503 does not undo a persisted change. Reuse the same requestId for an identical retry. Use the current etag from ListAuditTargets. A stale generation returns 409 ETAG_MISMATCH.",
+        "parameters": [
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "The exact <kind>:<instance> member from the full directory, encoded once as one UTF-8 segment."
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Exactly the supplied fields, comma separated and unique: settings, credentials, enabled."
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTargetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current redacted target and persisted revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditTarget"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "DeleteAuditTarget",
+        "description": "Delete the saved target without a connectivity probe. A notification target still referenced by bucket rules cannot be deleted. Requires admin:SetBucketTarget globally and on the canonical plugin instance. Only single-node deployments with namespace locks and an enabled module can change server-managed instances. A post-commit 503 does not undo a persisted change. Reuse the same requestId for an identical retry. Use the current etag from ListAuditTargets. A stale generation returns 409 ETAG_MISMATCH.",
+        "parameters": [
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "The exact <kind>:<instance> member from the full directory, encoded once as one UTF-8 segment."
+          },
+          {
+            "name": "etag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/notificationTargets/{target}": {
+      "patch": {
+        "operationId": "UpdateNotificationTarget",
+        "description": "Apply only the named changes. Changing a destination or trust settings requires explicit credentials. Disabling alone does not contact the endpoint. Requires admin:SetBucketTarget globally and on the canonical plugin instance. Only single-node deployments with namespace locks and an enabled module can change server-managed instances. A post-commit 503 does not undo a persisted change. Reuse the same requestId for an identical retry. Use the current etag from ListNotificationTargets. A stale generation returns 409 ETAG_MISMATCH.",
+        "parameters": [
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "The exact <kind>:<instance> member from the full directory, encoded once as one UTF-8 segment."
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Exactly the supplied fields, comma separated and unique: settings, credentials, enabled."
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTargetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current redacted target and persisted revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationTarget"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "DeleteNotificationTarget",
+        "description": "Delete the saved target without a connectivity probe. A notification target still referenced by bucket rules cannot be deleted. Requires admin:SetBucketTarget globally and on the canonical plugin instance. Only single-node deployments with namespace locks and an enabled module can change server-managed instances. A post-commit 503 does not undo a persisted change. Reuse the same requestId for an identical retry. Use the current etag from ListNotificationTargets. A stale generation returns 409 ETAG_MISMATCH.",
+        "parameters": [
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "The exact <kind>:<instance> member from the full directory, encoded once as one UTF-8 segment."
+          },
+          {
+            "name": "etag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/notificationTargets/{target}/subscriptions": {
       "get": {
         "operationId": "ListTargetSubscriptions",
@@ -1609,45 +1902,123 @@
     "/notificationTargets": {
       "get": {
         "operationId": "ListNotificationTargets",
-        "description": "Read configured targets with admin:GetBucketTarget. Configuration values, credentials and runtime-only instances are omitted. UNKNOWN does not indicate connectivity. The response cannot authorize changes.",
+        "description": "Read configured targets with admin:GetBucketTarget. Configuration values, credentials and runtime-only instances are omitted. UNKNOWN does not indicate connectivity. The response cannot authorize changes. Explicit denies on each canonical plugin instance also filter this list. Only full entries include the revision for a conditional change.",
         "parameters": [
           {
             "name": "filter",
             "in": "query",
             "description": "Use name = \"notificationTargets/webhook:primary\" for an exact resource or name : \"primary\" for an ASCII case-insensitive substring of the target ID.",
-            "schema": {"type": "string"}
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "view",
             "in": "query",
             "description": "ARN lists enabled configured targets registered on this instance. Registration does not indicate connectivity. If the runtime is unavailable, configured targets cannot be used as evidence. No request probes a target.",
-            "schema": {"type": "string", "enum": ["FULL", "ARN"], "default": "FULL"}
+            "schema": {
+              "type": "string",
+              "enum": [
+                "FULL",
+                "ARN"
+              ],
+              "default": "FULL"
+            }
           },
           {
             "name": "includeModuleState",
             "in": "query",
             "description": "Request the module state separately authorized by admin:ServerInfo, including on empty pages.",
-            "schema": {"type": "boolean", "default": false}
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           },
           {
             "name": "pageSize",
             "in": "query",
             "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
-            "schema": {"type": "integer", "minimum": 0, "default": 50}
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
           },
           {
             "name": "pageToken",
             "in": "query",
             "description": "Opaque token from the previous page. Page size may change.",
-            "schema": {"type": "string", "minLength": 1}
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "A page ordered by target ID. Only an available module has a value.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListNotificationTargetsResponse"}}}
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListNotificationTargetsResponse"
+                }
+              }
+            }
           },
-          "default": {"$ref": "#/components/responses/Error"}
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "CreateNotificationTarget",
+        "description": "Create and enable a named target. A duplicate returns 409 TARGET_ALREADY_EXISTS. Requires admin:SetBucketTarget globally and on the canonical plugin instance. Only single-node deployments with namespace locks and an enabled module can change server-managed instances. A post-commit 503 does not undo a persisted change. Reuse the same requestId for an identical retry.",
+        "parameters": [
+          {
+            "name": "targetId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Canonical <kind>:<instance> such as webhook:primary. The kind must equal the body field. Existing instances cannot be overwritten."
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTargetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current redacted target and persisted revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationTarget"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -9872,17 +10243,125 @@
           }
         }
       },
+      "CreateTargetRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "settings"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "settings": {
+            "type": "object",
+            "description": "Provider configuration keys with string values. Use the manifest names; enable and secret keys are not settings. Only supplied keys are applied.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "credentials": {
+            "type": "array",
+            "writeOnly": true,
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            },
+            "description": "Only provider-declared secret keys. Omitted values are preserved. A saved ***redacted*** placeholder can be echoed to retain an existing secret on update."
+          }
+        }
+      },
+      "UpdateTargetRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "settings": {
+            "type": "object",
+            "description": "Provider configuration keys with string values. Use the manifest names; enable and secret keys are not settings. Only supplied keys are applied.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "minProperties": 1
+          },
+          "credentials": {
+            "type": "array",
+            "writeOnly": true,
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            },
+            "description": "Only provider-declared secret keys. Omitted values are preserved. A saved ***redacted*** placeholder can be echoed to retain an existing secret on update."
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
       "AuditTarget": {
         "type": "object",
-        "required": ["name", "kind", "state", "enabled", "source", "settings"],
+        "required": [
+          "name",
+          "kind",
+          "state",
+          "enabled",
+          "source",
+          "settings",
+          "etag"
+        ],
         "properties": {
-          "name": {"type": "string", "description": "auditTargets/<kind>:<instance>"},
-          "kind": {"type": "string"},
-          "state": {"type": "string", "enum": ["DISABLED", "UNKNOWN", "ERROR"]},
-          "enabled": {"type": "boolean"},
-          "settings": {"type": "object", "additionalProperties": false, "description": "Redacted. No connection details or provider settings are exposed."},
-          "source": {"type": "string", "enum": ["CONFIG", "ENV", "MIXED"]},
-          "lastError": {"$ref": "#/components/schemas/Finding"}
+          "name": {
+            "type": "string",
+            "description": "auditTargets/<kind>:<instance>"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "DISABLED",
+              "UNKNOWN",
+              "ERROR"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "settings": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Redacted. No connection details or provider settings are exposed."
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "CONFIG",
+              "ENV",
+              "MIXED"
+            ]
+          },
+          "lastError": {
+            "$ref": "#/components/schemas/Finding"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$",
+            "description": "Opaque revision for conditional changes. Only full directory responses include it."
+          }
         }
       },
       "ListAuditTargetsResponse": {
@@ -9897,16 +10376,53 @@
       },
       "NotificationTarget": {
         "type": "object",
-        "required": ["name", "arn"],
+        "required": [
+          "name",
+          "arn"
+        ],
         "properties": {
-          "name": {"type": "string", "description": "notificationTargets/<kind>:<instance>"},
-          "arn": {"type": "string"},
-          "kind": {"type": "string"},
-          "state": {"type": "string", "enum": ["DISABLED", "UNKNOWN", "ERROR"]},
-          "enabled": {"type": "boolean"},
-          "settings": {"type": "object", "additionalProperties": false, "description": "Redacted. No connection details or provider settings are exposed."},
-          "source": {"type": "string", "enum": ["CONFIG", "ENV", "MIXED"]},
-          "lastError": {"$ref": "#/components/schemas/Finding"}
+          "name": {
+            "type": "string",
+            "description": "notificationTargets/<kind>:<instance>"
+          },
+          "arn": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "DISABLED",
+              "UNKNOWN",
+              "ERROR"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "settings": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Redacted. No connection details or provider settings are exposed."
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "CONFIG",
+              "ENV",
+              "MIXED"
+            ]
+          },
+          "lastError": {
+            "$ref": "#/components/schemas/Finding"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$",
+            "description": "Opaque revision for conditional changes. Only full directory responses include it."
+          }
         }
       },
       "Subscription": {

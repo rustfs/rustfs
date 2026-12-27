@@ -18,8 +18,10 @@ use rustfs_targets::arn::{ARN, TargetID};
 use rustfs_targets::catalog::builtin::{builtin_audit_target_admin_descriptors, builtin_notify_target_admin_descriptors};
 use rustfs_targets::config::{TargetPluginInstanceCompatDescriptor, normalize_target_plugin_instances_from_env};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
+use uuid::Uuid;
 
 #[derive(Serialize)]
 pub(super) struct Target {
@@ -27,6 +29,8 @@ pub(super) struct Target {
     #[serde(skip_serializing_if = "Option::is_none")]
     arn: Option<String>,
     pub(super) kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
     settings: Settings,
     state: &'static str,
     enabled: bool,
@@ -35,6 +39,42 @@ pub(super) struct Target {
     registered: bool,
     #[serde(rename = "lastError", skip_serializing_if = "Option::is_none")]
     last_error: Option<Finding>,
+}
+
+// Server-config generations change even on secret-only edits. Never hash
+// connection details or credentials into a public target revision.
+pub(super) fn revision(name: &str, generation: Option<Uuid>, source: &str, enabled: bool) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"rustfs.admin.v5.target.v1\0");
+    hash.update(generation.unwrap_or_default().as_bytes());
+    hash.update([u8::from(enabled)]);
+    hash.update(source);
+    hash.update([0]);
+    hash.update(name);
+    format!("\"{}\"", faster_hex::hex_string(&hash.finalize()))
+}
+
+impl Target {
+    fn set_revision(&mut self, generation: Option<Uuid>) {
+        self.etag = Some(revision(&self.name, generation, self.source, self.enabled));
+    }
+
+    pub(super) fn persisted(name: String, kind: &'static str, arn: Option<String>, enabled: bool, generation: Uuid) -> Self {
+        let mut row = Self {
+            name,
+            arn,
+            kind,
+            etag: None,
+            settings: Settings {},
+            enabled,
+            state: if enabled { "UNKNOWN" } else { "DISABLED" },
+            source: "CONFIG",
+            registered: false,
+            last_error: None,
+        };
+        row.set_revision(Some(generation));
+        row
+    }
 }
 
 #[derive(Serialize)]
@@ -80,8 +120,12 @@ enum View {
 }
 
 pub(super) async fn audit_targets(req: &AdminRequest, app: &AppContext) -> S3Result<BTreeMap<String, Target>> {
-    let (config, _) = read_config(req, app).await?;
-    project(View::Audit, config, std::env::vars_os())
+    let (config, generation) = read_config(req, app).await?;
+    let mut rows = project(View::Audit, config, std::env::vars_os())?;
+    for target in rows.values_mut() {
+        target.set_revision(generation);
+    }
+    Ok(rows)
 }
 
 pub(super) async fn notification_targets(
@@ -89,9 +133,13 @@ pub(super) async fn notification_targets(
     app: &AppContext,
     arn_only: bool,
 ) -> S3Result<BTreeMap<String, Target>> {
-    let (mut rows, _) = notification_directory(req, app).await?;
+    let (mut rows, generation) = notification_directory(req, app).await?;
     if arn_only {
         retain_registered(&mut rows, app.notify().registered_targets().await)?;
+    } else {
+        for target in rows.values_mut() {
+            target.set_revision(generation);
+        }
     }
     Ok(rows)
 }
@@ -117,6 +165,9 @@ pub(super) async fn subscription_target(
     }
     let (mut directory, generation) = notification_directory(req, app).await?;
     let target = directory.remove(key).ok_or_else(|| s3_error!(NoSuchKey))?;
+    let manifest = rustfs_targets::builtin_target_marketplace_manifest(target.kind);
+    let instance = super::target_descriptor::canonical_target_instance_id(manifest.plugin_id, TargetDomain::Notify, id);
+    super::plugins_instances::reads_v5::require_target(req, &instance).await?;
     let arn = target.arn.ok_or_else(|| s3_error!(ServiceUnavailable))?;
     Ok((arn, generation))
 }
@@ -191,7 +242,7 @@ fn directory_env(route: &str, env: impl IntoIterator<Item = (OsString, OsString)
         .collect()
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && !matches!(id, "." | "..") && !id.contains([':', '/', '\\']) && !id.chars().any(char::is_control)
 }
 
@@ -274,6 +325,7 @@ fn project(
                 name: format!("{collection}/{key}"),
                 arn,
                 kind,
+                etag: None,
                 settings: Settings {},
                 state,
                 enabled: instance.enabled,
@@ -300,6 +352,7 @@ pub(super) fn synthetic_online_directory(count: usize) -> BTreeMap<String, Targe
                 name: format!("notificationTargets/{key}"),
                 arn: Some(TargetID::new(id, "webhook".to_owned()).to_arn("eu-west-2").to_string()),
                 kind: "webhook",
+                etag: None,
                 settings: Settings {},
                 state: "ONLINE",
                 enabled: true,

@@ -1236,6 +1236,12 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "UpdateModuleSwitches",
             "CreatePluginInstance",
             "UpdatePluginInstance",
+            "CreateAuditTarget",
+            "UpdateAuditTarget",
+            "DeleteAuditTarget",
+            "CreateNotificationTarget",
+            "UpdateNotificationTarget",
+            "DeleteNotificationTarget",
             "DeletePluginInstance",
         ];
         let policy_methods = [

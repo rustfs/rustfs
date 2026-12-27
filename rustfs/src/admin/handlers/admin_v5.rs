@@ -91,6 +91,10 @@ use super::{
         GetPluginInstanceV5Handler, ListExtensionInstancesV5Handler, ListExtensionsV5Handler, ListPluginInstancesV5Handler,
         ListPluginsV5Handler,
     },
+    plugins_instances::writes_v5::targets::{
+        CreateAuditTargetV5Handler, CreateNotificationTargetV5Handler, DeleteAuditTargetV5Handler,
+        DeleteNotificationTargetV5Handler, UpdateAuditTargetV5Handler, UpdateNotificationTargetV5Handler,
+    },
     plugins_instances::writes_v5::{CreatePluginInstanceV5Handler, DeletePluginInstanceV5Handler, UpdatePluginInstanceV5Handler},
     policies::bindings_v5::{
         SearchPolicyBindingsV5Handler,
@@ -729,6 +733,32 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/notificationTargets",
         AdminOperation(&ListNotificationTargetsV5Handler),
     )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/auditTargets", AdminOperation(&CreateAuditTargetV5Handler))?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/auditTargets/{target}",
+        AdminOperation(&UpdateAuditTargetV5Handler),
+    )?;
+    router.insert(
+        Method::DELETE,
+        "/rustfs/admin/v5/auditTargets/{target}",
+        AdminOperation(&DeleteAuditTargetV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/notificationTargets",
+        AdminOperation(&CreateNotificationTargetV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/notificationTargets/{target}",
+        AdminOperation(&UpdateNotificationTargetV5Handler),
+    )?;
+    router.insert(
+        Method::DELETE,
+        "/rustfs/admin/v5/notificationTargets/{target}",
+        AdminOperation(&DeleteNotificationTargetV5Handler),
+    )?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/notificationTargets/{target}/subscriptions",
@@ -1288,6 +1318,10 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "TargetAlreadyExists" {
+        let body = error_details(status, "ALREADY_EXISTS", "TARGET_ALREADY_EXISTS", "The target already exists.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "PluginInstanceAlreadyExists" {
         let body = error_details(
             status,
@@ -1544,6 +1578,12 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "DeletePluginInstance",
         "ListAuditTargets",
         "ListNotificationTargets",
+        "CreateAuditTarget",
+        "UpdateAuditTarget",
+        "DeleteAuditTarget",
+        "CreateNotificationTarget",
+        "UpdateNotificationTarget",
+        "DeleteNotificationTarget",
         "ListTargetSubscriptions",
         "GetKvOverview",
         "VerifyKvEntryRead",
@@ -1824,6 +1864,14 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
             !matches!(*name, "UpdatePluginInstance" | "DeletePluginInstance")
                 || !disabled.iter().any(|method| method == "GetPluginInstance")
         })
+        .filter(|name| {
+            !matches!(*name, "UpdateAuditTarget" | "DeleteAuditTarget")
+                || !disabled.iter().any(|method| method == "ListAuditTargets")
+        })
+        .filter(|name| {
+            !matches!(*name, "UpdateNotificationTarget" | "DeleteNotificationTarget")
+                || !disabled.iter().any(|method| method == "ListNotificationTargets")
+        })
         .filter(|name| *name != "UpdateStorageUnits" || !disabled.iter().any(|method| method == "GetStorageUnits"))
         .filter(|name| *name != "UpdateModuleSwitches" || !disabled.iter().any(|method| method == "GetModuleSwitches"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
@@ -1976,6 +2024,12 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "UpdateModuleSwitches"
                         | "CreatePluginInstance"
                         | "UpdatePluginInstance"
+                        | "CreateAuditTarget"
+                        | "UpdateAuditTarget"
+                        | "DeleteAuditTarget"
+                        | "CreateNotificationTarget"
+                        | "UpdateNotificationTarget"
+                        | "DeleteNotificationTarget"
                         | "DeletePluginInstance"
                 ) && !is_policy_write(method)
             });
@@ -2421,6 +2475,35 @@ mod tests {
         assert!(!local_methods(&["GetModuleSwitches".to_owned()]).contains(&"UpdateModuleSwitches"));
         assert!(local_methods(&["UpdateModuleSwitches".to_owned()]).contains(&"GetModuleSwitches"));
         assert!(!cluster_methods(&[]).contains(&"UpdateModuleSwitches"));
+    }
+
+    #[test]
+    fn target_write_capabilities_require_their_own_revision_source() {
+        for (list, create, update, delete, other) in [
+            (
+                "ListAuditTargets",
+                "CreateAuditTarget",
+                "UpdateAuditTarget",
+                "DeleteAuditTarget",
+                "UpdateNotificationTarget",
+            ),
+            (
+                "ListNotificationTargets",
+                "CreateNotificationTarget",
+                "UpdateNotificationTarget",
+                "DeleteNotificationTarget",
+                "UpdateAuditTarget",
+            ),
+        ] {
+            let methods = local_methods(&[list.to_owned()]);
+            assert!(methods.contains(&create) && methods.contains(&other));
+            assert!(!methods.contains(&update) && !methods.contains(&delete));
+            for method in [create, update, delete] {
+                assert!(local_methods(&[]).contains(&method));
+                assert!(!cluster_methods(&[]).contains(&method));
+                assert!(local_methods(&[method.to_owned()]).contains(&list));
+            }
+        }
     }
 
     #[test]

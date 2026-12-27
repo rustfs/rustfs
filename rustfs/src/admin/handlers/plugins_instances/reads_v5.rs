@@ -220,11 +220,11 @@ impl Operation for ListPluginsV5Handler {
 
 // Preserve the v4 directory gate. Resource and NotResource additionally apply
 // to the same canonical instance ID for extension and plugin projections.
-pub(super) async fn require_target(req: &AdminRequest, id: &str) -> S3Result<()> {
+pub(in crate::admin::handlers) async fn require_target(req: &AdminRequest, id: &str) -> S3Result<()> {
     require_action(req, id, AdminAction::GetBucketTargetAction).await
 }
 
-pub(super) async fn require_action(req: &AdminRequest, id: &str, action: AdminAction) -> S3Result<()> {
+pub(in crate::admin::handlers) async fn require_action(req: &AdminRequest, id: &str, action: AdminAction) -> S3Result<()> {
     let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
     let caller = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
     authorize_authenticated_admin_envelope_with_context_and_scope(

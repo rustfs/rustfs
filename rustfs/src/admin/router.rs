@@ -1041,6 +1041,14 @@ impl<T> S3Router<T> {
     /// cached an older capability response. Only called during stack assembly.
     pub(crate) fn disable_v5_methods(&mut self, methods: &[String]) -> std::io::Result<()> {
         let mut disabled = methods.to_vec();
+        if methods.iter().any(|method| method == "ListAuditTargets") {
+            disabled.push("UpdateAuditTarget".into());
+            disabled.push("DeleteAuditTarget".into());
+        }
+        if methods.iter().any(|method| method == "ListNotificationTargets") {
+            disabled.push("UpdateNotificationTarget".into());
+            disabled.push("DeleteNotificationTarget".into());
+        }
         if methods.iter().any(|method| method == "GetPluginInstance") {
             disabled.push("UpdatePluginInstance".into());
             disabled.push("DeletePluginInstance".into());

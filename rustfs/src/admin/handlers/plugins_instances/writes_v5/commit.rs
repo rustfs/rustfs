@@ -35,13 +35,18 @@ pub(super) struct Prepared {
     notifier: Option<Arc<NotificationSystem>>,
 }
 
-fn exists() -> S3Error {
-    let mut error = S3Error::new(S3ErrorCode::Custom("PluginInstanceAlreadyExists".into()));
-    error.set_status_code(http::StatusCode::CONFLICT);
-    error
-}
-
 impl Target {
+    fn exists(&self) -> S3Error {
+        let code = if self.resource.is_some() {
+            "TargetAlreadyExists"
+        } else {
+            "PluginInstanceAlreadyExists"
+        };
+        let mut error = S3Error::new(S3ErrorCode::Custom(code.into()));
+        error.set_status_code(http::StatusCode::CONFLICT);
+        error
+    }
+
     pub(super) fn enabled(&self) -> S3Result<()> {
         if module_disabled_block_reason(self.resolved.context.domain, "managing plugin instances").is_some() {
             return Err(blocked());
@@ -90,14 +95,18 @@ impl Target {
         key: &[u8],
     ) -> S3Result<()> {
         match edit {
-            Edit::Create(_) if current.is_some() => Err(exists()),
+            Edit::Create(_) if current.is_some() => Err(self.exists()),
             Edit::Create(_) => Ok(()),
             Edit::Update(expected, _) | Edit::Delete(expected) => {
                 let row = current.ok_or_else(|| s3_error!(NoSuchResource))?;
                 if generation.is_none() {
                     return Err(blocked());
                 }
-                if PluginInstance::project(row.clone(), generation, key)?.etag != *expected {
+                let observed = match &self.resource {
+                    Some(resource) => resource.revision(row, generation)?,
+                    None => PluginInstance::project(row.clone(), generation, key)?.etag,
+                };
+                if observed != *expected {
                     return Err(etag_mismatch());
                 }
                 Ok(())
@@ -140,6 +149,17 @@ impl Target {
             }
             Edit::Update(_, fields) => fields,
         };
+        // Only the typed target update can add an enable flag. Disabling a
+        // broken endpoint does not require a successful connectivity probe.
+        let switch = requested
+            .iter()
+            .position(|field| field.key == rustfs_config::ENABLE_KEY)
+            .map(|index| requested.remove(index));
+        if requested.is_empty() && switch.as_ref().is_some_and(|flag| flag.value == "off") {
+            let mut result = stored.ok_or_else(blocked)?.clone();
+            result.insert(rustfs_config::ENABLE_KEY.to_owned(), "off".to_owned());
+            return Ok(Some(result));
+        }
         let effective = current.as_ref().map(|instance| &instance.config);
         // A field-only edit retains unsupplied credentials. The v4 validator
         // checks their destination and TLS binding before any network probe.
@@ -151,6 +171,9 @@ impl Target {
         for field in requested {
             let value = validated.lookup(&field.key).ok_or_else(invalid)?;
             result.insert(field.key, value);
+        }
+        if let Some(flag) = switch {
+            result.insert(flag.key, flag.value);
         }
         Ok(Some(result))
     }
@@ -168,6 +191,11 @@ pub(super) async fn prepare(app: &AppContext, target: &Target, edit: Edit) -> S3
     let subsystem = resolved.target_spec.subsystem;
     let domain = resolved.context.domain;
     let notifier = match domain {
+        // A disconnected target may itself prevent runtime convergence.
+        // Use the installed rule authority without redialling it for removal.
+        PluginContractDomain::Notify if matches!(edit, Edit::Delete(_)) || edit.disables_only() => {
+            Some(rustfs_notify::notification_system().ok_or_else(unavailable)?)
+        }
         PluginContractDomain::Notify => Some(get_notification_system().await.map_err(|_| unavailable())?),
         PluginContractDomain::Audit => None,
     };
@@ -177,7 +205,7 @@ pub(super) async fn prepare(app: &AppContext, target: &Target, edit: Edit) -> S3
                 runtime.name == resolved.target_spec.service && runtime.id.eq_ignore_ascii_case(&resolved.target_name)
             })
         {
-            return Err(exists());
+            return Err(target.exists());
         }
     } else if target.stored_name(&config)?.is_none() {
         return Err(blocked());
@@ -229,9 +257,18 @@ async fn save(
     let allowed = may_read(req, &target.id).await?;
     let key = revision_key(app)?;
     if deleting && let Some(system) = &prepared.notifier {
-        let id = runtime_target_id_for_subsystem(target.resolved.target_spec.subsystem, &target.resolved.target_name);
+        let mut id = runtime_target_id_for_subsystem(target.resolved.target_spec.subsystem, &target.resolved.target_name);
+        // Older files can preserve mixed-case target names. The configured
+        // ARN and the runtime's normalized ID must both be free.
         if system.is_target_bound(&id).await {
             return Err(blocked());
+        }
+        let actual = target.stored_name(&snapshot.config)?.ok_or_else(blocked)?;
+        if actual != id.id {
+            id.id = actual;
+            if system.is_target_bound(&id).await {
+                return Err(blocked());
+            }
         }
     }
     snapshot.ensure_lock_held().map_err(|_| unavailable())?;
@@ -245,7 +282,10 @@ async fn save(
     let mut value = match projected {
         Some(row) => {
             let generation = written.generation().ok_or_else(unavailable)?;
-            serde_json::to_value(PluginInstance::project(row, Some(generation), &key)?).map_err(|_| unavailable())?
+            match &target.resource {
+                Some(resource) => resource.response(row.enabled, generation)?,
+                None => serde_json::to_value(PluginInstance::project(row, Some(generation), &key)?).map_err(|_| unavailable())?,
+            }
         }
         None => json!({}),
     };
@@ -354,6 +394,21 @@ mod tests {
             .insert("PRIMARY".to_owned(), settings());
         assert!(target.replace(&mut config, None).is_err());
         assert_eq!(config.0[NOTIFY_WEBHOOK_SUB_SYS].len(), 2);
+    }
+
+    #[tokio::test]
+    async fn target_writes_v5_disabling_preserves_unreachable_settings_and_unrecognized_keys() {
+        let target = Target::resolve("builtin:webhook:notify:primary".to_owned()).unwrap();
+        let mut config = Config::default();
+        let mut original = settings();
+        original.insert(WEBHOOK_ENDPOINT.to_owned(), "not-a-valid-destination".to_owned());
+        original.insert("compatibility".to_owned(), "preserve".to_owned());
+        target.replace(&mut config, Some(original.clone())).unwrap();
+        let current = target.instance(&config).unwrap().unwrap();
+        let change = Edit::Update(String::new(), vec![field(ENABLE_KEY, "off")]);
+        let mut expected = original;
+        expected.insert(ENABLE_KEY.to_owned(), "off".to_owned());
+        assert_eq!(target.validate(change, &config, Some(current)).await.unwrap(), Some(expected));
     }
 
     #[tokio::test]

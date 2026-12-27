@@ -5,21 +5,21 @@
 
 pub(super) mod subscriptions;
 
+use super::bucket_settings_v5::authenticate_settings_request;
 use super::pagination_v5::{DirectoryPage, parse_query};
+use super::plugins_instances::reads_v5::{require_action, require_target};
+use super::target_descriptor::canonical_target_instance_id;
 pub(super) use super::target_directory_v5::TargetChoice;
 use super::target_directory_v5::{Target, audit_targets, notification_targets};
-use crate::admin::auth::{
-    AdminResourceScope, authenticate_envelope_credentials_with_context,
-    authorize_authenticated_admin_envelope_with_context_and_scope,
-};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
 use crate::admin::utils::owned_json_response;
 use crate::server::PersistedModuleSwitches;
 use http::StatusCode;
 use matchit::Params;
-use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_policy::policy::action::AdminAction;
 use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
+use rustfs_targets::{TargetDomain, builtin_target_marketplace_manifest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -109,11 +109,34 @@ struct Response {
     module_enabled: Option<bool>,
 }
 
+// The plugin, target and ARN-picker views must authorize the same
+// configured instance. An explicit deny must survive a change of view.
+async fn visible_targets(
+    req: &AdminRequest,
+    domain: TargetDomain,
+    targets: BTreeMap<String, Target>,
+) -> S3Result<BTreeMap<String, Target>> {
+    let mut visible = BTreeMap::new();
+    for (key, row) in targets {
+        let (_, account) = key.split_once(':').ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let manifest = builtin_target_marketplace_manifest(row.kind);
+        let id = canonical_target_instance_id(manifest.plugin_id, domain, account);
+        match require_target(req, &id).await {
+            Ok(()) => {
+                visible.insert(key, row);
+            }
+            Err(err) if err.code() == &S3ErrorCode::AccessDenied => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(visible)
+}
+
 /// The caller has checked ListNotificationTargets availability and admin:GetBucketTarget.
 /// Never infer the independently authorized module switch from this directory.
 pub(super) async fn notification_choices(req: &AdminRequest, app: &AppContext) -> S3Result<(Vec<TargetChoice>, Option<String>)> {
     let targets = notification_targets(req, app, true).await?;
-    first_choice_page(req, targets)
+    first_choice_page(req, visible_targets(req, TargetDomain::Notify, targets).await?)
 }
 
 fn first_choice_page(req: &AdminRequest, targets: BTreeMap<String, Target>) -> S3Result<(Vec<TargetChoice>, Option<String>)> {
@@ -125,30 +148,21 @@ fn first_choice_page(req: &AdminRequest, targets: BTreeMap<String, Target>) -> S
     Ok((choices, next))
 }
 
-async fn list(req: AdminRequest, directory: Directory) -> S3Result<AdminResponse> {
+async fn list(mut req: AdminRequest, directory: Directory) -> S3Result<AdminResponse> {
+    authenticate_settings_request(&mut req).await?;
+    require_target(&req, "").await?;
     let envelope = req.envelope();
     let app = app_context_from_envelope(envelope).ok_or_else(|| s3_error!(ServiceUnavailable))?;
     let same_context = || app_context_from_envelope(envelope).is_some_and(|current| Arc::ptr_eq(&current, &app));
-    let input = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
-    let (caller, owner) = authenticate_envelope_credentials_with_context(input, envelope).await?;
-    let authorize = |action| {
-        authorize_authenticated_admin_envelope_with_context_and_scope(
-            envelope,
-            &caller,
-            owner && caller.session_token.is_empty() && !caller.is_service_account(),
-            vec![Action::AdminAction(action)],
-            AdminResourceScope::bucket_object("", ""),
-        )
-    };
-    authorize(AdminAction::GetBucketTargetAction).await?;
     let selection = directory.selection(req.uri().query())?;
     if !same_context() {
         return Err(s3_error!(ServiceUnavailable));
     }
-    let targets = match directory {
-        Directory::Audit => audit_targets(&req, &app).await?,
-        Directory::Notification => notification_targets(&req, &app, selection.arn_only).await?,
+    let (domain, targets) = match directory {
+        Directory::Audit => (TargetDomain::Audit, audit_targets(&req, &app).await?),
+        Directory::Notification => (TargetDomain::Notify, notification_targets(&req, &app, selection.arn_only).await?),
     };
+    let targets = visible_targets(&req, domain, targets).await?;
     let (rows, next_page_token) = selection.select(&req, targets)?;
     let mut response = Response {
         rows: match directory {
@@ -164,7 +178,7 @@ async fn list(req: AdminRequest, directory: Directory) -> S3Result<AdminResponse
         let state = if disabled.iter().any(|method| method == "GetModuleSwitches") {
             "UNSUPPORTED"
         } else {
-            match authorize(AdminAction::ServerInfoAdminAction).await {
+            match require_action(&req, "", AdminAction::ServerInfoAdminAction).await {
                 Err(err) if err.code() == &S3ErrorCode::AccessDenied => "PERMISSION_DENIED",
                 Err(_) => "UNAVAILABLE",
                 Ok(()) => match PersistedModuleSwitches::observe_from(app.object_store()).await {
