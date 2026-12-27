@@ -56,7 +56,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::fs;
-use tokio::sync::{Mutex as TokioMutex, RwLock};
+use tokio::sync::{Mutex as TokioMutex, RwLock, watch};
 use tracing::Instrument as _;
 use tracing::{debug, error, info};
 
@@ -216,11 +216,11 @@ pub(crate) fn begin_expiry_usage_accounting(bucket: &str) -> BoxFuture<'_, Expir
 }
 
 type UsageMemoryCache = Arc<RwLock<HashMap<String, CachedBucketUsage>>>;
-type CacheUpdating = Arc<RwLock<bool>>;
+type CacheUpdating = TokioMutex<Option<(u64, watch::Receiver<()>)>>;
 type LiveBucketUsageCache = moka::future::Cache<String, BucketUsageInfo>;
 
 static USAGE_MEMORY_CACHE: OnceLock<UsageMemoryCache> = OnceLock::new();
-static USAGE_CACHE_UPDATING: OnceLock<CacheUpdating> = OnceLock::new();
+static USAGE_CACHE_UPDATING: CacheUpdating = TokioMutex::const_new(None);
 static LIVE_BUCKET_USAGE_CACHE: OnceLock<LiveBucketUsageCache> = OnceLock::new();
 static USAGE_MEMORY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -613,10 +613,6 @@ static COMPRESSION_TOTAL_MEMORY_CACHE: LazyLock<Arc<RwLock<Option<CompressionTot
 
 fn memory_cache() -> &'static UsageMemoryCache {
     USAGE_MEMORY_CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new())))
-}
-
-fn cache_updating() -> &'static CacheUpdating {
-    USAGE_CACHE_UPDATING.get_or_init(|| Arc::new(RwLock::new(false)))
 }
 
 fn data_usage_snapshot_cache() -> &'static DataUsageSnapshotCache {
@@ -3434,6 +3430,38 @@ fn cached_bucket_usage_size<'a>(
     })
 }
 
+// The previous ten exponential waits (1 through 512 ms) bounded how
+// long a caller would defer its own load behind a stalled refresh.
+const USAGE_REFRESH_JOIN_LIMIT: Duration = Duration::from_millis(1023);
+
+async fn begin_usage_refresh(wait: bool) -> Option<(u64, watch::Sender<()>)> {
+    let deadline = tokio::time::Instant::now() + USAGE_REFRESH_JOIN_LIMIT;
+    loop {
+        let mut active = USAGE_CACHE_UPDATING.lock().await;
+        let generation = usage_memory_generation();
+        let Some((_, receiver)) = active.as_ref().filter(|(current, receiver)| {
+            *current == generation && receiver.has_changed().is_ok() && tokio::time::Instant::now() < deadline
+        }) else {
+            let (sender, receiver) = watch::channel(());
+            *active = Some((generation, receiver));
+            return Some((generation, sender));
+        };
+        if !wait {
+            return None;
+        }
+        let mut completion = receiver.clone();
+        drop(active);
+
+        // Each loader owns its sender. Cancellation, failed loads and stale
+        // generations allow a waiter to take over, never to clear a newer flight.
+        if let Ok(Ok(())) = tokio::time::timeout_at(deadline, completion.changed()).await
+            && usage_memory_generation() == generation
+        {
+            return None;
+        }
+    }
+}
+
 fn update_usage_cache_if_needed() -> BoxFuture<'static, ()> {
     Box::pin(async move {
         let ttl = Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS);
@@ -3453,50 +3481,26 @@ fn update_usage_cache_if_needed() -> BoxFuture<'static, ()> {
             return;
         }
 
-        let mut updating = cache_updating().write().await;
-        if age < double_ttl {
-            if *updating {
-                return;
-            }
-            *updating = true;
-            drop(updating);
-
-            let updating_clone = (*cache_updating()).clone();
-            let refresh_generation = usage_memory_generation();
-            tokio::spawn(async move {
-                if let Some(store) = runtime_sources::object_store_handle()
-                    && let Ok(data_usage_info) = load_data_usage_from_backend(store).await
-                {
-                    replace_bucket_usage_memory_from_info_if_generation(&data_usage_info, Some(refresh_generation)).await;
-                }
-                let mut updating = updating_clone.write().await;
-                *updating = false;
-            });
+        let wait = age >= double_ttl;
+        let Some((generation, completion)) = begin_usage_refresh(wait).await else {
             return;
-        }
-
-        for retry in 0..10 {
-            if !*updating {
-                break;
+        };
+        let refresh = async move {
+            if let Some(store) = runtime_sources::object_store_handle()
+                && let Ok(info) = load_data_usage_from_backend(store).await
+                && info.is_complete_bucket_usage_snapshot()
+            {
+                replace_bucket_usage_memory_from_info_if_generation(&info, Some(generation)).await;
+                if usage_memory_generation() == generation {
+                    let _ = completion.send(());
+                }
             }
-            drop(updating);
-            let delay = Duration::from_millis(1 << retry);
-            tokio::time::sleep(delay).await;
-            updating = cache_updating().write().await;
+        };
+        if wait {
+            refresh.await;
+        } else {
+            tokio::spawn(refresh);
         }
-
-        *updating = true;
-        drop(updating);
-
-        let refresh_generation = usage_memory_generation();
-        if let Some(store) = runtime_sources::object_store_handle()
-            && let Ok(data_usage_info) = load_data_usage_from_backend(store).await
-        {
-            replace_bucket_usage_memory_from_info_if_generation(&data_usage_info, Some(refresh_generation)).await;
-        }
-
-        let mut updating = cache_updating().write().await;
-        *updating = false;
     })
 }
 
@@ -4815,7 +4819,115 @@ mod tests {
 
     async fn clear_usage_memory_cache_for_test() {
         memory_cache().write().await.clear();
-        *cache_updating().write().await = false;
+        *USAGE_CACHE_UPDATING.lock().await = None;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn usage_refresh_joined_puts_apply_each_delta_once_after_publication() {
+        const BUCKET: &str = "joined-put-usage";
+        clear_usage_memory_cache_for_test().await;
+        let (_, leader) = begin_usage_refresh(true).await.expect("initial refresh");
+        let mut writes = tokio::task::JoinSet::new();
+        for _ in 0..64 {
+            writes.spawn(record_bucket_object_write_memory(BUCKET, None, 32768));
+        }
+        // Wait for every writer to join the same refresh, plus its registry receiver.
+        for _ in 0..512 {
+            if leader.receiver_count() == 65 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(leader.receiver_count(), 65);
+        tokio::time::advance(Duration::from_millis(5)).await;
+        replace_bucket_usage_memory_from_authoritative(
+            BUCKET,
+            BucketUsageInfo {
+                size: 1024,
+                objects_count: 1,
+                versions_count: 1,
+                ..Default::default()
+            },
+            SystemTime::now(),
+        )
+        .await;
+        let published = tokio::time::Instant::now();
+        leader.send(()).expect("publish new baseline");
+        drop(leader);
+        tokio::time::timeout(Duration::from_millis(50), async {
+            while let Some(result) = writes.join_next().await {
+                result.expect("usage writer");
+            }
+        })
+        .await
+        .expect("all updates should complete on notification");
+        assert_eq!(published.elapsed(), Duration::ZERO, "refresh does not add a polling delay");
+        let cache = memory_cache().read().await;
+        let entry = cache.get(BUCKET).expect("usage after writes");
+        assert_eq!(entry.usage.size, 1024 + 64 * 32768);
+        assert_eq!(entry.usage.objects_count, 65);
+        assert_eq!(entry.usage.versions_count, 65);
+        assert!(entry.dirty);
+        drop(cache);
+        clear_usage_memory_cache_for_test().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn usage_refresh_wakes_all_waiters_without_retrying_success() {
+        clear_usage_memory_cache_for_test().await;
+        let (_, leader) = begin_usage_refresh(true).await.expect("first loader");
+        assert!(begin_usage_refresh(false).await.is_none(), "soft expiry should not wait");
+        let mut waiters: Vec<_> = (0..64).map(|_| Box::pin(begin_usage_refresh(true))).collect();
+        for waiter in &mut waiters {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+        let started = tokio::time::Instant::now();
+        leader.send(()).expect("refresh published");
+        drop(leader);
+        for waiter in waiters {
+            assert!(waiter.await.is_none(), "a waiter must not reload a published snapshot");
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(begin_usage_refresh(true).await.is_some(), "a later refresh can run");
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn usage_refresh_cancelled_loader_and_generation_change_allow_takeover() {
+        clear_usage_memory_cache_for_test().await;
+        let (_, first) = begin_usage_refresh(false).await.expect("background loader");
+        let mut waiting = Box::pin(begin_usage_refresh(true));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(first);
+        let (old, abandoned) = waiting.await.expect("cancelled loader releases its waiters");
+        let mut another = Box::pin(begin_usage_refresh(true));
+        assert!(futures::poll!(&mut another).is_pending());
+        USAGE_MEMORY_GENERATION.fetch_add(1, Ordering::AcqRel);
+        let (new, current) = begin_usage_refresh(false).await.expect("fresh generation");
+        assert_ne!(old, new);
+        abandoned.send(()).expect("old generation still has a waiter");
+        assert!(
+            futures::poll!(&mut another).is_pending(),
+            "old completion cannot satisfy a new generation"
+        );
+        current.send(()).expect("new snapshot");
+        assert!(another.await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn usage_refresh_stalled_loader_has_bounded_wait_and_independent_completion() {
+        clear_usage_memory_cache_for_test().await;
+        let (_, late) = begin_usage_refresh(true).await.expect("stalled refresh");
+        let started = tokio::time::Instant::now();
+        let (_, replacement) = begin_usage_refresh(true).await.expect("wait budget elapsed");
+        assert_eq!(started.elapsed(), USAGE_REFRESH_JOIN_LIMIT);
+        drop(late);
+        assert!(begin_usage_refresh(false).await.is_none(), "late drop cannot clear the active refresh");
+        drop(replacement);
+        assert!(begin_usage_refresh(true).await.is_some());
     }
 
     async fn bind_admin_usage_test_identities(store: &Arc<ECStore>, snapshot: &mut DataUsageInfo) {
