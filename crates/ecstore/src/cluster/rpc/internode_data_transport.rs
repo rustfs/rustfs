@@ -887,31 +887,32 @@ impl<R> AuthenticatedChunkStreamReader<R> {
                 }
                 self.flush_coalesce_tail();
                 let seq = self.seq;
-                let template = match self.ensure_mac_template() {
-                    Ok(template) => template,
-                    Err(err) => return Err(self.record_failure(err)),
-                };
-                let (_, mut mac) = match template.start_data_frame_mac(seq, &header) {
-                    Ok(res) => res,
-                    Err(err) => return Err(self.record_failure(err)),
-                };
-                let mut skip = STREAM_RESPONSE_DATA_HEADER_LEN;
-                let mut remaining = declared_len;
-                for chunk in &self.rx_chunks {
-                    if remaining == 0 {
-                        break;
-                    }
-                    if skip >= chunk.len() {
-                        skip -= chunk.len();
-                        continue;
-                    }
-                    let slice = &chunk[skip..];
-                    skip = 0;
-                    let take = remaining.min(slice.len());
-                    rustfs_utils::Mac::update(&mut mac, &slice[..take]);
-                    remaining -= take;
+                if let Err(err) = self.ensure_mac_template() {
+                    return Err(self.record_failure(err));
                 }
-                if let Err(err) = StreamAuthMacTemplate::finish_verify_data_frame_mac(mac, &header) {
+                let verified = match &self.mac_template {
+                    // The queued payload is walked once for every secret the template tries.
+                    Some(template) => template.verify_data_frame_payload(seq, &header, declared_len, |mac| {
+                        let mut skip = STREAM_RESPONSE_DATA_HEADER_LEN;
+                        let mut remaining = declared_len;
+                        for chunk in &self.rx_chunks {
+                            if remaining == 0 {
+                                break;
+                            }
+                            if skip >= chunk.len() {
+                                skip -= chunk.len();
+                                continue;
+                            }
+                            let slice = &chunk[skip..];
+                            skip = 0;
+                            let take = remaining.min(slice.len());
+                            rustfs_utils::Mac::update(mac, &slice[..take]);
+                            remaining -= take;
+                        }
+                    }),
+                    None => Err(io::Error::other("stream auth MAC template unavailable")),
+                };
+                if let Err(err) = verified {
                     return Err(self.record_failure(err));
                 }
                 self.advance_rx(STREAM_RESPONSE_DATA_HEADER_LEN);
@@ -4954,6 +4955,96 @@ mod tests {
                 spec(),
             );
             assert!(trailing_later_reader.read_to_end(&mut Vec::new()).await.is_err());
+        }
+
+        STREAM_AUTH_PINNED_ENDPOINTS
+            .write()
+            .remove(&normalize_stream_auth_endpoint(&endpoint));
+    }
+
+    /// Read a framed stream to its end as a node whose RPC secrets are `secrets`.
+    fn read_framed_stream_as(secrets: &[&str], chunked: bool, wire: &[u8], spec: AuthenticatedStreamSpec) -> io::Result<Vec<u8>> {
+        crate::cluster::rpc::http_auth::with_test_rpc_secrets(secrets, || {
+            // The reader builds its MAC template on this thread when the first frame arrives.
+            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            runtime.block_on(async {
+                let mut out = Vec::new();
+                if chunked {
+                    let segments = wire.chunks(7).map(Bytes::copy_from_slice);
+                    let mut reader = AuthenticatedChunkStreamReader::new_with_spec(ScriptedChunkReader::new(segments), spec);
+                    while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut reader).poll_read_chunk(cx, 4096)).await? {
+                        out.extend_from_slice(&chunk);
+                    }
+                } else {
+                    let mut reader = AuthenticatedStreamReader::new_with_spec(std::io::Cursor::new(wire.to_vec()), spec);
+                    reader.read_to_end(&mut out).await?;
+                }
+                Ok(out)
+            })
+        })
+    }
+
+    #[test]
+    fn authenticated_stream_readers_accept_signing_and_accept_only_rpc_secrets() {
+        const SIGNING: &str = "rotation-signing-secret";
+        const ACCEPT_ONLY: &str = "rotation-accept-only-secret";
+        const UNRELATED: &str = "rotation-unrelated-secret";
+
+        let endpoint = format!("http://rotation-{}.invalid:9000", Uuid::new_v4());
+        let nonce = Uuid::new_v4();
+        let url = format!("{endpoint}{READ_FILE_STREAM_PATH}?disk=d1&volume=b&path=p&{STREAM_RESPONSE_AUTH_NONCE_QUERY}={nonce}");
+        let payloads: [&[u8]; 2] = [b"first-frame-payload", b"second-frame"];
+        let expected = payloads.concat();
+
+        for version in [StreamAuthVersion::V1, StreamAuthVersion::V2] {
+            let written_by = |secret: &str, frames: &[&[u8]]| {
+                crate::cluster::rpc::http_auth::with_test_rpc_secrets(&[secret], || {
+                    let template =
+                        StreamAuthMacTemplate::new(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce)
+                            .expect("template");
+                    encode_framed_stream(&template, version, frames)
+                })
+            };
+            for chunked in [false, true] {
+                let read = |secrets: &[&str], wire: &[u8]| {
+                    let spec = AuthenticatedStreamSpec {
+                        endpoint: endpoint.clone(),
+                        domain: StreamResponseAuthDomain::ReadFileStream,
+                        url: url.clone(),
+                        method: Method::GET,
+                        nonce,
+                        version,
+                        expected_len: expected.len(),
+                    };
+                    read_framed_stream_as(secrets, chunked, wire, spec)
+                };
+                let rotating = [SIGNING, ACCEPT_ONLY];
+
+                assert_eq!(read(&rotating, &written_by(SIGNING, &payloads)).expect("signing secret"), expected);
+                assert_eq!(
+                    read(&rotating, &written_by(ACCEPT_ONLY, &payloads)).expect("accept-only secret"),
+                    expected
+                );
+                // A stream without data is authenticated by its EOF frame alone.
+                assert!(
+                    read(&rotating, &written_by(ACCEPT_ONLY, &[]))
+                        .expect("accept-only secret on an empty stream")
+                        .is_empty()
+                );
+
+                let rejected = [
+                    (&rotating[..], UNRELATED, &payloads[..], "data"),
+                    (&[SIGNING][..], ACCEPT_ONLY, &payloads[..], "data"),
+                    (&rotating[..], UNRELATED, &[][..], "EOF"),
+                    (&[SIGNING][..], ACCEPT_ONLY, &[][..], "EOF"),
+                ];
+                for (secrets, writer, frames, frame_kind) in rejected {
+                    let err =
+                        read(secrets, &written_by(writer, frames)).expect_err("a secret that is not accepted must be rejected");
+                    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                    assert_eq!(err.to_string(), format!("invalid authenticated internode stream {frame_kind} frame MAC"));
+                }
+            }
         }
 
         STREAM_AUTH_PINNED_ENDPOINTS

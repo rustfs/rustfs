@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn opted_in_vector_worker_starts_with_system_identity_and_reports_clean_shutdown() {
+    fn default_vector_worker_starts_with_system_identity_and_honors_explicit_off() {
         use crate::table_catalog::{ENV_S3VECTORS_MAINTENANCE_ENABLE, ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT};
 
         temp_env::with_vars(
@@ -357,24 +357,24 @@ mod tests {
                 (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
             ],
             || {
-                crate::app::gating_test_env::run_large_stack_test("vector-worker-opt-in", || async {
+                crate::app::gating_test_env::run_large_stack_test("vector-worker-default-on", || async {
                     let fixture = crate::app::vector_usecase::tests::Fixture::new().await;
                     let app = fixture.app;
                     let server = fixture.service.server;
                     let shutdown = CancellationToken::new();
-                    let previous = Config::unmarshal(br#"{}"#).expect("load configuration without maintenance");
+                    let disabled = Config::unmarshal(br#"{"s3vectors_maintenance":{"_":[{"key":"enable","value":"off"}]}}"#)
+                        .expect("load explicit opt-out configuration");
                     assert!(
-                        admitted_runtime(app.clone(), server.clone(), previous, None, &shutdown)
+                        admitted_runtime(app.clone(), server.clone(), disabled, None, &shutdown)
                             .await
-                            .expect("read unconfigured maintenance")
+                            .expect("read explicitly disabled maintenance")
                             .is_none()
                     );
-                    let configured = Config::unmarshal(br#"{"s3vectors_maintenance":{"_":[{"key":"enable","value":"on"}]}}"#)
-                        .expect("load explicit opt-in with default execution account");
-                    let worker = admitted_runtime(app, server, configured, None, &shutdown)
+                    let unconfigured = Config::unmarshal(br#"{}"#).expect("load configuration without maintenance override");
+                    let worker = admitted_runtime(app, server, unconfigured, None, &shutdown)
                         .await
                         .expect("admit the system maintenance identity")
-                        .expect("explicit opt-in starts the worker");
+                        .expect("default configuration starts the worker");
                     crate::startup_shutdown::stop_catalog_background_task(Some(worker))
                         .await
                         .expect("receive a successful maintenance shutdown receipt");

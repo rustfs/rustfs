@@ -152,6 +152,9 @@ fn apply_hoisted_copy_headers(input: &mut CopyObjectWriteInput, headers: &Header
     if input.ssekms_key_id.is_none() {
         input.ssekms_key_id = super::shared::optional_header_string(headers, "x-amz-server-side-encryption-aws-kms-key-id")?;
     }
+    if input.bucket_key_enabled.is_none() {
+        input.bucket_key_enabled = super::shared::optional_header_bool(headers, rustfs_sse::BUCKET_KEY_HEADER)?;
+    }
     if input.metadata_directive.is_none() {
         input.metadata_directive = super::shared::optional_header_string(headers, "x-amz-metadata-directive")?;
     }
@@ -347,18 +350,59 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: CopyObjectWriteInput,
     ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
-        self.execute_copy_object_body(envelope, input)
+        self.execute_copy_object_body(envelope, input, None)
             .map(|result| result.map(|(output, _)| output))
             .boxed()
     }
 
-    /// The internal transfer caller also needs proof of the generation actually published.
-    #[inline(never)]
-    pub(crate) fn execute_copy_object_body(
+    /// The transfer receipt needs the generation actually published by the copy.
+    pub(crate) fn execute_transfer_copy(
         &self,
+        envelope: RequestEnvelope,
+        input: CopyObjectWriteInput,
+    ) -> futures::future::BoxFuture<'_, S3Result<(CopyObjectWriteOutput, Option<Uuid>)>> {
+        self.execute_copy_object_body(envelope, input, None)
+    }
+
+    #[cfg(feature = "ftps")]
+    pub(crate) async fn execute_rename_object(
+        &self,
+        copy: RequestEnvelope,
+        input: CopyObjectWriteInput,
+        delete: RequestEnvelope,
+    ) -> S3Result<()> {
+        let Some(CopySourceValue::Bucket {
+            bucket,
+            key,
+            version_id: None,
+        }) = &input.copy_source
+        else {
+            return Err(s3_error!(InvalidRequest, "Rename requires a current source object"));
+        };
+        let (bucket, key) = (bucket.clone(), key.clone());
+        let mut observed = None;
+        self.execute_copy_object_body(copy, input, Some(&mut observed)).await?;
+        let source = observed.ok_or_else(|| s3_error!(PreconditionFailed))?;
+        // Release the copy's source reader and bucket fences before acquiring
+        // delete locks. The snapshot is revalidated under the write lock.
+        let owner = self.clone();
+        rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::DeleteObject);
+        run_owned_mutation(async move {
+            owner
+                .execute_delete_object_owned(delete, bucket, key, None, Some(source))
+                .await
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn execute_copy_object_body<'a>(
+        &'a self,
         mut envelope: RequestEnvelope,
         mut input: CopyObjectWriteInput,
-    ) -> futures::future::BoxFuture<'_, S3Result<(CopyObjectWriteOutput, Option<Uuid>)>> {
+        rename_source: Option<&'a mut Option<RenameSource>>,
+    ) -> futures::future::BoxFuture<'a, S3Result<(CopyObjectWriteOutput, Option<Uuid>)>> {
         async move {
         reject_presigned_put_max_content_length_for_other_operation(
             envelope.headers(),
@@ -450,6 +494,7 @@ impl DefaultObjectUsecase {
             sse_customer_key.as_ref(),
             sse_customer_key_md5.as_ref(),
             true,
+            bucket_key_enabled,
         )?;
         let has_explicit_ssec = sse_customer_algorithm.is_some() || sse_customer_key.is_some() || sse_customer_key_md5.is_some();
 
@@ -564,6 +609,9 @@ impl DefaultObjectUsecase {
         let dst_lock_object = copy_namespace_lock_object(&key, backslash_is_separator);
         let self_copy_lock = cp_src_dst_same
             || (src_bucket == bucket && copy_namespace_lock_object(&src_key, backslash_is_separator) == dst_lock_object);
+        if rename_source.is_some() && self_copy_lock {
+            return Err(s3_error!(InvalidRequest, "Rename requires distinct objects"));
+        }
         let expected_current_version_id = expected_current_version_id(envelope.headers())?;
         if expected_current_version_id.is_some()
             && (!cp_src_dst_same || version_id.is_none() || dest_version_id.is_some() || !dst_opts.versioned)
@@ -755,6 +803,12 @@ impl DefaultObjectUsecase {
             src_info.deletion_revision(current_source_incarnation_id) != Some(expected)
         }) {
             return Err(s3_error!(PreconditionFailed));
+        }
+        if let Some(receipt) = rename_source {
+            *receipt = Some(RenameSource {
+                bucket_incarnation: current_source_incarnation_id,
+                snapshot: store.capture_rename_source(&src_info).map_err(ApiError::from)?,
+            });
         }
 
         // Capture the version actually read from the source before src_info is mutated/consumed
@@ -3730,5 +3784,27 @@ mod tests {
         let info = locked_replica_info(&store, &bucket, held_key, &held_vid).await;
         assert_eq!(lock_value(&info, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER), Some("OFF"));
         assert_eq!(info.mod_time, seeded_held.mod_time);
+    }
+
+    #[test]
+    fn hoisted_bucket_key_enabled_header_reaches_copy_input() {
+        let mut headers = HeaderMap::new();
+        headers.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("true"));
+        let mut input = CopyObjectWriteInput::default();
+        apply_hoisted_copy_headers(&mut input, &headers).expect("hoisted bucket-key-enabled header must apply");
+        assert_eq!(input.bucket_key_enabled, Some(true));
+
+        let mut decoded = CopyObjectWriteInput {
+            bucket_key_enabled: Some(false),
+            ..Default::default()
+        };
+        apply_hoisted_copy_headers(&mut decoded, &headers).expect("decoded DTO values take precedence");
+        assert_eq!(decoded.bucket_key_enabled, Some(false));
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("on"));
+        let err = apply_hoisted_copy_headers(&mut CopyObjectWriteInput::default(), &invalid)
+            .expect_err("an invalid boolean header must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
     }
 }

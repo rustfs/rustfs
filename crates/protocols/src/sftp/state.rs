@@ -63,6 +63,9 @@ pub(super) enum HandleState {
         /// by the client are copied into S3 user metadata at object
         /// creation time.
         open_attrs: FileAttributes,
+        /// OPEN requested SSH_FXF_EXCL; CLOSE sends If-None-Match: * to
+        /// reject a racing or pre-existing object.
+        exclusive: bool,
         /// Multipart upload lifecycle state. See WritePhase.
         phase: WritePhase,
     },

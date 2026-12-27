@@ -1004,15 +1004,19 @@ fn vector_aws_sdk_delete_bucket_after_last_index_delete_recreates_immediately_an
         use tokio_util::sync::CancellationToken;
 
         let fixture = Fixture::new().await;
-        // Verify default config has periodic optimization `enabled == false` (not manually enabled!).
+        // Verify default config has no manual `s3vectors_maintenance` override and enables maintenance by default.
         let default_cfg = fixture.app.server_config().get().unwrap_or_default();
+        assert!(
+            !default_cfg.0.contains_key(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS),
+            "default server configuration must not inject an explicit s3vectors_maintenance override"
+        );
         let runtime_cfg = VectorMaintenanceRuntimeConfig::from_server_config(&default_cfg)
             .unwrap()
             .with_env_overrides()
             .unwrap();
         assert!(
-            !runtime_cfg.enabled,
-            "default configuration must not require manually enabling s3vectors_maintenance"
+            runtime_cfg.enabled,
+            "default configuration must enable s3vectors_maintenance out of the box"
         );
 
         let shutdown = CancellationToken::new();

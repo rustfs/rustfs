@@ -13,6 +13,8 @@ export OTEL_RESOURCE_ATTRIBUTES=rustfs.cluster.id=production-a
 
 The bundled Collector uses `resource_constant_labels` to export resource attributes. Validate the config with your Collector before restarting it. Check that each node exports fresh samples. The [Prometheus recording rule](../../.docker/observability/prometheus-rules/rustfs-dashboard.yml) requires a nonempty `rustfs_cluster_id` and computes the rate per series before combining nodes.
 
+First query `rustfs_s3_legacy_signing_total` without a label filter. On an isolated deployment with the checks off, sign one request per node using that node's endpoint and an empty region. Send the requests and query again after the next scrape. Verify that a counter appears or increases for each node and that `rustfs_cluster_id` matches the cluster. The recording rule excludes samples missing that label.
+
 Query the five-minute rate of legacy signing exceptions per second, replacing `production-a` with your cluster ID.
 
 ```promql
@@ -37,10 +39,12 @@ Only verified requests reaching authorization can increment these counters. One 
 
 Keep `paths` optional. Signing counters cannot detect path changes. Inventory the actual bucket domains, proxy rewrites and versioned keys. [S3 preserves repeated slashes](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html). RustFS already returns `400 InvalidArgument` for GET and PUT on `a//b` with the default settings. Turning `paths` off does not restore access to that key. Never rewrite it as `a/b`. Check leading slashes separately. For example, a client that can write `/a/b` with the defaults will receive `InvalidArgument` with `paths` enabled.
 
+Preserve the signed `Host` header and the original request URI. For example, in an Nginx `location /` with no rewrites, use `proxy_set_header Host $http_host;` and [`proxy_pass http://rustfs;`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass). Adding a trailing slash to the upstream URL makes Nginx replace the matching part of the normalized URI. A signed request for `a//b` can then fail with `SignatureDoesNotMatch`.
+
 Test through the client-facing proxy and directly against a disposable deployment. Record the status of each request. For accessible keys such as `a/b` and the literal `a%2Fb` (sent as `a%252Fb`), compare bytes, permissions and version IDs. Exercise paginated listings, copy and multi-delete. A rejected operation must leave neighboring keys untouched. Keep the previous setting if an existing key becomes unreachable or resolves to a different object.
 
 ## Roll out and roll back
 
 1. Test one option at a time, then the intended combination. Keep all nodes serving the same test traffic on identical settings. Use fresh test buckets and retain the baseline objects through the restart.
-2. Match the server settings in [auto-testing](https://github.com/rustfs/auto-testing). Run S3C-1409, S3C-1411 and S3C-1412 through the RustFS launcher or pass `--verify-rustfs-defaults` to `scripts/s3_compat_regressions.py`. Verify both catalog prefixes with TBL-106. Check application writes and replication backlog in addition to response codes.
+2. Match the server settings in [auto-testing](https://github.com/rustfs/auto-testing). Run S3C-1409, S3C-1411 and S3C-1412 through the RustFS launcher or pass `--verify-rustfs-defaults` to `scripts/s3_compat_regressions.py`. Run TBL-103 and TBL-106 against both catalog prefixes to check Base64 writes, the signing service and temporary credential expiry. Check application writes and replication backlog in addition to response codes.
 3. Roll out only the options that passed. If clients lose access, writes fail or replication stalls, restore the previous list and restart the affected nodes. Recheck old and newly written versions and confirm replication catches up before resuming the rollout.

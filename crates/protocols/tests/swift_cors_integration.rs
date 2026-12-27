@@ -208,6 +208,57 @@ fn container_cors_metadata_drives_preflight_and_object_headers() {
             headers.get("access-control-allow-credentials").and_then(|v| v.to_str().ok()),
             Some("true")
         );
+
+        let (status, _) = send_swift_http(
+            Method::POST,
+            &container_path,
+            &[
+                ("x-container-meta-access-control-allow-origin", "*"),
+                ("x-container-meta-access-control-allow-credentials", "true"),
+            ],
+            &[],
+            creds.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "wildcard credential CORS metadata updates");
+
+        let wildcard_origin = "https://wild.example.com";
+        let (status, headers) = send_swift_http(
+            Method::OPTIONS,
+            &container_path,
+            &[("origin", wildcard_origin), ("access-control-request-method", "GET")],
+            &[],
+            creds.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+            Some(wildcard_origin)
+        );
+        assert_eq!(
+            headers.get("access-control-allow-credentials").and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert!(
+            headers
+                .get_all("vary")
+                .iter()
+                .any(|value| value.to_str().is_ok_and(|value| value.eq_ignore_ascii_case("Origin"))),
+            "wildcard credentialed preflight must vary on Origin"
+        );
+
+        let (status, headers) =
+            send_swift_http(Method::GET, &object_path, &[("origin", wildcard_origin)], &[], creds.clone()).await;
+        assert_eq!(status, StatusCode::OK, "object GET with wildcard credentialed CORS succeeds");
+        assert_eq!(
+            headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+            Some(wildcard_origin)
+        );
+        assert_eq!(
+            headers.get("access-control-allow-credentials").and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
     }));
     runtime.block_on(handle).expect("CORS integration task panicked");
 }

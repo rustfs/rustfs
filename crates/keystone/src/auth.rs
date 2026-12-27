@@ -210,6 +210,7 @@ impl KeystoneAuthProvider {
             claims.insert("keystone_domain_name".to_string(), json!(dom_name));
         }
         claims.insert("keystone_roles".to_string(), json!(token.roles));
+        claims.insert("keystone_scope".to_string(), json!(token.scope));
         claims.insert("auth_source".to_string(), json!("keystone"));
 
         // Keep `parent_user` in the `keystone:` namespace (matching `access_key`) so an external
@@ -302,6 +303,7 @@ mod tests {
             domain_id: Some("default".to_string()),
             domain_name: Some("Default".to_string()),
             roles: vec!["Member".to_string(), "admin".to_string()],
+            scope: crate::KeystoneTokenScope::Project,
             expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
             issued_at: time::OffsetDateTime::now_utc(),
         };
@@ -318,6 +320,7 @@ mod tests {
         assert_eq!(claims.get("keystone_user_id").and_then(|v| v.as_str()), Some("user123"));
         assert_eq!(claims.get("keystone_username").and_then(|v| v.as_str()), Some("testuser"));
         assert_eq!(claims.get("keystone_project_id").and_then(|v| v.as_str()), Some("proj456"));
+        assert_eq!(claims.get("keystone_scope").and_then(|v| v.as_str()), Some("project"));
     }
 
     #[test]
@@ -345,6 +348,7 @@ mod tests {
                 domain_id: Some("default".to_string()),
                 domain_name: Some("Default".to_string()),
                 roles: vec!["member".to_string()],
+                scope: crate::KeystoneTokenScope::Project,
                 expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
                 issued_at: time::OffsetDateTime::now_utc(),
             };

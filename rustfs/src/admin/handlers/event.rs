@@ -340,6 +340,17 @@ impl Operation for ListTargetSubscriptions {
             if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
                 continue;
             }
+            match crate::admin::auth::authorize_admin_envelope_with_scope(
+                req.envelope(),
+                vec![Action::AdminAction(AdminAction::GetBucketTargetAction)],
+                crate::admin::auth::AdminResourceScope::bucket(&bucket.name),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(err) if err.code() == &S3ErrorCode::AccessDenied => continue,
+                Err(err) => return Err(err),
+            }
             let Some(config) = get_notification_config(&bucket.name).await.map_err(|e| {
                 S3Error::with_message(S3ErrorCode::InternalError, format!("failed to load notification config: {e}"))
             })?
@@ -1889,6 +1900,14 @@ mod tests {
         assert_eq!(kv_map.get(rustfs_config::AMQP_URL).map(String::as_str), Some("amqp://127.0.0.1:5672/%2f"));
         assert!(allowed_keys.contains(rustfs_config::AMQP_MANDATORY));
         assert!(allowed_keys.contains(rustfs_config::AMQP_PERSISTENT));
+    }
+
+    #[test]
+    fn ghsa_cq6h_target_subscriptions_recheck_per_bucket_scope() {
+        let src = include_str!("event.rs");
+        let block = extract_block_between_markers(src, "impl Operation for ListTargetSubscriptions", "pub struct KeyValue");
+        assert!(block.contains("authorize_admin_envelope_with_scope("));
+        assert!(block.contains("AdminResourceScope::bucket(&bucket.name)"));
     }
 
     fn extract_block_between_markers<'a>(src: &'a str, start_marker: &str, end_marker: &str) -> &'a str {

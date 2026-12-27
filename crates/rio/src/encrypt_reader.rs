@@ -43,9 +43,10 @@ const ENCRYPTION_BLOCK_SIZE: usize = 8 * 1024;
 /// - every non-final frame carries exactly [`ENCRYPTION_BLOCK_SIZE`] plaintext
 ///   bytes, giving fixed-length frames a closed-form offset mapping.
 ///
-/// A segment-nonce (`0x03`) frame opens a multipart part segment when
-/// [`ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE`] is enabled (or via the
-/// explicit `*_with_segment_nonce` constructors). It carries a fresh random
+/// A segment-nonce (`0x03`) frame opens a multipart part segment by default
+/// (or via the explicit `*_with_segment_nonce` constructors); setting
+/// [`ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE`] to `false` restores the
+/// legacy layout for a controlled rollback. It carries a fresh random
 /// 12-byte segment nonce in the clear together with an AES-256-GCM tag over
 /// the empty message binding the frame header, announced nonce, session base
 /// nonce, mode, and part number as associated data. The reader derives the
@@ -211,18 +212,17 @@ where
 
     /// Writer for one part of a multipart upload.
     ///
-    /// When [`ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE`] is enabled, each
-    /// part stream draws a fresh random 12-byte segment nonce, announces it in
-    /// an authenticated [`FRAME_TYPE_SEGMENT_NONCE`] (`0x03`) opening frame
-    /// bound to `(base_nonce, part_number)`, and derives its frame nonces from
-    /// `multipart_part_nonce(segment_nonce, part_number)`. Re-uploading the
-    /// same part number with different plaintext therefore never reuses an
-    /// AES-256-GCM `(key, nonce)` pair.
+    /// By default, each part stream draws a fresh random 12-byte segment nonce,
+    /// announces it in an authenticated [`FRAME_TYPE_SEGMENT_NONCE`] (`0x03`)
+    /// opening frame bound to `(base_nonce, part_number)`, and derives its
+    /// frame nonces from `multipart_part_nonce(segment_nonce, part_number)`.
+    /// Re-uploading the same part number with different plaintext therefore
+    /// never reuses an AES-256-GCM `(key, nonce)` pair.
     ///
-    /// When the write switch is off (the default during mixed-version rolling
-    /// upgrades), nonces are derived directly from `(base_nonce, part_number)`
-    /// so nodes predating `0x03` read support can still decrypt newly written
-    /// parts.
+    /// Setting [`ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE`] to `false`
+    /// restores the legacy layout where nonces derive directly from
+    /// `(base_nonce, part_number)` for a controlled rollback; re-uploading a
+    /// part under that opt-out repeats frame nonces.
     pub fn new_multipart(inner: R, key: [u8; 32], base_nonce: [u8; 12], part_number: usize) -> Self {
         if multipart_segment_nonce_enabled() {
             Self::new_multipart_with_segment_nonce(inner, key, base_nonce, part_number)
@@ -2364,60 +2364,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multipart_segment_nonce_write_switch_defaults_off_and_honors_env() {
+    async fn ghsa_pmvm_multipart_segment_nonce_write_switch_defaults_on_and_honors_env() {
         let mut key = [0u8; 32];
         let mut base_nonce = [0u8; 12];
         rand::rng().fill_bytes(&mut key);
         rand::rng().fill_bytes(&mut base_nonce);
         let part_data: Vec<u8> = (0..ENCRYPTION_BLOCK_SIZE + 55).map(|i| (i % 251) as u8).collect();
 
-        // Default (unset): off for rolling-upgrade compatibility with older nodes.
+        // Default (unset): writes open with authenticated random segment nonces.
         temp_env::async_with_vars([(ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE, None::<&str>)], async {
             assert!(
-                !multipart_segment_nonce_enabled(),
-                "write switch must default off for mixed-version rolling upgrades"
+                multipart_segment_nonce_enabled(),
+                "write switch must default on so part re-uploads never reuse GCM nonces"
             );
             let enc_v1 = encrypt_multipart_part(&part_data, key, base_nonce, 1, false).await;
-            assert_eq!(enc_v1[0], FRAME_TYPE_V1, "default v1 write must not emit 0x03");
+            assert_eq!(enc_v1[0], FRAME_TYPE_SEGMENT_NONCE, "default v1 write must emit 0x03");
+            assert_eq!(enc_v1[1] as usize, SEGMENT_NONCE_FRAME_LEN);
+            assert_eq!(enc_v1[SEGMENT_NONCE_FRAME_TOTAL_LEN], FRAME_TYPE_V1);
             assert_eq!(
                 decrypt_multipart(enc_v1, key, base_nonce, vec![1])
                     .await
-                    .expect("default v1 decrypts"),
+                    .expect("default v1 segment decrypts"),
                 part_data
             );
 
             let enc_v2 = encrypt_multipart_part(&part_data, key, base_nonce, 1, true).await;
-            assert_eq!(enc_v2[0], FRAME_TYPE_V2, "default v2 write must not emit 0x03");
+            assert_eq!(enc_v2[0], FRAME_TYPE_SEGMENT_NONCE, "default v2 write must emit 0x03");
+            assert_eq!(enc_v2[1] as usize, SEGMENT_NONCE_FRAME_LEN);
+            assert_eq!(enc_v2[SEGMENT_NONCE_FRAME_TOTAL_LEN], FRAME_TYPE_V2);
             assert_eq!(
                 decrypt_multipart(enc_v2, key, base_nonce, vec![1])
                     .await
-                    .expect("default v2 decrypts"),
+                    .expect("default v2 segment decrypts"),
                 part_data
             );
         })
         .await;
 
-        // Enabled: writes open with authenticated 37-byte 0x03 segment-nonce frames.
+        // Enabled: explicit true still writes authenticated 0x03 segment-nonce frames.
         let (enc_v1_03, enc_v2_03) =
             temp_env::async_with_vars([(ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE, Some("true"))], async {
                 assert!(multipart_segment_nonce_enabled(), "write switch must observe true");
                 let enc_v1 = encrypt_multipart_part(&part_data, key, base_nonce, 1, false).await;
                 assert_eq!(enc_v1[0], FRAME_TYPE_SEGMENT_NONCE);
-                assert_eq!(enc_v1[1] as usize, SEGMENT_NONCE_FRAME_LEN);
-                assert_eq!(enc_v1[SEGMENT_NONCE_FRAME_TOTAL_LEN], FRAME_TYPE_V1);
-
                 let enc_v2 = encrypt_multipart_part(&part_data, key, base_nonce, 1, true).await;
                 assert_eq!(enc_v2[0], FRAME_TYPE_SEGMENT_NONCE);
-                assert_eq!(enc_v2[1] as usize, SEGMENT_NONCE_FRAME_LEN);
-                assert_eq!(enc_v2[SEGMENT_NONCE_FRAME_TOTAL_LEN], FRAME_TYPE_V2);
                 (enc_v1, enc_v2)
             })
             .await;
 
-        // Read support is unconditional: even with the write switch explicitly false,
-        // both v1 and v2 segments prefixed with 0x03 decrypt seamlessly.
+        // Explicit false: legacy writes remain available for a controlled rollback,
+        // while 0x03 reads stay unconditional.
         temp_env::async_with_vars([(ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE, Some("false"))], async {
             assert!(!multipart_segment_nonce_enabled(), "write switch must observe false");
+            let enc_v1 = encrypt_multipart_part(&part_data, key, base_nonce, 1, false).await;
+            assert_eq!(enc_v1[0], FRAME_TYPE_V1, "opt-out v1 write must not emit 0x03");
+            assert_eq!(
+                decrypt_multipart(enc_v1, key, base_nonce, vec![1])
+                    .await
+                    .expect("opt-out v1 decrypts"),
+                part_data
+            );
+            let enc_v2 = encrypt_multipart_part(&part_data, key, base_nonce, 1, true).await;
+            assert_eq!(enc_v2[0], FRAME_TYPE_V2, "opt-out v2 write must not emit 0x03");
+            assert_eq!(
+                decrypt_multipart(enc_v2, key, base_nonce, vec![1])
+                    .await
+                    .expect("opt-out v2 decrypts"),
+                part_data
+            );
             assert_eq!(
                 decrypt_multipart(enc_v1_03, key, base_nonce, vec![1])
                     .await
@@ -2435,70 +2450,117 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multipart_part_reupload_never_reuses_nonce_v1_and_v2() {
+    async fn ghsa_pmvm_multipart_part_reupload_never_reuses_nonce_v1_and_v2() {
         let mut key = [0u8; 32];
-        let mut base_nonce = [0u8; 12];
+        let mut random_base_nonce = [0u8; 12];
         rand::rng().fill_bytes(&mut key);
-        rand::rng().fill_bytes(&mut base_nonce);
+        rand::rng().fill_bytes(&mut random_base_nonce);
+        if random_base_nonce == [0u8; 12] {
+            random_base_nonce[0] = 1;
+        }
 
         let mut first = vec![0u8; ENCRYPTION_BLOCK_SIZE * 2 + 123];
         let mut second = vec![0u8; first.len()];
+        let mut part_two = vec![0u8; ENCRYPTION_BLOCK_SIZE + 77];
         rand::rng().fill(&mut first[..]);
         rand::rng().fill(&mut second[..]);
+        rand::rng().fill(&mut part_two[..]);
 
-        temp_env::async_with_vars([(ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE, Some("true"))], async {
-            for v2 in [false, true] {
-                let encrypted_first = encrypt_multipart_part(&first, key, base_nonce, 1, v2).await;
-                let encrypted_second = encrypt_multipart_part(&second, key, base_nonce, 1, v2).await;
+        temp_env::async_with_vars([(ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE, None::<&str>)], async {
+            // Cover both direct-key sessions (random session base_nonce) and object-key
+            // sessions (all-zero base_nonce), where re-uploads or uploads sharing an
+            // object key previously derived identical frame nonces.
+            for base_nonce in [random_base_nonce, [0u8; 12]] {
+                for v2 in [false, true] {
+                    let encrypted_first = encrypt_multipart_part(&first, key, base_nonce, 1, v2).await;
+                    let encrypted_second = encrypt_multipart_part(&second, key, base_nonce, 1, v2).await;
 
-                assert_eq!(encrypted_first[0], FRAME_TYPE_SEGMENT_NONCE);
-                assert_eq!(encrypted_second[0], FRAME_TYPE_SEGMENT_NONCE);
+                    assert_eq!(encrypted_first[0], FRAME_TYPE_SEGMENT_NONCE);
+                    assert_eq!(encrypted_second[0], FRAME_TYPE_SEGMENT_NONCE);
+                    assert_ne!(&encrypted_first[9..21], &encrypted_second[9..21]);
 
-                let payloads_first = extract_encrypted_payloads(&encrypted_first);
-                let payloads_second = extract_encrypted_payloads(&encrypted_second);
-                assert_eq!(payloads_first.len(), payloads_second.len());
-                // Frame 0 is the 0x03 segment-nonce frame: distinct random nonces per upload.
-                assert_ne!(payloads_first[0], payloads_second[0]);
+                    let payloads_first = extract_encrypted_payloads(&encrypted_first);
+                    let payloads_second = extract_encrypted_payloads(&encrypted_second);
+                    assert_eq!(payloads_first.len(), payloads_second.len());
+                    // Frame 0 is the 0x03 segment-nonce frame: distinct random nonces per upload.
+                    assert_ne!(payloads_first[0], payloads_second[0]);
 
-                // XOR of corresponding data frame ciphertexts must not reveal the XOR of
-                // the two plaintexts (no shared AES-GCM keystream).
-                let mut ciphertext_xor = Vec::new();
-                for (a, b) in payloads_first.iter().zip(payloads_second.iter()).skip(1) {
-                    let (_, prefix) = rustfs_utils::uvarint(a);
-                    let prefix = prefix as usize;
-                    ciphertext_xor.extend(
-                        a[prefix..a.len() - GCM_TAG_LEN]
-                            .iter()
-                            .zip(&b[prefix..b.len() - GCM_TAG_LEN])
-                            .map(|(x, y)| x ^ y),
+                    // XOR of corresponding data frame ciphertexts must not reveal the XOR of
+                    // the two plaintexts (no shared AES-GCM keystream).
+                    let mut ciphertext_xor = Vec::new();
+                    for (a, b) in payloads_first.iter().zip(payloads_second.iter()).skip(1) {
+                        let (_, prefix) = rustfs_utils::uvarint(a);
+                        let prefix = prefix as usize;
+                        ciphertext_xor.extend(
+                            a[prefix..a.len() - GCM_TAG_LEN]
+                                .iter()
+                                .zip(&b[prefix..b.len() - GCM_TAG_LEN])
+                                .map(|(x, y)| x ^ y),
+                        );
+                    }
+                    assert_eq!(ciphertext_xor.len(), first.len());
+                    let plaintext_xor: Vec<u8> = first.iter().zip(&second).map(|(x, y)| x ^ y).collect();
+                    let matching = ciphertext_xor.iter().zip(&plaintext_xor).filter(|(x, y)| x == y).count();
+                    assert!(
+                        matching < first.len() / 16,
+                        "v2={v2}: {matching} of {} keystream bytes repeated",
+                        first.len()
                     );
-                }
-                assert_eq!(ciphertext_xor.len(), first.len());
-                let plaintext_xor: Vec<u8> = first.iter().zip(&second).map(|(x, y)| x ^ y).collect();
-                let matching = ciphertext_xor.iter().zip(&plaintext_xor).filter(|(x, y)| x == y).count();
-                assert!(
-                    matching < first.len() / 16,
-                    "v2={v2}: {matching} of {} keystream bytes repeated",
-                    first.len()
-                );
 
-                // Even re-uploading identical plaintext draws a fresh segment nonce and distinct ciphertext.
-                let encrypted_same = encrypt_multipart_part(&first, key, base_nonce, 1, v2).await;
-                assert_ne!(
-                    &encrypted_first[..SEGMENT_NONCE_FRAME_TOTAL_LEN],
-                    &encrypted_same[..SEGMENT_NONCE_FRAME_TOTAL_LEN]
-                );
-                assert_ne!(encrypted_first, encrypted_same);
+                    // Even re-uploading identical plaintext draws a fresh segment nonce and distinct ciphertext.
+                    let encrypted_same = encrypt_multipart_part(&first, key, base_nonce, 1, v2).await;
+                    assert_ne!(
+                        &encrypted_first[..SEGMENT_NONCE_FRAME_TOTAL_LEN],
+                        &encrypted_same[..SEGMENT_NONCE_FRAME_TOTAL_LEN]
+                    );
+                    assert_ne!(encrypted_first, encrypted_same);
 
-                for (encrypted, plaintext) in [
-                    (encrypted_first, &first),
-                    (encrypted_second, &second),
-                    (encrypted_same, &first),
-                ] {
-                    let decrypted = decrypt_multipart(encrypted, key, base_nonce, vec![1])
+                    if v2 {
+                        let seg_base = authenticate_segment_nonce_frame(
+                            &encrypted_second[..SEGMENT_NONCE_FRAME_TOTAL_LEN],
+                            key,
+                            base_nonce,
+                            Some(1),
+                        )
+                        .expect("default v2 0x03 frame authenticates");
+                        let frame1_off = v2_frame_ciphertext_offset(1, true).expect("v2 frame 1 offset");
+                        assert_eq!(encrypted_second[frame1_off], FRAME_TYPE_V2);
+                        let mut decrypted_tail = Vec::new();
+                        DecryptReader::new_multipart_at_block(
+                            Cursor::new(encrypted_second[frame1_off..].to_vec()),
+                            key,
+                            base_nonce,
+                            seg_base,
+                            vec![1],
+                            1,
+                        )
+                        .read_to_end(&mut decrypted_tail)
                         .await
-                        .expect("each re-upload of the part decrypts cleanly");
-                    assert_eq!(&decrypted, plaintext);
+                        .expect("closed-form v2 sub-part seek decrypts");
+                        assert_eq!(decrypted_tail, &second[ENCRYPTION_BLOCK_SIZE..]);
+                    }
+
+                    // Multi-part multi-frame roundtrip using the replacement part 1 + part 2.
+                    let encrypted_part_two = encrypt_multipart_part(&part_two, key, base_nonce, 2, v2).await;
+                    let mut combined = encrypted_second.clone();
+                    combined.extend_from_slice(&encrypted_part_two);
+                    let mut expected_combined = second.clone();
+                    expected_combined.extend_from_slice(&part_two);
+                    let decrypted_combined = decrypt_multipart(combined, key, base_nonce, vec![1, 2])
+                        .await
+                        .expect("multi-part multi-frame object decrypts cleanly");
+                    assert_eq!(decrypted_combined, expected_combined);
+
+                    for (encrypted, plaintext) in [
+                        (encrypted_first, &first),
+                        (encrypted_second, &second),
+                        (encrypted_same, &first),
+                    ] {
+                        let decrypted = decrypt_multipart(encrypted, key, base_nonce, vec![1])
+                            .await
+                            .expect("each re-upload of the part decrypts cleanly");
+                        assert_eq!(&decrypted, plaintext);
+                    }
                 }
             }
         })

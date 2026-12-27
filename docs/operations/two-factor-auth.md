@@ -79,7 +79,7 @@ The root identity comes from `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` and lands
 The root secret key feeds three things, so rotating it at runtime would invalidate every session cluster-wide and break node-to-node authentication:
 
 1. STS session token signing (`root_credentials::token_signing_key`): every live session in the cluster is HMAC-signed with it.
-2. The internode RPC secret (`derive_rpc_secret`), unless `RUSTFS_RPC_SECRET` is set explicitly.
+2. The internode RPC secret (`derive_rpc_secret`), unless `RUSTFS_RPC_SECRET` or `RUSTFS_RPC_SECRET_FILE` is set.
 3. Legacy IAM at-rest decryption for blobs migrated from MinIO.
 
 Making root mutable is separate work with those three couplings as prerequisites. Operational recommendation: treat root as a bootstrap identity and create a built-in IAM user with the `consoleAdmin` policy for day-to-day administration; that identity has a working password change and full 2FA support.

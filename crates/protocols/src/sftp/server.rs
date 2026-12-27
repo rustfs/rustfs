@@ -23,9 +23,9 @@
 
 use super::config::{SftpConfig, SftpInitError};
 use super::constants::limits::{
-    DEFAULT_BACKEND_OP_TIMEOUT_SECS, DEFAULT_HANDLES_PER_SESSION, HANDSHAKE_DEADLINE_SECS, KEEPALIVE_INTERVAL_SECS,
-    KEEPALIVE_MAX, READ_CACHE_TOTAL_MEM_DEFAULT, READ_CACHE_WINDOW_DEFAULT, SSH_CHANNEL_BUFFER_SIZE, SSH_EVENT_BUFFER_SIZE,
-    SSH_MAXIMUM_PACKET_SIZE,
+    DEFAULT_BACKEND_OP_TIMEOUT_SECS, DEFAULT_HANDLES_PER_SESSION, DEFAULT_MAX_CHANNELS_PER_CONNECTION, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_WRITE_BUFFER_BYTES, HANDSHAKE_DEADLINE_SECS, KEEPALIVE_INTERVAL_SECS, KEEPALIVE_MAX, READ_CACHE_TOTAL_MEM_DEFAULT,
+    READ_CACHE_WINDOW_DEFAULT, SSH_CHANNEL_BUFFER_SIZE, SSH_EVENT_BUFFER_SIZE, SSH_MAXIMUM_PACKET_SIZE,
 };
 use super::constants::protocol::SFTP_SUBSYSTEM_NAME;
 #[cfg(not(target_os = "linux"))]
@@ -44,16 +44,15 @@ use rustfs_config::{
 };
 use rustfs_utils::MaskedAccessKey;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::hash::Hasher;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::RwLock;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, MissedTickBehavior, timeout};
 use tokio_util::sync::CancellationToken;
@@ -135,26 +134,33 @@ fn build_preferred() -> russh::Preferred {
     }
 }
 
-fn build_ssh_config(host_keys: Vec<PrivateKey>, idle_timeout_secs: u64, banner: &str) -> Arc<russh::server::Config> {
-    Arc::new(russh::server::Config {
-        server_id: russh::SshId::Standard(Cow::from(banner.to_owned())),
-        methods: MethodSet::from(&[MethodKind::Password][..]),
-        // No artificial delay on auth failure. Matches the S3 and FTPS
-        // baseline where auth failures return immediately.
-        auth_rejection_time: std::time::Duration::from_secs(0),
-        auth_rejection_time_initial: None,
-        keys: host_keys,
-        preferred: build_preferred(),
-        inactivity_timeout: Some(std::time::Duration::from_secs(idle_timeout_secs)),
-        keepalive_interval: Some(std::time::Duration::from_secs(KEEPALIVE_INTERVAL_SECS)),
-        keepalive_max: KEEPALIVE_MAX,
-        nodelay: true,
-        // Rationale for the three values below lives on the constants.
-        maximum_packet_size: SSH_MAXIMUM_PACKET_SIZE,
-        channel_buffer_size: SSH_CHANNEL_BUFFER_SIZE,
-        event_buffer_size: SSH_EVENT_BUFFER_SIZE,
-        ..Default::default()
-    })
+fn build_ssh_config(
+    host_keys: Vec<PrivateKey>,
+    idle_timeout_secs: u64,
+    banner: &str,
+    channel_limit: Option<usize>,
+) -> Arc<russh::server::Config> {
+    let mut config = russh::server::Config::default();
+    config.server_id = russh::SshId::Standard(Cow::from(banner.to_owned()));
+    config.methods = MethodSet::from(&[MethodKind::Password][..]);
+    // No artificial delay on auth failure. Matches the S3 and FTPS
+    // baseline where auth failures return immediately.
+    config.auth_rejection_time = std::time::Duration::from_secs(0);
+    config.auth_rejection_time_initial = None;
+    config.keys = host_keys;
+    config.preferred = build_preferred();
+    config.inactivity_timeout = Some(std::time::Duration::from_secs(idle_timeout_secs));
+    config.keepalive_interval = Some(std::time::Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
+    config.keepalive_max = KEEPALIVE_MAX;
+    config.nodelay = true;
+    // Rationale for the three values below lives on the constants.
+    config.maximum_packet_size = SSH_MAXIMUM_PACKET_SIZE;
+    config.channel_buffer_size = SSH_CHANNEL_BUFFER_SIZE;
+    config.event_buffer_size = SSH_EVENT_BUFFER_SIZE;
+    // Let the session handler reject the first excess open with AdministrativelyProhibited.
+    let limit = channel_limit.unwrap_or(DEFAULT_MAX_CHANNELS_PER_CONNECTION);
+    config.max_channels = config.max_channels.max(limit.saturating_add(1));
+    Arc::new(config)
 }
 
 #[derive(Debug)]
@@ -183,7 +189,8 @@ impl SshConfigHolder {
         let host_keys = SftpConfig::load_host_keys(&config.host_key_dir).await?;
         let host_key_count = host_keys.len();
         let fingerprint = fingerprint_host_keys(&host_keys);
-        let ssh_config = build_ssh_config(host_keys, config.idle_timeout_secs, &config.banner);
+        let ssh_config =
+            build_ssh_config(host_keys, config.idle_timeout_secs, &config.banner, config.max_channels_per_connection);
 
         let mut fingerprint_guard = match self.fingerprint.write() {
             Ok(guard) => guard,
@@ -334,6 +341,9 @@ pub struct SftpServer<S: StorageBackend> {
     /// total is enforced against config.read_cache_total_mem_bytes
     /// by the read_inner pre-populate check.
     read_cache_in_use: Arc<AtomicU64>,
+    /// Process-wide accumulator of bytes buffered by open write handles,
+    /// shared across every per-channel SftpDriver.
+    write_buffer_in_use: Arc<AtomicU64>,
 }
 
 impl<S: StorageBackend + Debug> Debug for SftpServer<S> {
@@ -352,6 +362,7 @@ where
             host_keys,
             config.idle_timeout_secs,
             &config.banner,
+            config.max_channels_per_connection,
         )));
         Ok(Self {
             config,
@@ -359,6 +370,7 @@ where
             storage,
             session_registry: Arc::new(new_session_registry()),
             read_cache_in_use: Arc::new(AtomicU64::new(0)),
+            write_buffer_in_use: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -418,16 +430,54 @@ where
         // has to wait for the watchdog's natural tick to fire.
         let server_shutdown_token = CancellationToken::new();
         spawn_host_key_reload_loop(self.config.clone(), Arc::clone(&self.ssh_config), server_shutdown_token.child_token());
+        let max_connections = self.config.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS);
+        let connection_limiter = Arc::new(Semaphore::new(max_connections.min(Semaphore::MAX_PERMITS)));
 
         loop {
             self.drain_finished_tasks(&mut sessions);
+            // Admission control: hold a permit before accepting so a burst
+            // beyond max_connections stays in the kernel backlog instead
+            // of spawning unbounded session tasks. The permit lives until
+            // the session task ends.
+            let permit = match connection_limiter.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    debug!(
+                        event = EVENT_SFTP_SESSION_STATE,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_SFTP_SERVER,
+                        state = "connection_cap_saturated",
+                        max_connections,
+                        live_sessions = sessions.len(),
+                        "sftp session state changed"
+                    );
+                    tokio::select! {
+                        permit = connection_limiter.clone().acquire_owned() => match permit {
+                            Ok(permit) => permit,
+                            Err(_) => break,
+                        },
+                        _ = shutdown_rx.recv() => {
+                            info!(
+                                event = EVENT_SFTP_SERVER_STATE,
+                                component = LOG_COMPONENT_PROTOCOLS,
+                                subsystem = LOG_SUBSYSTEM_SFTP_SERVER,
+                                state = "shutdown_requested",
+                                live_sessions = sessions.len(),
+                                "sftp server state changed",
+                            );
+                            server_shutdown_token.cancel();
+                            break;
+                        }
+                    }
+                }
+            };
 
             tokio::select! {
                 // Accept has explicit priority. The biased pick plus the
                 // synchronous drain above keep connection handoff deterministic.
                 biased;
                 accept_result = listener.accept() => {
-                    self.handle_accept(accept_result, &mut sessions, &server_shutdown_token);
+                    self.handle_accept(accept_result, &mut sessions, &server_shutdown_token, permit);
                 }
                 _ = shutdown_rx.recv() => {
                     info!(
@@ -504,6 +554,7 @@ where
         accept_result: std::io::Result<(TcpStream, SocketAddr)>,
         sessions: &mut JoinSet<()>,
         server_shutdown_token: &CancellationToken,
+        connection_permit: OwnedSemaphorePermit,
     ) {
         let (stream, peer_addr) = match accept_result {
             Ok(v) => v,
@@ -581,6 +632,11 @@ where
             peer_addr,
             session_context: None,
             channels: HashMap::new(),
+            open_channels: empty_open_channels(),
+            max_channels_per_connection: self
+                .config
+                .max_channels_per_connection
+                .unwrap_or(DEFAULT_MAX_CHANNELS_PER_CONNECTION),
             read_only: self.config.read_only,
             part_size: self.config.part_size,
             handles_per_session: self.config.handles_per_session.unwrap_or(DEFAULT_HANDLES_PER_SESSION),
@@ -588,6 +644,11 @@ where
             read_cache_window: self.config.read_cache_window_bytes.unwrap_or(READ_CACHE_WINDOW_DEFAULT),
             read_cache_total_mem_limit: self.config.read_cache_total_mem_bytes.unwrap_or(READ_CACHE_TOTAL_MEM_DEFAULT),
             read_cache_in_use: Arc::clone(&self.read_cache_in_use),
+            write_buffer_limit: self
+                .config
+                .write_buffer_bytes
+                .unwrap_or(DEFAULT_WRITE_BUFFER_BYTES.max(self.config.part_size)),
+            write_buffer_in_use: Arc::clone(&self.write_buffer_in_use),
             session_diag: handler_session_diag,
         };
 
@@ -612,6 +673,7 @@ where
             watchdog_session_diag,
             session_shutdown_token,
             peer_addr,
+            connection_permit,
         ));
         #[cfg(not(target_os = "linux"))]
         sessions.spawn(run_session(
@@ -621,6 +683,7 @@ where
             watchdog_session_diag,
             session_shutdown_token,
             peer_addr,
+            connection_permit,
         ));
     }
 }
@@ -668,7 +731,7 @@ mod hot_reload_tests {
         std::io::Write::write_all(&mut file, content.as_bytes()).expect("write file");
     }
 
-    fn test_config(host_key_dir: &Path) -> SftpConfig {
+    pub(super) fn test_config(host_key_dir: &Path) -> SftpConfig {
         SftpConfig {
             bind_addr: "0.0.0.0:2222".parse().unwrap(),
             host_key_dir: host_key_dir.to_path_buf(),
@@ -678,6 +741,9 @@ mod hot_reload_tests {
             backend_op_timeout_secs: None,
             read_cache_window_bytes: None,
             read_cache_total_mem_bytes: None,
+            max_connections: None,
+            max_channels_per_connection: None,
+            write_buffer_bytes: None,
             read_only: false,
             banner: "SSH-2.0-RustFS".to_string(),
         }
@@ -690,7 +756,12 @@ mod hot_reload_tests {
 
         let config = test_config(dir.path());
         let initial_keys = SftpConfig::load_host_keys(dir.path()).await.expect("initial key load");
-        let holder = SshConfigHolder::new(build_ssh_config(initial_keys, config.idle_timeout_secs, &config.banner));
+        let holder = SshConfigHolder::new(build_ssh_config(
+            initial_keys,
+            config.idle_timeout_secs,
+            &config.banner,
+            config.max_channels_per_connection,
+        ));
         assert!(matches!(holder.get().keys[0].algorithm(), russh::keys::Algorithm::Ed25519));
 
         std::fs::remove_file(dir.path().join("ssh_host_ed25519_key")).expect("remove old key");
@@ -708,7 +779,12 @@ mod hot_reload_tests {
 
         let config = test_config(dir.path());
         let initial_keys = SftpConfig::load_host_keys(dir.path()).await.expect("initial key load");
-        let holder = SshConfigHolder::new(build_ssh_config(initial_keys, config.idle_timeout_secs, &config.banner));
+        let holder = SshConfigHolder::new(build_ssh_config(
+            initial_keys,
+            config.idle_timeout_secs,
+            &config.banner,
+            config.max_channels_per_connection,
+        ));
 
         let reloaded = holder.reload_from_config(&config).await.expect("reload host keys");
         assert_eq!(reloaded, None);
@@ -721,7 +797,12 @@ mod hot_reload_tests {
 
         let config = test_config(dir.path());
         let initial_keys = SftpConfig::load_host_keys(dir.path()).await.expect("initial key load");
-        let holder = SshConfigHolder::new(build_ssh_config(initial_keys, config.idle_timeout_secs, &config.banner));
+        let holder = SshConfigHolder::new(build_ssh_config(
+            initial_keys,
+            config.idle_timeout_secs,
+            &config.banner,
+            config.max_channels_per_connection,
+        ));
         assert!(matches!(holder.get().keys[0].algorithm(), russh::keys::Algorithm::Ed25519));
 
         std::fs::remove_file(dir.path().join("ssh_host_ed25519_key")).expect("remove old key");
@@ -762,6 +843,7 @@ async fn run_session<S>(
     watchdog_session_diag: Arc<SessionDiag>,
     cancel_token: CancellationToken,
     peer_addr: SocketAddr,
+    _connection_permit: OwnedSemaphorePermit,
 ) where
     S: StorageBackend + Send + Sync + 'static,
 {
@@ -931,6 +1013,30 @@ async fn drain_sessions(mut sessions: JoinSet<()>) {
     }
 }
 
+/// Channels that have been opened on a connection and not yet closed or
+/// finished running their SFTP subsystem. Shared with the subsystem task
+/// so the slot is released when the driver ends even if channel_close
+/// arrives first.
+type OpenChannels = Arc<Mutex<HashSet<u32>>>;
+
+fn empty_open_channels() -> OpenChannels {
+    Arc::new(Mutex::new(HashSet::new()))
+}
+
+fn register_channel(open_channels: &OpenChannels, channel: u32, limit: usize) -> bool {
+    let mut open = open_channels.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if open.len() >= limit {
+        return false;
+    }
+    open.insert(channel);
+    true
+}
+
+fn unregister_channel(open_channels: &OpenChannels, channel: u32) {
+    let mut open = open_channels.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    open.remove(&channel);
+}
+
 /// Per-connection SSH handler. Implements russh::server::Handler.
 ///
 /// Handles authentication against IAM and dispatches the SFTP subsystem.
@@ -951,6 +1057,14 @@ struct SshSessionHandler<S: StorageBackend> {
     /// Option because SSH permits multiple concurrent channels per
     /// connection (RFC 4254 section 5.1).
     channels: HashMap<ChannelId, Channel<Msg>>,
+
+    /// Every channel opened on this connection, including channels that
+    /// already entered subsystem_request and are not in `channels`.
+    /// Enforced against max_channels_per_connection.
+    open_channels: OpenChannels,
+
+    /// Maximum simultaneously open channels per connection.
+    max_channels_per_connection: usize,
 
     /// Whether write operations are rejected.
     read_only: bool,
@@ -987,6 +1101,11 @@ struct SshSessionHandler<S: StorageBackend> {
     /// from SftpServer.read_cache_in_use so all drivers contribute to
     /// one global total.
     read_cache_in_use: Arc<AtomicU64>,
+
+    /// Process-wide write-buffer budget in bytes and its shared
+    /// accumulator, forwarded to every per-channel SftpDriver.
+    write_buffer_limit: u64,
+    write_buffer_in_use: Arc<AtomicU64>,
 
     /// Per-session activity record. Stamped from auth_password and
     /// subsystem_request at session level, then handed to the per-session
@@ -1157,9 +1276,27 @@ impl<S: StorageBackend + Send + Sync + 'static> russh::server::Handler for SshSe
         _session: &mut Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         let id = channel.id();
-        self.channels.insert(id, channel);
+        let reject = if register_channel(&self.open_channels, id.into(), self.max_channels_per_connection) {
+            self.channels.insert(id, channel);
+            false
+        } else {
+            warn!(
+                event = EVENT_SFTP_SESSION_STATE,
+                component = LOG_COMPONENT_PROTOCOLS,
+                subsystem = LOG_SUBSYSTEM_SFTP_SERVER,
+                result = "channel_limit_reached",
+                peer = %self.peer_addr,
+                limit = self.max_channels_per_connection,
+                "sftp session state changed"
+            );
+            true
+        };
         async move {
-            reply.accept().await;
+            if reject {
+                reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            } else {
+                reply.accept().await;
+            }
             Ok(())
         }
     }
@@ -1170,7 +1307,9 @@ impl<S: StorageBackend + Send + Sync + 'static> russh::server::Handler for SshSe
         channel: ChannelId,
         _session: &mut Session,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        self.channels.remove(&channel);
+        if self.channels.remove(&channel).is_some() {
+            unregister_channel(&self.open_channels, channel.into());
+        }
         async { Ok(()) }
     }
 
@@ -1185,6 +1324,8 @@ impl<S: StorageBackend + Send + Sync + 'static> russh::server::Handler for SshSe
         // driver. None means "rejected synchronously. Just return Ok".
         struct RunInputs<S: StorageBackend> {
             stream: russh::ChannelStream<Msg>,
+            channel: u32,
+            open_channels: OpenChannels,
             storage: Arc<S>,
             session_context: SessionContext,
             read_only: bool,
@@ -1194,6 +1335,8 @@ impl<S: StorageBackend + Send + Sync + 'static> russh::server::Handler for SshSe
             read_cache_window: u64,
             read_cache_total_mem_limit: u64,
             read_cache_in_use: Arc<AtomicU64>,
+            write_buffer_limit: u64,
+            write_buffer_in_use: Arc<AtomicU64>,
             session_diag: Arc<SessionDiag>,
         }
 
@@ -1232,6 +1375,7 @@ impl<S: StorageBackend + Send + Sync + 'static> russh::server::Handler for SshSe
             let session_context = match self.session_context.clone() {
                 Some(ctx) => ctx,
                 None => {
+                    unregister_channel(&self.open_channels, channel_id.into());
                     error!(
                         event = EVENT_SFTP_SUBSYSTEM_STATE,
                         component = LOG_COMPONENT_PROTOCOLS,
@@ -1259,6 +1403,8 @@ impl<S: StorageBackend + Send + Sync + 'static> russh::server::Handler for SshSe
 
             Ok(Some(RunInputs {
                 stream: channel.into_stream(),
+                channel: channel_id.into(),
+                open_channels: Arc::clone(&self.open_channels),
                 storage: Arc::clone(&self.storage),
                 session_context,
                 read_only: self.read_only,
@@ -1268,12 +1414,16 @@ impl<S: StorageBackend + Send + Sync + 'static> russh::server::Handler for SshSe
                 read_cache_window: self.read_cache_window,
                 read_cache_total_mem_limit: self.read_cache_total_mem_limit,
                 read_cache_in_use: Arc::clone(&self.read_cache_in_use),
+                write_buffer_limit: self.write_buffer_limit,
+                write_buffer_in_use: Arc::clone(&self.write_buffer_in_use),
                 session_diag: Arc::clone(&self.session_diag),
             }))
         })();
 
         async move {
             if let Some(inputs) = inputs? {
+                let open_channels = Arc::clone(&inputs.open_channels);
+                let channel = inputs.channel;
                 // russh_sftp::server::run is async and spawns its own
                 // task internally. Awaiting the returned future ensures
                 // the spawn completes before subsystem_request returns.
@@ -1287,9 +1437,12 @@ impl<S: StorageBackend + Send + Sync + 'static> russh::server::Handler for SshSe
                     inputs.read_cache_window,
                     inputs.read_cache_total_mem_limit,
                     inputs.read_cache_in_use,
+                    inputs.write_buffer_limit,
+                    inputs.write_buffer_in_use,
                     inputs.session_diag,
                 );
                 russh_sftp::server::run(inputs.stream, driver).await;
+                unregister_channel(&open_channels, channel);
             }
             Ok(())
         }
@@ -1573,7 +1726,7 @@ mod tests {
 
     #[test]
     fn ssh_config_zombie_connection_protection() {
-        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS");
+        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS", None);
 
         // Idle timeout kills connections with no activity.
         assert_eq!(config.inactivity_timeout, Some(std::time::Duration::from_secs(600)),);
@@ -1586,7 +1739,7 @@ mod tests {
 
     #[test]
     fn ssh_config_has_zero_auth_rejection_delay() {
-        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS");
+        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS", None);
         assert_eq!(
             config.auth_rejection_time,
             std::time::Duration::from_secs(0),
@@ -1614,13 +1767,15 @@ mod tests {
         timeout(Duration::from_secs(30), async {
             let key = PrivateKey::from_openssh(super::hot_reload_tests::test_ed25519_pem()).expect("decode test SSH key");
             let trusted_host_key = key.public_key().clone();
-            let config = build_ssh_config(vec![key.clone()], 600, "SSH-2.0-RustFS");
+            let config = build_ssh_config(vec![key.clone()], 600, "SSH-2.0-RustFS", None);
             let peer_addr = "127.0.0.1:12345".parse().expect("test peer address");
             let handler = SshSessionHandler {
                 storage: Arc::new(DummyBackend::new()),
                 peer_addr,
                 session_context: None,
                 channels: HashMap::new(),
+                open_channels: empty_open_channels(),
+                max_channels_per_connection: DEFAULT_MAX_CHANNELS_PER_CONNECTION,
                 read_only: false,
                 part_size: super::super::test_support::TEST_PART_SIZE,
                 handles_per_session: DEFAULT_HANDLES_PER_SESSION,
@@ -1628,6 +1783,8 @@ mod tests {
                 read_cache_window: READ_CACHE_WINDOW_DEFAULT,
                 read_cache_total_mem_limit: READ_CACHE_TOTAL_MEM_DEFAULT,
                 read_cache_in_use: Arc::new(AtomicU64::new(0)),
+                write_buffer_limit: DEFAULT_WRITE_BUFFER_BYTES,
+                write_buffer_in_use: Arc::new(AtomicU64::new(0)),
                 session_diag: Arc::new(SessionDiag::new(peer_addr, peer_addr)),
             };
             let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
@@ -1670,8 +1827,107 @@ mod tests {
 
     #[test]
     fn ssh_config_advertises_only_password() {
-        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS");
+        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS", None);
         assert!(config.methods.contains(&MethodKind::Password));
         assert!(!config.methods.contains(&MethodKind::PublicKey));
+    }
+
+    #[test]
+    fn ssh_transport_allows_the_handler_to_enforce_large_channel_limits() {
+        let limit = russh::server::Config::default().max_channels + 1;
+        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS", Some(limit));
+        assert!(config.max_channels > limit);
+    }
+
+    #[test]
+    fn channel_limit_rejects_excess_and_releases_slots() {
+        let channels = empty_open_channels();
+        assert!(register_channel(&channels, 1, 2));
+        assert!(register_channel(&channels, 2, 2));
+        assert!(!register_channel(&channels, 3, 2));
+        unregister_channel(&channels, 1);
+        assert!(register_channel(&channels, 3, 2));
+        unregister_channel(&channels, 2);
+        unregister_channel(&channels, 3);
+        assert!(register_channel(&channels, 4, 2));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accept_loop_bounds_connections_by_max_connections() {
+        use crate::common::dummy_storage::DummyBackend;
+        use std::path::Path;
+        use tokio::net::TcpStream;
+
+        let guard = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let addr = guard.local_addr().expect("local addr");
+        drop(guard);
+        let key = PrivateKey::from_openssh(super::hot_reload_tests::test_ed25519_pem()).expect("decode test key");
+        let mut config = super::hot_reload_tests::test_config(Path::new("."));
+        config.bind_addr = addr;
+        config.max_connections = Some(1);
+        let server = Arc::new(SftpServer::new(config, DummyBackend::new(), vec![key]).expect("build server"));
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let serving = {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move { server.start(shutdown_rx).await })
+        };
+
+        let first = loop {
+            match TcpStream::connect(addr).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let live = |server: &SftpServer<DummyBackend>| {
+            server
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .filter(|weak| weak.strong_count() > 0)
+                .count()
+        };
+        timeout(Duration::from_secs(5), async {
+            while live(&server) < 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("first connection was not accepted");
+
+        let second = TcpStream::connect(addr).await.expect("connect second");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(live(&server), 1, "second connection was served while the cap was saturated");
+
+        drop(first);
+        timeout(Duration::from_secs(5), async {
+            while server
+                .session_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len()
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("second connection was never accepted after the cap freed");
+
+        drop(second);
+        timeout(Duration::from_secs(5), async {
+            while live(&server) > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("sessions did not end after disconnect");
+        shutdown_tx.send(()).expect("signal server");
+        timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("server did not stop")
+            .expect("server task panicked")
+            .expect("server did not shut down cleanly");
     }
 }

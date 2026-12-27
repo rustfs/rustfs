@@ -30,7 +30,7 @@ use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{EVENT_ADMIN_ROUTER_STATE, LOG_COMPONENT_ADMIN};
 use crate::admin::runtime_sources::{app_context_from_envelope, current_notification_system, object_store_from_envelope};
 use crate::admin::storage_api::access::{authorize_owned_request, spawn_traced};
-use crate::admin::storage_api::runtime::PeerRestClient;
+use crate::admin::storage_api::runtime::{PeerLiveEventsFilter, PeerRestClient};
 use crate::admin::utils::{query_value_exact, query_values_exact};
 use crate::app::RequestEnvelope;
 use crate::auth::get_session_token;
@@ -42,7 +42,9 @@ use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use matchit::Params;
 use rustfs_notify::{Event as NotificationEvent, notification_system};
 use rustfs_policy::policy::action::{Action, S3Action};
-use rustfs_s3_types::{Body, EventName, S3Error, S3ErrorCode, S3Result, StdError};
+use rustfs_s3_types::{Body, EventName, S3Error, S3ErrorCode, S3Result, StdError, s3_error};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Duration;
 use tokio_stream::wrappers::ReceiverStream;
@@ -170,6 +172,7 @@ struct PeerLiveEventsQuery {
     supports_reset_replay: bool,
     incarnation_id: String,
     head_only: bool,
+    filter: PeerLiveEventsFilter,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +204,7 @@ impl RemoteLiveEventSource for PeerRestClient {
                     query.supports_reset_replay,
                     query.incarnation_id,
                     query.head_only,
+                    query.filter,
                 )
                 .await
                 .map_err(|err| err.to_string())?;
@@ -273,6 +277,104 @@ const LISTEN_NOTIFICATION_PEER_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 const LISTEN_NOTIFICATION_PEER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Maximum number of concurrent live-event streams per node.
+const LISTEN_NOTIFICATION_MAX_CONCURRENCY: usize = 128;
+
+/// Maximum number of concurrent live-event streams per authenticated principal.
+const LISTEN_NOTIFICATION_MAX_CONCURRENCY_PER_PRINCIPAL: usize = 16;
+
+static LISTEN_NOTIFICATION_ADMISSION: ListenNotificationAdmission = ListenNotificationAdmission::const_new(
+    LISTEN_NOTIFICATION_MAX_CONCURRENCY,
+    LISTEN_NOTIFICATION_MAX_CONCURRENCY_PER_PRINCIPAL,
+);
+
+#[derive(Debug)]
+struct ListenNotificationAdmissionState {
+    active_total: usize,
+    active_by_principal: BTreeMap<String, usize>,
+}
+
+#[derive(Debug)]
+struct ListenNotificationAdmission {
+    max_global: usize,
+    max_per_principal: usize,
+    state: Mutex<ListenNotificationAdmissionState>,
+}
+
+#[derive(Debug)]
+struct ListenNotificationPermit {
+    admission: &'static ListenNotificationAdmission,
+    principal: String,
+}
+
+impl ListenNotificationAdmission {
+    const fn const_new(max_global: usize, max_per_principal: usize) -> Self {
+        Self {
+            max_global,
+            max_per_principal,
+            state: Mutex::new(ListenNotificationAdmissionState {
+                active_total: 0,
+                active_by_principal: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn try_acquire(&'static self, principal: &str) -> S3Result<ListenNotificationPermit> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let principal_active = state.active_by_principal.get(principal).copied().unwrap_or(0);
+        if principal_active >= self.max_per_principal {
+            return Err(s3_error!(
+                SlowDown,
+                "live event listener per-principal concurrency limit of {} is exhausted",
+                self.max_per_principal
+            ));
+        }
+        if state.active_total >= self.max_global {
+            return Err(s3_error!(
+                SlowDown,
+                "live event listener concurrency limit of {} is exhausted",
+                self.max_global
+            ));
+        }
+        state.active_total += 1;
+        *state.active_by_principal.entry(principal.to_owned()).or_insert(0) += 1;
+        Ok(ListenNotificationPermit {
+            admission: self,
+            principal: principal.to_owned(),
+        })
+    }
+
+    #[cfg(test)]
+    fn active_total(&self) -> usize {
+        self.state.lock().unwrap_or_else(|err| err.into_inner()).active_total
+    }
+
+    #[cfg(test)]
+    fn active_for_principal(&self, principal: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .active_by_principal
+            .get(principal)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for ListenNotificationPermit {
+    fn drop(&mut self) {
+        let mut state = self.admission.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.active_total = state.active_total.saturating_sub(1);
+        if let Some(count) = state.active_by_principal.get_mut(&self.principal) {
+            if *count <= 1 {
+                state.active_by_principal.remove(&self.principal);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 impl PeerLiveEventCursorState {
     fn take_deferred_prime_gap(&mut self) -> bool {
         if self.primed && self.deferred_prime_gap_pending {
@@ -290,16 +392,26 @@ impl PeerLiveEventCursorState {
             supports_reset_replay: true,
             incarnation_id: self.incarnation_id.clone().unwrap_or_default(),
             head_only: true,
+            filter: PeerLiveEventsFilter::default(),
         }
     }
 
-    fn poll_query(&self) -> PeerLiveEventsQuery {
+    fn poll_query(&self, filter: &ListenNotificationFilter) -> PeerLiveEventsQuery {
+        let event_mask_lo = u64::try_from(filter.event_mask & u128::from(u64::MAX)).unwrap_or_default();
+        let event_mask_hi = u64::try_from(filter.event_mask >> 64).unwrap_or_default();
         PeerLiveEventsQuery {
             after_sequence: self.next_sequence,
             limit: LISTEN_NOTIFICATION_PEER_BATCH_LIMIT,
             supports_reset_replay: true,
             incarnation_id: self.incarnation_id.clone().unwrap_or_default(),
             head_only: false,
+            filter: PeerLiveEventsFilter {
+                bucket: filter.bucket.clone().unwrap_or_default(),
+                prefix: filter.prefix.clone().unwrap_or_default(),
+                suffix: filter.suffix.clone().unwrap_or_default(),
+                event_mask_lo,
+                event_mask_hi,
+            },
         }
     }
 
@@ -417,33 +529,13 @@ fn listen_notification_keepalive_plan(uri: &Uri) -> S3Result<(Duration, Bytes)> 
 }
 
 fn event_matches_listen_notification(event: &NotificationEvent, filter: &ListenNotificationFilter) -> bool {
-    if let Some(bucket) = &filter.bucket
-        && event.s3.bucket.name != *bucket
-    {
-        return false;
-    }
-
-    if filter.event_mask != 0 && event.event_name.mask() & filter.event_mask == 0 {
-        return false;
-    }
-
-    let object_key = urlencoding::decode(&event.s3.object.key)
-        .map(|decoded| decoded.into_owned())
-        .unwrap_or_else(|_| event.s3.object.key.clone());
-
-    if let Some(prefix) = &filter.prefix
-        && !object_key.starts_with(prefix)
-    {
-        return false;
-    }
-
-    if let Some(suffix) = &filter.suffix
-        && !object_key.ends_with(suffix)
-    {
-        return false;
-    }
-
-    true
+    rustfs_notify::LiveEventFilter::matches_parts(
+        filter.bucket.as_deref(),
+        filter.prefix.as_deref(),
+        filter.suffix.as_deref(),
+        filter.event_mask,
+        event,
+    )
 }
 
 fn serialize_listen_notification_gap(skipped: Option<u64>) -> Bytes {
@@ -502,7 +594,16 @@ struct ListenNotificationAuthorization {
     action: Action,
     bucket_incarnation: Option<(String, uuid::Uuid)>,
     keystone_credentials: Option<rustfs_credentials::Credentials>,
+    principal: String,
     refresh_at: tokio::time::Instant,
+}
+
+fn listener_principal(credentials: &rustfs_credentials::Credentials) -> String {
+    if (credentials.is_temp() || credentials.is_service_account()) && !credentials.parent_user.is_empty() {
+        credentials.parent_user.clone()
+    } else {
+        credentials.access_key.clone()
+    }
 }
 
 impl ListenNotificationAuthorization {
@@ -517,11 +618,21 @@ impl ListenNotificationAuthorization {
             } else {
                 None
             };
+            let keystone_credentials = rustfs_keystone::KEYSTONE_CREDENTIALS.try_with(Clone::clone).ok().flatten();
+            let principal = envelope
+                .req_info()
+                .and_then(|info| info.cred.as_ref())
+                .map(listener_principal)
+                .or_else(|| envelope.credentials().map(|credentials| credentials.access_key().to_owned()))
+                .or_else(|| keystone_credentials.as_ref().map(listener_principal))
+                .filter(|principal| !principal.is_empty())
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::AccessDenied, "listener identity is unavailable"))?;
             Ok(Self {
                 envelope,
                 action,
                 bucket_incarnation,
-                keystone_credentials: rustfs_keystone::KEYSTONE_CREDENTIALS.try_with(Clone::clone).ok().flatten(),
+                keystone_credentials,
+                principal,
                 refresh_at: tokio::time::Instant::now(),
             })
         })
@@ -792,7 +903,7 @@ where
                 fetched_pages += 1;
                 let batch = match tokio::time::timeout(
                     LISTEN_NOTIFICATION_PEER_RPC_TIMEOUT,
-                    peer.client.fetch_live_events(peer.state.poll_query()),
+                    peer.client.fetch_live_events(peer.state.poll_query(filter)),
                 )
                 .await
                 {
@@ -931,7 +1042,16 @@ where
 async fn build_listen_notification_response(
     uri: &Uri,
     bucket: Option<&str>,
+    authorization: ListenNotificationAuthorization,
+) -> S3Result<AdminResponse> {
+    build_listen_notification_response_with_admission(uri, bucket, authorization, &LISTEN_NOTIFICATION_ADMISSION).await
+}
+
+async fn build_listen_notification_response_with_admission(
+    uri: &Uri,
+    bucket: Option<&str>,
     mut authorization: ListenNotificationAuthorization,
+    admission: &'static ListenNotificationAdmission,
 ) -> S3Result<AdminResponse> {
     let (interval_duration, payload) = listen_notification_keepalive_plan(uri)?;
     if interval_duration.is_zero() {
@@ -941,6 +1061,7 @@ async fn build_listen_notification_response(
         ));
     }
     let filter = parse_listen_notification_filter(uri, bucket)?;
+    let listener_permit = admission.try_acquire(&authorization.principal)?;
     let mut live_events = notification_system().map(|system| system.subscribe_live_events());
     let mut peer_live_events = list_remote_live_event_peers();
 
@@ -958,6 +1079,7 @@ async fn build_listen_notification_response(
     let body = Body::from_stream(ReceiverStream::new(rx));
 
     spawn_traced(async move {
+        let _listener_permit = listener_permit;
         let mut authorization_ticker = tokio::time::interval(LISTEN_AUTH_REFRESH_INTERVAL);
         let mut ticker = tokio::time::interval(interval_duration);
         let mut peer_ticker = tokio::time::interval(LISTEN_NOTIFICATION_PEER_POLL_INTERVAL);

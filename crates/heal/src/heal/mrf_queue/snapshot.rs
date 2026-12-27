@@ -339,7 +339,7 @@ fn recovery_read_timed_out(message: &'static str) -> SnapshotError {
     SnapshotError::Read(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
 }
 
-fn is_incomplete_scan_error(error: &SnapshotError) -> bool {
+pub(super) fn is_incomplete_scan_error(error: &SnapshotError) -> bool {
     match error {
         SnapshotError::Read(err) => err.kind() == std::io::ErrorKind::TimedOut,
         SnapshotError::Disk(EcstoreDiskError::Timeout | EcstoreDiskError::DiskOngoingReq | EcstoreDiskError::SourceStalled) => {

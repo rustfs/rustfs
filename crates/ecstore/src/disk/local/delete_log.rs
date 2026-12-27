@@ -551,6 +551,101 @@ fn segment_name(seq: u64) -> String {
     format!("{SEGMENT_PREFIX}{seq:016x}")
 }
 
+#[cfg(unix)]
+fn open_dir_at(parent: &File, name: &str) -> io::Result<Option<File>> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use rustix::io::Errno;
+    match openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(File::from(fd))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::NOTDIR) => match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => Err(io::Error::from_raw_os_error(libc::ELOOP)),
+            Err(Errno::NOENT) => Ok(None),
+            _ => Err(io::Error::from(Errno::NOTDIR)),
+        },
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn fsync_file_at(dir: &File, name: &str) -> io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use rustix::io::Errno;
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {
+            match openat(
+                dir,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let file = File::from(fd);
+                    if file.metadata()?.is_file() {
+                        file.sync_all()?;
+                    }
+                    Ok(())
+                }
+                Err(Errno::NOENT) => Ok(()),
+                Err(err) => Err(err.into()),
+            }
+        }
+        Ok(_) | Err(Errno::NOENT) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn read_regular_at(dir: &File, name: &str) -> io::Result<Option<Vec<u8>>> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use rustix::io::Errno;
+    use std::io::Read as _;
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {
+            match openat(
+                dir,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let mut file = File::from(fd);
+                    if !file.metadata()?.is_file() {
+                        return Err(io::Error::new(ErrorKind::InvalidData, format!("{name} is not a regular file")));
+                    }
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)?;
+                    Ok(Some(bytes))
+                }
+                Err(Errno::NOENT) => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        }
+        Ok(_) => Err(io::Error::new(ErrorKind::InvalidData, format!("{name} is not a regular file"))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn install_replay_file_at(log_dir: &Path, dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
+    if let Some(existing) = read_regular_at(dir, name)?
+        && existing == bytes
+    {
+        return fsync_file_at(dir, name);
+    }
+    let mut staged = tempfile::Builder::new().prefix(REPLAY_STAGE_PREFIX).tempfile_in(log_dir)?;
+    std::io::Write::write_all(&mut staged, bytes)?;
+    staged.as_file().sync_all()?;
+    rustix::fs::renameat(rustix::fs::CWD, staged.path(), dir, name).map_err(io::Error::from)?;
+    Ok(())
+}
+
 fn fsync_dir(path: &Path) -> io::Result<()> {
     match File::open(path) {
         Ok(dir) => dir.sync_all(),
@@ -1539,23 +1634,62 @@ impl os::LoggedDeleteHandover for PendingHandover {
 /// Syncs every file and directory the fast path may have touched for the
 /// transaction, so the state is what the legacy barriers would have left.
 fn sync_transaction_state(object_dir: &Path, bucket_dir: &Path, transaction: Uuid, data_dir: Option<Uuid>) -> io::Result<()> {
-    let tx_dir = object_dir.join(transaction.to_string());
-    for name in [PREPARED, STORAGE_FORMAT_FILE_BACKUP, TARGET, DELETE_QUORUM_COMMITTED_FILE] {
-        fsync_file(&tx_dir.join(name))?;
-    }
-    fsync_dir(&tx_dir)?;
-    if let Some(data_dir) = data_dir {
-        let data_path = object_dir.join(data_dir.to_string());
-        for prefix in [RESERVED_DELETE_DATA_DIR_MARKER_PREFIX, RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX] {
-            fsync_file(&data_path.join(format!("{prefix}{transaction}")))?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        use rustix::io::Errno;
+        match open(
+            object_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let object_fd = File::from(fd);
+                let tx_name = transaction.to_string();
+                if let Some(tx_fd) = open_dir_at(&object_fd, &tx_name)? {
+                    for name in [PREPARED, STORAGE_FORMAT_FILE_BACKUP, TARGET, DELETE_QUORUM_COMMITTED_FILE] {
+                        fsync_file_at(&tx_fd, name)?;
+                    }
+                    tx_fd.sync_all()?;
+                }
+                if let Some(data_dir) = data_dir
+                    && let Some(data_fd) = open_dir_at(&object_fd, &data_dir.to_string())?
+                {
+                    for prefix in [RESERVED_DELETE_DATA_DIR_MARKER_PREFIX, RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX] {
+                        fsync_file_at(&data_fd, &format!("{prefix}{transaction}"))?;
+                    }
+                    data_fd.sync_all()?;
+                }
+                fsync_file_at(&object_fd, STORAGE_FORMAT_FILE)?;
+            }
+            Err(Errno::NOENT) => {}
+            Err(err) => return Err(err.into()),
         }
-        fsync_dir(&data_path)?;
+        for dir in object_dir.ancestors().take_while(|dir| dir.starts_with(bucket_dir)) {
+            fsync_dir(dir)?;
+        }
+        Ok(())
     }
-    fsync_file(&object_dir.join(STORAGE_FORMAT_FILE))?;
-    for dir in object_dir.ancestors().take_while(|dir| dir.starts_with(bucket_dir)) {
-        fsync_dir(dir)?;
+    #[cfg(not(unix))]
+    {
+        let tx_dir = object_dir.join(transaction.to_string());
+        for name in [PREPARED, STORAGE_FORMAT_FILE_BACKUP, TARGET, DELETE_QUORUM_COMMITTED_FILE] {
+            fsync_file(&tx_dir.join(name))?;
+        }
+        fsync_dir(&tx_dir)?;
+        if let Some(data_dir) = data_dir {
+            let data_path = object_dir.join(data_dir.to_string());
+            for prefix in [RESERVED_DELETE_DATA_DIR_MARKER_PREFIX, RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX] {
+                fsync_file(&data_path.join(format!("{prefix}{transaction}")))?;
+            }
+            fsync_dir(&data_path)?;
+        }
+        fsync_file(&object_dir.join(STORAGE_FORMAT_FILE))?;
+        for dir in object_dir.ancestors().take_while(|dir| dir.starts_with(bucket_dir)) {
+            fsync_dir(dir)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn create_segment(dir: &Path, seq: u64, len: u64) -> io::Result<Arc<Segment>> {
@@ -1874,96 +2008,224 @@ fn rebuild_transaction(
         return Ok(None);
     }
 
-    let tx_dir = object.join(intent.transaction.to_string());
-    let existing = match std::fs::symlink_metadata(&tx_dir) {
-        Ok(meta) if meta.is_dir() => true,
-        Err(err) if err.kind() == ErrorKind::NotFound => false,
-        Ok(_) => return Err(io::Error::new(ErrorKind::InvalidData, "delete log transaction is not a directory")),
-        Err(err) => return Err(err),
-    };
-    let receipt_path = tx_dir.join(DELETE_QUORUM_COMMITTED_FILE);
-    let receipt = read_regular(&receipt_path)?;
-    let mut torn_receipt = false;
-    let matching_receipt = match receipt.as_deref() {
-        None => false,
-        Some(bytes) => match receipt_matches_logged_intent(bytes, &journal) {
-            Some(true) => true,
-            None => {
-                torn_receipt = true;
-                false
+    let tx_name = intent.transaction.to_string();
+    #[cfg(unix)]
+    let object_fd = File::from(
+        rustix::fs::open(
+            &object,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    #[cfg(unix)]
+    let committed = {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, renameat, statat, unlinkat};
+        use rustix::io::Errno;
+        let existing = match statat(&object_fd, tx_name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => true,
+            Err(Errno::NOENT) => false,
+            Ok(_) => return Err(io::Error::new(ErrorKind::InvalidData, "delete log transaction is not a directory")),
+            Err(err) => return Err(err.into()),
+        };
+        let committed = if existing {
+            let tx_fd = open_dir_at(&object_fd, &tx_name)?
+                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "delete log transaction directory disappeared"))?;
+            let receipt = read_regular_at(&tx_fd, DELETE_QUORUM_COMMITTED_FILE)?;
+            let mut torn_receipt = false;
+            let matching_receipt = match receipt.as_deref() {
+                None => false,
+                Some(bytes) => match receipt_matches_logged_intent(bytes, &journal) {
+                    Some(true) => true,
+                    None => {
+                        torn_receipt = true;
+                        false
+                    }
+                    _ => return Err(io::Error::new(ErrorKind::InvalidData, "delete log conflicts with a legacy receipt")),
+                },
+            };
+            let committed = committed || matching_receipt;
+            if let Some(bytes) = read_regular_at(&tx_fd, PREPARED)?
+                && let Ok(existing) = serde_json::from_slice::<crate::disk::DeleteRecoveryJournal>(&bytes)
+                && existing != journal
+            {
+                return Err(io::Error::new(ErrorKind::InvalidData, "delete log conflicts with a legacy journal"));
             }
-            _ => return Err(io::Error::new(ErrorKind::InvalidData, "delete log conflicts with a legacy receipt")),
-        },
-    };
-    let committed = committed || matching_receipt;
-    if existing {
-        let prepared_path = tx_dir.join(PREPARED);
-        if let Some(bytes) = read_regular(&prepared_path)?
-            && let Ok(existing) = serde_json::from_slice::<crate::disk::DeleteRecoveryJournal>(&bytes)
-            && existing != journal
-        {
-            return Err(io::Error::new(ErrorKind::InvalidData, "delete log conflicts with a legacy journal"));
-        }
-        for (name, bytes) in [
-            (PREPARED, Some(intent.prepared.as_slice())),
-            (STORAGE_FORMAT_FILE_BACKUP, Some(intent.original.as_slice())),
-            (TARGET, intent.target.as_deref()),
-        ] {
-            if let Some(bytes) = bytes {
-                let path = tx_dir.join(name);
-                // A prior valid journal was checked above. Preserve a
-                // different, readable metadata file as conflicting evidence.
-                if name != PREPARED
-                    && read_regular(&path)?.is_some_and(|existing| existing != bytes && FileMeta::load(&existing).is_ok())
-                {
-                    return Err(io::Error::new(ErrorKind::InvalidData, "delete log conflicts with legacy metadata"));
+            for (name, bytes) in [
+                (PREPARED, Some(intent.prepared.as_slice())),
+                (STORAGE_FORMAT_FILE_BACKUP, Some(intent.original.as_slice())),
+                (TARGET, intent.target.as_deref()),
+            ] {
+                if let Some(bytes) = bytes {
+                    // A prior valid journal was checked above. Preserve a
+                    // different, readable metadata file as conflicting evidence.
+                    if name != PREPARED
+                        && read_regular_at(&tx_fd, name)?
+                            .is_some_and(|existing| existing != bytes && FileMeta::load(&existing).is_ok())
+                    {
+                        return Err(io::Error::new(ErrorKind::InvalidData, "delete log conflicts with legacy metadata"));
+                    }
+                    install_replay_file_at(log_dir, &tx_fd, name, bytes)?;
                 }
-                install_replay_file(log_dir, &path, bytes, true)?;
             }
-        }
-        if matching_receipt {
-            fsync_file(&receipt_path)?;
-        } else if committed {
-            install_replay_file(log_dir, &receipt_path, &intent.prepared, true)?;
-        } else if torn_receipt {
-            std::fs::remove_file(&receipt_path)?;
-        }
-        fsync_dir(&tx_dir)?;
-    } else {
-        let stage = tempfile::Builder::new().prefix(REPLAY_STAGE_PREFIX).tempdir_in(log_dir)?;
-        write_synced(&stage.path().join(PREPARED), &intent.prepared)?;
-        write_synced(&stage.path().join(STORAGE_FORMAT_FILE_BACKUP), &intent.original)?;
-        if let Some(target) = &intent.target {
-            write_synced(&stage.path().join(TARGET), target)?;
-        }
+            if matching_receipt {
+                fsync_file_at(&tx_fd, DELETE_QUORUM_COMMITTED_FILE)?;
+            } else if committed {
+                install_replay_file_at(log_dir, &tx_fd, DELETE_QUORUM_COMMITTED_FILE, &intent.prepared)?;
+            } else if torn_receipt {
+                unlinkat(&tx_fd, DELETE_QUORUM_COMMITTED_FILE, AtFlags::empty()).map_err(io::Error::from)?;
+            }
+            tx_fd.sync_all()?;
+            committed
+        } else {
+            let stage = tempfile::Builder::new().prefix(REPLAY_STAGE_PREFIX).tempdir_in(log_dir)?;
+            write_synced(&stage.path().join(PREPARED), &intent.prepared)?;
+            write_synced(&stage.path().join(STORAGE_FORMAT_FILE_BACKUP), &intent.original)?;
+            if let Some(target) = &intent.target {
+                write_synced(&stage.path().join(TARGET), target)?;
+            }
+            if committed {
+                std::fs::hard_link(stage.path().join(PREPARED), stage.path().join(DELETE_QUORUM_COMMITTED_FILE))?;
+            }
+            fsync_dir(stage.path())?;
+            renameat(rustix::fs::CWD, stage.path(), &object_fd, tx_name.as_str()).map_err(io::Error::from)?;
+            committed
+        };
+        touched.insert(log_dir.to_path_buf());
+        touched.insert(object);
         if committed {
-            std::fs::hard_link(stage.path().join(PREPARED), stage.path().join(DELETE_QUORUM_COMMITTED_FILE))?;
-        }
-        fsync_dir(stage.path())?;
-        std::fs::rename(stage.path(), &tx_dir)?;
-    }
-    touched.insert(log_dir.to_path_buf());
-    touched.insert(object.clone());
-    if committed {
-        match (&intent.target, current.as_deref()) {
-            (None, Some(_)) => std::fs::remove_file(&xl)?,
-            (Some(target), present) if present != Some(target.as_slice()) => install_replay_file(log_dir, &xl, target, true)?,
-            _ => {}
-        }
-    }
-    if let Some(data_dir) = intent.data_dir {
-        let data_path = object.join(data_dir.to_string());
-        if std::fs::symlink_metadata(&data_path).is_ok_and(|meta| meta.is_dir()) {
-            let reserved = data_path.join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{}", intent.transaction));
-            let recovery = data_path.join(format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{}", intent.transaction));
-            if !reserved.exists() && !recovery.exists() {
-                write_synced(&reserved, &[])?;
+            match (&intent.target, current.as_deref()) {
+                (None, Some(_)) => std::fs::remove_file(&xl)?,
+                (Some(target), present) if present != Some(target.as_slice()) => install_replay_file(log_dir, &xl, target, true)?,
+                _ => {}
             }
-            fsync_file(&reserved)?;
-            fsync_file(&recovery)?;
-            touched.insert(data_path);
         }
-    }
+        if let Some(data_dir) = intent.data_dir {
+            let dd_name = data_dir.to_string();
+            if statat(&object_fd, dd_name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory)
+                && let Some(data_fd) = open_dir_at(&object_fd, &dd_name)?
+            {
+                let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{}", intent.transaction);
+                let recovery = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{}", intent.transaction);
+                let has_reserved = statat(&data_fd, reserved.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
+                let has_recovery = statat(&data_fd, recovery.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
+                if !has_reserved && !has_recovery {
+                    let marker = File::from(
+                        openat(
+                            &data_fd,
+                            reserved.as_str(),
+                            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::from_raw_mode(0o666),
+                        )
+                        .map_err(io::Error::from)?,
+                    );
+                    marker.sync_all()?;
+                }
+                fsync_file_at(&data_fd, &reserved)?;
+                fsync_file_at(&data_fd, &recovery)?;
+                data_fd.sync_all()?;
+            }
+        }
+        committed
+    };
+    #[cfg(not(unix))]
+    let committed = {
+        let tx_dir = object.join(&tx_name);
+        let existing = match std::fs::symlink_metadata(&tx_dir) {
+            Ok(meta) if meta.is_dir() => true,
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
+            Ok(_) => return Err(io::Error::new(ErrorKind::InvalidData, "delete log transaction is not a directory")),
+            Err(err) => return Err(err),
+        };
+        let receipt_path = tx_dir.join(DELETE_QUORUM_COMMITTED_FILE);
+        let receipt = read_regular(&receipt_path)?;
+        let mut torn_receipt = false;
+        let matching_receipt = match receipt.as_deref() {
+            None => false,
+            Some(bytes) => match receipt_matches_logged_intent(bytes, &journal) {
+                Some(true) => true,
+                None => {
+                    torn_receipt = true;
+                    false
+                }
+                _ => return Err(io::Error::new(ErrorKind::InvalidData, "delete log conflicts with a legacy receipt")),
+            },
+        };
+        let committed = committed || matching_receipt;
+        if existing {
+            let prepared_path = tx_dir.join(PREPARED);
+            if let Some(bytes) = read_regular(&prepared_path)?
+                && let Ok(existing) = serde_json::from_slice::<crate::disk::DeleteRecoveryJournal>(&bytes)
+                && existing != journal
+            {
+                return Err(io::Error::new(ErrorKind::InvalidData, "delete log conflicts with a legacy journal"));
+            }
+            for (name, bytes) in [
+                (PREPARED, Some(intent.prepared.as_slice())),
+                (STORAGE_FORMAT_FILE_BACKUP, Some(intent.original.as_slice())),
+                (TARGET, intent.target.as_deref()),
+            ] {
+                if let Some(bytes) = bytes {
+                    let path = tx_dir.join(name);
+                    // A prior valid journal was checked above. Preserve a
+                    // different, readable metadata file as conflicting evidence.
+                    if name != PREPARED
+                        && read_regular(&path)?.is_some_and(|existing| existing != bytes && FileMeta::load(&existing).is_ok())
+                    {
+                        return Err(io::Error::new(ErrorKind::InvalidData, "delete log conflicts with legacy metadata"));
+                    }
+                    install_replay_file(log_dir, &path, bytes, true)?;
+                }
+            }
+            if matching_receipt {
+                fsync_file(&receipt_path)?;
+            } else if committed {
+                install_replay_file(log_dir, &receipt_path, &intent.prepared, true)?;
+            } else if torn_receipt {
+                std::fs::remove_file(&receipt_path)?;
+            }
+            fsync_dir(&tx_dir)?;
+        } else {
+            let stage = tempfile::Builder::new().prefix(REPLAY_STAGE_PREFIX).tempdir_in(log_dir)?;
+            write_synced(&stage.path().join(PREPARED), &intent.prepared)?;
+            write_synced(&stage.path().join(STORAGE_FORMAT_FILE_BACKUP), &intent.original)?;
+            if let Some(target) = &intent.target {
+                write_synced(&stage.path().join(TARGET), target)?;
+            }
+            if committed {
+                std::fs::hard_link(stage.path().join(PREPARED), stage.path().join(DELETE_QUORUM_COMMITTED_FILE))?;
+            }
+            fsync_dir(stage.path())?;
+            std::fs::rename(stage.path(), &tx_dir)?;
+        }
+        touched.insert(log_dir.to_path_buf());
+        touched.insert(object.clone());
+        if committed {
+            match (&intent.target, current.as_deref()) {
+                (None, Some(_)) => std::fs::remove_file(&xl)?,
+                (Some(target), present) if present != Some(target.as_slice()) => install_replay_file(log_dir, &xl, target, true)?,
+                _ => {}
+            }
+        }
+        if let Some(data_dir) = intent.data_dir {
+            let data_path = object.join(data_dir.to_string());
+            if std::fs::symlink_metadata(&data_path).is_ok_and(|meta| meta.is_dir()) {
+                let reserved = data_path.join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{}", intent.transaction));
+                let recovery = data_path.join(format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{}", intent.transaction));
+                if !reserved.exists() && !recovery.exists() {
+                    write_synced(&reserved, &[])?;
+                }
+                fsync_file(&reserved)?;
+                fsync_file(&recovery)?;
+                touched.insert(data_path);
+            }
+        }
+        committed
+    };
     Ok(Some(committed))
 }
 

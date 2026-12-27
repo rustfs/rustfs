@@ -13,20 +13,55 @@
 # limitations under the License.
 
 services:
+  # One-shot ownership fix for host bind mounts used by the non-root source image.
+  rustfs-init:
+    image: rustfs/rustfs:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.source
+      args:
+        TARGETPLATFORM: linux/amd64
+    user: "0:0"
+    environment:
+      RUSTFS_HOST_UID: "${RUSTFS_HOST_UID:-10001}"
+      RUSTFS_HOST_GID: "${RUSTFS_HOST_GID:-10001}"
+    entrypoint:
+      - /bin/sh
+      - -lc
+      - |
+          set -eu
+          uid="$${RUSTFS_HOST_UID:-10001}"
+          gid="$${RUSTFS_HOST_GID:-10001}"
+          case "$$uid" in
+            ""|*[!0-9]*) echo "RUSTFS_HOST_UID must be a non-negative integer" >&2; exit 1 ;;
+          esac
+          case "$$gid" in
+            ""|*[!0-9]*) echo "RUSTFS_HOST_GID must be a non-negative integer" >&2; exit 1 ;;
+          esac
+          mkdir -p /data /app/logs
+          chown -Rh -- "$$uid:$$gid" /data /app/logs
+    volumes:
+      - ./deploy/data/pro:/data
+      - ./deploy/logs:/app/logs
+    networks:
+      - rustfs-network
+    restart: "no"
+
   # RustFS main service
   rustfs:
     security_opt:
       - "no-new-privileges:true"
     image: rustfs/rustfs:latest
     container_name: rustfs-server
-    # An explicit TLS path requires certificates. Keep an empty development mount on HTTP.
+    user: "${RUSTFS_HOST_UID:-10001}:${RUSTFS_HOST_GID:-10001}"
+    # Keep the default mount with only deploy/certs/README.md on HTTP.
     entrypoint:
       - /bin/sh
       - -ec
       - |
         if [ -z "$${RUSTFS_TLS_PATH:-}" ]; then
           files=$$(ls -A /opt/tls)
-          if [ -n "$$files" ]; then export RUSTFS_TLS_PATH=/opt/tls; fi
+          if [ -n "$$files" ] && [ "$$files" != README.md ]; then export RUSTFS_TLS_PATH=/opt/tls; fi
         fi
         exec /etc/rustfs/entrypoint.sh "$$@"
       - --
@@ -62,16 +97,16 @@ services:
     volumes:
       - ./deploy/data/pro:/data
       - ./deploy/logs:/app/logs
-      # A populated mount enables TLS. Set RUSTFS_HEALTHCHECK_HOST to a server
+      # Adding certificates enables TLS. Set RUSTFS_HEALTHCHECK_HOST to a server
       # SAN and RUSTFS_HEALTHCHECK_CA to override the mounted ca.crt.
       # Mount the following files:
       # - /opt/tls/ca.crt
       # - /opt/tls/rustfs_cert.pem
       # - /opt/tls/rustfs_key.pem
-      - ./deploy/data/certs/:/opt/tls
+      - ./deploy/certs/:/opt/tls
       # Permission baseline:
-      # - default RustFS runtime user is 10001:10001
-      # - ensure host mounts are writable by that user, or run with host-matched user
+      # - rustfs-init grants /data and /app/logs to RUSTFS_HOST_UID:RUSTFS_HOST_GID (default 10001:10001)
+      # - keep TLS files under /opt/tls readable by that user
     networks:
       - rustfs-network
     restart: unless-stopped
@@ -85,7 +120,7 @@ services:
           tls=$${RUSTFS_TLS_PATH:-}
           if [ -z "$$tls" ] && [ -d /opt/tls ]; then
             files=$$(ls -A /opt/tls)
-            if [ -n "$$files" ]; then tls=/opt/tls; fi
+            if [ -n "$$files" ] && [ "$$files" != README.md ]; then tls=/opt/tls; fi
           fi
           scheme=http
           set --
@@ -108,6 +143,8 @@ services:
       retries: 3
       start_period: 40s
     depends_on:
+      rustfs-init:
+        condition: service_completed_successfully
       otel-collector:
         condition: service_started
         required: false

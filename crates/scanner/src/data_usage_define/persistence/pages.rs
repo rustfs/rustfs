@@ -510,6 +510,7 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     epoch: u64,
     damaged: bool,
     verified_backup: Option<&VerifiedBackupPages>,
+    bucket: Option<&CacheBucket>,
 ) -> StorageResult<(Bytes, RetiredBundles)> {
     let previous_header = previous_header(store.clone(), name, revision).await?;
     let previous = previous_header.as_ref().and_then(Header::manifest);
@@ -598,6 +599,7 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
                 DATA_USAGE_CACHE_SAVE_RETRIES,
                 Some(DataUsageCacheRevision::Missing),
                 Some(epoch),
+                bucket,
             )
             .await?;
         }
@@ -613,8 +615,18 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     manifest.bundle_bytes = bundle_bytes;
     manifest.bundle_commits = bundle_commits;
 
-    if let Err(error) =
-        save::stage(store.clone(), name, revision, epoch, &manifest, &encoded.archive, &known, verified_backup).await
+    if let Err(error) = save::stage(
+        store.clone(),
+        name,
+        revision,
+        epoch,
+        &manifest,
+        &encoded.archive,
+        &known,
+        verified_backup,
+        bucket,
+    )
+    .await
     {
         // A corrupt XL header need not yield an ETag for a conditional repair.
         // Rebuild this backup under a fresh namespace; its old root stays visible
@@ -637,6 +649,7 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
             &encoded.archive,
             &HashSet::new(),
             verified_backup,
+            bucket,
         )
         .await?;
     }

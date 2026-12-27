@@ -499,25 +499,6 @@ pub fn table_commit_result(
     result
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_catalog_unavailable_result_label_is_stable() {
-        for error in [
-            TableCatalogStoreError::Unavailable("catalog publication authority is temporarily unavailable".to_string()),
-            TableCatalogStoreError::LockUnavailable {
-                message: "catalog publication authority is temporarily unavailable".to_string(),
-                source: Box::new(rustfs_lock::LockError::timeout("catalog/lock", StdDuration::from_secs(5))),
-            },
-        ] {
-            let result: TableCatalogStoreResult<()> = Err(error);
-            assert_eq!(table_catalog_store_result_label(&result), "unavailable");
-        }
-    }
-}
-
 pub fn validate_catalog_entry_version(kind: &str, version: u16) -> TableCatalogStoreResult<()> {
     if version != TABLE_CATALOG_ENTRY_VERSION {
         return Err(TableCatalogStoreError::Invalid(format!("unsupported {kind} entry version")));
@@ -1005,4 +986,23 @@ fn vector_recovery_predecessors_match(left: &CommitLogEntry, right: &CommitLogEn
         && left_mutation.expected_definition() == right_mutation.expected_definition()
         && left_mutation.expected_state() == right_mutation.expected_state()
         && left_mutation.expected_maintenance() == right_mutation.expected_maintenance()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_catalog_unavailable_result_label_is_stable() {
+        for error in [
+            TableCatalogStoreError::Unavailable("catalog publication authority is temporarily unavailable".to_string()),
+            TableCatalogStoreError::LockUnavailable {
+                message: "catalog publication authority is temporarily unavailable".to_string(),
+                source: Box::new(rustfs_lock::LockError::timeout("catalog/lock", StdDuration::from_secs(5))),
+            },
+        ] {
+            let result: TableCatalogStoreResult<()> = Err(error);
+            assert_eq!(table_catalog_store_result_label(&result), "unavailable");
+        }
+    }
 }

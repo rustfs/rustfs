@@ -781,6 +781,85 @@ impl ConfigureKmsRequest {
     }
 }
 
+// ========================================
+// Key Management API Types
+// ========================================
+//
+// What remains here is the key-metadata trio, and nothing else belongs.
+// Create, delete, list, describe and cancel-deletion are served from types
+// defined in the `rustfs` crate (`rustfs/src/admin/handlers/kms_keys.rs`)
+// carrying fields this crate knows nothing about, so a copy here would shadow
+// `crate::types` under the same name while agreeing with the wire only by
+// accident.
+//
+// The same holds for `DeleteKeyRequest`: it lives in `crate::types` alone, so
+// the immediate-deletion gate (`force_immediate` + `confirm_key_id`) has
+// exactly one definition and cannot be silently dropped by deserializing into
+// a copy that lacks it.
+
+/// Request to update key description
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateKeyDescriptionRequest {
+    /// Key ID to update
+    pub key_id: String,
+    /// New description
+    pub description: String,
+}
+
+/// Response from update key description operation
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateKeyDescriptionResponse {
+    /// Success flag
+    pub success: bool,
+    /// Status message
+    pub message: String,
+    /// Key ID
+    pub key_id: String,
+}
+
+/// Request to add/update key tags
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagKeyRequest {
+    /// Key ID to tag
+    pub key_id: String,
+    /// Tags to add/update
+    pub tags: HashMap<String, String>,
+}
+
+/// Response from tag key operation
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TagKeyResponse {
+    /// Success flag
+    pub success: bool,
+    /// Status message
+    pub message: String,
+    /// Key ID
+    pub key_id: String,
+}
+
+/// Request to remove key tags
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UntagKeyRequest {
+    /// Key ID to untag
+    pub key_id: String,
+    /// Tag keys to remove
+    pub tag_keys: Vec<String>,
+}
+
+/// Response from untag key operation
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UntagKeyResponse {
+    /// Success flag
+    pub success: bool,
+    /// Status message
+    pub message: String,
+    /// Key ID
+    pub key_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1519,83 +1598,4 @@ mod tests {
         .expect("UntagKeyResponse must ignore unknown fields");
         assert!(untag_resp.success);
     }
-}
-
-// ========================================
-// Key Management API Types
-// ========================================
-//
-// What remains here is the key-metadata trio, and nothing else belongs.
-// Create, delete, list, describe and cancel-deletion are served from types
-// defined in the `rustfs` crate (`rustfs/src/admin/handlers/kms_keys.rs`)
-// carrying fields this crate knows nothing about, so a copy here would shadow
-// `crate::types` under the same name while agreeing with the wire only by
-// accident.
-//
-// The same holds for `DeleteKeyRequest`: it lives in `crate::types` alone, so
-// the immediate-deletion gate (`force_immediate` + `confirm_key_id`) has
-// exactly one definition and cannot be silently dropped by deserializing into
-// a copy that lacks it.
-
-/// Request to update key description
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateKeyDescriptionRequest {
-    /// Key ID to update
-    pub key_id: String,
-    /// New description
-    pub description: String,
-}
-
-/// Response from update key description operation
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpdateKeyDescriptionResponse {
-    /// Success flag
-    pub success: bool,
-    /// Status message
-    pub message: String,
-    /// Key ID
-    pub key_id: String,
-}
-
-/// Request to add/update key tags
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TagKeyRequest {
-    /// Key ID to tag
-    pub key_id: String,
-    /// Tags to add/update
-    pub tags: HashMap<String, String>,
-}
-
-/// Response from tag key operation
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TagKeyResponse {
-    /// Success flag
-    pub success: bool,
-    /// Status message
-    pub message: String,
-    /// Key ID
-    pub key_id: String,
-}
-
-/// Request to remove key tags
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UntagKeyRequest {
-    /// Key ID to untag
-    pub key_id: String,
-    /// Tag keys to remove
-    pub tag_keys: Vec<String>,
-}
-
-/// Response from untag key operation
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UntagKeyResponse {
-    /// Success flag
-    pub success: bool,
-    /// Status message
-    pub message: String,
-    /// Key ID
-    pub key_id: String,
 }

@@ -20,7 +20,10 @@ use std::collections::HashMap;
 use time::OffsetDateTime;
 
 use super::key_name::KeyName;
-use super::{addr::AddrFunc, binary::BinaryFunc, bool_null::BoolFunc, date::DateFunc, number::NumberFunc, string::StringFunc};
+use super::{
+    addr::AddrFunc, binary::BinaryFunc, bool_null::BoolFunc, bool_null::key_empty_string_is_absent, date::DateFunc,
+    number::NumberFunc, string::StringFunc,
+};
 use crate::policy::function::Quantifier;
 
 #[derive(Clone, Deserialize, Debug)]
@@ -212,36 +215,11 @@ impl Condition {
     }
 
     pub fn has_any_key_in(&self, values: &HashMap<String, Vec<String>>) -> bool {
-        use Condition::*;
-        match self {
-            StringEquals(s)
-            | StringNotEquals(s)
-            | StringEqualsIgnoreCase(s)
-            | StringNotEqualsIgnoreCase(s)
-            | StringLike(s)
-            | StringNotLike(s)
-            | ArnLike(s)
-            | ArnNotLike(s)
-            | ArnEquals(s)
-            | ArnNotEquals(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            BinaryEquals(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            IpAddress(s) | NotIpAddress(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            Null(s) | Bool(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            NumericEquals(s)
-            | NumericNotEquals(s)
-            | NumericLessThan(s)
-            | NumericLessThanEquals(s)
-            | NumericGreaterThan(s)
-            | NumericGreaterThanIfExists(s)
-            | NumericGreaterThanEquals(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            DateEquals(s)
-            | DateNotEquals(s)
-            | DateLessThan(s)
-            | DateLessThanEquals(s)
-            | DateGreaterThan(s)
-            | DateGreaterThanEquals(s) => s.key_names().any(|k| values.contains_key(k.as_str())),
-            IfExists(inner) => inner.has_any_key_in(values),
-        }
+        self.keys().into_iter().any(|key| {
+            values
+                .get(&key.name())
+                .is_some_and(|present| !key_empty_string_is_absent(key) || present.iter().any(|value| !value.is_empty()))
+        })
     }
 
     pub fn references_key_name(&self, key_name: &KeyName) -> bool {
@@ -277,6 +255,31 @@ impl Condition {
         }
     }
 
+    pub(crate) fn evaluate_for_effect<'a>(
+        &'a self,
+        quantifier: Quantifier,
+        values: &'a HashMap<String, Vec<String>>,
+        resolver: Option<&'a dyn PolicyVariableResolver>,
+        deny: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            use Condition::*;
+            match self {
+                StringLike(s) | ArnLike(s) => s.evaluate_like_for_effect(quantifier, false, deny, values, resolver).await,
+                StringNotLike(s) | ArnNotLike(s) => s.evaluate_like_for_effect(quantifier, true, deny, values, resolver).await,
+                IpAddress(s) => s.evaluate_for_effect(quantifier, false, deny, values),
+                NotIpAddress(s) => s.evaluate_for_effect(quantifier, true, deny, values),
+                IfExists(inner) => {
+                    if !inner.has_any_key_in(values) {
+                        return true;
+                    }
+                    inner.evaluate_for_effect(quantifier, values, resolver, deny).await
+                }
+                _ => self.evaluate_with_resolver(quantifier, values, resolver).await,
+            }
+        })
+    }
+
     pub fn evaluate_with_resolver<'a>(
         &'a self,
         quantifier: Quantifier,
@@ -286,7 +289,7 @@ impl Condition {
         Box::pin(async move {
             use Condition::*;
 
-            let r = match self {
+            match self {
                 StringEquals(s) => {
                     s.evaluate_with_resolver(quantifier, false, false, false, values, resolver)
                         .await
@@ -327,42 +330,32 @@ impl Condition {
                     s.evaluate_with_resolver(quantifier, false, false, true, values, resolver)
                         .await
                 }
-                BinaryEquals(s) => s.evaluate(values),
-                IpAddress(s) => s.evaluate(values),
-                NotIpAddress(s) => s.evaluate(values),
-                Null(s) => s.evaluate_null(values),
-                Bool(s) => s.evaluate_bool(values),
-                NumericEquals(s) => s.evaluate(i64::eq, false, values),
-                NumericNotEquals(s) => s.evaluate(i64::ne, true, values),
-                NumericLessThan(s) => s.evaluate(i64::lt, false, values),
-                NumericLessThanEquals(s) => s.evaluate(i64::le, false, values),
-                NumericGreaterThan(s) => s.evaluate(i64::gt, false, values),
-                NumericGreaterThanIfExists(s) => s.evaluate(i64::gt, true, values),
-                NumericGreaterThanEquals(s) => s.evaluate(i64::ge, false, values),
-                DateEquals(s) => s.evaluate(OffsetDateTime::eq, false, values),
-                DateNotEquals(s) => s.evaluate(OffsetDateTime::ne, true, values),
-                DateLessThan(s) => s.evaluate(OffsetDateTime::lt, false, values),
-                DateLessThanEquals(s) => s.evaluate(OffsetDateTime::le, false, values),
-                DateGreaterThan(s) => s.evaluate(OffsetDateTime::gt, false, values),
-                DateGreaterThanEquals(s) => s.evaluate(OffsetDateTime::ge, false, values),
+                BinaryEquals(s) => s.evaluate_with_quantifier(quantifier, values),
+                IpAddress(s) => s.evaluate_with_quantifier(quantifier, false, values),
+                NotIpAddress(s) => s.evaluate_with_quantifier(quantifier, true, values),
+                Null(s) => s.evaluate_null_with_quantifier(quantifier, values),
+                Bool(s) => s.evaluate_bool_with_quantifier(quantifier, values),
+                NumericEquals(s) => s.evaluate_with_quantifier(quantifier, i64::eq, false, false, values),
+                NumericNotEquals(s) => s.evaluate_with_quantifier(quantifier, i64::ne, false, true, values),
+                NumericLessThan(s) => s.evaluate_with_quantifier(quantifier, i64::lt, false, false, values),
+                NumericLessThanEquals(s) => s.evaluate_with_quantifier(quantifier, i64::le, false, false, values),
+                NumericGreaterThan(s) => s.evaluate_with_quantifier(quantifier, i64::gt, false, false, values),
+                NumericGreaterThanIfExists(s) => s.evaluate_with_quantifier(quantifier, i64::gt, true, false, values),
+                NumericGreaterThanEquals(s) => s.evaluate_with_quantifier(quantifier, i64::ge, false, false, values),
+                DateEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::eq, false, false, values),
+                DateNotEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::ne, false, true, values),
+                DateLessThan(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::lt, false, false, values),
+                DateLessThanEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::le, false, false, values),
+                DateGreaterThan(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::gt, false, false, values),
+                DateGreaterThanEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::ge, false, false, values),
                 IfExists(inner) => {
                     if !inner.has_any_key_in(values) {
                         return true;
                     }
                     return inner.evaluate_with_resolver(quantifier, values, resolver).await;
                 }
-            };
-
-            if self.is_negate() { !r } else { r }
+            }
         })
-    }
-
-    #[inline]
-    pub fn is_negate(&self) -> bool {
-        use Condition::*;
-        // StringNotEquals/StringNotEqualsIgnoreCase handle negation via the
-        // `negate` parameter in `evaluate_with_resolver`; do NOT negate again here.
-        matches!(self, NotIpAddress(_))
     }
 
     pub fn serialize_map<T: SerializeMap>(&self, se: &mut T) -> Result<(), T::Error> {
@@ -660,6 +653,25 @@ mod tests {
         assert!(
             !cond.evaluate_with_resolver(Quantifier::None, &values, None).await,
             "IfExists should delegate to inner and return false when values differ"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_if_exists_treats_only_empty_source_ip_as_absent() {
+        let source_ip: Functions = serde_json::from_slice(br#"{"NullIfExists":{"aws:SourceIp":"false"}}"#)
+            .expect("NullIfExists with aws:SourceIp parses");
+        let values = HashMap::from([("SourceIp".to_string(), vec![String::new()])]);
+        assert!(
+            source_ip.evaluate(&values).await,
+            "empty aws:SourceIp must be absent for IfExists and Null consistently"
+        );
+
+        let user_agent: Functions = serde_json::from_slice(br#"{"NullIfExists":{"aws:UserAgent":"true"}}"#)
+            .expect("NullIfExists with aws:UserAgent parses");
+        let values = HashMap::from([("UserAgent".to_string(), vec![String::new()])]);
+        assert!(
+            !user_agent.evaluate(&values).await,
+            "empty values for other keys remain present for IfExists and Null"
         );
     }
 }

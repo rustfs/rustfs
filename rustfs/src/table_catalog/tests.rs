@@ -58,7 +58,7 @@ fn assert_object_mutation_reserved_prefix_sources(delete: &str, put: &str, extra
         (
             copy,
             "fn execute_copy_object_body_boxed(",
-            "self.execute_copy_object_body(envelope, input)",
+            "self.execute_copy_object_body(envelope, input, None)",
         ),
         (
             delete,
@@ -68,7 +68,7 @@ fn assert_object_mutation_reserved_prefix_sources(delete: &str, put: &str, extra
         (
             delete,
             "fn execute_delete_object_fields(",
-            "owner.execute_delete_object_owned(envelope, bucket, key, version_id)",
+            "owner\n                .execute_delete_object_owned(envelope, bucket, key, version_id, None)",
         ),
         (
             delete,
@@ -98,7 +98,7 @@ fn assert_object_mutation_reserved_prefix_sources(delete: &str, put: &str, extra
         ),
         (
             copy,
-            "fn execute_copy_object_body(",
+            "fn execute_copy_object_body<'a>(",
             "validate_new_object_key(&key, \"COPY (dest)\")?;",
             store_resolution,
         ),
@@ -165,7 +165,7 @@ fn object_mutation_reserved_prefix_guard_rejects_broken_delete_chains() {
         ),
         (
             "common fields bypasses owned implementation",
-            "owner.execute_delete_object_owned(envelope, bucket, key, version_id)",
+            "owner\n                .execute_delete_object_owned(envelope, bucket, key, version_id, None)",
             "owner.execute_delete_object_unchecked(envelope, bucket, key, version_id)",
         ),
         (
@@ -207,7 +207,7 @@ fn object_mutation_reserved_prefix_guard_rejects_broken_delete_chains() {
         } else {
             let expected = match from {
                 "self.execute_delete_object_fields(" => "fn execute_delete_object( must call its guarded implementation",
-                "owner.execute_delete_object_owned(envelope, bucket, key, version_id)" => {
+                "owner\n                .execute_delete_object_owned(envelope, bucket, key, version_id, None)" => {
                     "fn execute_delete_object_fields( must call its guarded implementation"
                 }
                 "owner.execute_delete_objects_owned(envelope, input)" => {
@@ -253,7 +253,7 @@ fn object_mutation_reserved_prefix_guard_rejects_broken_delete_chains() {
 fn object_mutation_guard_rejects_wrong_delete_input_forwarding() {
     let delete = include_str!("../app/object/delete.rs");
     let typed_call = "self.execute_delete_object_fields(\n            envelope,\n            input.bucket.as_str().to_owned(),\n            input.key.as_str().to_owned(),\n            input.version_id,\n        )";
-    let owned_call = "owner.execute_delete_object_owned(envelope, bucket, key, version_id)";
+    let owned_call = "owner\n                .execute_delete_object_owned(envelope, bucket, key, version_id, None)";
     for (signature, call, fields) in [
         (
             "fn execute_delete_object(",

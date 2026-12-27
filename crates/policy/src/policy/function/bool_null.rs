@@ -12,19 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::Quantifier;
 use super::func::InnerFunc;
+use super::key::Key;
+use super::key_name::{AwsKeyName, KeyName};
 use serde::de::{Error, IgnoredAny, SeqAccess};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{collections::HashMap, fmt};
 
 pub type BoolFunc = InnerFunc<BoolFuncValue>;
+
+pub(super) fn key_empty_string_is_absent(key: &Key) -> bool {
+    key.variable.is_none() && matches!(key.name, KeyName::Aws(AwsKeyName::AWSSourceIP))
+}
+
 impl BoolFunc {
-    pub fn evaluate_bool(&self, values: &HashMap<String, Vec<String>>) -> bool {
+    pub(crate) fn evaluate_bool_with_quantifier(&self, quantifier: Quantifier, values: &HashMap<String, Vec<String>>) -> bool {
         for inner in self.0.iter() {
-            if !match values.get(inner.key.name().as_str()).and_then(|x| x.first()) {
-                Some(x) => inner.values.0.to_string().as_str() == x,
-                None => false,
-            } {
+            let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
+                if quantifier == Quantifier::ForAllValues {
+                    continue;
+                }
+                return false;
+            };
+
+            let expected = if inner.values.0 { "true" } else { "false" };
+            let predicate = |value: &String| value == expected;
+            let holds = match quantifier {
+                Quantifier::None | Quantifier::ForAnyValue => rvalues.iter().any(predicate),
+                Quantifier::ForAllValues => rvalues.iter().all(predicate),
+            };
+            if !holds {
                 return false;
             }
         }
@@ -32,12 +50,31 @@ impl BoolFunc {
         true
     }
 
+    #[cfg(test)]
     pub fn evaluate_null(&self, values: &HashMap<String, Vec<String>>) -> bool {
-        for inner in self.0.iter() {
-            let len = values.get(inner.key.name().as_str()).map(Vec::len).unwrap_or(0);
-            let r = if inner.values.0 { len == 0 } else { len != 0 };
+        self.evaluate_null_with_quantifier(Quantifier::None, values)
+    }
 
-            if !r {
+    pub(crate) fn evaluate_null_with_quantifier(&self, quantifier: Quantifier, values: &HashMap<String, Vec<String>>) -> bool {
+        for inner in self.0.iter() {
+            // An empty string is the condition map's representation of an unknown
+            // client address, so only aws:SourceIp counts an empty value as absent
+            // for Null. Other keys keep empty values as present.
+            let is_null = values.get(inner.key.name().as_str()).is_none_or(|present| {
+                if key_empty_string_is_absent(&inner.key) {
+                    present.iter().all(String::is_empty)
+                } else {
+                    present.is_empty()
+                }
+            });
+            // `Null` explicitly tests key presence/absence in the request context rather
+            // than quantifying over element values: `ForAllValues:Null` with `"false"` must
+            // not vacuously pass when the key is missing, and `ForAnyValue:Null` with `"true"`
+            // must still match when the key is absent.
+            let holds = match quantifier {
+                Quantifier::None | Quantifier::ForAllValues | Quantifier::ForAnyValue => is_null == inner.values.0,
+            };
+            if !holds {
                 return false;
             }
         }
@@ -115,6 +152,7 @@ mod tests {
         key_name::AwsKeyName::*,
         key_name::KeyName::{self, *},
     };
+    use std::collections::HashMap;
     use test_case::test_case;
 
     fn new_func(name: KeyName, variable: Option<String>, value: bool) -> BoolFunc {
@@ -124,6 +162,32 @@ mod tests {
                 values: BoolFuncValue(value),
             }],
         }
+    }
+
+    #[test]
+    fn evaluate_null_treats_empty_string_values_as_absent() {
+        let null_true = new_func(Aws(AWSSourceIP), None, true);
+        let null_false = new_func(Aws(AWSSourceIP), None, false);
+        for values in [HashMap::new(), HashMap::from([("SourceIp".to_string(), vec![String::new()])])] {
+            assert!(null_true.evaluate_null(&values));
+            assert!(!null_false.evaluate_null(&values));
+        }
+        for values in [
+            HashMap::from([("SourceIp".to_string(), vec!["203.0.113.7".to_string()])]),
+            HashMap::from([("SourceIp".to_string(), vec![String::new(), "203.0.113.7".to_string()])]),
+        ] {
+            assert!(!null_true.evaluate_null(&values));
+            assert!(null_false.evaluate_null(&values));
+        }
+    }
+
+    #[test]
+    fn evaluate_null_keeps_empty_string_values_present_for_other_keys() {
+        let user_agent_null_true = new_func(Aws(AWSUserAgent), None, true);
+        let user_agent_null_false = new_func(Aws(AWSUserAgent), None, false);
+        let values = HashMap::from([("UserAgent".to_string(), vec![String::new()])]);
+        assert!(!user_agent_null_true.evaluate_null(&values));
+        assert!(user_agent_null_false.evaluate_null(&values));
     }
 
     #[test_case(r#"{"aws:SecureTransport": "true"}"#, new_func(Aws(AWSSecureTransport), None, true); "1")]

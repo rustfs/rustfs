@@ -490,6 +490,10 @@ impl rustfs_protocols::common::client::s3::StorageBackend for ProtocolStorageCli
 
         let content_length = input.content_length;
         let mut headers = HeaderMap::default();
+        // Storage checks wildcard PUT preconditions from the request headers under the write lock.
+        if input.if_none_match.as_deref() == Some("*") {
+            headers.insert(http::header::IF_NONE_MATCH, http::HeaderValue::from_static("*"));
+        }
         if content_length >= 0
             && let Ok(header_value) = content_length.to_string().parse()
         {
@@ -778,6 +782,30 @@ impl rustfs_protocols::common::client::s3::StorageBackend for ProtocolStorageCli
         self.owned_bucket_usecase().execute_create_bucket(envelope, input).await
     }
 
+    async fn create_bucket_if_absent(
+        &self,
+        bucket: &str,
+        credentials: &rustfs_credentials::Credentials,
+    ) -> Result<gateway_dto::CreateBucketOutput, Self::Error> {
+        trace_protocol_request("create_bucket_if_absent", Some(bucket), None);
+
+        let uri = build_bucket_uri(bucket, &[])?;
+        let envelope = self.create_envelope(
+            Method::PUT,
+            uri,
+            RequestParams {
+                bucket: Some(bucket.to_owned()),
+                object: None,
+                credentials,
+            },
+        );
+        rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::CreateBucket);
+        let input = owned::create_bucket_input(bucket)?;
+        self.owned_bucket_usecase()
+            .execute_create_bucket_if_absent(envelope, input)
+            .await
+    }
+
     async fn get_object_range(
         &self,
         bucket: &str,
@@ -809,6 +837,33 @@ impl rustfs_protocols::common::client::s3::StorageBackend for ProtocolStorageCli
             }),
         )
         .await
+    }
+
+    #[cfg(feature = "ftps")]
+    async fn rename_object(
+        &self,
+        input: gateway_dto::CopyObjectInput,
+        credentials: &rustfs_credentials::Credentials,
+    ) -> rustfs_s3_types::S3Result<()> {
+        let rustfs_gateway_types::CopySourceValue::Bucket { bucket, key, .. } = &input.copy_source else {
+            return Err(rustfs_s3_types::s3_error!(NotImplemented));
+        };
+        let request = |method, bucket: &str, key: &str| -> rustfs_s3_types::S3Result<_> {
+            Ok(self.create_envelope(
+                method,
+                build_object_uri(bucket, key, &[])?,
+                RequestParams {
+                    bucket: Some(bucket.to_owned()),
+                    object: Some(key.to_owned()),
+                    credentials,
+                },
+            ))
+        };
+        let delete = request(Method::DELETE, bucket, key)?;
+        let copy = request(Method::PUT, input.bucket.as_str(), input.key.as_str())?;
+        let input = owned::copy_input(input)?;
+        rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::CopyObject);
+        self.owned_usecase().execute_rename_object(copy, input, delete).await
     }
 
     async fn copy_object(
@@ -2101,6 +2156,49 @@ mod put_tests {
 
     #[test]
     #[serial_test::serial]
+    fn protocol_directory_marker_has_one_winner_under_concurrent_creation() {
+        use crate::runtime_sources::ServerContextSlot;
+        use crate::storage_api::protocols::client::{BucketOperations, MakeBucketOptions};
+        use rustfs_protocols::common::client::s3::StorageBackend;
+
+        crate::app::gating_test_env::run_large_stack_test("protocol-directory-marker", || async {
+            let root = rustfs_credentials::Credentials {
+                access_key: "protocol-marker-root".into(),
+                secret_key: "protocol-marker-secret".into(),
+                status: "on".into(),
+                ..Default::default()
+            };
+            let (_temp, context, _iam) = crate::protocols::policy_test::protocol_test_context(root.clone()).await;
+            context
+                .object_store()
+                .make_bucket("protocol-put-oracle", &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(context));
+            let backend = ProtocolStorageClient::new(slot);
+            let marker = || gateway_dto::PutObjectInput {
+                key: rustfs_gateway_types::ObjectKey::new("photos/".to_owned()).expect("marker key"),
+                content_length: 0,
+                body: Some(rustfs_gateway_stream::ByteStream::from_bytes(bytes::Bytes::new())),
+                if_none_match: Some("*".to_owned()),
+                ..input()
+            };
+            let (first, second) = tokio::join!(backend.put_object(marker(), &root), backend.put_object(marker(), &root));
+            let error = match (first, second) {
+                (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+                results => panic!("expected one marker creation and one conflict: {results:?}"),
+            };
+            assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+            backend
+                .head_object("protocol-put-oracle", "photos/", &root)
+                .await
+                .expect("marker survives");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn protocol_put_runtime_matches_legacy() {
         crate::app::gating_test_env::run_large_stack_test("protocol-put-oracle", || async {
             compare_cases(&[
@@ -2275,6 +2373,40 @@ mod bucket_tests {
             let actual = serde_json::json!({"rows": observations, "ambient_created":ambient_created,"fallback":fallback,"fallback_present":fallback_present,"fallback_count":count(S3Operation::CreateBucket)-before});
             let expected: serde_json::Value = serde_json::from_str(r#"{"ambient_created":false,"fallback":{"output":"Output { location: None }"},"fallback_count":1,"fallback_present":true,"rows":[["protocol-created",{"output":"Output { location: None }"},1,true],["protocol-created",{"output":"Output { location: None }"},1,true],["xn--reserved",{"output":"Output { location: None }"},1,true],["",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,true],["bad\u0000bucket",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,false],["a",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,false],["a/b",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1,false],["bad_bucket",{"code":"InvalidBucketName","headers":"None","message":"The specified bucket is not valid.","status":400},1,false],["127.0.0.1",{"code":"InvalidBucketName","headers":"None","message":"The specified bucket is not valid.","status":400},1,false],["bucket-",{"code":"InvalidBucketName","headers":"None","message":"The specified bucket is not valid.","status":400},1,false]]}"#).expect("measured CreateBucket answers");
             assert_eq!(actual, expected, "CreateBucket answers, counts and bound storage match measured main");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protocol_bucket_create_only_has_one_winner_under_concurrent_creation() {
+        use crate::runtime_sources::ServerContextSlot;
+        use rustfs_protocols::common::client::s3::StorageBackend;
+        use rustfs_s3_types::S3ErrorCode;
+
+        crate::app::gating_test_env::run_large_stack_test("protocol-bucket-create-only", || async {
+            let root = rustfs_credentials::Credentials {
+                access_key: "protocol-create-only-root".into(),
+                secret_key: "protocol-create-only-secret".into(),
+                status: "on".into(),
+                ..Default::default()
+            };
+            let (_temp, context, _iam) = crate::protocols::policy_test::protocol_test_context(root.clone()).await;
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(context));
+            let backend = ProtocolStorageClient::new(slot);
+            let (first, second) = tokio::join!(
+                backend.create_bucket_if_absent("protocol-create-only", &root),
+                backend.create_bucket_if_absent("protocol-create-only", &root)
+            );
+            let error = match (first, second) {
+                (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+                results => panic!("expected one create-only bucket winner and one conflict: {results:?}"),
+            };
+            assert_eq!(error.code(), &S3ErrorCode::BucketAlreadyExists);
+            backend
+                .create_bucket("protocol-create-only", &root)
+                .await
+                .expect("ordinary CreateBucket remains idempotent");
         });
     }
 

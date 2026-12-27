@@ -948,3 +948,72 @@ async fn jwks_refresh_cools_down_failures_and_recovers_after_the_interval() {
     assert!(runtime.get_provider_state(&config.id).expect("recovered keys").discovered_at > initial.discovered_at);
     server.join().expect("mock server");
 }
+
+#[test]
+fn provider_lookup_by_issuer_is_deterministic_for_duplicate_issuers() {
+    fn metadata(issuer: &str) -> DiscoveredProviderMetadata {
+        let parsed = serde_json::from_value::<ProviderMetadataWithLogout>(serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }))
+        .expect("provider metadata parses");
+        DiscoveredProviderMetadata::Console(Box::new(parsed))
+    }
+
+    let issuer = "https://idp.example.com";
+    let mut configs = HashMap::from([
+        ("team-b".to_string(), test_sourced_config(test_config("team-b"))),
+        ("team-a".to_string(), test_sourced_config(test_config("team-a"))),
+    ]);
+    let states = HashMap::from([
+        (
+            "team-b".to_string(),
+            ProviderState {
+                metadata: metadata(issuer),
+                discovered_at: Instant::now(),
+            },
+        ),
+        (
+            "team-a".to_string(),
+            ProviderState {
+                metadata: metadata(issuer),
+                discovered_at: Instant::now(),
+            },
+        ),
+    ]);
+    let runtime = ProviderRuntime::new(ReqwestHttpClient::with_policy(OutboundPolicy::default()), states);
+    for _ in 0..16 {
+        let (provider_id, _, _) = runtime
+            .find_provider_by_issuer(&format!("{issuer}/"), &configs)
+            .expect("matching issuer resolves");
+        assert_eq!(provider_id, "team-a", "duplicate-issuer lookup must be deterministic by provider id");
+    }
+
+    configs.insert("default".to_string(), test_sourced_config(test_config("default")));
+    let states = HashMap::from([
+        (
+            "team-a".to_string(),
+            ProviderState {
+                metadata: metadata(issuer),
+                discovered_at: Instant::now(),
+            },
+        ),
+        (
+            "default".to_string(),
+            ProviderState {
+                metadata: metadata(issuer),
+                discovered_at: Instant::now(),
+            },
+        ),
+    ]);
+    let runtime = ProviderRuntime::new(ReqwestHttpClient::with_policy(OutboundPolicy::default()), states);
+    let (provider_id, _, _) = runtime
+        .find_provider_by_issuer(issuer, &configs)
+        .expect("matching issuer resolves");
+    assert_eq!(provider_id, "default", "default provider sorts first deterministically");
+}

@@ -28,7 +28,7 @@ pub use config::{
     SourcedOidcProviderConfig, build_upsert_provider_config, build_validation_provider_config, console_session_duration_secs,
     delete_persisted_provider_config, load_oidc_config_snapshot, load_oidc_provider_configs_from_env,
     load_oidc_provider_configs_from_server_config, persisted_provider_secret, upsert_persisted_provider_config,
-    validate_mutable_provider_id,
+    validate_mutable_provider_id, validate_unique_provider_issuers,
 };
 pub use provider::validate_oidc_provider_config_with_extra_root_ca;
 pub use runtime::{OidcSys, StandardOidcAdapter};

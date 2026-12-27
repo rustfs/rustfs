@@ -19,7 +19,7 @@ use crate::storage::storage_api::ecstore_disk::{
     MultipartSourceV2Request, MultipartSourceV2Response, POOL_META_NATIVE_CAS_METADATA_SUFFIX,
     PoolMetaNativeRecoveryRequest as NativeRecoveryRequest, QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET,
     RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, is_quota_mutation_fence_path, require_source_condition,
-    validate_format_control_path,
+    validate_delete_volume, validate_format_control_path,
 };
 use crate::storage::storage_api::rpc_consumer::node_service::{
     BatchReadVersionReq, BatchReadVersionResp, ConditionalFileUpdate, DeleteOptions, DiskError, DiskInfoOptions,
@@ -802,6 +802,12 @@ impl NodeService {
             "delete_volume",
         )?;
         let request = request.into_inner();
+        if let Err(err) = validate_delete_volume(&request.volume, false) {
+            return Ok(Response::new(DeleteVolumeResponse {
+                success: false,
+                error: Some(err.into()),
+            }));
+        }
         if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.delete_volume(&request.volume, request.force).await {
                 Ok(_) => Ok(Response::new(DeleteVolumeResponse {
@@ -1779,6 +1785,12 @@ impl NodeService {
             "delete_paths",
         )?;
         let request = request.into_inner();
+        if let Err(err) = validate_delete_volume(&request.volume, true) {
+            return Ok(Response::new(DeletePathsResponse {
+                success: false,
+                error: Some(err.into()),
+            }));
+        }
         if let Some(disk) = self.find_disk(&request.disk).await? {
             match disk.delete_paths(&request.volume, &request.paths).await {
                 Ok(_) => Ok(Response::new(DeletePathsResponse {

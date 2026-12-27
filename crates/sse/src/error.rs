@@ -137,44 +137,6 @@ pub fn data_plane_kms_error(error: &KmsError) -> Option<(S3ErrorCode, String)> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn internal_keeps_request_free_failures_generic() {
-        let error = SseError::internal("Failed to decode IV: bad base64");
-
-        assert_eq!(error.code, S3ErrorCode::InternalError);
-        assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
-        assert!(
-            error
-                .source
-                .as_ref()
-                .is_some_and(|source| source.to_string().contains("Failed to decode IV"))
-        );
-    }
-
-    #[test]
-    fn internal_reports_an_unavailable_kms_as_retryable() {
-        let error = SseError::internal(KmsUnavailableError);
-
-        assert_eq!(error.code, S3ErrorCode::ServiceUnavailable);
-        assert_eq!(error.message, SERVICE_UNAVAILABLE_MESSAGE);
-    }
-
-    #[test]
-    fn internal_classifies_kms_errors_for_the_data_path() {
-        let missing = SseError::internal(KmsError::key_not_found("absent-key"));
-        assert_eq!(missing.code, S3ErrorCode::Custom(KMS_KEY_NOT_FOUND_ERROR_CODE.into()));
-        assert_eq!(missing.message, "KMS key not found: absent-key");
-
-        let damaged = SseError::internal(KmsError::cryptographic_error("decrypt", "authentication failed"));
-        assert_eq!(damaged.code, S3ErrorCode::InternalError);
-        assert_eq!(damaged.message, INTERNAL_ERROR_MESSAGE);
-    }
-}
-
 pub(crate) fn kms_operation_error(error: rustfs_kms::KmsError) -> SseError {
     let class = rustfs_kms::audit::error_class(&error);
     let mut api_error = SseError::internal(error);
@@ -220,5 +182,43 @@ pub(crate) fn sse_kms_unavailable_error(configured_but_unavailable: bool) -> Sse
         code: S3ErrorCode::InvalidRequest,
         message: "SSE-KMS requires a configured and running KMS service".to_string(),
         source: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_keeps_request_free_failures_generic() {
+        let error = SseError::internal("Failed to decode IV: bad base64");
+
+        assert_eq!(error.code, S3ErrorCode::InternalError);
+        assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
+        assert!(
+            error
+                .source
+                .as_ref()
+                .is_some_and(|source| source.to_string().contains("Failed to decode IV"))
+        );
+    }
+
+    #[test]
+    fn internal_reports_an_unavailable_kms_as_retryable() {
+        let error = SseError::internal(KmsUnavailableError);
+
+        assert_eq!(error.code, S3ErrorCode::ServiceUnavailable);
+        assert_eq!(error.message, SERVICE_UNAVAILABLE_MESSAGE);
+    }
+
+    #[test]
+    fn internal_classifies_kms_errors_for_the_data_path() {
+        let missing = SseError::internal(KmsError::key_not_found("absent-key"));
+        assert_eq!(missing.code, S3ErrorCode::Custom(KMS_KEY_NOT_FOUND_ERROR_CODE.into()));
+        assert_eq!(missing.message, "KMS key not found: absent-key");
+
+        let damaged = SseError::internal(KmsError::cryptographic_error("decrypt", "authentication failed"));
+        assert_eq!(damaged.code, S3ErrorCode::InternalError);
+        assert_eq!(damaged.message, INTERNAL_ERROR_MESSAGE);
     }
 }

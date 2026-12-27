@@ -56,6 +56,37 @@ Merges (in order of increasing precedence):
 {{- end }}
 
 {{/*
+Render labels for a Gateway API resource.
+Expects a dict with "context" (the root context) and optional "labels" (resource-specific labels).
+Merges (in order of increasing precedence):
+  - rustfs.labels
+  - commonLabels
+  - gatewayApi.labels
+  - labels
+*/}}
+{{- define "rustfs.gatewayApiLabels" -}}
+{{- $ctx := .context }}
+{{- $labels := mergeOverwrite (fromYaml (include "rustfs.labels" $ctx)) (default (dict) $ctx.Values.commonLabels) (default (dict) $ctx.Values.gatewayApi.labels) (default (dict) .labels) }}
+{{- toYaml $labels }}
+{{- end }}
+
+{{/*
+Render annotations for a Gateway API resource.
+Expects a dict with "context" (the root context), optional "defaults" (chart-provided annotations)
+and optional "annotations" (resource-specific annotations).
+Merges (in order of increasing precedence):
+  - defaults
+  - gatewayApi.annotations
+  - annotations
+*/}}
+{{- define "rustfs.gatewayApiAnnotations" -}}
+{{- $annotations := mergeOverwrite (dict) (default (dict) .defaults) (default (dict) .context.Values.gatewayApi.annotations) (default (dict) .annotations) }}
+{{- if $annotations }}
+{{- toYaml $annotations }}
+{{- end }}
+{{- end }}
+
+{{/*
 Selector labels
 */}}
 {{- define "rustfs.selectorLabels" -}}

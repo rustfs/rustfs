@@ -67,6 +67,26 @@ pub enum OperationAction {
     ListBucket,
 }
 
+/// How the framework derives object targets from a custom operation body for authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomOperationKeyFormat {
+    /// The operation acts on the bucket as a whole; only the bucket scope is authorized.
+    #[default]
+    Bucket,
+    /// A JSON body with a `keys` array of object names; every key must pass the declared action.
+    JsonKeys,
+    /// A `[u32 little-endian header length][JSON header][payload]` body whose header has an
+    /// `items` array of objects with a `key` field; every key must pass the declared action.
+    HeaderItemKeys,
+}
+
+impl CustomOperationKeyFormat {
+    fn is_bucket(&self) -> bool {
+        matches!(self, Self::Bucket)
+    }
+}
+
 /// A custom operation and the access it requires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomOperationSpec {
@@ -74,6 +94,9 @@ pub struct CustomOperationSpec {
     pub action: OperationAction,
     /// Largest request body the framework accepts for this operation.
     pub max_request_bytes: u64,
+    /// How object targets are extracted from the request body when the action is object-scoped.
+    #[serde(default, skip_serializing_if = "CustomOperationKeyFormat::is_bucket")]
+    pub key_format: CustomOperationKeyFormat,
 }
 
 /// What an engine serves and refuses.
@@ -132,6 +155,7 @@ mod tests {
                 name: op.clone(),
                 action: OperationAction::GetObject,
                 max_request_bytes: 1 << 20,
+                key_format: CustomOperationKeyFormat::Bucket,
             }],
             consistent_listing: false,
             refused_features: BTreeSet::from(BucketFeature::ALL),

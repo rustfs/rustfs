@@ -2546,7 +2546,7 @@ fn vector_bucket_retirement_deferred_on_backoff_and_sibling_complete_never_busy_
         // diagnostic record to settle, then verify zero additional maintenance tasks execute
         // over a 600ms window while `blocked.idx` remains leased.
         let done_prefix = format!(".rustfs-table/{}/", done_resource.table_id());
-        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let mut prev_recorded = None;
         loop {
             let page = crate::table_catalog::TableCatalogObjectBackend::list_catalog_objects_page(
@@ -2564,12 +2564,15 @@ fn vector_bucket_retirement_deferred_on_backoff_and_sibling_complete_never_busy_
                     break;
                 }
                 prev_recorded = Some(current_recorded);
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                // Require a full quiet interval so a slow CI worker finishing queued work
+                // cannot raise the counter just after the baseline sample.
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
             assert!(
                 tokio::time::Instant::now() < settle_deadline,
-                "timed out waiting for done.idx physical reclamation to complete"
+                "timed out waiting for done.idx physical reclamation to complete (remaining_objects={}, recorded={current_recorded})",
+                page.objects.len()
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

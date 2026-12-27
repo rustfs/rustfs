@@ -162,7 +162,44 @@ struct DirectoryStamp {
     physical: Option<(u64, u64, i64)>,
 }
 
+#[cfg(target_os = "macos")]
+fn system_time_from_unix(secs: i64, nsecs: i64) -> io::Result<SystemTime> {
+    let nanos = u32::try_from(nsecs)
+        .ok()
+        .filter(|&n| n < 1_000_000_000)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid unix timestamp nanoseconds"))?;
+    if secs >= 0 {
+        SystemTime::UNIX_EPOCH
+            .checked_add(Duration::new(secs.unsigned_abs(), nanos))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unix timestamp overflow"))
+    } else {
+        let abs_secs = secs.unsigned_abs();
+        let before = if nanos == 0 {
+            Duration::new(abs_secs, 0)
+        } else {
+            Duration::new(abs_secs - 1, 1_000_000_000 - nanos)
+        };
+        SystemTime::UNIX_EPOCH
+            .checked_sub(before)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unix timestamp underflow"))
+    }
+}
+
 impl DirectoryStamp {
+    #[cfg(target_os = "macos")]
+    fn from_stat(stat: rustix::fs::Stat) -> io::Result<Self> {
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Self {
+            modified: system_time_from_unix(stat.st_mtime, stat.st_mtime_nsec)?,
+            birth: system_time_from_unix(stat.st_birthtime, stat.st_birthtime_nsec).ok(),
+            device: stat.st_dev as u64,
+            inode: stat.st_ino,
+            changed: (stat.st_ctime, stat.st_ctime_nsec),
+        })
+    }
+
     fn volume_generation(&self) -> Option<(u64, u64, SystemTime)> {
         #[cfg(unix)]
         {
@@ -181,7 +218,14 @@ impl DirectoryStamp {
     async fn at(path: &str) -> io::Result<Self> {
         let path = PathBuf::from(path);
         crate::storage_api::ecstore_spawn_blocking_with_resource_ownership(move || {
-            let meta = std::fs::symlink_metadata(&path)?;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                #[cfg(target_os = "macos")]
+                Err(error) if native_io::is_name_too_long(&error) => {
+                    return Self::from_stat(native_io::stat_no_follow(&path)?);
+                }
+                Err(error) => return Err(error),
+            };
             if !meta.is_dir() {
                 return Err(io::ErrorKind::NotADirectory.into());
             }
@@ -793,5 +837,88 @@ impl Drop for ScannerDirectory {
         }
         drop(slots);
         drop((expired, replaced));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use rustix::fs::{Mode, OFlags, mkdirat, openat, symlinkat};
+
+    #[tokio::test]
+    async fn directory_stamp_handles_macos_paths_beyond_path_max() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let base = std::fs::canonicalize(root.path()).expect("canonical root");
+
+        // Short path: verify stat_no_follow -> from_stat matches std::fs::symlink_metadata exactly.
+        let short_stamp = DirectoryStamp::at(base.to_str().expect("base path"))
+            .await
+            .expect("short directory stamp");
+        let stat_stamp =
+            DirectoryStamp::from_stat(native_io::stat_no_follow(&base).expect("stat_no_follow short")).expect("stamp from stat");
+        assert!(short_stamp == stat_stamp, "from_stat must match symlink_metadata stamp");
+
+        // Construct a >= PATH_MAX directory, symlink, regular file, and missing path.
+        let available = 1008_usize
+            .checked_sub(base.as_os_str().len().saturating_add(1))
+            .filter(|&len| len >= 2)
+            .expect("temp dir leaves room under PATH_MAX");
+        let mut key = format!("{}/", "a".repeat(95)).repeat((available - 1) / 96);
+        key.push_str(&"z".repeat(available - key.len()));
+        let parent_path = base.join(&key);
+        std::fs::create_dir_all(&parent_path).expect("create parent");
+        let parent_fd = std::fs::File::open(&parent_path).expect("open parent");
+
+        let dir_name = "01234567-89ab-cdef-0123-456789abcdef";
+        mkdirat(&parent_fd, dir_name, Mode::RWXU).expect("create long dir");
+        symlinkat(dir_name, &parent_fd, "11111111-89ab-cdef-0123-456789abcdef").expect("create long symlink");
+        let file_fd = openat(
+            &parent_fd,
+            "22222222-89ab-cdef-0123-456789abcdef",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .expect("create long file");
+        drop(file_fd);
+
+        let long_dir = parent_path.join(dir_name);
+        assert!(long_dir.as_os_str().len() >= 1024);
+        let stamp1 = DirectoryStamp::at(long_dir.to_str().expect("long dir path"))
+            .await
+            .expect("stamp long directory");
+        let stamp2 = DirectoryStamp::at(long_dir.to_str().expect("long dir path"))
+            .await
+            .expect("re-stamp long directory");
+        assert!(stamp1 == stamp2);
+
+        let long_link = parent_path.join("11111111-89ab-cdef-0123-456789abcdef");
+        assert_eq!(
+            DirectoryStamp::at(long_link.to_str().expect("long symlink path"))
+                .await
+                .err()
+                .expect("symlink must be rejected")
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
+
+        let long_file = parent_path.join("22222222-89ab-cdef-0123-456789abcdef");
+        assert_eq!(
+            DirectoryStamp::at(long_file.to_str().expect("long file path"))
+                .await
+                .err()
+                .expect("regular file must be rejected")
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
+
+        let long_missing = parent_path.join("33333333-89ab-cdef-0123-456789abcdef");
+        assert_eq!(
+            DirectoryStamp::at(long_missing.to_str().expect("long missing path"))
+                .await
+                .err()
+                .expect("missing path must fail")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

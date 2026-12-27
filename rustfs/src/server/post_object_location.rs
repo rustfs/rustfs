@@ -31,7 +31,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, Request as HttpRequest, Response, StatusCode, Uri, header};
 use http_body::Body;
 use http_body_util::BodyExt;
-use rustfs_utils::http::get_source_scheme;
+use rustfs_trusted_proxies::ClientInfo;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -96,8 +96,9 @@ where
         if req.method() != Method::POST {
             return futures::future::Either::Left(self.inner.call(req));
         }
-        let scheme = request_scheme(req.headers(), req.uri(), self.connection_is_tls);
-        let host = request_host(req.headers(), req.uri()).map(str::to_owned);
+        let client_info = req.extensions().get::<ClientInfo>();
+        let scheme = request_scheme(req.uri(), self.connection_is_tls, client_info);
+        let host = request_host(req.headers(), req.uri(), client_info);
         let virtual_hosted_bucket = virtual_host_bucket(&req, &self.vh_domain_hosts).map(str::to_owned);
         let inner_fut = self.inner.call(req);
 
@@ -178,30 +179,35 @@ fn is_xml_content_type(headers: &HeaderMap) -> bool {
     }
 }
 
-fn request_scheme(headers: &HeaderMap, uri: &Uri, connection_is_tls: bool) -> String {
-    get_source_scheme(headers)
-        .and_then(|value| {
-            value
-                .split(',')
-                .next()
+fn request_scheme(uri: &Uri, connection_is_tls: bool, client_info: Option<&ClientInfo>) -> String {
+    let trusted = client_info
+        .and_then(|info| info.trusted_forwarded_proto())
+        .and_then(|value| value.split(',').next().map(str::trim).filter(|value| !value.is_empty()))
+        .filter(|value| value.eq_ignore_ascii_case("http") || value.eq_ignore_ascii_case("https"));
+    trusted
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            uri.scheme_str()
+                .filter(|value| value.eq_ignore_ascii_case("http") || value.eq_ignore_ascii_case("https"))
+                .map(str::to_ascii_lowercase)
+        })
+        .or_else(|| connection_is_tls.then(|| "https".to_string()))
+        .unwrap_or_else(|| "http".to_string())
+}
+
+fn request_host(headers: &HeaderMap, uri: &Uri, client_info: Option<&ClientInfo>) -> Option<String> {
+    client_info
+        .and_then(|info| info.trusted_forwarded_host())
+        .map(str::to_owned)
+        .or_else(|| uri.authority().map(|authority| authority.as_str().to_owned()))
+        .or_else(|| {
+            headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         })
-        .or_else(|| uri.scheme_str().map(str::to_owned))
-        .or_else(|| connection_is_tls.then(|| "https".to_string()))
-        .unwrap_or_else(|| "http".to_string())
-        .to_ascii_lowercase()
-}
-
-fn request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
-    uri.authority().map(|authority| authority.as_str()).or_else(|| {
-        headers
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    })
 }
 
 /// Absolute object URI for a POST Object `PostResponse` `<Location>`.
@@ -389,15 +395,31 @@ mod tests {
     }
 
     #[test]
-    fn request_scheme_prefers_forwarded_proto() {
+    fn request_scheme_ignores_untrusted_forwarded_proto() {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", http::HeaderValue::from_static("https,http"));
-        assert_eq!(request_scheme(&headers, &Uri::from_static("http://ignored/bucket"), false), "https");
+        assert_eq!(request_scheme(&Uri::from_static("http://ignored/bucket"), false, None), "http");
+        let direct = ClientInfo::direct("203.0.113.7:443".parse().expect("direct peer"));
+        assert_eq!(request_scheme(&Uri::from_static("/bucket"), false, Some(&direct)), "http");
+    }
+
+    #[test]
+    fn request_scheme_uses_trusted_forwarded_proto() {
+        let trusted = ClientInfo::from_trusted_proxy(
+            "203.0.113.7".parse().expect("client IP"),
+            None,
+            Some("https,http".to_string()),
+            "10.0.0.2".parse().expect("proxy IP"),
+            1,
+            rustfs_trusted_proxies::ValidationMode::Lenient,
+            Vec::new(),
+        );
+        assert_eq!(request_scheme(&Uri::from_static("/bucket"), false, Some(&trusted)), "https");
     }
 
     #[test]
     fn request_scheme_falls_back_to_a_tls_connection() {
-        assert_eq!(request_scheme(&HeaderMap::new(), &Uri::from_static("/bucket"), true), "https");
-        assert_eq!(request_scheme(&HeaderMap::new(), &Uri::from_static("/bucket"), false), "http");
+        assert_eq!(request_scheme(&Uri::from_static("/bucket"), true, None), "https");
+        assert_eq!(request_scheme(&Uri::from_static("/bucket"), false, None), "http");
     }
 }

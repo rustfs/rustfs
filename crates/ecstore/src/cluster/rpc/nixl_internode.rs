@@ -572,7 +572,7 @@ struct PendingWrites {
 
 type Transfer = tokio_util::task::AbortOnDropHandle<io::Result<bool>>;
 type Chunk = Box<dyn NixlRecvBuffer>;
-type Chunks = smallvec::SmallVec<[(Chunk, usize); WRITE_SEGMENT_BUFFERS]>;
+type Chunks = smallvec::SmallVec<(Chunk, usize), WRITE_SEGMENT_BUFFERS>;
 
 enum Parked {
     Buffered(Segment),
@@ -729,7 +729,7 @@ async fn send_segment(pool: Arc<dyn NixlRecvPool>, segment: Segment, shutdown: b
     let lent = chunks
         .into_iter()
         .map(|(buffer, _)| LentBuffer { buffer: Some(buffer) })
-        .collect::<smallvec::SmallVec<[_; WRITE_SEGMENT_BUFFERS]>>();
+        .collect::<smallvec::SmallVec<_, WRITE_SEGMENT_BUFFERS>>();
     let request_started = rustfs_io_metrics::put_stage_timer();
     let (status, response_headers, body) =
         rustfs_rio::internode_http_request(&url, Method::PUT, headers, Some(DEFAULT_CHUNK_TIMEOUT)).await?;
@@ -828,7 +828,7 @@ impl WriterState {
                     return Poll::Ready(Ok(Some(Segment {
                         request: Arc::clone(&self.base),
                         start: self.accepted,
-                        chunks: smallvec::smallvec![(buffer, 0)],
+                        chunks: smallvec::SmallVec::from([(buffer, 0)]),
                     })));
                 }
             }

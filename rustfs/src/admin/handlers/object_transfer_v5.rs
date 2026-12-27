@@ -300,7 +300,7 @@ impl Receipt {
         let mut envelope = copy;
         envelope.transfer_source_revision = Some(self.source_revision);
         let (output, body) = DefaultObjectUsecase::with_context(app_context_from_envelope(req.envelope()))
-            .execute_copy_object_body(envelope, input)
+            .execute_transfer_copy(envelope, input)
             .await?;
         Ok((output.version_id, body))
     }

@@ -2347,10 +2347,12 @@ impl ScannerIOCache for SetDisks {
                             match save_result {
                                 Ok(_) => true,
                                 Err(e) => {
-                                    if scanner_bucket_generation_is_retired(
+                                    if rejected_save_bucket_is_gone(
                                         &store_clone_clone,
                                         &bucket.name,
+                                        &cache,
                                         checkpoint_identity.map(|identity| identity.bucket_incarnation),
+                                        &e,
                                     ).await {
                                         done_save();
                                         record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
@@ -2503,28 +2505,33 @@ impl ScannerIOCache for SetDisks {
                     )
                     .await
                     {
-                        done_save();
-                        if scanner_bucket_generation_is_retired(
+                        let gone = rejected_save_bucket_is_gone(
                             &store_clone_clone,
                             &bucket.name,
+                            &cache,
                             checkpoint_identity.map(|identity| identity.bucket_incarnation),
-                        ).await {
-                            record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
+                            &e,
+                        ).await;
+                        if !bucket_deletion_rejected_save(&e, gone) {
+                            done_save();
+                            if gone {
+                                record_partial_dirty_bucket(&partial_dirty_buckets_clone, &bucket.name).await;
+                                continue;
+                            }
+                            record_failed_dirty_bucket(&failed_dirty_buckets_clone, &bucket.name).await;
+                            error!(
+                                target: "rustfs::scanner::io",
+                                event = EVENT_SCANNER_CACHE_PERSIST_STATE,
+                                component = LOG_COMPONENT_SCANNER,
+                                subsystem = LOG_SUBSYSTEM_IO,
+                                bucket = %bucket.name,
+                                cache_name = %cache_name,
+                                state = "save_failed",
+                                error = %e,
+                                "Scanner bucket cache save failed"
+                            );
                             continue;
                         }
-                        record_failed_dirty_bucket(&failed_dirty_buckets_clone, &bucket.name).await;
-                        error!(
-                            target: "rustfs::scanner::io",
-                            event = EVENT_SCANNER_CACHE_PERSIST_STATE,
-                            component = LOG_COMPONENT_SCANNER,
-                            subsystem = LOG_SUBSYSTEM_IO,
-                            bucket = %bucket.name,
-                            cache_name = %cache_name,
-                            state = "save_failed",
-                            error = %e,
-                            "Scanner bucket cache save failed"
-                        );
-                        continue;
                     }
                     done_save();
 

@@ -1015,10 +1015,6 @@ fn ns_scanner_server_epoch_matches(server_epoch: uuid::Uuid) -> bool {
 }
 
 fn verify_internode_rpc_signature(uri: &Uri, method: &Method, headers: &HeaderMap) -> Result<(), RpcErrorResponse> {
-    if method == Method::HEAD {
-        return Ok(());
-    }
-
     verify_rpc_signature(&uri.to_string(), method, headers).map_err(|e| {
         let message = format!("rpc signature verification failed: {e}");
         let operation = internode_http_operation(uri.path());
@@ -3761,10 +3757,111 @@ mod tests {
     }
 
     #[test]
-    fn file_stream_head_signature_verification_is_skipped() {
-        let uri: Uri = READ_FILE_STREAM_PATH.parse().expect("uri");
-        let headers = HeaderMap::new();
-        assert!(verify_internode_rpc_signature(&uri, &Method::HEAD, &headers).is_ok());
+    fn file_stream_head_requires_a_valid_signature() {
+        let _ = rustfs_credentials::set_global_rpc_secret("head-signature-test-secret".to_string());
+        for path in [READ_FILE_STREAM_PATH, WALK_DIR_PATH] {
+            let uri: Uri = path.parse().expect("uri");
+            let unsigned = verify_internode_rpc_signature(&uri, &Method::HEAD, &HeaderMap::new())
+                .expect_err("unsigned HEAD must be refused");
+            assert_eq!(unsigned.status(), StatusCode::FORBIDDEN);
+
+            let headers = gen_signature_headers(path, &Method::HEAD).expect("sign HEAD");
+            verify_internode_rpc_signature(&uri, &Method::HEAD, &headers).expect("signed HEAD must verify");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn head_routes_dispatch_signed_and_reject_unsigned_over_http() {
+        let _ = rustfs_credentials::set_global_rpc_secret("head-signature-http-test-secret".to_string());
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("test server should accept a connection");
+            let fallback = tower::service_fn(|_| async { Ok::<_, Infallible>(Response::new(super::Body::empty())) });
+            server_http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), TowerToHyperService::new(InternodeRpcService::new(fallback)))
+                .await
+                .expect("test connection should complete");
+        });
+        let stream = TcpStream::connect(addr).await.expect("test client should connect");
+        let (mut sender, connection) = client_http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("HTTP/1 handshake should succeed");
+        let client = tokio::spawn(async move { connection.await.expect("client connection should complete") });
+
+        for path in [READ_FILE_STREAM_PATH, WALK_DIR_PATH] {
+            let uri = format!("{path}?disk={}", uuid::Uuid::new_v4());
+            let unsigned_request = Request::builder()
+                .method(Method::HEAD)
+                .uri(&uri)
+                .header(http::header::HOST, addr.to_string())
+                .body(Empty::<Bytes>::new())
+                .expect("unsigned HEAD request should build");
+            let response = sender
+                .send_request(unsigned_request)
+                .await
+                .expect("unsigned HEAD request should complete");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "unsigned HEAD {path}");
+            response
+                .into_body()
+                .collect()
+                .await
+                .expect("unsigned HEAD response should drain");
+
+            let mut wrong_method_request = Request::builder()
+                .method(Method::HEAD)
+                .uri(&uri)
+                .header(http::header::HOST, addr.to_string())
+                .body(Empty::<Bytes>::new())
+                .expect("wrong-method HEAD request should build");
+            wrong_method_request
+                .headers_mut()
+                .extend(gen_signature_headers(&uri, &Method::GET).expect("GET signature should build"));
+            let response = sender
+                .send_request(wrong_method_request)
+                .await
+                .expect("wrong-method HEAD request should complete");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "GET-signed HEAD {path}");
+            response
+                .into_body()
+                .collect()
+                .await
+                .expect("wrong-method HEAD response should drain");
+
+            let mut signed_request = Request::builder()
+                .method(Method::HEAD)
+                .uri(&uri)
+                .header(http::header::HOST, addr.to_string())
+                .body(Empty::<Bytes>::new())
+                .expect("signed HEAD request should build");
+            signed_request
+                .headers_mut()
+                .extend(gen_signature_headers(&uri, &Method::HEAD).expect("HEAD signature should build"));
+            let response = sender
+                .send_request(signed_request)
+                .await
+                .expect("signed HEAD request should complete");
+            assert_eq!(response.status(), StatusCode::OK, "signed HEAD {path}");
+            assert!(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("signed HEAD response should drain")
+                    .to_bytes()
+                    .is_empty(),
+                "signed HEAD {path} must return an empty body"
+            );
+        }
+
+        drop(sender);
+        client.await.expect("client task should join");
+        server.await.expect("server task should join");
     }
 
     #[test]

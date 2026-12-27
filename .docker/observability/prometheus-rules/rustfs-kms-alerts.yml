@@ -23,6 +23,10 @@
 # strings (operation, op_class, outcome, error_class, backend, scope); key
 # identifiers, key material, and tokens never appear in labels.
 #
+# Optional Bucket Key reopen has no effect on the success of a PUT with an
+# authorized fresh key. Its operation and circuit scope are excluded from the
+# backend health alerts but remain available for reuse diagnostics.
+#
 # Response procedures: docs/operations/kms-observability-runbook.md
 #
 # IMPORTANT — threshold status: every numeric threshold below is a
@@ -53,7 +57,7 @@ groups:
       # ------------------------------------------------------------------
       - alert: KmsBackendFatalErrors
         expr: |
-          sum by (operation) (rate(rustfs_kms_backend_attempt_failures_total{error_class="fatal"}[5m])) > 0
+          sum by (operation) (rate(rustfs_kms_backend_attempt_failures_total{error_class="fatal",operation!="vault_transit_reopen_bucket_key"}[5m])) > 0
         for: 5m
         labels:
           severity: critical
@@ -83,12 +87,12 @@ groups:
       - alert: KmsBackendHighErrorRate
         expr: |
           (
-            sum(rate(rustfs_kms_backend_operations_total{outcome!~"success|cancelled"}[5m]))
+            sum(rate(rustfs_kms_backend_operations_total{outcome!~"success|cancelled",operation!="vault_transit_reopen_bucket_key"}[5m]))
             /
-            clamp_min(sum(rate(rustfs_kms_backend_operations_total[5m])), 1e-9)
+            clamp_min(sum(rate(rustfs_kms_backend_operations_total{operation!="vault_transit_reopen_bucket_key"}[5m])), 1e-9)
           ) > 0.05
           and
-          sum(rate(rustfs_kms_backend_operations_total[5m])) > 0.02
+          sum(rate(rustfs_kms_backend_operations_total{operation!="vault_transit_reopen_bucket_key"}[5m])) > 0.02
         for: 10m
         labels:
           severity: critical
@@ -122,7 +126,7 @@ groups:
       - alert: KmsBackendP99LatencyHigh
         expr: |
           histogram_quantile(0.99,
-            sum by (le) (rate(rustfs_kms_backend_operation_duration_seconds_bucket[5m]))
+            sum by (le) (rate(rustfs_kms_backend_operation_duration_seconds_bucket{operation!="vault_transit_reopen_bucket_key"}[5m]))
           ) > 2
         for: 10m
         labels:
@@ -151,7 +155,7 @@ groups:
       # ------------------------------------------------------------------
       - alert: KmsBackendAttemptFailureSpike
         expr: |
-          sum(rate(rustfs_kms_backend_attempt_failures_total[5m])) > 0.5
+          sum(rate(rustfs_kms_backend_attempt_failures_total{operation!="vault_transit_reopen_bucket_key"}[5m])) > 0.5
         for: 10m
         labels:
           severity: warning
@@ -178,7 +182,7 @@ groups:
       # ------------------------------------------------------------------
       - alert: KmsBackendRetryBudgetExhausted
         expr: |
-          sum by (outcome) (rate(rustfs_kms_backend_operations_total{outcome=~"budget_exhausted|deadline_exceeded"}[5m])) > 0.05
+          sum by (outcome) (rate(rustfs_kms_backend_operations_total{outcome=~"budget_exhausted|deadline_exceeded",operation!="vault_transit_reopen_bucket_key"}[5m])) > 0.05
         for: 10m
         labels:
           severity: warning
@@ -200,7 +204,7 @@ groups:
       # ------------------------------------------------------------------
       - alert: KmsBackendCircuitOpen
         expr: |
-          rustfs_kms_backend_circuit_open > 0
+          rustfs_kms_backend_circuit_open{scope!="bucket_key_reopen"} > 0
         for: 1m
         labels:
           severity: warning

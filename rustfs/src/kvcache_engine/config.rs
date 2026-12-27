@@ -51,7 +51,7 @@ impl Default for KvCacheConfig {
             high_watermark: watermarks.high,
             low_watermark: watermarks.low,
             emergency_watermark: watermarks.emergency,
-            spare_segments: 2,
+            spare_segments: 0,
             direct_io: true,
             maintenance_interval_secs: 5,
         }
@@ -134,10 +134,9 @@ mod tests {
 
     #[test]
     fn null_config_means_defaults_and_fields_override_them() {
-        assert_eq!(
-            KvCacheConfig::from_binding(&binding(serde_json::Value::Null)).expect("defaults"),
-            KvCacheConfig::default()
-        );
+        let defaults = KvCacheConfig::from_binding(&binding(serde_json::Value::Null)).expect("defaults");
+        assert_eq!(defaults, KvCacheConfig::default());
+        assert_eq!(defaults.spare_segments, 0, "an unconfigured bucket must not reserve spare segments");
         let config =
             KvCacheConfig::from_binding(&binding(serde_json::json!({"segment_mib": 256, "max_age_secs": 3600}))).expect("valid");
         assert_eq!(config.segment_mib, 256);

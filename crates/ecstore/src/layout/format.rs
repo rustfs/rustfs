@@ -146,6 +146,14 @@ impl TryFrom<&str> for FormatV3 {
     }
 }
 
+impl std::str::FromStr for FormatV3 {
+    type Err = JsonError;
+
+    fn from_str(data: &str) -> std::result::Result<Self, Self::Err> {
+        serde_json::from_str(data)
+    }
+}
+
 impl FormatV3 {
     /// Create a new format config with the given number of sets and set length.
     pub fn new(num_sets: usize, set_len: usize) -> Self {

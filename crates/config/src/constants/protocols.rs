@@ -99,6 +99,20 @@ pub const ENV_SFTP_BANNER: &str = "RUSTFS_SFTP_BANNER";
 /// Operators running clients with deep pipelining may raise this.
 pub const ENV_SFTP_HANDLES_PER_SESSION: &str = "RUSTFS_SFTP_HANDLES_PER_SESSION";
 
+/// Optional environment variable capping concurrent SFTP connections.
+/// Unset means 1024. Zero falls back to the default with a warning.
+pub const ENV_SFTP_MAX_CONNECTIONS: &str = "RUSTFS_SFTP_MAX_CONNECTIONS";
+
+/// Optional environment variable capping open SSH channels per SFTP
+/// connection. Unset means 4. Zero falls back to the default with a
+/// warning.
+pub const ENV_SFTP_MAX_CHANNELS_PER_CONNECTION: &str = "RUSTFS_SFTP_MAX_CHANNELS_PER_CONNECTION";
+
+/// Optional environment variable capping process-wide bytes buffered by
+/// open SFTP write handles. Unset means 1 GiB. Values below the
+/// configured part size fall back to the default with a warning.
+pub const ENV_SFTP_WRITE_BUFFER_BYTES: &str = "RUSTFS_SFTP_WRITE_BUFFER_BYTES";
+
 /// Optional environment variable. If RUSTFS_SFTP_BACKEND_OP_TIMEOUT_SECS
 /// is not set in the process environment, the server uses the default
 /// of 60 seconds and emits no warning. If set, the value must be in

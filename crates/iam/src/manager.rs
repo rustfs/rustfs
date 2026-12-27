@@ -25,7 +25,10 @@ use crate::sys::{
 use crate::{
     cache::{Cache, CacheEntity, LockedCache, MutationLockState},
     error::{Error as IamError, is_err_no_such_group, is_err_no_such_policy, is_err_no_such_user},
-    store::{GroupChange, GroupEdit, GroupInfo, MappedPolicy, Store, UserType, object::IAM_CONFIG_PREFIX},
+    store::{
+        GroupChange, GroupEdit, GroupInfo, MappedPolicy, Store, UserType,
+        object::{IAM_CONFIG_PREFIX, validate_iam_policy_name},
+    },
     sys::{
         MAX_SVCSESSION_POLICY_SIZE, SESSION_POLICY_NAME, SESSION_POLICY_NAME_EXTRACTED, SITE_REPLICATOR_CLAIM,
         SITE_REPLICATOR_SERVICE_ACCOUNT, STATUS_DISABLED, STATUS_ENABLED, UpdateServiceAccountOpts,
@@ -398,6 +401,15 @@ where
             }
         }
 
+        if users_map.is_empty()
+            && user_policy_map.is_empty()
+            && sts_users_map.is_empty()
+            && sts_policy_map.is_empty()
+            && policy_docs_map.is_empty()
+        {
+            return Ok(());
+        }
+
         self.cache.with_write_lock(|cache| {
             let now = OffsetDateTime::now_utc();
             for (key, user) in users_map.iter() {
@@ -523,9 +535,7 @@ where
     }
 
     pub async fn get_policy_doc(&self, name: &str) -> Result<PolicyDoc> {
-        if name.is_empty() {
-            return Err(Error::InvalidArgument);
-        }
+        validate_iam_policy_name(name)?;
 
         self.cache
             .snapshot()
@@ -544,6 +554,9 @@ where
         if name.is_empty() {
             return Err(Error::InvalidArgument);
         }
+        if validate_iam_policy_name(name).is_err() {
+            return Ok(false);
+        }
         if self.cache.snapshot().policy_docs.contains_key(name) {
             return Ok(true);
         }
@@ -557,10 +570,8 @@ where
     }
 
     pub async fn delete_policy(&self, name: &str, is_from_notify: bool) -> Result<()> {
+        validate_iam_policy_name(name)?;
         let _policies = self.cache.policy_edit.read().await;
-        if name.is_empty() {
-            return Err(Error::InvalidArgument);
-        }
 
         if is_from_notify {
             let cache = self.cache.snapshot();
@@ -632,8 +643,9 @@ where
     /// local stamp would reject a newer source edit that was merely delivered
     /// later (backlog#2291). The returned stamp is the one persisted.
     pub async fn set_policy_at(&self, name: &str, policy: Policy, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
+        validate_iam_policy_name(name)?;
         let _policies = self.cache.policy_edit.read().await;
-        if name.is_empty() || policy.is_empty() {
+        if policy.is_empty() {
             return Err(Error::InvalidArgument);
         }
 
@@ -1681,6 +1693,7 @@ where
         let policies_cache = Arc::clone(&cache.user_policies);
         let group_members = Arc::clone(&cache.user_group_memberships);
         let group_policy_cache = Arc::clone(&cache.group_policies);
+        let groups_cache = Arc::clone(&cache.groups);
         let policy_docs_cache = Arc::clone(&cache.policy_docs);
         drop(cache);
 
@@ -1694,12 +1707,14 @@ where
             let mut policies = Vec::new();
             if let Some(p) = policies_cache.get(k) {
                 policies.push(p.policies.clone());
-
-                if let Some(groups) = group_members.get(k) {
-                    for group in groups {
-                        if let Some(p) = group_policy_cache.get(group) {
-                            policies.push(p.policies.clone());
-                        }
+            }
+            if let Some(groups) = group_members.get(k) {
+                for group in groups {
+                    if groups_cache.get(group).filter(|v| v.status == STATUS_DISABLED).is_some() {
+                        continue;
+                    }
+                    if let Some(p) = group_policy_cache.get(group) {
+                        policies.push(p.policies.clone());
                     }
                 }
             }
@@ -2697,6 +2712,7 @@ where
     }
 
     pub async fn policy_notification_handler(&self, policy: &str) -> Result<()> {
+        validate_iam_policy_name(policy)?;
         let _policies = self.cache.policy_edit.read().await;
         let mut m = HashMap::new();
         let started = tracing::enabled!(target: "rustfs_diag_iam_policy", tracing::Level::DEBUG).then(Instant::now);

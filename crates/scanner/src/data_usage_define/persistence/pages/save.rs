@@ -86,6 +86,7 @@ pub(super) async fn stage<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     archive: &Archive,
     known: &HashSet<Digest>,
     verified_backup: Option<&VerifiedBackupPages>,
+    bucket: Option<&CacheBucket>,
 ) -> StorageResult<()> {
     let verify_backup = name.ends_with(".bkp");
     let staging = staging::Staging::open(&store, name, manifest.bundle, epoch, revision);
@@ -136,6 +137,7 @@ pub(super) async fn stage<S: ScannerObjectIO + ScannerConfigObjectDelete>(
                 DATA_USAGE_CACHE_SAVE_RETRIES,
                 Some(needed),
                 Some(epoch),
+                bucket,
             )
             .await?;
             receipts.record(key);

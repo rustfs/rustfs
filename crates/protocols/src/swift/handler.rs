@@ -23,6 +23,7 @@ use super::dlo;
 use super::metadata_update::MetadataUpdate;
 use super::object;
 use super::slo;
+use super::sse;
 use super::tempurl;
 use super::{SwiftError, SwiftRoute, SwiftRouter};
 use axum::http::{Method, Request, Response, StatusCode};
@@ -49,7 +50,18 @@ fn trusted_client_ip<B>(req: &Request<B>) -> Option<IpAddr> {
         .get::<ClientInfo>()
         .map(|info| info.real_ip)
         .or_else(|| req.extensions().get::<SocketAddr>().map(SocketAddr::ip))
+        .map(|ip| ip.to_canonical())
         .filter(|ip| !ip.is_unspecified())
+}
+
+fn trusted_secure_transport<B>(req: &Request<B>) -> bool {
+    match req.extensions().get::<ClientInfo>() {
+        Some(info) => info
+            .forwarded_proto
+            .as_deref()
+            .is_some_and(|proto| proto.eq_ignore_ascii_case("https")),
+        None => req.version() == axum::http::Version::HTTP_3,
+    }
 }
 
 fn container_acl_patch(
@@ -90,26 +102,16 @@ fn query_param_value<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> 
     })
 }
 
-/// Parsed query parameters for a Swift container object listing.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ContainerListParams {
-    limit: Option<i32>,
-    marker: Option<String>,
-    end_marker: Option<String>,
-    prefix: Option<String>,
-    delimiter: Option<String>,
-}
-
 fn decode_query_value(value: &str) -> String {
     urlencoding::decode(value)
         .map(|decoded| decoded.into_owned())
         .unwrap_or_else(|_| value.to_string())
 }
 
-fn parse_container_list_params(query: Option<&str>) -> ContainerListParams {
-    let mut params = ContainerListParams::default();
+fn parse_container_list_params(query: Option<&str>) -> Result<container::ContainerListOptions, SwiftError> {
+    let mut params = container::ContainerListOptions::default();
     let Some(query) = query else {
-        return params;
+        return Ok(params);
     };
 
     for param in query.split('&') {
@@ -117,7 +119,20 @@ fn parse_container_list_params(query: Option<&str>) -> ContainerListParams {
             continue;
         };
         match name {
-            "limit" => params.limit = decode_query_value(value).parse().ok(),
+            "limit" => {
+                let raw = decode_query_value(value);
+                if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(SwiftError::BadRequest(format!("Invalid limit value: {raw}")));
+                }
+                let requested: u128 = raw.parse().unwrap_or(u128::MAX);
+                if requested > container::SWIFT_LIST_MAX_LIMIT as u128 {
+                    return Err(SwiftError::PreconditionFailed(format!(
+                        "Maximum limit is {}",
+                        container::SWIFT_LIST_MAX_LIMIT
+                    )));
+                }
+                params.limit = Some(requested as i32);
+            }
             "marker" => params.marker = Some(decode_query_value(value)),
             "end_marker" => params.end_marker = Some(decode_query_value(value)),
             "prefix" => params.prefix = Some(decode_query_value(value)),
@@ -126,7 +141,7 @@ fn parse_container_list_params(query: Option<&str>) -> ContainerListParams {
         }
     }
 
-    params
+    Ok(params)
 }
 
 /// The request body as the Swift handlers read it: the body the server hands
@@ -234,11 +249,17 @@ where
             // This is consistent with how S3 auth handler retrieves Keystone credentials
             let credentials = KEYSTONE_CREDENTIALS.try_with(|creds| creds.clone()).ok().flatten();
 
+            let kms_facts = std::sync::Arc::new(sse::SwiftKmsRequestFacts::from_headers(
+                req.headers(),
+                trusted_client_ip(&req),
+                trusted_secure_transport(&req),
+            ));
+
             // Convert Request<B> to Request<SwiftRequestBody> for Swift handler
             let req_body = req.map(|b| UnsyncBoxBody::new(http_body_util::BodyExt::map_err(b, StdError::from)));
 
             // Handle Swift operations with full request
-            let response_future = handle_swift_request(req_body, route, credentials);
+            let response_future = sse::scope_request_facts(kms_facts, handle_swift_request(req_body, route, credentials));
             return Box::pin(async move {
                 let response = match response_future.await {
                     Ok(response) => response,
@@ -591,27 +612,14 @@ async fn handle_authenticated_request(
 
                     // Parse query parameters for listing. Use split_once so
                     // values may contain '=' (e.g. prefix=a=b or delimiter==).
-                    let params = parse_container_list_params(uri_query);
+                    let params = parse_container_list_params(uri_query)?;
 
-                    // List objects in container
-                    let mut objects = container::list_objects(
-                        &account,
-                        &container,
-                        &credentials,
-                        params.limit,
-                        params.marker,
-                        params.prefix,
-                        params.delimiter,
-                    )
-                    .await?;
-
-                    // Apply end_marker filtering if provided
-                    if let Some(end) = params.end_marker {
-                        objects.retain(|obj| obj.name < end);
-                    }
+                    // List objects and delimiter-folded subdirectories in container.
+                    // end_marker stops pagination inside the listing loop.
+                    let entries = container::list_container_entries(&account, &container, &credentials, params).await?;
 
                     // Generate JSON response
-                    let json = serde_json::to_string(&objects)
+                    let json = serde_json::to_string(&entries)
                         .map_err(|e| SwiftError::InternalServerError(format!("JSON serialization failed: {}", e)))?;
 
                     let trans_id = generate_trans_id();
@@ -1828,6 +1836,55 @@ mod tests {
             .insert(ClientInfo::direct("0.0.0.0:0".parse::<SocketAddr>().expect("unspecified fallback")));
 
         assert_eq!(trusted_client_ip(&request), None);
+
+        let mut mapped_unspecified = Request::new(());
+        mapped_unspecified
+            .extensions_mut()
+            .insert("[::ffff:0.0.0.0]:0".parse::<SocketAddr>().expect("mapped unspecified"));
+        assert_eq!(trusted_client_ip(&mapped_unspecified), None);
+    }
+
+    #[test]
+    fn ghsa_43v2_trusted_secure_transport_ignores_unverified_forwarded_proto_header() {
+        use super::trusted_secure_transport;
+
+        let spoofed = Request::builder()
+            .header("x-forwarded-proto", "https")
+            .body(())
+            .expect("request");
+        assert!(!trusted_secure_transport(&spoofed));
+
+        let mut direct_plaintext = Request::builder()
+            .header("x-forwarded-proto", "https")
+            .body(())
+            .expect("request");
+        direct_plaintext
+            .extensions_mut()
+            .insert(ClientInfo::direct("198.51.100.9:50000".parse().expect("peer")));
+        assert!(!trusted_secure_transport(&direct_plaintext));
+
+        let mut verified_tls = Request::new(());
+        let mut tls_info = ClientInfo::direct("198.51.100.9:50000".parse().expect("peer"));
+        tls_info.forwarded_proto = Some("https".to_string());
+        verified_tls.extensions_mut().insert(tls_info);
+        assert!(trusted_secure_transport(&verified_tls));
+
+        let mut proxy_plaintext_over_h3 = Request::builder()
+            .version(axum::http::Version::HTTP_3)
+            .body(())
+            .expect("request");
+        proxy_plaintext_over_h3
+            .extensions_mut()
+            .insert(ClientInfo::from_trusted_proxy(
+                "198.51.100.9".parse().expect("client"),
+                None,
+                Some("http".to_string()),
+                "10.0.0.1".parse().expect("proxy"),
+                1,
+                rustfs_trusted_proxies::ValidationMode::Lenient,
+                Vec::new(),
+            ));
+        assert!(!trusted_secure_transport(&proxy_plaintext_over_h3));
     }
 
     // ---- the service edge: request and response body types ----
@@ -1995,12 +2052,13 @@ mod tests {
 
     #[test]
     fn container_list_query_parses_values_containing_equals_and_percent_encoding() {
-        use super::{ContainerListParams, parse_container_list_params};
+        use super::{container::ContainerListOptions, parse_container_list_params};
 
-        let params = parse_container_list_params(Some("limit=10&marker=foo=bar&end_marker=z=9&prefix=a=b&delimiter==&unknown=x"));
+        let params = parse_container_list_params(Some("limit=10&marker=foo=bar&end_marker=z=9&prefix=a=b&delimiter==&unknown=x"))
+            .expect("valid listing query");
         assert_eq!(
             params,
-            ContainerListParams {
+            ContainerListOptions {
                 limit: Some(10),
                 marker: Some("foo=bar".to_string()),
                 end_marker: Some("z=9".to_string()),
@@ -2009,12 +2067,41 @@ mod tests {
             }
         );
 
-        let encoded = parse_container_list_params(Some("prefix=a%3Db%20c&marker=foo%3Dbar&end_marker="));
+        let encoded =
+            parse_container_list_params(Some("prefix=a%3Db%20c&marker=foo%3Dbar&end_marker=")).expect("encoded listing query");
         assert_eq!(encoded.prefix.as_deref(), Some("a=b c"));
         assert_eq!(encoded.marker.as_deref(), Some("foo=bar"));
         assert_eq!(encoded.end_marker.as_deref(), Some(""));
         assert_eq!(encoded.delimiter, None);
-        assert_eq!(parse_container_list_params(None), ContainerListParams::default());
+        assert_eq!(parse_container_list_params(None).expect("empty query"), ContainerListOptions::default());
+    }
+
+    #[test]
+    fn container_list_query_rejects_invalid_and_over_limit_values() {
+        use super::parse_container_list_params;
+        use crate::swift::SwiftError;
+
+        for raw in ["abc", "", "-1", "+1", "1.5"] {
+            let err = parse_container_list_params(Some(&format!("limit={raw}"))).expect_err("malformed limit must be rejected");
+            assert!(matches!(err, SwiftError::BadRequest(_)), "{raw}: {err:?}");
+        }
+        for raw in [
+            "10001",
+            "2147483647",
+            "2147483648",
+            "99999999999999999999999999999999999999999",
+        ] {
+            let err =
+                parse_container_list_params(Some(&format!("limit={raw}"))).expect_err("limit above the ceiling must be rejected");
+            assert!(matches!(err, SwiftError::PreconditionFailed(_)), "{raw}: {err:?}");
+        }
+        let err = parse_container_list_params(Some("limit=-2147483649")).expect_err("negative overflow must be rejected");
+        assert!(matches!(err, SwiftError::BadRequest(_)), "{err:?}");
+        assert_eq!(
+            parse_container_list_params(Some("limit=0")).expect("zero limit").limit,
+            Some(0),
+            "zero remains a valid empty listing"
+        );
     }
 
     #[test]

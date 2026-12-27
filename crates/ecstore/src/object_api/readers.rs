@@ -2445,6 +2445,8 @@ mod tests {
             });
         }
         let tail_start = parts[0].size;
+        let tail_final_frame_start = tail_start
+            + rustfs_rio::v2_frame_ciphertext_offset(0, ciphertext[tail_start] == 0x03).expect("tail final frame offset");
         assert_eq!(parts[1].actual_size, 0);
         assert!(parts[1].size > 8, "the empty final frame carries more than an END marker");
         let object_info = ObjectInfo {
@@ -2461,7 +2463,7 @@ mod tests {
             if corrupt_tail {
                 // The v2 header is authenticated associated data, including
                 // the header of a final frame containing zero plaintext.
-                stored[tail_start + 5] ^= 1;
+                stored[tail_final_frame_start + 5] ^= 1;
             }
             let (mut reader, offset, length) = GetObjectReader::new(
                 Box::new(Cursor::new(stored)),

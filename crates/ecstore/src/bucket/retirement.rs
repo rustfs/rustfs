@@ -57,8 +57,21 @@ fn expected_record(store: &ECStore, bucket: &str, incarnation_id: Uuid) -> Resul
     })
 }
 
+/// The directory that holds the retirement records of `bucket`.
+pub(crate) fn records_prefix(bucket: &str) -> String {
+    format!("bucket-retirements/{bucket}")
+}
+
 fn record_path(bucket: &str, incarnation_id: Uuid) -> String {
-    format!("bucket-retirements/{bucket}/{incarnation_id}.json")
+    format!("{}/{incarnation_id}.json", records_prefix(bucket))
+}
+
+/// The generation named by an entry of [`records_prefix`]. The name alone proves
+/// nothing; confirm it with [`is_retired`].
+pub(crate) fn record_generation(entry: &str) -> Option<Uuid> {
+    Uuid::parse_str(entry.strip_suffix('/')?.strip_suffix(".json")?)
+        .ok()
+        .filter(|id| !id.is_nil())
 }
 
 /// The caller owns the bucket lifecycle WRITE guard and has completed physical

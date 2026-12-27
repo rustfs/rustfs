@@ -27,7 +27,9 @@ use rustfs_kms::DataKey;
 use rustfs_kms::types::ObjectEncryptionContext;
 use rustfs_s3_types::S3ErrorCode;
 use rustfs_utils::get_env_opt_str;
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Local SSE-S3 DEK provider.
 ///
@@ -49,6 +51,7 @@ pub struct LocalSseDekProvider {
 }
 
 pub(crate) const LOCAL_SSE_DEK_FORMAT_VERSION: u8 = 1;
+pub(crate) const LOCAL_SSE_DEK_CONTEXT_BOUND_FORMAT_VERSION: u8 = 2;
 const NONCE_LEN: usize = 12;
 const DEK_LEN: usize = 32;
 const WRAPPED_DEK_LEN: usize = DEK_LEN + 16;
@@ -204,16 +207,32 @@ impl LocalSseDekProvider {
     }
 
     /// Wrap a DEK with the provided local master key.
+    ///
+    /// Stateless helper kept for legacy/envelope-format tests; it writes the
+    /// unbound version 1 JSON envelope. Production writes use
+    /// `generate_sse_dek` with the object encryption context as AAD.
     pub fn encrypt_dek(dek: [u8; 32], cmk_value: [u8; 32]) -> Result<String, SseError> {
-        Self::wrap_dek(&Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value)), dek, &mut rand::rng())
+        Self::wrap_dek(
+            &Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value)),
+            dek,
+            &mut rand::rng(),
+            LOCAL_SSE_DEK_FORMAT_VERSION,
+            b"",
+        )
     }
 
-    fn wrap_dek(cipher: &Aes256Gcm, mut dek: [u8; DEK_LEN], rng: &mut impl Rng) -> Result<String, SseError> {
+    fn wrap_dek(
+        cipher: &Aes256Gcm,
+        mut dek: [u8; DEK_LEN],
+        rng: &mut impl Rng,
+        version: u8,
+        aad: &[u8],
+    ) -> Result<String, SseError> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rng.fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from(nonce_bytes);
         let tag = cipher
-            .encrypt_inout_detached(&nonce, b"", dek.as_mut_slice().into())
+            .encrypt_inout_detached(&nonce, aad, dek.as_mut_slice().into())
             .map_err(|_| SseError::internal("Failed to encrypt DEK"))?;
 
         // Keep the AES-GCM wire representation of ciphertext followed by its tag.
@@ -225,7 +244,7 @@ impl LocalSseDekProvider {
         let mut encoded_nonce = [0u8; BASE64_STANDARD.encoded_length(NONCE_LEN)];
         let mut encoded_ciphertext = [0u8; BASE64_STANDARD.encoded_length(WRAPPED_DEK_LEN)];
         serde_json::to_string(&LocalSseDekEnvelope {
-            version: LOCAL_SSE_DEK_FORMAT_VERSION,
+            version,
             nonce: BASE64_STANDARD.encode_as_str(&nonce_bytes, encoded_nonce.as_mut_slice().as_out()),
             ciphertext: BASE64_STANDARD.encode_as_str(&wrapped, encoded_ciphertext.as_mut_slice().as_out()),
         })
@@ -233,22 +252,34 @@ impl LocalSseDekProvider {
     }
 
     /// Authenticate and unwrap a DEK with the provided local master key.
+    ///
+    /// Context-bound (version 2) envelopes cannot be opened by this context-free
+    /// helper; use [`SseDekProvider::decrypt_sse_dek`] with the object context.
     pub fn decrypt_dek(encrypted_dek: &str, cmk_value: [u8; 32]) -> Result<[u8; 32], SseError> {
-        Self::unwrap_dek(&Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value)), encrypted_dek)
+        Self::unwrap_dek(&Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value)), encrypted_dek, None)
     }
 
-    fn unwrap_dek(cipher: &Aes256Gcm, encrypted_dek: &str) -> Result<[u8; DEK_LEN], SseError> {
+    fn unwrap_dek(
+        cipher: &Aes256Gcm,
+        encrypted_dek: &str,
+        context: Option<&ObjectEncryptionContext>,
+    ) -> Result<[u8; DEK_LEN], SseError> {
         let envelope = serde_json::from_str::<LocalSseDekEnvelope<'_>>(encrypted_dek);
-        let (nonce, ciphertext) = match envelope {
-            Ok(envelope) => {
-                if envelope.version != LOCAL_SSE_DEK_FORMAT_VERSION {
-                    return Err(SseError::internal(format!(
-                        "Unsupported encrypted DEK format version: {}",
-                        envelope.version
-                    )));
+        let context_aad_buf;
+        let (nonce, ciphertext, aad) = match envelope {
+            Ok(envelope) => match envelope.version {
+                LOCAL_SSE_DEK_FORMAT_VERSION => (envelope.nonce, envelope.ciphertext, &[][..]),
+                LOCAL_SSE_DEK_CONTEXT_BOUND_FORMAT_VERSION => {
+                    let context = context.ok_or_else(|| {
+                        SseError::internal("Context-bound encrypted DEK requires the object encryption context")
+                    })?;
+                    context_aad_buf = local_sse_context_aad(context)?;
+                    (envelope.nonce, envelope.ciphertext, context_aad_buf.as_slice())
                 }
-                (envelope.nonce, envelope.ciphertext)
-            }
+                version => {
+                    return Err(SseError::internal(format!("Unsupported encrypted DEK format version: {version}")));
+                }
+            },
             Err(json_error) if encrypted_dek.trim_start().starts_with('{') => {
                 return Err(SseError::internal(format!("Invalid encrypted DEK JSON format: {json_error}")));
             }
@@ -261,7 +292,7 @@ impl LocalSseDekProvider {
                 if ciphertext.contains(':') {
                     return Err(SseError::internal("Invalid encrypted DEK format"));
                 }
-                (nonce, ciphertext)
+                (nonce, ciphertext, &[][..])
             }
         };
         let nonce = Nonce::from(decode_dek_field::<NONCE_LEN>(nonce, "nonce")?);
@@ -272,12 +303,69 @@ impl LocalSseDekProvider {
             .map_err(|_| SseError::internal("Invalid DEK authentication tag length"))?;
 
         cipher
-            .decrypt_inout_detached(&nonce, b"", (&mut *dek).into(), tag)
+            .decrypt_inout_detached(&nonce, aad, (&mut *dek).into(), tag)
             .map_err(|e| SseError::internal(format!("Failed to decrypt DEK: {e}")))?;
 
         dek.try_into()
             .map_err(|_| SseError::internal("Decrypted DEK has invalid length"))
     }
+}
+
+struct SortedContextMap<'a>(&'a HashMap<String, String>);
+
+impl Serialize for SortedContextMap<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        if self.0.len() <= 1 {
+            for (key, value) in self.0 {
+                map.serialize_entry(key, value)?;
+            }
+        } else {
+            let mut entries: Vec<(&str, &str)> = self.0.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+            entries.sort_unstable_by_key(|&(key, _)| key);
+            for (key, value) in entries {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalLocalSseContext<'a> {
+    bucket: &'a str,
+    object_key: &'a str,
+    content_type: Option<&'a str>,
+    size: Option<u64>,
+    encryption_context: SortedContextMap<'a>,
+}
+
+/// Canonical serialized object encryption context bound as AES-GCM AAD.
+fn local_sse_context_aad(context: &ObjectEncryptionContext) -> Result<Vec<u8>, SseError> {
+    let canonical = CanonicalLocalSseContext {
+        bucket: &context.bucket,
+        object_key: &context.object_key,
+        content_type: context.content_type.as_deref(),
+        size: context.size,
+        encryption_context: SortedContextMap(&context.encryption_context),
+    };
+    let entries_len: usize = context
+        .encryption_context
+        .iter()
+        .map(|(key, value)| key.len().saturating_add(value.len()).saturating_add(8))
+        .sum();
+    let capacity = 96usize
+        .saturating_add(context.bucket.len())
+        .saturating_add(context.object_key.len())
+        .saturating_add(context.content_type.as_ref().map_or(4, String::len))
+        .saturating_add(entries_len);
+    let mut aad = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut aad, &canonical)
+        .map_err(|e| SseError::internal(format!("Failed to serialize local SSE context: {e}")))?;
+    Ok(aad)
 }
 
 fn decode_dek_field<const N: usize>(encoded: &str, field: &'static str) -> Result<[u8; N], SseError> {
@@ -305,16 +393,18 @@ impl SseDekProvider for LocalSseDekProvider {
 
     async fn generate_sse_dek(
         &self,
-        _context: &ObjectEncryptionContext,
+        context: &ObjectEncryptionContext,
         _kms_key_id: &str,
     ) -> Result<(DataKey, Vec<u8>), SseError> {
+        let context_aad = local_sse_context_aad(context)?;
         let mut rng = rand::rng();
         let mut dek = [0u8; DEK_LEN];
         let mut nonce = [0u8; NONCE_LEN];
         rng.fill_bytes(&mut dek);
         rng.fill_bytes(&mut nonce);
 
-        let encrypted_dek = Self::wrap_dek(&self.cipher, dek, &mut rng)?;
+        let encrypted_dek =
+            Self::wrap_dek(&self.cipher, dek, &mut rng, LOCAL_SSE_DEK_CONTEXT_BOUND_FORMAT_VERSION, &context_aad)?;
 
         // Return data key and IV
         Ok((
@@ -330,11 +420,11 @@ impl SseDekProvider for LocalSseDekProvider {
         &self,
         encrypted_dek: &[u8],
         _kms_key_id: &str,
-        _context: &ObjectEncryptionContext,
+        context: &ObjectEncryptionContext,
     ) -> Result<[u8; 32], SseError> {
         let encrypted_dek_str =
             std::str::from_utf8(encrypted_dek).map_err(|_| SseError::internal("Invalid UTF-8 in encrypted DEK"))?;
-        Self::unwrap_dek(&self.cipher, encrypted_dek_str)
+        Self::unwrap_dek(&self.cipher, encrypted_dek_str, Some(context))
     }
 
     #[cfg(feature = "m-compatible")]

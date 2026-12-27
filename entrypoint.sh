@@ -334,11 +334,42 @@ for arg in "$@"; do
   esac
 done
 
+redacted_arguments() {
+  redacted=""
+  redact_next=false
+  for arg in "$@"; do
+    if [ "$redact_next" = "true" ]; then
+      value="<redacted>"
+      redact_next=false
+    else
+      case "$arg" in
+        --access-key|--secret-key)
+          value="$arg"
+          redact_next=true
+          ;;
+        --access-key=*|--secret-key=*)
+          value="${arg%%=*}=<redacted>"
+          ;;
+        *)
+          value="$arg"
+          ;;
+      esac
+    fi
+    if [ -z "$redacted" ]; then
+      redacted="$value"
+    else
+      redacted="$redacted $value"
+    fi
+  done
+  printf '%s' "$redacted"
+}
+
+DISPLAY_ARGUMENTS=$(redacted_arguments "$@")
 if [ "$HAS_DATA_PATH" = "false" ] && [ -n "$DATA_VOLUMES" ]; then
-  echo "Starting: $* $DATA_VOLUMES"
+  echo "Starting: $DISPLAY_ARGUMENTS $DATA_VOLUMES"
   set -- "$@" $DATA_VOLUMES
 else
-  echo "Starting: $*"
+  echo "Starting: $DISPLAY_ARGUMENTS"
 fi
 
 BOOTSTRAP_DIR="${RUSTFS_BOOTSTRAP_DIR:-/etc/rustfs/bootstrap}"

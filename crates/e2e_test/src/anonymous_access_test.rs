@@ -272,15 +272,14 @@ async fn test_anonymous_access_allowed_when_restrict_public_buckets_disabled()
     Ok(())
 }
 
-/// A policy granting anonymous `s3:ListBucket` also permits ListObjectVersions.
-/// That grant must still be subject to RestrictPublicBuckets: the versions listing
-/// reaches authorization through a fallback branch, and that branch has to apply the
-/// same public-access gate as a direct grant.
+/// Anonymous ListObjectVersions requires an explicit `s3:ListBucketVersions` grant;
+/// `s3:ListBucket` alone no longer covers version listing. The explicit grant must
+/// still be subject to RestrictPublicBuckets like any other public bucket-policy grant.
 #[tokio::test]
 async fn ghsa_x298_anonymous_list_object_versions_denied_when_restrict_public_buckets_enabled()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
-    info!("Starting test: anonymous ListObjectVersions denied with RestrictPublicBuckets=true...");
+    info!("Starting test: anonymous ListObjectVersions requires explicit grant and RestrictPublicBuckets...");
 
     let mut env = RustFSTestEnvironment::new().await?;
     env.start_rustfs_server(vec![]).await?;
@@ -289,7 +288,7 @@ async fn ghsa_x298_anonymous_list_object_versions_denied_when_restrict_public_bu
     let admin_client = env.create_s3_client();
     admin_client.create_bucket().bucket(bucket_name).send().await?;
 
-    let policy_json = serde_json::json!({
+    let list_bucket_only_policy = serde_json::json!({
         "Version": "2012-10-17",
         "Statement": [
             {
@@ -306,7 +305,7 @@ async fn ghsa_x298_anonymous_list_object_versions_denied_when_restrict_public_bu
     admin_client
         .put_bucket_policy()
         .bucket(bucket_name)
-        .policy(&policy_json)
+        .policy(&list_bucket_only_policy)
         .send()
         .await?;
 
@@ -318,13 +317,47 @@ async fn ghsa_x298_anonymous_list_object_versions_denied_when_restrict_public_bu
         .send()
         .await?;
 
-    // Without the public-access block the fallback grant is expected to work.
     let versions_url = format!("{}/{}?versions=", env.url, bucket_name);
     let resp = local_http_client().get(&versions_url).send().await?;
     assert_eq!(
         resp.status().as_u16(),
+        403,
+        "Anonymous ListObjectVersions must not inherit the s3:ListBucket grant"
+    );
+
+    let explicit_versions_policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AllowAnonymousListBucket",
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": ["s3:ListBucket"],
+                "Resource": [format!("arn:aws:s3:::{}", bucket_name)]
+            },
+            {
+                "Sid": "AllowAnonymousListBucketVersions",
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": ["s3:ListBucketVersions"],
+                "Resource": [format!("arn:aws:s3:::{}", bucket_name)]
+            }
+        ]
+    })
+    .to_string();
+    admin_client
+        .put_bucket_policy()
+        .bucket(bucket_name)
+        .policy(&explicit_versions_policy)
+        .send()
+        .await?;
+
+    // Without the public-access block the explicit grant works.
+    let resp = local_http_client().get(&versions_url).send().await?;
+    assert_eq!(
+        resp.status().as_u16(),
         200,
-        "Anonymous ListObjectVersions should succeed via the s3:ListBucket grant"
+        "Anonymous ListObjectVersions should succeed via the s3:ListBucketVersions grant"
     );
 
     admin_client
@@ -345,6 +378,6 @@ async fn ghsa_x298_anonymous_list_object_versions_denied_when_restrict_public_bu
         "Anonymous ListObjectVersions must be denied when RestrictPublicBuckets is true"
     );
 
-    info!("Test passed: anonymous ListObjectVersions denied with RestrictPublicBuckets=true");
+    info!("Test passed: explicit anonymous ListObjectVersions grant subject to RestrictPublicBuckets");
     Ok(())
 }

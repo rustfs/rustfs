@@ -35,6 +35,8 @@ For a management address change, register the replacement on each participating 
 
 ## Routine checks
 
+Initial site-replication peer joins require the owner/root identity on each target site. After a site is joined, steady-state peer joins (such as service-account rotation) accept only the configured `site-replicator-0` service account; delegated accounts holding only `admin:SiteReplicationAdd` cannot provision or reset site-replicator credentials.
+
 Run these commands from an admin workstation with one alias per site:
 
 ```console

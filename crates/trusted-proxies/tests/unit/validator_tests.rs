@@ -219,3 +219,20 @@ fn test_validator_skips_cache_for_unspecified_peer_addr() {
     assert!(!client_info.is_from_trusted_proxy);
     assert_eq!(validator.cache_stats().size, 0);
 }
+
+#[test]
+fn test_trusted_forwarded_accessors_hide_untrusted_values() {
+    let validator = ProxyValidator::new(create_test_config(), None);
+    let mut headers = HeaderMap::new();
+    headers.insert("forwarded", "for=203.0.113.9;host=s3.example.test:9000;proto=https".parse().unwrap());
+    let peer_addr = Some(SocketAddr::new(IpAddr::from_str("10.0.1.5").unwrap(), 1234));
+
+    let info = validator.validate_request(peer_addr, &headers).unwrap();
+    assert!(info.is_from_trusted_proxy);
+    assert_eq!(info.trusted_forwarded_host(), Some("s3.example.test:9000"));
+    assert_eq!(info.trusted_forwarded_proto(), Some("https"));
+
+    let direct = ClientInfo::direct(SocketAddr::new(IpAddr::from_str("203.0.113.8").unwrap(), 1234));
+    assert_eq!(direct.trusted_forwarded_host(), None);
+    assert_eq!(direct.trusted_forwarded_proto(), None);
+}

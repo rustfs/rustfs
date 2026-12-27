@@ -49,6 +49,22 @@ pub fn has_suffix(s: &str, suffix: &str) -> bool {
     }
 }
 
+/// Whether `object` contains the reserved storage directory marker.
+///
+/// On Windows storage decodes the marker case-insensitively, so every case
+/// variant of the marker is reserved there; elsewhere only the uppercase
+/// spelling is.
+pub fn contains_dir_marker(object: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        object.contains(GLOBAL_DIR_SUFFIX) || object.to_ascii_lowercase().contains("__xldir__")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        object.contains(GLOBAL_DIR_SUFFIX)
+    }
+}
+
 /// Encodes a directory object name by replacing the trailing slash with `GLOBAL_DIR_SUFFIX`.
 ///
 /// If the object name ends with a slash, it is considered a directory object.
@@ -75,7 +91,7 @@ pub fn encode_dir_object(object: &str) -> String {
 ///
 /// Returns true if the object name ends with `GLOBAL_DIR_SUFFIX`.
 pub fn is_dir_object(object: &str) -> bool {
-    has_suffix(object, SLASH_SEPARATOR) || object.ends_with(GLOBAL_DIR_SUFFIX)
+    has_suffix(object, SLASH_SEPARATOR) || has_suffix(object, GLOBAL_DIR_SUFFIX)
 }
 
 /// Decodes a directory object name by replacing `GLOBAL_DIR_SUFFIX` with a trailing slash.
@@ -1123,6 +1139,24 @@ mod tests {
         let encoded = encode_dir_object_ref("prefix/directory/");
         assert!(matches!(encoded, Cow::Owned(ref value) if value == "prefix/directory__XLDIR__"));
         assert_eq!(encode_dir_object("prefix/directory/"), encoded);
+    }
+
+    #[test]
+    fn contains_dir_marker_matches_storage_decoding_rules() {
+        for object in ["__XLDIR__", "__XLDIR__/", "prefix__XLDIR__", "dir/__XLDIR__/child"] {
+            assert!(contains_dir_marker(object), "{object}");
+        }
+        for object in ["__XLDIR__", "prefix__XLDIR__"] {
+            assert!(is_dir_object(object), "{object}");
+        }
+        assert!(!contains_dir_marker("ordinary/key"));
+        assert!(!contains_dir_marker("xldir"));
+        if cfg!(target_os = "windows") {
+            assert!(contains_dir_marker("__xldir__"));
+            assert!(contains_dir_marker("prefix__Xldir__/object"));
+        } else {
+            assert!(!contains_dir_marker("__xldir__"));
+        }
     }
 
     #[test]

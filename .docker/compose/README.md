@@ -18,6 +18,7 @@ The `docker-compose.observability.yaml` in this directory is kept for legacy ref
   - **Use Case**: Testing distributed storage logic, consensus, and failover.
   - **Nodes**: 4 RustFS instances.
   - **Storage**: Uses local HTTP endpoints.
+  - **Upgrade note**: RustFS images run as UID/GID `10001:10001`; named volumes created by older root-running images stay root-owned. Remove those volumes or chown them to `10001:10001` before restarting the cluster.
 
 ### Legacy / Minimal Observability
 

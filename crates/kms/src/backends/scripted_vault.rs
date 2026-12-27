@@ -31,6 +31,9 @@ use tokio::net::{TcpListener, TcpStream};
 pub(crate) enum ScriptedResponse {
     Http { status: u16, body: String },
     Close,
+    Stall,
+    TransitEncrypt { ciphertext: &'static str },
+    TransitDecrypt,
 }
 
 impl ScriptedResponse {
@@ -128,6 +131,7 @@ impl ScriptedVault {
 
         tokio::spawn(async move {
             let mut responses = responses.into_iter();
+            let mut transit_plaintexts = BTreeMap::new();
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
@@ -148,20 +152,37 @@ impl ScriptedVault {
                     let _ = stream.shutdown().await;
                     continue;
                 }
+                let response = match responses.next() {
+                    Some(ScriptedResponse::TransitEncrypt { ciphertext }) => match transit_field(&body, "plaintext") {
+                        Some(plaintext) => {
+                            transit_plaintexts.insert(ciphertext, plaintext);
+                            ScriptedResponse::ok(serde_json::json!({ "ciphertext": ciphertext }))
+                        }
+                        None => ScriptedResponse::error(400, "scripted Transit: expected encrypt plaintext"),
+                    },
+                    Some(ScriptedResponse::TransitDecrypt) => {
+                        match transit_field(&body, "ciphertext")
+                            .and_then(|ciphertext| transit_plaintexts.get(ciphertext.as_str()))
+                        {
+                            Some(plaintext) => ScriptedResponse::ok(serde_json::json!({ "plaintext": plaintext })),
+                            None => ScriptedResponse::error(400, "scripted Transit: unknown ciphertext"),
+                        }
+                    }
+                    Some(response) => response,
+                    None => ScriptedResponse::error(599, "scripted vault: script exhausted"),
+                };
                 recorded
                     .lock()
                     .expect("scripted vault request log poisoned")
                     .push((request_line, body));
-                let response = responses
-                    .next()
-                    .unwrap_or_else(|| ScriptedResponse::error(599, "scripted vault: script exhausted"));
-                if let ScriptedResponse::Http { status, body } = response {
-                    let payload = format!(
-                        "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len(),
-                    );
-                    let _ = stream.write_all(payload.as_bytes()).await;
-                    let _ = stream.shutdown().await;
+                match response {
+                    ScriptedResponse::Stall => {
+                        // Leave the request unanswered until the client disconnects.
+                        tokio::spawn(async move {
+                            let _ = stream.read(&mut [0; 1]).await;
+                        });
+                    }
+                    response => write_response(stream, response).await,
                 }
             }
         });
@@ -426,6 +447,14 @@ fn write_ack(version: u64) -> ScriptedResponse {
         "destroyed": false,
         "version": version,
     }))
+}
+
+fn transit_field(body: &str, name: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get(name)?
+        .as_str()
+        .map(str::to_owned)
 }
 
 async fn write_response(mut stream: TcpStream, response: ScriptedResponse) {

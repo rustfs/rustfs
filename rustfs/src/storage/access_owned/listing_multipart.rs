@@ -45,8 +45,8 @@ const TABLE_DATA_PLANE_LIST_CURSOR_KEY_CONTEXT: &[u8] = b"rustfs-table-list-curs
 /// listing asks for delete markers through `include-deleted: true`; then the snapshot of the
 /// tables of a table bucket the caller may list, which the use case pages through.
 ///
-/// The repeated-query refusal (`InvalidRequest`) and the anonymous `ListBucket` fallback for
-/// `ListBucketVersions` are part of the policy decision itself (`authorize_request`).
+/// The repeated-query refusal (`InvalidRequest`) is part of the policy decision itself
+/// (`authorize_request`); `ListBucketVersions` requires its own grant even for anonymous callers.
 ///
 /// # Errors
 ///

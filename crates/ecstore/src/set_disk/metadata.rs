@@ -549,7 +549,7 @@ impl SetDisks {
     pub(super) fn list_object_modtimes(
         parts_metadata: &[FileInfo],
         errs: &[Option<DiskError>],
-    ) -> SmallVec<[Option<OffsetDateTime>; MAX_ERASURE_SET_DRIVE_COUNT]> {
+    ) -> SmallVec<Option<OffsetDateTime>, MAX_ERASURE_SET_DRIVE_COUNT> {
         let mut times = SmallVec::with_capacity(parts_metadata.len());
         times.extend(
             parts_metadata
@@ -590,7 +590,7 @@ impl SetDisks {
         }
 
         let (latest, maxima) = if times.len() <= MAX_ERASURE_SET_DRIVE_COUNT {
-            let mut votes: SmallVec<[(i128, usize); MAX_ERASURE_SET_DRIVE_COUNT]> = SmallVec::new();
+            let mut votes: SmallVec<(i128, usize), MAX_ERASURE_SET_DRIVE_COUNT> = SmallVec::new();
             for time in times.iter().flatten() {
                 let nanos = time.unix_timestamp_nanos();
                 if let Some((_, count)) = votes.iter_mut().find(|(value, _)| *value == nanos) {
@@ -666,7 +666,7 @@ impl SetDisks {
     pub(super) fn list_object_etags<'a>(
         parts_metadata: &'a [FileInfo],
         errs: &[Option<DiskError>],
-    ) -> SmallVec<[Option<&'a str>; MAX_ERASURE_SET_DRIVE_COUNT]> {
+    ) -> SmallVec<Option<&'a str>, MAX_ERASURE_SET_DRIVE_COUNT> {
         parts_metadata
             .iter()
             .enumerate()
@@ -683,7 +683,7 @@ impl SetDisks {
     pub(super) fn list_object_parities(
         parts_metadata: &[FileInfo],
         errs: &[Option<DiskError>],
-    ) -> SmallVec<[i32; MAX_ERASURE_SET_DRIVE_COUNT]> {
+    ) -> SmallVec<i32, MAX_ERASURE_SET_DRIVE_COUNT> {
         let total_shards = parts_metadata.len();
         let total_shards_i32 = i32::try_from(total_shards).unwrap_or(i32::MAX);
         let half = total_shards_i32 / 2;
@@ -1744,7 +1744,7 @@ impl SetDisks {
     }
 
     fn update_hash_quorum_metadata_map(hasher: &mut Sha256, entries: &HashMap<String, String>) {
-        let mut entries: SmallVec<[_; 8]> = entries
+        let mut entries: SmallVec<_, 8> = entries
             .iter()
             .filter(|(name, _)| !Self::is_replication_quorum_metadata_key(name))
             .collect();
@@ -1846,7 +1846,7 @@ impl SetDisks {
             Self::update_hash_optional_str(hasher, part.error.as_deref());
 
             if let Some(checksums) = &part.checksums {
-                let mut checksum_entries: SmallVec<[_; 4]> = SmallVec::with_capacity(checksums.len());
+                let mut checksum_entries: SmallVec<_, 4> = SmallVec::with_capacity(checksums.len());
                 checksum_entries.extend(checksums.iter());
                 checksum_entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
                 hasher.update(checksum_entries.len().to_le_bytes());
@@ -1872,8 +1872,8 @@ impl SetDisks {
     fn latest_fileinfo_identity_groups(
         parts_metadata: &[FileInfo],
         identities: &[Option<FileInfoQuorumKey>],
-    ) -> SmallVec<[FileInfoIdentityGroup; MAX_ERASURE_SET_DRIVE_COUNT]> {
-        let mut groups: SmallVec<[FileInfoIdentityGroup; MAX_ERASURE_SET_DRIVE_COUNT]> = SmallVec::new();
+    ) -> SmallVec<FileInfoIdentityGroup, MAX_ERASURE_SET_DRIVE_COUNT> {
+        let mut groups: SmallVec<FileInfoIdentityGroup, MAX_ERASURE_SET_DRIVE_COUNT> = SmallVec::new();
         for (meta, identity) in parts_metadata.iter().zip(identities.iter()) {
             let Some(key) = *identity else {
                 continue;
@@ -1935,7 +1935,7 @@ impl SetDisks {
         read_quorum: usize,
         write_quorum: usize,
     ) -> disk::error::Result<(Vec<Option<DiskStore>>, FileInfo)> {
-        let mut identities: SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> =
+        let mut identities: SmallVec<_, MAX_ERASURE_SET_DRIVE_COUNT> =
             SmallVec::with_capacity(parts_metadata.len().min(errs.len()));
         identities.extend(parts_metadata.iter().zip(errs.iter()).map(|(meta, err)| {
             (err.is_none() && file_info_is_valid_for_metadata(meta)).then(|| Self::file_info_quorum_key(meta))
@@ -2041,7 +2041,7 @@ impl SetDisks {
             }
         }
 
-        let mut meta_hashes: SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = SmallVec::with_capacity(metas.len());
+        let mut meta_hashes: SmallVec<_, MAX_ERASURE_SET_DRIVE_COUNT> = SmallVec::with_capacity(metas.len());
         meta_hashes.resize(metas.len(), None);
 
         for (i, meta) in metas.iter().enumerate() {
@@ -2263,7 +2263,7 @@ impl SetDisks {
         fi: &FileInfo,
     ) -> (Vec<Option<DiskStore>>, Vec<FileInfo>) {
         let slots = disks.len().max(parts_metadata.len());
-        let mut sources: SmallVec<[Option<usize>; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![None; slots];
+        let mut sources: SmallVec<Option<usize>, MAX_ERASURE_SET_DRIVE_COUNT> = std::iter::repeat_n(None, slots).collect();
         let distribution = &fi.erasure.distribution;
 
         let mut inconsistent = 0;

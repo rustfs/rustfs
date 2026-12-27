@@ -1426,7 +1426,7 @@ async fn real_heal_channel_case(
     let (joined_in_time, result) = match early_result {
         Some(result) => (false, result),
         None => {
-            let mut joined = Box::pin(join_real_heal_scan(original.as_mut(), receiver, &mut received));
+            let mut joined = std::pin::pin!(join_real_heal_scan(original.as_mut(), receiver, &mut received));
             match tokio::time::timeout(observation, joined.as_mut()).await {
                 Ok(result) => (true, result),
                 Err(_) => (false, joined.as_mut().await),

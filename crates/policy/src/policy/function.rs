@@ -97,20 +97,29 @@ impl Functions {
         values: &HashMap<String, Vec<String>>,
         resolver: Option<&dyn PolicyVariableResolver>,
     ) -> bool {
+        self.evaluate_for_effect(values, resolver, false).await
+    }
+
+    pub(crate) async fn evaluate_for_effect(
+        &self,
+        values: &HashMap<String, Vec<String>>,
+        resolver: Option<&dyn PolicyVariableResolver>,
+        deny: bool,
+    ) -> bool {
         for c in self.for_any_value.iter() {
-            if !c.evaluate_with_resolver(Quantifier::ForAnyValue, values, resolver).await {
+            if !c.evaluate_for_effect(Quantifier::ForAnyValue, values, resolver, deny).await {
                 return false;
             }
         }
 
         for c in self.for_all_values.iter() {
-            if !c.evaluate_with_resolver(Quantifier::ForAllValues, values, resolver).await {
+            if !c.evaluate_for_effect(Quantifier::ForAllValues, values, resolver, deny).await {
                 return false;
             }
         }
 
         for c in self.for_normal.iter() {
-            if !c.evaluate_with_resolver(Quantifier::None, values, resolver).await {
+            if !c.evaluate_for_effect(Quantifier::None, values, resolver, deny).await {
                 return false;
             }
         }
@@ -450,6 +459,49 @@ mod tests {
         serde_json::from_str::<Functions>(input)
             .map_err(|e| eprintln!("{e:?}"))
             .is_ok()
+    }
+
+    #[test]
+    fn condition_keys_accept_sse_kms_key_id_and_bucket_key_enabled() {
+        let conditions: Functions = serde_json::from_str(
+            r#"{
+                "StringEquals": {
+                    "s3:x-amz-server-side-encryption": "aws:kms",
+                    "s3:x-amz-server-side-encryption-aws-kms-key-id": "arn:aws:kms:us-east-1:111122223333:key/abc",
+                    "s3:x-amz-server-side-encryption-bucket-key-enabled": "true"
+                }
+            }"#,
+        )
+        .expect("SSE-KMS condition keys must parse");
+        let names: Vec<_> = conditions.key_names().collect();
+        assert!(
+            names.iter().any(|name| name == "x-amz-server-side-encryption-aws-kms-key-id"),
+            "{names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "x-amz-server-side-encryption-bucket-key-enabled"),
+            "{names:?}"
+        );
+        assert!(crate::policy::functions_use_multipart_sse_conditions(&conditions));
+
+        let policy = crate::policy::Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"key-1","s3:x-amz-server-side-encryption-bucket-key-enabled":"true"}}}]}"#,
+        )
+        .expect("policy with SSE-KMS condition keys must parse");
+        assert!(crate::policy::policy_uses_multipart_sse_conditions(&policy));
+
+        let bucket_key_only: Functions =
+            serde_json::from_str(r#"{ "StringEquals": { "s3:x-amz-server-side-encryption-bucket-key-enabled": "true" } }"#)
+                .expect("bucket-key-enabled condition must parse");
+        assert!(crate::policy::functions_use_multipart_sse_conditions(&bucket_key_only));
+
+        let bucket_key_policy = crate::policy::Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-bucket-key-enabled":"true"}}}]}"#,
+        )
+        .expect("policy with bucket-key-enabled condition must parse");
+        assert!(crate::policy::policy_uses_multipart_sse_conditions(&bucket_key_policy));
     }
 
     #[test_case(

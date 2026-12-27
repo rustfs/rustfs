@@ -1010,3 +1010,26 @@ fn smoke_fuzz_usage_cache_pages_issue_10746() {
         rustfs_fuzz::fuzz_usage_cache_pages(input);
     }
 }
+
+#[test]
+fn smoke_fuzz_mrf_startup_replay_recovery_issue_10949() {
+    let mut seeds = synthetic_corpus(0x1094_9B00_7F1A, 128);
+    seeds.push(vec![0u8; 64]);
+    seeds.push(vec![1u8; 64]);
+    seeds.push(vec![2u8; 64]);
+    seeds.push((0u8..=255u8).collect());
+    for input in &seeds {
+        rustfs_fuzz::fuzz_mrf_startup_replay_recovery(input);
+    }
+}
+
+#[test]
+fn smoke_fuzz_post_policy_lifetime_issue_10856() {
+    rustfs_fuzz::verify_post_policy_lifetime_boundaries();
+    for input in synthetic_corpus(0x1085_6000_0001, 128) {
+        rustfs_fuzz::fuzz_post_policy_lifetime(&input);
+    }
+    rustfs_fuzz::fuzz_post_policy_lifetime(&[]);
+    rustfs_fuzz::fuzz_post_policy_lifetime(&[0u8; 16]);
+    rustfs_fuzz::fuzz_post_policy_lifetime(&[0xFFu8; 16]);
+}

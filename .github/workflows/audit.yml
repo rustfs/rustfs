@@ -37,6 +37,9 @@ on:
       - 'entrypoint.sh'
       - 'bootstrap/**'
       - 'scripts/test_package_service_scripts.sh'
+      - 'deploy/build/rustfs.service'
+      - 'deploy/config/rustfs.env'
+      - 'scripts/test_systemd_service_hardening.sh'
       - 'scripts/test_package_versions.sh'
       - 'scripts/test_docker_workflow.py'
       - 'scripts/security/check_preview_release_workflow.sh'
@@ -65,6 +68,9 @@ on:
       - 'entrypoint.sh'
       - 'bootstrap/**'
       - 'scripts/test_package_service_scripts.sh'
+      - 'deploy/build/rustfs.service'
+      - 'deploy/config/rustfs.env'
+      - 'scripts/test_systemd_service_hardening.sh'
       - 'scripts/test_package_versions.sh'
       - 'scripts/test_docker_workflow.py'
       - 'scripts/security/check_preview_release_workflow.sh'
@@ -259,6 +265,9 @@ jobs:
 
       - name: Check package service lifecycle contract
         run: ./scripts/test_package_service_scripts.sh
+
+      - name: Check systemd unit hardening contract
+        run: ./scripts/test_systemd_service_hardening.sh
 
   release-package-contract:
     name: Release package contract

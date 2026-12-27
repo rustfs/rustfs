@@ -1029,6 +1029,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
                 }
                 source.authorize_preparation(&identity, &resource).await?;
             }
+            let pre_claim_state = *snapshot.job().state();
             let condition = VectorMaintenanceClaimCondition::from_snapshot(&snapshot, observed);
             control.check_admission()?;
             source.check_admission(&identity).await?;
@@ -1040,7 +1041,31 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
             {
                 Ok(VectorMaintenanceClaimOutcome::Acquired(work)) => *work,
                 Ok(VectorMaintenanceClaimOutcome::Replay(snapshot)) => {
-                    return Ok(VectorMaintenanceWorkerResult::Replay(*snapshot.job().state()));
+                    let replayed_state = *snapshot.job().state();
+                    if pre_claim_state != replayed_state {
+                        durable_state = Some(replayed_state);
+                        durable_failure = *snapshot.job().failure();
+                        let base_gen = snapshot.job().input().base_head().as_ref().map(|head| *head.generation());
+                        control.bind_claimed_job(
+                            *snapshot.job().job_id(),
+                            *snapshot.job().attempt(),
+                            snapshot.job().is_retry_attempt(),
+                            base_gen,
+                        );
+                        observed_no_work = if pre_claim_state == VectorMaintenanceJobState::RetryScheduled
+                            && replayed_state == VectorMaintenanceJobState::Succeeded
+                        {
+                            true
+                        } else {
+                            store
+                                .read_vector_maintenance_job_result(snapshot.job())
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|res| res.effect == VectorMaintenanceResultEffect::NoWork)
+                        };
+                    }
+                    return Ok(VectorMaintenanceWorkerResult::Replay(replayed_state));
                 }
                 Ok(VectorMaintenanceClaimOutcome::NotEligible(reason)) => {
                     return Ok(VectorMaintenanceWorkerResult::Skipped(reason));

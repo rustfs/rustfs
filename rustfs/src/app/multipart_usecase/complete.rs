@@ -169,46 +169,48 @@ fn append_encoded_s3_path(out: &mut String, path: &str) {
     }
 }
 
-fn extract_request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
-    headers
-        .get(http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+fn extract_request_host<'a>(
+    headers: &'a HeaderMap,
+    uri: &'a Uri,
+    client_info: Option<&'a rustfs_trusted_proxies::ClientInfo>,
+) -> Option<&'a str> {
+    client_info
+        .and_then(|info| info.trusted_forwarded_host())
+        .or_else(|| {
+            headers
+                .get(http::header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
         .or_else(|| uri.authority().map(|authority| authority.as_str()))
 }
 
-fn build_complete_multipart_location(headers: &HeaderMap, uri: &Uri, bucket: &str, key: &str) -> String {
-    let encoded_bucket = encode(bucket);
-    match extract_request_host(headers, uri) {
-        Some(host) => {
-            let forwarded = get_source_scheme(headers);
-            let scheme = forwarded
-                .as_deref()
-                .and_then(|value| value.split(',').next().map(str::trim).filter(|value| !value.is_empty()))
-                .or_else(|| uri.scheme_str())
-                .unwrap_or("http");
-            let mut out = String::with_capacity(scheme.len() + 3 + host.len() + 1 + encoded_bucket.len() + 1 + key.len());
-            for ch in scheme.chars() {
-                out.push(ch.to_ascii_lowercase());
-            }
-            out.push_str("://");
-            out.push_str(host);
-            out.push('/');
-            out.push_str(&encoded_bucket);
-            out.push('/');
-            append_encoded_s3_path(&mut out, key);
-            out
-        }
-        None => {
-            let mut out = String::with_capacity(1 + encoded_bucket.len() + 1 + key.len());
-            out.push('/');
-            out.push_str(&encoded_bucket);
-            out.push('/');
-            append_encoded_s3_path(&mut out, key);
-            out
-        }
+fn build_complete_multipart_location(headers: &HeaderMap, envelope: &RequestEnvelope, bucket: &str, key: &str) -> String {
+    let uri = envelope.uri();
+    let client_info = envelope.client_info();
+    let host = extract_request_host(headers, uri, client_info);
+    let mut out = String::with_capacity(host.map_or(0, str::len) + bucket.len() + key.len() + "https://".len() + 2);
+    if let Some(host) = host {
+        let forwarded = client_info
+            .and_then(|info| info.trusted_forwarded_proto())
+            .and_then(|value| value.split(',').next())
+            .map(str::trim);
+        let scheme = [forwarded, uri.scheme_str()]
+            .into_iter()
+            .flatten()
+            .find(|value| value.eq_ignore_ascii_case("http") || value.eq_ignore_ascii_case("https"));
+        let https = scheme.map_or(envelope.native_tls_transport() == Some(true), |value| value.eq_ignore_ascii_case("https"));
+        out.push_str(if https { "https://" } else { "http://" });
+        out.push_str(host);
     }
+    out.push('/');
+    if host.is_none() || !envelope.virtual_hosted_location {
+        out.push_str(&encode(bucket));
+        out.push('/');
+    }
+    append_encoded_s3_path(&mut out, key);
+    out
 }
 
 /// Whether `If-Match`, as the header spells it, admits the current object tagged `stored`: `*`
@@ -868,7 +870,7 @@ impl DefaultMultipartUsecase {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned)
         };
-        let location = build_complete_multipart_location(headers, envelope.uri(), &bucket, &key);
+        let location = build_complete_multipart_location(headers, &envelope, &bucket, &key);
         let output = CompleteMultipartUploadOutput {
             bucket_key_enabled: rustfs_sse::stored_bucket_key_enabled(&obj_info.user_defined),
             bucket: Some(bucket_name),
@@ -928,16 +930,20 @@ mod tests {
     }
 
     fn completion_with_headers(headers: HeaderMap) -> RequestEnvelope {
+        completion_request(headers, Uri::from_static("/"), Extensions::new())
+    }
+
+    fn completion_request(headers: HeaderMap, uri: Uri, extensions: Extensions) -> RequestEnvelope {
         RequestEnvelope::from_parts(
             crate::app::RequestHead {
                 method: Method::POST,
-                uri: Uri::from_static("/"),
+                uri,
                 headers,
                 credentials: None,
                 region: None,
                 service: None,
             },
-            Extensions::new(),
+            extensions,
         )
     }
 
@@ -1072,47 +1078,76 @@ mod tests {
     }
 
     #[test]
-    fn test_build_complete_multipart_location_uses_forwarded_proto_and_encodes_key() {
+    fn test_build_complete_multipart_location_ignores_untrusted_forwarded_headers_and_encodes_key() {
         let mut headers = HeaderMap::new();
-        headers.insert(http::header::HOST, HeaderValue::from_static("storage.example.com:9000"));
+        headers.insert(http::header::HOST, HeaderValue::from_static("bucket.example.com:9000"));
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("attacker.example.com"));
 
-        let location = build_complete_multipart_location(
-            &headers,
-            &Uri::from_static("/bucket/object?uploadId=1"),
-            "bucket",
-            "dir/file name.txt",
+        let envelope = completion_with_headers(headers);
+        let location = build_complete_multipart_location(envelope.headers(), &envelope, "bucket", "dir/file name.txt");
+
+        assert_eq!(location, "http://bucket.example.com:9000/bucket/dir/file%20name.txt");
+    }
+
+    #[test]
+    fn test_build_complete_multipart_location_uses_trusted_forwarded_proto_and_host() {
+        use rustfs_trusted_proxies::{ClientInfo, ValidationMode};
+
+        let trusted = ClientInfo::from_trusted_proxy(
+            "203.0.113.7".parse().expect("client IP"),
+            Some("storage.example.com:9000".to_string()),
+            Some(" HTTPS , http".to_string()),
+            "10.0.0.2".parse().expect("proxy IP"),
+            1,
+            ValidationMode::Lenient,
+            Vec::new(),
         );
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, HeaderValue::from_static("internal.example.com"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
 
+        let mut extensions = Extensions::new();
+        extensions.insert(trusted);
+        let envelope = completion_request(headers, Uri::from_static("/bucket/object?uploadId=1"), extensions);
+        let location = build_complete_multipart_location(envelope.headers(), &envelope, "bucket", "dir/file name.txt");
         assert_eq!(location, "https://storage.example.com:9000/bucket/dir/file%20name.txt");
-
-        headers.insert("x-forwarded-proto", HeaderValue::from_static(" HTTPS , http"));
-        let location_multi = build_complete_multipart_location(
-            &headers,
-            &Uri::from_static("/bucket/object?uploadId=1"),
-            "bucket",
-            "dir/file name.txt",
-        );
-        assert_eq!(location_multi, "https://storage.example.com:9000/bucket/dir/file%20name.txt");
     }
 
     #[test]
     fn test_build_complete_multipart_location_falls_back_to_uri_authority_and_scheme() {
-        let location = build_complete_multipart_location(
-            &HeaderMap::new(),
-            &"https://gateway.example.com:9443/complete".parse::<Uri>().unwrap(),
-            "bucket",
-            "object.txt",
-        );
+        let uri = Uri::from_static("https://gateway.example.com:9443/complete");
+        let envelope = completion_request(HeaderMap::new(), uri, Extensions::new());
+        let location = build_complete_multipart_location(envelope.headers(), &envelope, "bucket", "object.txt");
 
         assert_eq!(location, "https://gateway.example.com:9443/bucket/object.txt");
     }
 
     #[test]
     fn test_build_complete_multipart_location_returns_path_without_host() {
-        let location = build_complete_multipart_location(&HeaderMap::new(), &Uri::from_static("/"), "bucket", "nested/object");
+        let envelope = completion_with_headers(HeaderMap::new());
+        let location = build_complete_multipart_location(envelope.headers(), &envelope, "bucket", "nested/object");
 
         assert_eq!(location, "/bucket/nested/object");
+    }
+
+    #[test]
+    fn test_build_complete_multipart_location_virtual_host_over_native_tls() {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, HeaderValue::from_static("survey-address.store.test:9443"));
+        let mut extensions = Extensions::new();
+        extensions.insert(crate::shared_types::NativeTlsTransport(true));
+        let mut envelope = completion_request(
+            headers,
+            Uri::from_static("/data/Jan%20%2B%20%2520%20%E6%B5%8B.txt?uploadId=1"),
+            extensions,
+        );
+        envelope.virtual_hosted_location = true;
+
+        let location =
+            build_complete_multipart_location(envelope.headers(), &envelope, "survey-address", "data/Jan + %20 测.txt");
+
+        assert_eq!(location, "https://survey-address.store.test:9443/data/Jan%20%2B%20%2520%20%E6%B5%8B.txt");
     }
 
     #[tokio::test]

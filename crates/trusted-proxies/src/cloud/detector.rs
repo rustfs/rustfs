@@ -103,42 +103,6 @@ impl CloudProvider {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use temp_env::{with_var, with_vars_unset};
-
-    #[test]
-    fn test_detect_from_env_prefers_known_provider_markers() {
-        with_var("RUSTFS_AWS_REGION", Some("us-east-1"), || {
-            assert_eq!(CloudProvider::detect_from_env(), Some(CloudProvider::Aws));
-        });
-    }
-
-    #[test]
-    fn test_detect_from_env_returns_none_without_markers() {
-        with_vars_unset(
-            vec![
-                "RUSTFS_AWS_EXECUTION_ENV",
-                "RUSTFS_AWS_REGION",
-                "RUSTFS_EC2_INSTANCE_ID",
-                "RUSTFS_WEBSITE_SITE_NAME",
-                "RUSTFS_WEBSITE_INSTANCE_ID",
-                "RUSTFS_APPSETTING_WEBSITE_SITE_NAME",
-                "RUSTFS_GCP_PROJECT",
-                "RUSTFS_GOOGLE_CLOUD_PROJECT",
-                "RUSTFS_GAE_INSTANCE",
-                "RUSTFS_DIGITALOCEAN_REGION",
-                "RUSTFS_CF_PAGES",
-                "RUSTFS_CF_WORKERS",
-            ],
-            || {
-                assert_eq!(CloudProvider::detect_from_env(), None);
-            },
-        );
-    }
-}
-
 /// Trait for fetching metadata from a specific cloud provider.
 #[async_trait]
 pub trait CloudMetadataFetcher: Send + Sync {
@@ -385,4 +349,40 @@ impl CloudDetector {
 /// Returns a default `CloudDetector` with detection disabled.
 pub fn default_cloud_detector() -> CloudDetector {
     CloudDetector::new(false, Duration::from_secs(5), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temp_env::{with_var, with_vars_unset};
+
+    #[test]
+    fn test_detect_from_env_prefers_known_provider_markers() {
+        with_var("RUSTFS_AWS_REGION", Some("us-east-1"), || {
+            assert_eq!(CloudProvider::detect_from_env(), Some(CloudProvider::Aws));
+        });
+    }
+
+    #[test]
+    fn test_detect_from_env_returns_none_without_markers() {
+        with_vars_unset(
+            vec![
+                "RUSTFS_AWS_EXECUTION_ENV",
+                "RUSTFS_AWS_REGION",
+                "RUSTFS_EC2_INSTANCE_ID",
+                "RUSTFS_WEBSITE_SITE_NAME",
+                "RUSTFS_WEBSITE_INSTANCE_ID",
+                "RUSTFS_APPSETTING_WEBSITE_SITE_NAME",
+                "RUSTFS_GCP_PROJECT",
+                "RUSTFS_GOOGLE_CLOUD_PROJECT",
+                "RUSTFS_GAE_INSTANCE",
+                "RUSTFS_DIGITALOCEAN_REGION",
+                "RUSTFS_CF_PAGES",
+                "RUSTFS_CF_WORKERS",
+            ],
+            || {
+                assert_eq!(CloudProvider::detect_from_env(), None);
+            },
+        );
+    }
 }

@@ -1156,6 +1156,14 @@ mod tests {
             unreachable!("connection tests should not hit storage")
         }
 
+        async fn create_bucket_if_absent(
+            &self,
+            bucket: &str,
+            credentials: &Credentials,
+        ) -> Result<CreateBucketOutput, Self::Error> {
+            self.create_bucket(bucket, credentials).await
+        }
+
         async fn delete_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<DeleteBucketOutput, Self::Error> {
             unreachable!("connection tests should not hit storage")
         }

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM rust:1.100.1-trixie
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
 
 ARG TARGETARCH
 ARG RC_RELEASE=latest
@@ -72,5 +72,6 @@ ENV RUSTFS_VOLUMES="/data" \
 
 EXPOSE 9000 9001
 
+USER rustfs
 ENTRYPOINT ["/etc/rustfs/entrypoint.sh"]
 CMD ["/usr/bin/rustfs"]

@@ -54,7 +54,8 @@ use crate::storage_api::server::http::access::{
     TableDataPlanePublicationGuards, VerifiedSignature, authorize_bucket_request, authorize_object_request,
     authorize_replication_only_put_headers, authorize_request, authorize_staged_multipart_part, authorize_write_etag_condition,
     destination_version_id, has_write_offset_bytes_header, load_bucket_generation, missing_req_info_error, resolve_req_info,
-    set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_read_action, versioned_tagging_action,
+    set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_acl_action, versioned_read_action,
+    versioned_tagging_action,
 };
 use crate::storage_api::server::http::request_context::RequestContext;
 #[cfg(test)]
@@ -516,6 +517,11 @@ fn evaluate<'a>(
             arm(route, action);
             authorize_object_request(route, bucket, key, version, action).await
         }),
+        Eval::GetObjectAcl => Box::pin(async move {
+            let action = versioned_acl_action(version);
+            arm(route, action);
+            authorize_object_request(route, bucket, key, version, action).await
+        }),
         Eval::Tagging(action) => Box::pin(async move {
             let action = versioned_tagging_action(action, version);
             arm(route, action);
@@ -900,6 +906,7 @@ enum Eval {
     GetObjectAttributes,
     SelectObjectContent,
     FixedObject(S3Action),
+    GetObjectAcl,
     Tagging(S3Action),
     AbortMultipartUpload,
     UploadPart,
@@ -921,6 +928,7 @@ impl Eval {
                 | Self::GetObjectAttributes
                 | Self::SelectObjectContent
                 | Self::FixedObject(_)
+                | Self::GetObjectAcl
                 | Self::Tagging(_)
                 | Self::AbortMultipartUpload
                 | Self::UploadPart
@@ -940,6 +948,7 @@ impl Eval {
                 | Self::GetObject
                 | Self::GetObjectAttributes
                 | Self::FixedObject(_)
+                | Self::GetObjectAcl
                 | Self::Tagging(_)
         )
     }
@@ -973,15 +982,19 @@ fn authorization_row(operation: &str) -> Option<Row> {
         dto::ListMultipartUploads::NAME => Row::Partial(Eval::Listing(S3Action::ListBucketMultipartUploadsAction)),
         dto::HeadBucket::NAME => Row::Full(Eval::Bucket(S3Action::ListBucketAction)),
         dto::GetBucketLocation::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketLocationAction)),
-        dto::GetBucketAccelerateConfiguration::NAME | dto::GetBucketRequestPayment::NAME | dto::GetBucketWebsite::NAME => {
-            Row::Full(Eval::Bucket(S3Action::GetBucketPolicyAction))
+        dto::GetBucketAccelerateConfiguration::NAME => {
+            Row::Full(Eval::Bucket(S3Action::GetBucketAccelerateConfigurationAction))
         }
+        dto::GetBucketRequestPayment::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketRequestPaymentAction)),
+        dto::GetBucketWebsite::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketWebsiteAction)),
         dto::GetBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketLoggingAction)),
         dto::PutBucketLogging::NAME | DeleteBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketLoggingAction)),
-        dto::PutBucketAccelerateConfiguration::NAME
-        | dto::PutBucketRequestPayment::NAME
-        | dto::PutBucketWebsite::NAME
-        | dto::DeleteBucketWebsite::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketPolicyAction)),
+        dto::PutBucketAccelerateConfiguration::NAME => {
+            Row::Full(Eval::Bucket(S3Action::PutBucketAccelerateConfigurationAction))
+        }
+        dto::PutBucketRequestPayment::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketRequestPaymentAction)),
+        dto::PutBucketWebsite::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketWebsiteAction)),
+        dto::DeleteBucketWebsite::NAME => Row::Full(Eval::Bucket(S3Action::DeleteBucketWebsiteAction)),
         dto::DeleteBucket::NAME => Row::Full(Eval::DeleteBucket),
         dto::GetBucketVersioning::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketVersioningAction)),
         dto::PutBucketVersioning::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketVersioningAction)),
@@ -1021,7 +1034,7 @@ fn authorization_row(operation: &str) -> Option<Row> {
         dto::GetObject::NAME => Row::Full(Eval::GetObject),
         dto::GetObjectAttributes::NAME => Row::Full(Eval::GetObjectAttributes),
         dto::SelectObjectContent::NAME => Row::Full(Eval::SelectObjectContent),
-        dto::GetObjectAcl::NAME => Row::Full(Eval::FixedObject(S3Action::GetObjectAclAction)),
+        dto::GetObjectAcl::NAME => Row::Full(Eval::GetObjectAcl),
         dto::PutObjectAcl::NAME => Row::Full(Eval::FixedObject(S3Action::PutObjectAclAction)),
         dto::GetObjectLegalHold::NAME => Row::Full(Eval::FixedObject(S3Action::GetObjectLegalHoldAction)),
         dto::GetObjectRetention::NAME => Row::Full(Eval::FixedObject(S3Action::GetObjectRetentionAction)),

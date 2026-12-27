@@ -4,6 +4,12 @@ kind: Gateway
 metadata:
   name: {{ include "rustfs.fullname" . }}-gateway
   namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rustfs.gatewayApiLabels" (dict "context" .) | nindent 4 }}
+  {{- with (include "rustfs.gatewayApiAnnotations" (dict "context" .)) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
 spec:
   gatewayClassName: {{ .Values.gatewayApi.gatewayClass }}
   {{- with .Values.gatewayApi.listeners }}

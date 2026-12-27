@@ -493,8 +493,22 @@ fn test_owner_can_bypass_policy_deny_only_for_policy_apis() {
     assert!(owner_can_bypass_policy_deny(true, &Action::S3Action(S3Action::DeleteBucketPolicyAction)));
 
     // Owner + other actions -> no bypass (still subject to bucket policy Deny)
-    assert!(!owner_can_bypass_policy_deny(true, &Action::S3Action(S3Action::ListBucketAction)));
-    assert!(!owner_can_bypass_policy_deny(true, &Action::S3Action(S3Action::GetObjectAction)));
+    for non_policy_action in [
+        S3Action::ListBucketAction,
+        S3Action::GetObjectAction,
+        S3Action::GetBucketAccelerateConfigurationAction,
+        S3Action::PutBucketAccelerateConfigurationAction,
+        S3Action::GetBucketRequestPaymentAction,
+        S3Action::PutBucketRequestPaymentAction,
+        S3Action::GetBucketWebsiteAction,
+        S3Action::PutBucketWebsiteAction,
+        S3Action::DeleteBucketWebsiteAction,
+    ] {
+        assert!(
+            !owner_can_bypass_policy_deny(true, &Action::S3Action(non_policy_action)),
+            "{non_policy_action:?} must not bypass bucket-policy Deny"
+        );
+    }
 
     // Non-owner -> no bypass for any action
     assert!(!owner_can_bypass_policy_deny(false, &Action::S3Action(S3Action::GetBucketPolicyAction)));
@@ -513,15 +527,20 @@ async fn test_multipart_sse_conditions_use_cached_upload_values_over_request_hea
         HashMap::from([
             ("x-amz-server-side-encryption".to_owned(), vec!["AES256".to_owned()]),
             ("x-amz-server-side-encryption-aws-kms-key-id".to_owned(), vec!["key-1".to_owned()]),
+            ("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), vec!["true".to_owned()]),
         ]),
     );
     let mut req = request(Method::PUT)
         .uri("/bucket/key?partNumber=1&uploadId=upload-1")
         .header("x-amz-server-side-encryption", "aws:kms")
+        .header("x-amz-server-side-encryption-bucket-key-enabled", "false")
         .extension(MultipartSseOperation::UploadPart)
         .extension(cached)
         .build();
-    let mut conditions = HashMap::from([("x-amz-server-side-encryption".to_owned(), vec!["aws:kms".to_owned()])]);
+    let mut conditions = HashMap::from([
+        ("x-amz-server-side-encryption".to_owned(), vec!["aws:kms".to_owned()]),
+        ("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), vec!["false".to_owned()]),
+    ]);
 
     maybe_merge_multipart_sse_conditions(
         &mut req,
@@ -543,6 +562,11 @@ async fn test_multipart_sse_conditions_use_cached_upload_values_over_request_hea
         conditions.get("x-amz-server-side-encryption-aws-kms-key-id"),
         Some(&vec!["key-1".to_owned()])
     );
+    assert_eq!(
+        conditions.get("x-amz-server-side-encryption-bucket-key-enabled"),
+        Some(&vec!["true".to_owned()]),
+        "stored bucket-key setting must replace a request-supplied header"
+    );
 
     let mut complete = request(Method::POST)
         .uri("/bucket/key?uploadId=upload-1")
@@ -554,7 +578,8 @@ async fn test_multipart_sse_conditions_use_cached_upload_values_over_request_hea
             HashMap::from([("x-amz-server-side-encryption".to_owned(), vec!["AES256".to_owned()])]),
         ))
         .build();
-    let mut complete_conditions = HashMap::new();
+    let mut complete_conditions =
+        HashMap::from([("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), vec!["true".to_owned()])]);
     maybe_merge_multipart_sse_conditions(
         &mut complete,
         Action::S3Action(S3Action::PutObjectAction),
@@ -566,6 +591,11 @@ async fn test_multipart_sse_conditions_use_cached_upload_values_over_request_hea
     .await
     .expect("completion should merge the cached upload encryption");
     assert_eq!(complete_conditions.get("x-amz-server-side-encryption"), Some(&vec!["AES256".to_owned()]));
+    assert_eq!(
+        complete_conditions.get("x-amz-server-side-encryption-bucket-key-enabled"),
+        None,
+        "a request-supplied bucket-key-enabled header must be stripped when the upload did not enable a bucket key"
+    );
 }
 
 #[tokio::test]

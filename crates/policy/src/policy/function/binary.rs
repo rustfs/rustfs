@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use super::Quantifier;
 use super::func::InnerFunc;
 
 pub type BinaryFunc = InnerFunc<BinaryFuncValue>;
@@ -71,6 +72,14 @@ impl TryFrom<&str> for BinaryFuncValue {
     type Error = BinaryFuncValueError;
 
     fn try_from(encoded: &str) -> Result<Self, Self::Error> {
+        Self::new(encoded)
+    }
+}
+
+impl std::str::FromStr for BinaryFuncValue {
+    type Err = BinaryFuncValueError;
+
+    fn from_str(encoded: &str) -> Result<Self, Self::Err> {
         Self::new(encoded)
     }
 }
@@ -144,32 +153,47 @@ impl BinaryFunc {
     /// value is itself base64. Decoding both sides is therefore required for
     /// the comparison to ever succeed.
     ///
-    /// All key/value pairs in the function must match (logical AND); for a
-    /// given key, any decoded request value that equals any expected decoded
-    /// policy value satisfies that pair (OR across request values and policy
-    /// values). A missing request key, or *any* request value that is not
-    /// valid base64, causes the condition to evaluate to false (fail-closed).
+    /// All key/value pairs in the function must match (logical AND); a decoded
+    /// request value satisfies a pair when it equals any expected decoded
+    /// policy value. Any request value that is not valid base64 causes the
+    /// condition to evaluate to false (fail-closed).
+    #[cfg(test)]
     pub fn evaluate(&self, values: &HashMap<String, Vec<String>>) -> bool {
+        self.evaluate_with_quantifier(Quantifier::None, values)
+    }
+
+    /// Quantified evaluation: `ForAllValues` requires every request value to
+    /// match and is vacuously satisfied when the key is missing or empty;
+    /// unqualified and `ForAnyValue` require at least one matching value.
+    /// Any request value that is not valid base64 fails closed (`false`).
+    pub(crate) fn evaluate_with_quantifier(&self, quantifier: Quantifier, values: &HashMap<String, Vec<String>>) -> bool {
         for inner in self.0.iter() {
-            let Some(rvalues) = values.get(inner.key.name().as_str()) else {
+            let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
+                if quantifier == Quantifier::ForAllValues {
+                    continue;
+                }
                 return false;
             };
 
-            let mut matched = false;
+            let mut any_matched = false;
+            let mut all_matched = true;
             for v in rvalues {
                 let Ok(decoded) = base64_simd::STANDARD.decode_to_vec(v.as_bytes()) else {
                     return false;
                 };
-                if inner
+                let matched = inner
                     .values
                     .decoded
                     .iter()
-                    .any(|expected| decoded.as_slice() == expected.as_slice())
-                {
-                    matched = true;
-                }
+                    .any(|expected| decoded.as_slice() == expected.as_slice());
+                any_matched |= matched;
+                all_matched &= matched;
             }
-            if !matched {
+            let holds = match quantifier {
+                Quantifier::None | Quantifier::ForAnyValue => any_matched,
+                Quantifier::ForAllValues => all_matched,
+            };
+            if !holds {
                 return false;
             }
         }

@@ -24,7 +24,7 @@ use rustfs_s3_types::{S3ErrorCode, S3Result};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-struct DeleteSelection {
+pub(super) struct DeleteSelection {
     version_id: Option<String>,
     expected: Option<(Uuid, [u8; 32])>,
 }
@@ -1404,7 +1404,12 @@ impl DefaultObjectUsecase {
         version_id: Option<String>,
     ) -> futures::future::BoxFuture<'_, rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput>> {
         let owner = self.clone();
-        run_owned_mutation(async move { owner.execute_delete_object_owned(envelope, bucket, key, version_id).await }).boxed()
+        run_owned_mutation(async move {
+            owner
+                .execute_delete_object_owned(envelope, bucket, key, version_id, None)
+                .await
+        })
+        .boxed()
     }
 
     /// Reuse the native delete pipeline for an already authorized, generation-bound operation.
@@ -1422,15 +1427,21 @@ impl DefaultObjectUsecase {
             version_id,
             expected: Some((bucket_incarnation, revision)),
         };
-        run_owned_mutation(async move { owner.execute_delete_object_owned(envelope, bucket, key, selection).await }).boxed()
+        run_owned_mutation(async move {
+            owner
+                .execute_delete_object_owned(envelope, bucket, key, selection, None)
+                .await
+        })
+        .boxed()
     }
 
-    async fn execute_delete_object_owned(
+    pub(super) async fn execute_delete_object_owned(
         &self,
         mut envelope: RequestEnvelope,
         bucket: String,
         key: String,
         selection: impl Into<DeleteSelection>,
+        rename_source: Option<RenameSource>,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput> {
         let DeleteSelection { version_id, expected } = selection.into();
         let mut helper =
@@ -1524,6 +1535,16 @@ impl DefaultObjectUsecase {
                 return Err(rustfs_s3_types::s3_error!(PreconditionFailed));
             }
             opts.expected_delete_revision = Some(revision);
+        }
+        if let Some(source) = rename_source {
+            if opts
+                .expected_bucket_incarnation_id
+                .is_some_and(|id| id != source.bucket_incarnation)
+            {
+                return Err(rustfs_s3_types::s3_error!(PreconditionFailed));
+            }
+            opts.expected_bucket_incarnation_id = Some(source.bucket_incarnation);
+            opts.rename_source = Some(source.snapshot);
         }
         let force_delete = opts.delete_prefix;
 

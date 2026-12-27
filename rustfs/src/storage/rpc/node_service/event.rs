@@ -15,7 +15,7 @@
 use super::NodeService;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use rustfs_notify::{NotificationSystem, notification_system};
+use rustfs_notify::{LiveEventFilter, NotificationSystem, notification_system};
 use rustfs_protos::proto_gen::node_service::*;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -66,8 +66,21 @@ async fn build_get_live_events_response(
     }
 
     let expected_incarnation_id = (!request.incarnation_id.is_empty()).then_some(request.incarnation_id.as_str());
+    let filter = LiveEventFilter {
+        bucket: (!request.filter_bucket.is_empty()).then(|| request.filter_bucket.clone()),
+        prefix: (!request.filter_prefix.is_empty()).then(|| request.filter_prefix.clone()),
+        suffix: (!request.filter_suffix.is_empty()).then(|| request.filter_suffix.clone()),
+        event_mask: u128::from(request.event_mask_lo) | (u128::from(request.event_mask_hi) << 64),
+    };
+    let filter = (!filter.is_empty()).then_some(filter);
     let batch = system
-        .recent_live_events_since(after_sequence, limit, request.supports_reset_replay, expected_incarnation_id)
+        .recent_live_events_since_filtered(
+            after_sequence,
+            limit,
+            request.supports_reset_replay,
+            expected_incarnation_id,
+            filter.as_ref(),
+        )
         .await;
     let next_sequence = batch.next_sequence;
     let truncated = batch.truncated;
@@ -139,6 +152,11 @@ mod tests {
             supports_reset_replay,
             incarnation_id: incarnation_id.to_string(),
             head_only,
+            filter_bucket: String::new(),
+            filter_prefix: String::new(),
+            filter_suffix: String::new(),
+            event_mask_lo: 0,
+            event_mask_hi: 0,
         }
     }
 
@@ -250,5 +268,50 @@ mod tests {
         assert!(!poll.truncated);
         assert!(!poll.gap);
         assert_eq!(poll.incarnation_id, rustfs_notify::live_event_incarnation_id());
+    }
+
+    #[tokio::test]
+    async fn filtered_live_events_skip_nonmatching_and_advance_cursor() {
+        let system = Arc::new(NotificationSystem::new(Config::default()));
+        for (bucket, key, event_name) in [
+            ("target", "logs/keep.json", EventName::ObjectCreatedPut),
+            ("target", "logs/drop.txt", EventName::ObjectCreatedPut),
+            ("other", "logs/keep.json", EventName::ObjectCreatedPut),
+            ("target", "logs/keep.json", EventName::ObjectRemovedDelete),
+            ("target", "logs/keep.json", EventName::ObjectCreatedPut),
+        ] {
+            system
+                .send_event(Arc::new(Event::new_test_event(bucket, key, event_name)))
+                .await;
+        }
+        let put_mask = EventName::ObjectCreatedPut.mask();
+        let mut request = live_events_request(0, 1, true, "", false);
+        request.filter_bucket = "target".to_owned();
+        request.filter_prefix = "logs/".to_owned();
+        request.filter_suffix = ".json".to_owned();
+        request.event_mask_lo = u64::try_from(put_mask & u128::from(u64::MAX)).unwrap_or_default();
+        request.event_mask_hi = u64::try_from(put_mask >> 64).unwrap_or_default();
+
+        let first = build_get_live_events_response(request.clone(), Some(system.clone())).await;
+        assert!(first.success);
+        assert!(first.truncated, "a second matching event remains after the page limit");
+        assert_eq!(first.next_sequence, 4, "cursor advances across filtered events before the page limit");
+        let events = decoded_events(&first);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["s3"]["object"]["key"], "logs/keep.json");
+
+        let mut next_request = live_events_request(4, 128, true, &first.incarnation_id, false);
+        next_request.filter_bucket = "target".to_owned();
+        next_request.filter_prefix = "logs/".to_owned();
+        next_request.filter_suffix = ".json".to_owned();
+        next_request.event_mask_lo = request.event_mask_lo;
+        next_request.event_mask_hi = request.event_mask_hi;
+        let second = build_get_live_events_response(next_request, Some(system)).await;
+        assert!(second.success);
+        assert!(!second.truncated);
+        assert_eq!(second.next_sequence, 5, "cursor advances across filtered events to the head");
+        let events = decoded_events(&second);
+        assert_eq!(events.len(), 1, "the nonmatching delete and prefix/suffix mismatches are skipped");
+        assert_eq!(events[0]["s3"]["object"]["key"], "logs/keep.json");
     }
 }

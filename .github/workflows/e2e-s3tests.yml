@@ -208,6 +208,10 @@ jobs:
           SSE_KEY="$(head -c 32 /dev/zero | base64 -w0)"
           docker network inspect rustfs-net >/dev/null 2>&1 || docker network create rustfs-net
           docker rm -f rustfs-single >/dev/null 2>&1 || true
+          # The image runs as UID 10001; give the bind-mounted data directory
+          # that ownership so the server can create its drive directories.
+          mkdir -p /tmp/rustfs-single
+          sudo chown -R 10001:10001 /tmp/rustfs-single
           # The four disks share one physical device on the runner (a single
           # loopback filesystem), so the local physical-disk-independence guard
           # would refuse to start. Bypass it — this is the CI use case the guard
@@ -220,6 +224,7 @@ jobs:
             -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
             -e RUSTFS_SECRET_KEY="${S3_SECRET_KEY}" \
             -e RUSTFS_SSE_S3_MASTER_KEY="${SSE_KEY}" \
+            -e RUSTFS_SSE_C_REQUIRE_TLS=false \
             -e RUSTFS_VOLUMES="/data/rustfs{0...3}" \
             -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true \
             -v /tmp/rustfs-single:/data \
@@ -242,6 +247,7 @@ jobs:
               RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
               RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
               RUSTFS_SSE_S3_MASTER_KEY: "${SSE_KEY}"
+              RUSTFS_SSE_C_REQUIRE_TLS: "false"
               RUSTFS_VOLUMES: "http://rustfs{1...4}:9000/data/rustfs{0...3}"
               # Each node's four disks share one physical device inside its
               # container, so bypass the local physical-disk-independence guard

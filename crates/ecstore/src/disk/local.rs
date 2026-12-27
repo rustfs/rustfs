@@ -34,6 +34,10 @@ mod delete_timing;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
 mod fd_cache_tests;
+#[cfg(any(target_os = "linux", test))]
+mod inline_sync;
+#[cfg(target_os = "macos")]
+mod macos_rollback;
 mod multipart_index;
 pub(in crate::disk) mod multipart_source_abort;
 mod multipart_source_recovery;
@@ -42,6 +46,8 @@ mod multipart_staging;
 mod placement_claim;
 pub(crate) mod pool_meta_native;
 mod replacement_lease;
+#[cfg(target_os = "linux")]
+mod shard;
 #[cfg(any(target_os = "linux", test))]
 #[path = "uring_driver_budget.rs"]
 mod uring_driver_budget;
@@ -343,6 +349,30 @@ fn data_dir_parts(path: &Path, retired: bool) -> std::io::Result<(Vec<PathBuf>, 
 // Check all generations under the parent metadata gate. The return value
 // records whether a live metadata file prevents empty-prefix pruning.
 fn check_retired_generation(root: &os::PublicationRoot, parent: &Path, retired: Uuid) -> std::io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let meta_path = parent.join(STORAGE_FORMAT_FILE);
+        if meta_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+            use std::io::Read as _;
+            let mut file = match macos_rollback::open_readonly_child(parent, STORAGE_FORMAT_FILE, root) {
+                Ok(file) => file,
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            if !file.metadata()?.is_file() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let meta = FileMeta::load(&bytes).map_err(|_| ErrorKind::InvalidData)?;
+            for data_dir in meta.iter_data_dirs() {
+                if data_dir.map_err(|_| ErrorKind::InvalidData)? == Some(retired) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            }
+            return Ok(true);
+        }
+    }
     match read_published_file(root, &parent.join(STORAGE_FORMAT_FILE), read_listing_metadata_bytes_std) {
         Ok((bytes, _)) => {
             let meta = FileMeta::load(&bytes).map_err(|_| ErrorKind::InvalidData)?;
@@ -433,11 +463,177 @@ struct ListingMetadataRead {
     counts_toward_limit: bool,
 }
 
-type ListingMetadataItem = core::result::Result<ListingMetadataRead, ReadAllError>;
+/// One item produced by a listing metadata batch.
+enum ListingMetadataItem {
+    /// Object metadata was read.
+    Object(ListingMetadataRead),
+    /// The entry has no object metadata: it is a plain directory whose listing
+    /// a fused probe read in the same blocking call as the failed metadata
+    /// probe, so the descending frame does not enumerate the directory again.
+    PlainDirectory(PrefetchedPlainDir),
+    /// The metadata read failed.
+    Failed(ReadAllError),
+}
+
+impl ListingMetadataItem {
+    /// Bytes of an object item's metadata, for test assertions.
+    #[cfg(test)]
+    fn object_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Object(read) => Some(&read.bytes),
+            Self::PlainDirectory(_) | Self::Failed(_) => None,
+        }
+    }
+
+    /// Whether a consumer that received this item must stop using the rest of
+    /// its batch. Foreground walks can buffer siblings across a plain directory.
+    fn ends_batch(&self) -> bool {
+        match self {
+            Self::Object(read) => read.has_namespace_child_candidate,
+            Self::PlainDirectory(_) => false,
+            Self::Failed(_) => true,
+        }
+    }
+}
+
+/// Object metadata read while probing the children of a plain directory.
+struct PrefetchedChild {
+    /// The child's object name relative to the bucket.
+    object_name: String,
+    read: ListingMetadataRead,
+}
+
+/// A plain directory listed by a fused metadata probe, with metadata already
+/// read for its tiny children.
+struct PrefetchedPlainDir {
+    /// Directory entries as `read_dir_entries_with_walk_stall` encodes them:
+    /// subdirectories end with `/`.
+    entries: Vec<String>,
+    /// Whether `entries` is the whole listing rather than a truncated probe.
+    complete: bool,
+    /// Empty unless the listing is complete and small (see [`PlainDirPrefetch`]).
+    children: Vec<PrefetchedChild>,
+}
+
+impl PrefetchedPlainDir {
+    /// Whether the probe read the whole listing. A truncated listing only
+    /// proves the directory has entries.
+    fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Bytes this listing holds; charged to the batch's byte budget.
+    fn buffered_bytes(&self) -> usize {
+        self.entries.iter().map(String::len).sum::<usize>()
+            + self
+                .children
+                .iter()
+                .map(|child| child.object_name.len() + child.read.bytes.len())
+                .sum::<usize>()
+    }
+}
+
+/// Bounded prefetch a recursive walk asks its blocking metadata probe to do
+/// when an entry turns out to be a plain directory (no `xl.meta`). Without it,
+/// a small-object layout reads each object's parent directory three times: the
+/// failed metadata probe, an emptiness check, and the descent's listing.
+#[derive(Clone, Copy, Debug)]
+struct PlainDirPrefetch {
+    /// Most entries read while probing. Fewer entries than this is the whole
+    /// listing; reaching the limit proves only that the directory is not empty.
+    max_entries: usize,
+    /// A complete listing with at most this many entries also has its
+    /// directory children's metadata read in the probe's blocking call, so the
+    /// descending frame needs no second blocking dispatch for them.
+    max_children: usize,
+    read_past_plain_dirs: bool,
+}
+
+impl PlainDirPrefetch {
+    /// The upper bound on the prefetch a recursive walk requests.
+    const RECURSIVE: Self = Self {
+        max_entries: 64,
+        max_children: 4,
+        read_past_plain_dirs: true,
+    };
+
+    /// The prefetch a recursive walk requests. When the sorted listing cache is
+    /// enabled, directories large enough for the cache stop at its admission
+    /// threshold and take the normal cached listing path instead.
+    fn for_recursive_walk(may_read_ahead: bool) -> Self {
+        let cache_min_entries = dir_listing_cache::enabled().then(dir_listing_cache::min_entries);
+        Self {
+            read_past_plain_dirs: may_read_ahead,
+            ..Self::for_recursive_walk_with_cache_min(cache_min_entries)
+        }
+    }
+
+    fn for_recursive_walk_with_cache_min(cache_min_entries: Option<usize>) -> Self {
+        Self {
+            max_entries: cache_min_entries
+                .map_or(Self::RECURSIVE.max_entries, |min_entries| Self::RECURSIVE.max_entries.min(min_entries)),
+            ..Self::RECURSIVE
+        }
+    }
+}
+
+/// Plain-directory listings read by fused probes and not yet consumed by the
+/// frame descending into them, keyed by the pending directory name.
+#[derive(Default)]
+struct PendingPlainDirs {
+    dirs: Vec<(String, PrefetchedPlainDir)>,
+}
+
+impl PendingPlainDirs {
+    /// A walk keeps at most this many unconsumed listings. An evicted listing
+    /// only costs its frame a fresh listing of the directory.
+    const CAPACITY: usize = 16;
+
+    fn push(&mut self, pending_name: String, listing: PrefetchedPlainDir) {
+        if self.dirs.len() >= Self::CAPACITY {
+            self.dirs.remove(0);
+        }
+        self.dirs.push((pending_name, listing));
+    }
+
+    fn take(&mut self, pending_name: &str) -> Option<PrefetchedPlainDir> {
+        let index = self.dirs.iter().position(|(name, _)| name == pending_name)?;
+        Some(self.dirs.swap_remove(index).1)
+    }
+}
+
+/// What the fused probe of a plain directory established, carried from the
+/// metadata batch to the branch that schedules the directory's descent.
+enum ProbedPlainDir {
+    /// The probe read the whole listing.
+    Complete(PrefetchedPlainDir),
+    /// The listing was truncated at its limit: the directory has entries.
+    NonEmpty,
+    /// The directory could not be listed; probe emptiness separately.
+    Unknown,
+}
+
+fn probed_plain_dir_from_recursive_fallback(result: Result<Vec<String>>, max_entries: usize) -> Result<Option<ProbedPlainDir>> {
+    match result {
+        Ok(entries) if entries.len() < max_entries => Ok(Some(ProbedPlainDir::Complete(PrefetchedPlainDir {
+            entries,
+            complete: true,
+            children: Vec::new(),
+        }))),
+        Ok(_) => Ok(Some(ProbedPlainDir::NonEmpty)),
+        Err(err) if err == Error::FileNotFound || err == DiskError::VolumeNotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
 
 struct ListingMetadataBatch {
     volume_dir: PathBuf,
     rx: tokio::sync::mpsc::UnboundedReceiver<ListingMetadataItem>,
+    // Only this worker's completed I/O may renew the batch's stall deadline.
+    progress: Option<tokio::sync::watch::Receiver<()>>,
+    /// Index in the frame's `entries` for the next item this batch is expected
+    /// to yield. Positional consumption validates this before taking an item.
+    next_entry_idx: usize,
     remaining: usize,
 }
 
@@ -461,6 +657,14 @@ thread_local! {
     /// Most batches read ahead that this thread's walks held at once, over the
     /// directory being read and every directory suspended above it.
     static LISTING_READ_AHEAD_MOST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Most in-flight metadata batches retained by suspended ancestors.
+    static LISTING_SUSPENDED_BATCHES_MOST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Most prefetched-child metadata bytes present just before a frame is suspended.
+    static LISTING_PREFETCHED_CHILD_BYTES_BEFORE_SUSPEND_MOST: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Most prefetched-child metadata bytes retained by suspended ancestors.
+    static LISTING_PREFETCHED_CHILD_BYTES_SUSPENDED_MOST: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// The right of one walk on a disk to read ahead, released on drop. Only one
@@ -620,7 +824,7 @@ fn read_metadata_only_from_reader<R: std::io::Read>(
             }
             Ok(read_bytes) => {
                 n += read_bytes;
-                if let Ok((tmp_buf, 1, minor @ 1..=3)) = FileMeta::check_xl2_v1(&initial_buf[..n])
+                if let Ok((tmp_buf, 1, minor @ 1..)) = FileMeta::check_xl2_v1(&initial_buf[..n])
                     && let Ok((sz, rest)) = FileMeta::read_bytes_header(tmp_buf)
                 {
                     let header_len = n - rest.len();
@@ -693,7 +897,7 @@ fn read_listing_metadata_bytes_std(
             }
             Ok(read_bytes) => {
                 n += read_bytes;
-                if let Ok((tmp_buf, 1, minor @ 1..=3)) = FileMeta::check_xl2_v1(&initial_buf[..n])
+                if let Ok((tmp_buf, 1, minor @ 1..)) = FileMeta::check_xl2_v1(&initial_buf[..n])
                     && let Ok((sz, rest)) = FileMeta::read_bytes_header(tmp_buf)
                 {
                     let header_len = n - rest.len();
@@ -729,7 +933,7 @@ fn read_listing_metadata_bytes_std(
         let size = usize::try_from(metadata.len()).map_err(|err| ReadAllError::Disk(DiskError::other(err)))?;
         let want = match (major, minor) {
             (1, 0) => Some(size),
-            (1, 1..=3) => FileMeta::read_bytes_header(tmp_buf).ok().and_then(|(sz, rest)| {
+            (1, 1..) => FileMeta::read_bytes_header(tmp_buf).ok().and_then(|(sz, rest)| {
                 let header_len = initial_buf.len() - rest.len();
                 let crc_len = if minor >= 2 { 5 } else { 0 };
                 (sz as usize).checked_add(header_len)?.checked_add(crc_len)
@@ -762,6 +966,7 @@ const LISTING_META_BATCH_MAX_BYTES: usize = 1 << 20;
 fn stream_listing_metadata_batch(
     object_names: &[String],
     tx: tokio::sync::mpsc::UnboundedSender<ListingMetadataItem>,
+    read_past_plain_dirs: bool,
     mut read: impl FnMut(&str) -> ListingMetadataItem,
 ) {
     let mut buffered_bytes = 0usize;
@@ -770,14 +975,145 @@ fn stream_listing_metadata_batch(
             break;
         }
         let res = read(object_name);
-        if let Ok(read) = &res {
-            buffered_bytes = buffered_bytes.saturating_add(read.bytes.len());
-        }
-        let stop = res.as_ref().map_or(true, |read| read.has_namespace_child_candidate)
-            || buffered_bytes >= LISTING_META_BATCH_MAX_BYTES;
+        let stop = match &res {
+            ListingMetadataItem::Object(read) => {
+                buffered_bytes = buffered_bytes.saturating_add(read.bytes.len());
+                res.ends_batch() || buffered_bytes >= LISTING_META_BATCH_MAX_BYTES
+            }
+            ListingMetadataItem::PlainDirectory(listing) => {
+                buffered_bytes = buffered_bytes.saturating_add(listing.buffered_bytes());
+                (!read_past_plain_dirs && !listing.entries.is_empty()) || buffered_bytes >= LISTING_META_BATCH_MAX_BYTES
+            }
+            ListingMetadataItem::Failed(_) => true,
+        };
         if tx.send(res).is_err() || stop {
             break;
         }
+    }
+}
+
+fn is_missing_listing_metadata(err: &ReadAllError) -> bool {
+    match err {
+        ReadAllError::Open(err) => err.kind() == ErrorKind::NotFound,
+        ReadAllError::Disk(DiskError::FileNotFound | DiskError::IsNotRegular) => true,
+        ReadAllError::Disk(_) => false,
+    }
+}
+
+/// Lists at most `limit` entries of `dir`, encoding subdirectories with a
+/// trailing `/` like `read_dir_entries_with_walk_stall`. `None` when the
+/// directory cannot be listed; the caller then reports the original error.
+fn read_plain_directory_listing(
+    dir: &Path,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(),
+) -> Option<(Vec<String>, bool)> {
+    #[cfg(all(test, not(windows)))]
+    os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::ListingReadDir, dir);
+    let mut entries = std::fs::read_dir(dir).ok()?;
+    progress();
+    let mut names = Vec::new();
+    loop {
+        if cancelled() {
+            return None;
+        }
+        // Match the normal walker: a directory step and a file-type lookup
+        // can each block independently. Only completed I/O renews the budget.
+        let Some(entry) = entries.next() else {
+            progress();
+            return Some((names, true));
+        };
+        let entry = entry.ok()?;
+        progress();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let file_type = entry.file_type().ok()?;
+        progress();
+        if file_type.is_file() {
+            names.push(name);
+        } else if file_type.is_dir() {
+            names.push(format!("{name}{SLASH_SEPARATOR}"));
+        } else {
+            continue;
+        }
+        if names.len() >= limit {
+            return Some((names, false));
+        }
+    }
+}
+
+/// Reads a plain directory, and the metadata of its tiny children, from inside
+/// a metadata batch's blocking call. `read_entry` and `validate_child` are the
+/// batch's own object metadata reader and path validator, so a prefetched child
+/// is read and checked exactly like a directly probed object.
+struct PlainDirProbe<'a, F, V> {
+    io_root: &'a Path,
+    volume: &'a str,
+    read_entry: &'a mut F,
+    validate_child: &'a V,
+}
+
+impl<F, V> PlainDirProbe<'_, F, V>
+where
+    F: FnMut(&Path) -> core::result::Result<ListingMetadataRead, ReadAllError>,
+    V: Fn(&Path, &Path) -> bool,
+{
+    /// Object metadata of `object_dir`, read or served from the object listing
+    /// cache by the batch's reader.
+    fn read(&mut self, object_dir: &Path) -> core::result::Result<ListingMetadataRead, ReadAllError> {
+        (self.read_entry)(object_dir)
+    }
+
+    /// After an object-metadata probe failed on `object_dir` with a missing-metadata
+    /// error, lists the plain directory in the probe's own blocking call. When the
+    /// listing is complete and at most `prefetch.max_children` entries, the
+    /// metadata of its directory children is read too. `None` when the directory
+    /// cannot be listed; the caller then reports the original probe error.
+    fn list(
+        &mut self,
+        object_name: &str,
+        object_dir: &Path,
+        prefetch: PlainDirPrefetch,
+        cancelled: impl Fn() -> bool,
+        progress: impl Fn(),
+    ) -> Option<PrefetchedPlainDir> {
+        let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled, &progress)?;
+        let mut children = Vec::new();
+        if complete && entries.len() <= prefetch.max_children {
+            for entry in &entries {
+                if cancelled() {
+                    break;
+                }
+                // Only directories can hold object metadata.
+                let Some(child) = entry.strip_suffix(SLASH_SEPARATOR) else {
+                    continue;
+                };
+                if child.is_empty() {
+                    continue;
+                }
+                let child_object = path_join_buf(&[object_name, child]);
+                let (child_bucket, child_dir) = build_local_disk_object_path(self.io_root, self.volume, &child_object);
+                if !(self.validate_child)(&child_bucket, &child_dir) {
+                    continue;
+                }
+                let read = self.read(&child_dir);
+                progress();
+                if let Ok(read) = read {
+                    children.push(PrefetchedChild {
+                        object_name: child_object,
+                        read,
+                    });
+                }
+            }
+        }
+        Some(PrefetchedPlainDir {
+            entries,
+            complete,
+            children,
+        })
     }
 }
 
@@ -879,6 +1215,8 @@ fn read_listing_metadata_entry_std(
     root: &os::PublicationRoot,
     object_dir: &Path,
 ) -> core::result::Result<ListingMetadataRead, ReadAllError> {
+    #[cfg(all(test, not(windows)))]
+    os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::NativeReadOpen, object_dir);
     #[cfg(target_os = "linux")]
     {
         let (dir_fd, meta_file) = root
@@ -1111,7 +1449,7 @@ fn read_listing_metadata_entry_cached(
 }
 
 pub(crate) fn inline_metadata_rollback_dir(version_id: Uuid, meta: &FileMeta) -> Uuid {
-    let mut data_dirs = smallvec::SmallVec::<[_; 4]>::with_capacity(meta.versions.len());
+    let mut data_dirs = smallvec::SmallVec::<_, 4>::with_capacity(meta.versions.len());
     if meta
         .iter_data_dirs()
         .try_for_each(|dir| dir.map(|dir| data_dirs.push(dir)))
@@ -1647,7 +1985,7 @@ async fn write_delete_rollback_files(
     let io_root = publication_root.io_path();
     #[cfg(not(target_os = "linux"))]
     let io_root = publication_root.path();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let publication_root = publication_root.clone();
     let staging_root = io_root.join(RUSTFS_META_TMP_BUCKET);
     let io_root = io_root.to_path_buf();
@@ -1656,13 +1994,32 @@ async fn write_delete_rollback_files(
     let inspect_object = inspect_object.map(str::to_owned);
     let recovery_scope = delete_recovery::recovery_operation_scope();
     os::run_blocking_namespace_operation_with_sync(first_lease, sync, move || {
+        #[cfg(target_os = "macos")]
+        let use_relative_backup_fd = backup_dir.as_os_str().len() > os::MACOS_PATH_LIMIT
+            || removed_entries
+                .iter()
+                .any(|(_, path, _)| path.as_os_str().len() > os::MACOS_PATH_LIMIT)
+            || entries
+                .iter()
+                .any(|(_, path, _, _)| path.as_os_str().len() > os::MACOS_PATH_LIMIT);
         #[cfg(target_os = "linux")]
         let backup_fd = match publication_root.open_directory(&backup_dir) {
             Ok(dir) => Some(dir),
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let (mut macos_object_fd, mut backup_fd) = if use_relative_backup_fd {
+            match macos_rollback::open_parent(&backup_dir, publication_root.path()) {
+                Ok((object_fd, rollback_fd)) => (Some(object_fd), Some(rollback_fd)),
+                Err(err) if err.kind() == ErrorKind::NotFound => (None, None),
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Err(DiskError::InvalidPath.into()),
+                Err(err) => return Err(err),
+            }
+        } else {
+            (None, None)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let backup_fd: Option<std::fs::File> = None;
         #[cfg(target_os = "linux")]
         let mut receipt_missing = false;
@@ -1671,7 +2028,7 @@ async fn write_delete_rollback_files(
             .map(|(name, path, _)| (*name, path))
             .chain(entries.iter().map(|(name, path, _, _)| (*name, path)))
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(fd) = &backup_fd {
                 use rustix::fs::{AtFlags, FileType, statat};
                 match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -1679,15 +2036,32 @@ async fn write_delete_rollback_files(
                         return Err(DiskError::InvalidPath.into());
                     }
                     Ok(_) => {}
-                    Err(rustix::io::Errno::NOENT) => receipt_missing |= name == DELETE_QUORUM_COMMITTED_FILE,
+                    Err(rustix::io::Errno::NOENT) => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            receipt_missing |= name == DELETE_QUORUM_COMMITTED_FILE;
+                        }
+                    }
                     Err(err) => return Err(err.into()),
                 }
                 continue;
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            if use_relative_backup_fd {
+                reject_local_disk_symlink_components(&io_root, &object_dir_buf).map_err(std::io::Error::from)?;
+                continue;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let _ = name;
             reject_local_disk_symlink_components(&io_root, path).map_err(std::io::Error::from)?;
         }
+        #[cfg(target_os = "macos")]
+        let backup_dir_existed = if use_relative_backup_fd {
+            backup_fd.is_some()
+        } else {
+            backup_dir.is_dir()
+        };
+        #[cfg(not(target_os = "macos"))]
         let backup_dir_existed = backup_fd.is_some() || backup_dir.is_dir();
         #[cfg(target_os = "linux")]
         let published = if receipt_missing
@@ -1711,6 +2085,10 @@ async fn write_delete_rollback_files(
             for (name, path, _) in &removed_entries {
                 #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                 os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
+                #[cfg(target_os = "macos")]
+                if use_relative_backup_fd && backup_fd.is_none() {
+                    continue;
+                }
                 match delete_recovery::unlink_child_file(backup_fd.as_ref(), name, path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -1718,6 +2096,35 @@ async fn write_delete_rollback_files(
                 }
             }
             if backup_fd.is_none() {
+                #[cfg(target_os = "macos")]
+                if use_relative_backup_fd {
+                    os::mkdir_all_below_existing_base_std(&object_dir_buf, &io_root, &publication_root).map_err(|err| {
+                        if err.raw_os_error() == Some(libc::ELOOP)
+                            || (err.raw_os_error() == Some(libc::ENOTDIR)
+                                && matches!(
+                                    reject_local_disk_symlink_components(&io_root, &object_dir_buf),
+                                    Err(DiskError::InvalidPath)
+                                ))
+                        {
+                            DiskError::InvalidPath.into()
+                        } else {
+                            err
+                        }
+                    })?;
+                    let (object_fd, rollback_fd, _) =
+                        macos_rollback::create_and_open_parent(&backup_dir, publication_root.path()).map_err(|err| {
+                            if err.raw_os_error() == Some(libc::ELOOP) {
+                                DiskError::InvalidPath.into()
+                            } else {
+                                err
+                            }
+                        })?;
+                    macos_object_fd = Some(object_fd);
+                    backup_fd = Some(rollback_fd);
+                } else {
+                    std::fs::create_dir_all(&backup_dir)?;
+                }
+                #[cfg(not(target_os = "macos"))]
                 std::fs::create_dir_all(&backup_dir)?;
             }
             std::fs::create_dir_all(&staging_root)?;
@@ -1757,6 +2164,9 @@ async fn write_delete_rollback_files(
         if sync {
             os::fsync_directory_handle_std(&backup_dir, backup_fd.as_ref())?;
             if !backup_dir_existed && let Some(parent) = backup_dir.parent() {
+                #[cfg(target_os = "macos")]
+                os::fsync_directory_handle_std(parent, macos_object_fd.as_ref())?;
+                #[cfg(not(target_os = "macos"))]
                 os::fsync_dir_std(parent)?;
             }
         }
@@ -1811,12 +2221,392 @@ async fn restore_metadata_backup_with_namespace_owner(
 ) -> Result<()> {
     let rollback_path = object_dir.join(rollback_dir.to_string());
     let backup_path = rollback_path.join(STORAGE_FORMAT_FILE_BACKUP);
+    #[cfg(target_os = "macos")]
+    if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+        os::record_native_publication(xl_path);
+        let lease = os::acquire_namespace_mutation_lease_with_owner(xl_path, namespace_owner).await;
+        let target = xl_path.to_path_buf();
+        let root = publication_root.clone();
+        return os::run_blocking_namespace_operation(lease, move || {
+            dir_listing_cache::with_namespace_change([backup_path.as_path(), target.as_path()], || {
+                #[cfg(any(test, feature = "test-util"))]
+                {
+                    use os::prepared_publication_test_hooks::{Stage, run};
+                    run(Stage::Rename, &backup_path);
+                    run(Stage::Rename, &target);
+                }
+                macos_rollback::restore(&rollback_path, root.path())
+            })
+        })
+        .await
+        .map_err(macos_rollback::map_io_error);
+    }
     os::rename_all_with_owner(&backup_path, xl_path, object_dir, publication_root, namespace_owner.clone()).await?;
     // A synthetic inline rollback dir held only the backup the rename above
     // just consumed; reclaim it so the object dir can empty out. A real data
     // dir still holds its parts, so the non-recursive remove is a benign
     // no-op there (mirrors restore_delete_rollback).
     let _ = os::remove_dir_with_owner(&rollback_path, namespace_owner.clone()).await;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn restore_delete_rollback_macos_with_namespace_owner(
+    volume: &str,
+    object_dir: &Path,
+    xl_path: &Path,
+    rollback_dir: Uuid,
+    publication_root: &os::PublicationRoot,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+) -> Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, mkdirat, renameat, statat, unlinkat};
+    use rustix::io::Errno;
+    use std::ffi::OsStr;
+    use std::io::Read as _;
+
+    let tx_name = rollback_dir.to_string();
+    let rollback_path = object_dir.join(&tx_name);
+    let (object_fd, rollback_fd) = match macos_rollback::open_parent(&rollback_path, publication_root.path()) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return remove_version_delete_markers(volume, object_dir, rollback_dir, namespace_owner).await;
+        }
+        Err(err) => return Err(macos_rollback::map_io_error(err)),
+    };
+    match statat(&rollback_fd, DELETE_QUORUM_COMMITTED_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Err(DiskError::FileCorrupt),
+        Err(Errno::NOENT) => {}
+        Err(err) => return Err(to_file_error(err.into()).into()),
+    }
+    let recovery_journal = match statat(&rollback_fd, delete_recovery::PREPARED, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode).is_file() => {
+            let mut file = macos_rollback::open_regular_file_at(&rollback_fd, delete_recovery::PREPARED)
+                .map_err(macos_rollback::map_io_error)?
+                .ok_or(DiskError::FileNotFound)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(to_file_error)?;
+            let journal: super::DeleteRecoveryJournal = serde_json::from_slice(&bytes)?;
+            if journal.volume != volume || journal.transaction != rollback_dir {
+                return Err(DiskError::FileCorrupt);
+            }
+            Some(journal)
+        }
+        Ok(_) => return Err(DiskError::InvalidPath),
+        Err(Errno::NOENT) => None,
+        Err(err) => return Err(to_file_error(err.into()).into()),
+    };
+
+    let scope = delete_recovery::recovery_operation_scope();
+    let reserve_budget = || -> Result<()> {
+        if let Some(ref scope) = scope {
+            scope.budget.reserve(1)?;
+        }
+        Ok(())
+    };
+    let mut staged_names = Vec::new();
+    let mut remove_new_metadata = false;
+    {
+        let mut entries = Dir::new(rollback_fd.try_clone().map_err(to_file_error)?).map_err(|e| to_file_error(e.into()))?;
+        loop {
+            reserve_budget()?;
+            let next = loop {
+                match entries.next() {
+                    Some(Ok(entry)) if matches!(entry.file_name().to_bytes(), b"." | b"..") => continue,
+                    other => break other,
+                }
+            };
+            let Some(entry) = next else { break };
+            let entry = entry.map_err(|e| to_file_error(e.into()))?;
+            let raw_name = entry.file_name();
+            let name = raw_name.to_str().map_err(|_| DiskError::FileCorrupt)?.to_owned();
+            if name == DELETE_MARKER_ROLLBACK_FILE {
+                remove_new_metadata = true;
+            } else if name != STORAGE_FORMAT_FILE_BACKUP
+                && name != DELETE_QUORUM_COMMITTED_FILE
+                && name != delete_recovery::PREPARED
+                && name != delete_recovery::TARGET
+                && name != delete_recovery::FINISHED
+            {
+                if let Some(journal) = &recovery_journal {
+                    let id = Uuid::parse_str(&name).map_err(|_| DiskError::FileCorrupt)?;
+                    let kind = match entry.file_type() {
+                        FileType::Unknown => FileType::from_raw_mode(
+                            statat(&rollback_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW)
+                                .map_err(|e| to_file_error(e.into()))?
+                                .st_mode,
+                        ),
+                        kind => kind,
+                    };
+                    if !journal.data_dirs.contains(&id) || !kind.is_dir() {
+                        return Err(DiskError::FileCorrupt);
+                    }
+                }
+                staged_names.push(name);
+            }
+        }
+    }
+
+    let sync = effective_durability(volume).syncs_recovery_protocol_state();
+    let had_staged_paths = !staged_names.is_empty();
+    for staged_name in staged_names {
+        let src = rollback_path.join(&staged_name);
+        let dst = object_dir.join(&staged_name);
+        if recovery_journal.is_some() {
+            let staged_fd = std::fs::File::from(
+                macos_rollback::open_dir_component(&rollback_fd, OsStr::new(&staged_name))
+                    .map_err(macos_rollback::map_io_error)?,
+            );
+            let mut file_names = Vec::new();
+            {
+                let mut entries = Dir::new(staged_fd.try_clone().map_err(to_file_error)?).map_err(|e| to_file_error(e.into()))?;
+                loop {
+                    reserve_budget()?;
+                    let next = loop {
+                        match entries.next() {
+                            Some(Ok(entry)) if matches!(entry.file_name().to_bytes(), b"." | b"..") => continue,
+                            other => break other,
+                        }
+                    };
+                    let Some(entry) = next else { break };
+                    let entry = entry.map_err(|e| to_file_error(e.into()))?;
+                    let raw_name = entry.file_name();
+                    let name = raw_name.to_str().map_err(|_| DiskError::FileCorrupt)?.to_owned();
+                    let kind = match entry.file_type() {
+                        FileType::Unknown => FileType::from_raw_mode(
+                            statat(&staged_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW)
+                                .map_err(|e| to_file_error(e.into()))?
+                                .st_mode,
+                        ),
+                        kind => kind,
+                    };
+                    if !kind.is_file()
+                        || (!delete_recovery_part_file(&name)
+                            && ![
+                                DELETE_DATA_DIR_MARKER_PREFIX,
+                                RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
+                                RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
+                            ]
+                            .iter()
+                            .any(|prefix| name == format!("{prefix}{rollback_dir}")))
+                    {
+                        return Err(DiskError::FileCorrupt);
+                    }
+                    file_names.push(name);
+                }
+            }
+            {
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&dst, namespace_owner.clone()).await;
+                let obj_clone = object_fd.try_clone().map_err(to_file_error)?;
+                let name_clone = staged_name.clone();
+                let dst_clone = dst.clone();
+                os::run_blocking_namespace_operation(lease, move || {
+                    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([dst_clone.as_path()]);
+                    match mkdirat(&obj_clone, name_clone.as_str(), Mode::RWXU | Mode::RWXG | Mode::RWXO) {
+                        Ok(()) | Err(Errno::EXIST) => Ok(()),
+                        Err(err) => Err(err.into()),
+                    }
+                })
+                .await
+                .map_err(to_file_error)?;
+            }
+            let dst_fd = std::fs::File::from(
+                macos_rollback::open_dir_component(&object_fd, OsStr::new(&staged_name)).map_err(macos_rollback::map_io_error)?,
+            );
+            for file_name in file_names {
+                let source_path = src.join(&file_name);
+                let dest_path = dst.join(&file_name);
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&dest_path, namespace_owner.clone()).await;
+                let staged_clone = staged_fd.try_clone().map_err(to_file_error)?;
+                let dst_clone = dst_fd.try_clone().map_err(to_file_error)?;
+                os::run_blocking_namespace_operation(lease, move || -> std::io::Result<Result<()>> {
+                    match statat(&dst_clone, file_name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) if FileType::from_raw_mode(st.st_mode).is_file() => {
+                            let Some(mut src_file) = macos_rollback::open_regular_file_at(&staged_clone, &file_name)? else {
+                                return Ok(Err(DiskError::FileCorrupt));
+                            };
+                            let Some(mut dst_file) = macos_rollback::open_regular_file_at(&dst_clone, &file_name)? else {
+                                return Ok(Err(DiskError::FileCorrupt));
+                            };
+                            let src_len = src_file.metadata()?.len();
+                            let dst_len = dst_file.metadata()?.len();
+                            if src_len != dst_len {
+                                return Ok(Err(DiskError::FileCorrupt));
+                            }
+                            let mut left = [0u8; 65536];
+                            let mut right = [0u8; 65536];
+                            let mut remaining = src_len;
+                            while remaining > 0 {
+                                let length = usize::try_from(remaining.min(left.len() as u64)).map_err(std::io::Error::other)?;
+                                src_file.read_exact(&mut left[..length])?;
+                                dst_file.read_exact(&mut right[..length])?;
+                                if left[..length] != right[..length] {
+                                    return Ok(Err(DiskError::FileCorrupt));
+                                }
+                                remaining -= length as u64;
+                            }
+                            unlinkat(&staged_clone, file_name.as_str(), AtFlags::empty()).map_err(std::io::Error::from)?;
+                            Ok(Ok(()))
+                        }
+                        Ok(_) => Ok(Err(DiskError::InvalidPath)),
+                        Err(Errno::NOENT) => {
+                            let _listing_ticket =
+                                dir_listing_cache::DirMutationTicket::begin([source_path.as_path(), dest_path.as_path()]);
+                            renameat(&staged_clone, file_name.as_str(), &dst_clone, file_name.as_str())
+                                .map_err(std::io::Error::from)?;
+                            Ok(Ok(()))
+                        }
+                        Err(err) => Err(err.into()),
+                    }
+                })
+                .await
+                .map_err(macos_rollback::map_io_error)??;
+            }
+            if sync {
+                let dst_lease = os::acquire_namespace_mutation_lease_with_owner(&dst, namespace_owner.clone()).await;
+                let dst_clone = dst_fd.try_clone().map_err(to_file_error)?;
+                os::run_blocking_namespace_operation_with_sync(dst_lease, true, move || {
+                    os::fsync_directory_handle_std(&dst, Some(&dst_clone))
+                })
+                .await
+                .map_err(to_file_error)?;
+                let src_lease = os::acquire_namespace_mutation_lease_with_owner(&src, namespace_owner.clone()).await;
+                let src_buf = src.clone();
+                let staged_clone = staged_fd.try_clone().map_err(to_file_error)?;
+                os::run_blocking_namespace_operation_with_sync(src_lease, true, move || {
+                    os::fsync_directory_handle_std(&src_buf, Some(&staged_clone))
+                })
+                .await
+                .map_err(to_file_error)?;
+            }
+            drop(dst_fd);
+            drop(staged_fd);
+            let rmdir_lease = os::acquire_namespace_mutation_lease_with_owner(&src, namespace_owner.clone()).await;
+            let rb_clone = rollback_fd.try_clone().map_err(to_file_error)?;
+            let _ = os::run_blocking_namespace_operation(rmdir_lease, move || {
+                let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([src.as_path()]);
+                unlinkat(&rb_clone, staged_name.as_str(), AtFlags::REMOVEDIR).map_err(std::io::Error::from)
+            })
+            .await;
+        } else {
+            let lease = os::acquire_namespace_mutation_lease_with_owner(&dst, namespace_owner.clone()).await;
+            let rb_clone = rollback_fd.try_clone().map_err(to_file_error)?;
+            let obj_clone = object_fd.try_clone().map_err(to_file_error)?;
+            os::run_blocking_namespace_operation(lease, move || {
+                let st = statat(&rb_clone, staged_name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+                if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+                    return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                dir_listing_cache::with_namespace_change([src.as_path(), dst.as_path()], || {
+                    renameat(&rb_clone, staged_name.as_str(), &obj_clone, staged_name.as_str()).map_err(std::io::Error::from)
+                })
+            })
+            .await
+            .map_err(macos_rollback::map_io_error)?;
+        }
+    }
+
+    let backup_path = rollback_path.join(STORAGE_FORMAT_FILE_BACKUP);
+    let restored = if recovery_journal
+        .as_ref()
+        .is_some_and(|journal| journal.original_digest.is_none())
+    {
+        Err(DiskError::FileNotFound)
+    } else {
+        #[cfg(test)]
+        DELETE_ROLLBACK_BACKUP_RESTORES
+            .lock()
+            .expect("test rollback restore record lock should not be poisoned")
+            .insert(backup_path.clone());
+        let lease = os::acquire_namespace_mutation_lease_with_owner(xl_path, namespace_owner.clone()).await;
+        let rb_clone = rollback_fd.try_clone().map_err(to_file_error)?;
+        let obj_clone = object_fd.try_clone().map_err(to_file_error)?;
+        let bkp_buf = backup_path.clone();
+        let xl_buf = xl_path.to_path_buf();
+        os::run_blocking_namespace_operation(lease, move || {
+            dir_listing_cache::with_namespace_change([bkp_buf.as_path(), xl_buf.as_path()], || {
+                let st =
+                    statat(&rb_clone, STORAGE_FORMAT_FILE_BACKUP, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+                if !FileType::from_raw_mode(st.st_mode).is_file() {
+                    return Err(std::io::Error::from(ErrorKind::InvalidData));
+                }
+                renameat(&rb_clone, STORAGE_FORMAT_FILE_BACKUP, &obj_clone, STORAGE_FORMAT_FILE).map_err(std::io::Error::from)
+            })
+        })
+        .await
+        .map_err(macos_rollback::map_io_error)
+    };
+    let restored_backup = restored.is_ok();
+    match restored {
+        Ok(()) => {}
+        Err(DiskError::FileNotFound) if remove_new_metadata => {
+            let preserves_child_prefix = recovery_journal
+                .as_ref()
+                .is_some_and(delete_recovery::missing_marker_preserves_child_prefix)
+                && fs::symlink_metadata(xl_path).await.is_ok_and(|metadata| metadata.is_dir());
+            if !preserves_child_prefix {
+                match os::remove_file_with_owner(xl_path, namespace_owner.clone()).await {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(to_file_error(err).into()),
+                }
+            }
+        }
+        Err(DiskError::FileNotFound) if had_staged_paths => return Err(DiskError::FileNotFound),
+        Err(DiskError::FileNotFound) => match fs::metadata(xl_path).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Err(DiskError::FileNotFound),
+            Err(err) => return Err(to_file_error(err).into()),
+        },
+        Err(err) => return Err(err),
+    }
+    delete_recovery::restore_barrier(volume, object_dir, rollback_dir).await?;
+    if sync {
+        os::fsync_dir_with_owner(object_dir, namespace_owner.clone())
+            .await
+            .map_err(to_file_error)?;
+    }
+    if restored_backup {
+        let lease = os::acquire_namespace_mutation_lease_with_owner(&backup_path, namespace_owner.clone()).await;
+        let rb_clone = rollback_fd.try_clone().map_err(to_file_error)?;
+        os::run_blocking_namespace_operation(lease, move || {
+            let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([backup_path.as_path()]);
+            match unlinkat(&rb_clone, STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(err) => Err(err.into()),
+            }
+        })
+        .await
+        .map_err(to_file_error)?;
+    }
+    if sync {
+        let rb_lease = os::acquire_namespace_mutation_lease_with_owner(&rollback_path, namespace_owner.clone()).await;
+        let rb_buf = rollback_path.clone();
+        let rb_clone = rollback_fd.try_clone().map_err(to_file_error)?;
+        os::run_blocking_namespace_operation_with_sync(rb_lease, true, move || {
+            os::fsync_directory_handle_std(&rb_buf, Some(&rb_clone))
+        })
+        .await
+        .map_err(to_file_error)?;
+    }
+    remove_version_delete_markers(volume, object_dir, rollback_dir, namespace_owner.clone()).await?;
+    let cleanup_lease = os::acquire_namespace_mutation_lease_with_owner(&rollback_path, namespace_owner).await;
+    os::run_blocking_namespace_operation(cleanup_lease, move || {
+        let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([rollback_path.as_path()]);
+        if remove_new_metadata {
+            let _ = unlinkat(&rollback_fd, DELETE_MARKER_ROLLBACK_FILE, AtFlags::empty());
+        }
+        for name in [delete_recovery::TARGET, delete_recovery::PREPARED, delete_recovery::FINISHED] {
+            match unlinkat(&rollback_fd, name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        drop(rollback_fd);
+        let _ = unlinkat(&object_fd, tx_name.as_str(), AtFlags::REMOVEDIR);
+        Ok(())
+    })
+    .await
+    .map_err(to_file_error)?;
     Ok(())
 }
 
@@ -1829,6 +2619,18 @@ async fn restore_delete_rollback_with_namespace_owner(
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> Result<()> {
     let rollback_path = object_dir.join(rollback_dir.to_string());
+    #[cfg(target_os = "macos")]
+    if rollback_path.as_os_str().len() + 128 > os::MACOS_PATH_LIMIT {
+        return restore_delete_rollback_macos_with_namespace_owner(
+            volume,
+            object_dir,
+            xl_path,
+            rollback_dir,
+            publication_root,
+            namespace_owner,
+        )
+        .await;
+    }
     match fs::symlink_metadata(rollback_path.join(DELETE_QUORUM_COMMITTED_FILE)).await {
         Ok(_) => return Err(DiskError::FileCorrupt),
         Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -2071,8 +2873,55 @@ async fn remove_version_delete_markers(
         {
             continue;
         }
+        let entry_path = entry.path();
+        #[cfg(target_os = "macos")]
+        if entry_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+            use rustix::fs::{AtFlags, Mode, OFlags, open, unlinkat};
+            use rustix::io::Errno;
+            let lease = os::acquire_namespace_mutation_lease_with_owner(&entry_path, namespace_owner.clone()).await;
+            let obj_dir = object_dir.to_path_buf();
+            let dir_name = entry.file_name();
+            let sync = effective_durability(volume).syncs_recovery_protocol_state();
+            let markers = [reserved_name.clone(), committed_name.clone(), recovery_name.clone()];
+            os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                let obj_fd = match open(
+                    &obj_dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => std::fs::File::from(fd),
+                    Err(Errno::NOENT) => return Ok(()),
+                    Err(Errno::LOOP) => return Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+                    Err(Errno::NOTDIR) => {
+                        if std::fs::symlink_metadata(&obj_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                            return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+                        }
+                        return Err(Errno::NOTDIR.into());
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                let child_fd = match macos_rollback::open_dir_component(&obj_fd, &dir_name) {
+                    Ok(fd) => std::fs::File::from(fd),
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(err) => return Err(err),
+                };
+                for marker_name in &markers {
+                    match unlinkat(&child_fd, marker_name.as_str(), AtFlags::empty()) {
+                        Ok(()) | Err(Errno::NOENT) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                if sync {
+                    os::fsync_directory_handle_std(&entry_path, Some(&child_fd))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(macos_rollback::map_io_error)?;
+            continue;
+        }
         for marker_name in [&reserved_name, &committed_name, &recovery_name] {
-            match os::remove_file_with_owner(entry.path().join(marker_name), namespace_owner.clone()).await {
+            match os::remove_file_with_owner(entry_path.join(marker_name), namespace_owner.clone()).await {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(err) => return Err(to_file_error(err).into()),
@@ -2081,7 +2930,7 @@ async fn remove_version_delete_markers(
         // Also sync on retry: a previous unlink may have succeeded before its
         // directory sync failed. Keep the journal until those removals persist.
         if effective_durability(volume).syncs_recovery_protocol_state() {
-            os::fsync_dir_with_owner(&entry.path(), namespace_owner.clone())
+            os::fsync_dir_with_owner(&entry_path, namespace_owner.clone())
                 .await
                 .map_err(to_file_error)?;
         }
@@ -5058,6 +5907,37 @@ async fn await_walk_stall_progress<T>(
     }
 }
 
+fn notify_local_walk_progress(progress: Option<&tokio::sync::watch::Sender<()>>) {
+    if let Some(progress) = progress {
+        progress.send_replace(());
+    }
+}
+
+async fn recv_listing_metadata_batch_with_walk_stall(
+    stall: Option<Duration>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ListingMetadataItem>,
+    progress: Option<&mut tokio::sync::watch::Receiver<()>>,
+) -> Result<Option<ListingMetadataItem>> {
+    let (Some(stall), Some(progress)) = (stall.filter(|stall| !stall.is_zero()), progress) else {
+        return with_walk_stall_deadline(stall, rx.recv()).await;
+    };
+    // Ignore progress buffered before this wait, including earlier read-ahead work.
+    progress.borrow_and_update();
+    let deadline = tokio::time::sleep(stall);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            biased;
+            item = rx.recv() => return Ok(item),
+            // A closed progress channel disables this branch without extending the wait.
+            Ok(()) = progress.changed() => {
+                deadline.as_mut().reset(tokio::time::Instant::now() + stall);
+            }
+            _ = &mut deadline => return Err(DiskError::Timeout),
+        }
+    }
+}
+
 async fn read_dir_entries_with_walk_stall(
     path: &Path,
     count: i32,
@@ -5112,10 +5992,8 @@ async fn read_dir_entries_with_walk_stall(
         remaining -= next_names.len() as i32;
         // Report completed I/O batches, never timer-based heartbeats. A watch
         // coalesces updates without accumulating messages for a slow consumer.
-        if !next_names.is_empty()
-            && let Some(progress) = progress
-        {
-            progress.send_replace(());
+        if !next_names.is_empty() {
+            notify_local_walk_progress(progress);
         }
         names.extend(next_names);
         if (count > 0 && remaining == 0) || reached_eof {
@@ -9576,6 +10454,8 @@ pub struct LocalDisk {
     exit_signal: Option<tokio::sync::broadcast::Sender<()>>,
     io_backend: Arc<dyn LocalIoBackend>,
     file_sync_permits: Arc<Semaphore>,
+    #[cfg(target_os = "linux")]
+    inline_sync: Option<Arc<inline_sync::InlineSync>>,
     blocking_queue: Arc<os::DiskBlockingQueue>,
     snapshot_leases: Arc<ParkingLotMutex<SnapshotLeaseRegistry>>,
     volume_mutation_fences: Arc<VolumeMutationFenceRegistry>,
@@ -10498,6 +11378,8 @@ impl LocalDisk {
             )
             .await,
             file_sync_permits: os::disk_file_sync_limiter(&root),
+            #[cfg(target_os = "linux")]
+            inline_sync: None,
             blocking_queue,
             snapshot_leases: Arc::new(ParkingLotMutex::new(SnapshotLeaseRegistry::default())),
             volume_mutation_fences: volume_mutation_fence_registry(&root),
@@ -10511,6 +11393,10 @@ impl LocalDisk {
         disk.major = info.major;
         disk.minor = info.minor;
         disk.fstype = info.fstype;
+        #[cfg(target_os = "linux")]
+        {
+            disk.inline_sync = inline_sync::InlineSync::for_filesystem(&disk.fstype);
+        }
 
         // if root {
         //     return Err(Error::new(DiskError::DriveIsRoot));
@@ -11099,6 +11985,25 @@ impl LocalDisk {
         local_disk_bucket_path(&self.root, bucket)
     }
 
+    /// Validate a shard read path before reserving staging capacity.
+    ///
+    /// # Errors
+    /// Rejects noncanonical volume or key segments.
+    #[cfg(target_os = "linux")]
+    pub fn validate_shard_for_read(&self, volume: &str, key: &str) -> std::io::Result<()> {
+        shard::validate(volume, key)
+    }
+
+    /// Open a shard relative to this disk's mount lease and a pinned volume.
+    /// The caller must run the open and subsequent reads on a blocking thread.
+    ///
+    /// # Errors
+    /// Rejects noncanonical paths, symlinks and escapes, and propagates I/O errors.
+    #[cfg(target_os = "linux")]
+    pub fn open_shard_for_read(&self, volume: &str, key: &str) -> std::io::Result<std::fs::File> {
+        shard::open(&self.mount_lease, volume, key)
+    }
+
     #[cfg(any(unix, test, feature = "test-util"))]
     pub(crate) fn get_object_path_for_io(&self, bucket: &str, key: &str) -> Result<PathBuf> {
         self.io_get_object_path(bucket, key)
@@ -11377,7 +12282,7 @@ impl LocalDisk {
         if crate::bucket::utils::is_meta_bucketname(volume) {
             return owner;
         }
-        let mut parents = smallvec::SmallVec::<[&Path; 2]>::new();
+        let mut parents = smallvec::SmallVec::<&Path, 2>::new();
         for path in object_path.ancestors() {
             let Some(parent) = path.parent() else { break };
             if parent.parent() == Some(self.root.as_path()) {
@@ -11550,6 +12455,35 @@ impl LocalDisk {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    fn io_get_macos_long_data_dir_path(&self, volume: &str, path: &str, old_data_dir: Option<Uuid>) -> Result<PathBuf> {
+        if !crate::bucket::utils::is_meta_bucketname(volume)
+            && self.io_root().as_os_str().len() + volume.len() + path.len() + 2 > os::MACOS_PATH_LIMIT
+        {
+            if let Some(tx) = old_data_dir
+                && let Some((obj, tx_str, dd)) = macos_rollback::split_staged_data_dir(path, tx)
+            {
+                let obj_path = self.io_get_object_path(volume, obj)?;
+                check_path_length(obj_path.to_string_lossy().as_ref())?;
+                let full = obj_path.join(tx_str).join(dd);
+                if full.as_os_str().len() <= os::MACOS_PATH_LIMIT {
+                    self.check_valid_path(&full)?;
+                }
+                return Ok(full);
+            }
+            if let Some((obj, dd)) = macos_rollback::split_rollback_dir(path) {
+                let obj_path = self.io_get_object_path(volume, obj)?;
+                check_path_length(obj_path.to_string_lossy().as_ref())?;
+                let full = obj_path.join(dd);
+                if full.as_os_str().len() <= os::MACOS_PATH_LIMIT {
+                    self.check_valid_path(&full)?;
+                }
+                return Ok(full);
+            }
+        }
+        self.io_get_object_path(volume, path)
+    }
+
     // A data dir can also be a user object or prefix. Unlink only the
     // generation's ordinary files, never move or recursively remove its tree.
     async fn remove_user_data_dir(
@@ -11575,6 +12509,27 @@ impl LocalDisk {
                 Some(retired) => !check_retired_generation(&root, parent, retired)?,
                 None => false,
             };
+
+            #[cfg(target_os = "macos")]
+            if path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                let removed = macos_rollback::remove_user_data_dir_std(parent, &path, &root, retired.is_some(), sync)?;
+                if removed && prune {
+                    let mut current = parent;
+                    while current != bucket && current.starts_with(&bucket) {
+                        match std::fs::remove_dir(current) {
+                            Ok(()) => {}
+                            Err(err) if is_benign_object_rmdir_error(&err) => break,
+                            Err(err) => return Err(err),
+                        }
+                        let Some(next) = current.parent() else { break };
+                        if sync {
+                            os::fsync_dir_std(next)?;
+                        }
+                        current = next;
+                    }
+                }
+                return Ok(());
+            }
 
             let (parts, receipt) = match data_dir_parts(&path, true) {
                 // A receipt alone never authorizes cleanup. Only the caller
@@ -11622,7 +12577,13 @@ impl LocalDisk {
         .await
         .map_err(|err| match err.kind() {
             ErrorKind::InvalidData => DiskError::ConditionalDeleteConflict,
-            _ => to_file_error(err).into(),
+            _ => {
+                #[cfg(target_os = "macos")]
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return DiskError::InvalidPath;
+                }
+                to_file_error(err).into()
+            }
         })
     }
 
@@ -11638,6 +12599,9 @@ impl LocalDisk {
             let object_path = self.get_object_path(volume, object)?;
             // As in publication: metadata gate before the data-dir namespace.
             let owner = os::acquire_metadata_mutation_lease(&object_path, owner).await?;
+            #[cfg(target_os = "macos")]
+            let data_path = self.io_get_macos_long_data_dir_path(volume, path, None)?;
+            #[cfg(not(target_os = "macos"))]
             let data_path = self.io_get_object_path(volume, path)?;
             let result = self
                 .remove_user_data_dir(volume, &data_path, Some(data_dir), Some(owner))
@@ -11743,12 +12707,23 @@ impl LocalDisk {
     }
 
     pub(crate) async fn is_plain_orphan_data_dir(&self, volume: &str, path: &str) -> Result<bool> {
+        #[cfg(target_os = "macos")]
+        let path = self.io_get_macos_long_data_dir_path(volume, path, None)?;
+        #[cfg(not(target_os = "macos"))]
         let path = self.io_get_object_path(volume, path)?;
+        #[cfg(target_os = "macos")]
+        let root = self.publication_root.clone();
         let permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-        spawn_blocking_with_disk_io_permit(permit, move || match orphan_data_dir_parts(&path) {
-            Ok(_) => Ok(true),
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => Ok(false),
-            Err(err) => Err(to_file_error(err).into()),
+        spawn_blocking_with_disk_io_permit(permit, move || {
+            #[cfg(target_os = "macos")]
+            if path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                return macos_rollback::is_plain_orphan_data_dir_std(&path, &root).map_err(macos_rollback::map_io_error);
+            }
+            match orphan_data_dir_parts(&path) {
+                Ok(_) => Ok(true),
+                Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => Ok(false),
+                Err(err) => Err(to_file_error(err).into()),
+            }
         })
         .await
         .map_err(DiskError::from)?
@@ -11966,13 +12941,14 @@ impl LocalDisk {
                 // The object metadata lease above excludes PUT and every other
                 // metadata mutation through the restore, including detached IO.
                 let backup_dir = file_path.join(dir.to_string());
-                let backup_path = backup_dir.join(STORAGE_FORMAT_FILE_BACKUP);
                 if let Some(expected) = &opts.expected_overwrite {
                     let live = self.read_all_data(volume, &volume_dir, &xl_path).await?;
-                    let backup = self.read_all_data(volume, &volume_dir, &backup_path).await?;
+                    let backup = self
+                        .read_rollback_file(volume, &volume_dir, &backup_dir, STORAGE_FORMAT_FILE_BACKUP)
+                        .await?;
                     let proof = super::OverwriteRollbackProof::from_metadata(&live, &backup);
                     let receipt = self
-                        .read_all_data(volume, &volume_dir, &backup_dir.join(super::OVERWRITE_ABORT_RECEIPT))
+                        .read_rollback_file(volume, &volume_dir, &backup_dir, super::OVERWRITE_ABORT_RECEIPT)
                         .await?;
                     if expected != &proof || receipt.as_slice() != proof.receipt() {
                         return Err(DiskError::DiskOngoingReq);
@@ -12022,7 +12998,9 @@ impl LocalDisk {
                     }
                     if opts.original_overwrite == Some(super::OriginalOverwriteUndo::RecordAbort)
                         && version_count <= 1
-                        && let Ok(backup) = self.read_all_data(volume, &volume_dir, &backup_path).await
+                        && let Ok(backup) = self
+                            .read_rollback_file(volume, &volume_dir, &backup_dir, STORAGE_FORMAT_FILE_BACKUP)
+                            .await
                     {
                         let proof = super::OverwriteRollbackProof::from_metadata(&live, &backup);
                         // The incumbent coordinator owns the original undo. A missing
@@ -12056,8 +13034,13 @@ impl LocalDisk {
                 }
                 self.undo_write(volume, file_path.as_path(), &fi, &opts, namespace_owner.clone())
                     .await?;
-                let _ =
-                    os::remove_file_with_owner(backup_dir.join(super::OVERWRITE_ABORT_RECEIPT), namespace_owner.clone()).await;
+                let receipt_path = backup_dir.join(super::OVERWRITE_ABORT_RECEIPT);
+                #[cfg(target_os = "macos")]
+                if receipt_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    let _ = macos_rollback::cleanup_abort_receipt(&backup_dir, &self.publication_root, namespace_owner).await;
+                    return Ok(());
+                }
+                let _ = os::remove_file_with_owner(receipt_path, namespace_owner.clone()).await;
                 let _ = os::remove_dir_with_owner(&backup_dir, namespace_owner).await;
                 return Ok(());
             }
@@ -12191,7 +13174,16 @@ impl LocalDisk {
         }
         if let Some(uuid) = cleanup.and_then(|removed| removed.data_dir) {
             let old_path = path_join(&[file_path.as_path(), Path::new(uuid.to_string().as_str())]);
-            if let Err(err) = check_path_length(old_path.to_string_lossy().as_ref()) {
+            #[cfg(target_os = "macos")]
+            let old_path_check =
+                if old_path.as_os_str().len() > os::MACOS_PATH_LIMIT && !crate::bucket::utils::is_meta_bucketname(volume) {
+                    check_path_length(xl_path.to_string_lossy().as_ref())
+                } else {
+                    check_path_length(old_path.to_string_lossy().as_ref())
+                };
+            #[cfg(not(target_os = "macos"))]
+            let old_path_check = check_path_length(old_path.to_string_lossy().as_ref());
+            if let Err(err) = old_path_check {
                 return Err(restore_delete_rollback_after_error(
                     file_path.as_path(),
                     &xl_path,
@@ -12213,8 +13205,21 @@ impl LocalDisk {
                     || should_fail_after_delete_data_staged(path))
             {
                 let rollback_path = file_path.join(rollback_dir.to_string());
-                if let Err(err) = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone()).await {
-                    let err: DiskError = to_file_error(err).into();
+                #[cfg(target_os = "macos")]
+                let mkdir_res = if rollback_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    macos_rollback::create_rollback_dir(&rollback_path, &self.publication_root, namespace_owner.clone())
+                        .await
+                        .map_err(macos_rollback::map_io_error)
+                } else {
+                    os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone())
+                        .await
+                        .map_err(|err| to_file_error(err).into())
+                };
+                #[cfg(not(target_os = "macos"))]
+                let mkdir_res = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone())
+                    .await
+                    .map_err(|err| to_file_error(err).into());
+                if let Err(err) = mkdir_res {
                     return Err(restore_delete_rollback_after_error(
                         file_path.as_path(),
                         &xl_path,
@@ -12501,6 +13506,28 @@ impl LocalDisk {
             && let Some(new_data_dir) = fi.data_dir
         {
             let new_data_path = path_join(&[file_path, Path::new(new_data_dir.to_string().as_str())]);
+            #[cfg(target_os = "macos")]
+            if new_data_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT && !crate::bucket::utils::is_meta_bucketname(volume) {
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&new_data_path, namespace_owner).await;
+                let object_dir = file_path.to_path_buf();
+                let root = self.publication_root.clone();
+                let sync = effective_durability(volume).syncs_recovery_protocol_state();
+                let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                    macos_rollback::remove_user_data_dir_std(&object_dir, &new_data_path, &root, false, sync).map(|_| ())
+                })
+                .await
+                .map_err(|err| match err.kind() {
+                    ErrorKind::InvalidData => DiskError::ConditionalDeleteConflict,
+                    _ => macos_rollback::map_io_error(err),
+                });
+                if let Err(err) = res
+                    && err != DiskError::FileNotFound
+                    && err != DiskError::VolumeNotFound
+                {
+                    return Err(err);
+                }
+                return Ok(());
+            }
             check_path_length(new_data_path.to_string_lossy().as_ref())?;
             if let Err(err) = self.remove_user_data_dir(volume, &new_data_path, None, namespace_owner).await
                 && err != DiskError::FileNotFound
@@ -12735,6 +13762,13 @@ impl LocalDisk {
                 // Out of space to stage the trash rename: fall back to an in-place
                 // remove and propagate any failure from that remove.
                 if recursive {
+                    #[cfg(target_os = "macos")]
+                    if delete_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        macos_rollback::remove_dir_all_if_exists(delete_path, &self.publication_root).map_err(to_volume_error)?;
+                    } else {
+                        remove_all_std(delete_path).map_err(to_volume_error)?;
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     remove_all_std(delete_path).map_err(to_volume_error)?;
                 } else {
                     remove_std(delete_path).map_err(to_file_error)?;
@@ -12895,27 +13929,81 @@ impl LocalDisk {
         }
 
         let path = format!("{object}/{transaction_id}");
+        #[cfg(target_os = "macos")]
+        let transaction_path = self.io_get_macos_long_data_dir_path(volume, &path, None)?;
+        #[cfg(not(target_os = "macos"))]
         let transaction_path = self.io_get_object_path(volume, &path)?;
+        #[cfg(target_os = "macos")]
+        let long_tx_path = transaction_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT;
+        #[cfg(not(target_os = "macos"))]
+        let long_tx_path = false;
         let mut transaction_cleanup = false;
-        match fs::read_dir(&transaction_path).await {
-            Ok(mut entries) => {
-                while let Some(entry) = delete_recovery::next_recovery_entry(&mut entries)
-                    .await
-                    .map_err(to_file_error)?
-                {
-                    let name = entry.file_name();
-                    if !entry.file_type().await.map_err(to_file_error)?.is_file()
-                        || (name != STORAGE_FORMAT_FILE_BACKUP
-                            && name != DELETE_MARKER_ROLLBACK_FILE
-                            && name != DELETE_QUORUM_COMMITTED_FILE)
-                    {
-                        return Err(DiskError::FileCorrupt);
+        if long_tx_path {
+            #[cfg(target_os = "macos")]
+            {
+                use rustix::fs::{AtFlags, Dir, FileType, statat};
+                let scope = delete_recovery::recovery_operation_scope();
+                match macos_rollback::open_parent(&transaction_path, self.publication_root.path()) {
+                    Ok((_obj_fd, tx_fd)) => {
+                        let mut entries =
+                            Dir::new(tx_fd.try_clone().map_err(to_file_error)?).map_err(|e| to_file_error(e.into()))?;
+                        loop {
+                            if let Some(ref scope) = scope {
+                                scope.budget.reserve(1)?;
+                            }
+                            let next = loop {
+                                match entries.next() {
+                                    Some(Ok(entry)) if matches!(entry.file_name().to_bytes(), b"." | b"..") => continue,
+                                    other => break other,
+                                }
+                            };
+                            let Some(entry) = next else { break };
+                            let entry = entry.map_err(|e| to_file_error(e.into()))?;
+                            let raw_name = entry.file_name();
+                            let kind = match entry.file_type() {
+                                FileType::Unknown => FileType::from_raw_mode(
+                                    statat(&tx_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW)
+                                        .map_err(|e| to_file_error(e.into()))?
+                                        .st_mode,
+                                ),
+                                kind => kind,
+                            };
+                            let name = raw_name.to_str().map_err(|_| DiskError::FileCorrupt)?;
+                            if !kind.is_file()
+                                || (name != STORAGE_FORMAT_FILE_BACKUP
+                                    && name != DELETE_MARKER_ROLLBACK_FILE
+                                    && name != DELETE_QUORUM_COMMITTED_FILE)
+                            {
+                                return Err(DiskError::FileCorrupt);
+                            }
+                            transaction_cleanup = true;
+                        }
                     }
-                    transaction_cleanup = true;
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(macos_rollback::map_io_error(err)),
                 }
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(to_file_error(err).into()),
+        } else {
+            match fs::read_dir(&transaction_path).await {
+                Ok(mut entries) => {
+                    while let Some(entry) = delete_recovery::next_recovery_entry(&mut entries)
+                        .await
+                        .map_err(to_file_error)?
+                    {
+                        let name = entry.file_name();
+                        if !entry.file_type().await.map_err(to_file_error)?.is_file()
+                            || (name != STORAGE_FORMAT_FILE_BACKUP
+                                && name != DELETE_MARKER_ROLLBACK_FILE
+                                && name != DELETE_QUORUM_COMMITTED_FILE)
+                        {
+                            return Err(DiskError::FileCorrupt);
+                        }
+                        transaction_cleanup = true;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(to_file_error(err).into()),
+            }
         }
         if transaction_cleanup {
             // The set invokes transaction cleanup only after observing write
@@ -12924,43 +14012,118 @@ impl LocalDisk {
             let receipt_path = transaction_path.join(DELETE_QUORUM_COMMITTED_FILE);
             let lease = os::acquire_namespace_mutation_lease_with_owner(&receipt_path, namespace_owner.clone()).await;
             let sync = effective_durability(volume).syncs_recovery_protocol_state();
-            os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
-                let receipt = match std::fs::OpenOptions::new().write(true).create_new(true).open(&receipt_path) {
-                    Ok(receipt) => receipt,
-                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                        if !std::fs::symlink_metadata(&receipt_path)?.is_file() {
-                            return Err(std::io::Error::new(ErrorKind::InvalidData, "delete receipt is not a regular file"));
-                        }
-                        os::open_file_for_sync_std(&receipt_path)?
-                    }
-                    Err(err) => return Err(err),
-                };
-                if sync {
-                    receipt.sync_all()?;
-                    os::fsync_dir_std(&transaction_path)?;
-                    if let Some(parent) = transaction_path.parent() {
-                        os::fsync_dir_std(parent)?;
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .map_err(to_file_error)?;
-            // Retain the receipt until both the backup and marked data are
-            // gone. Every interrupted cleanup remains recognizable.
-            for name in [STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE] {
-                match os::remove_file_with_owner(self.io_get_object_path(volume, &path)?.join(name), namespace_owner.clone())
-                    .await
+            if long_tx_path {
+                #[cfg(target_os = "macos")]
                 {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(to_file_error(err).into()),
-                }
-            }
-            if effective_durability(volume).syncs_recovery_protocol_state() {
-                os::fsync_dir_with_owner(&self.io_get_object_path(volume, &path)?, namespace_owner.clone())
+                    let tx_buf = transaction_path.clone();
+                    let pub_root = self.publication_root.clone();
+                    os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                        use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+                        use rustix::io::Errno;
+                        let (obj_fd, tx_fd) = macos_rollback::open_parent(&tx_buf, pub_root.path())?;
+                        let receipt = match openat(
+                            &tx_fd,
+                            DELETE_QUORUM_COMMITTED_FILE,
+                            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::from_raw_mode(0o666),
+                        ) {
+                            Ok(fd) => std::fs::File::from(fd),
+                            Err(Errno::EXIST) => {
+                                let st = statat(&tx_fd, DELETE_QUORUM_COMMITTED_FILE, AtFlags::SYMLINK_NOFOLLOW)
+                                    .map_err(std::io::Error::from)?;
+                                if !FileType::from_raw_mode(st.st_mode).is_file() {
+                                    return Err(std::io::Error::new(
+                                        ErrorKind::InvalidData,
+                                        "delete receipt is not a regular file",
+                                    ));
+                                }
+                                let file = std::fs::File::from(
+                                    openat(
+                                        &tx_fd,
+                                        DELETE_QUORUM_COMMITTED_FILE,
+                                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                                        Mode::empty(),
+                                    )
+                                    .map_err(std::io::Error::from)?,
+                                );
+                                if !file.metadata()?.is_file() {
+                                    return Err(std::io::Error::new(
+                                        ErrorKind::InvalidData,
+                                        "delete receipt is not a regular file",
+                                    ));
+                                }
+                                file
+                            }
+                            Err(err) => return Err(err.into()),
+                        };
+                        if sync {
+                            receipt.sync_all()?;
+                            os::fsync_directory_handle_std(&tx_buf, Some(&tx_fd))?;
+                            if let Some(parent) = tx_buf.parent() {
+                                os::fsync_directory_handle_std(parent, Some(&obj_fd))?;
+                            }
+                        }
+                        Ok(())
+                    })
                     .await
-                    .map_err(to_file_error)?;
+                    .map_err(macos_rollback::map_io_error)?;
+                    let lease = os::acquire_namespace_mutation_lease_with_owner(&transaction_path, namespace_owner.clone()).await;
+                    let tx_buf = transaction_path.clone();
+                    let pub_root = self.publication_root.clone();
+                    os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                        macos_rollback::remove_files_and_fsync(
+                            &tx_buf,
+                            &[STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE],
+                            sync,
+                            &pub_root,
+                        )
+                    })
+                    .await
+                    .map_err(macos_rollback::map_io_error)?;
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                let tx_buf = transaction_path.clone();
+                #[cfg(not(target_os = "macos"))]
+                let tx_buf = transaction_path;
+                os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                    let receipt = match std::fs::OpenOptions::new().write(true).create_new(true).open(&receipt_path) {
+                        Ok(receipt) => receipt,
+                        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                            if !std::fs::symlink_metadata(&receipt_path)?.is_file() {
+                                return Err(std::io::Error::new(ErrorKind::InvalidData, "delete receipt is not a regular file"));
+                            }
+                            os::open_file_for_sync_std(&receipt_path)?
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if sync {
+                        receipt.sync_all()?;
+                        os::fsync_dir_std(&tx_buf)?;
+                        if let Some(parent) = tx_buf.parent() {
+                            os::fsync_dir_std(parent)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(to_file_error)?;
+                // Retain the receipt until both the backup and marked data are
+                // gone. Every interrupted cleanup remains recognizable.
+                for name in [STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE] {
+                    match os::remove_file_with_owner(self.io_get_object_path(volume, &path)?.join(name), namespace_owner.clone())
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => return Err(to_file_error(err).into()),
+                    }
+                }
+                if sync {
+                    os::fsync_dir_with_owner(&self.io_get_object_path(volume, &path)?, namespace_owner.clone())
+                        .await
+                        .map_err(to_file_error)?;
+                }
             }
         }
         let (found, physically_deleted) = self
@@ -12972,15 +14135,33 @@ impl LocalDisk {
             return Err(DiskError::DiskOngoingReq);
         }
         if transaction_cleanup {
-            match os::remove_file_with_owner(
-                self.io_get_object_path(volume, &path)?.join(DELETE_QUORUM_COMMITTED_FILE),
-                namespace_owner,
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(to_file_error(err).into()),
+            if long_tx_path {
+                #[cfg(target_os = "macos")]
+                {
+                    let lease = os::acquire_namespace_mutation_lease_with_owner(&transaction_path, namespace_owner).await;
+                    let pub_root = self.publication_root.clone();
+                    os::run_blocking_namespace_operation(lease, move || {
+                        macos_rollback::remove_files_and_fsync(
+                            &transaction_path,
+                            &[DELETE_QUORUM_COMMITTED_FILE],
+                            false,
+                            &pub_root,
+                        )
+                    })
+                    .await
+                    .map_err(macos_rollback::map_io_error)?;
+                }
+            } else {
+                match os::remove_file_with_owner(
+                    self.io_get_object_path(volume, &path)?.join(DELETE_QUORUM_COMMITTED_FILE),
+                    namespace_owner,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(to_file_error(err).into()),
+                }
             }
         }
         Ok(found || transaction_cleanup)
@@ -12989,9 +14170,24 @@ impl LocalDisk {
     async fn delete_unleased(&self, volume: &str, path: &str, opt: &DeleteOptions) -> Result<()> {
         // Snapshot release/settlement enters before any object metadata lease.
         let mut source_owner = self.acquire_multipart_delete_owner(volume, path, None).await?;
-        if opt.old_data_dir.is_some() && !crate::bucket::utils::is_meta_bucketname(volume) {
-            let (object, _) = path.rsplit_once('/').ok_or(DiskError::InvalidPath)?;
-            let parent = self.get_object_path(volume, object)?;
+        if let Some(tx) = opt.old_data_dir
+            && !crate::bucket::utils::is_meta_bucketname(volume)
+        {
+            #[cfg(target_os = "macos")]
+            let parent = if self.root.as_os_str().len() + volume.len() + path.len() + 2 > os::MACOS_PATH_LIMIT
+                && let Some((obj, tx_str, _)) = macos_rollback::split_staged_data_dir(path, tx)
+            {
+                self.get_object_path(volume, obj)?.join(tx_str)
+            } else {
+                let (object, _) = path.rsplit_once('/').ok_or(DiskError::InvalidPath)?;
+                self.get_object_path(volume, object)?
+            };
+            #[cfg(not(target_os = "macos"))]
+            let parent = {
+                let _ = tx;
+                let (object, _) = path.rsplit_once('/').ok_or(DiskError::InvalidPath)?;
+                self.get_object_path(volume, object)?
+            };
             let owner = os::acquire_metadata_mutation_lease(&parent, source_owner.namespace_owner()).await?;
             source_owner = source_owner.chain(Some(owner));
         }
@@ -13026,7 +14222,53 @@ impl LocalDisk {
         staging_cleanup: Option<&StagingCleanupLease>,
     ) -> Result<()> {
         let namespace_owner = self.validate_multipart_delete_owner(&source_owner, volume, path)?;
-        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
+        #[cfg(target_os = "macos")]
+        enum MacosLongDeleteTarget<'a> {
+            Backup(&'a str, &'a str),
+            DataDir(&'a str, &'a str),
+            StagedDataDir(&'a str, &'a str, &'a str),
+        }
+        #[cfg(target_os = "macos")]
+        let long_target = if staging_cleanup.is_none()
+            && self.io_root().as_os_str().len() + volume.len() + path.len() + 2 > os::MACOS_PATH_LIMIT
+            && !crate::bucket::utils::is_meta_bucketname(volume)
+        {
+            if !opt.recursive && !opt.orphan_data_dir && opt.old_data_dir.is_none() {
+                if let Some((object, rollback)) = macos_rollback::split_backup(path) {
+                    Some(MacosLongDeleteTarget::Backup(object, rollback))
+                } else if opt.immediate {
+                    macos_rollback::split_rollback_dir(path).map(|(obj, dd)| MacosLongDeleteTarget::DataDir(obj, dd))
+                } else {
+                    None
+                }
+            } else if opt.orphan_data_dir && !opt.recursive && opt.old_data_dir.is_none() && !opt.recoverable_delete {
+                macos_rollback::split_rollback_dir(path).map(|(obj, dd)| MacosLongDeleteTarget::DataDir(obj, dd))
+            } else if opt.recursive
+                && let Some(tx) = opt.old_data_dir
+            {
+                if let Some((obj, tx_str, dd)) = macos_rollback::split_staged_data_dir(path, tx) {
+                    Some(MacosLongDeleteTarget::StagedDataDir(obj, tx_str, dd))
+                } else {
+                    macos_rollback::split_rollback_dir(path).map(|(obj, dd)| MacosLongDeleteTarget::DataDir(obj, dd))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let checked = match long_target {
+            Some(
+                MacosLongDeleteTarget::Backup(object, _)
+                | MacosLongDeleteTarget::DataDir(object, _)
+                | MacosLongDeleteTarget::StagedDataDir(object, _, _),
+            ) => object,
+            None => path,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let checked = path;
+        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, checked)?;
         if !skip_access_checks(volume)
             && let Err(e) = cached_access(&volume_dir).await
         {
@@ -13034,6 +14276,31 @@ impl LocalDisk {
         }
 
         check_path_length(file_path.to_string_lossy().as_ref())?;
+        #[cfg(target_os = "macos")]
+        let file_path = match long_target {
+            Some(MacosLongDeleteTarget::Backup(_, rollback)) => {
+                let full = file_path.join(rollback).join(STORAGE_FORMAT_FILE_BACKUP);
+                if full.as_os_str().len() <= os::MACOS_PATH_LIMIT {
+                    self.check_valid_path(&full)?;
+                }
+                full
+            }
+            Some(MacosLongDeleteTarget::DataDir(_, dd)) => {
+                let full = file_path.join(dd);
+                if full.as_os_str().len() <= os::MACOS_PATH_LIMIT {
+                    self.check_valid_path(&full)?;
+                }
+                full
+            }
+            Some(MacosLongDeleteTarget::StagedDataDir(_, tx_str, dd)) => {
+                let full = file_path.join(tx_str).join(dd);
+                if full.as_os_str().len() <= os::MACOS_PATH_LIMIT {
+                    self.check_valid_path(&full)?;
+                }
+                full
+            }
+            None => file_path,
+        };
         let mut multipart_check = self.multipart_delete_check_prevalidated(&file_path, opt.recursive)?;
         if !source_owner.is_validated()
             && (opt.orphan_data_dir || opt.old_data_dir.is_some() || !opt.recursive)
@@ -13061,6 +14328,8 @@ impl LocalDisk {
             let metadata_path = self.io_get_object_path(volume, &format!("{object}/{STORAGE_FORMAT_FILE}"))?;
             let lease = os::acquire_namespace_mutation_lease_with_owner(&file_path, Some(owner)).await;
             let sync = effective_durability(volume).syncs_recovery_protocol_state();
+            #[cfg(target_os = "macos")]
+            let publication_root = self.publication_root.clone();
             let result = os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
                 if let Some(check) = &multipart_check {
                     check.callback()()?;
@@ -13075,6 +14344,10 @@ impl LocalDisk {
                     .any(|referenced| referenced == data_dir)
                 {
                     return Err(std::io::Error::from(ErrorKind::InvalidData));
+                }
+                #[cfg(target_os = "macos")]
+                if file_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                    return macos_rollback::remove_plain_orphan_data_dir_std(&file_path, &publication_root, sync);
                 }
                 let parts = orphan_data_dir_parts(&file_path)?;
                 for part in parts {
@@ -13102,6 +14375,10 @@ impl LocalDisk {
                 if err.kind() == ErrorKind::InvalidData {
                     DiskError::FileCorrupt
                 } else {
+                    #[cfg(target_os = "macos")]
+                    if err.raw_os_error() == Some(libc::ELOOP) {
+                        return DiskError::InvalidPath;
+                    }
                     to_file_error(err).into()
                 }
             });
@@ -13130,12 +14407,26 @@ impl LocalDisk {
             };
             let recovery_scope = delete_recovery::recovery_operation_scope();
             let multipart_check_for_old = multipart_check.take();
+            #[cfg(target_os = "macos")]
+            let publication_root = self.publication_root.clone();
             os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
                 if let Some(check) = &multipart_check_for_old {
                     check.callback()()?;
                 }
                 if let Some((root, data_dir)) = &user_data_dir {
                     check_retired_generation(root, data_path.parent().ok_or(ErrorKind::InvalidInput)?, *data_dir)?;
+                }
+                #[cfg(target_os = "macos")]
+                if data_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                    return macos_rollback::remove_old_data_dir_std(
+                        &data_path,
+                        &publication_root,
+                        transaction,
+                        user_data_dir.is_some(),
+                        keep_rollback_witnesses,
+                        sync,
+                        recovery_scope.as_ref().map(|scope| scope.budget.as_ref()),
+                    );
                 }
                 let entries = match std::fs::read_dir(&data_path) {
                     Ok(entries) => entries,
@@ -13226,6 +14517,10 @@ impl LocalDisk {
                 if err.kind() == ErrorKind::InvalidData {
                     DiskError::FileCorrupt
                 } else {
+                    #[cfg(target_os = "macos")]
+                    if err.raw_os_error() == Some(libc::ELOOP) {
+                        return DiskError::InvalidPath;
+                    }
                     to_file_error(err).into()
                 }
             })?;
@@ -13306,6 +14601,8 @@ impl LocalDisk {
             {
                 let target_path = delete_path.clone();
                 let root_base = base_path.to_path_buf();
+                #[cfg(target_os = "macos")]
+                let publication_root = self.publication_root.clone();
                 let prune_op = move |is_cancelled: &dyn Fn() -> bool, check_cancel: bool| -> Result<()> {
                     if check_cancel && is_cancelled() {
                         return Err(DiskError::Io(std::io::Error::other("blocking namespace operation cancelled")));
@@ -13315,42 +14612,56 @@ impl LocalDisk {
                     let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([target_path.as_path()]);
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &target_path);
-                    #[cfg(not(target_os = "linux"))]
-                    let start_as_dir = target_path.is_dir();
-                    #[cfg(target_os = "linux")]
-                    let start_as_dir = false;
-                    let mut current = if start_as_dir {
-                        Some(target_path.as_path())
-                    } else {
-                        match std::fs::remove_file(&target_path) {
-                            Ok(()) => target_path.parent(),
-                            Err(err) if err.kind() == ErrorKind::NotFound => target_path.parent(),
-                            Err(err)
-                                if err.kind() == ErrorKind::IsADirectory
-                                    || (cfg!(not(target_os = "linux"))
-                                        && err.kind() == ErrorKind::PermissionDenied
-                                        && target_path.is_dir()) =>
-                            {
-                                Some(target_path.as_path())
+                    let remove_target = || -> Result<(Option<&Path>, Option<&Path>)> {
+                        #[cfg(not(target_os = "linux"))]
+                        let start_as_dir = target_path.is_dir();
+                        #[cfg(target_os = "linux")]
+                        let start_as_dir = false;
+                        let current = if start_as_dir {
+                            Some(target_path.as_path())
+                        } else {
+                            match std::fs::remove_file(&target_path) {
+                                Ok(()) => target_path.parent(),
+                                Err(err) if err.kind() == ErrorKind::NotFound => target_path.parent(),
+                                Err(err)
+                                    if err.kind() == ErrorKind::IsADirectory
+                                        || (cfg!(not(target_os = "linux"))
+                                            && err.kind() == ErrorKind::PermissionDenied
+                                            && target_path.is_dir()) =>
+                                {
+                                    Some(target_path.as_path())
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        event = EVENT_DISK_LOCAL_DELETE_FAILED,
+                                        component = LOG_COMPONENT_ECSTORE,
+                                        subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                                        path = ?target_path,
+                                        operation = "remove_file",
+                                        error = ?err,
+                                        "Disk local delete failed"
+                                    );
+                                    return Err(Error::other(FileAccessDeniedWithContext {
+                                        path: target_path.clone(),
+                                        source: err,
+                                    }));
+                                }
                             }
-                            Err(err) => {
-                                warn!(
-                                    event = EVENT_DISK_LOCAL_DELETE_FAILED,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                                    path = ?target_path,
-                                    operation = "remove_file",
-                                    error = ?err,
-                                    "Disk local delete failed"
-                                );
-                                return Err(Error::other(FileAccessDeniedWithContext {
-                                    path: target_path.clone(),
-                                    source: err,
-                                }));
-                            }
-                        }
+                        };
+                        Ok((current, current))
                     };
-                    let first_dir = current;
+                    #[cfg(target_os = "macos")]
+                    let (mut current, first_dir) = if target_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                        let rollback_dir = target_path.parent();
+                        if !macos_rollback::reclaim(&target_path, &publication_root)? {
+                            return Ok(());
+                        }
+                        (rollback_dir.and_then(Path::parent), rollback_dir)
+                    } else {
+                        remove_target()?
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let (mut current, first_dir) = remove_target()?;
                     while let Some(dir_path) = current.filter(|parent| *parent != root_base && parent.starts_with(&root_base)) {
                         if Some(dir_path) != first_dir && std::fs::symlink_metadata(dir_path.join(STORAGE_FORMAT_FILE)).is_ok() {
                             return Ok(());
@@ -13401,7 +14712,31 @@ impl LocalDisk {
             }
 
             let mut ancestors_pruned = false;
-            if recursive {
+            #[cfg(target_os = "macos")]
+            let handled_long_macos = if !recursive
+                && staging_cleanup.is_none()
+                && delete_path.as_os_str().len() > os::MACOS_PATH_LIMIT
+                && self.multipart_delete_check(delete_path, false)?.is_none()
+            {
+                let path = delete_path.clone();
+                let pub_root = self.publication_root.clone();
+                let lease = os::acquire_namespace_mutation_lease_with_owner(delete_path, namespace_owner.clone()).await;
+                let removed = os::run_blocking_namespace_operation(lease, move || {
+                    macos_rollback::remove_empty_dir_or_file(&path, &pub_root)
+                })
+                .await
+                .map_err(macos_rollback::map_io_error)?;
+                if !removed {
+                    return Ok(());
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "macos"))]
+            let handled_long_macos = false;
+            if handled_long_macos {
+            } else if recursive {
                 ancestors_pruned = self
                     .move_to_trash_with_namespace_owner_and_options(
                         delete_path,
@@ -13723,6 +15058,47 @@ impl LocalDisk {
         Ok(data)
     }
 
+    async fn read_rollback_file(
+        &self,
+        volume: &str,
+        volume_dir: &Path,
+        backup_dir: &Path,
+        name: &'static str,
+    ) -> Result<Vec<u8>> {
+        let path = backup_dir.join(name);
+        #[cfg(target_os = "macos")]
+        if path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+            let backup_dir = backup_dir.to_path_buf();
+            #[cfg(any(test, feature = "test-util"))]
+            let hook_path = path.clone();
+            let raw = self
+                .run_metadata_job(None, move |root, _| {
+                    let opened = macos_rollback::open_readonly_child(&backup_dir, name, root);
+                    #[cfg(any(test, feature = "test-util"))]
+                    if opened.is_ok() {
+                        os::prepared_publication_test_hooks::run(
+                            os::prepared_publication_test_hooks::Stage::MetadataReadAfterOpen,
+                            &hook_path,
+                        );
+                    }
+                    let result = match opened {
+                        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(ReadAllError::Disk(DiskError::InvalidPath)),
+                        opened => read_all_data_std(opened),
+                    };
+                    #[cfg(any(test, feature = "test-util"))]
+                    os::prepared_publication_test_hooks::run(
+                        os::prepared_publication_test_hooks::Stage::MetadataReadAfterRead,
+                        &hook_path,
+                    );
+                    result
+                })
+                .await?;
+            let (bytes, _) = self.resolve_read_all_result(volume, volume_dir, raw).await?;
+            return Ok(bytes);
+        }
+        self.read_all_data(volume, volume_dir, &path).await
+    }
+
     fn part_path_resolver(&self) -> impl Fn(&str, &str) -> Result<PathBuf> + Send + use<> {
         let root = self.io_root().to_owned();
         #[cfg(target_os = "linux")]
@@ -13790,21 +15166,30 @@ impl LocalDisk {
 
     async fn read_listing_metadata(&self, volume: &str, object_name: &str) -> Result<ListingMetadataRead> {
         let mut batch = self
-            .spawn_listing_metadata_batch(volume, vec![object_name.to_owned()], None)
+            .spawn_listing_metadata_batch(volume, vec![object_name.to_owned()], 0, None, None, None)
             .await?;
         let raw = batch
             .rx
             .recv()
             .await
             .ok_or_else(|| DiskError::other("listing metadata batch closed unexpectedly"))?;
-        self.resolve_read_all_result(volume, &batch.volume_dir, raw).await
+        match raw {
+            ListingMetadataItem::Object(read) => Ok(read),
+            // No prefetch is requested here, so a plain directory can only
+            // surface as the missing metadata it is reported as.
+            ListingMetadataItem::PlainDirectory(_) => Err(DiskError::FileNotFound),
+            ListingMetadataItem::Failed(err) => self.resolve_read_all_result(volume, &batch.volume_dir, Err(err)).await,
+        }
     }
 
     async fn spawn_listing_metadata_batch(
         &self,
         volume: &str,
         object_names: Vec<String>,
+        next_entry_idx: usize,
         stall: Option<Duration>,
+        plain_dir_prefetch: Option<PlainDirPrefetch>,
+        local_walk_progress: Option<tokio::sync::watch::Sender<()>>,
     ) -> Result<ListingMetadataBatch> {
         let io_permit = with_walk_stall_deadline(stall, acquire_context_disk_io_permit())
             .await?
@@ -13815,12 +15200,29 @@ impl LocalDisk {
         let mount_lease = self.mount_lease.clone();
         let volume_str = volume.to_owned();
         let root = self.publication_root.clone();
-        let use_object_cache = dir_listing_cache::objects_enabled();
         let remaining = object_names.len();
+        // Multi-object batches amortize the object listing cache stamps over
+        // the batch. A single-object batch stamps a parent O_PATH handle, probes
+        // its filesystem and double-stats just to remember one read, so it only
+        // pays when the object is already cached (e.g. a multi-object batch read
+        // it earlier in this walk). Otherwise read the directory straight.
+        let objects_enabled = dir_listing_cache::objects_enabled();
+        let batch_uses_object_cache = objects_enabled && remaining > 1;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (batch_progress, progress) = if plain_dir_prefetch.is_some() && stall.is_some_and(|stall| !stall.is_zero()) {
+            let (tx, rx) = tokio::sync::watch::channel(());
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         drop(spawn_blocking_with_disk_io_permit(io_permit, move || {
+            let report_progress = || {
+                notify_local_walk_progress(batch_progress.as_ref());
+                notify_local_walk_progress(local_walk_progress.as_ref());
+            };
             let mut stamper = ListingStamper::default();
             let mut read_entry = |object_dir: &Path| {
+                let use_object_cache = batch_uses_object_cache || (objects_enabled && dir_listing_cache::has_object(object_dir));
                 let mut read = if use_object_cache {
                     read_listing_metadata_entry_cached(&root, object_dir, &mut stamper)
                 } else {
@@ -13841,31 +15243,54 @@ impl LocalDisk {
                 }
                 Ok(read)
             };
-            stream_listing_metadata_batch(&object_names, tx.clone(), |object_name| {
+            // A prefetched child path must still be a valid object path before its
+            // metadata is read; the probe's own error classification does the same.
+            #[cfg(target_os = "linux")]
+            let validate_child = |bucket_path: &Path, dir: &Path| {
+                check_local_disk_object_path_components(&io_root, bucket_path, dir).is_ok()
+                    && check_local_disk_valid_object_path_at(&io_root, &mount_lease, bucket_path, dir).is_ok()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let validate_child =
+                |bucket_path: &Path, dir: &Path| check_local_disk_valid_object_path(&io_root, bucket_path, dir).is_ok();
+            let mut probe = PlainDirProbe {
+                io_root: &io_root,
+                volume: &volume_str,
+                read_entry: &mut read_entry,
+                validate_child: &validate_child,
+            };
+            let read_past_plain_dirs = plain_dir_prefetch.is_some_and(|p| p.read_past_plain_dirs);
+            stream_listing_metadata_batch(&object_names, tx.clone(), read_past_plain_dirs, |object_name| {
                 let (bucket_path, object_dir) = build_local_disk_object_path(&io_root, &volume_str, object_name);
                 #[cfg(target_os = "linux")]
-                {
-                    if let Err(err) = check_local_disk_object_path_components(&io_root, &bucket_path, &object_dir) {
-                        return Err(ReadAllError::Disk(err));
-                    }
-                    match read_entry(&object_dir) {
-                        Ok(read) => Ok(read),
-                        Err(err) => {
-                            if let Err(path_err) =
-                                check_local_disk_valid_object_path_at(&io_root, &mount_lease, &bucket_path, &object_dir)
-                            {
-                                Err(ReadAllError::Disk(path_err))
-                            } else {
-                                Err(err)
-                            }
-                        }
-                    }
-                }
+                let precheck = check_local_disk_object_path_components(&io_root, &bucket_path, &object_dir).map(|_| ());
                 #[cfg(not(target_os = "linux"))]
-                {
-                    match check_local_disk_valid_object_path(&io_root, &bucket_path, &object_dir) {
-                        Ok(()) => read_entry(&object_dir),
-                        Err(err) => Err(ReadAllError::Disk(err)),
+                let precheck = check_local_disk_valid_object_path(&io_root, &bucket_path, &object_dir);
+                if let Err(err) = precheck {
+                    return ListingMetadataItem::Failed(ReadAllError::Disk(err));
+                }
+                match probe.read(&object_dir) {
+                    Ok(read) => ListingMetadataItem::Object(read),
+                    Err(err) => {
+                        let prefetch = plain_dir_prefetch.filter(|_| is_missing_listing_metadata(&err));
+                        if prefetch.is_some() {
+                            report_progress();
+                        }
+                        // A failed read may mean the path is no longer a valid object
+                        // path; confirm that before treating it as missing metadata.
+                        #[cfg(target_os = "linux")]
+                        if let Err(path_err) =
+                            check_local_disk_valid_object_path_at(&io_root, &mount_lease, &bucket_path, &object_dir)
+                        {
+                            return ListingMetadataItem::Failed(ReadAllError::Disk(path_err));
+                        }
+                        if let Some(prefetch) = prefetch
+                            && let Some(listing) =
+                                probe.list(object_name, &object_dir, prefetch, || tx.is_closed(), report_progress)
+                        {
+                            return ListingMetadataItem::PlainDirectory(listing);
+                        }
+                        ListingMetadataItem::Failed(err)
                     }
                 }
             });
@@ -13873,6 +15298,8 @@ impl LocalDisk {
         Ok(ListingMetadataBatch {
             volume_dir,
             rx,
+            progress,
+            next_entry_idx,
             remaining,
         })
     }
@@ -14265,7 +15692,11 @@ impl LocalDisk {
         }
 
         for dir in data_dirs.into_iter().flatten() {
-            let dir_path = match self.io_get_object_path(volume, format!("{path}/{dir}").as_str()) {
+            #[cfg(target_os = "macos")]
+            let dir_path_res = self.io_get_macos_long_data_dir_path(volume, format!("{path}/{dir}").as_str(), None);
+            #[cfg(not(target_os = "macos"))]
+            let dir_path_res = self.io_get_object_path(volume, format!("{path}/{dir}").as_str());
+            let dir_path = match dir_path_res {
                 Ok(dir_path) => dir_path,
                 Err(err) => {
                     if reserved_version_delete && let Some(rollback_dir) = rollback_dir {
@@ -14306,8 +15737,21 @@ impl LocalDisk {
                 let rollback_path = object_dir.join(rollback_dir.to_string());
                 // A namespace mutation of the object directory, like the
                 // single-version path: listings must not keep its old read.
-                if let Err(err) = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone()).await {
-                    let err: DiskError = to_file_error(err).into();
+                #[cfg(target_os = "macos")]
+                let mkdir_res = if rollback_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    macos_rollback::create_rollback_dir(&rollback_path, &self.publication_root, namespace_owner.clone())
+                        .await
+                        .map_err(macos_rollback::map_io_error)
+                } else {
+                    os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone())
+                        .await
+                        .map_err(|err| to_file_error(err).into())
+                };
+                #[cfg(not(target_os = "macos"))]
+                let mkdir_res = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone())
+                    .await
+                    .map_err(|err| to_file_error(err).into());
+                if let Err(err) = mkdir_res {
                     if reserved_version_delete {
                         return Err(self
                             .abort_reserved_version_delete_with_failure(
@@ -15171,6 +16615,32 @@ impl LocalDisk {
     }
 
     async fn open_bitrot_reader(&self, part_path: &Path) -> Result<(FileReader, std::fs::Metadata)> {
+        #[cfg(target_os = "macos")]
+        if part_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+            let parent = part_path.parent().ok_or(DiskError::InvalidPath)?.to_path_buf();
+            let file_name = part_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(DiskError::InvalidPath)?
+                .to_owned();
+            let pub_root = self.publication_root.clone();
+            let resources = current_resource_unit();
+            return tokio::task::spawn_blocking(move || -> Result<(FileReader, std::fs::Metadata)> {
+                let file =
+                    macos_rollback::open_readonly_child(&parent, &file_name, &pub_root).map_err(macos_rollback::map_io_error)?;
+                let meta = file.metadata().map_err(to_file_error)?;
+                if !meta.is_file() {
+                    return Err(DiskError::FileCorrupt);
+                }
+                let reader: FileReader = match resources {
+                    Some(resources) => Box::new(ResourceFileReader::new(file, resources, None)),
+                    None => Box::new(tokio::fs::File::from_std(file)),
+                };
+                Ok((reader, meta))
+            })
+            .await
+            .map_err(DiskError::from)?;
+        }
         if let Some(resources) = current_resource_unit() {
             let path = part_path.to_owned();
             #[cfg(target_os = "linux")]
@@ -15273,10 +16743,12 @@ impl LocalDisk {
             dir_stack: Vec<PendingDirectory>,
             remaining_hidden: usize,
             prefetched_batch: Option<ListingMetadataBatch>,
-            /// Batches read ahead, each with the index in `entries` of its first object.
-            read_ahead: std::collections::VecDeque<(usize, ListingMetadataBatch)>,
+            /// Batches read ahead; each carries the index of its next expected entry.
+            read_ahead: std::collections::VecDeque<ListingMetadataBatch>,
             adaptive_batch_cap: usize,
             cached_tail: Option<CachedDirTail>,
+            /// Child object metadata that came with this frame's prefetched listing.
+            prefetched_children: Vec<PrefetchedChild>,
         }
 
         // Explicit directory markers and real directories can resolve to the same logical path.
@@ -15305,6 +16777,20 @@ impl LocalDisk {
             !opts.recursive && !opts.incl_deleted && !opts.skip_hidden_prefix_check && opts.hidden_entry_budget > 0;
         let stall = opts.stall_timeout_duration();
         let may_read_ahead = !current_disk_io_context().is_some_and(|context| context.class == DiskIoClass::Background);
+        let plain_dir_prefetch = (opts.recursive && opts.identifier_tree_leaf.is_none()).then(|| {
+            let mut prefetch = PlainDirPrefetch::for_recursive_walk(may_read_ahead);
+            // A timed RPC reader and a report_directory_progress consumer only observe
+            // stream records. Establish non-emptiness before emitting the prefix, then
+            // enumerate its children on descent.
+            if opts.report_directory_progress || (stall.is_some() && opts.local_walk_progress.is_none()) {
+                prefetch.max_entries = 1;
+                prefetch.max_children = 0;
+            }
+            prefetch
+        });
+        // Only the most recent suspended batch survives. Its stack depth identifies
+        // the owning frame without scanning ancestors on every descent.
+        let mut suspended_batch: Option<(usize, ListingMetadataBatch)> = None;
         let mut read_ahead_slot = None;
         let mut initial_prefix = prefix.as_str();
         let mut shared_data_dirs = HashSet::new();
@@ -15314,11 +16800,14 @@ impl LocalDisk {
             }
             (!read.data_dirs.is_empty()).then(|| read.data_dirs.into_iter().map(|dir| dir.to_string()).collect::<HashSet<_>>())
         });
-        let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip));
-        let mut ancestors = Vec::new();
+        let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip, None::<PrefetchedPlainDir>));
+        let mut ancestors: Vec<ScanFrame> = Vec::new();
+        // Listings read by fused probes, waiting for the frame that descends into
+        // each directory instead of enumerating the same directory again.
+        let mut pending_plain_dirs = PendingPlainDirs::default();
 
         'walk: loop {
-            let mut frame = if let Some((current, skip_current_dir_object, multipart_dir_to_skip)) = next_dir.take() {
+            let mut frame = if let Some((current, skip_current_dir_object, multipart_dir_to_skip, prefetched)) = next_dir.take() {
                 if opts.identifier_tree_leaf.is_some() {
                     let relative = current
                         .strip_prefix(&opts.base_dir)
@@ -15344,9 +16833,16 @@ impl LocalDisk {
                 // `read_dir_entries_with_walk_stall` so wide prefixes can still be handled
                 // as a single logical read in API semantics.
                 let dir_path_abs = self.io_get_object_path(&opts.bucket, current.trim_start_matches(SLASH_SEPARATOR))?;
+                // A listing read by the fused probe that proved this plain directory
+                // has no object metadata, reused here instead of enumerating again.
+                let (prefetched, prefetched_children) =
+                    prefetched.map_or((None, Vec::new()), |listing| (Some(listing.entries), listing.children));
                 // Large plain directories are served from a sorted listing, shared
-                // with later pages while the directory stays unchanged.
-                let listing_slot = if opts.identifier_tree_leaf.is_none() && dir_listing_cache::enabled() {
+                // with later pages while the directory stays unchanged. When the
+                // cache is enabled, recursive prefetch stops below its admission
+                // threshold, so a prefetched listing would not be kept by the cache.
+                let listing_slot = if prefetched.is_none() && opts.identifier_tree_leaf.is_none() && dir_listing_cache::enabled()
+                {
                     dir_listing_cache::directory_slot(&dir_path_abs)
                 } else {
                     None
@@ -15365,8 +16861,14 @@ impl LocalDisk {
                     .filter(|_| listing.is_none())
                     .map(dir_listing_cache::ReadTicket::start);
                 let read_dir_started =
-                    (listing.is_none() && rustfs_io_metrics::get_stage_metrics_enabled()).then(std::time::Instant::now);
-                let read_dir_result = if listing.is_some() {
+                    (prefetched.is_none() && listing.is_none() && rustfs_io_metrics::get_stage_metrics_enabled())
+                        .then(std::time::Instant::now);
+                let read_dir_result = if let Some(entries) = prefetched {
+                    if !entries.is_empty() {
+                        notify_local_walk_progress(opts.local_walk_progress.as_ref());
+                    }
+                    Ok(entries)
+                } else if listing.is_some() {
                     Ok(Vec::new())
                 } else if let Some(leaf) = opts.identifier_tree_leaf.as_deref() {
                     read_identifier_tree_entries(&dir_path_abs, leaf, stall).await
@@ -15585,8 +17087,12 @@ impl LocalDisk {
                     read_ahead: std::collections::VecDeque::new(),
                     adaptive_batch_cap: WALK_DIR_BATCH_SIZE,
                     cached_tail,
+                    prefetched_children,
                 }
-            } else if let Some(parent) = ancestors.pop() {
+            } else if let Some(mut parent) = ancestors.pop() {
+                parent.prefetched_batch = suspended_batch
+                    .take_if(|(depth, _)| *depth == ancestors.len())
+                    .map(|(_, batch)| batch);
                 parent
             } else {
                 return Ok(false);
@@ -15604,6 +17110,7 @@ impl LocalDisk {
                     read_ahead,
                     adaptive_batch_cap,
                     cached_tail,
+                    prefetched_children,
                 } = &mut frame;
 
                 if *entry_idx >= entries.len()
@@ -15611,6 +17118,7 @@ impl LocalDisk {
                     && tail.fill(entries)
                 {
                     *entry_idx = 0;
+                    *prefetched_batch = None;
                     read_ahead.clear();
                 }
 
@@ -15666,13 +17174,53 @@ impl LocalDisk {
                         write_metacache_obj(out, &prefix).await?;
                     }
                     if descend {
-                        next_dir = Some((prefix.name, skip_object, dir_to_skip));
+                        // Transfer the selected listing before releasing metadata for deferred siblings.
+                        let listing = pending_plain_dirs.take(&prefix.name);
+                        next_dir = Some((prefix.name, skip_object, dir_to_skip, listing));
                         // The final child needs no continuation for this directory.
                         if entry.is_some() || !dir_stack.is_empty() {
-                            // A suspended directory keeps no batches read ahead: the
-                            // walk's bound on them holds across the whole tree, and
-                            // the dropped receivers stop their threads.
+                            // A suspended directory keeps no batches read ahead.
                             read_ahead.clear();
+                            #[cfg(test)]
+                            let child_bytes = |children: &[PrefetchedChild], pending: &PendingPlainDirs| {
+                                ancestors
+                                    .iter()
+                                    .flat_map(|ancestor| &ancestor.prefetched_children)
+                                    .chain(children)
+                                    .chain(pending.dirs.iter().flat_map(|(_, listing)| &listing.children))
+                                    .map(|child| child.read.bytes.len())
+                                    .sum::<usize>()
+                            };
+                            #[cfg(test)]
+                            {
+                                let before = child_bytes(prefetched_children, &pending_plain_dirs);
+                                LISTING_PREFETCHED_CHILD_BYTES_BEFORE_SUSPEND_MOST.with(|most| most.set(most.get().max(before)));
+                            }
+                            // Earlier ancestors were cleared when suspended. Keep only
+                            // the directory names needed to resume each pending listing.
+                            prefetched_children.clear();
+                            for (_, listing) in &mut pending_plain_dirs.dirs {
+                                listing.children.clear();
+                            }
+                            if let Some(batch) = prefetched_batch.take()
+                                && may_read_ahead
+                            {
+                                suspended_batch = Some((ancestors.len(), batch));
+                            }
+                            #[cfg(test)]
+                            {
+                                let held = ancestors
+                                    .iter()
+                                    .map(|ancestor| ancestor.read_ahead.len() + usize::from(ancestor.prefetched_batch.is_some()))
+                                    .sum::<usize>()
+                                    + usize::from(suspended_batch.is_some())
+                                    + read_ahead.len()
+                                    + usize::from(prefetched_batch.is_some());
+                                LISTING_SUSPENDED_BATCHES_MOST_HELD.with(|most| most.set(most.get().max(held)));
+                                let held_child_bytes = child_bytes(prefetched_children, &pending_plain_dirs);
+                                LISTING_PREFETCHED_CHILD_BYTES_SUSPENDED_MOST
+                                    .with(|most| most.set(most.get().max(held_child_bytes)));
+                            }
                             ancestors.push(frame);
                         }
                         continue 'walk;
@@ -15724,22 +17272,45 @@ impl LocalDisk {
                     meta.name.push_str(GLOBAL_DIR_SUFFIX_WITH_SLASH);
                 }
 
-                let metadata_read = if !is_dir_obj {
+                // Outcome of the fused plain-directory probe below, when the
+                // metadata batch reports that this entry is a directory without
+                // object metadata.
+                let mut probed_plain_dir: Option<ProbedPlainDir> = None;
+                // The listing this frame came from may already carry this child's
+                // metadata from the fused probe.
+                let prefetched_child = prefetched_children.iter().position(|child| child.object_name == meta.name);
+                let prefetched_child = prefetched_child.map(|index| prefetched_children.swap_remove(index));
+                let metadata_read = if let Some(child) = prefetched_child {
+                    debug_assert!(
+                        prefetched_batch.is_none(),
+                        "prefetched children must not overlap a positional metadata batch"
+                    );
+                    Ok(child.read)
+                } else if !is_dir_obj {
                     async {
                         let mut spawned = false;
                         let (volume_dir, raw_res) = loop {
+                            if prefetched_batch
+                                .as_ref()
+                                .is_some_and(|batch| batch.next_entry_idx != batch_start)
+                            {
+                                *prefetched_batch = None;
+                                read_ahead.clear();
+                                continue;
+                            }
                             if let Some(batch) = prefetched_batch.as_mut() {
                                 let next_res = match batch.rx.try_recv() {
                                     Ok(res) => Some(res),
                                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                                        with_walk_stall_deadline(stall, batch.rx.recv()).await?
+                                        recv_listing_metadata_batch_with_walk_stall(stall, &mut batch.rx, batch.progress.as_mut())
+                                            .await?
                                     }
                                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
                                 };
                                 if let Some(raw_res) = next_res {
+                                    batch.next_entry_idx += 1;
                                     batch.remaining -= 1;
-                                    let stop = batch.remaining == 0
-                                        || raw_res.as_ref().map_or(true, |r| r.has_namespace_child_candidate);
+                                    let stop = batch.remaining == 0 || raw_res.ends_batch();
                                     let volume_dir = batch.volume_dir.clone();
                                     if stop {
                                         *prefetched_batch = None;
@@ -15760,13 +17331,21 @@ impl LocalDisk {
                             let batch_limit = limit_left.min(*adaptive_batch_cap);
                             let batchable = opts.identifier_tree_leaf.is_none()
                                 && batch_limit > 1
+                                && prefetched_children.is_empty()
                                 && dir_objes.is_empty()
                                 && dir_stack.iter().all(|directory| !directory.scan_required);
                             if !batchable {
                                 read_ahead.clear();
                                 *prefetched_batch = Some(
-                                    self.spawn_listing_metadata_batch(&opts.bucket, vec![meta.name.clone()], stall)
-                                        .await?,
+                                    self.spawn_listing_metadata_batch(
+                                        &opts.bucket,
+                                        vec![meta.name.clone()],
+                                        batch_start,
+                                        stall,
+                                        plain_dir_prefetch,
+                                        opts.local_walk_progress.clone(),
+                                    )
+                                    .await?,
                                 );
                                 continue;
                             }
@@ -15779,8 +17358,8 @@ impl LocalDisk {
                                 batch_limit
                             };
                             // A batch read ahead serves this entry only if it starts here.
-                            if read_ahead.front().is_some_and(|(first, _)| *first == batch_start) {
-                                *prefetched_batch = read_ahead.pop_front().map(|(_, batch)| batch);
+                            if read_ahead.front().is_some_and(|batch| batch.next_entry_idx == batch_start) {
+                                *prefetched_batch = read_ahead.pop_front();
                             } else {
                                 read_ahead.clear();
                                 let batch_names: Vec<String> = entries[batch_start..]
@@ -15789,18 +17368,28 @@ impl LocalDisk {
                                     .take(batch_size)
                                     .map(|c| path_join_buf(&[current.as_str(), c.as_str()]))
                                     .collect();
-                                *prefetched_batch =
-                                    Some(self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?);
+                                *prefetched_batch = Some(
+                                    self.spawn_listing_metadata_batch(
+                                        &opts.bucket,
+                                        batch_names,
+                                        batch_start,
+                                        stall,
+                                        plain_dir_prefetch,
+                                        opts.local_walk_progress.clone(),
+                                    )
+                                    .await?,
+                                );
                             }
                             if read_ahead_slot.is_some() {
                                 // Read the next entries ahead, never more than this
                                 // page can still count, as the batch itself.
                                 let mut next = read_ahead.back().map_or_else(
                                     || batch_start + prefetched_batch.as_ref().map_or(0, |batch| batch.remaining),
-                                    |(first, batch)| first + batch.remaining,
+                                    |batch| batch.next_entry_idx + batch.remaining,
                                 );
                                 let mut budget = limit_left.saturating_sub(next - batch_start);
-                                while read_ahead.len() < LISTING_READ_AHEAD_BATCHES && budget > 0 {
+                                let slots = LISTING_READ_AHEAD_BATCHES - usize::from(suspended_batch.is_some());
+                                while read_ahead.len() < slots && budget > 0 {
                                     let batch_names: Vec<String> = entries
                                         .get(next..)
                                         .unwrap_or_default()
@@ -15813,10 +17402,17 @@ impl LocalDisk {
                                         break;
                                     }
                                     let len = batch_names.len();
-                                    read_ahead.push_back((
-                                        next,
-                                        self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?,
-                                    ));
+                                    read_ahead.push_back(
+                                        self.spawn_listing_metadata_batch(
+                                            &opts.bucket,
+                                            batch_names,
+                                            next,
+                                            stall,
+                                            plain_dir_prefetch,
+                                            opts.local_walk_progress.clone(),
+                                        )
+                                        .await?,
+                                    );
                                     #[cfg(test)]
                                     LISTING_READ_AHEAD_STARTED.with(|started| started.set(started.get() + 1));
                                     next += len;
@@ -15825,6 +17421,7 @@ impl LocalDisk {
                                 #[cfg(test)]
                                 {
                                     let held = read_ahead.len()
+                                        + usize::from(suspended_batch.is_some())
                                         + ancestors
                                             .iter()
                                             .map(|parent: &ScanFrame| parent.read_ahead.len())
@@ -15834,8 +17431,20 @@ impl LocalDisk {
                             }
                         };
                         match raw_res {
-                            Ok(read) => Ok(read),
-                            Err(err) => {
+                            ListingMetadataItem::Object(read) => Ok(read),
+                            ListingMetadataItem::PlainDirectory(listing) => {
+                                let listing = if listing.is_complete() {
+                                    ProbedPlainDir::Complete(listing)
+                                } else {
+                                    ProbedPlainDir::NonEmpty
+                                };
+                                probed_plain_dir = Some(listing);
+                                // No object metadata here: the same outcome the
+                                // unresolved probe error used to report, without
+                                // the volume access fallback probe.
+                                Err(DiskError::FileNotFound)
+                            }
+                            ListingMetadataItem::Failed(err) => {
                                 with_walk_stall_timeout(stall, self.resolve_read_all_result(&opts.bucket, &volume_dir, Err(err)))
                                     .await
                             }
@@ -15943,15 +17552,54 @@ impl LocalDisk {
                             if opts.identifier_tree_leaf.is_some() {
                                 continue;
                             }
-                            *adaptive_batch_cap = 1;
                             // A directory marker without metadata is not a physical prefix.
                             if is_dir_obj {
+                                *adaptive_batch_cap = 1;
                                 continue;
                             }
-                            let empty = {
-                                let _io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-                                with_walk_stall_deadline(stall, is_empty_dir(self.io_get_object_path(&opts.bucket, &meta.name)?))
+                            // A fused plain-directory listing came from the same batch
+                            // machinery as objects and keeps its batch size so following
+                            // siblings are read together; other metadata errors shrink it.
+                            if probed_plain_dir.is_none() {
+                                *adaptive_batch_cap = 1;
+                            }
+                            // A recursive walk descends into this directory anyway. The
+                            // metadata probe already listed it up to the prefetch limit
+                            // in its own blocking call; reuse that listing instead of an
+                            // emptiness probe followed by a second, complete listing.
+                            // Without one (non-recursive walk, or the fused listing
+                            // failed) probe as before.
+                            let probed = match (probed_plain_dir, plain_dir_prefetch) {
+                                (Some(probed), _) => probed,
+                                (None, Some(prefetch)) => {
+                                    let dir_path =
+                                        self.io_get_object_path(&opts.bucket, meta.name.trim_start_matches(SLASH_SEPARATOR))?;
+                                    let limit = i32::try_from(prefetch.max_entries).unwrap_or(i32::MAX);
+                                    let listing = read_dir_entries_with_walk_stall(
+                                        &dir_path,
+                                        limit,
+                                        stall,
+                                        opts.local_walk_progress.as_ref(),
+                                    )
+                                    .await;
+                                    match probed_plain_dir_from_recursive_fallback(listing, prefetch.max_entries)? {
+                                        Some(probed) => probed,
+                                        None => continue,
+                                    }
+                                }
+                                (None, None) => ProbedPlainDir::Unknown,
+                            };
+                            let empty = match &probed {
+                                ProbedPlainDir::Complete(listing) => listing.entries.is_empty(),
+                                ProbedPlainDir::NonEmpty => false,
+                                ProbedPlainDir::Unknown => {
+                                    let _io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+                                    with_walk_stall_deadline(
+                                        stall,
+                                        is_empty_dir(self.io_get_object_path(&opts.bucket, &meta.name)?),
+                                    )
                                     .await?
+                                }
                             };
                             meta.name.push_str(SLASH_SEPARATOR);
                             if empty {
@@ -15989,7 +17637,7 @@ impl LocalDisk {
                                 schedule_dir(
                                     dir_stack,
                                     PendingDirectory {
-                                        name: meta.name,
+                                        name: meta.name.clone(),
                                         skip_object: false,
                                         skip_data_dirs: None,
                                         scan_required: true,
@@ -15998,6 +17646,9 @@ impl LocalDisk {
                                         verified_empty: false,
                                     },
                                 );
+                                if let ProbedPlainDir::Complete(listing) = probed {
+                                    pending_plain_dirs.push(meta.name, listing);
+                                }
                             }
 
                             continue;
@@ -16528,6 +18179,58 @@ async fn read_file_all(path: impl AsRef<Path>, root: &os::PublicationRoot) -> Re
     .map_err(DiskError::from)?
 }
 
+#[cfg(target_os = "macos")]
+async fn read_file_all_macos_rollback(
+    backup_dir: &Path,
+    file_name: &'static str,
+    full_path: &Path,
+    root: &os::PublicationRoot,
+) -> Result<(Bytes, Metadata)> {
+    let backup_dir = backup_dir.to_path_buf();
+    let path = full_path.to_path_buf();
+    let root = root.clone();
+    let memory = current_resource_unit().and_then(|resources| resources.memory_budget());
+    spawn_blocking_with_disk_io_permit(None, move || {
+        let result = (|| {
+            #[cfg(test)]
+            run_owned_file_before_open(&path);
+            #[cfg(any(test, feature = "test-util"))]
+            os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::NativeReadOpen, &path);
+            let file = macos_rollback::open_readonly_child(&backup_dir, file_name, &root)?;
+            let metadata = file.metadata()?;
+            if metadata.is_dir() {
+                return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+            }
+            let mut file = std::io::Read::take(file, metadata.len());
+            if let Some(memory) = memory {
+                let hint = usize::try_from(metadata.len()).map_err(|_| std::io::Error::from(ErrorKind::OutOfMemory))?;
+                let data = super::io_admission::memory::BackgroundBuffer::new(Some(memory)).read_to_end(&mut file, hint)?;
+                return Ok((data, metadata));
+            }
+            let size = usize::try_from(metadata.len()).map_err(std::io::Error::other)?;
+            let mut data = Vec::with_capacity(size.saturating_add(1));
+            std::io::Read::read_to_end(&mut file, &mut data)?;
+            Ok::<_, std::io::Error>((Bytes::from(data), metadata))
+        })();
+        #[cfg(test)]
+        if result.is_ok() {
+            let hook = OWNED_FILE_AFTER_READ.lock().expect("whole-file result hook").remove(&path);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        result
+            .inspect_err(|err| {
+                if !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock) {
+                    log_startup_disk_io_error("read_file_all", &path, err);
+                }
+            })
+            .map_err(macos_rollback::map_io_error)
+    })
+    .await
+    .map_err(DiskError::from)?
+}
+
 fn skip_access_checks(p: impl AsRef<str>) -> bool {
     let vols = [
         RUSTFS_META_TMP_DELETED_BUCKET,
@@ -16909,14 +18612,30 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<bool> {
         let path = format!("{object}/{data_dir}");
+        #[cfg(target_os = "macos")]
+        let data_path = self.io_get_macos_long_data_dir_path(volume, &path, Some(rollback_dir))?;
+        #[cfg(not(target_os = "macos"))]
         let data_path = self.io_get_object_path(volume, &path)?;
+        let marker_name = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{rollback_dir}");
+        let marker_path = data_path.join(&marker_name);
+        #[cfg(target_os = "macos")]
+        if marker_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+            let sync = effective_durability(volume).syncs_recovery_protocol_state();
+            let pub_root = self.publication_root.clone();
+            let data_buf = data_path.clone();
+            let lease = os::acquire_namespace_mutation_lease_with_owner(&marker_path, namespace_owner).await;
+            return os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+                macos_rollback::create_empty_marker_and_fsync(&data_buf, &marker_name, sync, &pub_root)
+            })
+            .await
+            .map_err(macos_rollback::map_io_error);
+        }
         match fs::metadata(&data_path).await {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Ok(false),
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(to_file_error(err).into()),
         }
-        let marker_path = data_path.join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{rollback_dir}"));
         if namespace_owner.is_some() {
             let lease = os::acquire_namespace_mutation_lease_with_owner(&marker_path, namespace_owner.clone()).await;
             let volume = volume.to_string();
@@ -16963,11 +18682,24 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
         let object_path = self.io_get_object_path(volume, object)?;
-        let prepared_path = self.io_get_object_path(volume, &format!("{object}/{rollback_dir}/{}", delete_recovery::PREPARED))?;
+        let prepared_rel = format!("{object}/{rollback_dir}/{}", delete_recovery::PREPARED);
+        #[cfg(target_os = "macos")]
+        let prepared_path = {
+            let candidate = object_path.join(rollback_dir.to_string()).join(delete_recovery::PREPARED);
+            if candidate.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                candidate
+            } else {
+                self.io_get_object_path(volume, &prepared_rel)?
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let prepared_path = self.io_get_object_path(volume, &prepared_rel)?;
         let reserved_name = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{rollback_dir}");
         let scan_object_path = object_path.clone();
         let scan_reserved_name = reserved_name.clone();
         let recovery_scope = delete_recovery::recovery_operation_scope();
+        #[cfg(target_os = "macos")]
+        let scan_pub_root = self.publication_root.clone();
         let (matching_dirs, recovery_owned) = self
             .blocking_queue
             .run_cancellable(move |is_cancelled| {
@@ -16991,6 +18723,13 @@ impl LocalDisk {
                         continue;
                     }
                     let path = entry.path();
+                    #[cfg(target_os = "macos")]
+                    if path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        if macos_rollback::stat_child(&path, &scan_reserved_name, &scan_pub_root)?.is_some() {
+                            matching.push(path);
+                        }
+                        continue;
+                    }
                     match std::fs::symlink_metadata(path.join(&scan_reserved_name)) {
                         Ok(_) => matching.push(path),
                         Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -17000,7 +18739,17 @@ impl LocalDisk {
                 let recovery_owned = if matching.is_empty() {
                     false
                 } else {
-                    std::fs::exists(&prepared_path)?
+                    #[cfg(target_os = "macos")]
+                    if prepared_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                        let rb_dir = scan_object_path.join(rollback_dir.to_string());
+                        macos_rollback::stat_child(&rb_dir, delete_recovery::PREPARED, &scan_pub_root)?.is_some()
+                    } else {
+                        std::fs::exists(&prepared_path)?
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        std::fs::exists(&prepared_path)?
+                    }
                 };
                 Ok((matching, recovery_owned))
             })
@@ -17018,9 +18767,22 @@ impl LocalDisk {
         let sync = effective_durability(volume).syncs_recovery_protocol_state();
         for entry_path in matching_dirs {
             let reserved_path = entry_path.join(&reserved_name);
-            match os::rename_with_namespace_owner(&reserved_path, &entry_path.join(&committed_name), namespace_owner.clone())
+            let committed_path = entry_path.join(&committed_name);
+            #[cfg(target_os = "macos")]
+            if reserved_path.as_os_str().len() > os::MACOS_PATH_LIMIT || committed_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&committed_path, namespace_owner.clone()).await;
+                let pub_root = self.publication_root.clone();
+                let res_name = reserved_name.clone();
+                let com_name = committed_name.clone();
+                os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
+                    macos_rollback::rename_in_dir_and_fsync(&entry_path, &res_name, &com_name, sync, &pub_root)?;
+                    Ok(())
+                })
                 .await
-            {
+                .map_err(macos_rollback::map_io_error)?;
+                continue;
+            }
+            match os::rename_with_namespace_owner(&reserved_path, &committed_path, namespace_owner.clone()).await {
                 Ok(()) => {
                     if sync {
                         os::fsync_dir_with_owner(&entry_path, namespace_owner.clone())
@@ -17278,11 +19040,26 @@ impl LocalDisk {
 
         let object_path = self.io_get_object_path(volume, object)?;
         let prepared_path = if preserve_prefix_children {
-            Some(self.io_get_object_path(volume, &format!("{object}/{rollback_dir}/{}", delete_recovery::PREPARED))?)
+            let prepared_rel = format!("{object}/{rollback_dir}/{}", delete_recovery::PREPARED);
+            #[cfg(target_os = "macos")]
+            {
+                let candidate = object_path.join(rollback_dir.to_string()).join(delete_recovery::PREPARED);
+                if candidate.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    Some(candidate)
+                } else {
+                    Some(self.io_get_object_path(volume, &prepared_rel)?)
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Some(self.io_get_object_path(volume, &prepared_rel)?)
+            }
         } else {
             None
         };
         let recovery_scope = delete_recovery::recovery_operation_scope();
+        #[cfg(target_os = "macos")]
+        let scan_pub_root = self.publication_root.clone();
         let matching_data_dirs = self
             .blocking_queue
             .run_cancellable(move |is_cancelled| {
@@ -17292,7 +19069,19 @@ impl LocalDisk {
                     Err(err) => return Err(err),
                 };
                 let recovery_owned = match prepared_path {
-                    Some(ref path) => std::fs::exists(path)?,
+                    Some(ref path) => {
+                        #[cfg(target_os = "macos")]
+                        if path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                            let rb_dir = object_path.join(rollback_dir.to_string());
+                            macos_rollback::stat_child(&rb_dir, delete_recovery::PREPARED, &scan_pub_root)?.is_some()
+                        } else {
+                            std::fs::exists(path)?
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            std::fs::exists(path)?
+                        }
+                    }
                     None => false,
                 };
                 let prefix = if recovery_owned {
@@ -17313,7 +19102,17 @@ impl LocalDisk {
                     let Some(data_dir) = entry.file_name().to_str().and_then(|data_dir| Uuid::parse_str(data_dir).ok()) else {
                         continue;
                     };
-                    match std::fs::metadata(entry.path().join(&marker_name)) {
+                    let entry_path = entry.path();
+                    #[cfg(target_os = "macos")]
+                    if entry_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                        if let Some((kind, _)) = macos_rollback::stat_child(&entry_path, &marker_name, &scan_pub_root)?
+                            && kind.is_file()
+                        {
+                            matched.push(data_dir);
+                        }
+                        continue;
+                    }
+                    match std::fs::metadata(entry_path.join(&marker_name)) {
                         Ok(metadata) if metadata.is_file() => matched.push(data_dir),
                         Ok(_) => continue,
                         Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -18058,6 +19857,23 @@ impl DiskAPI for LocalDisk {
 
         if volume == RUSTFS_META_BUCKET && pool_meta_native::is_placement_claim(&self.root, volume, path) {
             return placement_claim::read(self, volume, path).await;
+        }
+        #[cfg(target_os = "macos")]
+        if !crate::bucket::utils::is_meta_bucketname(volume)
+            && self.io_root().as_os_str().len() + volume.len() + path.len() + 2 > os::MACOS_PATH_LIMIT
+            && let Some((object, rollback, file_name)) = macos_rollback::split_rollback_file(path)
+        {
+            let object_path = self.io_get_object_path(volume, object)?;
+            check_path_length(object_path.to_string_lossy().as_ref())?;
+            let backup_dir = object_path.join(rollback);
+            let full = backup_dir.join(file_name);
+            if full.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                let (data, _) = read_file_all_macos_rollback(&backup_dir, file_name, &full, &self.publication_root).await?;
+                return Ok(data);
+            }
+            self.check_valid_path(&full)?;
+            let (data, _) = read_file_all(&full, &self.publication_root).await?;
+            return Ok(data);
         }
         let p = self.io_get_object_open_path(volume, path)?;
 
@@ -20061,6 +21877,9 @@ impl DiskAPI for LocalDisk {
     /// listing resilient while preserving existing full-enumeration behavior.
     #[tracing::instrument(level = "trace", skip_all)]
     async fn list_dir(&self, origvolume: &str, volume: &str, dir_path: &str, count: i32) -> Result<Vec<String>> {
+        #[cfg(target_os = "macos")]
+        let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+        #[cfg(not(target_os = "macos"))]
         let _io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
         if !origvolume.is_empty() {
             let origvolume_dir = self.io_get_bucket_path(origvolume)?;
@@ -20072,9 +21891,35 @@ impl DiskAPI for LocalDisk {
         }
 
         let volume_dir = self.io_get_bucket_path(volume)?;
-        let dir_path_abs = self.io_get_object_path(volume, dir_path.trim_start_matches(SLASH_SEPARATOR))?;
+        let dir_path_trimmed = dir_path.trim_start_matches(SLASH_SEPARATOR);
+        #[cfg(target_os = "macos")]
+        let entries_result = if !crate::bucket::utils::is_meta_bucketname(volume)
+            && self.io_root().as_os_str().len() + volume.len() + dir_path_trimmed.len() + 2 > os::MACOS_PATH_LIMIT
+            && let Some((object, rollback)) = macos_rollback::split_rollback_dir(dir_path_trimmed)
+        {
+            let object_path = self.io_get_object_path(volume, object)?;
+            check_path_length(object_path.to_string_lossy().as_ref())?;
+            let dir_path_abs = object_path.join(rollback);
+            if dir_path_abs.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                let root = self.publication_root.clone();
+                spawn_blocking_with_disk_io_permit(io_permit, move || macos_rollback::list_dir(&dir_path_abs, &root, count))
+                    .await
+                    .map_err(DiskError::from)?
+            } else {
+                self.check_valid_path(&dir_path_abs)?;
+                read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await
+            }
+        } else {
+            let dir_path_abs = self.io_get_object_path(volume, dir_path_trimmed)?;
+            read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await
+        };
+        #[cfg(not(target_os = "macos"))]
+        let entries_result = {
+            let dir_path_abs = self.io_get_object_path(volume, dir_path_trimmed)?;
+            read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await
+        };
 
-        let entries = match read_dir_entries_with_walk_stall(&dir_path_abs, count, None, None).await {
+        let entries = match entries_result {
             Ok(entries) => entries,
             Err(err)
                 if err == DiskError::FileNotFound
@@ -20379,6 +22224,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_paths(&self, volume: &str, paths: &[String]) -> Result<()> {
+        super::validate_delete_volume(volume, true)?;
         for path in paths {
             pool_meta_native::reject_raw_path(&self.root, volume, path)?;
             multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
@@ -21010,6 +22856,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
+        super::validate_delete_volume(volume, false)?;
         let p = self.io_get_bucket_path(volume)?;
         invalidate_append_directory_synced(&self.append_directory_synced, &p);
         // Deferred cleanup can recheck a retired generation under its metadata

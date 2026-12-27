@@ -45,7 +45,7 @@ pub use global::{
     ensure_live_events, initialize, initialize_live_events, is_notification_system_initialized, notification_metrics_snapshot,
     notification_system, notification_target_metrics, notifier_global, reconcile,
 };
-pub use integration::{NotificationMetricSnapshot, NotificationSystem, NotificationTargetMetricSnapshot};
+pub use integration::{LiveEventFilter, NotificationMetricSnapshot, NotificationSystem, NotificationTargetMetricSnapshot};
 pub use lifecycle::{NotificationLifecycleTransition, NotificationRuntimeState};
 pub use pipeline::{LiveEventHead, LiveEventHistory, NotifyEventBridge, NotifyPipeline, live_event_incarnation_id};
 pub use rule_engine::{NotifyRuleEngine, bucket_removed_targets_from_metadata};

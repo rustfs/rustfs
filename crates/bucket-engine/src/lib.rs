@@ -35,7 +35,8 @@ mod placement;
 
 pub use binding::{BUCKET_ENGINE_CONFIG_FILE, BucketEngineBinding, MAX_BINDING_BYTES, OBJECT_ENGINE};
 pub use descriptor::{
-    BucketFeature, CustomOperationSpec, EngineCapabilities, EngineDescriptor, EngineObjectOperation, OperationAction,
+    BucketFeature, CustomOperationKeyFormat, CustomOperationSpec, EngineCapabilities, EngineDescriptor, EngineObjectOperation,
+    OperationAction,
 };
 pub use engine::{
     BucketContext, BucketEngine, ByteRange, CustomRequest, CustomResponse, EngineObject, EngineObjectInfo, ObjectWriteMeta,

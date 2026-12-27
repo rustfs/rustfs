@@ -43,9 +43,10 @@ pub struct SiteReplicationRetryEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_generation: Option<u64>,
     /// The latest delivery failure happened before an authenticated peer
-    /// response was received (connect, DNS, or TLS). Such failures
-    /// may bypass the expensive replay backoff only after a cheap devnull
-    /// reachability probe proves the peer is back.
+    /// response was received (connect, DNS, TLS, or a connection closed
+    /// without a response, which is how a load balancer in front of a stopped
+    /// site answers). Such failures may bypass the expensive replay backoff
+    /// only after a cheap devnull reachability probe proves the peer is back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub peer_unreachable: bool,
     /// Whether every failure folded into this collapsed IAM entry had its
@@ -390,7 +391,9 @@ pub fn retry_error_indicates_peer_unreachable(error: &str) -> bool {
     let Some((_, failure)) = request.split_once(" failed ") else {
         return false;
     };
-    failure.starts_with("(connect):") || failure.starts_with("(dns resolution):") || failure.starts_with("(tls handshake):")
+    ["(connect):", "(dns resolution):", "(tls handshake):", "(request):"]
+        .iter()
+        .any(|class| failure.starts_with(class))
 }
 
 pub fn retry_stats_for_state(state: &SiteReplicationState) -> Option<SRRetryStats> {
@@ -1172,34 +1175,6 @@ pub fn send_retry_request_if_peer_current<'a>(
     body: Value,
 ) -> BoxFuture<'a, S3Result<bool>> {
     Box::pin(async move {
-        let peer = peer.clone();
-        let expected = transport.connection.clone();
-        let path = path.to_string();
-        let access_key = access_key.to_string();
-        let secret_key = secret_key.to_string();
-        state_lock::with_site_replication_read_tx(host, move |tx| async move {
-            let Some(connection) = current_retry_connection(tx.as_ref(), &peer, &expected).await? else {
-                return Ok(false);
-            };
-            PeerAdminRequest::put(host, &connection, &path, &access_key)
-                .send(&secret_key, &body)
-                .await?;
-            Ok(true)
-        })
-        .await
-    })
-}
-
-fn send_peer_edit_retry_if_peer_current<'a>(
-    host: &'static dyn SiteReplicationHost,
-    peer: &'a PeerInfo,
-    transport: &'a PeerTransport,
-    path: &'a str,
-    access_key: &'a str,
-    secret_key: &'a str,
-    body: Value,
-) -> BoxFuture<'a, S3Result<bool>> {
-    Box::pin(async move {
         let peer_owned = peer.clone();
         let expected = transport.connection.clone();
         let current = state_lock::with_site_replication_read_tx(host, move |tx| async move {
@@ -1209,11 +1184,11 @@ fn send_peer_edit_retry_if_peer_current<'a>(
         let Some(connection) = current else {
             return Ok(false);
         };
-        // A peer-edit handler takes its own site's state write lock. Releasing
-        // this site's read lock before the request prevents simultaneous A -> B
-        // and B -> A retries from waiting on each other's write lock. The edit
-        // generation carried by `path` fences a delivery overtaken by a newer
-        // topology commit after this check.
+        // A replay receiver may take its own site's state write transaction
+        // (IAM item apply, peer edit). Releasing this site's read lock before
+        // the request prevents simultaneous A -> B and B -> A retries from
+        // waiting on each other's write lock. Peer edits carry a generation
+        // fence in `path`, and IAM items are judged by their source stamp.
         PeerAdminRequest::put(host, &connection, path, access_key)
             .send(secret_key, &body)
             .await?;
@@ -2202,7 +2177,7 @@ pub fn deliver_committed_peer_edit<'a>(
         for record in records {
             let body = serde_json::to_value(record)
                 .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "serialize peer edit failed"))?;
-            if !send_peer_edit_retry_if_peer_current(host, peer, &transport, &path, access_key, secret_key, body).await? {
+            if !send_retry_request_if_peer_current(host, peer, &transport, &path, access_key, secret_key, body).await? {
                 return Ok(false);
             }
         }
@@ -2356,7 +2331,7 @@ pub fn drain_one_site_replication_retry_event<'a>(
                     let body = serde_json::to_value(body).map_err(|err| {
                         S3Error::with_message(S3ErrorCode::InternalError, format!("serialize retry peer edit failed: {err}"))
                     })?;
-                    match send_peer_edit_retry_if_peer_current(host, peer, transport, &edit_path, access_key, secret_key, body)
+                    match send_retry_request_if_peer_current(host, peer, transport, &edit_path, access_key, secret_key, body)
                         .await
                     {
                         Ok(true) => {}
@@ -2506,7 +2481,7 @@ async fn retry_transport_peer_edit_defers_an_old_registration_and_sends_after_un
                     .await
                     .expect("updated registration");
                 for (transport, expected) in [(&stale, false), (&fresh, true)] {
-                    let sent = send_peer_edit_retry_if_peer_current(
+                    let sent = send_retry_request_if_peer_current(
                         &TEST_HOST,
                         &peer,
                         transport,

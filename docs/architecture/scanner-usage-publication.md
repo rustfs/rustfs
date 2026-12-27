@@ -236,6 +236,8 @@ Only the owner of an object may delete or quarantine it:
 
 - scanner may rebuild per-set `.usage-cache.bin` after a scan proves the
   replacement contents;
+- a save below a bucket's metadata prefix holds that bucket's lifecycle read lock until every drive has finished its commit, including a drive that the acknowledged write no longer waits for, and fails with `BucketNotFound` once the scanned generation is gone, because bucket deletion removes the prefix only once;
+- each scanner leadership term removes a prefix that holds only scanner caches, and possibly the identity of a generation with a retirement record, after proving, under the bucket lifecycle write lock, that no drive still has the bucket;
 - scanner cycle recovery may quarantine invalid `.bloomcycle.bin` and clear the
   marker only after a valid cycle state is persisted;
 - scanner publication may replace `.usage.v2.json` or legacy companions only

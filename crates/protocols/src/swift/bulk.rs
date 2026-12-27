@@ -872,6 +872,7 @@ async fn stream_tar_entries(
             .path()
             .map_err(|e| SwiftError::BadRequest(format!("Invalid path in tar entry: {}", e)))?;
         let path_str = path.to_string_lossy().to_string();
+        object::ObjectKeyMapper::validate_object_name(&path_str)?;
 
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
@@ -1163,6 +1164,60 @@ mod tests {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].0, "file.txt");
             assert_eq!(entries[0].1, b"bzip2 content");
+        }
+
+        #[tokio::test]
+        async fn ghsa_3fmq_extract_rejects_reserved_directory_markers() {
+            for marker in [
+                "__XLDIR__",
+                "__XLDIR__/",
+                "prefix/__XLDIR__",
+                "dir/__XLDIR__/child",
+                "file__XLDIR__",
+            ] {
+                let tar_bytes = make_tar(&[(marker, b"payload")], &[]).await;
+                let result = extract_tar_entries(ArchiveFormat::Tar, tar_bytes.clone()).await;
+                assert!(
+                    matches!(result, Err(SwiftError::BadRequest(_))),
+                    "tar entry {marker} must be rejected, got {result:?}"
+                );
+
+                let cursor = std::io::Cursor::new(Vec::new());
+                let mut gz = async_compression::tokio::write::GzipEncoder::new(cursor);
+                gz.write_all(&tar_bytes).await.unwrap();
+                gz.shutdown().await.unwrap();
+                let gz_result = extract_tar_entries(ArchiveFormat::TarGz, gz.into_inner().into_inner()).await;
+                assert!(
+                    matches!(gz_result, Err(SwiftError::BadRequest(_))),
+                    "tar.gz entry {marker} must be rejected, got {gz_result:?}"
+                );
+
+                let cursor = std::io::Cursor::new(Vec::new());
+                let mut bz2 = async_compression::tokio::write::BzEncoder::new(cursor);
+                bz2.write_all(&tar_bytes).await.unwrap();
+                bz2.shutdown().await.unwrap();
+                let bz2_result = extract_tar_entries(ArchiveFormat::TarBz2, bz2.into_inner().into_inner()).await;
+                assert!(
+                    matches!(bz2_result, Err(SwiftError::BadRequest(_))),
+                    "tar.bz2 entry {marker} must be rejected, got {bz2_result:?}"
+                );
+            }
+
+            for dir_marker in ["__XLDIR__/", "prefix/__XLDIR__/"] {
+                let tar_bytes = make_tar(&[("ok.txt", b"ok")], &[dir_marker]).await;
+                let result = extract_tar_entries(ArchiveFormat::Tar, tar_bytes).await;
+                assert!(
+                    matches!(result, Err(SwiftError::BadRequest(_))),
+                    "directory entry {dir_marker} must be rejected, got {result:?}"
+                );
+            }
+
+            let mixed_tar = make_tar(&[("first.txt", b"ok"), ("prefix/__XLDIR__", b"payload")], &[]).await;
+            let mixed_result = extract_tar_entries(ArchiveFormat::Tar, mixed_tar).await;
+            assert!(
+                matches!(mixed_result, Err(SwiftError::BadRequest(_))),
+                "mixed archive containing reserved directory marker must fail closed, got {mixed_result:?}"
+            );
         }
 
         #[tokio::test]

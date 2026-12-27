@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::func::InnerFunc;
+use super::Quantifier;
+use super::func::{FuncKeyValue, InnerFunc};
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize, de::Visitor};
 use std::{collections::HashMap, net::IpAddr};
@@ -20,33 +21,82 @@ use std::{collections::HashMap, net::IpAddr};
 pub type AddrFunc = InnerFunc<AddrFuncValue>;
 
 impl AddrFunc {
+    fn matches_network(inner: &FuncKeyValue<AddrFuncValue>, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        inner.values.0.iter().any(|ip_net| {
+            let matches_mapped_network = match (ip_net, canonical) {
+                (IpNetwork::V6(network), IpAddr::V4(address))
+                    if network.prefix() >= 96 && network.ip().to_ipv4_mapped().is_some() =>
+                {
+                    network.contains(address.to_ipv6_mapped())
+                }
+                _ => false,
+            };
+            ip_net.contains(ip) || ip_net.contains(canonical) || matches_mapped_network
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn evaluate(&self, values: &HashMap<String, Vec<String>>) -> bool {
+        self.evaluate_with_quantifier(Quantifier::None, false, values)
+    }
+
+    pub(crate) fn evaluate_with_quantifier(
+        &self,
+        quantifier: Quantifier,
+        negate: bool,
+        values: &HashMap<String, Vec<String>>,
+    ) -> bool {
+        self.evaluate_for_effect(quantifier, negate, false, values)
+    }
+
+    pub(crate) fn evaluate_for_effect(
+        &self,
+        quantifier: Quantifier,
+        negate: bool,
+        deny: bool,
+        values: &HashMap<String, Vec<String>>,
+    ) -> bool {
         for inner in self.0.iter() {
-            let rvalues = values.get(inner.key.name().as_str()).map(|t| t.iter()).unwrap_or_default();
-
-            for r in rvalues {
-                let Ok(ip) = r.parse::<IpAddr>() else {
-                    return false;
+            let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
+                let holds = match quantifier {
+                    Quantifier::ForAllValues => true,
+                    Quantifier::ForAnyValue => false,
+                    Quantifier::None => negate,
                 };
+                if !holds {
+                    return false;
+                }
+                continue;
+            };
 
-                for ip_net in inner.values.0.iter() {
-                    let canonical = ip.to_canonical();
-                    let matches_mapped_network = match (ip_net, canonical) {
-                        (IpNetwork::V6(network), IpAddr::V4(address))
-                            if network.prefix() >= 96 && network.ip().to_ipv4_mapped().is_some() =>
-                        {
-                            network.contains(address.to_ipv6_mapped())
-                        }
-                        _ => false,
-                    };
-                    if ip_net.contains(ip) || ip_net.contains(canonical) || matches_mapped_network {
-                        return true;
+            let predicate = |value: &String| -> bool {
+                let Ok(ip) = value.parse::<IpAddr>() else {
+                    // An unknown (`""`) or unparseable address must never satisfy an
+                    // Allow (`deny == false`), and must trigger negated IP guards on
+                    // Deny (`NotIpAddress`) so IP-restricted Deny policies fail closed.
+                    return deny && negate;
+                };
+                let matched = Self::matches_network(inner, ip);
+                if negate { !matched } else { matched }
+            };
+            let holds = match quantifier {
+                Quantifier::ForAllValues => rvalues.iter().all(predicate),
+                Quantifier::ForAnyValue => rvalues.iter().any(predicate),
+                Quantifier::None => {
+                    if negate {
+                        rvalues.iter().all(predicate)
+                    } else {
+                        rvalues.iter().any(predicate)
                     }
                 }
+            };
+            if !holds {
+                return false;
             }
         }
 
-        false
+        true
     }
 }
 

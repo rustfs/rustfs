@@ -211,7 +211,12 @@ pub(crate) async fn call_all_peers(call: PeerCall, timeout: Duration) -> Vec<Pee
 /// Sends `call` to the peer whose identity is `node` (its `host:port`) and
 /// returns its answer. An unknown or unreachable peer answers `Unavailable`.
 #[cfg(feature = "bucket-engines")]
-pub(crate) async fn call_peer(node: &str, call: PeerCall, timeout: Duration) -> EngineResult<Bytes> {
+pub(crate) async fn call_peer(
+    node: &str,
+    call: PeerCall,
+    timeout: Duration,
+    response_limit: Option<usize>,
+) -> EngineResult<Bytes> {
     let notification_sys = get_global_notification_sys()
         .ok_or_else(|| EngineError::Unavailable(format!("peer {node} is unreachable: no peer clients")))?;
     let client = notification_sys
@@ -220,7 +225,10 @@ pub(crate) async fn call_peer(node: &str, call: PeerCall, timeout: Duration) -> 
         .flatten()
         .find(|client| client.host.to_string() == node)
         .ok_or_else(|| EngineError::Unavailable(format!("peer {node} is not configured")))?;
-    match client.engine_call(call.into_request(), timeout).await {
+    match client
+        .engine_call_with_limit(call.into_request(), timeout, response_limit)
+        .await
+    {
         Ok(response) => result(response),
         Err(err) => Err(EngineError::Unavailable(format!("peer {node}: {err}"))),
     }

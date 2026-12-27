@@ -23,7 +23,8 @@
 
 use crate::storage::authorization::iam_authorization_error;
 use crate::storage::authorization_actions::{
-    complete_multipart_upload_authorize_action, list_parts_authorize_action, post_object_authorize_action, versioned_read_action,
+    complete_multipart_upload_authorize_action, list_parts_authorize_action, post_object_authorize_action, versioned_acl_action,
+    versioned_read_action,
 };
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_types::{S3Error, S3ErrorCode};
@@ -56,6 +57,20 @@ fn ghsa_3ppv_versioned_read_selects_get_object_version_action() {
         versioned_read_action(None),
         Action::S3Action(S3Action::GetObjectAction),
         "a current-object read (no versionId) authorizes against GetObject"
+    );
+}
+
+#[test]
+fn versioned_acl_selects_get_object_version_acl() {
+    assert_eq!(
+        versioned_acl_action(Some("0194e0f1-0000-7000-8000-000000000000")),
+        Action::S3Action(S3Action::GetObjectVersionAclAction),
+        "an explicit versionId must require GetObjectVersionAcl"
+    );
+    assert_eq!(
+        versioned_acl_action(None),
+        Action::S3Action(S3Action::GetObjectAclAction),
+        "a current-object ACL read authorizes against GetObjectAcl"
     );
 }
 

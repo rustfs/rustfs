@@ -221,6 +221,12 @@ pub(crate) fn normalize_table_credential_object_prefix(object_prefix: &str) -> S
             "table credential scope prefix contains an invalid path separator"
         ));
     }
+    if object_prefix.contains(['*', '?', '[', ']']) {
+        return Err(s3_error!(
+            InvalidRequest,
+            "table credential scope prefix cannot contain wildcard characters"
+        ));
+    }
     if object_prefix
         .split('/')
         .any(|segment| segment.is_empty() || segment == "." || segment == "..")

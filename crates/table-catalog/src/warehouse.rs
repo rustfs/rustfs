@@ -28,6 +28,11 @@ fn normalize_warehouse_object_prefix(object_prefix: &str, max_prefix_depth: Opti
             "table warehouse location contains an invalid path separator".to_string(),
         ));
     }
+    if object_prefix.contains(['*', '?', '[', ']']) {
+        return Err(TableCatalogStoreError::Invalid(
+            "table warehouse location cannot contain wildcard characters".to_string(),
+        ));
+    }
     let mut segment_count = 0;
     for segment in object_prefix.split('/') {
         segment_count += 1;
@@ -79,7 +84,10 @@ pub fn table_warehouse_object_prefix_from_location(
     warehouse_object_prefix_from_location(table_bucket, warehouse_location, Some(WAREHOUSE_INDEX_MAX_PREFIX_DEPTH))
 }
 
-fn view_warehouse_object_prefix_from_location(table_bucket: &str, warehouse_location: &str) -> TableCatalogStoreResult<String> {
+pub fn view_warehouse_object_prefix_from_location(
+    table_bucket: &str,
+    warehouse_location: &str,
+) -> TableCatalogStoreResult<String> {
     warehouse_object_prefix_from_location(table_bucket, warehouse_location, None)
 }
 
@@ -261,4 +269,23 @@ where
 
         Ok(matched)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_warehouse_location_accepts_deep_prefixes_rejected_by_the_table_index() {
+        let deep_prefix = (0..70).map(|index| format!("p{index}")).collect::<Vec<_>>().join("/");
+        let location = format!("s3://warehouse/{deep_prefix}");
+        assert!(
+            table_warehouse_object_prefix_from_location("warehouse", &location).is_err(),
+            "table warehouse index limits prefix depth"
+        );
+        assert_eq!(
+            view_warehouse_object_prefix_from_location("warehouse", &location).expect("view location accepts deep prefix"),
+            format!("{deep_prefix}/")
+        );
+    }
 }

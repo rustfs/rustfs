@@ -1444,6 +1444,28 @@ impl SourceStore {
             if let Some((rollback_dir, is_synthetic_dir)) = rollback_cleanup {
                 let rollback_parent = object.join(rollback_dir.to_string());
                 let backup_path = rollback_parent.join(STORAGE_FORMAT_FILE_BACKUP);
+                #[cfg(target_os = "macos")]
+                if backup_path.as_os_str().len() > os::MACOS_PATH_LIMIT {
+                    let _ = super::macos_rollback::discard_backup(&rollback_parent, is_synthetic_dir, true, &root);
+                } else {
+                    match std::fs::remove_file(&backup_path) {
+                        Ok(()) => {
+                            let removed_dir = is_synthetic_dir && std::fs::remove_dir(&rollback_parent).is_ok();
+                            if removed_dir {
+                                let _ = os::fsync_dir_std(&object);
+                            } else {
+                                let _ = os::fsync_dir_std(&rollback_parent);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            if is_synthetic_dir && std::fs::remove_dir(&rollback_parent).is_ok() {
+                                let _ = os::fsync_dir_std(&object);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
                 match std::fs::remove_file(&backup_path) {
                     Ok(()) => {
                         let removed_dir = is_synthetic_dir && std::fs::remove_dir(&rollback_parent).is_ok();
@@ -1934,6 +1956,26 @@ impl LocalDisk {
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
+                }
+                #[cfg(target_os = "macos")]
+                if directory.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
+                    return super::macos_rollback::reclaim_owned_multipart_data_dir_std(
+                        &object_path,
+                        &directory,
+                        base,
+                        root,
+                        sync,
+                        |bytes| {
+                            let anchor =
+                                validate_retirement_anchor(bytes, proof.disk_id, proof.physical_slot, &proof.publication)?;
+                            if anchor.source_original_sha256 != proof.source_original_sha256
+                                || anchor.source_validation_receipt_id != proof.source_validation_receipt_id
+                            {
+                                return Err(DiskError::ConditionalDeleteConflict.into());
+                            }
+                            Ok(())
+                        },
+                    );
                 }
                 let parts = match super::orphan_data_dir_parts(&directory) {
                     Ok(parts) => parts,
@@ -3030,6 +3072,9 @@ impl LocalDisk {
         let Some(directory) = incoming.data_dir.filter(|directory| !directory.is_nil()) else {
             return Ok(());
         };
+        #[cfg(target_os = "macos")]
+        let expected = self.io_get_macos_long_data_dir_path(bucket, &format!("{object}/{directory}"), None)?;
+        #[cfg(not(target_os = "macos"))]
         let expected = self.io_get_object_path(bucket, &format!("{object}/{directory}"))?;
         if super::normalize_path_components(target_directory) != super::normalize_path_components(&expected) {
             return Err(DiskError::ConditionalDeleteConflict);

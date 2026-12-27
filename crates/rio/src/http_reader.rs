@@ -3549,7 +3549,7 @@ mod tests {
 
         for limit in [0, HTTP_WRITER_BUFFER_SIZE - 1] {
             let memory = HttpWriterTestMemory::new(limit);
-            let mut create = Box::pin(HttpWriter::new_with_memory_reserver(
+            let mut create = std::pin::pin!(HttpWriter::new_with_memory_reserver(
                 "http://127.0.0.1/unpolled".to_owned(),
                 Method::PUT,
                 HeaderMap::new(),

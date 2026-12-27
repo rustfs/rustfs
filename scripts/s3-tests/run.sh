@@ -86,7 +86,6 @@ S3TESTS_REV="${S3TESTS_REV:-5522d1c351f75bc00ae0f64f742f3f095f5939d9}"
 if [ -z "${RUSTFS_UNSAFE_BYPASS_DISK_CHECK+x}" ] && [ -z "${MINIO_CI+x}" ]; then
     export RUSTFS_UNSAFE_BYPASS_DISK_CHECK="true"
 fi
-
 # Directories (define early for use in test list loading)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -267,6 +266,13 @@ S3_TLS_DIR=""
 RUSTFS_KMS_ARGS=()
 S3TESTS_KMS_HOST_KEY_DIR="${S3TESTS_KMS_KEY_DIR:-${DATA_BASE}/kms-keys/${CONTAINER_NAME}}"
 S3TESTS_KMS_RUNTIME_KEY_DIR="${S3TESTS_KMS_HOST_KEY_DIR}"
+DOCKER_DATA_DIR="/tmp/${CONTAINER_NAME}"
+DOCKER_DATA_DIR_TEMP=false
+if [ "${DEPLOY_MODE}" = "docker" ] && [ -e "${DOCKER_DATA_DIR}" ] && [ ! -w "${DOCKER_DATA_DIR}" ]; then
+    DOCKER_DATA_DIR="$(mktemp -d "/tmp/${CONTAINER_NAME}.XXXXXX")"
+    DOCKER_DATA_DIR_TEMP=true
+    log_warn "Using fresh Docker data directory ${DOCKER_DATA_DIR}; existing /tmp/${CONTAINER_NAME} is not writable by the host user"
+fi
 
 if [ "${DEPLOY_MODE}" != "existing" ] && [ -z "${RUSTFS_SSE_S3_MASTER_KEY:-}" ]; then
     export RUSTFS_SSE_S3_MASTER_KEY="${S3TESTS_LOCAL_SSE_MASTER_KEY_DEFAULT}"
@@ -357,6 +363,9 @@ cleanup() {
     if [ "${DEPLOY_MODE}" = "docker" ]; then
         docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
         docker network rm "${NETWORK_NAME}" >/dev/null 2>&1 || true
+        if [ "${DOCKER_DATA_DIR_TEMP:-false}" = "true" ]; then
+            rm -rf -- "${DOCKER_DATA_DIR}"
+        fi
     elif [ "${DEPLOY_MODE}" = "build" ] || [ "${DEPLOY_MODE}" = "binary" ]; then
         if [ -n "${RUSTFS_PID}" ]; then
             log_info "Stopping RustFS process (PID: ${RUSTFS_PID})..."
@@ -385,7 +394,7 @@ prepare_s3tests_local_kms() {
         return 1
     fi
     if [ "${DEPLOY_MODE}" = "docker" ] && [ -z "${S3TESTS_KMS_KEY_DIR:-}" ]; then
-        S3TESTS_KMS_HOST_KEY_DIR="/tmp/${CONTAINER_NAME}/kms-keys"
+        S3TESTS_KMS_HOST_KEY_DIR="${DOCKER_DATA_DIR}/kms-keys"
         S3TESTS_KMS_RUNTIME_KEY_DIR="/data/kms-keys"
     fi
 
@@ -432,6 +441,54 @@ EOF
         unset RUSTFS_KMS_DEFAULT_KEY_ID
     fi
     log_info "Using local KMS keys '${S3_KMS_KEY_ID}' and '${S3_KMS_SECONDARY_KEY_ID}' (default: '${S3_KMS_DEFAULT_KEY_ID}')"
+}
+
+configure_ssec_plaintext_default() {
+    # Plaintext HTTP fixtures exercise SSE-C object semantics; HTTPS fixtures
+    # keep the server default SSE-C TLS requirement unless explicitly overridden.
+    if [[ -n "${RUSTFS_SSE_C_REQUIRE_TLS:-}" ]]; then
+        return 0
+    fi
+
+    local template="${S3TESTS_CONF_TEMPLATE:-.github/s3tests/s3tests.conf}"
+    if [[ "${template}" != /* ]]; then
+        template="${PROJECT_ROOT}/${template}"
+    fi
+
+    local template_is_secure=""
+    if [[ -f "${template}" ]]; then
+        template_is_secure="$(
+            awk '
+                /^[[:space:]]*[#;]/ { next }
+                {
+                    line = tolower($0)
+                    sub(/[[:space:]]*[#;].*$/, "", line)
+                    if (line ~ /^[[:space:]]*is_secure[[:space:]]*[=:]/) {
+                        sub(/^[[:space:]]*is_secure[[:space:]]*[=:][[:space:]]*/, "", line)
+                        sub(/[[:space:]]+$/, "", line)
+                        print line
+                        exit
+                    }
+                }
+            ' "${template}"
+        )"
+    fi
+
+    # Docker starts the container without host TLS configuration; the template
+    # and explicit environment override still describe what the client uses.
+    local tls_path_configured=false
+    if [[ "${DEPLOY_MODE:-}" != "docker" && "${RUSTFS_TLS_PATH:-}" =~ [^[:space:]] ]]; then
+        tls_path_configured=true
+    fi
+
+    if [[ "${tls_path_configured}" == true ]]; then
+        return 0
+    fi
+    case "${template_is_secure}" in
+        false|no|0|off)
+            export RUSTFS_SSE_C_REQUIRE_TLS=false
+            ;;
+    esac
 }
 
 # Parse command line arguments
@@ -536,6 +593,7 @@ elif [ "${DEPLOY_MODE}" = "binary" ]; then
     done
 
     # Start RustFS binary
+    configure_ssec_plaintext_default
     log_info "Starting RustFS binary..."
     RUST_LOG="${RUST_LOG:-info}" "${RUSTFS_BINARY}" \
         --address "${S3_HOST}:${S3_PORT}" \
@@ -601,6 +659,7 @@ elif [ "${DEPLOY_MODE}" = "build" ]; then
     done
 
     # Start RustFS binary
+    configure_ssec_plaintext_default
     log_info "Starting RustFS binary..."
     RUST_LOG="${RUST_LOG:-info}" "${RUSTFS_BINARY}" \
         --address "${S3_HOST}:${S3_PORT}" \
@@ -632,10 +691,16 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
     log_info "Removing existing container (if any)..."
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
+    # Prepare the host bind mount and run as the host user so the container
+    # can write the data directory while the image default stays non-root.
+    mkdir -p "${DOCKER_DATA_DIR}"
+
     # Start RustFS container
+    configure_ssec_plaintext_default
     log_info "Starting RustFS container..."
     docker run -d --name "${CONTAINER_NAME}" \
         --network "${NETWORK_NAME}" \
+        --user "$(id -u):$(id -g)" \
         -p "${S3_PORT}:9000" \
         -p "127.0.0.1:${S3_ADMIN_PORT}:9001" \
         -e RUSTFS_ADDRESS=0.0.0.0:9000 \
@@ -644,6 +709,7 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
         -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
         -e RUSTFS_SECRET_KEY="${S3_SECRET_KEY}" \
         -e RUSTFS_SSE_S3_MASTER_KEY="${RUSTFS_SSE_S3_MASTER_KEY}" \
+        -e RUSTFS_SSE_C_REQUIRE_TLS="${RUSTFS_SSE_C_REQUIRE_TLS:-true}" \
         -e RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS="${RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS:-false}" \
         -e RUSTFS_KMS_ENABLE="${RUSTFS_KMS_ENABLE:-false}" \
         -e RUSTFS_KMS_BACKEND="${RUSTFS_KMS_BACKEND:-local}" \
@@ -653,7 +719,7 @@ elif [ "${DEPLOY_MODE}" = "docker" ]; then
         -e RUSTFS_SCANNER_START_DELAY_SECS="${RUSTFS_SCANNER_START_DELAY_SECS}" \
         -e RUSTFS_SCANNER_CYCLE="${RUSTFS_SCANNER_CYCLE}" \
         -e RUSTFS_VOLUMES="/data/rustfs0 /data/rustfs1 /data/rustfs2 /data/rustfs3" \
-        -v "/tmp/${CONTAINER_NAME}:/data" \
+        -v "${DOCKER_DATA_DIR}:/data" \
         rustfs-ci || {
         log_error "Failed to start container"
         docker logs "${CONTAINER_NAME}" || true

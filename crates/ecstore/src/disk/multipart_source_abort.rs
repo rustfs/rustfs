@@ -766,6 +766,57 @@ mod tests {
         assert!(v2_full.verify_with_authority(&local_authority()).is_err());
     }
     #[test]
+    fn abort_cluster_certificate_accepts_proofs_signed_with_either_accepted_rpc_secret() {
+        use crate::cluster::rpc::http_auth::with_test_rpc_secrets;
+        const SIGNING: &str = "rotation-signing-secret";
+        const ACCEPT_ONLY: &str = "rotation-accept-only-secret";
+
+        let (_, local) = certificate();
+        let issue = |slot: usize, rpc_secret: &str| {
+            let native = &local.proofs[slot];
+            with_test_rpc_secrets(&[rpc_secret], || {
+                MultipartAbortProof::issue(
+                    &ProofVerificationContext::RpcOnly,
+                    native.kind,
+                    native.challenge,
+                    native.round.clone(),
+                    native.snapshot.clone(),
+                    None,
+                    None,
+                )
+            })
+            .expect("cluster abort proof should issue")
+        };
+        let verify = |rpc_secrets: &[&str], proof: &MultipartAbortProof| with_test_rpc_secrets(rpc_secrets, || proof.verify());
+        let signed_with_accept_only = issue(0, ACCEPT_ONLY);
+        assert!(matches!(signed_with_accept_only.authentication, ProofAuthentication::ClusterHmac(_)));
+
+        verify(&[SIGNING, ACCEPT_ONLY], &issue(0, SIGNING)).expect("signing secret must be accepted");
+        verify(&[SIGNING, ACCEPT_ONLY], &signed_with_accept_only).expect("accept-only secret must be accepted");
+        assert!(verify(&[SIGNING, ACCEPT_ONLY], &issue(0, "rotation-unrelated-secret")).is_err());
+        assert!(
+            verify(&[SIGNING], &signed_with_accept_only).is_err(),
+            "a proof signed with a secret that is no longer accepted must be rejected"
+        );
+
+        // During a rolling rotation some nodes already sign with the new secret.
+        let mixed = MultipartAbortCertificate {
+            round: local.round.clone(),
+            disk_ids: local.disk_ids.clone(),
+            proofs: (0..local.proofs.len())
+                .map(|slot| issue(slot, if slot % 2 == 0 { SIGNING } else { ACCEPT_ONLY }))
+                .collect(),
+        };
+        with_test_rpc_secrets(&[SIGNING, ACCEPT_ONLY], || mixed.verify()).expect("a node that already rotated must accept both");
+        with_test_rpc_secrets(&[ACCEPT_ONLY, SIGNING], || mixed.verify())
+            .expect("a node that has not rotated yet must accept both");
+        assert!(
+            with_test_rpc_secrets(&[SIGNING], || mixed.verify()).is_err(),
+            "a persisted certificate stops verifying once one of its signing secrets is no longer accepted"
+        );
+    }
+
+    #[test]
     fn abort_target_proof_requires_committed_certificate_and_binds_historical_target() {
         let (authority, certificate) = certificate();
         let mut snapshot = certificate.proofs[0].snapshot.clone();

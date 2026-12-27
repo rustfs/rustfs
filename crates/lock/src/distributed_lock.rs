@@ -652,13 +652,13 @@ struct LockRefreshStats {
 
 #[derive(Debug)]
 struct SharedGuardEntries {
-    entries: Vec<HeldLockEntry>,
+    entries: Arc<Vec<HeldLockEntry>>,
     absent: Vec<bool>,
     release_claimed: bool,
 }
 
 impl SharedGuardEntries {
-    fn new(entries: Vec<HeldLockEntry>) -> Self {
+    fn new(entries: Arc<Vec<HeldLockEntry>>) -> Self {
         let absent = vec![false; entries.len()];
         Self {
             entries,
@@ -819,8 +819,8 @@ pub struct DistributedLockGuard {
     /// The public-facing lock id. For multi-client scenarios this is typically
     /// an aggregate id; for single-client it is the only id.
     lock_id: LockId,
-    /// Initial underlying leases acquired when the guard was created.
-    entries: Vec<HeldLockEntry>,
+    /// Immutable initial grants keep references returned by granted_lock_ids stable.
+    entries: Arc<Vec<HeldLockEntry>>,
     observed_replacements: OnceLock<Box<ObservedGrantId>>,
     /// Shared live leases (initial + dynamically replenished voters) and release claim.
     /// Synchronized via `std::sync::Mutex` so `Drop`/`release()` synchronously snapshots
@@ -898,12 +898,15 @@ impl DistributedLockGuard {
                 entry.track_write_lease(&runtime);
             }
         }
-        let shared_entries = Arc::new(Mutex::new(SharedGuardEntries::new(entries.clone())));
+        // Most guards drop before their first heartbeat. Share the initial grants
+        // until a refresh changes deadlines or a replacement changes membership.
+        let entries = Arc::new(entries);
+        let shared_entries = Arc::new(Mutex::new(SharedGuardEntries::new(Arc::clone(&entries))));
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
         let refresh_task = heartbeat.interval.and_then(|_| {
             tokio::runtime::Handle::try_current().ok().map(|handle| {
-                let entries = entries.clone();
+                let entries = Arc::clone(&entries);
                 let ctx = HeartbeatContext {
                     config: heartbeat,
                     lock_lost: Arc::clone(&lock_lost),
@@ -1227,14 +1230,14 @@ impl DistributedLockGuard {
                             entries[idx] = new_entry.clone();
                             absent[idx] = false;
                             refresh_failed[idx] = false;
-                            state.entries[idx] = new_entry;
+                            Arc::make_mut(&mut state.entries)[idx] = new_entry;
                             state.absent[idx] = false;
                         }
                         None => {
                             entries.push(new_entry.clone());
                             absent.push(false);
                             refresh_failed.push(false);
-                            state.entries.push(new_entry);
+                            Arc::make_mut(&mut state.entries).push(new_entry);
                             state.absent.push(false);
                         }
                     }
@@ -1290,7 +1293,7 @@ impl DistributedLockGuard {
     /// retain the previous deadline, so transient jitter is tolerated but an unconfirmed lease
     /// can never remain valid beyond its backend TTL. Waiting for a slow refresh is also fenced
     /// by the current quorum deadline.
-    async fn run_heartbeat(mut entries: Vec<HeldLockEntry>, ctx: HeartbeatContext) {
+    async fn run_heartbeat(mut entries: Arc<Vec<HeldLockEntry>>, ctx: HeartbeatContext) {
         let Some(interval) = ctx.config.interval else {
             return;
         };
@@ -1361,7 +1364,7 @@ impl DistributedLockGuard {
                     return;
                 }
                 HeartbeatEvent::ReplenishTick => {
-                    match Self::run_replenish_cycle(&mut entries, &mut absent, &mut refresh_failed, &ctx).await {
+                    match Self::run_replenish_cycle(Arc::make_mut(&mut entries), &mut absent, &mut refresh_failed, &ctx).await {
                         ReplenishCycleOutcome::Exit => return,
                         ReplenishCycleOutcome::Continue { any_progress } => {
                             let after_replenish = ctx.runtime.now_instant();
@@ -1444,14 +1447,14 @@ impl DistributedLockGuard {
                                     refresh_failed[idx] = false;
                                     state_changed = true;
                                 }
-                                entries[idx]
+                                Arc::make_mut(&mut entries)[idx]
                                     .refreshed_until(refresh_started.checked_add(ctx.config.ttl).unwrap_or(refresh_started));
                             }
                             Ok(false) => {
                                 stats.not_found += 1;
                                 absent[idx] = true;
                                 refresh_failed[idx] = false;
-                                entries[idx].valid_until = ctx.runtime.now_instant();
+                                Arc::make_mut(&mut entries)[idx].valid_until = ctx.runtime.now_instant();
                                 ctx.mark_entry_absent(idx);
                                 state_changed = true;
                             }
@@ -2127,11 +2130,12 @@ impl DistributedLock {
             ..Default::default()
         });
         record_lock_held_acquire(LockType::Exclusive);
+        let entries = Arc::new(Vec::new());
         Ok(DistributedLockGuard {
             lock_id: self.runtime.new_lock_id(&resource),
-            entries: Vec::new(),
+            entries: Arc::clone(&entries),
             observed_replacements: OnceLock::new(),
-            shared_entries: Arc::new(Mutex::new(SharedGuardEntries::new(Vec::new()))),
+            shared_entries: Arc::new(Mutex::new(SharedGuardEntries::new(entries))),
             lock_type: LockType::Exclusive,
             disarmed: false,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -8458,6 +8462,10 @@ mod tests {
         let guard = owner.acquire_guard_for_domain(&request, true).await.unwrap().unwrap();
         let held = [Arc::new(NamespaceLockGuard::Standard(guard))];
         let NamespaceLockGuard::Standard(owner) = held[0].as_ref() else { unreachable!() };
+        {
+            let live = owner.shared_entries.lock().expect("initial grants");
+            assert!(Arc::ptr_eq(&owner.entries, &live.entries));
+        }
         let before = replaced
             .extend_write_lock(key.clone(), "before", timeout, &held)
             .await
@@ -8471,6 +8479,7 @@ mod tests {
         })
         .await
         .expect("the guard exposes the newly acquired voter");
+        assert_eq!(owner.entries.len(), 2, "replenishment must preserve the original grant snapshot");
         let added_attempts = voters[0].acquire_calls.load(Ordering::SeqCst);
         let added_guard = added.extend_write_lock(key.clone(), "added", timeout, &held).await.unwrap();
         assert_eq!(voters[0].acquire_calls.load(Ordering::SeqCst), added_attempts);

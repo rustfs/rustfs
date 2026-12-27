@@ -1152,9 +1152,7 @@ fn validate_zip_download_request(record: &ObjectZipDownloadToken) -> BoxFuture<'
 
         verify_zip_download_bucket(record).await?;
         for prefix in listing_prefixes(&record.request) {
-            let mut auth = zip_download_authorization_request(record, None)?;
-            *auth.uri_mut() = uri_with_prefix_query(auth.uri(), prefix)?;
-            authorize_owned_request(&mut auth, Action::S3Action(S3Action::ListBucketAction), None).await?;
+            authorize_zip_listing_prefix_for_download(record, prefix).await?;
         }
         validate_zip_download_items(record, &collect_explicit_zip_items(&record.request)?).await?;
         Ok(())
@@ -1220,6 +1218,18 @@ fn authorize_zip_items_for_download<'a>(
             authorize_owned_request(&mut req, Action::S3Action(S3Action::GetObjectAction), None).await?;
         }
         Ok(())
+    })
+}
+
+fn authorize_zip_listing_prefix_for_download<'a>(
+    record: &'a ObjectZipDownloadToken,
+    prefix: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let mut req = zip_download_authorization_request(record, None)?;
+        let original_uri = req.uri().clone();
+        *req.uri_mut() = uri_with_prefix_query(&original_uri, prefix)?;
+        authorize_owned_request(&mut req, Action::S3Action(S3Action::ListBucketAction), None).await
     })
 }
 
@@ -1359,6 +1369,7 @@ where
         write_zip_items(&mut zip, &record.request.bucket, &read_principal, &explicit_items).await?;
 
         for prefix in normalized_listing_prefixes(&record.request) {
+            authorize_zip_listing_prefix_for_download(record, &prefix).await?;
             let mut continuation_token = None;
             loop {
                 let listed = store
@@ -1704,6 +1715,40 @@ mod tests {
             let err = validate_zip_download_request(&record)
                 .await
                 .expect_err("revoking ListBucket invalidates the selection");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            let err = authorize_zip_listing_prefix_for_download(&record, "allowed/")
+                .await
+                .expect_err("listing a prefix requires a current ListBucket grant");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            iam
+                .set_policy(
+                    "zip-redeem-policy",
+                    Policy::parse_config(
+                        br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::photos"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/allowed/*"}]}"#,
+                    )
+                    .expect("parse listing policy"),
+                )
+                .await
+                .expect("grant ListBucket");
+            authorize_zip_listing_prefix_for_download(&record, "allowed/")
+                .await
+                .expect("ListBucket allows the listing prefix before revocation");
+
+            iam
+                .set_policy(
+                    "zip-redeem-policy",
+                    Policy::parse_config(
+                        br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::photos/allowed/*"}]}"#,
+                    )
+                    .expect("parse object-only policy"),
+                )
+                .await
+                .expect("revoke ListBucket");
+            let err = authorize_zip_listing_prefix_for_download(&record, "allowed/")
+                .await
+                .expect_err("ListBucket revoked after token creation must deny listing");
             assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
 
             record.request.prefixes.clear();
@@ -2639,6 +2684,12 @@ mod tests {
         assert!(
             scope_block.contains("authorize_object_zip_download_list_prefix"),
             "prefix list authorization should bind body prefixes into s3:prefix conditions"
+        );
+
+        let generate_block = extract_block_between_markers(src, "fn generate_zip_archive", "fn write_zip_items");
+        assert!(
+            generate_block.contains("authorize_zip_listing_prefix_for_download(record, &prefix).await?;"),
+            "redemption must re-authorize ListBucket for every listed prefix before enumerating it"
         );
     }
 

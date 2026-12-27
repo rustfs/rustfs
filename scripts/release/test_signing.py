@@ -183,6 +183,8 @@ class InstallerPinTests(unittest.TestCase):
         self.assertIn('version="v3.1.7"', script)
         self.assertIn('sha256="51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"', script)
         self.assertIn('releases/download/${version}/cosign-linux-amd64', script)
+        self.assertIn('arm64_sha256="c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977"', script)
+        self.assertIn('releases/download/${version}/cosign-linux-arm64', script)
         self.assertIn("scripts/release/signing.py", c.RECIPE_PATHS)
         self.assertIn("scripts/release/install_cosign.sh", c.RECIPE_PATHS)
 

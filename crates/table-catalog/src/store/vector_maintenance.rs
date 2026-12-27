@@ -568,6 +568,20 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             Ok(object)
         })
     }
+
+    pub(crate) fn read_vector_maintenance_job_result<'a>(
+        &'a self,
+        job: &'a VectorMaintenanceJobV1,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorMaintenanceResultV1>>> {
+        Box::pin(async move {
+            let Some(result_ref) = job.result_ref() else {
+                return Ok(None);
+            };
+            let exact = CatalogMetadataRef::try_from(result_ref)?;
+            let object = self.maintenance_read_ref(&exact).await?;
+            decode_vector_maintenance_record::<VectorMaintenanceResultV1>(&object.data).map(Some)
+        })
+    }
     fn maintenance_read_job<'a>(
         &'a self,
         resource: &'a CatalogResourceIdentity,
@@ -1246,6 +1260,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             // The dispatch writer excludes the previous executor. An unchanged exact
             // head proves this text batch has not advanced the checkpoint. Retrying
             // uses a new attempt-specific commit ID and never reuses candidate files.
+            let require_exact_base_head = !matches!(
+                job.kind,
+                VectorMaintenanceKind::DeleteRecovery | VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc
+            );
             let interrupted_text = job.interrupted_text_batch(now)?;
             let interrupted_catalog = job.interrupted_catalog_recovery(now)?;
             let interrupted_reclaimable = interrupted_text || interrupted_catalog;
@@ -1258,6 +1276,53 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     return Ok(VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::ResourceChanged));
                 }
                 let next = self.resolve_superseded_text_batch(&current, &observed, &fence).await?;
+                let finished = self
+                    .maintenance_write_job(&current, &next, lock.write_commit_guards(), &fence)
+                    .await?;
+                return Ok(VectorMaintenanceClaimOutcome::Replay(Box::new(finished)));
+            }
+            if job.state == S::RetryScheduled
+                && require_exact_base_head
+                && job
+                    .input
+                    .base_head
+                    .as_ref()
+                    .is_some_and(|expected| observed.head() != Some(expected))
+            {
+                if observed != condition.expected_resource
+                    || job.revision != condition.expected_revision
+                    || job.attempt != condition.expected_attempt
+                    || job.lease.as_ref().map(|lease| lease.lease_id) != condition.expected_lease_id
+                {
+                    return Ok(VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::ResourceChanged));
+                }
+                // CommitRecovery has already proven and closed out all stage logs before
+                // transitioning the started job to RetryScheduled. Once the resource moves
+                // past `base_head` (including logical deletion), finalize to `Succeeded`
+                // (`NoWork / Superseded`) so bucket retirement evidence never sees an
+                // orphaned started `RetryScheduled` job.
+                let finished_at = maintenance_format_time(now.max(vector_maintenance_timestamp(&job.updated_at)?));
+                let result = VectorMaintenanceResultV1 {
+                    version: 1,
+                    job_id: job.job_id,
+                    recorded_by_job_id: job.job_id,
+                    attempt: job.attempt,
+                    text_retry_generation: job.text_retry_generation,
+                    resource: job.resource.clone(),
+                    finished_at: finished_at.clone(),
+                    effect: VectorMaintenanceResultEffect::NoWork,
+                    stages: Vec::new(),
+                    commit_refs: Vec::new(),
+                    retirement_refs: Vec::new(),
+                    output_refs: Vec::new(),
+                    reason: Some(VectorMaintenanceNoWorkReason::Superseded),
+                };
+                result.validate()?;
+                let mut next = job.clone();
+                next.updated_at = finished_at;
+                self.store_maintenance_result(resource, &mut next, result, &fence).await?;
+                let proof = serde_json::json!({"result":next.result_ref,"head":observed.head});
+                maintenance_stamp(&mut next, "RECOVER", Some(job.revision), proof)?;
                 let finished = self
                     .maintenance_write_job(&current, &next, lock.write_commit_guards(), &fence)
                     .await?;
@@ -1320,10 +1385,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     VectorMaintenanceNotEligible::MaintenanceEnrollmentRequired,
                 ));
             }
-            let require_exact_base_head = !matches!(
-                job.kind,
-                VectorMaintenanceKind::DeleteRecovery | VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc
-            );
             self.maintenance_verify_inputs(&job.semantic_spec(), &observed, require_exact_base_head)
                 .await?;
             if interrupted_text {
@@ -2692,7 +2753,13 @@ pub fn list_vector_maintenance_buckets<'a, B: TableCatalogObjectBackend>(
         }
         let scan_limit = NonZeroUsize::new(limit.get().max(128)).ok_or_else(|| maintenance_error("invalid scan limit"))?;
         let page = backend
-            .list_catalog_objects_page(RUSTFS_META_BUCKET, &prefix, after.as_deref(), scan_limit)
+            .list_catalog_identifier_tree_leaves_page(
+                RUSTFS_META_BUCKET,
+                &prefix,
+                TABLE_BUCKET_ENTRY_FILE,
+                after.as_deref(),
+                scan_limit,
+            )
             .await?;
         validate_maintenance_page(&page, &prefix, after.as_deref(), scan_limit.get())?;
         let mut stopped_early = false;
@@ -2802,10 +2869,24 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 });
             }
             let scan_limit = NonZeroUsize::new(limit.get().max(128)).ok_or_else(|| maintenance_error("invalid scan limit"))?;
-            let page = self
-                .backend
-                .list_catalog_objects_page(self.catalog_bucket(), &prefix, after.as_deref(), scan_limit)
-                .await?;
+            let page = match phase {
+                VectorMaintenanceResourceDiscoveryPhase::DeleteIntents => {
+                    self.backend
+                        .list_catalog_identifier_tree_leaves_page(
+                            self.catalog_bucket(),
+                            &prefix,
+                            "delete-intent.json",
+                            after.as_deref(),
+                            scan_limit,
+                        )
+                        .await?
+                }
+                VectorMaintenanceResourceDiscoveryPhase::Entries | VectorMaintenanceResourceDiscoveryPhase::CreateIntents => {
+                    self.backend
+                        .list_catalog_objects_page(self.catalog_bucket(), &prefix, after.as_deref(), scan_limit)
+                        .await?
+                }
+            };
             validate_maintenance_page(&page, &prefix, after.as_deref(), scan_limit.get())?;
             let mut stopped_early = false;
             for object in page.objects {

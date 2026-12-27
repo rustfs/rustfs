@@ -130,6 +130,10 @@ impl TableCommitRequestAuthorizer for AdminRequest {
     fn authorize_warehouse_location<'a>(&'a self, table_bucket: &'a str, location: &'a str) -> BoxFuture<'a, S3Result<()>> {
         authorize_table_warehouse_location_request(self, table_bucket, location)
     }
+
+    fn authorize_view_warehouse_location<'a>(&'a self, table_bucket: &'a str, location: &'a str) -> BoxFuture<'a, S3Result<()>> {
+        authorize_view_warehouse_location_request(self, table_bucket, location)
+    }
 }
 
 impl<B> TableCommitObjectBackend<B>
@@ -247,6 +251,37 @@ fn authorize_table_warehouse_location_for_principal<'a>(
     Box::pin(async move {
         let prefix =
             crate::table_catalog::table_warehouse_object_prefix_from_location(bucket, location).map_err(catalog_store_error)?;
+        authorize_table_catalog_object_for_principal(
+            req,
+            principal,
+            bucket,
+            prefix.trim_end_matches('/'),
+            AdminAction::ClaimTableLocationAction,
+        )
+        .await
+    })
+}
+
+fn authorize_view_warehouse_location_request<'a>(
+    req: &'a AdminRequest,
+    bucket: &'a str,
+    location: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let principal = table_catalog_request_principal(req).await?;
+        authorize_view_warehouse_location_for_principal(req, &principal, bucket, location).await
+    })
+}
+
+fn authorize_view_warehouse_location_for_principal<'a>(
+    req: &'a AdminRequest,
+    principal: &'a TableCatalogRequestPrincipal,
+    bucket: &'a str,
+    location: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let prefix =
+            crate::table_catalog::view_warehouse_object_prefix_from_location(bucket, location).map_err(catalog_store_error)?;
         authorize_table_catalog_object_for_principal(
             req,
             principal,

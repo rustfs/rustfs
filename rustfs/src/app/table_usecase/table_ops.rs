@@ -536,7 +536,9 @@ where
             validate_persisted_view_metadata(&current, &current_metadata)?;
         }
         validate_view_commit_requirements(&current_metadata, &request.requirements)?;
-        let (next_metadata_location, next_metadata) = if let Some(new_metadata_location) = request.new_metadata_location {
+        let (next_metadata_location, next_metadata, pending_metadata) = if let Some(new_metadata_location) =
+            request.new_metadata_location
+        {
             let new_metadata_location = table_metadata_location_for_catalog(bucket, &new_metadata_location)?;
             if !crate::table_catalog::is_valid_view_metadata_location(namespace, &view_name, &new_metadata_location) {
                 return Err(s3_error!(InvalidRequest, "metadata location must be inside the view metadata directory"));
@@ -545,7 +547,7 @@ where
             validate_supported_view_metadata(&target_metadata)?;
             validate_metadata_view_location_in_bucket(bucket, &target_metadata)?;
             validate_metadata_matches_current_view_metadata(&current_metadata, &target_metadata)?;
-            (new_metadata_location, target_metadata)
+            (new_metadata_location, target_metadata, None)
         } else {
             let next_metadata = apply_view_commit_updates_at(current_metadata.clone(), &request.updates, current_time_millis())?;
             validate_metadata_view_location_in_bucket(bucket, &next_metadata)?;
@@ -559,6 +561,17 @@ where
             );
             let next_metadata_data = serde_json::to_vec(&next_metadata)
                 .map_err(|err| s3_error!(InternalError, "failed to serialize view metadata update: {}", err))?;
+            (next_metadata_location, next_metadata, Some(next_metadata_data))
+        };
+
+        let target_warehouse_location = metadata_table_location(&next_metadata)?;
+        if target_warehouse_location != current.warehouse_location {
+            metadata_backend
+                .authorize_view_warehouse_location(bucket, target_warehouse_location)
+                .await
+                .map_err(catalog_store_error)?;
+        }
+        if let Some(next_metadata_data) = pending_metadata {
             metadata_backend
                 .put_object(
                     bucket,
@@ -568,16 +581,14 @@ where
                 )
                 .await
                 .map_err(catalog_store_error)?;
-            (next_metadata_location, next_metadata)
-        };
-
+        }
         let expected_metadata_location = request
             .expected_metadata_location
             .as_deref()
             .map(|location| table_metadata_location_for_catalog(bucket, location))
             .transpose()?
             .unwrap_or_else(|| current.metadata_location.clone());
-        let table_bucket_fence_required = metadata_table_location(&next_metadata)? != current.warehouse_location;
+        let table_bucket_fence_required = target_warehouse_location != current.warehouse_location;
 
         let result = store
             .replace_view_with_publication(

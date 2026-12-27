@@ -182,10 +182,19 @@ pub enum DatasetError {
 
 impl DatasetError {
     pub fn is_definite_conflict(&self) -> bool {
+        let root: &(dyn std::error::Error + 'static) = self;
         matches!(
             self,
-            Self::Manifest(LanceManifestError::ExpectedHeadConflict) | Self::Engine(lance_core::Error::CommitConflict { .. })
-        )
+            Self::Engine(lance_core::Error::CommitConflict { .. } | lance_core::Error::RetryableCommitConflict { .. })
+        ) || std::iter::successors(Some(root), |cause| cause.source()).any(|cause| {
+            matches!(
+                cause.downcast_ref::<LanceManifestError>(),
+                Some(
+                    LanceManifestError::ExpectedHeadConflict
+                        | LanceManifestError::Catalog(crate::table_catalog::TableCatalogStoreError::Conflict(_))
+                )
+            )
+        })
     }
 }
 
@@ -556,7 +565,7 @@ pub(super) async fn text_build_batch(
         .manifest()
         .fragments
         .iter()
-        .filter(|fragment| fragment.id <= max_fragment_id)
+        .filter(|fragment| fragment.id <= max_fragment_id && fragment.num_rows() != Some(0))
         .take(TEXT_BUILD_MAX_ROWS)
         .cloned()
         .collect::<Vec<_>>();
@@ -636,6 +645,9 @@ pub(super) async fn text_build_batch(
     }
     drop(stream);
     check_admission()?;
+    if chunks.is_empty() {
+        return Ok(None);
+    }
     if chunks.len() == 1 {
         return Ok(chunks.pop());
     }
@@ -1295,7 +1307,7 @@ fn shrink_oversized_json_containers(map: &mut Map<String, Value>) {
     }
 }
 
-fn decode_record_metadata(
+pub(super) fn decode_record_metadata(
     filter_col: &ArrayRef,
     payload_col: &ArrayRef,
     row: usize,
@@ -1559,17 +1571,23 @@ pub(super) fn build_ann_with_kinds<'a>(
         let target_ann_kind = plan.vector_index_kind();
         let old_indices = dataset.load_indices().await?;
         let refresh_threshold = ANN_MIN_ROWS.max(rows.div_ceil(5));
-        let build_vectors =
-            if !index_needs_refresh(&dataset, &old_indices, super::files::ANN_INDEX_NAME, refresh_threshold).await? {
-                control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::AlreadyCovered);
-                false
-            } else if numeric_eligibility(&dataset, index, Some(control)).await?.is_none() {
-                control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::NumericIneligible);
-                false
-            } else {
-                control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::Eligible);
-                true
-            };
+        let ann_kind_upgrade = target_ann_kind == VectorIndexKind::IvfSq
+            && old_indices
+                .iter()
+                .find(|existing| existing.name == super::files::ANN_INDEX_NAME)
+                .is_some_and(|existing| super::files::classify_ann_index_kind(existing) != VectorIndexKind::IvfSq);
+        let ann_needs_refresh = ann_kind_upgrade
+            || index_needs_refresh(&dataset, &old_indices, super::files::ANN_INDEX_NAME, refresh_threshold).await?;
+        let build_vectors = if !ann_needs_refresh {
+            control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::AlreadyCovered);
+            false
+        } else if numeric_eligibility(&dataset, index, Some(control)).await?.is_none() {
+            control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::NumericIneligible);
+            false
+        } else {
+            control.record_index_build_eligibility(target_ann_kind, VectorIndexBuildEligibility::Eligible);
+            true
+        };
         let build_keys = if plan.build_key_btree {
             if index_needs_refresh(&dataset, &old_indices, KEY_BTREE_INDEX_NAME, refresh_threshold).await? {
                 if !build_vectors {

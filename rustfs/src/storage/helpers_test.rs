@@ -28,10 +28,15 @@ mod tests {
                 .expect_err("client keys must not alias internal directory markers");
             assert_eq!(error.code(), &S3ErrorCode::InvalidArgument, "{key}");
         }
-        for key in ["file", "folder/", "prefix/folder/", "__xldir__", "percent%20name"] {
+        for key in ["file", "folder/", "prefix/folder/", "percent%20name"] {
             crate::storage::s3_support::validate_object_key(key, "PUT")
                 .expect("ordinary objects and directory objects remain valid");
         }
+        assert_eq!(
+            crate::storage::s3_support::validate_object_key("__xldir__", "PUT").is_ok(),
+            !cfg!(target_os = "windows"),
+            "case variants are reserved only where storage decodes the marker case-insensitively"
+        );
     }
 
     use crate::config::WorkloadProfile;

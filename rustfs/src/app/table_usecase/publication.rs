@@ -16,6 +16,10 @@ pub(crate) trait TableCommitRequestAuthorizer: Send {
     ) -> BoxFuture<'a, S3Result<()>>;
 
     fn authorize_warehouse_location<'a>(&'a self, table_bucket: &'a str, location: &'a str) -> BoxFuture<'a, S3Result<()>>;
+
+    fn authorize_view_warehouse_location<'a>(&'a self, table_bucket: &'a str, location: &'a str) -> BoxFuture<'a, S3Result<()>> {
+        self.authorize_warehouse_location(table_bucket, location)
+    }
 }
 
 #[derive(Clone)]
@@ -1014,6 +1018,25 @@ where
             #[cfg(test)]
             TableCommitObjectAuthorization::Test { .. } => {
                 return self.backend.authorize_table_warehouse_location(table_bucket, location).await;
+            }
+        };
+        self.record_authorization_result(result).await
+    }
+
+    async fn authorize_view_warehouse_location(
+        &self,
+        table_bucket: &str,
+        location: &str,
+    ) -> crate::table_catalog::TableCatalogStoreResult<()> {
+        let result = match &self.authorization {
+            TableCommitObjectAuthorization::Request(req) => {
+                let req = req.lock().await;
+                req.authorize_view_warehouse_location(table_bucket, location).await
+            }
+            TableCommitObjectAuthorization::Preauthorized => Ok(()),
+            #[cfg(test)]
+            TableCommitObjectAuthorization::Test { .. } => {
+                return self.backend.authorize_view_warehouse_location(table_bucket, location).await;
             }
         };
         self.record_authorization_result(result).await

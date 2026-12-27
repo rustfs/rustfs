@@ -1320,8 +1320,9 @@ pub async fn init_sftp_system(
         use rustfs_config::{
             DEFAULT_SFTP_ADDRESS, DEFAULT_SFTP_BANNER, DEFAULT_SFTP_IDLE_TIMEOUT, DEFAULT_SFTP_PART_SIZE, DEFAULT_SFTP_READ_ONLY,
             ENV_SFTP_ADDRESS, ENV_SFTP_BACKEND_OP_TIMEOUT_SECS, ENV_SFTP_BANNER, ENV_SFTP_ENABLE, ENV_SFTP_HANDLES_PER_SESSION,
-            ENV_SFTP_HOST_KEY_DIR, ENV_SFTP_IDLE_TIMEOUT, ENV_SFTP_PART_SIZE, ENV_SFTP_READ_CACHE_TOTAL_MEM_BYTES,
-            ENV_SFTP_READ_CACHE_WINDOW_BYTES, ENV_SFTP_READ_ONLY,
+            ENV_SFTP_HOST_KEY_DIR, ENV_SFTP_IDLE_TIMEOUT, ENV_SFTP_MAX_CHANNELS_PER_CONNECTION, ENV_SFTP_MAX_CONNECTIONS,
+            ENV_SFTP_PART_SIZE, ENV_SFTP_READ_CACHE_TOTAL_MEM_BYTES, ENV_SFTP_READ_CACHE_WINDOW_BYTES, ENV_SFTP_READ_ONLY,
+            ENV_SFTP_WRITE_BUFFER_BYTES,
         };
         use rustfs_protocols::{SftpConfig, SftpServer};
 
@@ -1356,6 +1357,12 @@ pub async fn init_sftp_system(
             SftpConfig::resolve_read_cache_window_bytes(rustfs_utils::get_env_opt_u64(ENV_SFTP_READ_CACHE_WINDOW_BYTES));
         let read_cache_total_mem_bytes =
             SftpConfig::resolve_read_cache_total_mem_bytes(rustfs_utils::get_env_opt_u64(ENV_SFTP_READ_CACHE_TOTAL_MEM_BYTES));
+        let max_connections = SftpConfig::resolve_max_connections(rustfs_utils::get_env_opt_usize(ENV_SFTP_MAX_CONNECTIONS));
+        let max_channels_per_connection = SftpConfig::resolve_max_channels_per_connection(rustfs_utils::get_env_opt_usize(
+            ENV_SFTP_MAX_CHANNELS_PER_CONNECTION,
+        ));
+        let write_buffer_bytes =
+            SftpConfig::resolve_write_buffer_bytes(rustfs_utils::get_env_opt_u64(ENV_SFTP_WRITE_BUFFER_BYTES), part_size);
         let read_only = rustfs_utils::get_env_bool(ENV_SFTP_READ_ONLY, DEFAULT_SFTP_READ_ONLY);
         let banner = rustfs_utils::get_env_str(ENV_SFTP_BANNER, DEFAULT_SFTP_BANNER);
 
@@ -1368,6 +1375,9 @@ pub async fn init_sftp_system(
             backend_op_timeout_secs,
             read_cache_window_bytes,
             read_cache_total_mem_bytes,
+            max_connections,
+            max_channels_per_connection,
+            write_buffer_bytes,
             read_only,
             banner,
         };

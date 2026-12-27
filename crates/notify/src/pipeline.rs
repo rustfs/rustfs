@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{Event, integration::LiveEventBatch, notifier::EventNotifier};
+use crate::{
+    Event,
+    integration::{LiveEventBatch, LiveEventFilter},
+    notifier::EventNotifier,
+};
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{RwLock, broadcast};
@@ -101,6 +105,17 @@ impl LiveEventHistory {
         supports_reset_replay: bool,
         expected_incarnation_id: Option<&str>,
     ) -> LiveEventBatch {
+        self.snapshot_since_filtered(after_sequence, limit, supports_reset_replay, expected_incarnation_id, None)
+    }
+
+    pub fn snapshot_since_filtered(
+        &self,
+        after_sequence: u64,
+        limit: usize,
+        supports_reset_replay: bool,
+        expected_incarnation_id: Option<&str>,
+        filter: Option<&LiveEventFilter>,
+    ) -> LiveEventBatch {
         let mut events = Vec::new();
         let expected_incarnation_id = expected_incarnation_id.filter(|incarnation| !incarnation.is_empty());
         let incarnation_changed = expected_incarnation_id.is_some_and(|expected| expected != self.incarnation_id.as_str());
@@ -124,6 +139,12 @@ impl LiveEventHistory {
 
         for (sequence, event) in self.events.iter() {
             if *sequence <= effective_after {
+                continue;
+            }
+            if let Some(filter) = filter
+                && !filter.matches(event)
+            {
+                next_sequence = *sequence;
                 continue;
             }
             if events.len() >= limit {
@@ -181,6 +202,18 @@ impl NotifyPipeline {
     ) -> LiveEventBatch {
         let history = self.live_event_history.read().await;
         history.snapshot_since(after_sequence, limit.max(1), supports_reset_replay, expected_incarnation_id)
+    }
+
+    pub async fn recent_live_events_since_filtered(
+        &self,
+        after_sequence: u64,
+        limit: usize,
+        supports_reset_replay: bool,
+        expected_incarnation_id: Option<&str>,
+        filter: Option<&LiveEventFilter>,
+    ) -> LiveEventBatch {
+        let history = self.live_event_history.read().await;
+        history.snapshot_since_filtered(after_sequence, limit.max(1), supports_reset_replay, expected_incarnation_id, filter)
     }
 
     pub async fn live_event_head(&self) -> LiveEventHead {

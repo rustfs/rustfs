@@ -341,7 +341,7 @@ async fn include_deleted_listing_enforces_version_permissions() {
                     .header(header, value)
                     .build();
                 let result = authorize_bucket_listing(&mut envelope, &bucket, S3Action::ListBucketAction).await;
-                if value == "true" && (deny_versions || (authenticated && !grant_versions)) {
+                if value == "true" && (deny_versions || !grant_versions) {
                     assert_eq!(
                         result.expect_err("version visibility requires permission").code(),
                         &S3ErrorCode::AccessDenied,

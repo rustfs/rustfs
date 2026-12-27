@@ -19,7 +19,7 @@
 use super::attrs::{generate_longname, s3_attrs_to_sftp, timestamp_to_mtime};
 use super::constants::limits::{READDIR_PAGE_MAX_KEYS, ROOT_LISTING_MAX_ENTRIES};
 use super::driver::SftpDriver;
-use super::errors::{SftpError, s3_error_to_sftp};
+use super::errors::{SftpError, is_not_found_error, s3_error_to_sftp};
 use super::paths::{last_path_component, parse_s3_path, relative_filename};
 use super::state::{DirCursor, HandleState, ListingContinuation};
 use crate::common::client::s3::StorageBackend;
@@ -185,7 +185,13 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
     /// A list_objects_v2 failure aborts the operation. The caller
     /// must not fall through to a destructive call when this returns
     /// Err.
-    pub(super) async fn validate_directory_empty(&self, bucket: &str, prefix: &str) -> Result<(), SftpError> {
+    /// Lists the bucket root or sub-directory prefix with the directory
+    /// marker included when needed, after authorizing ListBucket.
+    async fn list_rmdir_prefix(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<rustfs_gateway_types::dto::ListObjectsV2Output, SftpError> {
         // For sub-directory prefixes, max_keys=2 because the backend
         // may return the directory's own __XLDIR__ marker (decoded to
         // the prefix itself, e.g. "subdir/") as a content entry.
@@ -207,9 +213,12 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
 
         // Issue list_objects_v2. On Err the destructive caller never
         // runs because validate_directory_empty returns the Err.
-        let out = self
-            .run_backend("list_objects_v2", self.storage.list_objects_v2(&self.session_context, input))
-            .await?;
+        self.run_backend("list_objects_v2", self.storage.list_objects_v2(&self.session_context, input))
+            .await
+    }
+
+    pub(super) async fn validate_directory_empty(&self, bucket: &str, prefix: &str) -> Result<(), SftpError> {
+        let out = self.list_rmdir_prefix(bucket, prefix).await?;
 
         // Count content entries that are not the directory's own marker.
         // The RustFS ecfs backend decodes __XLDIR__ markers back to
@@ -220,6 +229,23 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         let has_prefixes = !out.common_prefixes.is_empty();
         if real_content_count > 0 || has_prefixes {
             return Err(SftpError::code(StatusCode::Failure));
+        }
+        Ok(())
+    }
+
+    /// Validates that a sub-directory marker exists and has no children
+    /// before RMDIR reports success. A missing marker reports NoSuchFile
+    /// instead of deleting an absent key idempotently.
+    async fn validate_subdir_exists_and_empty(&self, bucket: &str, dir_key: &str) -> Result<(), SftpError> {
+        let out = self.list_rmdir_prefix(bucket, dir_key).await?;
+        let has_marker = out.contents.iter().any(|obj| obj.key.as_str() == dir_key);
+        let real_content_count = out.contents.iter().filter(|obj| obj.key.as_str() != dir_key).count();
+        let has_prefixes = !out.common_prefixes.is_empty();
+        if real_content_count > 0 || has_prefixes {
+            return Err(SftpError::code(StatusCode::Failure));
+        }
+        if !has_marker {
+            return Err(SftpError::code(StatusCode::NoSuchFile));
         }
         Ok(())
     }
@@ -293,7 +319,17 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
     /// MKDIR for a bucket-level path: authorise and issue CreateBucket.
     pub(super) async fn mkdir_bucket(&self, bucket: &str) -> Result<(), SftpError> {
         self.authorize(&S3Action::CreateBucket, bucket, None).await?;
-        self.run_backend("create_bucket", self.storage.create_bucket(bucket, self.credentials()))
+        if self.is_authorized(&S3Action::HeadBucket, bucket, None).await? {
+            match self
+                .run_backend_with_err("head_bucket", self.storage.head_bucket(bucket, self.credentials()))
+                .await?
+            {
+                Ok(_) => return Err(SftpError::code(StatusCode::Failure)),
+                Err(error) if is_not_found_error(&error) => {}
+                Err(error) => return Err(s3_error_to_sftp("head_bucket", error)),
+            }
+        }
+        self.run_backend("create_bucket", self.storage.create_bucket_if_absent(bucket, self.credentials()))
             .await?;
         Ok(())
     }
@@ -306,11 +342,48 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
         let dir_key = directory_client_key(object_key);
         self.authorize(&S3Action::PutObject, bucket, Some(&dir_key)).await?;
 
+        // Reject an existing file, marker, or implicit directory before
+        // overwriting the marker. Callers without read visibility keep the
+        // historical write path and do not gain an existence probe. The file
+        // key and the trailing-slash marker key can carry different policies,
+        // so each probe is authorized against its exact key.
+        for key in [object_key, dir_key.as_str()] {
+            if !self.is_authorized(&S3Action::HeadObject, bucket, Some(key)).await? {
+                continue;
+            }
+            match self
+                .run_backend_with_err("head_object", self.storage.head_object(bucket, key, self.credentials()))
+                .await?
+            {
+                Ok(_) => return Err(SftpError::code(StatusCode::Failure)),
+                Err(error) if is_not_found_error(&error) => {}
+                Err(error) => return Err(s3_error_to_sftp("head_object", error)),
+            }
+        }
+        let list_input = ListObjectsV2Input::builder()
+            .bucket(BucketName::new(bucket.to_owned()).map_err(|e| s3_error_to_sftp("build_list_objects", e))?)
+            .prefix(dir_key.clone())
+            .max_keys(1)
+            .build();
+        match self.authorize_list_objects(&list_input).await {
+            Ok(()) => {
+                let out = self
+                    .run_backend("list_objects_v2", self.storage.list_objects_v2(&self.session_context, list_input))
+                    .await?;
+                if !out.contents.is_empty() || !out.common_prefixes.is_empty() {
+                    return Err(SftpError::code(StatusCode::Failure));
+                }
+            }
+            Err(error) if error.0 == StatusCode::PermissionDenied => {}
+            Err(error) => return Err(error),
+        }
+
         let streaming = ByteStream::from_bytes(Bytes::new());
         let input = PutObjectInput::builder()
             .bucket(BucketName::new(bucket.to_owned()).map_err(|e| s3_error_to_sftp("build_put_object", e))?)
             .key(ObjectKey::new(dir_key).map_err(|e| s3_error_to_sftp("build_put_object", e))?)
             .content_length(0)
+            .if_none_match("*".to_owned())
             .body(streaming)
             .build();
         self.run_backend("put_object", self.storage.put_object(input, self.credentials()))
@@ -333,7 +406,7 @@ impl<S: StorageBackend + Send + Sync + 'static> SftpDriver<S> {
     /// Storage encodes that key to the on-disk marker.
     pub(super) async fn rmdir_subdir_marker(&self, bucket: &str, object_key: &str) -> Result<(), SftpError> {
         let dir_key = directory_client_key(object_key);
-        self.validate_directory_empty(bucket, &dir_key).await?;
+        self.validate_subdir_exists_and_empty(bucket, &dir_key).await?;
 
         self.authorize(&S3Action::DeleteObject, bucket, Some(&dir_key)).await?;
         self.run_backend("delete_object", self.storage.delete_object(bucket, &dir_key, self.credentials()))
@@ -460,7 +533,7 @@ mod tests {
     use super::super::state::{DirCursor, HandleState, ListingContinuation};
     use super::super::test_support::{TEST_PART_SIZE, build_driver, build_driver_with_timeout, capture_tracing_at};
     use crate::common::dummy_storage::{DummyBackend, DummyError};
-    use crate::common::gateway::{with_test_auth_override, with_test_iam_unavailable};
+    use crate::common::gateway::{S3Action, with_test_auth_override, with_test_auth_unavailable_for, with_test_iam_unavailable};
     use russh_sftp::protocol::StatusCode;
     use russh_sftp::server::Handler;
     use std::sync::Arc;
@@ -862,6 +935,7 @@ mod tests {
         assert_eq!(calls.len(), 1, "mkdir must issue one PutObject");
         assert_eq!(calls[0].bucket, "bucket");
         assert_eq!(calls[0].key, "photos/2024/");
+        assert_eq!(calls[0].if_none_match.as_deref(), Some("*"));
         assert!(
             !calls[0].key.contains(rustfs_utils::path::GLOBAL_DIR_SUFFIX),
             "the client key must not carry the reserved directory-marker suffix"
@@ -869,13 +943,201 @@ mod tests {
         let auth = authorized.lock().expect("auth log");
         assert_eq!(
             auth.as_slice(),
-            [("s3:PutObject", "bucket".to_string(), Some("photos/2024/".to_string()))]
+            [
+                ("s3:PutObject", "bucket".to_string(), Some("photos/2024/".to_string())),
+                ("s3:GetObject", "bucket".to_string(), Some("photos/2024".to_string())),
+                ("s3:GetObject", "bucket".to_string(), Some("photos/2024/".to_string())),
+                ("s3:ListBucket", "bucket".to_string(), Some("photos/2024/".to_string())),
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn mkdir_write_only_uses_create_only_put_and_reports_conflicts() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_put_object_ok();
+        backend.queue_put_object_err(DummyError::Injected("marker already exists".to_owned()));
+        let driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+        with_test_auth_override(|action, _, _| matches!(action, S3Action::PutObject), async {
+            driver.mkdir_subdir_marker("bucket", "private").await.expect("create marker");
+            let error = driver
+                .mkdir_subdir_marker("bucket", "private")
+                .await
+                .expect_err("conflicting create");
+            assert_eq!(StatusCode::from(error), StatusCode::Failure);
+        })
+        .await;
+        assert!(backend.head_object_calls().is_empty());
+        let puts = backend.put_object_calls();
+        assert_eq!(puts.len(), 2);
+        for put in puts {
+            assert_eq!(put.key, "private/");
+            assert_eq!(put.if_none_match.as_deref(), Some("*"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mkdir_skips_marker_probe_when_head_denied_on_marker_key() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_head_object_not_found();
+        backend.queue_put_object_ok();
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+
+        let status = with_test_auth_override(
+            |action, _, key| match action {
+                S3Action::PutObject => true,
+                S3Action::HeadObject => key == Some("photos/2024"),
+                _ => false,
+            },
+            driver.mkdir(7, "/bucket/photos/2024".to_string(), russh_sftp::protocol::FileAttributes::default()),
+        )
+        .await
+        .expect("HEAD allowed on the file key must not authorize probing the marker key");
+
+        assert!(matches!(status.status_code, StatusCode::Ok));
+        let head_calls = backend.head_object_calls();
+        assert_eq!(head_calls.len(), 1, "only the authorized file key may be probed");
+        assert_eq!(head_calls[0].key, "photos/2024");
+        assert_eq!(backend.put_object_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mkdir_implicit_directory_probe_handles_prefix_scoped_head_grants() {
+        for (label, head_grant_key, expected_head_key) in [
+            ("marker-only", "photos/2024/", "photos/2024/"),
+            ("file-only", "photos/2024", "photos/2024"),
+        ] {
+            let backend = Arc::new(DummyBackend::new());
+            backend.queue_head_object_not_found();
+            backend.queue_list_objects_v2_ok_with_keys(&["photos/2024/file"]);
+            let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+            let error = with_test_auth_override(
+                move |action, _, key| match action {
+                    S3Action::PutObject | S3Action::ListBucket => true,
+                    S3Action::HeadObject => key == Some(head_grant_key),
+                    _ => false,
+                },
+                driver.mkdir(10, "/bucket/photos/2024".to_string(), russh_sftp::protocol::FileAttributes::default()),
+            )
+            .await
+            .expect_err("an implicit directory must fail when ListBucket can see it");
+            assert!(matches!(StatusCode::from(error), StatusCode::Failure), "{label}");
+            let heads = backend.head_object_calls();
+            assert_eq!(heads.len(), 1, "{label}");
+            assert_eq!(heads[0].key, expected_head_key, "{label}");
+            assert_eq!(backend.list_objects_calls().len(), 1, "{label}");
+            assert!(backend.put_object_calls().is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mkdir_list_authorization_outage_fails_closed() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_head_object_not_found();
+        backend.queue_head_object_not_found();
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+        let error = with_test_auth_unavailable_for(S3Action::ListBucket, async {
+            with_test_auth_override(
+                |action, _, _| matches!(action, S3Action::PutObject | S3Action::HeadObject),
+                driver.mkdir(11, "/bucket/photos/2024".to_string(), russh_sftp::protocol::FileAttributes::default()),
+            )
+            .await
+        })
+        .await
+        .expect_err("list authorization outage must fail closed");
+        assert!(matches!(StatusCode::from(error), StatusCode::Failure));
+        assert!(backend.list_objects_calls().is_empty());
+        assert!(backend.put_object_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mkdir_existing_marker_file_and_implicit_directory_fail() {
+        for (label, queues) in [("marker", "marker"), ("file", "file"), ("implicit", "implicit")] {
+            let backend = Arc::new(DummyBackend::new());
+            match queues {
+                "marker" => {
+                    backend.queue_head_object_not_found();
+                    backend.queue_head_object_ok(0, None);
+                }
+                "file" => {
+                    backend.queue_head_object_ok(0, None);
+                }
+                _ => {
+                    backend.queue_head_object_not_found();
+                    backend.queue_head_object_not_found();
+                    backend.queue_list_objects_v2_ok_with_keys(&["photos/2024/file"]);
+                }
+            }
+            let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+            let error = with_test_auth_override(
+                |_, _, _| true,
+                driver.mkdir(5, "/bucket/photos/2024".to_string(), russh_sftp::protocol::FileAttributes::default()),
+            )
+            .await
+            .expect_err("MKDIR on an existing path must fail");
+            assert!(matches!(StatusCode::from(error), StatusCode::Failure), "{label}");
+            assert!(backend.put_object_calls().is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mkdir_existing_bucket_fails() {
+        let backend = Arc::new(DummyBackend::new());
+        backend.queue_head_bucket_ok();
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+
+        let error = with_test_auth_override(
+            |_, _, _| true,
+            driver.mkdir(6, "/bucket".to_string(), russh_sftp::protocol::FileAttributes::default()),
+        )
+        .await
+        .expect_err("MKDIR on an existing bucket must fail");
+
+        assert!(matches!(StatusCode::from(error), StatusCode::Failure));
+        assert!(backend.create_bucket_calls().is_empty());
+        assert!(
+            backend.create_bucket_if_absent_calls().is_empty(),
+            "existing bucket must fail before falling through to create_bucket_if_absent"
+        );
+    }
+
+    #[tokio::test]
+    async fn mkdir_bucket_write_only_uses_create_only_and_reports_conflict() {
+        let backend = Arc::new(DummyBackend::new());
+        // A write-only caller must not probe HeadBucket: if it did, this
+        // queued Ok would turn the first create into a conflict.
+        backend.queue_head_bucket_ok();
+        backend.queue_create_bucket_ok();
+        backend.queue_create_bucket_err(DummyError::BucketAlreadyExists("bucket".to_string()));
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+
+        with_test_auth_override(|action, _, _| matches!(action, S3Action::CreateBucket), async {
+            driver
+                .mkdir(8, "/bucket".to_string(), russh_sftp::protocol::FileAttributes::default())
+                .await
+                .expect("first bucket create");
+            let error = driver
+                .mkdir(9, "/bucket".to_string(), russh_sftp::protocol::FileAttributes::default())
+                .await
+                .expect_err("conflicting bucket create");
+            assert_eq!(StatusCode::from(error), StatusCode::Failure);
+        })
+        .await;
+
+        assert_eq!(backend.create_bucket_if_absent_calls(), vec!["bucket".to_string(), "bucket".to_string()]);
+        assert!(backend.create_bucket_calls().is_empty());
     }
 
     #[tokio::test]
     async fn rmdir_subdir_deletes_trailing_slash_client_key() {
         let backend = Arc::new(DummyBackend::new());
+        backend.queue_list_objects_v2_ok(rustfs_gateway_types::dto::ListObjectsV2Output {
+            contents: vec![rustfs_gateway_types::dto::Object {
+                key: rustfs_gateway_types::ObjectKey::new("photos/2024/".to_string()).expect("marker key"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
         backend.queue_delete_object_ok();
         let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
         let authorized = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -911,6 +1173,19 @@ mod tests {
                 ("s3:DeleteObject", "bucket".to_string(), Some("photos/2024/".to_string())),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn rmdir_missing_subdir_returns_no_such_file_without_deleting() {
+        let backend = Arc::new(DummyBackend::new());
+        let mut driver = build_driver(Arc::clone(&backend), TEST_PART_SIZE);
+
+        let error = with_test_auth_override(|_, _, _| true, driver.rmdir(4, "/bucket/missing-dir".to_string()))
+            .await
+            .expect_err("RMDIR of a missing directory must report NoSuchFile");
+
+        assert_eq!(StatusCode::from(error), StatusCode::NoSuchFile);
+        assert!(backend.delete_object_calls().is_empty(), "missing directory must not issue DeleteObject");
     }
 
     #[tokio::test]

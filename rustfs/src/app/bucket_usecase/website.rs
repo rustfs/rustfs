@@ -303,14 +303,16 @@ mod tests {
                     },
                     extensions,
                 );
-                authorize_bucket_config_mutation(
-                    &server,
-                    &mut envelope,
-                    &bucket,
-                    Action::S3Action(S3Action::PutBucketPolicyAction),
-                )
-                .await
-                .expect("owner authorization captures the original incarnation");
+                let action = match (method.clone(), query) {
+                    (http::Method::PUT, "accelerate") => S3Action::PutBucketAccelerateConfigurationAction,
+                    (http::Method::PUT, "requestPayment") => S3Action::PutBucketRequestPaymentAction,
+                    (http::Method::PUT, "website") => S3Action::PutBucketWebsiteAction,
+                    (http::Method::DELETE, "website") => S3Action::DeleteBucketWebsiteAction,
+                    _ => unreachable!("only core bucket configuration mutations"),
+                };
+                authorize_bucket_config_mutation(&server, &mut envelope, &bucket, Action::S3Action(action))
+                    .await
+                    .expect("owner authorization captures the original incarnation");
                 store
                     .delete_bucket(&bucket, &DeleteBucketOptions::default())
                     .await

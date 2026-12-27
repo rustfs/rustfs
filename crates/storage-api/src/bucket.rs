@@ -368,6 +368,9 @@ pub struct MakeBucketOptions {
     pub versioning_enabled: bool,
     /// Force creation even if bucket already exists.
     pub force_create: bool,
+    /// Reject creation when the bucket already exists instead of treating it as idempotent.
+    #[serde(default)]
+    pub create_only: bool,
     /// Optional creation timestamp.
     pub created_at: Option<OffsetDateTime>,
     /// Skip acquiring namespace lock.

@@ -96,6 +96,22 @@ fn refuse(status: StatusCode, reason: &'static str, detail: impl std::fmt::Displ
     reply(status, reason)
 }
 
+fn map_shard_read_error(error: std::io::Error) -> Response<Body> {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            let mut response = reply(StatusCode::NOT_FOUND, "file not found");
+            response.headers_mut().insert(
+                rustfs_rio::INTERNODE_DISK_ERROR_HEADER,
+                HeaderValue::from_static(rustfs_rio::INTERNODE_FILE_NOT_FOUND),
+            );
+            response
+        }
+        std::io::ErrorKind::InvalidInput => refuse(StatusCode::BAD_REQUEST, "bad_path", error),
+        std::io::ErrorKind::PermissionDenied => refuse(StatusCode::FORBIDDEN, "path_outside_volume", error),
+        _ => refuse(StatusCode::INTERNAL_SERVER_ERROR, "read_failed", error),
+    }
+}
+
 /// Lowercase hex SHA-256 of `bytes`.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_simd::encode_to_string(Sha256::digest(bytes), hex_simd::AsciiCase::Lower)
@@ -234,20 +250,21 @@ pub(crate) fn handle_read_file_nixl(req: Request<Incoming>) -> BoxFuture<'static
         let Disk::Local(local) = disk.as_ref() else {
             return refuse(StatusCode::BAD_REQUEST, "disk_not_local", &query.disk);
         };
-        let path = match local.get_object_path_if_local(&query.volume, &query.path) {
-            Ok(path) => path,
-            Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_path", error),
-        };
+        let local = local.get_disk();
+        if let Err(error) = local.validate_shard_for_read(&query.volume, &query.path) {
+            return refuse(StatusCode::BAD_REQUEST, "bad_path", error);
+        }
 
         let chunk = match server.reserve(STAGING_WAIT).await {
             Ok(chunk) => chunk,
             Err(error) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "staging_exhausted", error),
         };
-        let (offset, length, key) = (query.offset, query.length, query.path.clone());
+        let (offset, length) = (query.offset, query.length);
+        let path = query.path.clone();
         let read = tokio::task::spawn_blocking(move || -> std::io::Result<rustfs_nixl::StagingChunk> {
             use std::os::unix::fs::FileExt;
             let mut chunk = chunk;
-            let file = super::open_shard_contained(&path, &key)?;
+            let file = local.open_shard_for_read(&query.volume, &path)?;
             let spare = chunk.spare_mut().map_err(std::io::Error::other)?;
             let dst = &mut spare[..length];
             let mut filled = 0;
@@ -264,18 +281,7 @@ pub(crate) fn handle_read_file_nixl(req: Request<Incoming>) -> BoxFuture<'static
         .await;
         let chunk = match read {
             Ok(Ok(chunk)) => chunk,
-            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut response = reply(StatusCode::NOT_FOUND, "file not found");
-                response.headers_mut().insert(
-                    rustfs_rio::INTERNODE_DISK_ERROR_HEADER,
-                    HeaderValue::from_static(rustfs_rio::INTERNODE_FILE_NOT_FOUND),
-                );
-                return response;
-            }
-            Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                return refuse(StatusCode::FORBIDDEN, "path_outside_volume", error);
-            }
-            Ok(Err(error)) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "read_failed", error),
+            Ok(Err(error)) => return map_shard_read_error(error),
             Err(error) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "read_task_failed", error),
         };
 
@@ -403,8 +409,8 @@ pub(crate) fn handle_write_file_nixl(req: Request<Incoming>) -> BoxFuture<'stati
 #[cfg(test)]
 mod tests {
     use super::{
-        NIXL_METADATA_HEADER, extract_verified_metadata, finish_segment_file, sha256_hex, validate_final_write_size,
-        validate_segment_offset,
+        NIXL_METADATA_HEADER, extract_verified_metadata, finish_segment_file, map_shard_read_error, sha256_hex,
+        validate_final_write_size, validate_segment_offset,
     };
     use http::{HeaderMap, HeaderValue, StatusCode};
     use std::pin::Pin;
@@ -480,6 +486,25 @@ mod tests {
             extract_verified_metadata(&headers, "rustfs-peer-2", &valid_md).expect("matching metadata");
         assert_eq!(verified_header, encoded);
         assert_eq!(hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower), valid_md);
+    }
+
+    #[test]
+    fn shard_read_errors_map_to_http_responses() {
+        let missing = map_shard_read_error(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            missing
+                .headers()
+                .get(rustfs_rio::INTERNODE_DISK_ERROR_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(rustfs_rio::INTERNODE_FILE_NOT_FOUND)
+        );
+        let invalid = map_shard_read_error(std::io::Error::new(std::io::ErrorKind::InvalidInput, "noncanonical"));
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let denied = map_shard_read_error(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "escape"));
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let other = map_shard_read_error(std::io::Error::other("io"));
+        assert_eq!(other.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
