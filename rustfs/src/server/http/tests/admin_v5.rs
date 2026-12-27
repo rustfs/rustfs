@@ -1229,7 +1229,13 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             .is_some_and(|ctx| !ctx.lock_manager().is_disabled());
         assert_eq!(methods.iter().any(|method| method == "DeleteGroup"), namespace_locks);
         let settings_write = namespace_locks && !env.ecstore.id.is_nil();
-        for method in ["UpdateStorageUnits", "UpdateModuleSwitches"] {
+        for method in [
+            "UpdateStorageUnits",
+            "UpdateModuleSwitches",
+            "CreatePluginInstance",
+            "UpdatePluginInstance",
+            "DeletePluginInstance",
+        ] {
             assert_eq!(methods.iter().any(|m| m == method), settings_write);
         }
         let lock_methods = ["ListLocks", "ForceUnlock"];

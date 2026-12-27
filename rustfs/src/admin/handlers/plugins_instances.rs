@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(super) mod reads_v5;
+pub(super) mod writes_v5;
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::{

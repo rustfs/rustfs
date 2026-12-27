@@ -1345,6 +1345,57 @@
             "$ref": "#/components/responses/Error"
           }
         }
+      },
+      "post": {
+        "operationId": "CreatePluginInstance",
+        "description": "Create an instance. A duplicate instance returns 409 PLUGIN_INSTANCE_ALREADY_EXISTS. Requires admin:SetBucketTarget globally and on the canonical ID, a single node with namespace locks, and an enabled module. Only installed built-in target kinds and named server-config instances are writable. With requestId, the same caller may replay an identical request. If runtime reload fails after commit, a 503 response does not undo the persisted change. Read the current instance before any new attempt.",
+        "parameters": [
+          {
+            "name": "instanceId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Canonical instance ID such as builtin:webhook:notify:primary."
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePluginInstanceRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved instance. Without admin:GetBucketTarget on the directory and instance, keyValues is empty.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginInstance"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
       }
     },
     "/pluginInstances/{instance}": {
@@ -1370,6 +1421,120 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PluginInstance"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "UpdatePluginInstance",
+        "description": "Apply only the listed keys in the selected fields. Requires the current GetPluginInstance etag and the exact path resource in name. Changing a destination or trust settings cannot implicitly move existing credentials. A stale generation returns 409 ETAG_MISMATCH. Requires admin:SetBucketTarget globally and on the canonical ID, a single node with namespace locks, and an enabled module. Only installed built-in target kinds and named server-config instances are writable. With requestId, the same caller may replay an identical request. If runtime reload fails after commit, a 503 response does not undo the persisted change. Read the current instance before any new attempt.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance",
+            "required": true,
+            "description": "The exact v4 canonical ID, e.g. builtin:webhook:notify:primary, encoded once as a single path segment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "keyValues",
+                "secrets",
+                "keyValues,secrets",
+                "secrets,keyValues"
+              ]
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePluginInstanceRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved instance. Without admin:GetBucketTarget on the directory and instance, keyValues is empty.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginInstance"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "DeletePluginInstance",
+        "description": "Delete an instance using the current GetPluginInstance etag. No body. A referenced notification target cannot be deleted. A stale generation returns 409 ETAG_MISMATCH. Requires admin:SetBucketTarget globally and on the canonical ID, a single node with namespace locks, and an enabled module. Only installed built-in target kinds and named server-config instances are writable. With requestId, the same caller may replay an identical request. If runtime reload fails after commit, a 503 response does not undo the persisted change. Read the current instance before any new attempt.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance",
+            "required": true,
+            "description": "The exact v4 canonical ID, e.g. builtin:webhook:notify:primary, encoded once as a single path segment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "etag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Instance deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
                 }
               }
             }
@@ -9806,6 +9971,73 @@
               "DISABLED"
             ],
             "description": "DISABLED indicates a disabled instance. UNKNOWN makes no connectivity claim. Reading this directory never probes the endpoint."
+          }
+        }
+      },
+      "CreatePluginInstanceRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "plugin",
+          "keyValues"
+        ],
+        "properties": {
+          "plugin": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Installed plugin resource, for example plugins/builtin:webhook."
+          },
+          "keyValues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            },
+            "description": "Public target settings. Each key may appear only once across both fields."
+          },
+          "secrets": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            },
+            "writeOnly": true,
+            "description": "Only manifest-declared secrets. The masked placeholder is invalid on create."
+          }
+        }
+      },
+      "UpdatePluginInstanceRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Exact pluginInstances/{instance} resource."
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "keyValues": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            },
+            "description": "Public keys only. An existing ***redacted*** secret from GetPluginInstance can be echoed to preserve it."
+          },
+          "secrets": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            },
+            "writeOnly": true,
+            "description": "Only keys declared secret by the manifest. Omitted secrets retain their values."
           }
         }
       },

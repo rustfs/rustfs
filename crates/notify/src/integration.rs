@@ -384,6 +384,11 @@ impl NotificationSystem {
             .await
     }
 
+    /// Check the same bucket rule authority used when removing a configured notification target.
+    pub async fn is_target_bound(&self, id: &TargetID) -> bool {
+        self.services.config_manager.is_target_bound(id).await
+    }
+
     /// Reloads the configuration
     pub async fn reload_config(&self, new_config: Config) -> Result<(), NotificationError> {
         self.services.config_manager.reload_config(new_config).await

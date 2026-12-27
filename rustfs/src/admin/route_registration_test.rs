@@ -156,6 +156,17 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
             "/v5/pluginInstances/{instance}",
             "/v5/pluginInstances/builtin:webhook:notify:primary",
         ),
+        admin_route(Method::POST, "/v5/pluginInstances"),
+        admin_route_sample(
+            Method::PATCH,
+            "/v5/pluginInstances/{instance}",
+            "/v5/pluginInstances/builtin:webhook:notify:primary",
+        ),
+        admin_route_sample(
+            Method::DELETE,
+            "/v5/pluginInstances/{instance}",
+            "/v5/pluginInstances/builtin:webhook:notify:primary",
+        ),
         admin_route(Method::GET, "/v5/auditTargets"),
         admin_route(Method::GET, "/v5/notificationTargets"),
         admin_route_sample(
@@ -1404,6 +1415,21 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
             assert_eq!(responses["default"]["$ref"], "#/components/responses/Error", "{name}");
         }
     }
+}
+
+#[test]
+#[serial]
+fn disabling_plugin_detail_keeps_create_but_removes_conditional_writes() {
+    let mut router = registered_admin_router();
+    router.disable_v5_methods(&["GetPluginInstance".into()]).unwrap();
+    let path = "/rustfs/admin/v5/pluginInstances/builtin:webhook:notify:primary";
+    for method in [Method::GET, Method::PATCH, Method::DELETE] {
+        assert!(!router.contains_compatible_route(method, path));
+    }
+    assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/pluginInstances"));
+    assert!(
+        router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v4/plugins/instances/builtin:webhook:notify:primary")
+    );
 }
 
 #[test]

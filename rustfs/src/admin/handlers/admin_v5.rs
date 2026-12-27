@@ -90,6 +90,7 @@ use super::{
         GetPluginInstanceV5Handler, ListExtensionInstancesV5Handler, ListExtensionsV5Handler, ListPluginInstancesV5Handler,
         ListPluginsV5Handler,
     },
+    plugins_instances::writes_v5::{CreatePluginInstanceV5Handler, DeletePluginInstanceV5Handler, UpdatePluginInstanceV5Handler},
     policies::bindings_v5::{
         SearchPolicyBindingsV5Handler,
         edit::{AttachPoliciesV5Handler, DetachPoliciesV5Handler, ReplacePolicyBindingsV5Handler},
@@ -706,6 +707,21 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/pluginInstances/{instance}",
         AdminOperation(&GetPluginInstanceV5Handler),
     )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pluginInstances",
+        AdminOperation(&CreatePluginInstanceV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/pluginInstances/{instance}",
+        AdminOperation(&UpdatePluginInstanceV5Handler),
+    )?;
+    router.insert(
+        Method::DELETE,
+        "/rustfs/admin/v5/pluginInstances/{instance}",
+        AdminOperation(&DeletePluginInstanceV5Handler),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/auditTargets", AdminOperation(&ListAuditTargetsV5Handler))?;
     router.insert(
         Method::GET,
@@ -1265,6 +1281,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "PluginInstanceAlreadyExists" {
+        let body = error_details(
+            status,
+            "ALREADY_EXISTS",
+            "PLUGIN_INSTANCE_ALREADY_EXISTS",
+            "The plugin instance already exists.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "TierAlreadyExists" {
         let body = error_details(status, "ALREADY_EXISTS", "TIER_ALREADY_EXISTS", "The tier already exists.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -1507,6 +1532,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListPlugins",
         "ListPluginInstances",
         "GetPluginInstance",
+        "CreatePluginInstance",
+        "UpdatePluginInstance",
+        "DeletePluginInstance",
         "ListAuditTargets",
         "ListNotificationTargets",
         "ListTargetSubscriptions",
@@ -1771,6 +1799,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         })
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
         .filter(|name| *name != "UpdateKmsConfig" || !disabled.iter().any(|method| method == "GetKmsConfig"))
+        .filter(|name| {
+            !matches!(*name, "UpdatePluginInstance" | "DeletePluginInstance")
+                || !disabled.iter().any(|method| method == "GetPluginInstance")
+        })
         .filter(|name| *name != "UpdateStorageUnits" || !disabled.iter().any(|method| method == "GetStorageUnits"))
         .filter(|name| *name != "UpdateModuleSwitches" || !disabled.iter().any(|method| method == "GetModuleSwitches"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
@@ -1913,8 +1945,16 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
             methods.retain(|method| *method != "DeleteGroup");
         }
         if !can_write_local_settings(store) {
-            methods
-                .retain(|method| !matches!(*method, "UpdateStorageUnits" | "UpdateModuleSwitches") && !is_policy_write(method));
+            methods.retain(|method| {
+                !matches!(
+                    *method,
+                    "UpdateStorageUnits"
+                        | "UpdateModuleSwitches"
+                        | "CreatePluginInstance"
+                        | "UpdatePluginInstance"
+                        | "DeletePluginInstance"
+                ) && !is_policy_write(method)
+            });
         }
         if !super::diagnostics::locks_v5::supported(store).await {
             methods.retain(|method| !matches!(*method, "ListLocks" | "ForceUnlock"));
@@ -2341,6 +2381,20 @@ mod tests {
         assert!(!local_methods(&["GetModuleSwitches".to_owned()]).contains(&"UpdateModuleSwitches"));
         assert!(local_methods(&["UpdateModuleSwitches".to_owned()]).contains(&"GetModuleSwitches"));
         assert!(!cluster_methods(&[]).contains(&"UpdateModuleSwitches"));
+    }
+
+    #[test]
+    fn plugin_versions_are_required_only_for_conditional_mutations() {
+        let disabled = local_methods(&["GetPluginInstance".to_owned()]);
+        assert!(disabled.contains(&"CreatePluginInstance"));
+        assert!(disabled.contains(&"ListPluginInstances"));
+        for method in ["UpdatePluginInstance", "DeletePluginInstance"] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(!disabled.contains(&method));
+            assert!(local_methods(&[method.to_owned()]).contains(&"GetPluginInstance"));
+            assert!(!cluster_methods(&[]).contains(&method));
+        }
+        assert!(!cluster_methods(&[]).contains(&"CreatePluginInstance"));
     }
 
     #[test]

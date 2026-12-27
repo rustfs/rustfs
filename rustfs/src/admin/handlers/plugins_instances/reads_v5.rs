@@ -132,12 +132,12 @@ struct Tag {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PluginInstance {
+pub(super) struct PluginInstance {
     name: String,
     plugin: String,
     key_values: Vec<Tag>,
     state: &'static str,
-    etag: String,
+    pub(super) etag: String,
 }
 
 #[derive(Serialize)]
@@ -220,14 +220,18 @@ impl Operation for ListPluginsV5Handler {
 
 // Preserve the v4 directory gate. Resource and NotResource additionally apply
 // to the same canonical instance ID for extension and plugin projections.
-async fn require_target(req: &AdminRequest, id: &str) -> S3Result<()> {
+pub(super) async fn require_target(req: &AdminRequest, id: &str) -> S3Result<()> {
+    require_action(req, id, AdminAction::GetBucketTargetAction).await
+}
+
+pub(super) async fn require_action(req: &AdminRequest, id: &str, action: AdminAction) -> S3Result<()> {
     let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
     let caller = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
     authorize_authenticated_admin_envelope_with_context_and_scope(
         req.envelope(),
         caller,
         info.is_owner && caller.session_token.is_empty() && !caller.is_service_account(),
-        vec![Action::AdminAction(AdminAction::GetBucketTargetAction)],
+        vec![Action::AdminAction(action)],
         AdminResourceScope::bucket(id),
     )
     .await
@@ -256,7 +260,7 @@ fn state(instance: &TargetInstanceReadModel) -> &'static str {
     if instance.enabled { "UNKNOWN" } else { "DISABLED" }
 }
 
-fn instance_domain(id: &str) -> Option<PluginContractDomain> {
+pub(super) fn instance_domain(id: &str) -> Option<PluginContractDomain> {
     let mut parts = id.rsplitn(3, ':');
     parts.next().filter(|id| valid_id(id))?;
     let domain = parts.next()?;
@@ -270,7 +274,7 @@ fn instance_domain(id: &str) -> Option<PluginContractDomain> {
 
 // Only inspect runtime registrations. The v4 health snapshot actively probes
 // targets and can make a single directory read contact every destination.
-async fn registrations(app: &AppContext, domain: PluginContractDomain) -> Vec<TargetID> {
+pub(super) async fn registrations(app: &AppContext, domain: PluginContractDomain) -> Vec<TargetID> {
     if module_disabled_block_reason(domain, "listing plugin instances").is_some() {
         return Vec::new();
     }
@@ -365,7 +369,7 @@ impl From<TargetInstanceReadModel> for ExtensionInstance {
     }
 }
 
-fn revision_key(app: &AppContext) -> S3Result<Zeroizing<Vec<u8>>> {
+pub(super) fn revision_key(app: &AppContext) -> S3Result<Zeroizing<Vec<u8>>> {
     let root = app.action_credentials().get().ok_or_else(unavailable)?;
     let key = Zeroizing::new(root.secret_key.into_bytes());
     if key.is_empty() {
@@ -374,8 +378,13 @@ fn revision_key(app: &AppContext) -> S3Result<Zeroizing<Vec<u8>>> {
     Ok(key)
 }
 
+pub(super) fn public_value(value: &str) -> bool {
+    !url::Url::parse(value)
+        .is_ok_and(|u| !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some())
+}
+
 impl PluginInstance {
-    fn project(mut instance: TargetInstanceReadModel, generation: Option<Uuid>, key: &[u8]) -> S3Result<Self> {
+    pub(super) fn project(mut instance: TargetInstanceReadModel, generation: Option<Uuid>, key: &[u8]) -> S3Result<Self> {
         let context = plugin_instance_domain_context(instance.domain.into());
         let spec = context
             .specs
@@ -401,11 +410,7 @@ impl PluginInstance {
         let mut key_values = map_instance_config(instance.config, spec.secret_fields)
             .into_iter()
             .filter(|(key, _)| spec.valid_keys.contains(&key.as_str()))
-            .filter(|(_, value)| {
-                !url::Url::parse(value).is_ok_and(|u| {
-                    !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some()
-                })
-            })
+            .filter(|(_, value)| public_value(value))
             .map(|(key, value)| Tag { key, value })
             .collect::<Vec<_>>();
         key_values.sort_unstable_by(|a, b| a.key.cmp(&b.key));
