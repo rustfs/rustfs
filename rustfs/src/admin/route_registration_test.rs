@@ -152,6 +152,14 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         ),
         admin_route_sample(Method::GET, "/v5/configSchemas/{schema}", "/v5/configSchemas/scanner"),
         admin_route(Method::GET, "/v5/configRevisions"),
+        admin_route(Method::GET, "/v5/configuration"),
+        admin_route(Method::PATCH, "/v5/configuration"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/configRevisions/{revision}:restore",
+            "/v5/configRevisions/22af8946-73b1-4d42-89b4-e3656d2a64aa:restore",
+        ),
+        admin_route(Method::POST, "/v5/configRevisions:purge"),
         admin_route(Method::GET, "/v5/storageUnits"),
         admin_route(Method::PATCH, "/v5/storageUnits"),
         admin_route_sample(Method::GET, "/v5/buckets/{bucket}/kvOverview", "/v5/buckets/photos/kvOverview"),
@@ -1799,6 +1807,48 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
         assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/kms/keys/delete"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/cancel-deletion"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/rotate"));
+    }
+}
+
+#[test]
+#[serial]
+fn configuration_routes_keep_legacy_access_and_drop_dependents() {
+    let config = "/rustfs/admin/v5/configuration";
+    let restore = "/rustfs/admin/v5/configRevisions/22af8946-73b1-4d42-89b4-e3656d2a64aa:restore";
+    let purge = "/rustfs/admin/v5/configRevisions:purge";
+    for disabled in [
+        "GetConfiguration",
+        "GetOperation",
+        "GetConfigSchema",
+        "ListConfigRevisions",
+        "UpdateConfiguration",
+        "PurgeConfigRevisions",
+        "RestoreConfigRevision",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).unwrap();
+        let visible = disabled != "GetConfiguration";
+        assert_eq!(router.contains_compatible_route(Method::GET, config), visible);
+        assert_eq!(
+            router.contains_compatible_route(Method::PATCH, config),
+            visible && !matches!(disabled, "UpdateConfiguration" | "GetConfigSchema")
+        );
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, restore),
+            visible
+                && !matches!(
+                    disabled,
+                    "RestoreConfigRevision" | "GetOperation" | "GetConfigSchema" | "ListConfigRevisions"
+                )
+        );
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, purge),
+            visible && !matches!(disabled, "PurgeConfigRevisions" | "ListConfigRevisions")
+        );
+        assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/config"));
+        assert!(router.contains_compatible_route(Method::PUT, "/rustfs/admin/v3/config"));
+        assert!(router.contains_compatible_route(Method::PUT, "/rustfs/admin/v3/restore-config-history-kv"));
+        assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/clear-config-history-kv"));
     }
 }
 

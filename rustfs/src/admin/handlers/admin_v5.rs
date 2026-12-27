@@ -38,7 +38,13 @@ use super::{
     bucket_usage_v5::GetBucketUsageV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
     config_admin::reads_v5::{GetConfigSchemaV5Handler, GetConfigSectionV5Handler, ListConfigRevisionsV5Handler},
-    config_admin::writes_v5::{ResetConfigSectionV5Handler, UpdateConfigSectionV5Handler},
+    config_admin::writes_v5::{
+        ResetConfigSectionV5Handler, UpdateConfigSectionV5Handler,
+        configuration::{
+            self, GetConfigurationV5Handler, PurgeConfigRevisionsV5Handler, RestoreConfigRevisionV5Handler,
+            UpdateConfigurationV5Handler,
+        },
+    },
     decommission_v5::{CancelDecommissionV5Handler, ClearDecommissionV5Handler, CreateDecommissionV5Handler},
     delete_residue_v5::{DiscardDeleteResidueV5Handler, GetDeleteResidueV5Handler, ListDeleteResiduesV5Handler},
     diagnostics::locks_v5::{ForceUnlockV5Handler, ListLocksV5Handler},
@@ -834,6 +840,22 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/policyBindings:replace",
         AdminOperation(&ReplacePolicyBindingsV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/configuration", AdminOperation(&GetConfigurationV5Handler))?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/configuration",
+        AdminOperation(&UpdateConfigurationV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/configRevisions/{revision}:restore",
+        AdminOperation(&RestoreConfigRevisionV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/configRevisions:purge",
+        AdminOperation(&PurgeConfigRevisionsV5Handler),
     )?;
     router.insert(
         Method::GET,
@@ -1911,6 +1933,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "AttachPolicies",
         "DetachPolicies",
         "ReplacePolicyBindings",
+        "GetConfiguration",
+        "UpdateConfiguration",
+        "RestoreConfigRevision",
+        "PurgeConfigRevisions",
         "GetConfigSection",
         "UpdateConfigSection",
         "ResetConfigSection",
@@ -2274,6 +2300,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
             !matches!(*name, "UpdateNotificationTarget" | "DeleteNotificationTarget")
                 || !disabled.iter().any(|method| method == "ListNotificationTargets")
         })
+        .filter(|name| !configuration::dependency_disabled(name, disabled))
         .filter(|name| {
             !matches!(*name, "UpdateConfigSection" | "ResetConfigSection")
                 || !disabled
@@ -2498,6 +2525,10 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                 !matches!(
                     *method,
                     "UpdateStorageUnits"
+                        | "GetConfiguration"
+                        | "UpdateConfiguration"
+                        | "RestoreConfigRevision"
+                        | "PurgeConfigRevisions"
                         | "UpdateConfigSection"
                         | "ResetConfigSection"
                         | "UpdateKmsKey"
@@ -2868,6 +2899,29 @@ mod tests {
                 assert_eq!(common.contains(&read), read != disabled);
             }
         }
+    }
+
+    #[test]
+    fn configuration_requires_local_observation_and_all_write_dependencies() {
+        for method in [
+            "GetConfiguration",
+            "UpdateConfiguration",
+            "RestoreConfigRevision",
+            "PurgeConfigRevisions",
+        ] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            assert!(!local_methods(&[method.into()]).contains(&method));
+        }
+        for method in ["UpdateConfiguration", "RestoreConfigRevision", "PurgeConfigRevisions"] {
+            assert!(!local_methods(&["GetConfiguration".into()]).contains(&method));
+        }
+        let no_history = local_methods(&["ListConfigRevisions".into()]);
+        assert!(no_history.contains(&"UpdateConfiguration"));
+        assert!(!no_history.contains(&"RestoreConfigRevision") && !no_history.contains(&"PurgeConfigRevisions"));
+        let no_status = local_methods(&["GetOperation".into()]);
+        assert!(no_status.contains(&"PurgeConfigRevisions"));
+        assert!(!no_status.contains(&"RestoreConfigRevision"));
     }
 
     #[test]

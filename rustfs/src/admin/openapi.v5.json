@@ -330,7 +330,7 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read an authorized operation by its returned name. Recheck the original permissions, resource and credential, including transition recovery and site membership. A missing or expired receipt returns 404.",
+        "description": "Read an authorized operation by its returned name. Configuration restore results require the original caller, admin:ConfigUpdate and any federation authority required by that restore. Recheck the original permissions, resource and credential, including transition recovery and site membership. A missing or expired receipt returns 404.",
         "parameters": [
           {
             "name": "operation",
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|create-iam-export|create-iam-import|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|restore-config-revision|create-iam-export|create-iam-import|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -468,6 +468,149 @@
           },
           "409": { "$ref": "#/components/responses/Error" },
           "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/configuration": {
+      "get": {
+        "operationId": "GetConfiguration",
+        "description": "Requires admin:ConfigUpdate on one node with namespace locks. Returns the registered configuration sections with sensitive values withheld. The etag includes the current persisted generation and history membership. The active revision identifies the startup settings combined with the scopes accepted by local workers.",
+        "responses": {
+          "200": {
+            "description": "Configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Configuration"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "UpdateConfiguration",
+        "description": "Requires admin:ConfigUpdate on one node with namespace locks. An effective OpenID change additionally requires admin:ManageOpenIDConfig. A stale Configuration.etag returns 409 ETAG_MISMATCH. Do not reuse a requestId for different input. Requires GetConfiguration and GetConfigSchema. Submit one entry per existing writable section. Commit all specified scanner, heal, storage_class, s3vectors_maintenance and identity_openid fields in one transaction. Omitted keys retain their values. Target changes use the dedicated APIs. If runtime application is uncertain, inspect the configuration before submitting another change.",
+        "parameters": [
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "sections"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateConfigurationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Configuration"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/configRevisions/{revision}:restore": {
+      "post": {
+        "operationId": "RestoreConfigRevision",
+        "description": "Requires admin:ConfigUpdate on one node with namespace locks. An effective OpenID change additionally requires admin:ManageOpenIDConfig. A stale Configuration.etag returns 409 ETAG_MISMATCH. Do not reuse a requestId for different input. Requires GetConfiguration, GetConfigSchema, ListConfigRevisions and GetOperation. Revalidate the original full snapshot against current section schemas, writable scopes and storage constraints. validateOnly returns a terminal, redacted configuration preview without persisting an operation or reserving the request ID. A committed restore returns an owner-only operation with a Configuration response.",
+        "parameters": [
+          {
+            "name": "revision",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreConfigRevisionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/configRevisions:purge": {
+      "post": {
+        "operationId": "PurgeConfigRevisions",
+        "description": "Requires admin:ConfigUpdate on one node with namespace locks. Requires GetConfiguration and ListConfigRevisions. Check the current Configuration.etag and the existence of each requested revision before deleting any history. A stale etag returns 409 ETAG_MISMATCH. Only the named revisions are removed. If deletion stopped partway, inspect the remaining revisions before proceeding.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PurgeConfigRevisionsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -11224,6 +11367,154 @@
           }
         }
       },
+      "Configuration": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "sections",
+          "activeRevision",
+          "restartRequired",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "configuration"
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigSection"
+            }
+          },
+          "activeRevision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Opaque identity of the local applied settings. Not a history resource name."
+          },
+          "restartRequired": {
+            "type": "boolean",
+            "description": "One or more restart-only scopes differ from the active settings."
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-f]{64}\"$"
+          }
+        }
+      },
+      "SectionInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "section",
+          "values"
+        ],
+        "properties": {
+          "section": {
+            "type": "string",
+            "pattern": "^configSections/(scanner|heal|storage_class|s3vectors_maintenance|identity_openid(:[^/]+)?)$"
+          },
+          "values": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "secrets": {
+            "type": "object",
+            "writeOnly": true,
+            "description": "Sensitive keys only. Empty values and redaction markers are invalid. Use reset for an explicit clear.",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "UpdateConfigurationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag",
+          "sections"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "configuration"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-f]{64}\"$"
+          },
+          "sections": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/components/schemas/SectionInput"
+            }
+          }
+        }
+      },
+      "RestoreConfigRevisionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag",
+          "validateOnly"
+        ],
+        "properties": {
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-f]{64}\"$"
+          },
+          "validateOnly": {
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "PurgeConfigRevisionsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revisions",
+          "etag",
+          "confirm"
+        ],
+        "properties": {
+          "revisions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^configRevisions/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-f]{64}\"$"
+          },
+          "confirm": {
+            "type": "boolean",
+            "const": true
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
       "ConfigSection": {
         "type": "object",
         "additionalProperties": false,
@@ -13624,6 +13915,9 @@
                 "$ref": "#/components/schemas/Rebalance"
               },
               {
+                "$ref": "#/components/schemas/Configuration"
+              },
+              {
                 "$ref": "#/components/schemas/KmsBackup"
               },
               {
@@ -13737,7 +14031,7 @@
           },
           "validateOnly": {
             "type": "boolean",
-            "description": "True for a scanner reset preview. No scanner state changed."
+            "description": "True for a scanner reset or configuration restore preview. No state changed."
           },
           "target": {"type": "string"},
           "state": {"type": "string", "enum": ["PENDING", "RUNNING", "STOPPING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "UNKNOWN"]},

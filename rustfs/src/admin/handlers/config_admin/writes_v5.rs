@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
+pub(in crate::admin) mod configuration;
 mod request;
 #[cfg(test)]
 mod tests;
@@ -45,6 +46,9 @@ struct Actor {
 
 impl Actor {
     async fn authorize(req: &AdminRequest) -> S3Result<Self> {
+        if req.credentials().is_none() {
+            return Err(s3_error!(AccessDenied));
+        }
         let (app, caller) = authorize_with_credentials(req, AdminAction::ConfigUpdateAdminAction).await?;
         if !can_write_local_settings(&app.object_store()) {
             return Err(unavailable());
@@ -101,9 +105,14 @@ impl Edit {
     }
 
     fn apply(&self, before: &ServerConfig) -> S3Result<ServerConfig> {
+        let mut config = before.clone();
+        self.apply_to(&mut config)?;
+        Ok(config)
+    }
+
+    fn apply_to(&self, config: &mut ServerConfig) -> S3Result<()> {
         let (subsystem, target) = selector(&self.id)?;
         let registered = defaults()?.get(subsystem).ok_or_else(missing)?;
-        let mut config = before.clone();
         let values = config
             .0
             .get_mut(subsystem)
@@ -118,7 +127,7 @@ impl Edit {
                 set_kvs_value(values, key, value);
             }
         }
-        Ok(config)
+        Ok(())
     }
 
     fn validate_provider(&self, before: &ServerConfig, after: &ServerConfig) -> S3Result<()> {

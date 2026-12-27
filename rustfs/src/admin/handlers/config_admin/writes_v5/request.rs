@@ -27,13 +27,13 @@ pub(super) struct PatchQuery {
 
 // Deserialize entries directly. A normal String map silently keeps the last
 // value on duplicate keys, including a second spelling using JSON escapes.
-fn present_map<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<String, String>, D::Error> {
+fn distinct_map<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<String, String>, D::Error> {
     struct Fields;
     impl<'input> Visitor<'input> for Fields {
         type Value = BTreeMap<String, String>;
 
         fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            fmt.write_str("nonempty configuration object with distinct keys")
+            fmt.write_str("configuration object with distinct keys")
         }
 
         fn visit_map<A: MapAccess<'input>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -43,13 +43,52 @@ fn present_map<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<Strin
                     return Err(A::Error::custom("duplicate configuration key"));
                 }
             }
-            if fields.is_empty() {
-                return Err(A::Error::custom("empty configuration object"));
-            }
             Ok(fields)
         }
     }
     de.deserialize_map(Fields)
+}
+
+fn present_map<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let fields = distinct_map(de)?;
+    if fields.is_empty() {
+        return Err(D::Error::custom("empty configuration object"));
+    }
+    Ok(fields)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SectionInput {
+    section: String,
+    #[serde(deserialize_with = "distinct_map")]
+    values: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "present_map")]
+    secrets: BTreeMap<String, String>,
+}
+
+impl SectionInput {
+    pub(super) fn edit(self, etag: &str) -> S3Result<Edit> {
+        let id = self.section.strip_prefix("configSections/").ok_or_else(invalid)?;
+        editable(id)?;
+        let mask = self
+            .values
+            .keys()
+            .map(|key| format!("values.{key}"))
+            .chain(self.secrets.keys().map(|key| format!("secrets.{key}")))
+            .collect::<Vec<_>>()
+            .join(",");
+        Edit::from_fields(
+            id.to_owned(),
+            &mask,
+            Patch {
+                name: self.section,
+                etag: etag.to_owned(),
+                values: self.values,
+                secrets: self.secrets,
+            },
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,7 +118,12 @@ fn path_id(path: &str, suffix: &str) -> S3Result<String> {
         .filter(|raw| valid_escapes(raw))
         .ok_or_else(invalid)?;
     let id = percent_decode_str(raw).decode_utf8().map_err(|_| invalid())?;
-    let (subsystem, _) = selector(&id)?;
+    editable(&id)?;
+    Ok(id.into_owned())
+}
+
+pub(super) fn editable(id: &str) -> S3Result<()> {
+    let (subsystem, _) = selector(id)?;
     // Target edits require destination and subscription checks performed by
     // the dedicated plugin operations. Do not route them through generic KV.
     if !matches!(
@@ -88,10 +132,10 @@ fn path_id(path: &str, suffix: &str) -> S3Result<String> {
     ) {
         return Err(invalid());
     }
-    Ok(id.into_owned())
+    Ok(())
 }
 
-fn valid_value(field: &Field, value: &str) -> bool {
+pub(super) fn valid_value(field: &Field, value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty()
         || trimmed != value
@@ -115,13 +159,16 @@ fn valid_value(field: &Field, value: &str) -> bool {
     }
 }
 
-fn valid_section_etag(etag: &str) -> bool {
+pub(super) fn valid_section_etag(etag: &str) -> bool {
     valid_etag(etag) && !etag.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 impl Edit {
     pub(super) fn patch(path: &str, mask: &str, body: Patch) -> S3Result<Self> {
-        let id = path_id(path, "")?;
+        Self::from_fields(path_id(path, "")?, mask, body)
+    }
+
+    fn from_fields(id: String, mask: &str, body: Patch) -> S3Result<Self> {
         if body.name != format!("configSections/{id}") || !valid_section_etag(&body.etag) {
             return Err(invalid());
         }
