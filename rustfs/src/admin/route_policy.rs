@@ -259,6 +259,19 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         LIST_USER_POLICIES,
         RouteRiskLevel::Sensitive,
     ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/policies", CREATE_POLICY, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Patch,
+        "/rustfs/admin/v5/policies/{policy}",
+        CREATE_POLICY,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Delete,
+        "/rustfs/admin/v5/policies/{policy}",
+        DELETE_POLICY,
+        RouteRiskLevel::High,
+    ),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/policies/{policy}",

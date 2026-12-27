@@ -135,7 +135,7 @@ fn checked_members(req: &AdminRequest, members: Vec<String>) -> S3Result<Vec<Str
     group_members(members, &root.access_key)
 }
 
-async fn standalone_write(
+pub(super) async fn standalone_write(
     store: Arc<ECStore>,
 ) -> S3Result<(SiteReplicationLifecycleGuard, tokio::sync::OwnedRwLockReadGuard<()>)> {
     // Take the site lifecycle lock, then pin the pool topology before any IAM

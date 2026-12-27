@@ -814,6 +814,57 @@
       }
     },
     "/policies": {
+      "post": {
+        "operationId": "CreatePolicy",
+        "description": "Create a previously unused policy with admin:CreatePolicy. An existing policy returns 409 POLICY_ALREADY_EXISTS. Remaining assignments return 412 POLICY_IN_USE. Requires a single server, namespace locks and inactive site replication. Optional requestId binds the caller, deployment, method and input.",
+        "parameters": [
+          {
+            "name": "policyId",
+            "in": "query",
+            "required": true,
+            "description": "One unambiguous local policy ID of at most 255 UTF-8 bytes. Built-ins are reserved.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePolicyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Policy identity and committed etag. Use GetPolicy to read the document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Policy"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
       "get": {
         "operationId": "ListPolicies",
         "description": "List built-in and custom policy names with admin:ListUserPolicies. Documents are omitted.",
@@ -847,6 +898,117 @@
       }
     },
     "/policies/{policy}": {
+      "patch": {
+        "operationId": "UpdatePolicy",
+        "description": "Replace the document with admin:CreatePolicy, preserving assignments. Send the exact resource name and the etag from a single-policy read. Stale etags return 409 ETAG_MISMATCH. Requires a single server, namespace locks and inactive site replication. Optional requestId binds the caller, deployment, method and input.",
+        "parameters": [
+          {
+            "name": "policy",
+            "in": "path",
+            "required": true,
+            "description": "Encode the original ID once as a single UTF-8 path segment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "document"
+              ]
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePolicyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Policy identity and committed etag. Use GetPolicy to read the document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Policy"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "DeletePolicy",
+        "description": "Delete a local policy with admin:DeletePolicy. No body. Bound policies return 412 POLICY_IN_USE. Stale etags return 409 ETAG_MISMATCH. Requires a single server, namespace locks and inactive site replication. Optional requestId binds the caller, deployment, method and input.",
+        "parameters": [
+          {
+            "name": "policy",
+            "in": "path",
+            "required": true,
+            "description": "Encode the original ID once as a single UTF-8 path segment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "etag",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Policy deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
       "get": {
         "operationId": "GetPolicy",
         "description": "Read a single policy document with admin:GetPolicy using the existing IAM export format.",
@@ -9014,13 +9176,56 @@
           "nextPageToken": {"type": "string", "minLength": 1}
         }
       },
+      "CreatePolicyRequest": {
+        "type": "object",
+        "required": [
+          "document"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "IAM policy with exact AWS field names. Version and a non-empty Statement array are required. Duplicate JSON members are rejected."
+          }
+        }
+      },
+      "UpdatePolicyRequest": {
+        "type": "object",
+        "required": [
+          "name",
+          "etag",
+          "document"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^policies/.+$"
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "document": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "IAM policy with exact AWS field names. Version and a non-empty Statement array are required. Duplicate JSON members are rejected."
+          }
+        }
+      },
       "Policy": {
         "type": "object",
-        "description": "Read-only policy record. The IAM index provides no write-safe policy revision.",
+        "description": "Policy summaries omit the document and etag. Write responses include the committed etag.",
         "required": ["name", "builtIn"],
         "properties": {
           "name": {"type": "string", "pattern": "^policies/.+$"},
           "builtIn": {"type": "boolean", "description": "True for a reserved built-in policy name. Matching is case-sensitive."},
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$",
+            "description": "Generation of this stored policy. Omitted for built-ins and when a safe revision is unavailable."
+          },
           "document": {
             "type": "object",
             "additionalProperties": true,

@@ -87,6 +87,7 @@ use super::{
     },
     operation_cancel_v5::{CancelOperationV5Handler, GetKmsRekeyStatusV5Handler},
     policies::bindings_v5::SearchPolicyBindingsV5Handler,
+    policies::mutations_v5::{CreatePolicyV5Handler, DeletePolicyV5Handler, UpdatePolicyV5Handler},
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pool_actions_v5::{
         CheckPoolConfigV5Handler, EnterPoolMaintenanceV5Handler, ExitPoolMaintenanceV5Handler, PreflightPoolReloadV5Handler,
@@ -633,7 +634,18 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GroupMutationV5Handler::Disable),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/policies", AdminOperation(&ListPoliciesV5Handler))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/policies", AdminOperation(&CreatePolicyV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/policies/{policy}", AdminOperation(&GetPolicyV5Handler))?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/policies/{policy}",
+        AdminOperation(&UpdatePolicyV5Handler),
+    )?;
+    router.insert(
+        Method::DELETE,
+        "/rustfs/admin/v5/policies/{policy}",
+        AdminOperation(&DeletePolicyV5Handler),
+    )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/policyBindings:search",
@@ -1167,6 +1179,14 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::PRECONDITION_FAILED && error.code().as_str() == "PolicyInUse" {
+        let body = error_details(status, "FAILED_PRECONDITION", "POLICY_IN_USE", "Remove the policy assignments first.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "PolicyAlreadyExists" {
+        let body = error_details(status, "ALREADY_EXISTS", "POLICY_ALREADY_EXISTS", "The policy already exists.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::PRECONDITION_FAILED && error.code().as_str() == "GroupNotEmpty" {
         let body = error_details(
             status,
@@ -1430,6 +1450,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetGroup",
         "ListPolicies",
         "GetPolicy",
+        "CreatePolicy",
+        "UpdatePolicy",
+        "DeletePolicy",
         "SearchPolicyBindings",
         "GetStorageUnits",
         "UpdateStorageUnits",
@@ -1839,7 +1862,8 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
             methods.retain(|method| *method != "DeleteGroup");
         }
         if !can_write_local_settings(store) {
-            methods.retain(|method| !matches!(*method, "UpdateStorageUnits" | "UpdateModuleSwitches"));
+            methods
+                .retain(|method| !matches!(*method, "UpdateStorageUnits" | "UpdateModuleSwitches") && !is_policy_write(method));
         }
         if !super::diagnostics::locks_v5::supported(store).await {
             methods.retain(|method| !matches!(*method, "ListLocks" | "ForceUnlock"));
@@ -1962,8 +1986,12 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     result
 }
 
+fn is_policy_write(method: &str) -> bool {
+    matches!(method, "CreatePolicy" | "UpdatePolicy" | "DeletePolicy")
+}
+
 fn requires_inactive_site_replication(method: &str) -> bool {
-    method == "ProvisionBucket" || super::groups_v5::is_group_write(method)
+    method == "ProvisionBucket" || super::groups_v5::is_group_write(method) || is_policy_write(method)
 }
 
 #[async_trait::async_trait]
@@ -2038,6 +2066,17 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn policy_writes_require_local_locks_and_inactive_site_replication() {
+        for method in ["CreatePolicy", "UpdatePolicy", "DeletePolicy"] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(!local_methods(&[method.to_owned()]).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            assert!(requires_inactive_site_replication(method));
+        }
+        assert!(!requires_inactive_site_replication("GetPolicy"));
     }
 
     #[test]

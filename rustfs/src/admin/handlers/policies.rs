@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(super) mod bindings_v5;
+pub(super) mod mutations_v5;
 
 use super::iam_error::iam_error_to_s3_error;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};

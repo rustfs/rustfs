@@ -52,7 +52,11 @@ fn admin_v5_policies_keep_documents_behind_get_policy() {
             get(READER, "/rustfs/admin/v5/policies/team-alpha%2Cteam-beta", "").await,
             StatusCode::BAD_REQUEST,
         );
-        let custom = v5_json(get(READER, CUSTOM, "").await, StatusCode::OK);
+        let mut custom = v5_json(get(READER, CUSTOM, "").await, StatusCode::OK);
+        let tag = custom.as_object_mut().unwrap().remove("etag").unwrap();
+        assert_eq!(tag.as_str().unwrap().len(), 66);
+        let same = v5_json(get(READER, CUSTOM, "").await, StatusCode::OK);
+        assert_eq!(same["etag"], tag);
         assert_eq!(
             custom,
             json!({"name":"policies/team-alpha","builtIn":false,"document":doc.to_export_value().unwrap()})
@@ -60,6 +64,7 @@ fn admin_v5_policies_keep_documents_behind_get_policy() {
         assert_eq!(custom["document"]["Statement"][0]["Action"], json!(["s3:GetLifecycleConfiguration"]));
         let special = v5_json(get(READER, "/rustfs/admin/v5/policies/team%20%2B%25%E7%BB%84", "").await, StatusCode::OK);
         assert_eq!(special["name"], "policies/team +%组");
+        assert_ne!(special["etag"], tag);
         let builtin = v5_json(get(READER, BUILT_IN, "").await, StatusCode::OK);
         assert_eq!(builtin["builtIn"], true);
         assert!(builtin["document"]["Statement"].is_array());

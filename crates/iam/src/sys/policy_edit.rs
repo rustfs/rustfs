@@ -1,0 +1,142 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Local policy edits. The caller pins the topology and excludes site
+//! replication for the whole transaction, including any request receipt.
+
+use super::{Error, IamSys, OffsetDateTime, Policy, PolicyDoc, Result};
+use crate::store::object::{ObjectStore, policy_edit::PolicyEdit};
+use rustfs_policy::policy::default::DEFAULT_POLICIES;
+use tokio::sync::RwLockWriteGuard;
+
+pub enum PolicyChange {
+    Create(Policy),
+    Update(Policy),
+    Delete,
+}
+
+/// The checked document and all locks required to commit it exactly once.
+#[must_use]
+pub struct PreparedPolicyChange<'a> {
+    iam: &'a IamSys<ObjectStore>,
+    name: &'a str,
+    document: Option<PolicyDoc>,
+    create: bool,
+    edit: PolicyEdit,
+    _mappings: RwLockWriteGuard<'a, ()>,
+}
+
+impl IamSys<ObjectStore> {
+    /// Read the document and its storage generation from a single object.
+    /// Legacy documents without a generation remain readable.
+    ///
+    /// # Errors
+    /// Returns an error for missing or unreadable policy documents.
+    pub async fn policy_with_revision(&self, name: &str) -> Result<(Policy, Option<[u8; 16]>)> {
+        let record = self.store.api.policy_record(name).await?;
+        Ok((record.doc.policy, record.revision))
+    }
+
+    /// Prepare a change on a standalone server without publishing it. The
+    /// predicate is evaluated only for a stored update or deletion target.
+    ///
+    /// # Errors
+    /// Rejects reserved names, invalid documents, missing or stale generations,
+    /// duplicate creates and identity mappings that would outlive the policy.
+    pub async fn prepare_policy_change<'a>(
+        &'a self,
+        name: &'a str,
+        change: PolicyChange,
+        matches: impl FnOnce([u8; 16]) -> bool + Send,
+    ) -> Result<PreparedPolicyChange<'a>> {
+        if name.contains(',')
+            || name.trim() != name
+            || name.chars().any(char::is_control)
+            || name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
+            || DEFAULT_POLICIES.iter().any(|(reserved, _)| *reserved == name)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        if let PolicyChange::Create(policy) | PolicyChange::Update(policy) = &change {
+            if policy.is_empty() || policy.version.is_empty() {
+                return Err(Error::InvalidArgument);
+            }
+            policy.validate()?;
+        }
+
+        let mappings = self.store.cache.policy_edit.write().await;
+        let edit = self.store.api.lock_policy(name).await?;
+        let create = matches!(change, PolicyChange::Create(_));
+        let document = match (change, edit.current().await) {
+            (PolicyChange::Create(_), Ok(_)) => return Err(Error::PolicyAlreadyExists),
+            (PolicyChange::Create(policy), Err(Error::NoSuchPolicy)) => Some(PolicyDoc::new(policy)),
+            (_, Err(error)) => return Err(error),
+            (change, Ok(record)) => {
+                let revision = record.revision.ok_or_else(|| Error::other("missing policy revision"))?;
+                if !matches(revision) {
+                    return Err(Error::PolicyRevisionMismatch);
+                }
+                if let PolicyChange::Update(policy) = change {
+                    let mut doc = record.doc;
+                    if doc.version == i64::MAX {
+                        return Err(Error::other("invalid policy version"));
+                    }
+                    doc.update(policy);
+                    Some(doc)
+                } else {
+                    None
+                }
+            }
+        };
+        // A dangling mapping must not silently grant access when an old name
+        // is recreated. Updates intentionally preserve existing assignments.
+        if create || document.is_none() {
+            let cache = self.store.cache.snapshot();
+            if cache
+                .user_policies
+                .values()
+                .chain(cache.group_policies.values())
+                .chain(cache.sts_policies.values())
+                .any(|mapping| mapping.policies.split(',').any(|id| id.trim() == name))
+                || self.roles_map.values().any(|ids| ids.split(',').any(|id| id.trim() == name))
+                || self.store.roles.values().flatten().any(|id| id == name)
+            {
+                return Err(Error::PolicyInUse);
+            }
+            drop(cache);
+            self.store.api.ensure_policy_unbound(name).await?;
+        }
+        Ok(PreparedPolicyChange {
+            iam: self,
+            name,
+            document,
+            create,
+            edit,
+            _mappings: mappings,
+        })
+    }
+}
+
+impl PreparedPolicyChange<'_> {
+    /// Persist and publish the edit before releasing either guard. A deletion
+    /// returns no revision. Read back writes under the same object lock.
+    ///
+    /// # Errors
+    /// Returns storage failures, including an unconfirmed new generation.
+    pub async fn commit(self) -> Result<Option<[u8; 16]>> {
+        let cache = &self.iam.store.cache;
+        if let Some(doc) = self.document {
+            self.edit.save(&doc, self.create).await?;
+            cache.add_or_update_policy_doc(self.name, &doc, OffsetDateTime::now_utc());
+            let record = self.edit.current().await?;
+            let revision = record
+                .revision
+                .ok_or_else(|| Error::other("missing committed policy revision"))?;
+            Ok(Some(revision))
+        } else {
+            self.edit.delete().await?;
+            cache.delete_policy_doc(self.name, OffsetDateTime::now_utc());
+            Ok(None)
+        }
+    }
+}

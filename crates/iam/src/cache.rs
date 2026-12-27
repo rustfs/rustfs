@@ -64,6 +64,9 @@ pub struct Cache {
     state: ArcSwap<CacheState>,
     write_lock: Mutex<()>,
     reload_lock: AsyncMutex<()>,
+    // Ordinary mapping and document writers may run concurrently. A local
+    // conditional policy edit must exclude them through cache publication.
+    pub(crate) policy_edit: tokio::sync::RwLock<()>,
     reload_changes: Mutex<Weak<Mutex<ReloadChanges>>>,
     service_account_mutation_lock: AsyncMutex<()>,
     sts_account_mutation_locks: Arc<MutationLockRegistry>,
@@ -120,6 +123,7 @@ impl Default for Cache {
             state: ArcSwap::new(Arc::new(CacheState::default())),
             write_lock: Mutex::new(()),
             reload_lock: AsyncMutex::new(()),
+            policy_edit: tokio::sync::RwLock::new(()),
             reload_changes: Mutex::new(Weak::new()),
             service_account_mutation_lock: AsyncMutex::new(()),
             sts_account_mutation_locks: Arc::new(MutationLockRegistry::default()),

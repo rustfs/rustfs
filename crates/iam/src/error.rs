@@ -50,6 +50,12 @@ pub enum Error {
     #[error("policy does not exist")]
     NoSuchPolicy,
 
+    #[error("policy already exists")]
+    PolicyAlreadyExists,
+
+    #[error("policy revision mismatch")]
+    PolicyRevisionMismatch,
+
     #[error("policy in use")]
     PolicyInUse,
 
@@ -137,6 +143,8 @@ impl Clone for Error {
             Error::NoSuchGroup(s) => Error::NoSuchGroup(s.clone()),
             Error::NoSuchPolicy => Error::NoSuchPolicy,
             Error::PolicyInUse => Error::PolicyInUse,
+            Error::PolicyAlreadyExists => Error::PolicyAlreadyExists,
+            Error::PolicyRevisionMismatch => Error::PolicyRevisionMismatch,
             Error::GroupNotEmpty => Error::GroupNotEmpty,
             Error::GroupAlreadyExists => Error::GroupAlreadyExists,
             Error::GroupRevisionMismatch => Error::GroupRevisionMismatch,

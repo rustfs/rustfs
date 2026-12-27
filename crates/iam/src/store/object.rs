@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod policy_edit;
+
 use super::{GroupEdit, GroupInfo, GroupRecord, MappedPolicy, Store, UserType};
 use crate::error::{Error, Result, is_err_config_not_found, is_err_no_such_group};
 use crate::storage_api::object_store::WriteCommitGuard;
@@ -2195,6 +2197,152 @@ mod tests {
         )
         .await;
         (temp, ObjectStore::new(env.ecstore))
+    }
+
+    fn policy_fixture() -> rustfs_policy::policy::Policy {
+        rustfs_policy::policy::Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:GetPolicy"}]}"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn policy_revision_rejects_v3_rewrites_existing_names_and_aba() {
+        use crate::{
+            manager::IamCache,
+            sys::{IamSys, PolicyChange::*},
+        };
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "conditional-policy";
+        assert!(matches!(
+            iam.prepare_policy_change("readonly", Create(policy_fixture()), |_| true)
+                .await,
+            Err(Error::InvalidArgument)
+        ));
+        assert!(matches!(
+            iam.prepare_policy_change(id, Update(policy_fixture()), |_| true).await,
+            Err(Error::NoSuchPolicy)
+        ));
+        let create = iam
+            .prepare_policy_change(id, Create(policy_fixture()), |_| panic!("no prior revision"))
+            .await
+            .unwrap();
+        let first = create.commit().await.unwrap().unwrap();
+        assert_eq!(iam.policy_with_revision(id).await.unwrap().1, Some(first));
+        assert!(iam.info_policy(id).await.is_ok());
+        assert!(matches!(
+            iam.prepare_policy_change(id, Create(policy_fixture()), |_| true).await,
+            Err(Error::PolicyAlreadyExists)
+        ));
+        iam.set_policy(id, policy_fixture()).await.unwrap();
+        let second = iam.policy_with_revision(id).await.unwrap().1.unwrap();
+        assert_ne!(second, first);
+        assert!(matches!(
+            iam.prepare_policy_change(id, Update(policy_fixture()), |r| r == first).await,
+            Err(Error::PolicyRevisionMismatch)
+        ));
+        let update = iam
+            .prepare_policy_change(id, Update(policy_fixture()), |r| r == second)
+            .await
+            .unwrap();
+        let third = update.commit().await.unwrap().unwrap();
+        assert_ne!(third, second);
+        let cold = IamSys::new(IamCache::new(store).await.unwrap());
+        assert_eq!(cold.policy_with_revision(id).await.unwrap().1, Some(third));
+        let delete = cold.prepare_policy_change(id, Delete, |r| r == third).await.unwrap();
+        assert!(delete.commit().await.unwrap().is_none());
+        assert!(matches!(cold.info_policy(id).await, Err(Error::NoSuchPolicy)));
+        cold.set_policy(id, policy_fixture()).await.unwrap();
+        assert!(matches!(
+            cold.prepare_policy_change(id, Delete, |r| r == third).await,
+            Err(Error::PolicyRevisionMismatch)
+        ));
+        assert_ne!(cold.policy_with_revision(id).await.unwrap().1, Some(third));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn policy_revision_rechecks_all_persisted_bindings_and_fences_attachment() {
+        use crate::{
+            manager::IamCache,
+            store::{MappedPolicy, Store, UserType},
+            sys::{IamSys, PolicyChange::*},
+        };
+        use tokio::time::{Duration, timeout};
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "policy-under-edit";
+        iam.set_policy(id, policy_fixture()).await.unwrap();
+        let revision = iam.policy_with_revision(id).await.unwrap().1.unwrap();
+        for (kind, group) in [
+            (UserType::Reg, false),
+            (UserType::Reg, true),
+            (UserType::Svc, false),
+            (UserType::Sts, false),
+        ] {
+            // Deliberately bypass the cache; a cache-only check would miss these.
+            store
+                .save_mapped_policy("outside.json", kind, group, MappedPolicy::new(&format!("readonly,{id}")), None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                iam.prepare_policy_change(id, Delete, |r| r == revision).await,
+                Err(Error::PolicyInUse)
+            ));
+            assert_eq!(iam.policy_with_revision(id).await.unwrap().1, Some(revision));
+            store.delete_mapped_policy("outside.json", kind, group).await.unwrap();
+        }
+        let edit = iam.prepare_policy_change(id, Delete, |r| r == revision).await.unwrap();
+        let attach = iam.policy_db_set("late", UserType::Reg, false, id);
+        let legacy = iam.set_policy(id, policy_fixture());
+        let direct = store.save_policy_doc(id, rustfs_policy::policy::PolicyDoc::new(policy_fixture()));
+        tokio::pin!(attach, legacy, direct);
+        for pending in [&mut attach, &mut legacy] {
+            assert!(timeout(Duration::from_millis(100), pending).await.is_err());
+        }
+        assert!(timeout(Duration::from_millis(100), &mut direct).await.is_err());
+        timeout(Duration::from_secs(5), edit.commit())
+            .await
+            .expect("same object lock")
+            .unwrap();
+        assert!(matches!(timeout(Duration::from_secs(5), attach).await.unwrap(), Err(Error::NoSuchPolicy)));
+        direct.await.unwrap();
+        legacy.await.unwrap();
+        assert_ne!(iam.policy_with_revision(id).await.unwrap().1, Some(revision));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn policy_revision_rejects_dangling_and_unreadable_mappings_before_creation() {
+        use crate::{
+            manager::IamCache,
+            store::{MappedPolicy, Store, UserType},
+            sys::{IamSys, PolicyChange},
+        };
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "previously-deleted";
+        store
+            .save_mapped_policy("dangling", UserType::Reg, false, MappedPolicy::new(id), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            iam.prepare_policy_change(id, PolicyChange::Create(policy_fixture()), |_| false)
+                .await,
+            Err(Error::PolicyInUse)
+        ));
+        store
+            .save_iam_config("not a mapping", super::get_mapped_policy_path("dangling", UserType::Reg, false))
+            .await
+            .unwrap();
+        assert!(
+            iam.prepare_policy_change(id, PolicyChange::Create(policy_fixture()), |_| false)
+                .await
+                .is_err()
+        );
+        assert!(matches!(iam.policy_with_revision(id).await, Err(Error::NoSuchPolicy)));
     }
 
     #[tokio::test]

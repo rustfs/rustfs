@@ -169,6 +169,10 @@ pub(super) fn member(req: &AdminRequest, collection: &str) -> S3Result<String> {
     parse_member(req.uri().path(), req.uri().query(), collection).map(|(id, _)| id)
 }
 
+pub(super) fn policy_target_id(path: &str) -> S3Result<String> {
+    parse_member(path, None, "policies").map(|(id, _)| id)
+}
+
 pub(super) fn group_action_id(path: &str, action: &str) -> S3Result<String> {
     // Resolve the verb before decoding the ID. An encoded colon is part of a group name.
     let path = path.strip_suffix(action).ok_or_else(|| s3_error!(InvalidArgument))?;

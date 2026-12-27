@@ -315,6 +315,7 @@ where
     pub async fn load_user(&self, access_key: &str) -> Result<()> {
         let sts_mutation_lock = self.cache.sts_account_mutation_lock(access_key);
         let _sts_mutation_guard = sts_mutation_lock.lock().await;
+        let _policies = self.cache.policy_edit.read().await;
         let mut users_map: HashMap<String, UserIdentity> = HashMap::new();
         let mut user_policy_map = HashMap::new();
         let mut sts_users_map = HashMap::new();
@@ -543,6 +544,7 @@ where
     }
 
     pub async fn delete_policy(&self, name: &str, is_from_notify: bool) -> Result<()> {
+        let _policies = self.cache.policy_edit.read().await;
         if name.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -617,6 +619,7 @@ where
     /// local stamp would reject a newer source edit that was merely delivered
     /// later (backlog#2291). The returned stamp is the one persisted.
     pub async fn set_policy_at(&self, name: &str, policy: Policy, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
+        let _policies = self.cache.policy_edit.read().await;
         if name.is_empty() || policy.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -748,6 +751,7 @@ where
         }
 
         if !miss_policies.is_empty() {
+            let _policies = self.cache.policy_edit.read().await;
             let mut m = HashMap::new();
             for policy in miss_policies {
                 let _ = self.api.load_policy_doc(policy, &mut m).await;
@@ -1439,6 +1443,7 @@ where
         policy: &str,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
+        let _policies = self.cache.policy_edit.read().await;
         if name.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -1512,6 +1517,7 @@ where
 
         let mutation_lock = self.cache.sts_account_mutation_lock(access_key);
         let _mutation_guard = mutation_lock.lock().await;
+        let _policies = self.cache.policy_edit.read().await;
 
         let sts_policy_update = if let Some(policy) = policy_name {
             let mp = MappedPolicy::new(policy);
@@ -2591,6 +2597,7 @@ where
     }
 
     pub async fn policy_notification_handler(&self, policy: &str) -> Result<()> {
+        let _policies = self.cache.policy_edit.read().await;
         let mut m = HashMap::new();
         let started = tracing::enabled!(target: "rustfs_diag_iam_policy", tracing::Level::DEBUG).then(Instant::now);
         debug!(target: "rustfs_diag_iam_policy", policy, "Policy metadata read started");
