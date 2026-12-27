@@ -14,7 +14,7 @@ fn request(path: &str, body: &str) -> AdminRequest {
 }
 
 #[tokio::test]
-async fn user_credentials_reject_query_secrets_unknown_initial_access_and_mixed_mutations() {
+async fn user_credentials_reject_query_secrets_malformed_initial_access_and_mixed_mutations() {
     for name in ["a".repeat(250), format!("{}a", "用".repeat(83))] {
         assert!(create_query(Some(&format!("userId={name}"))).is_ok());
         assert!(create_query(Some(&format!("userId={name}x"))).is_err());
@@ -39,7 +39,10 @@ async fn user_credentials_reject_query_secrets_unknown_initial_access_and_mixed_
         r#"["secret-fixture"]"#,
         r#"{"secretKey":"fixture-1","secretKey":"fixture-2"}"#,
         r#"{"secretKey":"fixture-1","status":"disabled"}"#,
-        r#"{"secretKey":"fixture-1","initialAccess":{"groups":["groups/admin"]}}"#,
+        r#"{"secretKey":"fixture-1","initialAccess":{"groups":null}}"#,
+        r#"{"secretKey":"fixture-1","initialAccess":{"groups":[],"groups":[]}}"#,
+        r#"{"secretKey":"fixture-1","initialAccess":{"policy":"policies/admin"}}"#,
+        r#"{"secretKey":"fixture-1","initialAccess":[["groups/admin"]]}"#,
         r#"{"secretKey":"fixture-1","initialAccess":null}"#,
         r#"{"secretKey":"fixture-1","requestId":null}"#,
         r#"{"secretKey":null}"#,
@@ -86,6 +89,30 @@ async fn user_credentials_reject_query_secrets_unknown_initial_access_and_mixed_
     }
 }
 
+#[test]
+fn initial_access_is_explicit_nonempty_and_namespaced() {
+    for access in [
+        json!({}),
+        json!({"groups":[],"policies":[]}),
+        json!({"groups":["admins"]}),
+        json!({"policies":["groups/owner"]}),
+        json!({"groups":["groups/../users"]}),
+        json!({"groups":["groups/test","groups/test"]}),
+        json!({"policies":["policies/read,write"]}),
+        json!({"policies":["policies/read","policies/read"]}),
+        json!({"groups":[format!("groups/{}","a".repeat(256))]}),
+        json!({"groups":(0..101).map(|i|format!("groups/g{i}")).collect::<Vec<_>>()}),
+    ] {
+        let mut parsed: InitialAccess = serde_json::from_value(access).unwrap();
+        assert!(parsed.normalize().is_err());
+    }
+    let body = json!({"secretKey":"fixture-1","initialAccess":{"groups":["groups/z","groups/a"],"policies":["policies/write"]}});
+    let mut selected = serde_json::from_value::<CreateBody>(body).unwrap().initial_access.unwrap();
+    selected.normalize().unwrap();
+    assert_eq!(selected.groups, ["a", "z"]);
+    assert_eq!(selected.policies, ["write"]);
+}
+
 #[tokio::test]
 async fn user_credential_receipts_bind_the_secret_and_only_return_public_fields() {
     let original = secret_binding(b"fixture-key", "fixture-a").unwrap();
@@ -115,6 +142,15 @@ async fn user_credential_receipts_bind_the_secret_and_only_return_public_fields(
 }
 
 proptest! {
+    #[test]
+    fn initial_access_rejects_duplicate_names_and_nested_paths(id in "[a-zA-Z0-9]{1,32}") {
+        let group=format!("groups/{id}");
+        let mut duplicate=InitialAccess{groups:vec![group.clone(),group],..Default::default()};
+        prop_assert!(duplicate.normalize().is_err());
+        let mut nested=InitialAccess{policies:vec![format!("policies/{id}/x")],..Default::default()};
+        prop_assert!(nested.normalize().is_err());
+    }
+
     #[test]
     fn user_credential_requests_reject_ambiguous_identity_and_duplicate_secret_fields(name in "[A-Za-z0-9]{3,64}") {
         let duplicate = format!("userId={name}&userId={name}");

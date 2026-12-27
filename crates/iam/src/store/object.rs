@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod initial_access;
 pub(crate) mod policy_binding;
 pub(crate) mod policy_edit;
 pub(crate) mod user_edit;
@@ -315,6 +316,18 @@ impl ObjectGroupEdit {
             mode: GroupWriteMode::Legacy,
             guard,
         })
+    }
+
+    async fn lock_record(&mut self, name: &str) -> Result<GroupRecord> {
+        let lock = self.api.new_ns_lock(ObjectStore::BUCKET_NAME, &self.path).await?;
+        let target = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)?;
+        let mut opts = self.fenced(IamObjectOptions::default())?;
+        opts.add_write_commit_guard(&target);
+        let record = ObjectStore::read_group_record(self.api.clone(), name, &opts).await?;
+        self.mode = GroupWriteMode::Conditional(target);
+        Ok(record)
     }
 
     fn fenced(&self, mut opts: IamObjectOptions) -> Result<IamObjectOptions> {
@@ -1526,14 +1539,7 @@ impl Store for ObjectStore {
     async fn begin_group_update(&self, name: &str) -> Result<(Box<dyn GroupEdit>, GroupRecord)> {
         validate_iam_record_name(name)?;
         let mut edit = ObjectGroupEdit::acquire(self.api(), name).await?;
-        let lock = edit.api.new_ns_lock(Self::BUCKET_NAME, &edit.path).await?;
-        let target = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
-            .await
-            .map_err(Error::other)?;
-        let mut opts = edit.fenced(IamObjectOptions::default())?;
-        opts.add_write_commit_guard(&target);
-        let record = Self::read_group_record(edit.api.clone(), name, &opts).await?;
-        edit.mode = GroupWriteMode::Conditional(target);
+        let record = edit.lock_record(name).await?;
         Ok((Box::new(edit), record))
     }
 
@@ -1750,6 +1756,20 @@ impl Store for ObjectStore {
         const LOAD_ALL_MODE: LoadMode = LoadMode::BootstrapNoLock;
 
         let reload = cache.begin_reload().await;
+        // An interrupted activation pins only its own object keys. Resolve it
+        // before the regular, lock-free loader can observe a partial snapshot.
+        let mut activation = cache.initial_access.write().await;
+        if activation.is_none() {
+            *activation = self.interrupted_activation().await?;
+        }
+        let recovering = activation.is_some();
+        let committed = match activation.as_ref() {
+            Some(pending) => pending.resolve().await?.is_some(),
+            None => false,
+        };
+        // Ordinary no-lock notifications can still make progress throughout a
+        // full reload. An active recovery keeps its object owners in the slot.
+        drop(activation);
         let listed_config_items = self.list_all_iamconfig_items().await?;
 
         let mut policy_docs_cache = CacheEntity::new(get_default_policies());
@@ -1955,7 +1975,13 @@ impl Store for ObjectStore {
             cache.replace_sts_accounts(sts_items_cache);
             cache.replace_sts_policies(sts_policies_cache);
             cache.build_user_group_memberships();
+            if committed {
+                cache.record_activation();
+            }
         });
+        if recovering {
+            *cache.initial_access.write().await = None;
+        }
 
         Ok(())
     }
@@ -2205,7 +2231,7 @@ mod tests {
         assert_eq!(persisted.credentials.secret_key, "second-fixture");
     }
 
-    async fn plugin_delegation_store() -> (tempfile::TempDir, ObjectStore) {
+    pub(super) async fn plugin_delegation_store() -> (tempfile::TempDir, ObjectStore) {
         let _credentials = test_cred();
         let temp = tempfile::tempdir().expect("delegation fixture directory");
         let env = Box::pin(

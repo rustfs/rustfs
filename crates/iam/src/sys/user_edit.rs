@@ -6,9 +6,10 @@
 
 use super::{Credentials, Error, IamSys, OffsetDateTime, Result, SITE_REPLICATOR_SERVICE_ACCOUNT, UserIdentity};
 use crate::cache::MutationLockState;
-use crate::store::object::{ObjectStore, user_edit::UserEdit, validate_iam_record_name};
+use crate::store::object::{ObjectStore, initial_access::Activation, user_edit::UserEdit, validate_iam_record_name};
 use rustfs_madmin::AccountStatus;
 use rustfs_policy::auth::{ACCOUNT_OFF, ACCOUNT_ON, contains_reserved_chars, is_access_key_valid, is_secret_key_valid};
+use std::collections::BTreeSet;
 use tokio::sync::{MutexGuard, OwnedMutexGuard, RwLockWriteGuard};
 
 pub enum UserChange {
@@ -35,6 +36,7 @@ pub struct PreparedUserCreation<'a> {
     name: &'a str,
     identity: UserIdentity,
     edit: UserEdit,
+    access: Option<Activation>,
     _policies: RwLockWriteGuard<'a, ()>,
     _sts: OwnedMutexGuard<MutationLockState>,
     _service: MutexGuard<'a, ()>,
@@ -50,6 +52,12 @@ fn validate_target(name: &str) -> Result<()> {
 }
 
 impl IamSys<ObjectStore> {
+    /// Process-local publication count for readers spanning independent IAM
+    /// partitions. Only compare values from the same live IAM instance.
+    pub fn activation_epoch(&self) -> u64 {
+        self.store.cache.snapshot().activation_epoch
+    }
+
     async fn ensure_unbound_user(&self, name: &str) -> Result<()> {
         let cache = &self.store.cache;
         let state = cache.snapshot();
@@ -78,7 +86,24 @@ impl IamSys<ObjectStore> {
     /// # Errors
     /// Rejects invalid, reserved, occupied and still referenced names.
     pub async fn prepare_user_creation<'a>(&'a self, name: &'a str, secret_key: String) -> Result<PreparedUserCreation<'a>> {
+        self.prepare_user_with_access(name, secret_key, &[], &[]).await
+    }
+
+    /// Stage all local assignments before creating a standalone regular user.
+    /// The caller must pin a single server with site replication inactive.
+    ///
+    /// # Errors
+    /// Fails before admission for duplicate, invalid, unknown or occupied targets.
+    pub async fn prepare_user_with_access<'a>(
+        &'a self,
+        name: &'a str,
+        secret_key: String,
+        groups: &[String],
+        policies: &[String],
+    ) -> Result<PreparedUserCreation<'a>> {
         validate_target(name)?;
+        let groups = selected_names(groups, false)?;
+        let policies = selected_names(policies, true)?;
         if !is_access_key_valid(name)
             || name.len() > 250
             || contains_reserved_chars(name)
@@ -94,7 +119,10 @@ impl IamSys<ObjectStore> {
         let parent = cache.parent_mutation_lock(name).lock_owned().await;
         let service = cache.service_account_mutation_lock().lock().await;
         let sts = cache.sts_account_mutation_lock(name).lock_owned().await;
-        let policies = cache.policy_edit.write().await;
+        // Group policy writers take .txn before the document gate. Acquire
+        // every transaction in name order, then the object locks below.
+        let transactions = self.store.api.lock_initial_groups(&groups).await?;
+        let documents = cache.policy_edit.write().await;
         let state = cache.snapshot();
         if state.users.contains_key(name) || state.sts_accounts.contains_key(name) {
             return Err(Error::AccessKeyAlreadyExists);
@@ -114,13 +142,26 @@ impl IamSys<ObjectStore> {
             status: ACCOUNT_ON.to_owned(),
             ..Default::default()
         });
-        identity.sts_generation = Some(rand::random());
+        let generation = rand::random();
+        identity.sts_generation = Some(generation);
+        let access = if groups.is_empty() && policies.is_empty() {
+            None
+        } else {
+            self.validate_binding_policies(&policies).await?;
+            Some(
+                self.store
+                    .api
+                    .prepare_initial_access(name, generation, edit.clone(), transactions, &policies)
+                    .await?,
+            )
+        };
         Ok(PreparedUserCreation {
             iam: self,
             name,
             identity,
             edit,
-            _policies: policies,
+            access,
+            _policies: documents,
             _sts: sts,
             _service: service,
             _parent: parent,
@@ -217,12 +258,67 @@ impl IamSys<ObjectStore> {
     }
 }
 
+fn selected_names(names: &[String], policies: bool) -> Result<Vec<String>> {
+    if names.len() > 100 {
+        return Err(Error::InvalidArgument);
+    }
+    let mut selected = BTreeSet::new();
+    for name in names {
+        validate_iam_record_name(name)?;
+        if name.len() > 255
+            || name.trim() != name
+            || name.chars().any(char::is_control)
+            || (policies && name.contains(','))
+            || !selected.insert(name.clone())
+        {
+            return Err(Error::InvalidArgument);
+        }
+    }
+    Ok(selected.into_iter().collect())
+}
+
 impl PreparedUserCreation<'_> {
     /// Publish the new local identity and return its actual object generation.
     ///
     /// # Errors
     /// Fails if creation lost its lock, collided, failed to persist or cannot be confirmed.
     pub async fn commit(self) -> Result<[u8; 16]> {
+        if let Some(plan) = self.access {
+            let store = &self.iam.store;
+            let _reload = store.cache.pause_reload().await;
+            let mut recovery = store.cache.initial_access.write().await;
+            if recovery.is_some() {
+                return Err(Error::other("user activation recovery pending"));
+            }
+            plan.record_intent().await?;
+            // Move the lock owners, never the secret, into the cache before
+            // the first side effect. An aborted future cannot release them.
+            let activation = recovery.insert(plan);
+            let write = activation.write(&self.identity).await;
+            let revision = activation.resolve().await?;
+            if revision.is_some() {
+                store.cache.with_write_lock(|cache| {
+                    let now = OffsetDateTime::now_utc();
+                    // Only this new account changed membership. Avoid a full
+                    // reverse-index scan for every selected group.
+                    let mut memberships = std::collections::HashSet::new();
+                    for (name, group) in activation.groups() {
+                        cache.add_or_update_group(name, group, now);
+                        memberships.insert(name.to_owned());
+                    }
+                    if !memberships.is_empty() {
+                        cache.add_or_update_user_group_membership(self.name, &memberships, now);
+                    }
+                    if let Some(mapping) = activation.mapping() {
+                        cache.add_or_update_user_policy(self.name, mapping, now);
+                    }
+                    cache.add_or_update_user(self.name, &self.identity, now);
+                    cache.record_activation();
+                });
+            }
+            *recovery = None;
+            return revision.ok_or_else(|| write.err().unwrap_or_else(|| Error::other("unconfirmed user activation")));
+        }
         self.edit.save(&self.identity, true).await?;
         self.iam
             .store

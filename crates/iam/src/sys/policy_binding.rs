@@ -41,6 +41,25 @@ pub struct PreparedBindingChange<'a> {
 }
 
 impl IamSys<ObjectStore> {
+    pub(super) async fn validate_binding_policies<'a>(
+        &self,
+        policies: impl IntoIterator<Item = &'a String> + Send,
+    ) -> Result<()> {
+        let store = &self.store;
+        // Match the legacy mapping precondition, including built-in policies.
+        // Check the persisted document as well as the currently published one.
+        for policy in policies {
+            validate_iam_record_name(policy)?;
+            if !store.cache.snapshot().policy_docs.contains_key(policy) {
+                return Err(Error::NoSuchPolicy);
+            }
+            if !DEFAULT_POLICIES.iter().any(|(id, _)| *id == policy.as_str()) {
+                store.api.policy_record(policy).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Read a standalone principal and direct assignment. Never infer local
     /// account ownership from the mapping or an STS parent alone.
     ///
@@ -119,17 +138,7 @@ impl<'a> BindingTarget<'a> {
             BindingChange::Detach => next.retain(|policy| !selected.contains(policy)),
             BindingChange::Replace => next = selected,
         }
-        // Match the legacy mapping precondition, including built-in policies.
-        // Check the persisted document as well as the currently published one.
-        for policy in &next {
-            validate_iam_record_name(policy)?;
-            if !store.cache.snapshot().policy_docs.contains_key(policy) {
-                return Err(Error::NoSuchPolicy);
-            }
-            if !DEFAULT_POLICIES.iter().any(|(id, _)| *id == policy.as_str()) {
-                store.api.policy_record(policy).await?;
-            }
-        }
+        self.iam.validate_binding_policies(&next).await?;
         Ok(PreparedBindingChange {
             target: self,
             _documents: documents,

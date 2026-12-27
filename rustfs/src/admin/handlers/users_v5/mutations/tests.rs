@@ -146,6 +146,8 @@ fn user_mutations_use_distinct_actions_and_never_replay_a_write_on_a_successor()
             ("disable", "admin:DisableUser"),
             ("delete", "admin:DeleteUser"),
             ("create", "admin:CreateUser"),
+            ("assign-group", "admin:AddUserToGroup"),
+            ("assign-policy", "admin:AttachUserOrGroupPolicy"),
         ] {
             let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":action,"Resource":"*"}]});
             iam.set_policy(name, Policy::parse_config(policy.to_string().as_bytes()).unwrap())
@@ -253,5 +255,43 @@ fn user_mutations_use_distinct_actions_and_never_replay_a_write_on_a_successor()
         assert_eq!(created, value(initial().await).await);
         assert_eq!(iam.user_status_with_revision(fresh).await.unwrap(), rotated);
         assert!(iam.get_user(fresh).await.unwrap().credentials.secret_key == "new-fixture");
+
+        let provisioned = "user-with-initial-access";
+        iam.create_group("restricted", vec![]).await.unwrap();
+        let url = format!("/rustfs/admin/v5/users?userId={provisioned}&requestId={}", Uuid::new_v4());
+        let with_access = |groups: Value, policies: Value| {
+            let body = json!({"secretKey":"access-fixture","initialAccess":{"groups":groups,"policies":policies}});
+            Create.call(signed(&url, body), Params::new())
+        };
+        let assign = || with_access(json!(["groups/restricted"]), json!(["policies/enable"]));
+        for grants in [
+            "create",
+            "create,assign-group",
+            "create,assign-policy",
+            "assign-group,assign-policy",
+        ] {
+            iam.policy_db_set(actor, UserType::Reg, false, grants).await.unwrap();
+            assert_eq!(assign().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+            assert!(iam.get_user(provisioned).await.is_none());
+        }
+        iam.policy_db_set(actor, UserType::Reg, false, "create,assign-group,assign-policy")
+            .await
+            .unwrap();
+        let missing = with_access(json!(["groups/restricted", "groups/missing"]), json!(["policies/enable"])).await;
+        assert_eq!(missing.unwrap_err().status_code(), Some(StatusCode::NOT_FOUND));
+        assert!(iam.get_group_description("restricted").await.unwrap().members.is_empty());
+        let granted = value(assign().await).await;
+        assert_eq!(granted["name"], format!("users/{provisioned}"));
+        assert_eq!(granted.as_object().unwrap().len(), 4);
+        assert_eq!(iam.get_group_description("restricted").await.unwrap().members, [provisioned]);
+        assert_eq!(iam.policy_binding_record(provisioned, false).await.unwrap().policies, ["enable"]);
+        assert_eq!(value(assign().await).await, granted);
+        let different = with_access(json!(["groups/restricted"]), json!(["policies/delete"])).await;
+        assert_eq!(different.unwrap_err().status_code(), Some(StatusCode::CONFLICT));
+        iam.policy_db_set(actor, UserType::Reg, false, "create,assign-group")
+            .await
+            .unwrap();
+        assert_eq!(assign().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+        assert_eq!(iam.policy_binding_record(provisioned, false).await.unwrap().policies, ["enable"]);
     });
 }

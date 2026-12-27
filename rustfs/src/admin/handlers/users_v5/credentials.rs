@@ -49,12 +49,81 @@ struct CreateQuery {
     request_id: Option<String>,
 }
 
-// In particular, reject initialAccess until the identity and all bindings
-// can be published in one commit. This deployment never advertises the feature.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
     secret_key: String,
+    #[serde(default, deserialize_with = "initial_access")]
+    initial_access: Option<InitialAccess>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct InitialAccess {
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    policies: Vec<String>,
+}
+
+// Nested struct deserialization otherwise accepts positional arrays as well.
+fn initial_access<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<InitialAccess>, D::Error> {
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+    struct Object;
+    impl<'de> Visitor<'de> for Object {
+        type Value = InitialAccess;
+
+        fn expecting(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            output.write_str("an initial access object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<Self::Value, A::Error> {
+            InitialAccess::deserialize(MapAccessDeserializer::new(fields))
+        }
+    }
+    input.deserialize_map(Object).map(Some)
+}
+
+impl InitialAccess {
+    fn normalize(&mut self) -> S3Result<()> {
+        if self.groups.is_empty() && self.policies.is_empty() {
+            return Err(s3_error!(InvalidArgument));
+        }
+        for (prefix, items) in [("groups/", &mut self.groups), ("policies/", &mut self.policies)] {
+            if items.len() > 100 {
+                return Err(s3_error!(InvalidArgument));
+            }
+            for resource in items.iter_mut() {
+                let id = resource
+                    .strip_prefix(prefix)
+                    .filter(|s| {
+                        valid_id(s)
+                            && s.len() <= MAX_IAM_PATH_SEGMENT_BYTES
+                            && !s.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
+                            && !(prefix == "policies/" && s.contains(','))
+                    })
+                    .ok_or_else(|| s3_error!(InvalidArgument))?;
+                *resource = id.to_owned();
+            }
+            items.sort_unstable();
+            if items.windows(2).any(|p| p[0] == p[1]) {
+                return Err(s3_error!(InvalidArgument));
+            }
+        }
+        Ok(())
+    }
+
+    async fn authorize(&self, directory: &DirectoryRequest<'_>) -> S3Result<()> {
+        // Match each selected legacy action. The IAM directory gate never
+        // treats a user-creation grant as authorization to assign access.
+        for _group in &self.groups {
+            directory.require(AdminAction::AddUserToGroupAdminAction, None).await?;
+        }
+        if !self.policies.is_empty() {
+            directory.require(AdminAction::AttachPolicyAdminAction, None).await?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -141,19 +210,22 @@ impl Operation for UserCredentialV5Handler {
             .require(action, None)
             .await
             .inspect_err(denied)?;
-        let (secret, condition) = match self {
+        let (secret, condition, mut access) = match self {
             Self::Create => {
                 let body: CreateBody = read_json_body_with_validated_query(&mut req, MAX_BYTES).await?;
-                (body.secret_key, None)
+                (body.secret_key, None, body.initial_access)
             }
             Self::Reset => {
                 let body: ResetBody = read_limited_json_body(&mut req, MAX_BYTES).await?;
                 if !valid_etag(&body.etag) {
                     return Err(s3_error!(InvalidArgument));
                 }
-                (body.new_secret_key, Some(body.etag))
+                (body.new_secret_key, Some(body.etag), None)
             }
         };
+        if let Some(selected) = &mut access {
+            selected.normalize()?;
+        }
         if !is_secret_key_valid(&secret) {
             return Err(s3_error!(InvalidArgument));
         }
@@ -194,21 +266,38 @@ impl Operation for UserCredentialV5Handler {
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         }
 
+        if let Some(selected) = &access {
+            selected.authorize(&directory).await?;
+        }
         let (owner, binding) = if request_id.is_some() {
             let key = Zeroizing::new(root.secret_key.into_bytes());
             (Some(batch::owner(&req).await?), Some(secret_binding(&key, &secret)?))
         } else {
             (None, None)
         };
-        let replay = Request::for_owner(&req, "CreateUser", request_id.as_deref(), &(&id, binding), || {
-            owner.ok_or_else(|| s3_error!(AccessDenied))
-        })?;
+        let caller = || owner.ok_or_else(|| s3_error!(AccessDenied));
+        let replay = if let Some(selected) = &access {
+            Request::for_owner(
+                &req,
+                "CreateUser",
+                request_id.as_deref(),
+                &(&id, binding, &selected.groups, &selected.policies),
+                caller,
+            )?
+        } else {
+            // Keep existing empty-account receipts replayable after upgrade.
+            Request::for_owner(&req, "CreateUser", request_id.as_deref(), &(&id, binding), caller)?
+        };
         if let Some(value) = replay.lookup(&store).await? {
             return created(&id, &value);
         }
         tokio::spawn(async move {
             let _guards = guards;
-            let edit = iam.prepare_user_creation(&id, secret).await.map_err(write_error)?;
+            let selected = access.unwrap_or_default();
+            let edit = iam
+                .prepare_user_with_access(&id, secret, &selected.groups, &selected.policies)
+                .await
+                .map_err(write_error)?;
             let permit = match replay.begin(&store).await? {
                 Admission::Replay(value) => return created(&id, &value),
                 Admission::Fresh(permit) => permit,

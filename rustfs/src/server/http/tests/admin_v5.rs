@@ -1340,6 +1340,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         if settings_write {
             features.push("MODULE_CONVERGENCE");
         }
+        if methods.iter().any(|method| method == "CreateUser") {
+            features.push("CREATE_USER_INITIAL_ACCESS");
+        }
         assert_eq!(capabilities["features"], json!(features));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListNotificationTargets", "views": ["FULL", "ARN"]

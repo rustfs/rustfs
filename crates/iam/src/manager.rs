@@ -105,6 +105,11 @@ pub enum IamState {
     Error = 3,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static GROUP_REFRESH_BARRIER: Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+}
+
 pub struct IamCache<T> {
     pub cache: Cache,
     pub api: T,
@@ -2393,9 +2398,15 @@ where
     }
 
     pub async fn update_groups(&self) -> Result<Vec<String>> {
+        let epoch = self.cache.snapshot().activation_epoch;
         let mut groups_set = HashSet::new();
         let mut groups = HashMap::new();
         self.api.load_groups(&mut groups).await?;
+        #[cfg(test)]
+        if let Ok(barrier) = GROUP_REFRESH_BARRIER.try_with(Arc::clone) {
+            barrier.0.notify_one();
+            barrier.1.notified().await;
+        }
 
         let mut group_policies = HashMap::new();
 
@@ -2403,6 +2414,13 @@ where
             .load_mapped_policies(UserType::Reg, true, &mut group_policies)
             .await?;
         self.cache.with_write_lock(|cache| {
+            if epoch != cache.state().activation_epoch {
+                // Do not overwrite the newly published memberships with data
+                // fetched before the creation. The list only needs names.
+                groups_set.extend(cache.state().groups.keys().cloned());
+                groups_set.extend(cache.state().group_policies.keys().cloned());
+                return;
+            }
             let now = OffsetDateTime::now_utc();
             for (group, gi) in groups.iter() {
                 cache.add_or_update_group(group, gi, now);
@@ -2583,6 +2601,7 @@ where
     }
 
     pub async fn group_notification_handler(&self, group: &str) -> Result<()> {
+        let _projection = self.cache.initial_access_projection().await?;
         let mut m = HashMap::new();
         if let Err(err) = self.api.load_group_no_lock(group, &mut m).await {
             if !is_err_no_such_group(&err) {
@@ -2672,6 +2691,7 @@ where
     }
 
     pub async fn policy_mapping_notification_handler(&self, name: &str, user_type: UserType, is_group: bool) -> Result<()> {
+        let _projection = self.cache.initial_access_projection().await?;
         let mut m = HashMap::new();
         if let Err(err) = self.api.load_mapped_policy_no_lock(name, user_type, is_group, &mut m).await {
             if !is_err_no_such_policy(&err) {
@@ -2723,6 +2743,7 @@ where
         } else {
             None
         };
+        let _projection = self.cache.initial_access_projection().await?;
         let mut m = HashMap::new();
         if let Err(err) = self.api.load_user_no_lock(name, user_type, &mut m).await {
             if !is_err_no_such_user(&err) {

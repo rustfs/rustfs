@@ -12,6 +12,7 @@ use super::{
 };
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(crate) struct UserEdit {
     api: Arc<IamStore>,
     path: String,
@@ -96,12 +97,29 @@ impl UserEdit {
     }
 
     pub(crate) async fn save(&self, identity: &UserIdentity, create: bool) -> Result<()> {
+        self.save_with_assignments(identity, create, &[]).await
+    }
+
+    pub(super) async fn save_with_assignments(
+        &self,
+        identity: &UserIdentity,
+        create: bool,
+        assignments: &[&WriteCommitGuard],
+    ) -> Result<()> {
         // Match save_regular_user_revision: invalidate delegated plugin
         // authority on each actual write without rotating the STS generation.
         let record = DelegationOwnerIdentity::new(identity.clone());
         let bytes = ObjectStore::prepare_data_for_storage(&serde_json::to_vec(&record)?)?;
         let mut opts = self.options()?;
         opts.max_parity = true;
+        for guard in assignments {
+            if guard.is_lock_lost() {
+                return Err(Error::other("initial assignment lock lost"));
+            }
+            if let Some(signal) = guard.lock_lost_signal() {
+                opts.add_namespace_lock_lost_signal(signal);
+            }
+        }
         if create {
             opts.http_preconditions = Some(HTTPPreconditions {
                 if_none_match: Some("*".into()),

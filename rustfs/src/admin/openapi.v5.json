@@ -668,7 +668,7 @@
       },
       "post": {
         "operationId": "CreateUser",
-        "description": "Create an enabled local user without initial assignments. Existing identities return 409 USER_ALREADY_EXISTS. The optional requestId binds this deployment, caller, target and secret. Initial access is unavailable unless CREATE_USER_INITIAL_ACCESS is advertised. Requires admin:CreateUser, one server with namespace locks and inactive site replication. The root user, caller, session parent and reserved identities are excluded.",
+        "description": "Create an enabled local user. Existing identities return 409 USER_ALREADY_EXISTS. The optional requestId binds this deployment, caller, target, secret and explicit assignments. Only send initialAccess when CREATE_USER_INITIAL_ACCESS is advertised. Each selected group requires admin:AddUserToGroup and direct policies require admin:AttachUserOrGroupPolicy. All assignments become effective with the user, or none do. Requires admin:CreateUser, one server with namespace locks and inactive site replication. The root user, caller, session parent and reserved identities are excluded.",
         "parameters": [
           {"name": "userId", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "description": "A regular IAM access key of 3 to 250 UTF-8 bytes, leaving room for the policy mapping suffix."}},
           {"name": "requestId", "in": "query", "required": false, "schema": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
@@ -10161,7 +10161,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "CREATE_USER_INITIAL_ACCESS enables atomic assignment of local groups and policies during CreateUser. BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -10410,7 +10410,23 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["secretKey"],
-        "properties": {"secretKey": {"type": "string", "writeOnly": true, "description": "At least 8 UTF-8 bytes."}}
+        "properties": {
+          "secretKey": {"type": "string", "writeOnly": true, "description": "At least 8 UTF-8 bytes."},
+          "initialAccess": {"$ref": "#/components/schemas/InitialAccess"}
+        }
+      },
+      "InitialAccess": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Explicit local groups and direct policies only. Omit initialAccess for an unassigned account.",
+        "properties": {
+          "groups": {"type": "array", "maxItems": 100, "uniqueItems": true, "items": {"type": "string", "pattern": "^groups/[^/]+$"}},
+          "policies": {"type": "array", "maxItems": 100, "uniqueItems": true, "items": {"type": "string", "pattern": "^policies/[^/,]+$"}}
+        },
+        "anyOf": [
+          {"required": ["groups"], "properties": {"groups": {"minItems": 1}}},
+          {"required": ["policies"], "properties": {"policies": {"minItems": 1}}}
+        ]
       },
       "ResetUserSecretRequest": {
         "type": "object",

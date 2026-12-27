@@ -2272,6 +2272,9 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     if enabled.contains(&"GetModuleSwitches") && enabled.contains(&"UpdateModuleSwitches") {
         features.push("MODULE_CONVERGENCE");
     }
+    if enabled.contains(&"CreateUser") {
+        features.push("CREATE_USER_INITIAL_ACCESS");
+    }
     let mut result = json!({
         "name": "apiCapabilities",
         "apiVersion": "v5",
@@ -2721,6 +2724,7 @@ mod tests {
     #[test]
     fn optional_features_follow_the_final_method_intersection() {
         for (method, feature) in [
+            ("CreateUser", "CREATE_USER_INITIAL_ACCESS"),
             ("ListObjectEntries", "OBJECT_DELETED_VIEW"),
             ("GetSiteReplicationStatus", "SITE_DRIFT_PAGING"),
             ("CreateObjectZipDownload", "ZIP_PREFIX_SELECTION"),
@@ -2786,7 +2790,8 @@ mod tests {
                     "SHARED_TARGET_CONFIRMATION",
                     "SITE_DRIFT_PAGING",
                     "ZIP_PREFIX_SELECTION",
-                    "MODULE_CONVERGENCE"
+                    "MODULE_CONVERGENCE",
+                    "CREATE_USER_INITIAL_ACCESS"
                 ])
             );
         }
@@ -2806,7 +2811,8 @@ mod tests {
                 "SHARED_TARGET_CONFIRMATION",
                 "SITE_DRIFT_PAGING",
                 "ZIP_PREFIX_SELECTION",
-                "MODULE_CONVERGENCE"
+                "MODULE_CONVERGENCE",
+                "CREATE_USER_INITIAL_ACCESS"
             ]),
         );
     }
@@ -2823,7 +2829,8 @@ mod tests {
                 "SHARED_TARGET_CONFIRMATION",
                 "SITE_DRIFT_PAGING",
                 "ZIP_PREFIX_SELECTION",
-                "MODULE_CONVERGENCE"
+                "MODULE_CONVERGENCE",
+                "CREATE_USER_INITIAL_ACCESS"
             ])
         );
         assert_eq!(
@@ -2837,7 +2844,8 @@ mod tests {
                 "SHARED_TARGET_CONFIRMATION",
                 "SITE_DRIFT_PAGING",
                 "ZIP_PREFIX_SELECTION",
-                "MODULE_CONVERGENCE"
+                "MODULE_CONVERGENCE",
+                "CREATE_USER_INITIAL_ACCESS"
             ])
         );
         assert_eq!(
@@ -2853,7 +2861,8 @@ mod tests {
                 "SHARED_TARGET_CONFIRMATION",
                 "SITE_DRIFT_PAGING",
                 "ZIP_PREFIX_SELECTION",
-                "MODULE_CONVERGENCE"
+                "MODULE_CONVERGENCE",
+                "CREATE_USER_INITIAL_ACCESS"
             ])
         );
     }

@@ -766,6 +766,7 @@ impl Operation for ExportIam {
 }
 
 pub(super) async fn build_iam_export_archive(iam_store: &IamSys<ObjectStore>, files: &[&str]) -> S3Result<Vec<u8>> {
+    let epoch = iam_store.activation_epoch();
     let mut zip_writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default();
 
@@ -797,6 +798,12 @@ pub(super) async fn build_iam_export_archive(iam_store: &IamSys<ObjectStore>, fi
                     .load_users(UserType::Reg, &mut users)
                     .await
                     .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
+
+                #[cfg(test)]
+                if let Ok(barrier) = tests::EXPORT_USERS_BARRIER.try_with(std::sync::Arc::clone) {
+                    barrier.0.notify_one();
+                    barrier.1.notified().await;
+                }
 
                 let users: HashMap<String, AddOrUpdateUserReq> = users
                     .into_iter()
@@ -948,6 +955,11 @@ pub(super) async fn build_iam_export_archive(iam_store: &IamSys<ObjectStore>, fi
         }
     }
 
+    // An activation between the user and assignment scans would export
+    // grants for an account missing from the same archive.
+    if iam_store.activation_epoch() != epoch {
+        return Err(s3_error!(ServiceUnavailable));
+    }
     zip_writer
         .finish()
         .map(Cursor::into_inner)
@@ -1498,6 +1510,46 @@ mod tests {
     use serde_json::Value;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    tokio::task_local! {
+        pub(super) static EXPORT_USERS_BARRIER: Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn iam_export_rejects_an_initial_access_commit_between_user_and_group_scans() {
+        use super::{ALL_GROUPS_FILE, ALL_USERS_FILE, USER_POLICY_MAPPINGS_FILE, build_iam_export_archive};
+        use rustfs_iam::store::Store as _;
+        crate::app::gating_test_env::run_large_stack_test("initial-access-export", || async {
+            let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(
+                    serde_json::json!({"version":1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .unwrap();
+            let iam = rustfs_iam::build_iam_sys(store).await.unwrap();
+            iam.create_group("team", vec![]).await.unwrap();
+            let files = [ALL_USERS_FILE, ALL_GROUPS_FILE, USER_POLICY_MAPPINGS_FILE];
+            let barrier = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+            let export = EXPORT_USERS_BARRIER.scope(barrier.clone(), build_iam_export_archive(&iam, &files));
+            tokio::pin!(export);
+            tokio::select! {
+                () = barrier.0.notified() => {},
+                _ = &mut export => panic!("export finished before reading users"),
+            }
+            iam.prepare_user_with_access("exported-user", "fixture-secret".into(), &["team".into()], &["readonly".into()])
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap();
+            barrier.1.notify_one();
+            assert_eq!(export.await.unwrap_err().code(), &S3ErrorCode::ServiceUnavailable);
+            assert!(build_iam_export_archive(&iam, &files).await.is_ok());
+        });
+    }
 
     #[test]
     fn self_rotation_without_a_secret_key_is_refused() {
