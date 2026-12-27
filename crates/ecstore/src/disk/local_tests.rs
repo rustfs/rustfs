@@ -31328,3 +31328,61 @@ async fn suspended_frames_drop_prefetched_child_metadata() {
         "suspending a frame must not retain prefetched child metadata across depth"
     );
 }
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn walk_dir_reported_directory_progress_with_local_watch_flushes_before_child_read() {
+    use rustfs_filemeta::MetacacheReader;
+
+    let root = tempfile::tempdir().expect("temporary disk");
+    let bucket = "reported-directory-progress";
+    let keys = ["dir/a", "dir/b"];
+    for key in keys {
+        let path = root.path().join(bucket).join(key);
+        std::fs::create_dir_all(&path).expect("child directory");
+        std::fs::write(path.join(STORAGE_FORMAT_FILE), key).expect("child metadata");
+    }
+    let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let (_guard, entered, resume) = pause_listing_read(&disk, bucket, "dir/a", NativeReadOpen);
+    let (progress_tx, _progress_rx) = tokio::sync::watch::channel(());
+    let opts = WalkDirOptions {
+        bucket: bucket.to_owned(),
+        recursive: true,
+        stall_timeout_ms: Some(5000),
+        report_directory_progress: true,
+        local_walk_progress: Some(progress_tx),
+        ..Default::default()
+    };
+    let (reader, mut writer) = tokio::io::duplex(65536);
+    let walk = disk.walk_dir(opts, &mut writer);
+    tokio::pin!(walk);
+    tokio::select! {
+        result = &mut walk => panic!("walk ended before child read: {result:?}"),
+        ready = tokio::time::timeout(Duration::from_secs(5), entered) => {
+            ready.expect("child deadline").expect("child read");
+        }
+    }
+
+    let mut reader = MetacacheReader::new(reader);
+    let flushed = futures::FutureExt::now_or_never(reader.peek());
+    resume.send(()).expect("release child");
+    walk.await.expect("complete reported-progress walk");
+    let flushed = flushed.expect("the directory prefix or progress record must be flushed before child I/O");
+    let flushed = flushed.expect("directory record must decode");
+    let flushed = flushed.expect("directory record must be present");
+    assert!(
+        flushed.name == "dir/" || (flushed.name.is_empty() && flushed.metadata == b"dir/"),
+        "expected the dir/ prefix or its progress record, got name={:?}",
+        flushed.name
+    );
+
+    let mut entries = vec![flushed];
+    entries.extend(reader.read_all().await.expect("remaining walk output"));
+    let objects: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| !entry.name.is_empty() && !entry.metadata.is_empty())
+        .map(|entry| (entry.name, entry.metadata))
+        .collect();
+    assert_eq!(objects, keys.map(|key| (key.to_owned(), key.as_bytes().to_vec())));
+}

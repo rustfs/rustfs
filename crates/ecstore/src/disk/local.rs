@@ -16773,9 +16773,12 @@ impl LocalDisk {
         let may_read_ahead = !current_disk_io_context().is_some_and(|context| context.class == DiskIoClass::Background);
         let plain_dir_prefetch = (opts.recursive && opts.identifier_tree_leaf.is_none()).then(|| {
             let mut prefetch = PlainDirPrefetch::for_recursive_walk(may_read_ahead);
-            // A timed RPC reader only sees stream bytes. Establish non-emptiness
-            // before emitting the prefix, then enumerate its children on descent.
-            if opts.local_walk_progress.is_none() && stall.is_some_and(|timeout| !timeout.is_zero()) {
+            // A timed RPC reader and a report_directory_progress consumer only observe
+            // stream records. Establish non-emptiness before emitting the prefix, then
+            // enumerate its children on descent.
+            if stall.is_some_and(|timeout| !timeout.is_zero())
+                && (opts.local_walk_progress.is_none() || opts.report_directory_progress)
+            {
                 prefetch.max_entries = 1;
                 prefetch.max_children = 0;
             }
