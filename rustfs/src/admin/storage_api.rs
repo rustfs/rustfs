@@ -624,10 +624,12 @@ pub(crate) mod replication {
     pub(crate) use super::ecstore_bucket::replication::{
         AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, OperatorRuleContract, REMOTE_TARGET_CAPABILITY_CONTRACT_VERSION,
         REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS, REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS,
-        REPLICA_REPAIR_EVIDENCE_SHA256, REPLICATION_CAPABILITY_CONTRACT_VERSION, REPLICATION_READ_ONLY_HISTORICAL_FIELDS,
-        REPLICATION_WRITABLE_FIELDS, ReplicaTagRepairRequest, assign_site_replication_rule_priorities, effective_role_target_arn,
-        inspect_legacy_replica_metadata_with_site_admin, merge_incoming_replication_config, repair_previewed_replica_tags,
-        replication_target_arn_deployment_id, site_replication_rule_deployment_id,
+        REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_EVIDENCE_SHA256, REPLICA_REPAIR_GUARDED_DIGEST_HEADER,
+        REPLICATION_CAPABILITY_CONTRACT_VERSION, REPLICATION_READ_ONLY_HISTORICAL_FIELDS, REPLICATION_WRITABLE_FIELDS,
+        ReplicaTagRepairRequest, SiteReplicaRepairEndpoint, SiteReplicaRepairEndpointResolver,
+        assign_site_replication_rule_priorities, effective_role_target_arn, inspect_legacy_replica_metadata_with_site_admin,
+        merge_incoming_replication_config, repair_previewed_replica_tags, replication_target_arn_deployment_id,
+        site_replication_rule_deployment_id,
     };
     pub(crate) type BucketReplicationResyncStatus = super::ecstore_bucket::replication::BucketReplicationResyncStatus;
     pub(crate) type BucketStats = super::ecstore_bucket::replication::BucketStats;
@@ -835,7 +837,7 @@ pub(crate) mod replication {
 }
 
 pub(crate) mod target {
-    pub(crate) use super::ecstore_bucket::target::{ARN, duration_from_secs_or_nanos};
+    pub(crate) use super::ecstore_bucket::target::{ARN, ReplicaRepairEndpoint, duration_from_secs_or_nanos};
     pub(crate) type BucketTarget = super::ecstore_bucket::target::BucketTarget;
     pub(crate) type BucketTargetType = super::ecstore_bucket::target::BucketTargetType;
     pub(crate) type BucketTargets = super::ecstore_bucket::target::BucketTargets;

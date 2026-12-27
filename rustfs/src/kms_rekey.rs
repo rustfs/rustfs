@@ -29,7 +29,7 @@
 //! rewrap here never propagates to a replica site — each site runs its own
 //! sweep.
 
-use crate::storage::storage_api::InstanceContext;
+use crate::storage_api::kms::InstanceContext;
 use crate::storage_api::kms::contract::bucket::{BucketOperations, BucketOptions};
 use crate::storage_api::kms::contract::list::ListOperations;
 use crate::storage_api::kms::contract::object::ObjectOperations;
@@ -411,9 +411,7 @@ async fn sweep_bucket(store: &Arc<ECStore>, job: &Arc<RekeyJob>, bucket: &str, p
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::{
-        isolated_store_over_temp_disks, open_store_over_temp_disks,
-    };
+    use crate::storage_api::kms::{isolated_store_over_temp_disks, open_store_over_temp_disks};
 
     #[tokio::test]
     async fn managed_rekey_and_legacy_start_share_the_same_generation_slot() {

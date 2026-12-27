@@ -1,7 +1,9 @@
 use super::*;
 use crate::app::storage_api::bucket::{metadata_sys, quota::BucketQuota};
 use crate::app::storage_api::test::set_disk::initialize_quota_ledger_for_test;
-use crate::storage::storage_api;
+use crate::storage_api::server::http::access::test_support::is_err_object_not_found;
+use crate::storage_api::startup::heal_control::{heal_topology_fingerprint, start_remote_version_state_fleet_probe};
+use crate::storage_api::startup::notification::new_global_notification_sys;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST};
 use serde_json::{Value, json};
 
@@ -702,9 +704,7 @@ fn admin_v5_transfer_rejects_an_existing_destination_and_a_stale_source_as_disti
         use crate::server::gateway_handlers::test_support::signed_body_request;
         const BUCKET: &str = "transfer-conflicts";
         let (env, slot, _legacy) = admin_fixture().await;
-        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
-            .await
-            .unwrap();
+        new_global_notification_sys(env.endpoint_pools.clone()).await.unwrap();
         metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
         env.make_bucket(BUCKET, false).await;
         env.put_object_bytes(BUCKET, "source", b"source".to_vec()).await;
@@ -750,7 +750,7 @@ fn admin_v5_transfer_rejects_an_existing_destination_and_a_stale_source_as_disti
             .get_object_info_for_delete(BUCKET, "absent", &Default::default())
             .await
             .unwrap_err();
-        assert!(crate::storage::storage_api::is_err_object_not_found(&absent));
+        assert!(is_err_object_not_found(&absent));
     });
 }
 
@@ -761,9 +761,7 @@ fn admin_v5_deletion_receipt_is_private_paged_and_never_replays_against_a_replac
         const BUCKET: &str = "deletion-check";
         const PATH: &str = "/rustfs/admin/v5/buckets/deletion-check/objectDeletions";
         let (env, slot, _legacy) = admin_fixture().await;
-        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
-            .await
-            .unwrap();
+        new_global_notification_sys(env.endpoint_pools.clone()).await.unwrap();
         metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
         env.make_bucket(BUCKET, false).await;
         for key in ["one", "one/child", "one-more"] {
@@ -841,7 +839,7 @@ fn admin_v5_deletion_receipt_is_private_paged_and_never_replays_against_a_replac
             .get_object_info_for_delete(BUCKET, "one", &Default::default())
             .await
             .unwrap_err();
-        assert!(crate::storage::storage_api::is_err_object_not_found(&removed));
+        assert!(is_err_object_not_found(&removed));
         env.put_object_bytes(BUCKET, "one", b"new".to_vec()).await;
         assert_eq!(v5_json(submit(ROOT, &input).await, StatusCode::OK), operation);
         let conflict = json!({"scope":"EXACT","object":"one","confirm":true,"allVersions":false});
@@ -863,9 +861,7 @@ fn admin_v5_zip_grants_do_not_follow_an_identically_recreated_user() {
         const ZIP: &str = "/rustfs/admin/v5/objectZipDownloads";
         const LEGACY: &str = "/rustfs/admin/v3/object-zip-downloads";
         let (env, slot, _legacy) = admin_fixture().await;
-        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
-            .await
-            .unwrap();
+        new_global_notification_sys(env.endpoint_pools.clone()).await.unwrap();
         metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
         env.make_bucket("zip-owner", false).await;
         env.put_object_bytes("zip-owner", "photo.txt", b"photo".to_vec()).await;
@@ -935,9 +931,7 @@ fn admin_v5_empty_bucket_deletion_and_zip_use_the_listed_resources() {
         const LIST: &str = "/rustfs/admin/v5/bucketSummaries";
         const ZIP: &str = "/rustfs/admin/v5/objectZipDownloads";
         let (env, slot, _legacy) = admin_fixture().await;
-        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
-            .await
-            .unwrap();
+        new_global_notification_sys(env.endpoint_pools.clone()).await.unwrap();
         metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
         for bucket in ["actions-empty", "actions-full"] {
             env.make_bucket(bucket, false).await;
@@ -1003,9 +997,7 @@ fn admin_v5_provision_bucket_binds_protections_identity_and_receipts() {
     crate::app::gating_test_env::run_large_stack_test("v5-provision-bucket", || async {
         const PATH: &str = "/rustfs/admin/v5/buckets:provision";
         let (env, slot, _legacy) = admin_fixture().await;
-        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
-            .await
-            .unwrap();
+        new_global_notification_sys(env.endpoint_pools.clone()).await.unwrap();
         metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
         config.console_enable = true;
@@ -1054,12 +1046,11 @@ fn admin_v5_provision_bucket_binds_protections_identity_and_receipts() {
 fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-reads", || async {
         let (env, slot, _legacy) = admin_fixture().await;
-        storage_api::new_global_notification_sys(env.endpoint_pools.clone())
+        new_global_notification_sys(env.endpoint_pools.clone())
             .await
             .expect("initialize quota test notifications");
-        let topology = storage_api::heal_control_startup_consumer::heal_topology_fingerprint(&env.endpoint_pools)
-            .expect("hash quota test topology");
-        storage_api::start_remote_version_state_fleet_probe(topology);
+        let topology = heal_topology_fingerprint(&env.endpoint_pools).expect("hash quota test topology");
+        start_remote_version_state_fleet_probe(topology);
         metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
         env.make_bucket("quota-test", false).await;
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());

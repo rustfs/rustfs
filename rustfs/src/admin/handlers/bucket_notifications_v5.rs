@@ -12,10 +12,10 @@ use super::target_lists_v5::notification_choices;
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
-use crate::admin::storage_api::StorageError;
 use crate::admin::storage_api::bucket::{
     metadata::BucketMetadata, metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict,
 };
+use crate::admin::storage_api::error::StorageError;
 use crate::admin::utils::owned_json_response;
 use crate::app::bucket_usecase::notify_bucket_metadata_reload_with_context;
 use crate::error::ApiError;

@@ -23,7 +23,8 @@ use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{app_context_from_envelope, current_region, object_store_from_envelope};
 use crate::admin::storage_api::access::ReqInfo;
 use crate::admin::storage_api::replication::{
-    AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, REPLICA_REPAIR_EVIDENCE_SHA256, ReplicaTagRepairRequest,
+    AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_EVIDENCE_SHA256,
+    REPLICA_REPAIR_GUARDED_DIGEST_HEADER, ReplicaTagRepairRequest, SiteReplicaRepairEndpoint, SiteReplicaRepairEndpointResolver,
     inspect_legacy_replica_metadata_with_site_admin,
 };
 use crate::admin::utils::{owned_empty_response, owned_json_response, query_value_exact, query_values_exact};
@@ -41,10 +42,6 @@ use crate::storage::storage_api::{ECStore, StorageObjectOptions};
 use futures::future::BoxFuture;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use matchit::Params;
-use rustfs_ecstore::api::bucket::replication::{
-    REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_GUARDED_DIGEST_HEADER, SiteReplicaRepairEndpoint,
-    SiteReplicaRepairEndpointResolver,
-};
 use rustfs_gateway_types::cors_tagging::PersistedTag;
 use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
 use rustfs_s3_types::{Body, S3Result, s3_error};

@@ -11,7 +11,7 @@ use crate::admin::handlers::iam_directory_v5::{DirectoryRequest, authorize};
 use crate::admin::handlers::iam_error::iam_error_to_s3_error;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::storage_api::ECStore;
+use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
 use http::{Method, StatusCode};
 use matchit::Params;

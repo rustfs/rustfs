@@ -1813,8 +1813,8 @@ pub(crate) mod bucket_usecase {
 
     pub(crate) use super::{access, bucket, error, helper, request_context, s3_api, sse};
     pub(crate) use crate::storage::storage_api::{
-        ECStore, StorageObjectInfo, StorageObjectOptions, get_validated_store, validate_list_object_unordered_with_delimiter,
-        validate_website_configuration,
+        ECStore, StorageObjectInfo, StorageObjectOptions, get_lock_acquire_timeout, get_validated_store,
+        validate_list_object_unordered_with_delimiter, validate_website_configuration,
     };
 }
 

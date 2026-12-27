@@ -13,7 +13,7 @@ use super::policies::bindings_v5::PolicyBinding;
 use super::site_replication::SiteReplicationLifecycleGuard;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{app_context_from_envelope, object_store_from_envelope};
-use crate::admin::storage_api::ECStore;
+use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
 use futures::{StreamExt as _, stream};
 use http::StatusCode;

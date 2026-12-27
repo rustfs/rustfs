@@ -17,7 +17,7 @@ use crate::admin::handlers::{
     users_v5::user_etag,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::storage_api::ECStore;
+use crate::admin::storage_api::runtime::ECStore;
 use http::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;

@@ -127,7 +127,11 @@ pub(crate) mod kms {
         }
     }
 
-    pub(crate) use crate::storage::storage_api::{ECStore, StorageError};
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::{
+        isolated_store_over_temp_disks, open_store_over_temp_disks,
+    };
+    pub(crate) use crate::storage::storage_api::{ECStore, InstanceContext, StorageError};
     pub(crate) type StorageObjectOptions = crate::storage::storage_api::StorageObjectOptions;
     pub(crate) use crate::storage::storage_api::{
         BucketKeyRewrapCache, ObjectDekRewrapOutcome, rewrap_object_encryption_metadata,
@@ -260,6 +264,7 @@ pub(crate) mod server {
                 set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_acl_action,
                 versioned_read_action, versioned_tagging_action,
             };
+            pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::REPLICA_REPAIR_DEPLOYMENT_HEADER;
 
             #[cfg(test)]
             pub(crate) mod test_support {
@@ -386,7 +391,7 @@ pub(crate) mod site_replication {
 
     pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::OperatorRuleContract;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::target::{
-        BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat,
+        BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat, ReplicaRepairEndpoint,
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi;
     #[cfg(test)]
@@ -414,6 +419,8 @@ pub(crate) mod startup {
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::heal_topology_fingerprint;
         pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::initialize_heal_topology_fingerprint;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::start_remote_version_state_fleet_probe;
     }
 
     pub(crate) mod background {

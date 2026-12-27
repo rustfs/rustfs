@@ -157,11 +157,6 @@ impl Job {
         format!("batch-{}", self.run)
     }
 
-    fn options(&self) -> replication::ResyncOpts {
-        let spec = &self.specification;
-        replication::resync_opts(&spec.bucket, spec.target_arn.clone(), &self.reset_id(), Some(self.cutoff))
-    }
-
     async fn start(&self, validate_only: bool) -> S3Result<()> {
         let spec = &self.specification;
         s3_extension::batch_resync(
@@ -194,8 +189,9 @@ impl Job {
                 StorageError::BucketNotFound(_) => etag_mismatch(),
                 _ => unavailable(),
             })?;
+        let opts = replication::resync_opts(bucket, self.specification.target_arn.clone(), &self.reset_id(), Some(self.cutoff));
         if !pool
-            .cancel_bucket_resync_run(self.options(), started)
+            .cancel_bucket_resync_run(opts, started)
             .await
             .map_err(|_| unavailable())?
         {

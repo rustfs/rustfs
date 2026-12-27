@@ -27,7 +27,7 @@ use crate::admin::handlers::{
     pagination_v5::parse_query,
     service_accounts_v5::{Summary, service_etag},
 };
-use crate::admin::storage_api::ECStore;
+use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
 use input::{Body, Change, Input, Parsed, Rotate, Update};
 use rustfs_iam::{

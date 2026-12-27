@@ -33,17 +33,16 @@ use crate::storage_api::site_replication::save_config as save_admin_config;
 use crate::storage_api::site_replication::{
     BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BucketMetadata, BucketOperations, BucketOptions,
     BucketTarget, BucketTargetSys, BucketTargetType, BucketTargets, Credentials, ECStore, EndpointServerPools, LatencyStat,
-    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, StorageError, VersioningApi as _, WriteCommitGuard,
-    delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata, metadata_sys,
-    read_config as read_admin_config, read_config_no_lock, read_config_preserve_empty_with_metadata_opts, save_config_no_lock,
-    with_config_object_read_lock, with_config_object_write_lock,
+    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, ReplicaRepairEndpoint, StorageError, VersioningApi as _,
+    WriteCommitGuard, delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata,
+    metadata_sys, read_config as read_admin_config, read_config_no_lock, read_config_preserve_empty_with_metadata_opts,
+    save_config_no_lock, with_config_object_read_lock, with_config_object_write_lock,
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use http::{HeaderMap, Uri};
 use hyper::StatusCode;
 use rustfs_config::{DEFAULT_CONSOLE_ADDRESS, ENV_RUSTFS_CONSOLE_ADDRESS};
-use rustfs_ecstore::api::bucket::target::ReplicaRepairEndpoint;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_iam::store::{MappedPolicy, UserType, sr_wire_user_type};
 use rustfs_iam::sys::SITE_REPLICATOR_SERVICE_ACCOUNT;

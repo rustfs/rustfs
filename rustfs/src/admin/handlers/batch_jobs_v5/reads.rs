@@ -117,7 +117,8 @@ impl Job {
         if let Some(current) = self.matching(status) {
             return Ok(Some(current));
         }
-        let prior = pool.read_batch_result(&self.options()).await.map_err(|_| unavailable())?;
+        let opts = replication::resync_opts(bucket, self.specification.target_arn.clone(), &self.reset_id(), Some(self.cutoff));
+        let prior = pool.read_batch_result(&opts).await.map_err(|_| unavailable())?;
         Ok(self.matching(prior))
     }
 

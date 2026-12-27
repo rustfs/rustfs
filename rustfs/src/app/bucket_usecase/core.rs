@@ -17,7 +17,7 @@
 use super::*;
 use crate::app::storage_api::bucket_usecase::access::requested_bucket_force_delete;
 use crate::app::storage_api::bucket_usecase::contract::bucket::NamespaceLocking as _;
-use crate::app::storage_api::set_disk::get_lock_acquire_timeout;
+use crate::app::storage_api::bucket_usecase::get_lock_acquire_timeout;
 use rustfs_s3_types::Region;
 
 /// Whether the deployment serves `location`: the server's own region, or

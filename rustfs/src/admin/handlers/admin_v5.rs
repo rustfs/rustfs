@@ -188,7 +188,7 @@ use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{
     app_context_from_envelope, current_notification_system_for_context, object_store_from_envelope,
 };
-use crate::admin::storage_api::ECStore;
+use crate::admin::storage_api::runtime::ECStore;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use matchit::Params;

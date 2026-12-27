@@ -172,7 +172,7 @@ pub(super) struct PreparedBucketPolicyCheck<'a> {
 }
 
 impl PreparedBucketPolicyCheck<'_> {
-    pub(super) async fn access(&self, store: &crate::admin::storage_api::ECStore, name: &str) -> Option<(bool, bool)> {
+    pub(super) async fn access(&self, store: &crate::admin::storage_api::runtime::ECStore, name: &str) -> Option<(bool, bool)> {
         let resource_policy = match store.get_bucket_policy(name).await {
             Ok((policy, _)) => Some(policy),
             Err(StorageError::ConfigNotFound) => None,

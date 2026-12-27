@@ -18,7 +18,7 @@ use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
 use crate::admin::handlers::policies_v5::policy_etag;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::storage_api::ECStore;
+use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
 use http::{Method, StatusCode};
 use matchit::Params;

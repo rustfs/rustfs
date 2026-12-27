@@ -19,9 +19,8 @@ use super::{OpRow, Served, row};
 use crate::app::RequestEnvelope;
 use crate::app::bucket_usecase::{DefaultBucketUsecase, NotificationDestination};
 use crate::runtime_sources::AppContext;
-use crate::storage_api::server::http::access::authorize_bucket_request;
+use crate::storage_api::server::http::access::{REPLICA_REPAIR_DEPLOYMENT_HEADER, authorize_bucket_request};
 use futures::future::BoxFuture;
-use rustfs_ecstore::api::bucket::replication::REPLICA_REPAIR_DEPLOYMENT_HEADER;
 use rustfs_gateway::{Req, Resp, dto, validate_versioning};
 use rustfs_gateway_types::persistence::{
     PersistedNotificationConfiguration, parse_notification, parse_versioning, serialize_notification_dto,

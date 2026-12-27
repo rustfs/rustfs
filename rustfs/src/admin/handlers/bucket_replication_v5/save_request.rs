@@ -7,13 +7,12 @@ use super::{
 };
 use crate::admin::handlers::replication::validate_remote_target_tls_settings;
 use crate::admin::storage_api::bucket::{
-    target::{BucketTarget, BucketTargetType, BucketTargets, Credentials},
+    target::{BucketTarget, BucketTargetType, BucketTargets, Credentials, ReplicaRepairEndpoint},
     target_sys::BucketTargetSys,
     utils::check_valid_bucket_name_strict,
 };
 use crate::app::bucket_usecase::validate_replication_config_targets;
 use crate::app::storage_api::bucket::replication::validate_replication_config_structure;
-use rustfs_ecstore::api::bucket::target::ReplicaRepairEndpoint;
 use rustfs_gateway_types::dto::StorageClass;
 use rustfs_gateway_types::persistence::{
     PersistedOptionalReplicationStatus, PersistedReplicationAnd, PersistedReplicationDestination, PersistedReplicationFilter,

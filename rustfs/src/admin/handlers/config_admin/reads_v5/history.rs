@@ -13,11 +13,9 @@ use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::service::config_history::{
     CONFIG_HISTORY_PREFIX, format_scope, open_config_history_data, split_config_history_snapshot,
 };
+use crate::admin::storage_api::config::{RUSTFS_META_BUCKET, read_admin_config};
+use crate::admin::storage_api::contract::list::ListOperations as _;
 use crate::admin::storage_api::runtime::ECStore;
-use crate::admin::storage_api::{
-    config::{RUSTFS_META_BUCKET, read_admin_config},
-    contract::list::ListOperations as _,
-};
 use crate::admin::utils::owned_json_response;
 use http::StatusCode;
 use matchit::Params;

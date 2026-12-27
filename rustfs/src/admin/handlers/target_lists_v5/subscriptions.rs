@@ -13,11 +13,11 @@ use crate::admin::handlers::{
     pagination_v5::{PageScope, invalid_page_token, page_size, valid_escapes},
     target_directory_v5::subscription_target,
 };
-use crate::admin::storage_api::{
-    bucket::{metadata::BucketMetadata, metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict},
-    contract::bucket::BucketOptions,
-    runtime::ECStore,
+use crate::admin::storage_api::bucket::{
+    metadata::BucketMetadata, metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict,
 };
+use crate::admin::storage_api::contract::bucket::BucketOptions;
+use crate::admin::storage_api::runtime::ECStore;
 use crate::storage::authorization::authorize_bucket_setting_read;
 use http::Method;
 use percent_encoding::percent_decode_str;

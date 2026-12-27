@@ -17,7 +17,8 @@ use crate::admin::storage_api::bucket::{
     metadata_sys::{BucketSettingsSnapshot, HourlyLifecycleRule, HourlyLifecycleUpdate},
     utils::{check_valid_bucket_name_strict, deserialize},
 };
-use crate::admin::storage_api::{StorageError, runtime::ECStore};
+use crate::admin::storage_api::error::StorageError;
+use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
 use crate::app::bucket_usecase::{publish_hourly_lifecycle_update, replace_bucket_standard_lifecycle};
 use crate::error::ApiError;
