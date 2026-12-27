@@ -88,16 +88,17 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
             "sections=tags&sections=tags",
             "sections=tags&view=FULL",
             "sections=tags&view=NAVIGATION",
-            "view=NAVIGATION&view=NAVIGATION",
             "view=NAVIGATION&extra=",
             "view=navigation",
         ] {
             v5_json(get(READER, SETTINGS, invalid).await, StatusCode::BAD_REQUEST);
         }
-        // The signer rejects empty query components before a request reaches the HTTP stack.
-        let mut trailing = signed(SETTINGS, "view=NAVIGATION", AUTHORITY, READER, USER_SECRET, Signed::Header);
-        *trailing.uri_mut() = format!("{SETTINGS}?view=NAVIGATION&").parse().unwrap();
-        v5_json(answer(edge.clone(), trailing).await, StatusCode::BAD_REQUEST);
+        // The signer rejects repeated scalar names and empty components. Exercise both at the HTTP boundary.
+        for query in ["view=NAVIGATION&view=NAVIGATION", "view=NAVIGATION&"] {
+            let mut request = signed(SETTINGS, "view=NAVIGATION", AUTHORITY, READER, USER_SECRET, Signed::Header);
+            *request.uri_mut() = format!("{SETTINGS}?{query}").parse().unwrap();
+            v5_json(answer(edge.clone(), request).await, StatusCode::BAD_REQUEST);
+        }
         let partial = v5_json(get(READER, SETTINGS, "sections=tags&sections=policy").await, StatusCode::OK);
         assert!(partial.get("allowedActions").is_none());
         let full = v5_json(get(READER, SETTINGS, "").await, StatusCode::OK);
