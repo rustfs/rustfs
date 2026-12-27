@@ -391,6 +391,15 @@ impl GatewayStack {
         Ok(builder)
     }
 
+    /// Select is the one read-only S3 POST. Use the dispatching service's
+    /// exact route selection, including conflicts with write selectors.
+    pub(super) fn is_select(&self, head: &http::request::Parts) -> bool {
+        matches!(
+            self.service.classify(head),
+            rustfs_gateway::Classification::Operation("SelectObjectContent")
+        )
+    }
+
     /// Answers one request on the gateway stack, with the host's facts attached.
     pub(crate) fn call<B>(&self, mut request: Request<B>) -> impl Future<Output = Response<rustfs_gateway::Body>> + Send + 'static
     where

@@ -1994,7 +1994,17 @@ where
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
+    fn call(&mut self, mut request: HttpRequest<B>) -> Self::Future {
+        if let Some(FrozenPost(request_id)) = request.extensions_mut().remove::<FrozenPost>() {
+            let (head, body) = request.into_parts();
+            if !self.0.is_select(&head) {
+                let response = write_fence_response(FROZEN_MESSAGE, &request_id, head.version < http::Version::HTTP_2);
+                return GatewayEdgeFuture {
+                    inner: Box::pin(std::future::ready(response.map(rustfs_gateway::Body::from_bytes))),
+                };
+            }
+            request = HttpRequest::from_parts(head, body);
+        }
         GatewayEdgeFuture {
             inner: Box::pin(self.0.call(request)),
         }
@@ -2141,6 +2151,13 @@ fn assemble_s3_stack(
         .with_control_plane(Some(control_plane)))
 }
 
+const FROZEN_MESSAGE: &str = "S3 writes are suspended on this node";
+
+// Only a frozen POST needs route classification. The gateway must decide
+// whether this is Select before accepting a request body.
+#[derive(Clone)]
+struct FrozenPost(String);
+
 /// Gates S3 data-plane write requests (`PUT`, `POST`, `DELETE`) against the exact per-instance
 /// [`ServerContextSlot`] while a distributed pool topology cutover write fence is active.
 /// Read requests and control-plane/admin/console/STS routes are never fenced.
@@ -2170,26 +2187,48 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
-        let is_s3_write = matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE)
-            && !admin::router::claims_route(request.method(), request.uri(), request.headers())
-            && !admin::router::claims_native_console_route(request.method(), request.uri());
-        if !is_s3_write {
+    fn call(&mut self, mut request: HttpRequest<B>) -> Self::Future {
+        if !matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE) {
             return DispatchFuture::Left(self.inner.call(request));
         }
-        let server_ctx = Arc::clone(&self.server_ctx);
+        let is_s3_write = !admin::router::claims_route(request.method(), request.uri(), request.headers())
+            && !admin::router::claims_native_console_route(request.method(), request.uri());
+        // Check per request, including new streams on an existing connection.
+        // Native S3 extensions also use the control-plane router. Management,
+        // STS and independent protocol dispatchers must remain reachable.
+        let frozen = self
+            .server_ctx
+            .installed_app_context()
+            .is_some_and(|app| app.s3_writes_frozen())
+            && (is_s3_write || admin::handlers::s3_extension::route_key(request.method(), request.uri()).is_some())
+            && !super::vector::claims_scope_service(&request, "s3vectors")
+            && !rustfs_s3tables_protocol::s3tables::claims_tables_control_plane(&request);
+        if !is_s3_write && !frozen {
+            return DispatchFuture::Left(self.inner.call(request));
+        }
         let http1 = request.version() < http::Version::HTTP_2;
         let request_id = request
             .extensions()
             .get::<crate::storage_api::server::http::request_context::RequestContext>()
             .and_then(rustfs_gateway_adapter::host_request_id)
             .map(|id| id.request_id().as_str().to_owned());
+        if frozen {
+            let id = request_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+            if request.method() != http::Method::POST {
+                let response = write_fence_response(FROZEN_MESSAGE, &id, http1).map(EdgeBody::from);
+                return DispatchFuture::Right(Box::pin(std::future::ready(Ok(response))));
+            }
+            request.extensions_mut().insert(FrozenPost(id));
+        }
+        let server_ctx = Arc::clone(&self.server_ctx);
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         DispatchFuture::Right(Box::pin(async move {
             if let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(Some(&server_ctx)).await {
                 let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-                return Ok(topology_cutover_write_fence_response(&message, &request_id, http1));
+                return Ok(write_fence_response(&message, &request_id, http1).map(EdgeBody::from));
             }
             inner.call(request).await
         }))
@@ -2209,16 +2248,15 @@ fn escape_cutover_xml_text(input: &str) -> String {
     escaped
 }
 
-/// Renders an S3 `503 ServiceUnavailable` response when data-plane writes are fenced during an
-/// unresolved distributed pool topology cutover.
-fn topology_cutover_write_fence_response(message: &str, request_id: &str, http1: bool) -> Response<EdgeBody> {
+/// A frozen node and a topology cutover both reject new writes without consuming a body.
+fn write_fence_response(message: &str, request_id: &str, http1: bool) -> Response<Bytes> {
     let message = escape_cutover_xml_text(message);
     let request_id_xml = escape_cutover_xml_text(request_id);
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>ServiceUnavailable</Code><Message>{message}</Message><RequestId>{request_id_xml}</RequestId></Error>"
     );
     let content_length = xml.len();
-    let mut response = Response::new(EdgeBody::from(Bytes::from(xml)));
+    let mut response = Response::new(Bytes::from(xml));
     *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
     let headers = response.headers_mut();
     headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/xml"));
@@ -5814,6 +5852,8 @@ mod tests {
         mod admin_v5_cluster;
         #[path = "../admin_v5_entries.rs"]
         mod admin_v5_entries;
+        #[path = "../admin_v5_freeze.rs"]
+        mod admin_v5_freeze;
         #[path = "../admin_v5_groups.rs"]
         mod admin_v5_groups;
         #[path = "../admin_v5_identity.rs"]

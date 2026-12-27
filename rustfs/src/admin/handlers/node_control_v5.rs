@@ -5,7 +5,7 @@
 
 use super::admin_v5::{etag_mismatch, read_json_body, valid_etag};
 use super::bucket_settings_v5::present_request_id;
-use super::cluster_v5::{authorize_with_credentials, local_node_generation};
+use super::cluster_v5::{authorize_with_credentials, local_control_generation};
 use super::mutation_receipt_v5::{Admission, Request};
 use super::{recovery_identity, system};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -21,11 +21,15 @@ use std::sync::Arc;
 
 pub(super) struct RestartNodeV5Handler;
 pub(super) struct StopNodeV5Handler;
+pub(super) struct FreezeNodeV5Handler;
+pub(super) struct UnfreezeNodeV5Handler;
 
 #[derive(Clone, Copy)]
 enum Command {
     Restart,
     Stop,
+    Freeze,
+    Unfreeze,
 }
 
 impl Command {
@@ -33,10 +37,23 @@ impl Command {
         match self {
             Self::Restart => "RestartNode",
             Self::Stop => "StopNode",
+            Self::Freeze => "FreezeNode",
+            Self::Unfreeze => "UnfreezeNode",
+        }
+    }
+
+    fn freeze(self) -> Option<bool> {
+        match self {
+            Self::Restart | Self::Stop => None,
+            Self::Freeze => Some(true),
+            Self::Unfreeze => Some(false),
         }
     }
 
     fn receipt(self) -> Value {
+        if let Some(frozen) = self.freeze() {
+            return json!({"accepted":true, "state": if frozen { "FROZEN" } else { "UNFROZEN" }});
+        }
         let mut result = json!({"accepted":true,"state":"REQUESTED"});
         if matches!(self, Self::Restart) {
             result["warnings"] = json!(["RESTART_REQUIRES_PROCESS_MANAGER"]);
@@ -79,14 +96,31 @@ fn check_target(node: &str, etag: Option<&str>, local: &(String, String)) -> S3R
     Ok(())
 }
 
+fn reply(receipt: &Value) -> S3Result<AdminResponse> {
+    if receipt["accepted"].as_bool() == Some(false) {
+        return Err(etag_mismatch());
+    }
+    owned_json_response(StatusCode::OK, receipt)
+}
+
 async fn control(
     mut req: AdminRequest,
     params: Params<'_, '_>,
     (app, credential): (Arc<AppContext>, rustfs_credentials::Credentials),
     command: Command,
 ) -> S3Result<AdminResponse> {
-    if !cfg!(unix) {
+    if !cfg!(unix) && command.freeze().is_none() {
         return Err(s3_error!(NotImplemented));
+    }
+    // Local recovery must remain possible without contacting the other nodes.
+    if matches!(command, Command::Freeze)
+        && req.disabled_v5_methods.as_deref().is_some_and(|disabled| {
+            disabled
+                .iter()
+                .any(|method| matches!(method.as_str(), "GetCluster" | "UnfreezeNode"))
+        })
+    {
+        return Err(s3_error!(ServiceUnavailable));
     }
     if req.method() != Method::POST || req.uri().query().is_some() {
         return Err(s3_error!(InvalidRequest));
@@ -96,7 +130,8 @@ async fn control(
     recovery_identity::require_active(&req, &app)?;
     let store = app.object_store();
     recovery_identity::check(req.headers(), None, store.id)?;
-    let local = local_node_generation(&app)?;
+    let revision = app.s3_freeze_revision();
+    let local = local_control_generation(&app, revision)?;
     check_target(&node, None, &local)?;
 
     // A restarted process may acknowledge an earlier accepted request for the
@@ -109,18 +144,30 @@ async fn control(
         || Ok(super::operation_claims_v5::credential_digest(&credential)),
     )?;
     if let Some(receipt) = replay.lookup(&store).await? {
-        return owned_json_response(StatusCode::OK, &receipt);
+        return reply(&receipt);
     }
     check_target(&node, Some(&body.etag), &local)?;
+    if command.freeze().is_some_and(|frozen| frozen == (revision & 1 != 0)) {
+        return Err(s3_error!(PreconditionFailed, "the requested freeze state is already active"));
+    }
     let permit = match replay.begin(&store).await? {
-        Admission::Replay(receipt) => return owned_json_response(StatusCode::OK, &receipt),
+        Admission::Replay(receipt) => return reply(&receipt),
         Admission::Fresh(permit) => permit,
     };
-    // Check again after durable admission. No await separates the last local
-    // identity check from scheduling this process's graceful shutdown.
+    // After admission, bind the local identity and the conditional transition
+    // to the same revision. A late unfreeze cannot clear a second freeze.
     recovery_identity::require_active(&req, &app)?;
-    check_target(&node, Some(&body.etag), &local_node_generation(&app)?)?;
-    system::request_graceful_shutdown();
+    let current = app.s3_freeze_revision();
+    let target = local_control_generation(&app, current)?;
+    if let Some(frozen) = command.freeze() {
+        if target != local || current != revision || !app.set_s3_writes_frozen(revision, frozen) {
+            permit.finish(&json!({"accepted":false})).await?;
+            return Err(etag_mismatch());
+        }
+    } else {
+        check_target(&node, Some(&body.etag), &target)?;
+        system::request_graceful_shutdown();
+    }
     let receipt = command.receipt();
     permit.finish(&receipt).await?;
     owned_json_response(StatusCode::OK, &receipt)
@@ -139,6 +186,22 @@ impl Operation for StopNodeV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let authorized = authorize_with_credentials(&req, AdminAction::ServiceStopAdminAction).await?;
         control(req, params, authorized, Command::Stop).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for FreezeNodeV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let authorized = authorize_with_credentials(&req, AdminAction::ServiceFreezeAdminAction).await?;
+        control(req, params, authorized, Command::Freeze).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for UnfreezeNodeV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let authorized = authorize_with_credentials(&req, AdminAction::ServiceFreezeAdminAction).await?;
+        control(req, params, authorized, Command::Unfreeze).await
     }
 }
 
@@ -186,6 +249,9 @@ mod tests {
             })
         );
         assert_ne!(Command::Stop.method(), Command::Restart.method());
+        assert_eq!(Command::Freeze.receipt(), json!({"accepted":true,"state":"FROZEN"}));
+        assert_eq!(Command::Unfreeze.receipt(), json!({"accepted":true,"state":"UNFROZEN"}));
+        assert_ne!(Command::Freeze.method(), Command::Unfreeze.method());
     }
 
     #[test]

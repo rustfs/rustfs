@@ -103,6 +103,8 @@ struct ResourceRef {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frozen: Option<bool>,
 }
 
 fn node_ref(deployment: Uuid, endpoint: &str, generation: u64, boot: Option<SystemTime>) -> ResourceRef {
@@ -112,7 +114,29 @@ fn node_ref(deployment: Uuid, endpoint: &str, generation: u64, boot: Option<Syst
         let value = identity_hash("node-generation", deployment, &format!("{name}/{generation}/{}", start.as_nanos()));
         format!("\"{value}\"")
     });
-    ResourceRef { name, etag }
+    ResourceRef {
+        name,
+        etag,
+        frozen: None,
+    }
+}
+
+// Keep the process identity used by existing diagnostic jobs independent
+// from the changing state and precondition of a node-control request.
+fn control_ref(mut reference: ResourceRef, revision: u64) -> ResourceRef {
+    reference.frozen = Some(revision & 1 != 0);
+    if revision != 0
+        && let Some(etag) = &mut reference.etag
+    {
+        let digest = Sha256::digest(format!("node-freeze/{etag}/{revision}"));
+        *etag = format!("\"{}\"", faster_hex::hex_string(&digest));
+    }
+    reference
+}
+
+pub(super) fn local_control_generation(context: &AppContext, revision: u64) -> S3Result<(String, String)> {
+    let reference = control_ref(local_node_reference(context)?, revision);
+    Ok((reference.name, reference.etag.ok_or_else(|| s3_error!(ServiceUnavailable))?))
 }
 
 /// Use the same node identity as GetCluster without sampling remote storage.
@@ -176,7 +200,12 @@ async fn read_cluster(req: &AdminRequest, read: Option<&InventoryRead>) -> S3Res
     revision.update(generation.to_be_bytes());
     for peer in health.peers {
         let boot = if peer.is_local { context.boot_time().get() } else { None };
-        let reference = node_ref(store.id, &peer.node_id, generation, boot);
+        let mut reference = node_ref(store.id, &peer.node_id, generation, boot);
+        if peer.is_local {
+            let freeze = context.s3_freeze_revision();
+            reference = control_ref(reference, freeze);
+            revision.update(freeze.to_be_bytes());
+        }
         revision.update(reference.name.as_bytes());
         // The control plane distinguishes an observed unreachable peer from an unsampled one.
         let state = match peer.status.state {
@@ -646,6 +675,25 @@ mod tests {
             let query = format!("sections=system&sections=usage&sections=storage&{extra}");
             proptest::prop_assert!(Sections::parse(Some(&query)).is_err());
         }
+    }
+
+    #[test]
+    fn local_node_freeze_etags_change_on_every_transition_and_omit_peer_state() {
+        let deployment = Uuid::new_v4();
+        let boot = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let node = || node_ref(deployment, "local:9000", 3, Some(boot));
+        let start = control_ref(node(), 0);
+        let frozen = control_ref(node(), 1);
+        let thawed = control_ref(node(), 2);
+        let refrozen = control_ref(node(), 3);
+        assert_eq!(start.name, refrozen.name);
+        assert_eq!(start.etag, node().etag);
+        assert_ne!(start.etag, thawed.etag);
+        assert_ne!(frozen.etag, thawed.etag);
+        assert_ne!(frozen.etag, refrozen.etag);
+        assert_eq!(frozen.frozen, Some(true));
+        assert_eq!(thawed.frozen, Some(false));
+        assert_eq!(json!(node_ref(deployment, "remote:9000", 3, None)).get("frozen"), None);
     }
 
     #[test]
