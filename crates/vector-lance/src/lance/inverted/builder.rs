@@ -19,9 +19,11 @@ use object_store_lance::{ObjectStore as _, PutOptions, PutPayload, path::Path};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::lance::VectorIndexManifestSpec;
 use crate::{
     lance::{
-        DatasetError, LanceManifestError, SearchConfiguration, VectorIndexManifestSpec,
+        DatasetError, LanceManifestError,
         dataset::{decode_record_metadata, required_array},
         object_store::ManagedObjectStore,
         schema::{FILTER_METADATA_COLUMN, PAYLOAD_METADATA_COLUMN},
@@ -33,11 +35,10 @@ use crate::{
     },
 };
 
+#[cfg(any(test, feature = "test-support"))]
+use super::coverage::{InvertedIndexManifest, plan_inverted_coverage_transition};
 use super::{
-    coverage::{
-        InvertedArtifactRef, InvertedIndexManifest, PendingFieldBuild, PendingFragmentInvertedBuild,
-        plan_inverted_coverage_transition,
-    },
+    coverage::{InvertedArtifactRef, PendingFieldBuild, PendingFragmentInvertedBuild},
     format::{
         FragmentDeletionState, FragmentInvertedHeader, FragmentInvertedIndex, InvertedPosting, InvertedTermEntry,
         MAX_INVERTED_ARTIFACT_BYTES, RowFieldLength,
@@ -431,13 +432,14 @@ pub(in crate::lance) async fn build_and_persist_fragment_artifacts(
 
 /// Rebuild fresh ground-truth [`FragmentInvertedIndex`] instances from scratch across `dataset`
 /// for every covered `(field_name, fragment_id)` expected by `search` and `expected_manifest`.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn build_ground_truth_from_dataset(
     dataset: &Dataset,
     resource: &CatalogResourceIdentity,
     index: &VectorIndexManifestSpec,
     expected_manifest: Option<&InvertedIndexManifest>,
 ) -> Result<BTreeMap<(String, u64), FragmentInvertedIndex>, DatasetError> {
-    let search: &SearchConfiguration = &index.search;
+    let search = &index.search;
     if search.fields.is_empty() {
         return Ok(BTreeMap::new());
     }

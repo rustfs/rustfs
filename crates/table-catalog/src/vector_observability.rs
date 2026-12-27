@@ -55,10 +55,9 @@ pub const METRIC_VECTOR_QUERY_DURATION_SECONDS: &str = "rustfs_vector_query_dura
 ///     `candidate_boundary_tie`, `rerank_verification_failed`) sum all dataset rows examined by
 ///     attempted ANN probes and partial rerank `take_rows` chunks before fallback triggered, **plus**
 ///     the subsequent `N` fallback exact-scan rows and `H` hydrated metadata rows.
-/// - **`full_text`**: `2 * N + H` when query text produces at least one analyzed term (`N` rows
-///   scanned for snapshot-wide BM25 corpus statistics + `N` rows examined by the candidate/filter
-///   pass, even on selective or zero-match filters, plus `H`), or `0 + H` (`0`) when tokenization
-///   yields zero searchable terms.
+/// - **`full_text`**: statistics and scoring scans of uncovered fragments, candidate key and
+///   filter lookups for indexed fragments, and `H`. Fully scanned queries read `2 * N + H`
+///   rows. Queries without searchable terms examine zero rows.
 /// - **`hybrid`**: sum of the vector leg (`ann` or `exact_scan`/fallback) dataset rows examined +
 ///   the `full_text` leg dataset rows examined + `H` fused top-K metadata hydration rows.
 /// - **`pagination` (`.session` continuation resume)**: `H` (`0` when `returnMetadata=false`, or
@@ -73,6 +72,9 @@ pub const METRIC_VECTOR_QUERY_ROWS_READ_TOTAL: &str = "rustfs_vector_query_rows_
 pub const METRIC_VECTOR_QUERY_ROWS: &str = "rustfs_vector_query_rows";
 pub const METRIC_VECTOR_QUERY_BYTES_READ_TOTAL: &str = "rustfs_vector_query_bytes_read_total";
 pub const METRIC_VECTOR_QUERY_READ_BYTES: &str = "rustfs_vector_query_read_bytes";
+pub const METRIC_VECTOR_QUERY_TEXT_TOTAL: &str = "rustfs_vector_query_text_total";
+pub const METRIC_VECTOR_QUERY_TEXT_ROWS_SCANNED_TOTAL: &str = "rustfs_vector_query_text_rows_scanned_total";
+pub const METRIC_VECTOR_QUERY_TEXT_FRAGMENTS_TOTAL: &str = "rustfs_vector_query_text_fragments_total";
 pub const METRIC_VECTOR_KEY_LOOKUPS_TOTAL: &str = "rustfs_vector_key_lookups_total";
 
 pub const METRIC_VECTOR_INDEX_THRESHOLD_REACHED_TOTAL: &str = "rustfs_vector_index_threshold_reached_total";
@@ -128,6 +130,18 @@ pub fn describe_vector_metrics_once() {
         describe_histogram!(
             METRIC_VECTOR_QUERY_READ_BYTES,
             "Storage object bytes read per S3 Vectors query."
+        );
+        describe_counter!(
+            METRIC_VECTOR_QUERY_TEXT_TOTAL,
+            "Successful S3 Vectors full-text and hybrid queries by mode and text execution path."
+        );
+        describe_counter!(
+            METRIC_VECTOR_QUERY_TEXT_ROWS_SCANNED_TOTAL,
+            "Rows scanned in the text column for BM25 statistics and scoring across successful S3 Vectors queries."
+        );
+        describe_counter!(
+            METRIC_VECTOR_QUERY_TEXT_FRAGMENTS_TOTAL,
+            "Dataset fragments searched by inverted index or text scan across successful S3 Vectors queries."
         );
         describe_counter!(
             METRIC_VECTOR_KEY_LOOKUPS_TOTAL,
@@ -239,6 +253,30 @@ impl VectorQueryMode {
             Self::FullText => "full_text",
             Self::Hybrid => "hybrid",
             Self::Pagination => "pagination",
+        }
+    }
+}
+
+/// Text search work measured independently of the vector search in a hybrid query.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct VectorTextQueryStats {
+    /// Rows examined in the text column across statistics and scoring passes.
+    pub text_rows_scanned: u64,
+    /// Fragments searched by inverted index for all requested fields.
+    pub indexed_fragments: u64,
+    /// Fragments scanned because at least one requested field lacked coverage.
+    pub scanned_fragments: u64,
+}
+
+impl VectorTextQueryStats {
+    /// Fixed metric label for the actual search path. Empty snapshots and queries
+    /// without searchable terms visit no fragments.
+    pub const fn path(self) -> &'static str {
+        match (self.indexed_fragments, self.scanned_fragments) {
+            (0, 0) => "none",
+            (0, _) => "scan",
+            (_, 0) => "inverted",
+            _ => "partial",
         }
     }
 }
@@ -745,6 +783,24 @@ fn emit_query_metrics(record: &VectorQueryDiagnosticRecord) {
     .record(duration_secs);
 
     if record.outcome == VectorQueryOutcome::Success {
+        if matches!(record.mode, VectorQueryMode::FullText | VectorQueryMode::Hybrid) {
+            let text_path = record.text.path();
+            counter!(METRIC_VECTOR_QUERY_TEXT_TOTAL, "mode" => mode, "text_path" => text_path).increment(1);
+            counter!(METRIC_VECTOR_QUERY_TEXT_ROWS_SCANNED_TOTAL, "mode" => mode, "text_path" => text_path)
+                .increment(record.text.text_rows_scanned);
+            for (source, count) in [
+                ("indexed", record.text.indexed_fragments),
+                ("scanned", record.text.scanned_fragments),
+            ] {
+                counter!(
+                    METRIC_VECTOR_QUERY_TEXT_FRAGMENTS_TOTAL,
+                    "mode" => mode,
+                    "text_path" => text_path,
+                    "source" => source,
+                )
+                .increment(count);
+            }
+        }
         if record.rows_read > 0 {
             counter!(
                 METRIC_VECTOR_QUERY_ROWS_READ_TOTAL,
@@ -897,6 +953,7 @@ pub struct VectorQueryDiagnosticInput {
     /// ANN probe + fallback passes, and metadata hydration (`0` on `.session` pagination resume
     /// without `returnMetadata`); see [`METRIC_VECTOR_QUERY_ROWS_READ_TOTAL`].
     pub rows_read: u64,
+    pub text: VectorTextQueryStats,
     pub bytes_read: u64,
     pub io_read_ops: u64,
     pub duration_ns: u64,
@@ -925,6 +982,7 @@ pub struct VectorQueryDiagnosticRecord {
     /// ANN probe + fallback passes, and metadata hydration (`0` on `.session` pagination resume
     /// without `returnMetadata`); see [`METRIC_VECTOR_QUERY_ROWS_READ_TOTAL`].
     pub rows_read: u64,
+    pub text: VectorTextQueryStats,
     pub bytes_read: u64,
     pub io_read_ops: u64,
     pub duration_ns: u64,
@@ -1102,6 +1160,7 @@ impl VectorDiagnostics {
                 top_k: input.top_k,
                 returned_count: input.returned_count,
                 rows_read: input.rows_read,
+                text: input.text,
                 bytes_read: input.bytes_read,
                 io_read_ops: input.io_read_ops,
                 duration_ns: input.duration_ns,
@@ -1214,6 +1273,74 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_text_counters_distinguish_fragment_coverage_independently_of_ann() {
+        let diagnostics = VectorDiagnostics::new(None);
+        let recorder = DebuggingRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            for (indexed_fragments, scanned_fragments, path) in
+                [(0, 0, "none"), (0, 3, "scan"), (2, 1, "partial"), (3, 0, "inverted")]
+            {
+                let text = VectorTextQueryStats {
+                    text_rows_scanned: 20 * scanned_fragments,
+                    indexed_fragments,
+                    scanned_fragments,
+                };
+                let record = diagnostics.record_query(VectorQueryDiagnosticInput {
+                    resource: sample_resource(indexed_fragments),
+                    catalog_generation: None,
+                    manifest_version: None,
+                    snapshot_digest_sha256: None,
+                    mode: VectorQueryMode::Hybrid,
+                    outcome: VectorQueryOutcome::Success,
+                    index_state: VectorQueryIndexState::NotEligible,
+                    ann_index_kind: None,
+                    index_built: false,
+                    index_used: false,
+                    fallback_reason: VectorQueryFallbackReason::None,
+                    top_k: 5,
+                    returned_count: 5,
+                    rows_read: 30 + text.text_rows_scanned,
+                    text,
+                    bytes_read: 2048,
+                    io_read_ops: 1,
+                    duration_ns: 500_000,
+                });
+                assert_eq!(record.text.path(), path);
+                assert!(!record.index_used);
+            }
+        });
+        let exported = recorder.snapshotter().snapshot().into_vec();
+        let counter = |metric: &str, path: &str, source: Option<&str>| {
+            exported.iter().find_map(|(key, _, _, value)| {
+                let key = key.key();
+                let label = |name: &str| key.labels().find(|l| l.key() == name).map(|l| l.value());
+                (key.name() == metric
+                    && label("mode") == Some("hybrid")
+                    && label("text_path") == Some(path)
+                    && label("source") == source)
+                    .then_some(value)
+            })
+        };
+        assert_eq!(counter(METRIC_VECTOR_QUERY_TEXT_TOTAL, "partial", None), Some(&DebugValue::Counter(1)));
+        assert_eq!(
+            counter(METRIC_VECTOR_QUERY_TEXT_ROWS_SCANNED_TOTAL, "partial", None),
+            Some(&DebugValue::Counter(20))
+        );
+        assert_eq!(
+            counter(METRIC_VECTOR_QUERY_TEXT_ROWS_SCANNED_TOTAL, "inverted", None),
+            Some(&DebugValue::Counter(0))
+        );
+        assert_eq!(
+            counter(METRIC_VECTOR_QUERY_TEXT_FRAGMENTS_TOTAL, "partial", Some("indexed")),
+            Some(&DebugValue::Counter(2))
+        );
+        assert_eq!(
+            counter(METRIC_VECTOR_QUERY_TEXT_FRAGMENTS_TOTAL, "partial", Some("scanned")),
+            Some(&DebugValue::Counter(1))
+        );
+    }
+
+    #[test]
     fn diagnostic_rings_enforce_fixed_fifo_capacity_and_constant_metric_series() {
         let diagnostics = VectorDiagnostics::with_capacities(Some(Uuid::from_u128(1)), 4, 3);
         let recorder = DebuggingRecorder::new();
@@ -1238,6 +1365,7 @@ mod tests {
                     top_k: 10,
                     returned_count: 10,
                     rows_read: 40,
+                    text: VectorTextQueryStats::default(),
                     bytes_read: 4096,
                     io_read_ops: 2,
                     duration_ns: 2_500_000,
