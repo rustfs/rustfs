@@ -6,7 +6,10 @@
 
 use super::reads_v5::job_view;
 use super::*;
-use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::auth::{
+    AdminResourceScope, authenticate_envelope_credentials_with_context,
+    authorize_authenticated_admin_envelope_with_context_and_scope,
+};
 use crate::admin::handlers::admin_v5::{
     deployment_methods, etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag,
 };
@@ -63,6 +66,14 @@ fn conflict() -> S3Error {
 }
 
 impl Create {
+    async fn read(req: &mut AdminRequest) -> S3Result<(Self, Option<Uuid>)> {
+        let query: CreateQuery = parse_query(req.uri().query())?;
+        let id = request_id(query.request_id.as_deref())?;
+        let input: Self = read_json_body_with_validated_query(req, BODY_LIMIT).await?;
+        input.validate()?;
+        Ok((input, id))
+    }
+
     fn validate(&self) -> S3Result<()> {
         check_valid_bucket_name_strict(&self.bucket).map_err(|_| s3_error!(InvalidArgument))?;
         // A legacy enqueue-only submission has no durable identity to cancel.
@@ -115,14 +126,47 @@ impl Create {
     }
 }
 
-async fn authorize(req: &AdminRequest) -> S3Result<[u8; 32]> {
-    let caller = authorize_admin_envelope_with_context_and_scope(
-        req.envelope(),
-        vec![Action::AdminAction(AdminAction::SetTierAction)],
-        AdminResourceScope::bucket_object("", ""),
-    )
-    .await?;
-    Ok(credential_digest(&caller))
+pub(super) struct TierAccess {
+    cred: Credentials,
+    owner: bool,
+}
+
+impl TierAccess {
+    // The resource can live in the body or a sealed observation. Authenticate
+    // before decoding it, then evaluate the action against that exact target.
+    pub(super) async fn authenticate(req: &AdminRequest) -> S3Result<Self> {
+        let input = req
+            .credentials()
+            .ok_or_else(|| s3_error!(InvalidRequest, "authentication required"))?;
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
+        Ok(Self { cred, owner })
+    }
+
+    pub(super) async fn authorize(&self, req: &AdminRequest, action: AdminAction, scope: AdminResourceScope<'_>) -> S3Result<()> {
+        authorize_authenticated_admin_envelope_with_context_and_scope(
+            req.envelope(),
+            &self.cred,
+            self.owner,
+            vec![Action::AdminAction(action)],
+            scope,
+        )
+        .await
+    }
+
+    pub(super) fn digest(&self) -> [u8; 32] {
+        credential_digest(&self.cred)
+    }
+
+    pub(super) async fn job(&self, req: &AdminRequest, store: &Arc<ECStore>, id: Uuid) -> S3Result<ManualTransitionJobRecord> {
+        let record = job_record(store, id).await?;
+        self.authorize(
+            req,
+            AdminAction::SetTierAction,
+            AdminResourceScope::bucket_object(&record.bucket, &record.prefix),
+        )
+        .await?;
+        Ok(record)
+    }
 }
 
 async fn job_record(store: &Arc<ECStore>, job: Uuid) -> S3Result<ManualTransitionJobRecord> {
@@ -146,14 +190,22 @@ fn cancellable(deployment: Uuid, record: &ManualTransitionJobRecord, expected: &
     Ok(())
 }
 
-async fn cancel(store: &Arc<ECStore>, job: Uuid, expected: &str) -> S3Result<ManualTransitionJobRecord> {
-    let current = job_record(store, job).await?;
-    cancellable(store.id, &current, expected)?;
+async fn cancel(
+    store: &Arc<ECStore>,
+    current: &ManualTransitionJobRecord,
+    expected: &str,
+) -> S3Result<ManualTransitionJobRecord> {
+    let job = current.job_id;
+    cancellable(store.id, current, expected)?;
     let mut checked = Ok(());
     let record = update_manual_transition_job_record(store.clone(), job, Some(current.lease_id), |record| {
         // The journal retries after a concurrent progress update. Re-evaluate
         // the generation on every attempt, including when the worker finished.
-        checked = cancellable(store.id, record, expected);
+        checked = if record.bucket == current.bucket && record.prefix == current.prefix {
+            cancellable(store.id, record, expected)
+        } else {
+            Err(etag_mismatch())
+        };
         if checked.is_err() {
             return false;
         }
@@ -227,21 +279,21 @@ impl Claim {
 
 enum Mutation {
     Create(Create, Uuid),
-    Cancel(Uuid, String),
+    Cancel(Box<ManualTransitionJobRecord>, String),
 }
 
 impl Mutation {
     fn binding(&self) -> S3Result<[u8; 32]> {
         match self {
             Self::Create(input, incarnation) => digest(&("create", input, incarnation)),
-            Self::Cancel(job, tag) => digest(&("cancel", job, tag)),
+            Self::Cancel(record, tag) => digest(&("cancel", record.job_id, tag)),
         }
     }
 
     fn job(&self) -> Uuid {
         match self {
             Self::Create(..) => Uuid::new_v4(),
-            Self::Cancel(job, _) => *job,
+            Self::Cancel(record, _) => record.job_id,
         }
     }
 
@@ -254,7 +306,7 @@ impl Mutation {
                     Err(_) => Err(unavailable()),
                 }
             }
-            Self::Cancel(_, expected) => cancel(store, job, expected).await,
+            Self::Cancel(current, expected) => cancel(store, current, expected).await,
         }
     }
 
@@ -263,11 +315,6 @@ impl Mutation {
         let Some(id) = id else {
             return self.apply(store, job).await;
         };
-        // Do not reserve an ID for a nonexistent job. A replay still needs
-        // the original durable record to return a current progress view.
-        if let Self::Cancel(job, _) = self {
-            job_record(store, *job).await?;
-        }
         let path = Claim::path(store.id, caller, id);
         let mut claim = Claim {
             version: 1,
@@ -290,7 +337,19 @@ impl Mutation {
             // A timeout after admission cannot prove that the worker did not
             // start. Never submit another job, even after a process restart.
             return match saved.phase {
-                Phase::Accepted => job_record(store, saved.job).await,
+                Phase::Accepted => {
+                    let record = job_record(store, saved.job).await?;
+                    let matches = match self {
+                        Self::Create(input, _) => record.bucket == input.bucket && record.prefix == input.prefix,
+                        Self::Cancel(current, _) => {
+                            record.job_id == current.job_id && record.bucket == current.bucket && record.prefix == current.prefix
+                        }
+                    };
+                    if !matches {
+                        return Err(unavailable());
+                    }
+                    Ok(record)
+                }
                 Phase::Admitted => Err(unavailable()),
                 Phase::Conflict => Err(match self {
                     Self::Create(..) => conflict(),
@@ -341,14 +400,17 @@ fn response(store: &ECStore, record: ManualTransitionJobRecord, create: bool) ->
 #[async_trait::async_trait]
 impl Operation for CreateTransitionJobV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let caller = authorize(&req).await?;
-        let query: CreateQuery = parse_query(req.uri().query())?;
-        let id = request_id(query.request_id.as_deref())?;
-        let input: Create = read_json_body_with_validated_query(&mut req, BODY_LIMIT).await?;
-        input.validate()?;
+        let access = TierAccess::authenticate(&req).await?;
+        let parsed = Create::read(&mut req).await;
+        let scope = match &parsed {
+            Ok((input, _)) => AdminResourceScope::bucket_object(&input.bucket, &input.prefix),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        access.authorize(&req, AdminAction::SetTierAction, scope).await?;
+        let (input, id) = parsed?;
         let store = store_for(&req, "CreateTransitionJob").await?;
         let incarnation = input.scope(&req, &store).await?;
-        let record = Mutation::Create(input, incarnation).run(&store, &caller, id).await?;
+        let record = Mutation::Create(input, incarnation).run(&store, &access.digest(), id).await?;
         response(&store, record, true)
     }
 }
@@ -356,7 +418,10 @@ impl Operation for CreateTransitionJobV5Handler {
 #[async_trait::async_trait]
 impl Operation for CancelTransitionJobV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let caller = authorize(&req).await?;
+        let access = TierAccess::authenticate(&req).await?;
+        access
+            .authorize(&req, AdminAction::SetTierAction, AdminResourceScope::bucket_object("", ""))
+            .await?;
         let raw = params.get("job").ok_or_else(|| s3_error!(InvalidArgument))?;
         let job = Uuid::try_parse(raw)
             .ok()
@@ -368,10 +433,17 @@ impl Operation for CancelTransitionJobV5Handler {
         }
         let id = request_id(input.request_id.as_deref())?;
         let store = store_for(&req, "CancelTransitionJob").await?;
-        let record = Mutation::Cancel(job, input.etag).run(&store, &caller, id).await?;
+        // Check the durable scope before claiming an ID, including on replay.
+        let current = access.job(&req, &store, job).await?;
+        let record = Mutation::Cancel(Box::new(current), input.etag)
+            .run(&store, &access.digest(), id)
+            .await?;
         response(&store, record, false)
     }
 }
+
+#[cfg(test)]
+mod authorization;
 
 #[cfg(test)]
 mod tests {
@@ -487,7 +559,7 @@ mod tests {
             Mutation::Create(bounded, generation),
             Mutation::Create(changed, generation),
             Mutation::Create(create(), id),
-            Mutation::Cancel(id, "other".into()),
+            Mutation::Cancel(Box::new(record()), "other".into()),
         ] {
             assert_eq!(claim.check(other.binding().unwrap()).unwrap_err().code().as_str(), "RequestIdReused");
         }
@@ -505,7 +577,14 @@ mod tests {
         let b = CancellationToken::new();
         insert_active_manual_transition_job(first.job_id, a.clone());
         insert_active_manual_transition_job(second.job_id, b.clone());
-        let request = Mutation::Cancel(first.job_id, tag(store.id, &first));
+        let mut changed = first.clone();
+        changed.prefix = "other/".into();
+        let stale = Mutation::Cancel(Box::new(changed), tag(store.id, &first));
+        let denied = stale.run(&store, &[9; 32], None).await.unwrap_err();
+        assert_eq!(denied.code().as_str(), "EtagMismatch");
+        assert!(!a.is_cancelled());
+        assert!(!job_record(&store, first.job_id).await.unwrap().cancel_requested);
+        let request = Mutation::Cancel(Box::new(first.clone()), tag(store.id, &first));
         let id = Some(Uuid::new_v4());
         let claim = request.run(&store, &[9; 32], id).await.unwrap();
         assert!(claim.cancel_requested && a.is_cancelled());
@@ -513,7 +592,11 @@ mod tests {
         assert!(!job_record(&store, second.job_id).await.unwrap().cancel_requested);
         let replay = request.run(&store, &[9; 32], id).await.unwrap();
         assert_eq!(claim, replay);
-        let second_request = Mutation::Cancel(second.job_id, tag(store.id, &second));
+        assert_eq!(
+            stale.run(&store, &[9; 32], id).await.unwrap_err().code(),
+            &S3ErrorCode::ServiceUnavailable
+        );
+        let second_request = Mutation::Cancel(Box::new(second.clone()), tag(store.id, &second));
         assert_eq!(
             second_request.run(&store, &[9; 32], id).await.unwrap_err().code().as_str(),
             "RequestIdReused"

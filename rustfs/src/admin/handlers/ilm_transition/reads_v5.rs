@@ -1,6 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
+use super::jobs_v5::TierAccess;
 use super::*;
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use serde_json::{Value, json};
@@ -92,18 +93,16 @@ pub(super) fn job_view(deployment: Uuid, record: &ManualTransitionJobRecord, los
 #[async_trait::async_trait]
 impl Operation for GetTransitionJobV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let store = authorized(&req, AdminAction::SetTierAction, false).await?;
-        let id = identifier(params.get("job"))?;
-        let record = load_manual_transition_job_record(store.clone(), id).await.map_err(|err| {
-            if err == StorageError::ConfigNotFound {
-                s3_error!(NoSuchKey)
-            } else {
-                unavailable()
-            }
-        })?;
-        if record.job_id != id {
-            return Err(unavailable());
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+        let access = TierAccess::authenticate(&req).await?;
+        access
+            .authorize(&req, AdminAction::SetTierAction, AdminResourceScope::bucket_object("", ""))
+            .await?;
+        if !req.body_is_known_empty() || req.uri().query().is_some_and(|q| !q.is_empty()) {
+            return Err(invalid());
         }
+        let id = identifier(params.get("job"))?;
+        let record = access.job(&req, &store, id).await?;
         // An inspection never updates an expired lease or resumes a stopped task.
         let lost_lease = if record.state == ManualTransitionJobState::Running
             && manual_transition_job_lease_expired(&record)
@@ -313,8 +312,21 @@ pub(super) fn transition_state_etag(
 impl Operation for GetTransitionStateV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         use crate::admin::storage_api::bucket::metadata_sys::BucketSettingsSnapshot;
-        let store = authorized(&req, AdminAction::ListTierAction, true).await?;
-        let query: LegacyTransitionStateReconcileQuery = parse_query(req.uri().query())?;
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+        let access = TierAccess::authenticate(&req).await?;
+        let query = parse_query::<LegacyTransitionStateReconcileQuery>(req.uri().query());
+        let scope = match &query {
+            Ok(query) => AdminResourceScope::bucket_object(
+                query.bucket.as_deref().unwrap_or_default(),
+                query.object.as_deref().unwrap_or_default(),
+            ),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        access.authorize(&req, AdminAction::ListTierAction, scope).await?;
+        if !req.body_is_known_empty() {
+            return Err(invalid());
+        }
+        let query = query?;
         let incarnation = if let Some(name) = &query.bucket {
             if is_reserved_or_invalid_bucket(name, false) {
                 return Err(invalid());
