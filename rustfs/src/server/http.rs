@@ -5850,6 +5850,8 @@ mod tests {
         mod admin_v5_account_usage;
         #[path = "../admin_v5_cluster.rs"]
         mod admin_v5_cluster;
+        #[path = "../admin_v5_delegations.rs"]
+        mod admin_v5_delegations;
         #[path = "../admin_v5_entries.rs"]
         mod admin_v5_entries;
         #[path = "../admin_v5_freeze.rs"]

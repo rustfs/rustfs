@@ -61,7 +61,7 @@ fn binding_batches_require_explicit_complete_sets_and_bind_order_and_revision() 
     let digest = run(json!([group, clear])).unwrap();
     assert_eq!(digest, run(json!([reverse, clear])).unwrap());
     assert_ne!(digest, run(json!([clear, group])).unwrap());
-    let mut stale = clear.clone();
+    let mut stale = clear;
     stale["etag"] = json!(format!("\"{}\"", "b".repeat(64)));
     assert_ne!(digest, run(json!([group, stale])).unwrap());
     for bad in [
