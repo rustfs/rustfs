@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod bindings_v5;
+
 use super::iam_error::iam_error_to_s3_error;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::{
@@ -1577,6 +1579,123 @@ mod tests {
             context,
             iam,
         }
+    }
+
+    async fn search_policy_bindings(request: AdminRequest) -> S3Result<serde_json::Value> {
+        let response = bindings_v5::SearchPolicyBindingsV5Handler
+            .call(request, Params::new())
+            .await?;
+        let (status, _, mut body) = response.into_parts();
+        assert_eq!(status, StatusCode::OK);
+        Ok(serde_json::from_slice(&body.store_all_limited(8192).await.unwrap()).unwrap())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn search_policy_bindings_only_lists_direct_local_rows_and_rechecks_each_page() {
+        use crate::app::context::ServerContextSlot;
+        use serde_json::{Value, json};
+
+        let fixture = service_account_admin_fixture(
+            "binding-root",
+            "binding-root-secret",
+            "binding-user",
+            "binding-service",
+            "binding-service-secret",
+        )
+        .await;
+        let iam = &fixture.iam;
+        iam.create_group("team", vec!["binding-user".into()]).await.unwrap();
+        for (name, kind, group, policy) in [
+            ("binding-user", UserType::Reg, false, "writeonly,readonly"),
+            ("binding-user", UserType::Sts, false, "readwrite"),
+            ("binding-federated", UserType::Sts, false, "readwrite"),
+            ("binding-service", UserType::Reg, false, "readwrite"),
+            ("missing-user", UserType::Reg, false, "readwrite"),
+            ("missing-group", UserType::Reg, true, "readwrite"),
+            ("team", UserType::Reg, true, "readwrite"),
+        ] {
+            iam.policy_db_set(name, kind, group, policy).await.unwrap();
+        }
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(Arc::clone(&fixture.context)));
+        let request = |root, body: Value| {
+            let (key, secret) = if root {
+                ("binding-root", "binding-root-secret")
+            } else {
+                ("binding-user", "parent-user-secret")
+            };
+            TestRequest::new(Method::POST, "/rustfs/admin/v5/policyBindings:search")
+                .header("host", "admin.test")
+                .header("content-type", "application/json")
+                .credentials(key, secret, None)
+                .extension(slot.clone())
+                .body(serde_json::to_vec(&body).unwrap())
+                .build()
+        };
+        let all = search_policy_bindings(request(true, json!({}))).await.unwrap();
+        let rows = all["policyBindings"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["principal"], "groups/team");
+        assert_eq!(rows[0]["policies"], json!(["policies/readwrite"]));
+        assert_eq!(rows[1]["principal"], "users/binding-user");
+        assert_eq!(rows[1]["policies"], json!(["policies/readonly", "policies/writeonly"]));
+        assert!(
+            rows.iter()
+                .all(|row| row.as_object().unwrap().len() == 3 && row["etag"].as_str().unwrap().len() == 66)
+        );
+        assert!(all.get("nextPageToken").is_none());
+        let filtered = search_policy_bindings(request(true, json!({"policies":["policies/readonly"]})))
+            .await
+            .unwrap();
+        assert_eq!(filtered, json!({"policyBindings":[rows[1]]}));
+        let inherited = search_policy_bindings(request(
+            true,
+            json!({"principals":["users/binding-user"],"policies":["policies/readwrite"]}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(inherited, json!({"policyBindings":[]}));
+        for (owner, expected) in [(false, StatusCode::FORBIDDEN), (true, StatusCode::PRECONDITION_FAILED)] {
+            let error = search_policy_bindings(request(owner, json!({"provider":"ldap"})))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status_code(), Some(expected));
+        }
+        let page = search_policy_bindings(request(true, json!({"pageSize":1}))).await.unwrap();
+        let token = page["nextPageToken"].as_str().unwrap();
+        assert_eq!(page["policyBindings"], json!([rows[0]]));
+        let next = search_policy_bindings(request(true, json!({"provider":"builtin","pageToken":token})))
+            .await
+            .unwrap();
+        assert_eq!(next, json!({"policyBindings":[rows[1]]}));
+        let changed = json!({"principals":["groups/team","users/binding-user"],"pageToken":token});
+        assert!(search_policy_bindings(request(true, changed)).await.is_err());
+
+        for action in ["admin:ListGroups", "admin:ListUsers", "admin:ListUserPolicies"] {
+            let document = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":[action],"Resource":["*"]}]});
+            iam.set_policy("binding-reader", Policy::parse_config(&serde_json::to_vec(&document).unwrap()).unwrap())
+                .await
+                .unwrap();
+            iam.policy_db_set("binding-user", UserType::Reg, false, "binding-reader")
+                .await
+                .unwrap();
+            let permitted = search_policy_bindings(request(false, json!({"pageSize":1}))).await.unwrap();
+            assert_eq!(permitted["policyBindings"], json!([rows[0]]));
+            let next = json!({"pageToken":permitted["nextPageToken"]});
+            assert!(search_policy_bindings(request(true, next.clone())).await.is_err());
+            assert!(search_policy_bindings(request(false, next.clone())).await.is_ok());
+            iam.policy_db_set("binding-user", UserType::Reg, false, "readonly")
+                .await
+                .unwrap();
+            let revoked = search_policy_bindings(request(false, next)).await.unwrap_err();
+            assert_eq!(revoked.code(), &S3ErrorCode::AccessDenied);
+        }
+        assert!(
+            search_policy_bindings(request(true, json!({"pageToken":token})))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
