@@ -5995,6 +5995,7 @@ dependencies = [
  "rustfs-data-usage",
  "rustfs-ecstore",
  "rustfs-filemeta",
+ "rustfs-gateway-sig",
  "rustfs-heal",
  "rustfs-heal-contracts",
  "rustfs-io-metrics",

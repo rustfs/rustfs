@@ -212,17 +212,19 @@ pub fn ssec_replication_transport_header(stored_key: &str) -> Option<&'static st
 }
 
 /// Returns true for metadata keys that must never leave the source site as
-/// plain replication metadata: encryption envelopes, SSE intent headers, and
-/// SSE-C material. SSE-C passthrough re-adds its keys through the transport
-/// mapping instead.
+/// plain replication metadata: encryption envelopes, SSE intent headers
+/// (including the Bucket Key marker), SSE-C material, and the internal
+/// Bucket Key inheritance marker. SSE-C passthrough re-adds its keys through
+/// the transport mapping instead.
 pub fn is_replication_stripped_encryption_key(key: &str) -> bool {
     // The x-rustfs-internal- SSE prefix is a reserved name family with no
     // writer today (see RUSTFS_INTERNAL_ENCRYPTION_PREFIX); cover it here so
     // this predicate is safe to use standalone, without an is_internal_key
-    // backstop.
+    // backstop. The same applies to the internal Bucket Key inheritance marker.
     super::is_encryption_metadata_key(key)
         || super::is_sse_header(key)
         || key.eq_ignore_ascii_case(SSEC_ORIGINAL_SIZE_HEADER)
+        || super::metadata_compat::has_internal_suffix(key, super::metadata_compat::SUFFIX_BUCKET_KEY_INHERITED)
         || super::starts_with_ignore_ascii_case(key, RUSTFS_INTERNAL_ENCRYPTION_PREFIX)
 }
 
@@ -402,6 +404,7 @@ pub fn stored_managed_encryption_key(metadata: &HashMap<String, String>) -> Opti
 
 #[cfg(test)]
 mod tests {
+    use super::super::headers::AMZ_SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED;
     use super::*;
 
     #[test]
@@ -511,6 +514,7 @@ mod tests {
             (INTERNAL_ENCRYPTION_KEY_HEADER, true, true, false),
             ("x-rustfs-encryption-unknown", true, true, false),
             (SSEC_ALGORITHM_HEADER, true, true, false),
+            (AMZ_SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED, true, true, false),
             ("X-Amz-Server-Side-Encryption-Customer-Key", true, true, false),
             (SSEC_ORIGINAL_SIZE_HEADER, false, true, false),
             ("x-rustfs-internal-server-side-encryption-sealed-key", false, true, false),
@@ -671,9 +675,20 @@ mod tests {
         assert!(is_replication_stripped_encryption_key(
             "x-rustfs-internal-server-side-encryption-sealed-key"
         ));
-        // SSE intent headers, including the KMS key id.
+        // SSE intent headers, including the KMS key id and Bucket Key marker.
         assert!(is_replication_stripped_encryption_key("x-amz-server-side-encryption"));
         assert!(is_replication_stripped_encryption_key("x-amz-server-side-encryption-aws-kms-key-id"));
+        assert!(is_replication_stripped_encryption_key(AMZ_SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED));
+        assert!(is_replication_stripped_encryption_key("X-Amz-Server-Side-Encryption-Bucket-Key-Enabled"));
+        // Multipart Bucket Key inheritance markers must be stripped standalone,
+        // without relying on the is_internal_key backstop.
+        for key in [
+            "x-rustfs-internal-bucket-key-inherited",
+            "x-minio-internal-bucket-key-inherited",
+            "X-RustFS-Internal-Bucket-Key-Inherited",
+        ] {
+            assert!(is_replication_stripped_encryption_key(key), "inherited marker: {key}");
+        }
         assert!(is_replication_stripped_encryption_key(SSEC_ALGORITHM_HEADER));
         // is_sse_header does not cover the SSE-C original-size key; the
         // predicate must add it explicitly.
@@ -681,9 +696,11 @@ mod tests {
         assert!(is_replication_stripped_encryption_key(
             "X-Amz-Server-Side-Encryption-Customer-Original-Size"
         ));
-        // Ordinary user metadata passes through.
+        // Ordinary user metadata passes through, including metadata-only names
+        // that merely contain an internal suffix string.
         assert!(!is_replication_stripped_encryption_key("x-amz-meta-app"));
         assert!(!is_replication_stripped_encryption_key("content-type"));
+        assert!(!is_replication_stripped_encryption_key("x-amz-meta-bucket-key-inherited"));
     }
 
     #[test]
