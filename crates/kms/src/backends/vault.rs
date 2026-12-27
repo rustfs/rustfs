@@ -1992,7 +1992,7 @@ impl VaultKmsClient {
             // must be what a later describe of the same key reports.
             rotated_at: key_data.rotated_at.clone(),
             created_by: None,
-            deletion_date: key_data.deletion_date.clone(),
+            deletion_date: key_data.deletion_date,
         })
     }
 
