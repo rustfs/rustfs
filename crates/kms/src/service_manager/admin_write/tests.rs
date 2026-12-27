@@ -529,3 +529,81 @@ async fn conditional_local_deletion_validates_the_window_and_only_cancels_the_ma
     assert!(restored.deletion_date.is_none());
     assert_eq!(described(&owner).await.revision().expect("restored revision"), initial);
 }
+
+#[tokio::test]
+async fn conditional_service_controls_keep_inflight_readers_and_reject_a_bad_reload() {
+    let (_dir, owner) = local().await;
+    let mut guard = owner.admin_write().await;
+    let initial = guard.admin_snapshot(false);
+    let svc = initial.service.expect("initial service");
+    let sealed = svc
+        .encrypt_object("bucket", "item", Cursor::new(b"original bytes"), &EncryptionAlgorithm::Aes256, None, None)
+        .await
+        .expect("prepare object");
+    let mut inflight = svc
+        .decrypt_object("bucket", "item", sealed.ciphertext, &sealed.metadata, None)
+        .await
+        .expect("open reader");
+    assert!(guard.start().await.is_err(), "start is never a forced restart");
+    let invalid = tempfile::NamedTempFile::new().expect("unusable key directory");
+    let candidate = KmsConfig::local(invalid.path().join("keys")).with_insecure_development_defaults();
+    assert!(guard.reload(candidate).await.is_err());
+    let unchanged = guard.admin_snapshot(false);
+    assert_eq!(unchanged.revision, initial.revision);
+    assert_eq!(unchanged.config_revision, initial.config_revision);
+    assert!(Arc::ptr_eq(&svc, &unchanged.service.expect("preserved service")));
+
+    guard.stop().await.expect("stop");
+    let stopped = guard.admin_snapshot(false);
+    assert!(stopped.service.is_none());
+    assert_eq!(stopped.status, KmsServiceStatus::Configured);
+    assert_ne!(stopped.revision, initial.revision);
+    assert_eq!(stopped.config_revision, initial.config_revision);
+    assert!(guard.stop().await.is_err());
+    assert!(guard.clear_cache(None).await.is_err());
+    assert_eq!(guard.admin_snapshot(false).revision, stopped.revision);
+    let mut raw = Vec::new();
+    inflight.read_to_end(&mut raw).await.expect("retained reader");
+    assert_eq!(raw, b"original bytes");
+
+    guard.start().await.expect("start after stop");
+    let restarted = guard.admin_snapshot(false);
+    assert_eq!(restarted.config_revision, initial.config_revision);
+    assert_ne!(restarted.revision, stopped.revision);
+    assert!(!Arc::ptr_eq(&svc, &restarted.service.expect("fresh service")));
+    let candidate = owner.get_config().await.expect("configuration").with_cache(false);
+    guard.reload(candidate).await.expect("adopt new config");
+    let changed = guard.admin_snapshot(false);
+    assert_eq!(changed.status, KmsServiceStatus::Running);
+    assert!(!changed.cache_enabled);
+    assert_ne!(changed.revision, restarted.revision);
+    assert_ne!(changed.config_revision, restarted.config_revision);
+}
+
+#[tokio::test]
+async fn conditional_service_cache_clear_is_scoped_and_does_not_delete_keys() {
+    let (_dir, owner) = local().await;
+    let mut guard = owner.admin_write().await;
+    let before = guard.admin_snapshot(false);
+    create(&mut guard, "another", KeyUsage::EncryptDecrypt).await;
+    let manager = owner.get_manager().await.expect("running");
+    guard.clear_cache(None).await.expect("reset");
+    let read = |id: &str| manager.describe_key(DescribeKeyRequest { key_id: id.to_owned() });
+    for key in ["original", "another"] {
+        read(key).await.expect("populate cache");
+    }
+    let stats = manager.cache_stats().await.expect("cache");
+    assert_eq!(stats.entries, 2);
+    guard.clear_cache(Some("original")).await.expect("scoped clear");
+    assert_eq!(manager.cache_stats().await.expect("cache").entries, 1);
+    read("another").await.expect("unaffected key");
+    assert_eq!(manager.cache_stats().await.expect("cache").hits, stats.hits + 1);
+    read("original").await.expect("evicted key still exists");
+    assert_eq!(manager.cache_stats().await.expect("cache").misses, stats.misses + 1);
+    guard.clear_cache(None).await.expect("full clear");
+    assert_eq!(manager.cache_stats().await.expect("cache").entries, 0);
+    for key in ["original", "another"] {
+        read(key).await.expect("keys survive a full clear");
+    }
+    assert_eq!(guard.admin_snapshot(false).revision, before.revision);
+}

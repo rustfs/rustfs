@@ -573,6 +573,10 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Get, "/rustfs/admin/v5/metricSamples", GET_METRICS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/rebalance", REBALANCE, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms", KMS_SERVICE_CONTROL, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:start", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:stop", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:reload", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:clearCache", KMS_CLEAR_CACHE, RouteRiskLevel::High),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/kms/status",

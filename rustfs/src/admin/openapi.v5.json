@@ -5655,6 +5655,78 @@
           }
         }
       },
+      "/kms:start": {
+        "post": {
+          "operationId": "StartKms",
+          "description": "Start the configured service on one node using kms:ServiceControl. Forced restart and unlockProof are unsupported and rejected. An empty body is allowed. The returned revision identifies the publication, not a continuing health guarantee.",
+          "requestBody": {
+            "required": false,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StartKmsRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "The started service without configuration fields. Use GetKmsStatus to check current health.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Kms"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kms:stop": {
+        "post": {
+          "operationId": "StopKms",
+          "description": "Stop only the service revision observed through GetKms on one node using kms:ServiceControl. Existing requests retain their service handles. A stale etag returns ABORTED.",
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsServiceEtagRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "The stopped service without configuration fields.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Kms"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kms:reload": {
+        "post": {
+          "operationId": "ReloadKms",
+          "description": "Apply persisted configuration to the observed service revision using kms:ServiceControl. Single node only. Requires GetKms and GetOperation support. A stale etag returns ABORTED. Keep the published service on candidate failure. A running service with identical configuration is unchanged.",
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsServiceEtagRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "The original caller can read operations/reload-kms-{requestId}-{service revision digest} with kms:ServiceControl. A completed operation has a minimal Kms response or an error. An unconfirmed receipt returns UNAVAILABLE and is never re-executed.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kms:clearCache": {
+        "post": {
+          "operationId": "ClearKmsCache",
+          "description": "Clear KMS cache entries on one running node using kms:ClearCache. An empty body or omitted key requires global access. A key selects only its exact metadata cache entry on Local, Vault KV2, Static and AWS. Vault Transit rejects single-key eviction because bucket keys share a cache generation. No key is deleted.",
+          "requestBody": {
+            "required": false,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClearKmsCacheRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Confirmation of eviction without cache contents or a key existence check.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Receipt"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/kms/status": {
         "get": {
           "operationId": "GetKmsStatus",
@@ -12796,6 +12868,9 @@
                 "$ref": "#/components/schemas/KmsKey"
               },
               {
+                "$ref": "#/components/schemas/Kms"
+              },
+              {
                 "type": "object",
                 "additionalProperties": false
               }
@@ -15019,6 +15094,30 @@
           "properties": {
             "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
             "pendingWindowInDays": {"type": "integer", "minimum": 7, "maximum": 30},
+            "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          }
+        },
+        "StartKmsRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          }
+        },
+        "KmsServiceEtagRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["etag"],
+          "properties": {
+            "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
+            "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          }
+        },
+        "ClearKmsCacheRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "key": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "Raw key ID, not a URI path. No control characters, blank IDs or dot segments. Maximum 2048 UTF-8 bytes."},
             "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
           }
         },

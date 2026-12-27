@@ -108,6 +108,8 @@ pub(super) enum KmsAdminOperation {
     Start,
     /// Stop of the KMS service.
     Stop,
+    /// Eviction of a single metadata entry or the entire KMS cache.
+    ClearCache,
     /// Export of a backup bundle.
     Backup,
     /// Readiness lookup for the backup subsystem.
@@ -134,6 +136,7 @@ impl KmsAdminOperation {
             Self::Status => "Status",
             Self::Start => "Start",
             Self::Stop => "Stop",
+            Self::ClearCache => "ClearCache",
             Self::Backup => "Backup",
             Self::BackupStatus => "BackupStatus",
             Self::RestoreDryRun => "RestoreDryRun",
@@ -151,7 +154,7 @@ impl KmsAdminOperation {
             // The event vocabulary has no key-metadata event, and these
             // operations touch neither key material nor key state. Consumers
             // separate them from a plain access by the recorded operation name.
-            Self::UpdateKeyDescription | Self::TagResource | Self::UntagResource => EventName::KmsKeyAccessed,
+            Self::UpdateKeyDescription | Self::TagResource | Self::UntagResource | Self::ClearCache => EventName::KmsKeyAccessed,
             Self::Configure | Self::Reconfigure | Self::Reload => EventName::KmsServiceConfigured,
             Self::Start => EventName::KmsServiceStarted,
             Self::Stop => EventName::KmsServiceStopped,
@@ -700,6 +703,7 @@ mod tests {
             KmsAdminOperation::Status,
             KmsAdminOperation::Start,
             KmsAdminOperation::Stop,
+            KmsAdminOperation::ClearCache,
             KmsAdminOperation::Backup,
             KmsAdminOperation::BackupStatus,
             KmsAdminOperation::RestoreDryRun,

@@ -28,11 +28,13 @@ mod keys;
 mod lifecycle;
 mod metadata;
 mod rotate;
+mod service;
 mod write;
 pub(super) use keys::{GetKmsKeyV5Handler, ListKmsKeysV5Handler};
 pub(super) use lifecycle::KeyLifecycleV5Handler;
 pub(super) use metadata::{KmsMetadataV5Handler, conditional_writes_available};
 pub(super) use rotate::{RotateKmsKeyV5Handler, get_rotation, rotation_available};
+pub(super) use service::{KmsServiceV5Handler, get_reload};
 pub(super) use write::{CreateKmsKeyV5Handler, UpdateKmsConfigV5Handler};
 
 pub(super) struct GetKmsV5Handler;
@@ -210,19 +212,23 @@ fn configuration(summary: &KmsConfigSummary) -> Option<Value> {
     Some(value)
 }
 
-fn overview(snapshot: &KmsAdminSnapshot, healthy: Option<bool>) -> Value {
+fn publication(snapshot: &KmsAdminSnapshot) -> Value {
     let state = match snapshot.status {
         KmsServiceStatus::NotConfigured => "NOT_CONFIGURED",
         KmsServiceStatus::Configured => "CONFIGURED",
         KmsServiceStatus::Running => "RUNNING",
         KmsServiceStatus::Error(_) => "ERROR",
     };
-    let mut value = json!({
+    json!({
         "name": "kms",
         "state": state,
         "provider": snapshot.backend.as_ref().map_or("unknown", |backend| backend.as_str()),
         "etag": etag(snapshot.revision),
-    });
+    })
+}
+
+fn overview(snapshot: &KmsAdminSnapshot, healthy: Option<bool>) -> Value {
+    let mut value = publication(snapshot);
     if let Some(healthy) = healthy {
         value["healthy"] = json!(healthy);
     }

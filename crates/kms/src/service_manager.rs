@@ -539,7 +539,15 @@ impl KmsServiceManager {
         PersistFuture: Future<Output = Result<()>>,
     {
         let _guard = self.lifecycle_mutex.lock().await;
+        self.reconfigure_locked(new_config, persist).await
+    }
 
+    /// The caller holds the lifecycle guard through validation and publication.
+    async fn reconfigure_locked<Persist, PersistFuture>(&self, new_config: KmsConfig, persist: Persist) -> Result<()>
+    where
+        Persist: FnOnce() -> PersistFuture,
+        PersistFuture: Future<Output = Result<()>>,
+    {
         debug!(
             event = EVENT_KMS_SERVICE_STATE,
             component = LOG_COMPONENT_KMS,

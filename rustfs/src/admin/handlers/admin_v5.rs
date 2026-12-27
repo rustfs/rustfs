@@ -73,8 +73,8 @@ use super::{
     },
     kms_v5::{
         CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler, GetKmsStatusV5Handler,
-        GetKmsV5Handler, KeyLifecycleV5Handler, KmsMetadataV5Handler, ListKmsKeysV5Handler, RotateKmsKeyV5Handler,
-        UpdateKmsConfigV5Handler,
+        GetKmsV5Handler, KeyLifecycleV5Handler, KmsMetadataV5Handler, KmsServiceV5Handler, ListKmsKeysV5Handler,
+        RotateKmsKeyV5Handler, UpdateKmsConfigV5Handler,
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -1064,6 +1064,14 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/rebalance", AdminOperation(&PoolRead::GetRebalance))?;
     router.insert(Method::GET, "/rustfs/admin/v5/kms", AdminOperation(&GetKmsV5Handler))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/kms:start", AdminOperation(&KmsServiceV5Handler::Start))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/kms:stop", AdminOperation(&KmsServiceV5Handler::Stop))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/kms:reload", AdminOperation(&KmsServiceV5Handler::Reload))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kms:clearCache",
+        AdminOperation(&KmsServiceV5Handler::ClearCache),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/kms/status", AdminOperation(&GetKmsStatusV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/kms/config", AdminOperation(&GetKmsConfigV5Handler))?;
     router.insert(Method::PATCH, "/rustfs/admin/v5/kms/config", AdminOperation(&UpdateKmsConfigV5Handler))?;
@@ -1819,6 +1827,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListMetricSamples",
         "GetRebalance",
         "GetKms",
+        "StartKms",
+        "StopKms",
+        "ReloadKms",
+        "ClearKmsCache",
         "GetKmsStatus",
         "GetKmsConfig",
         "UpdateKmsConfig",
@@ -2004,8 +2016,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "RepairSiteReplication"
                     | "ResumeBucketProvisioning"
                     | "RotateKmsKey"
+                    | "ReloadKms"
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })
+        .filter(|name| !matches!(*name, "StopKms" | "ReloadKms") || !disabled.iter().any(|method| method == "GetKms"))
         .filter(|name| {
             *name != "CreateObjectDeletion"
                 || !disabled
@@ -2274,6 +2288,10 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "ScheduleKmsKeyDeletion"
                         | "CancelKmsKeyDeletion"
                         | "RotateKmsKey"
+                        | "StartKms"
+                        | "StopKms"
+                        | "ReloadKms"
+                        | "ClearKmsCache"
                         | "UpdateModuleSwitches"
                         | "CreatePluginInstance"
                         | "UpdatePluginInstance"
@@ -2505,6 +2523,21 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn kms_service_controls_are_single_node_and_keep_their_read_dependencies() {
+        for method in ["StartKms", "StopKms", "ReloadKms", "ClearKmsCache"] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            assert!(!local_methods(&[method.into()]).contains(&method));
+            assert_eq!(
+                local_methods(&["GetKms".into()]).contains(&method),
+                matches!(method, "StartKms" | "ClearKmsCache")
+            );
+            assert_eq!(local_methods(&["GetOperation".into()]).contains(&method), method != "ReloadKms");
+            assert!(local_methods(&["GetKmsConfig".into()]).contains(&method));
+        }
     }
 
     #[test]

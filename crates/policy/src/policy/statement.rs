@@ -263,6 +263,10 @@ async fn vector_scope_matches(
     true
 }
 
+/// An explicit demand for all-key authorization, distinct from a legacy
+/// unscoped request. The control character cannot occur in a v5 key ID.
+pub const KMS_ALL_KEYS_SCOPE: &str = "\0kms-all-keys";
+
 /// A requested KMS key identifier, reduced to what `key/<key_id>` patterns are
 /// written against.
 ///
@@ -426,11 +430,14 @@ impl Statement {
             return false;
         }
 
-        if matches!(
+        let all_keys = matches!(
             args.action,
             Action::KmsAction(KmsAction::BackupAction | KmsAction::RestoreAction | KmsAction::RekeyAction)
-        ) && ((!self.resources.is_empty() && !self.resources.iter().any(|resource| matches!(resource, Resource::All)))
-            || !self.not_resources.is_empty())
+        ) || (matches!(args.action, Action::KmsAction(KmsAction::ClearCacheAction))
+            && args.object == KMS_ALL_KEYS_SCOPE);
+        if all_keys
+            && ((!self.resources.is_empty() && !self.resources.iter().any(|resource| matches!(resource, Resource::All)))
+                || !self.not_resources.is_empty())
         {
             // Cluster-wide operations require an unscoped Allow, while a Deny
             // covering any key must still block an operation covering every key.

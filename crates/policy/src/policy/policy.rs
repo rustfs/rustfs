@@ -2787,6 +2787,38 @@ mod test {
     }
 
     #[tokio::test]
+    async fn kms_cache_clear_distinguishes_global_single_key_and_legacy_requests() -> Result<()> {
+        use crate::policy::{
+            action::{Action, KmsAction},
+            statement::KMS_ALL_KEYS_SCOPE,
+        };
+
+        let scoped = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:ClearCache"],"Resource":["arn:aws:kms:::key/key-a"]}]}"#,
+        )?;
+        let global = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:ClearCache"],"Resource":["*"]}]}"#,
+        )?;
+        let except = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:ClearCache"],"NotResource":["arn:aws:kms:::key/key-b"]}]}"#,
+        )?;
+        let denied = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:ClearCache"]},{"Effect":"Deny","Action":["kms:ClearCache"],"Resource":["arn:aws:kms:::key/key-b"]}]}"#,
+        )?;
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args = |key| kms_args(Action::KmsAction(KmsAction::ClearCacheAction), key, &conditions, &claims);
+        assert!(global.is_allowed(&args(KMS_ALL_KEYS_SCOPE)).await);
+        assert!(scoped.is_allowed(&args("")).await, "legacy unscoped request");
+        for policy in [scoped, except, denied] {
+            assert!(policy.is_allowed(&args("key-a")).await);
+            assert!(!policy.is_allowed(&args("key-b")).await);
+            assert!(!policy.is_allowed(&args(KMS_ALL_KEYS_SCOPE)).await);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_kms_cluster_actions_require_an_unscoped_statement() -> Result<()> {
         use crate::policy::action::{Action, KmsAction};
 

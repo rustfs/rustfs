@@ -669,7 +669,7 @@ pub fn current_kms_config_fingerprint() -> BoxFuture<'static, Option<String>> {
     Box::pin(async move { kms_config_fingerprint(&kms_service_manager_from_context().get_config().await?) })
 }
 
-fn kms_config_is_unchanged(current: &KmsConfig, candidate: &KmsConfig) -> bool {
+pub(super) fn kms_config_is_unchanged(current: &KmsConfig, candidate: &KmsConfig) -> bool {
     match (serde_json::to_vec(current), serde_json::to_vec(candidate)) {
         (Ok(current), Ok(candidate)) => current == candidate,
         _ => false,

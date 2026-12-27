@@ -47,6 +47,42 @@ impl KmsAdminWriteGuard<'_> {
         self.owner.admin_snapshot(include_configuration)
     }
 
+    /// Start exactly the configured instance, never a forced restart.
+    pub async fn start(&mut self) -> Result<()> {
+        let state = self.owner.state.load_full();
+        if state.config.is_none() || state.current_service.is_some() {
+            return Err(KmsError::invalid_operation("KMS must be configured and stopped"));
+        }
+        self.owner.start_internal().await
+    }
+
+    /// Remove the publication. Operations holding a service Arc finish on it.
+    pub async fn stop(&mut self) -> Result<()> {
+        running(&self.owner.state.load())?;
+        self.owner.stop_internal().await
+    }
+
+    /// Adopt an already persisted configuration without writing it back.
+    /// The old publication remains available until the candidate is healthy.
+    pub async fn reload(&mut self, config: KmsConfig) -> Result<()> {
+        self.owner.reconfigure_locked(config, || async { Ok(()) }).await
+    }
+
+    /// Use the same caches as a full clear. Transit bucket keys share an
+    /// invalidation generation, so a scoped request must not clear it.
+    pub async fn clear_cache(&mut self, key_id: Option<&str>) -> Result<()> {
+        let state = self.owner.state.load_full();
+        let version = running(&state)?;
+        let Some(id) = key_id else {
+            return version.manager.clear_cache().await;
+        };
+        if version.service.supports_bucket_keys() {
+            return Err(KmsError::unsupported_capability("Vault Transit", "clear single-key cache"));
+        }
+        version.manager.invalidate_cached_metadata(id).await;
+        Ok(())
+    }
+
     /// Create through the published backend, retaining the caller's audit context.
     pub async fn create_key_with_context(
         &mut self,

@@ -148,6 +148,11 @@ impl<'a> AdminResourceScope<'a> {
         Self { bucket, object }
     }
 
+    /// Require an explicit all-key grant, rather than the legacy empty scope.
+    pub(crate) fn all_kms_keys() -> Self {
+        Self::kms_key(rustfs_policy::policy::statement::KMS_ALL_KEYS_SCOPE)
+    }
+
     /// Scope an admin request to a single KMS key.
     ///
     /// The policy crate carries the requested key identifier in the object slot

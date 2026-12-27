@@ -434,6 +434,10 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/metricSamples"),
         admin_route(Method::GET, "/v5/rebalance"),
         admin_route(Method::GET, "/v5/kms"),
+        admin_route(Method::POST, "/v5/kms:start"),
+        admin_route(Method::POST, "/v5/kms:stop"),
+        admin_route(Method::POST, "/v5/kms:reload"),
+        admin_route(Method::POST, "/v5/kms:clearCache"),
         admin_route(Method::GET, "/v5/kms/status"),
         admin_route(Method::GET, "/v5/kms/config"),
         admin_route(Method::PATCH, "/v5/kms/config"),
@@ -1615,6 +1619,30 @@ fn v5_openapi_matches_registered_methods_and_paths() {
     router.disable_v5_methods(&["GetAccessKey".into()]).unwrap();
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/accessKeys/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/info-access-key"));
+}
+
+#[test]
+#[serial]
+fn kms_service_control_stops_do_not_affect_independent_or_legacy_routes() {
+    for disabled in ["StartKms", "StopKms", "ReloadKms", "ClearKmsCache", "GetKms", "GetOperation"] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one method");
+        for (method, suffix, legacy) in [
+            ("StartKms", "start", "start"),
+            ("StopKms", "stop", "stop"),
+            ("ReloadKms", "reload", "reload"),
+            ("ClearKmsCache", "clearCache", "clear-cache"),
+        ] {
+            let missing = disabled == method
+                || (disabled == "GetKms" && matches!(method, "StopKms" | "ReloadKms"))
+                || (disabled == "GetOperation" && method == "ReloadKms");
+            assert_eq!(
+                router.contains_compatible_route(Method::POST, &format!("/rustfs/admin/v5/kms:{suffix}")),
+                !missing
+            );
+            assert!(router.contains_compatible_route(Method::POST, &format!("/rustfs/admin/v3/kms/{legacy}")));
+        }
+    }
 }
 
 #[test]
