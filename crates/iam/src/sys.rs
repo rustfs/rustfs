@@ -277,9 +277,9 @@ pub struct PreparedResourcePolicyAuth {
 }
 
 impl PreparedResourcePolicyAuth {
-    /// Local batch evaluation is unavailable while a policy plugin owns the decision.
+    /// Direct root requests still evaluate bucket policies locally when OPA is enabled.
     pub fn requires_policy_plugin(&self) -> bool {
-        !self.resolve_identity
+        !self.resolve_identity && !self.auth.direct_owner
     }
 }
 
@@ -5851,6 +5851,65 @@ mod tests {
                     "genuine external identity must still reach OPA"
                 );
                 receiver.await.expect("external identity reaches OPA");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn only_direct_root_uses_local_bucket_checks_with_opa() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let root = crate::root_credentials::credentials().expect("test root credentials");
+                let session = issue_credential(&iam, &root.access_key, None, false, HashMap::new()).await;
+                let (plugin, _receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let request = Args {
+                    action: Action::S3Action(S3Action::ListBucketAction),
+                    bucket: "bucket",
+                    object: "",
+                    is_owner: true,
+                    ..args(&root.access_key, &claims, &conditions)
+                };
+                let prepared = iam
+                    .prepare_resource_policy_auth_for_args(&request)
+                    .await
+                    .expect("prepare root");
+                assert!(!prepared.requires_policy_plugin());
+                let deny = serde_json::from_value::<BucketPolicy>(json!({
+                    "Version":"2012-10-17",
+                    "Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:ListBucket","Resource":"arn:aws:s3:::bucket"}]
+                }))
+                .expect("parse bucket deny");
+                assert!(
+                    iam.is_allowed_with_prepared_resource_policy(&prepared, &request, None)
+                        .await
+                        .expect("root access")
+                );
+                assert!(
+                    !iam.is_allowed_with_prepared_resource_policy(&prepared, &request, Some(&deny))
+                        .await
+                        .expect("bucket denial")
+                );
+                for (account, claims, is_owner) in [
+                    (ACCOUNT, &claims, false),
+                    (session.access_key.as_str(), session.claims.as_ref().expect("session claims"), true),
+                ] {
+                    let other = Args {
+                        account,
+                        claims,
+                        is_owner,
+                        ..request.clone()
+                    };
+                    assert!(
+                        iam.prepare_resource_policy_auth_for_args(&other)
+                            .await
+                            .expect("prepare non-root")
+                            .requires_policy_plugin()
+                    );
+                }
             })
             .await;
         }
