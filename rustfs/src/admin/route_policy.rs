@@ -462,6 +462,13 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Patch, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE, RouteRiskLevel::High),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/kmsKeys", KMS_LIST_KEYS, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/kmsKeys/{key}",
+        KMS_DESCRIBE_KEY,
+        RouteRiskLevel::Sensitive,
+    ),
     admin(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys", KMS_CONFIGURE, RouteRiskLevel::High),
     admin(
         HttpMethod::Get,
@@ -3662,6 +3669,8 @@ mod tests {
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_SERVICE_CONTROL);
         assert_action(HttpMethod::Patch, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys", KMS_CONFIGURE);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/kmsKeys", KMS_LIST_KEYS);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/kmsKeys/{key}", KMS_DESCRIBE_KEY);
         assert_not_action(HttpMethod::Patch, "/rustfs/admin/v5/kms/config", KMS_SERVICE_CONTROL);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys", KMS_SERVICE_CONTROL);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/restore", KMS_RESTORE);

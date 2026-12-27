@@ -24,7 +24,9 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod keys;
 mod write;
+pub(super) use keys::{GetKmsKeyV5Handler, ListKmsKeysV5Handler};
 pub(super) use write::{CreateKmsKeyV5Handler, UpdateKmsConfigV5Handler};
 
 pub(super) struct GetKmsV5Handler;

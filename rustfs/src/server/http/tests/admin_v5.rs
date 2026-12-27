@@ -157,6 +157,34 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
         assert_eq!(configured["state"], "CONFIGURED");
         assert!(configured.get("healthy").is_none());
         kms.start().await.unwrap();
+        let detail = "/rustfs/admin/v5/kmsKeys/private-key-id";
+        for user in [READER, "info-unrelated", "quota-writer"] {
+            for path in [create_path, detail] {
+                v5_json(get(user, path, "").await, StatusCode::FORBIDDEN);
+            }
+        }
+        let page = v5_json(get("info-denied", create_path, "pageSize=1").await, StatusCode::OK);
+        assert_eq!(page["kmsKeys"].as_array().unwrap().len(), 1);
+        assert_eq!(page["kmsKeys"][0]["name"], "kmsKeys/private-key-id");
+        assert_eq!(page["kmsKeys"][0]["state"], "ENABLED");
+        assert!(page.get("nextPageToken").is_none());
+        assert!(!page.to_string().contains(&material));
+        let key = v5_json(get("info-denied", detail, "").await, StatusCode::OK);
+        assert_eq!(key["name"], page["kmsKeys"][0]["name"]);
+        assert!(key.get("impact").is_none());
+        let with_impact = v5_json(get("info-denied", detail, "includeImpact=true").await, StatusCode::OK);
+        assert!(with_impact["impact"]["completeness"].is_string());
+        assert!(with_impact["impact"]["coverage"]["notScanned"].is_array());
+        assert!(!with_impact.to_string().contains(&material));
+        for (path, query) in [
+            (detail, "includeImpact=1"),
+            (detail, "includeImpact=true&includeImpact=false"),
+            (create_path, "pageSize=-1"),
+            (create_path, "filter=unknown"),
+            (create_path, "pageToken=not-a-cursor"),
+        ] {
+            v5_json(get("info-denied", path, query).await, StatusCode::BAD_REQUEST);
+        }
         for path in [OVERVIEW, STATUS] {
             for key in ["info-unrelated", "quota-writer", "info-no-policy"] {
                 v5_json(get(key, path, "").await, StatusCode::FORBIDDEN);
@@ -1066,6 +1094,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetKmsStatus",
             "GetKmsConfig",
             "UpdateKmsConfig",
+            "ListKmsKeys",
+            "GetKmsKey",
             "CreateKmsKey",
             "GetKmsBackupStatus",
             "GetTlsCertificate",

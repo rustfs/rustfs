@@ -381,6 +381,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/kms/config"),
         admin_route(Method::PATCH, "/v5/kms/config"),
         admin_route(Method::POST, "/v5/kmsKeys"),
+        admin_route(Method::GET, "/v5/kmsKeys"),
+        admin_route(Method::GET, "/v5/kmsKeys/{key}"),
         admin_route(Method::GET, "/v5/kms/backupStatus"),
         admin_route(Method::GET, "/v5/tlsCertificate"),
         admin_route(Method::GET, "/v5/kms/rekeyStatus"),

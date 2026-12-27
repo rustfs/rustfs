@@ -4873,7 +4873,40 @@
           }
         }
       },
+      "/kmsKeys/{key}": {
+        "get": {
+          "operationId": "GetKmsKey",
+          "description": "Describe the named key with kms:DescribeKey. Optional impact reports identify the configuration references checked and any missing coverage. They cannot prove that no object uses the key.",
+          "parameters": [
+            {"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}},
+            {"name": "includeImpact", "in": "query", "schema": {"type": "boolean", "default": false}}
+          ],
+          "responses": {
+            "200": {
+              "description": "The authorized key metadata, without key material.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsKey"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/kmsKeys": {
+        "get": {
+          "operationId": "ListKmsKeys",
+          "description": "List metadata authorized by kms:ListKeys. Per-key restrictions apply before pagination. Continue while nextPageToken is present, even if all keys on a page were unreadable.",
+          "parameters": [
+            {"name": "filter", "in": "query", "description": "Equality on state (ENABLED, DISABLED, PENDING_DELETION or DELETED) or keyUsage (ENCRYPT_DECRYPT or SIGN_VERIFY), using quoted values. Combine the two fields with AND.", "schema": {"type": "string"}},
+            {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0}},
+            {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
+          ],
+          "responses": {
+            "200": {
+              "description": "One authorized page. Unreadable identifiers are separate from described keys.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ListKmsKeysResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        },
         "post": {
           "operationId": "CreateKmsKey",
           "description": "Create a provider key with kms:Configure. Use a fresh UUIDv4 per intent and reuse it only to check the identical request. An unresolved provider attempt is never repeated. Supplying defaultConfigEtag requires a matching, writable persisted configuration. Omit it to leave the default unchanged.",
@@ -13427,6 +13460,45 @@
             }
           }
         },
+        "ListKmsKeysResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kmsKeys"],
+          "properties": {
+            "kmsKeys": {"type": "array", "items": {"$ref": "#/components/schemas/KmsKey"}},
+            "unreadableKeyIds": {"type": "array", "items": {"type": "string"}},
+            "nextPageToken": {"type": "string"}
+          }
+        },
+        "KmsKeyImpact": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["completeness", "coverage", "references"],
+          "properties": {
+            "completeness": {"type": "string", "enum": ["exact", "observed-only", "unavailable"]},
+            "coverage": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["scanned", "notScanned"],
+              "properties": {
+                "scanned": {"type": "array", "items": {"type": "string"}},
+                "notScanned": {"type": "array", "items": {"type": "string"}}
+              }
+            },
+            "references": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "id"],
+                "properties": {
+                  "kind": {"type": "string", "enum": ["bucket-default-encryption", "service-default-key", "unreadable-source", "unreadable-resource"]},
+                  "id": {"type": "string"}
+                }
+              }
+            }
+          }
+        },
         "KmsKey": {
           "type": "object",
           "additionalProperties": false,
@@ -13447,6 +13519,7 @@
                 "DISABLED",
                 "PENDING_DELETION",
                 "PENDING_IMPORT",
+                "DELETED",
                 "UNAVAILABLE"
               ]
             },
@@ -13457,6 +13530,10 @@
                 "SIGN_VERIFY"
               ]
             },
+            "description": {"type": "string"},
+            "tags": {"type": "array", "items": {"$ref": "#/components/schemas/Tag"}},
+            "deleteTime": {"type": "string", "format": "date-time"},
+            "impact": {"$ref": "#/components/schemas/KmsKeyImpact"},
             "defaultAssignment": {
               "$ref": "#/components/schemas/DefaultAssignment"
             }

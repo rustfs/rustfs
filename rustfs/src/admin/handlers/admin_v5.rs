@@ -65,8 +65,8 @@ use super::{
         GetIntegrityReadinessV5Handler, PauseIntegrityJobV5Handler, ResumeIntegrityJobV5Handler,
     },
     kms_v5::{
-        CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsStatusV5Handler, GetKmsV5Handler,
-        UpdateKmsConfigV5Handler,
+        CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler, GetKmsStatusV5Handler,
+        GetKmsV5Handler, ListKmsKeysV5Handler, UpdateKmsConfigV5Handler,
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -900,6 +900,8 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     router.insert(Method::GET, "/rustfs/admin/v5/kms/status", AdminOperation(&GetKmsStatusV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/kms/config", AdminOperation(&GetKmsConfigV5Handler))?;
     router.insert(Method::PATCH, "/rustfs/admin/v5/kms/config", AdminOperation(&UpdateKmsConfigV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/kmsKeys", AdminOperation(&ListKmsKeysV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/kmsKeys/{key}", AdminOperation(&GetKmsKeyV5Handler))?;
     router.insert(Method::POST, "/rustfs/admin/v5/kmsKeys", AdminOperation(&CreateKmsKeyV5Handler))?;
     router.insert(
         Method::GET,
@@ -1540,6 +1542,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetKmsStatus",
         "GetKmsConfig",
         "UpdateKmsConfig",
+        "ListKmsKeys",
+        "GetKmsKey",
         "CreateKmsKey",
         "GetKmsBackupStatus",
         "GetTlsCertificate",

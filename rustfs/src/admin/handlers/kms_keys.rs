@@ -270,10 +270,10 @@ fn kms_list_keys_actions() -> Vec<Action> {
     vec![Action::KmsAction(KmsAction::ListKeysAction)]
 }
 
-struct ListKeyAccess<'a> {
-    envelope: &'a RequestEnvelope,
-    cred: &'a Credentials,
-    owner: bool,
+pub(super) struct ListKeyAccess<'a> {
+    pub(super) envelope: &'a RequestEnvelope,
+    pub(super) cred: &'a Credentials,
+    pub(super) owner: bool,
 }
 
 #[async_trait::async_trait]
@@ -1969,7 +1969,7 @@ fn delete_request_from_query(uri: &hyper::Uri) -> Result<DeleteKmsKeyRequest, Bo
 /// path where it is a request error). Shared by create, delete and
 /// generate-data-key so the same backend error does not read as a client
 /// error on one route and a server fault on another.
-fn key_admin_error_status(error: &KmsError) -> StatusCode {
+pub(super) fn key_admin_error_status(error: &KmsError) -> StatusCode {
     match error {
         KmsError::KeyNotFound { .. } => StatusCode::NOT_FOUND,
         KmsError::InvalidOperation { .. } | KmsError::ValidationError { .. } | KmsError::InvalidKey { .. } => {

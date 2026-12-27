@@ -4,7 +4,10 @@
 //! A default change and creating a key are separate outcomes. A replay never
 //! starts a second provider call, even if the first result is still unknown.
 
-use super::{Access, authorize, config_view, etag};
+use super::{
+    Access, authorize, config_view, etag,
+    keys::{key_summary, valid_id},
+};
 use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query, valid_etag},
@@ -20,11 +23,10 @@ use crate::admin::runtime_sources::AppContext;
 use crate::admin::utils::owned_json_response;
 use http::StatusCode;
 use matchit::Params;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rustfs_kms::{
     KmsBackend, KmsError, KmsServiceStatus,
     service_manager::KmsAdminWriteGuard,
-    types::{CreateKeyRequest, CreateKeyResponse, KeyState, KeyUsage},
+    types::{CreateKeyRequest, CreateKeyResponse, KeyUsage},
 };
 use rustfs_policy::policy::action::{Action, KmsAction};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
@@ -37,7 +39,6 @@ pub(in crate::admin::handlers) struct CreateKmsKeyV5Handler;
 pub(in crate::admin::handlers) struct UpdateKmsConfigV5Handler;
 
 const BODY_LIMIT: usize = 16 * 1024;
-const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -86,10 +87,6 @@ struct Create {
     tags: Vec<Tag>,
     #[serde(default, deserialize_with = "present_value")]
     default_config_etag: Option<String>,
-}
-
-fn valid_id(id: &str) -> bool {
-    !id.trim().is_empty() && id.len() <= 2048 && !matches!(id, "." | "..") && !id.chars().any(char::is_control)
 }
 
 impl Create {
@@ -182,21 +179,7 @@ impl Change {
 }
 
 fn created(result: &CreateKeyResponse) -> Value {
-    let state = match result.key_metadata.key_state {
-        KeyState::Enabled => "ENABLED",
-        KeyState::Disabled => "DISABLED",
-        KeyState::PendingDeletion => "PENDING_DELETION",
-        KeyState::PendingImport => "PENDING_IMPORT",
-        KeyState::Unavailable => "UNAVAILABLE",
-    };
-    json!({
-        "name":format!("kmsKeys/{}", utf8_percent_encode(&result.key_id, SEGMENT)),
-        "state":state,
-        "keyUsage":match result.key_metadata.key_usage {
-            KeyUsage::EncryptDecrypt => "ENCRYPT_DECRYPT",
-            KeyUsage::SignVerify => "SIGN_VERIFY",
-        }
-    })
+    key_summary(&result.key_id, &result.key_metadata.key_state, &result.key_metadata.key_usage)
 }
 
 fn reply(result: Value) -> S3Result<AdminResponse> {
@@ -474,7 +457,7 @@ mod tests {
             let valid = valid_id(&value) && value.len() <= 256;
             prop_assert_eq!(result.is_ok(), valid);
             if valid {
-                let encoded = utf8_percent_encode(&value, SEGMENT).to_string();
+                let encoded = super::super::keys::encode_id(&value).to_string();
                 prop_assert!(!encoded.contains('/'));
                 let decoded = percent_encoding::percent_decode_str(&encoded).decode_utf8().unwrap();
                 prop_assert_eq!(decoded.as_ref(), value.as_str());
