@@ -332,6 +332,32 @@ fn admin_query_by_key_requires_both_actions_before_lookup_and_again_on_resume() 
                 return_metadata: true,
                 ..query.clone()
             };
+            let hybrid_cursor = query_vectors_by_key(&req, &bucket, INDEX, hybrid.clone(), 1, None)
+                .await
+                .expect("first hybrid page")
+                .next
+                .expect("second hybrid page");
+            let held = fixture.app.vector_numeric_proof_cache().saturate_text_query_budget_for_test();
+            let missing = QueryByKey {
+                key: "missing".into(),
+                ..hybrid.clone()
+            };
+            // Admission must happen before the source lookup, including when a cursor reruns the search.
+            for (attempt, resume) in [(missing, None), (hybrid.clone(), Some(hybrid_cursor.clone()))] {
+                assert!(matches!(
+                    query_vectors_by_key(&req, &bucket, INDEX, attempt, 1, resume).await,
+                    Err(QueryByKeyError::Request(error)) if error.status_code() == Some(StatusCode::SERVICE_UNAVAILABLE)
+                ));
+            }
+            query_vectors_by_key(&req, &bucket, INDEX, query.clone(), 1, None)
+                .await
+                .expect("vector-only requests use no text capacity");
+            drop(held);
+            let resumed = query_vectors_by_key(&req, &bucket, INDEX, hybrid.clone(), 1, Some(hybrid_cursor))
+                .await
+                .expect("same hybrid cursor can resume after capacity returns");
+            assert_eq!(resumed.matches.len(), 1);
+            assert!(resumed.next.is_none());
             let page = query_vectors_by_key(&req, &bucket, INDEX, hybrid.clone(), 2, None)
                 .await
                 .unwrap();

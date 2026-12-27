@@ -85,6 +85,23 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 .ok()
                 .and_then(NonZeroUsize::new)
                 .ok_or_else(|| ProtocolError::validation("topK", "must be between 1 and 10000"))?;
+            let fields = input
+                .query_texts
+                .iter()
+                .flatten()
+                .map(|q| (q.metadata_key.as_str(), q.text.as_str()))
+                .collect::<Vec<_>>();
+            // Key cursors recompute the ranking on every page. Reserve text capacity before taking index guards.
+            let text_permit = if fields.is_empty() {
+                None
+            } else {
+                Some(
+                    self.numeric_proof_cache
+                        .acquire_text_query_upfront()
+                        .await
+                        .map_err(text_query_error)?,
+                )
+            };
             let bound = self.bind_current_index(context).await?;
             let head = bound.entry.head().expected_head();
             let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
@@ -106,12 +123,6 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             {
                 return Err(PaginationError::InvalidToken.into());
             }
-            let fields = input
-                .query_texts
-                .iter()
-                .flatten()
-                .map(|q| (q.metadata_key.as_str(), q.text.as_str()))
-                .collect::<Vec<_>>();
             let search = &bound.index.search;
             if fields.iter().any(|(field, _)| {
                 search.mode != VectorIndexMode::Enhanced || search.is_building(field) || !search.fields.contains_key(*field)
@@ -147,8 +158,9 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             #[cfg(test)]
             bound.engine.pause_query_snapshot(&snapshot, &head).await;
             let (candidates, _) = snapshot
-                .query_matches_with_observation(Some(source), &fields, top_k, filter)
-                .await?;
+                .query_matches_with_observation(Some(source), &fields, top_k, filter, text_permit)
+                .await
+                .map_err(text_query_error)?;
             if candidates.len() > top_k.get() {
                 return Err(VectorServiceError::InvalidContext("query returned too many candidates"));
             }

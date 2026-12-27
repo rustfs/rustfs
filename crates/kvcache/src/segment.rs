@@ -187,7 +187,7 @@ impl SegmentFile {
             }
         };
         check_cancelled()?;
-        let mut buf = AlignedBuf::zeroed(CHUNK);
+        let mut buf = AlignedBuf::try_zeroed(CHUNK).ok_or_else(|| KvError::Corrupt("value buffer allocation".into()))?;
         read_exact_at(&self.file, &mut buf[..BLOCK_SIZE], offset)?;
         if decode_entry_header(&buf[..BLOCK_SIZE])? != *expected {
             return Err(KvError::Corrupt("entry differs from the index".into()));
@@ -202,7 +202,8 @@ impl SegmentFile {
                 .and_then(|start| start.checked_add(verified))
                 .ok_or_else(|| KvError::Corrupt("entry offset".into()))?;
             // Direct I/O reads whole blocks. Padding is outside the checksum.
-            read_exact_at(&self.file, &mut buf[..round_up(len)], pos)?;
+            let padded = checked_round_up(len).ok_or_else(|| KvError::Corrupt("value length overflow".into()))?;
+            read_exact_at(&self.file, &mut buf[..padded], pos)?;
             digest.update(&buf[..len]);
             verified += len as u64;
         }
