@@ -1234,7 +1234,12 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
                 "BUCKET_SETTINGS_ENCRYPTION_WRITE",
                 "BUCKET_SETTINGS_POLICY_WRITE",
                 "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
-                "BUCKET_SETTINGS_VERSIONING_WRITE"
+                "BUCKET_SETTINGS_VERSIONING_WRITE",
+                "CANDIDATE_PAGING",
+                "OBJECT_DELETED_VIEW",
+                "SHARED_TARGET_CONFIRMATION",
+                "SITE_DRIFT_PAGING",
+                "ZIP_PREFIX_SELECTION"
             ])
         );
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({

@@ -1899,6 +1899,28 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
         features.push("BUCKET_SETTINGS_OBJECT_LOCK_WRITE");
         features.push("BUCKET_SETTINGS_VERSIONING_WRITE");
     }
+    if [
+        ("GetBucketLifecycle", "ListTiers"),
+        ("GetBucketReplication", "ListReplicationTargets"),
+        ("GetBucketNotifications", "ListNotificationTargets"),
+    ]
+    .iter()
+    .any(|(read, list)| enabled.contains(read) && enabled.contains(list))
+    {
+        features.push("CANDIDATE_PAGING");
+    }
+    if enabled.contains(&"ListObjectEntries") {
+        features.push("OBJECT_DELETED_VIEW");
+    }
+    if enabled.contains(&"SaveBucketReplicationRule") && enabled.contains(&"GetOperation") {
+        features.push("SHARED_TARGET_CONFIRMATION");
+    }
+    if enabled.contains(&"GetSiteReplicationStatus") {
+        features.push("SITE_DRIFT_PAGING");
+    }
+    if enabled.contains(&"CreateObjectZipDownload") {
+        features.push("ZIP_PREFIX_SELECTION");
+    }
     let mut result = json!({
         "name": "apiCapabilities",
         "apiVersion": "v5",
@@ -2182,6 +2204,44 @@ mod tests {
     }
 
     #[test]
+    fn optional_features_follow_the_final_method_intersection() {
+        for (method, feature) in [
+            ("ListObjectEntries", "OBJECT_DELETED_VIEW"),
+            ("GetSiteReplicationStatus", "SITE_DRIFT_PAGING"),
+            ("CreateObjectZipDownload", "ZIP_PREFIX_SELECTION"),
+        ] {
+            assert_eq!(render_capabilities(vec![method])["features"], json!([feature]));
+            let disabled = capabilities(true, &[method.to_owned()]);
+            assert!(!disabled["features"].as_array().unwrap().contains(&json!(feature)));
+        }
+        for (read, list, feature) in [
+            ("GetBucketLifecycle", "ListTiers", "CANDIDATE_PAGING"),
+            ("GetBucketReplication", "ListReplicationTargets", "CANDIDATE_PAGING"),
+            ("GetBucketNotifications", "ListNotificationTargets", "CANDIDATE_PAGING"),
+            ("SaveBucketReplicationRule", "GetOperation", "SHARED_TARGET_CONFIRMATION"),
+        ] {
+            assert_eq!(render_capabilities(vec![read, list])["features"], json!([feature]));
+            for method in [read, list] {
+                assert!(render_capabilities(vec![method]).get("features").is_none());
+            }
+        }
+        let peer = peer_capabilities(&cluster_methods(&["GetSiteReplicationStatus".to_owned()]));
+        let negotiated = render_capabilities(intersect_peer_methods(cluster_methods(&[]), &[peer]));
+        assert!(
+            !negotiated["methods"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("GetSiteReplicationStatus"))
+        );
+        assert!(
+            !negotiated["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("SITE_DRIFT_PAGING"))
+        );
+    }
+
+    #[test]
     fn disabling_the_snapshot_or_every_section_removes_the_aggregate_feature() {
         for disabled in [
             vec!["GetClusterSnapshot".to_owned()],
@@ -2204,7 +2264,12 @@ mod tests {
                     "BUCKET_SETTINGS_ENCRYPTION_WRITE",
                     "BUCKET_SETTINGS_POLICY_WRITE",
                     "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
-                    "BUCKET_SETTINGS_VERSIONING_WRITE"
+                    "BUCKET_SETTINGS_VERSIONING_WRITE",
+                    "CANDIDATE_PAGING",
+                    "OBJECT_DELETED_VIEW",
+                    "SHARED_TARGET_CONFIRMATION",
+                    "SITE_DRIFT_PAGING",
+                    "ZIP_PREFIX_SELECTION"
                 ])
             );
         }
@@ -2218,7 +2283,12 @@ mod tests {
                 "BUCKET_SETTINGS_ENCRYPTION_WRITE",
                 "BUCKET_SETTINGS_POLICY_WRITE",
                 "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
-                "BUCKET_SETTINGS_VERSIONING_WRITE"
+                "BUCKET_SETTINGS_VERSIONING_WRITE",
+                "CANDIDATE_PAGING",
+                "OBJECT_DELETED_VIEW",
+                "SHARED_TARGET_CONFIRMATION",
+                "SITE_DRIFT_PAGING",
+                "ZIP_PREFIX_SELECTION"
             ]),
         );
     }
@@ -2227,11 +2297,28 @@ mod tests {
     fn bucket_settings_write_discovery_requires_all_settings_methods() {
         assert_eq!(
             capabilities(true, &["GetBucketSettings".to_owned()])["features"],
-            json!(["CLUSTER_SECTIONS", "BUCKET_QUOTA_REQUEST_ID"])
+            json!([
+                "CLUSTER_SECTIONS",
+                "BUCKET_QUOTA_REQUEST_ID",
+                "CANDIDATE_PAGING",
+                "OBJECT_DELETED_VIEW",
+                "SHARED_TARGET_CONFIRMATION",
+                "SITE_DRIFT_PAGING",
+                "ZIP_PREFIX_SELECTION"
+            ])
         );
         assert_eq!(
             capabilities(true, &["UpdateBucketSettings".to_owned()])["features"],
-            json!(["CLUSTER_SECTIONS", "BUCKET_QUOTA_REQUEST_ID", "BUCKET_SETTINGS_NAVIGATION"])
+            json!([
+                "CLUSTER_SECTIONS",
+                "BUCKET_QUOTA_REQUEST_ID",
+                "BUCKET_SETTINGS_NAVIGATION",
+                "CANDIDATE_PAGING",
+                "OBJECT_DELETED_VIEW",
+                "SHARED_TARGET_CONFIRMATION",
+                "SITE_DRIFT_PAGING",
+                "ZIP_PREFIX_SELECTION"
+            ])
         );
         assert_eq!(
             capabilities(true, &["ClearBucketSetting".to_owned()])["features"],
@@ -2240,7 +2327,12 @@ mod tests {
                 "BUCKET_QUOTA_REQUEST_ID",
                 "BUCKET_SETTINGS_NAVIGATION",
                 "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
-                "BUCKET_SETTINGS_VERSIONING_WRITE"
+                "BUCKET_SETTINGS_VERSIONING_WRITE",
+                "CANDIDATE_PAGING",
+                "OBJECT_DELETED_VIEW",
+                "SHARED_TARGET_CONFIRMATION",
+                "SITE_DRIFT_PAGING",
+                "ZIP_PREFIX_SELECTION"
             ])
         );
     }
