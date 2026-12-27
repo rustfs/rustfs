@@ -15,9 +15,10 @@ fn request(path: &str, body: &str) -> AdminRequest {
 
 #[tokio::test]
 async fn user_credentials_reject_query_secrets_unknown_initial_access_and_mixed_mutations() {
-    let name = "用".repeat(85);
-    assert!(create_query(Some(&format!("userId={name}"))).is_ok());
-    assert!(create_query(Some(&format!("userId={name}x"))).is_err());
+    for name in ["a".repeat(250), format!("{}a", "用".repeat(83))] {
+        assert!(create_query(Some(&format!("userId={name}"))).is_ok());
+        assert!(create_query(Some(&format!("userId={name}x"))).is_err());
+    }
     assert_eq!(create_query(Some("userId=one%2B%252F")).unwrap().user_id, "one+%2F");
     for invalid in [
         "",

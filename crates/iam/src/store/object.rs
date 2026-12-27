@@ -2423,6 +2423,10 @@ mod tests {
             assert!(cold.prepare_user_creation(invalid, "never-used".into()).await.is_err());
         }
         assert!(cold.prepare_user_creation("short-secret", "short".into()).await.is_err());
+        assert!(matches!(
+            cold.prepare_user_creation(&"x".repeat(251), "never-used".into()).await,
+            Err(Error::InvalidArgument)
+        ));
     }
 
     #[tokio::test]

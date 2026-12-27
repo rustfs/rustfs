@@ -80,6 +80,7 @@ impl IamSys<ObjectStore> {
     pub async fn prepare_user_creation<'a>(&'a self, name: &'a str, secret_key: String) -> Result<PreparedUserCreation<'a>> {
         validate_target(name)?;
         if !is_access_key_valid(name)
+            || name.len() > 250
             || contains_reserved_chars(name)
             || name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
             || !is_secret_key_valid(&secret_key)

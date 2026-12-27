@@ -33,6 +33,8 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 16 * 1024;
+// A regular user's direct policy mapping is stored as "{id}.json".
+const MAX_NEW_USER_ID_BYTES: usize = MAX_IAM_PATH_SEGMENT_BYTES - ".json".len();
 
 #[derive(Clone, Copy)]
 pub(in crate::admin::handlers) enum UserCredentialV5Handler {
@@ -66,7 +68,7 @@ fn create_query(raw: Option<&str>) -> S3Result<CreateQuery> {
     let query = parse_query::<CreateQuery>(raw)?;
     let name = &query.user_id;
     if !valid_id(name)
-        || name.len() > MAX_IAM_PATH_SEGMENT_BYTES
+        || name.len() > MAX_NEW_USER_ID_BYTES
         || !is_access_key_valid(name)
         || contains_reserved_chars(name)
         || name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
