@@ -57,19 +57,13 @@ async fn policy_changes_reject_ambiguous_names_masks_and_bodies() {
         "?policyId=x&requestId=abc",
         "?policyId=x&requestId=00000000-0000-0000-0000-000000000000",
     ] {
-        assert!(
-            parse(&mut request(Method::POST, query, &body).build(), Method::POST)
-                .await
-                .is_err()
-        );
+        assert!(parse_create(&mut request(Method::POST, query, &body).build()).await.is_err());
     }
     assert!(policy_id("a".repeat(255)).is_ok());
     assert!(policy_id("é".repeat(128)).is_err());
     let patch = json!({"name":"policies/a+%2F","etag":etag,"document":policy("admin:GetPolicy")}).to_string();
     let path = "/a+%252F?updateMask=document";
-    let change = parse(&mut request(Method::PATCH, path, &patch).build(), Method::PATCH)
-        .await
-        .unwrap();
+    let change = parse_update(&mut request(Method::PATCH, path, &patch).build()).await.unwrap();
     assert_eq!(change.id, "a+%2F");
     for uri in [
         "/b?updateMask=document",
@@ -78,30 +72,18 @@ async fn policy_changes_reject_ambiguous_names_masks_and_bodies() {
         "/a+%252F?updateMask=document%2Cname",
         "/a+%252F?updateMask=document&updateMask=document",
     ] {
-        assert!(
-            parse(&mut request(Method::PATCH, uri, &patch).build(), Method::PATCH)
-                .await
-                .is_err()
-        );
+        assert!(parse_update(&mut request(Method::PATCH, uri, &patch).build()).await.is_err());
     }
     for invalid in [body, patch.replace("etag", "ETag"), patch.replace(&"a".repeat(64), "bad")] {
         assert!(
-            parse(&mut request(Method::PATCH, path, &invalid).build(), Method::PATCH)
+            parse_update(&mut request(Method::PATCH, path, &invalid).build())
                 .await
                 .is_err()
         );
     }
     let deletion = format!("/ops?etag=%22{}%22", "a".repeat(64));
-    assert!(
-        parse(&mut request(Method::DELETE, &deletion, "{}").build(), Method::DELETE)
-            .await
-            .is_err()
-    );
-    assert!(
-        parse(&mut request(Method::DELETE, "/ops", "").build(), Method::DELETE)
-            .await
-            .is_err()
-    );
+    assert!(parse_delete(&request(Method::DELETE, &deletion, "{}").build()).is_err());
+    assert!(parse_delete(&request(Method::DELETE, "/ops", "").build()).is_err());
     assert!(reply("ops", true, &json!({"etag":etag})).is_err());
     assert!(reply("ops", false, &json!({"etag":etag,"document":{}})).is_err());
 }

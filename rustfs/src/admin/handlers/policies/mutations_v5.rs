@@ -18,6 +18,7 @@ use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
 use crate::admin::handlers::policies_v5::policy_etag;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::storage_api::ECStore;
 use crate::admin::utils::owned_json_response;
 use http::{Method, StatusCode};
 use matchit::Params;
@@ -93,51 +94,54 @@ fn policy_id(id: String) -> S3Result<String> {
     Ok(id)
 }
 
-async fn parse(req: &mut AdminRequest, method: Method) -> S3Result<Mutation> {
-    if req.method() != method {
+async fn parse_create(req: &mut AdminRequest) -> S3Result<Mutation> {
+    if req.method() != Method::POST {
         return Err(s3_error!(InvalidRequest));
     }
-    match method {
-        Method::POST => {
-            let query: CreateQuery = parse_query(req.uri().query())?;
-            let id = policy_id(query.policy_id)?;
-            let body: CreateBody = read_json_body_with_validated_query(req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
-            Ok(Mutation {
-                id,
-                request_id: query.request_id,
-                etag: None,
-                document: Some(body.document),
-            })
-        }
-        Method::PATCH => {
-            let query: UpdateQuery = parse_query(req.uri().query())?;
-            let id = policy_id(policy_target_id(req.uri().path())?)?;
-            let body: UpdateBody = read_json_body_with_validated_query(req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
-            if query.update_mask != "document" || body.name != name("policies", &id) || !valid_etag(&body.etag) {
-                return Err(s3_error!(InvalidArgument));
-            }
-            Ok(Mutation {
-                id,
-                request_id: query.request_id,
-                etag: Some(body.etag),
-                document: Some(body.document),
-            })
-        }
-        Method::DELETE if req.body_is_known_empty() => {
-            let query: DeleteQuery = parse_query(req.uri().query())?;
-            let id = policy_id(policy_target_id(req.uri().path())?)?;
-            if !valid_etag(&query.etag) {
-                return Err(s3_error!(InvalidArgument));
-            }
-            Ok(Mutation {
-                id,
-                request_id: query.request_id,
-                etag: Some(query.etag),
-                document: None,
-            })
-        }
-        _ => Err(s3_error!(InvalidRequest)),
+    let query: CreateQuery = parse_query(req.uri().query())?;
+    let id = policy_id(query.policy_id)?;
+    let body: CreateBody = read_json_body_with_validated_query(req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
+    Ok(Mutation {
+        id,
+        request_id: query.request_id,
+        etag: None,
+        document: Some(body.document),
+    })
+}
+
+async fn parse_update(req: &mut AdminRequest) -> S3Result<Mutation> {
+    if req.method() != Method::PATCH {
+        return Err(s3_error!(InvalidRequest));
     }
+    let query: UpdateQuery = parse_query(req.uri().query())?;
+    let id = policy_id(policy_target_id(req.uri().path())?)?;
+    let body: UpdateBody = read_json_body_with_validated_query(req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
+    if query.update_mask != "document" || body.name != name("policies", &id) || !valid_etag(&body.etag) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(Mutation {
+        id,
+        request_id: query.request_id,
+        etag: Some(body.etag),
+        document: Some(body.document),
+    })
+}
+
+fn parse_delete(req: &AdminRequest) -> S3Result<Mutation> {
+    if req.method() != Method::DELETE || !req.body_is_known_empty() {
+        return Err(s3_error!(InvalidRequest));
+    }
+    let query: DeleteQuery = parse_query(req.uri().query())?;
+    let id = policy_id(policy_target_id(req.uri().path())?)?;
+    if !valid_etag(&query.etag) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(Mutation {
+        id,
+        request_id: query.request_id,
+        etag: Some(query.etag),
+        document: None,
+    })
 }
 
 fn write_error(error: IamError) -> S3Error {
@@ -169,15 +173,19 @@ fn reply(id: &str, deleting: bool, receipt: &Value) -> S3Result<AdminResponse> {
     owned_json_response(StatusCode::OK, &json!({"name":name("policies", id),"builtIn":false,"etag":etag}))
 }
 
-async fn mutate(mut req: AdminRequest, method: Method, operation: &'static str, action: AdminAction) -> S3Result<AdminResponse> {
-    let store = authenticate_settings_request(&mut req).await?;
-    authorize(&req, action).await?;
+async fn mutate(
+    mut req: AdminRequest,
+    store: Arc<ECStore>,
+    operation: &'static str,
+    action: AdminAction,
+    mutation: Mutation,
+) -> S3Result<AdminResponse> {
     let Mutation {
         id,
         request_id,
         etag,
         document,
-    } = parse(&mut req, method).await?;
+    } = mutation;
     let change = match (&document, &etag) {
         (Some(doc), None) => PolicyChange::Create(doc.parse()?),
         (Some(doc), Some(_)) => PolicyChange::Update(doc.parse()?),
@@ -233,22 +241,34 @@ async fn mutate(mut req: AdminRequest, method: Method, operation: &'static str, 
 
 #[async_trait::async_trait]
 impl Operation for CreatePolicyV5Handler {
-    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        mutate(req, Method::POST, "CreatePolicy", AdminAction::CreatePolicyAdminAction).await
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let action = AdminAction::CreatePolicyAdminAction;
+        let store = authenticate_settings_request(&mut req).await?;
+        authorize(&req, action).await?;
+        let mutation = parse_create(&mut req).await?;
+        mutate(req, store, "CreatePolicy", action, mutation).await
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for UpdatePolicyV5Handler {
-    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        mutate(req, Method::PATCH, "UpdatePolicy", AdminAction::CreatePolicyAdminAction).await
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let action = AdminAction::CreatePolicyAdminAction;
+        let store = authenticate_settings_request(&mut req).await?;
+        authorize(&req, action).await?;
+        let mutation = parse_update(&mut req).await?;
+        mutate(req, store, "UpdatePolicy", action, mutation).await
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for DeletePolicyV5Handler {
-    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        mutate(req, Method::DELETE, "DeletePolicy", AdminAction::DeletePolicyAdminAction).await
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let action = AdminAction::DeletePolicyAdminAction;
+        let store = authenticate_settings_request(&mut req).await?;
+        authorize(&req, action).await?;
+        let mutation = parse_delete(&req)?;
+        mutate(req, store, "DeletePolicy", action, mutation).await
     }
 }
 
