@@ -1234,15 +1234,14 @@ fn admin_route_capability_from_inventory(
         return CapabilityStatus::supported().with_reason("public admin route is registered with an implemented handler");
     }
 
-    match deferred
+    if deferred
         .iter()
         .find(|policy| policy.method() == method && policy.path() == path)
-        .map(|policy| policy.reason())
+        .is_some_and(|policy| policy.reason() != DeferredRoutePolicyReason::NotImplemented)
     {
-        Some(DeferredRoutePolicyReason::NotImplemented) | None => {
-            CapabilityStatus::unsupported().with_reason("public admin route is absent or not implemented")
-        }
-        Some(_) => CapabilityStatus::supported().with_reason("public admin route is registered with contextual authorization"),
+        CapabilityStatus::supported().with_reason("public admin route is registered with contextual authorization")
+    } else {
+        CapabilityStatus::unsupported().with_reason("public admin route is absent or not implemented")
     }
 }
 
@@ -1799,6 +1798,17 @@ mod tests {
                 .state,
                 CapabilityState::Supported,
             );
+        }
+    }
+
+    #[test]
+    fn implemented_service_and_inspection_routes_are_supported() {
+        for (method, path) in [
+            (HttpMethod::Post, "/rustfs/admin/v3/service"),
+            (HttpMethod::Get, "/rustfs/admin/v3/inspect-data"),
+            (HttpMethod::Post, "/rustfs/admin/v3/inspect-data"),
+        ] {
+            assert_eq!(super::admin_route_capability(method, path).state, CapabilityState::Supported);
         }
     }
 

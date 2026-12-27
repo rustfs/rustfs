@@ -860,7 +860,6 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Get, "/rustfs/admin/v3/is-admin", ALL_ADMIN, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v3/list-users", LIST_USERS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Delete, "/rustfs/admin/v3/remove-user", DELETE_USER, RouteRiskLevel::High),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/set-user-status", ENABLE_USER, RouteRiskLevel::High),
     // Resetting somebody else's secret key is the same capability as creating
     // them, so it carries the same action.
     admin(HttpMethod::Put, "/rustfs/admin/v3/set-user-secret-key", CREATE_USER, RouteRiskLevel::High),
@@ -1079,12 +1078,6 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     ),
     admin(HttpMethod::Post, "/rustfs/admin/v3/pools/preflight", DECOMMISSION, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v3/pools/reload", DECOMMISSION, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/decommission/status",
-        DECOMMISSION,
-        RouteRiskLevel::Sensitive,
-    ),
     admin(HttpMethod::Post, "/rustfs/admin/v3/pools/cancel", DECOMMISSION, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v3/pools/clear", DECOMMISSION, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v3/rebalance/start", REBALANCE, RouteRiskLevel::High),
@@ -1936,6 +1929,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/list-remote-targets",
+        GET_BUCKET_TARGET,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
         HttpMethod::Put,
         "/rustfs/admin/v3/set-remote-target",
         SET_BUCKET_TARGET,
@@ -2082,7 +2081,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(
         HttpMethod::Put,
         "/rustfs/admin/v3/site-replication/peer/edit",
-        SITE_REPLICATION_ADD,
+        SITE_REPLICATION_OPERATION,
         RouteRiskLevel::High,
     ),
     admin(
@@ -2142,6 +2141,8 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         HEALTH_INFO,
         RouteRiskLevel::High,
     ),
+    admin(HttpMethod::Get, "/rustfs/admin/v3/inspect-data", INSPECT_DATA, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/v3/inspect-data", INSPECT_DATA, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v4/inspect/archive", INSPECT_DATA, RouteRiskLevel::High),
     admin(
         HttpMethod::Get,
@@ -3460,6 +3461,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Put,
+        "/rustfs/admin/v3/set-user-status",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Put,
         "/rustfs/admin/v3/update-group-members",
         DeferredRoutePolicyReason::MultipleActions,
     ),
@@ -3594,17 +3600,7 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         "/rustfs/admin/v3/idp/openid/list-access-keys-bulk",
         DeferredRoutePolicyReason::MultipleActions,
     ),
-    deferred(HttpMethod::Post, "/rustfs/admin/v3/service", DeferredRoutePolicyReason::NotImplemented),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/inspect-data",
-        DeferredRoutePolicyReason::NotImplemented,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/inspect-data",
-        DeferredRoutePolicyReason::NotImplemented,
-    ),
+    deferred(HttpMethod::Post, "/rustfs/admin/v3/service", DeferredRoutePolicyReason::MultipleActions),
     deferred(
         HttpMethod::Get,
         "/rustfs/admin/v3/datausageinfo",
@@ -3633,6 +3629,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Get,
+        "/rustfs/admin/v3/decommission/status",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Get,
         "/rustfs/admin/v3/pools/maintenance/status",
         DeferredRoutePolicyReason::MultipleActions,
     ),
@@ -3647,11 +3648,6 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         HttpMethod::Post,
         "/rustfs/admin/v3/quota-check/{bucket}",
         DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/list-remote-targets",
-        DeferredRoutePolicyReason::CredentialOnly,
     ),
     // S3-shaped extension routes (handlers::s3_extension), keyed `?<sub-resource>/<bucket>`.
     // Each authorizes one S3 action on the bucket: reset and reset-status
@@ -4352,6 +4348,24 @@ mod tests {
             assert_deferred(HttpMethod::Post, path, DeferredRoutePolicyReason::ContextualAuthorization);
         }
         assert_deferred(HttpMethod::Get, "/rustfs/admin/v3/account/mfa", DeferredRoutePolicyReason::CredentialOnly);
+    }
+
+    #[test]
+    fn route_policy_matches_legacy_handler_actions() {
+        let peer_edit = "/rustfs/admin/v3/site-replication/peer/edit";
+        assert_action(HttpMethod::Put, peer_edit, SITE_REPLICATION_OPERATION);
+        assert_not_action(HttpMethod::Put, peer_edit, SITE_REPLICATION_ADD);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v3/list-remote-targets", GET_BUCKET_TARGET);
+        for method in [HttpMethod::Get, HttpMethod::Post] {
+            assert_action(method, "/rustfs/admin/v3/inspect-data", INSPECT_DATA);
+        }
+        for (method, path) in [
+            (HttpMethod::Post, "/rustfs/admin/v3/service"),
+            (HttpMethod::Put, "/rustfs/admin/v3/set-user-status"),
+            (HttpMethod::Get, "/rustfs/admin/v3/decommission/status"),
+        ] {
+            assert_deferred(method, path, DeferredRoutePolicyReason::MultipleActions);
+        }
     }
 
     #[test]
