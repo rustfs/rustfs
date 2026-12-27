@@ -21,6 +21,7 @@
 //! request-path callers perform the remote calls and response translation.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tracing::debug;
 
@@ -28,6 +29,9 @@ use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt
 use super::replication_object_config::get_replication_config;
 use super::replication_storage_boundary::ObjectOptions;
 use super::replication_target_boundary::{ReplicationTargetStore, TargetClient};
+
+/// How often a proxied request looks at the health its target has by now.
+const OFFLINE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Returns the replication-target clients eligible to serve a proxied read of
 /// `bucket/object`, in rule order. Mirrors MinIO's `getProxyTargets`:
@@ -43,7 +47,8 @@ use super::replication_target_boundary::{ReplicationTargetStore, TargetClient};
 /// - no replication configuration / no matching rule -> empty;
 /// - otherwise every distinct target ARN whose rules match the object,
 ///   resolved through the bucket target system, skipping targets that opted
-///   out of proxying (`disable_proxy`).
+///   out of proxying (`disable_proxy`) and targets known to be offline: a
+///   miss, which any absent key is, would wait out their request timeout.
 pub async fn get_proxy_targets(bucket: &str, object: &str, opts: &ObjectOptions) -> Vec<Arc<TargetClient>> {
     if opts.proxy_request || opts.proxy_header_set {
         return Vec::new();
@@ -66,6 +71,10 @@ pub async fn get_proxy_targets(bucket: &str, object: &str, opts: &ObjectOptions)
         ..Default::default()
     });
 
+    online_proxy_targets(bucket, object, arns).await
+}
+
+async fn online_proxy_targets(bucket: &str, object: &str, arns: Vec<String>) -> Vec<Arc<TargetClient>> {
     let mut targets = Vec::with_capacity(arns.len());
     for arn in arns {
         let Some(client) = ReplicationTargetStore::remote_target_client(bucket, &arn).await else {
@@ -75,10 +84,36 @@ pub async fn get_proxy_targets(bucket: &str, object: &str, opts: &ObjectOptions)
         if client.disable_proxy {
             continue;
         }
+        if ReplicationTargetStore::target_is_known_offline(&client).await {
+            debug!(bucket, object, arn, "read proxy: replication target is offline");
+            continue;
+        }
         targets.push(client);
     }
 
     targets
+}
+
+/// Waits for the answer of a request proxied to `target`, or for the heartbeat
+/// to find the target offline, which returns `None`.
+///
+/// A target that stops answering is still online for [`get_proxy_targets`]
+/// until the next heartbeat. Without this the requests sent to it in between
+/// hold their clients for the whole request timeout, although the heartbeat
+/// has long settled that no answer will come. A target that is merely slow
+/// passes its health checks and is waited for.
+pub async fn proxied_request<T>(target: &Arc<TargetClient>, request: impl Future<Output = T>) -> Option<T> {
+    let mut request = std::pin::pin!(request);
+    loop {
+        tokio::select! {
+            answer = &mut request => return Some(answer),
+            () = tokio::time::sleep(OFFLINE_CHECK_INTERVAL) => {
+                if ReplicationTargetStore::target_is_known_offline(target).await {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -87,6 +122,86 @@ mod tests {
 
     fn opts() -> ObjectOptions {
         ObjectOptions::default()
+    }
+
+    async fn published_target(bucket: &str) -> Arc<TargetClient> {
+        let arn = format!("arn:rustfs:replication:us-east-1:target:{}", uuid::Uuid::new_v4());
+        publish_target(bucket, arn).await
+    }
+
+    async fn publish_target(bucket: &str, arn: String) -> Arc<TargetClient> {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .build();
+        let target = Arc::new(TargetClient {
+            source_bucket: bucket.to_string(),
+            capabilities: Default::default(),
+            upload_slots: None,
+            endpoint: "http://127.0.0.1:1".to_string(),
+            credentials: None,
+            bucket: "target".to_string(),
+            storage_class: String::new(),
+            disable_proxy: false,
+            arn,
+            reset_id: String::new(),
+            site_peer_deployment_id: String::new(),
+            replica_repair_endpoint: None,
+            secure: false,
+            health_check_duration: Duration::from_secs(5),
+            replicate_sync: false,
+            client: Arc::new(aws_sdk_s3::Client::from_conf(config)),
+            timeouts: Default::default(),
+        });
+        ReplicationTargetStore::register_test_target(&target).await;
+        target
+    }
+
+    /// With one of two targets down, a miss is offered to the other one only.
+    #[tokio::test]
+    async fn offline_targets_are_not_asked() {
+        let bucket = "read-proxy-offline-target";
+        let (down, up) = (published_target(bucket).await, published_target(bucket).await);
+        let arns = vec![down.arn.clone(), up.arn.clone()];
+        assert_eq!(online_proxy_targets(bucket, "object", arns.clone()).await.len(), 2);
+
+        ReplicationTargetStore::mark_target_offline_for_test(&down).await;
+
+        let targets = online_proxy_targets(bucket, "object", arns).await;
+        assert_eq!(targets.iter().map(|target| &target.arn).collect::<Vec<_>>(), [&up.arn]);
+    }
+
+    /// A read already waiting for a target that stopped answering ends when the heartbeat finds out; a slow answer from a
+    /// healthy target is waited for.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waits_for_its_target_only_while_the_target_is_online() {
+        let target = published_target("read-proxy-waiting").await;
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            "answer"
+        };
+        assert_eq!(proxied_request(&target, slow).await, Some("answer"));
+
+        let waiting = proxied_request(&target, std::future::pending::<()>());
+        let heartbeat = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            ReplicationTargetStore::mark_target_offline_for_test(&target).await;
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(tokio::join!(waiting, heartbeat).0, None);
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    /// Loading the configuration of the bucket again replaces its clients. The site behind them is as reachable as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_is_not_given_up_because_its_client_was_replaced() {
+        let old = published_target("read-proxy-replaced").await;
+        let new = publish_target("read-proxy-replaced", old.arn.clone()).await;
+        assert!(!Arc::ptr_eq(&old, &new));
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            "answer"
+        };
+        assert_eq!(proxied_request(&old, slow).await, Some("answer"));
     }
 
     /// Anti-loop: a request that was already proxied by a peer must never be

@@ -352,7 +352,7 @@ pub mod bucket {
             delete_replication_state_from_config, delete_replication_version_id, effective_role_target_arn,
             get_global_replication_pool, get_global_replication_stats, get_proxy_targets, init_background_replication,
             invalid_replication_config_status_field, is_site_replication_role, is_site_replication_rule, legacy_role_target_arn,
-            merge_incoming_replication_config, merge_user_replication_config, persist_force_delete_intent,
+            merge_incoming_replication_config, merge_user_replication_config, persist_force_delete_intent, proxied_request,
             read_durable_mrf_backlog, replication_state_to_filemeta, replication_status_to_filemeta, replication_statuses_map,
             replication_target_arn_deployment_id, replication_target_arns, resync_start_conflict_id,
             set_scanner_dirty_usage_mutation_observer, should_remove_replication_target, should_schedule_delete_replication,

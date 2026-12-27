@@ -23,7 +23,7 @@
 //! Downstream: the replication target clients.
 
 use crate::app::object::shared::{ReplicationProxyBlocked, replication_proxy_targets_for_miss};
-use crate::app::storage_api::object_usecase::bucket::replication::record_replication_proxy;
+use crate::app::storage_api::object_usecase::bucket::replication::{proxied_request, record_replication_proxy};
 use crate::app::storage_api::object_usecase::options::get_opts;
 use crate::app::storage_api::object_usecase::{ECStore, StorageObjectOptions as ObjectOptions};
 use http::HeaderMap;
@@ -52,10 +52,13 @@ pub(crate) async fn proxy_get_object_tagging(
         return Ok(None);
     }
     for target in targets {
-        match target
-            .get_object_tagging(&target.bucket, object, opts.version_id.clone())
-            .await
-        {
+        let Some(answer) =
+            proxied_request(&target, target.get_object_tagging(&target.bucket, object, opts.version_id.clone())).await
+        else {
+            debug!(bucket, object, arn = %target.arn, "read proxy: target went offline before it answered");
+            continue;
+        };
+        match answer {
             Ok(remote) => {
                 // MinIO-aligned accounting: one total per proxy attempt, one failed when no target
                 // served it.
@@ -111,10 +114,16 @@ pub(crate) async fn proxy_put_object_tagging(
         return Ok(None);
     };
     for target in targets {
-        match target
-            .put_object_tagging(&target.bucket, object, opts.version_id.clone(), tagging.clone())
-            .await
-        {
+        let Some(answer) = proxied_request(
+            &target,
+            target.put_object_tagging(&target.bucket, object, opts.version_id.clone(), tagging.clone()),
+        )
+        .await
+        else {
+            debug!(bucket, object, arn = %target.arn, "read proxy: target went offline before it answered");
+            continue;
+        };
+        match answer {
             Ok(_) => {
                 record_replication_proxy(bucket, "PutObjectTagging", false).await;
                 return Ok(Some(()));
@@ -143,10 +152,13 @@ pub(crate) async fn proxy_delete_object_tagging(
         return Ok(None);
     }
     for target in targets {
-        match target
-            .delete_object_tagging(&target.bucket, object, opts.version_id.clone())
-            .await
-        {
+        let Some(answer) =
+            proxied_request(&target, target.delete_object_tagging(&target.bucket, object, opts.version_id.clone())).await
+        else {
+            debug!(bucket, object, arn = %target.arn, "read proxy: target went offline before it answered");
+            continue;
+        };
+        match answer {
             Ok(_) => {
                 record_replication_proxy(bucket, "DeleteObjectTagging", false).await;
                 return Ok(Some(()));

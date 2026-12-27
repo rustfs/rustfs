@@ -5342,17 +5342,23 @@ impl DefaultObjectUsecase {
             let part_number = input.part_number;
 
             for target in targets {
-                match target
-                    .get_object(
+                let Some(answer) = proxied_request(
+                    &target,
+                    target.get_object(
                         &target.bucket,
                         key,
                         opts.version_id.clone(),
                         range.clone(),
                         part_number,
                         extra_headers.clone(),
-                    )
-                    .await
-                {
+                    ),
+                )
+                .await
+                else {
+                    debug!(bucket, key, arn = %target.arn, "read proxy: target went offline before it answered");
+                    continue;
+                };
+                match answer {
                     Ok(remote) => {
                         // MinIO-aligned accounting: one total per proxy attempt
                         // (targets were available), one failed when no target

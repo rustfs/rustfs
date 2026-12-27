@@ -394,17 +394,23 @@ impl DefaultObjectUsecase {
                 .map(str::to_owned);
 
             for target in targets {
-                match target
-                    .head_object_for_proxy(
+                let Some(answer) = proxied_request(
+                    &target,
+                    target.head_object_for_proxy(
                         &target.bucket,
                         key,
                         opts.version_id.clone(),
                         range.clone(),
                         part_number,
                         extra_headers.clone(),
-                    )
-                    .await
-                {
+                    ),
+                )
+                .await
+                else {
+                    debug!(bucket, key, arn = %target.arn, "read proxy: target went offline before it answered");
+                    continue;
+                };
+                match answer {
                     Ok(remote) => {
                         // MinIO-aligned accounting: one total per proxy attempt,
                         // one failed when no target served it.

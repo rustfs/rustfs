@@ -262,6 +262,10 @@ impl ReplicationTargetStore {
         BucketTargetSys::get().get_remote_target_client_by_arn(bucket, arn).await
     }
 
+    pub(crate) async fn target_is_known_offline(target_client: &TargetClient) -> bool {
+        BucketTargetSys::get().is_known_offline(target_client).await
+    }
+
     pub(crate) async fn target_is_offline(target_client: &Arc<TargetClient>) -> bool {
         BucketTargetSys::get().is_target_offline(target_client).await
     }

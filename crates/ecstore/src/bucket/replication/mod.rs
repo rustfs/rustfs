@@ -93,7 +93,7 @@ pub use replication_pool::{
     get_global_replication_pool, get_global_replication_stats, init_background_replication, persist_force_delete_intent,
     read_durable_mrf_backlog, resync_start_conflict_id,
 };
-pub use replication_proxy::get_proxy_targets;
+pub use replication_proxy::{get_proxy_targets, proxied_request};
 pub(crate) use replication_queue_boundary::WORKER_MAX_LIMIT;
 pub use replication_queue_boundary::{
     DeletedObjectReplicationInfo, ReplicationBatchAdmission, ReplicationHealQueueResult, ReplicationOperation,
