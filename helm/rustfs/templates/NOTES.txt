@@ -8,3 +8,10 @@
   {{- end }}
 {{- end }}
 {{- end }}
+{{- $np := .Values.networkPolicy }}
+{{- $rfs := .Values.config.rustfs }}
+{{- if and $np.enabled (not $np.allowExternalEgress) (empty $np.extraEgress) (or $rfs.kms.enabled $rfs.obs_endpoint.enabled) }}
+
+WARNING: networkPolicy.allowExternalEgress is false and networkPolicy.extraEgress is empty,
+so RustFS cannot reach the configured KMS or OTLP endpoint. Add an extraEgress rule for it.
+{{- end }}

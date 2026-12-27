@@ -1,16 +1,16 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy }}
 {{- $endpointPort := .Values.service.endpoint.port }}
+{{- if and $np.allowExternal $np.ingressFrom }}
+{{- fail "networkPolicy.ingressFrom requires networkPolicy.allowExternal=false" }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "rustfs.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "rustfs.labels" . | nindent 4 }}
-    {{- with .Values.commonLabels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- mergeOverwrite (fromYaml (include "rustfs.labels" .)) (default (dict) .Values.commonLabels) | toYaml | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -49,10 +49,16 @@ spec:
     - {}
     {{- else }}
     - ports:
-        - port: 53
+        {{- range $np.dnsPorts }}
+        - port: {{ . }}
           protocol: UDP
-        - port: 53
+        - port: {{ . }}
           protocol: TCP
+        {{- end }}
+      {{- with $np.dnsTo }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     - ports:
         - port: {{ $endpointPort }}
           protocol: TCP
