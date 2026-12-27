@@ -2486,16 +2486,35 @@ where
             return Err(Error::GroupNotEmpty);
         }
 
-        edit.delete_empty().await?;
+        self.delete_group_and_publish(group, &*edit).await?;
+        Ok(updated_at)
+    }
 
+    pub(crate) async fn prepare_group_deletion(
+        &self,
+        group: &str,
+        matches: impl FnOnce([u8; 16]) -> bool + Send,
+    ) -> Result<Box<dyn GroupEdit>> {
+        let (edit, record) = self.api.begin_group_update(group).await?;
+        let revision = record.revision.ok_or(Error::GroupRevisionUnavailable)?;
+        if !matches(revision) {
+            return Err(Error::GroupRevisionMismatch);
+        }
+        if !record.group.members.is_empty() {
+            return Err(Error::GroupNotEmpty);
+        }
+        Ok(edit)
+    }
+
+    pub(crate) async fn delete_group_and_publish(&self, group: &str, edit: &dyn GroupEdit) -> Result<()> {
+        edit.delete_empty().await?;
         self.cache.with_write_lock(|cache| {
             let now = OffsetDateTime::now_utc();
             Self::replace_cached_group_members(cache, group, &[], now);
             cache.delete_group(group, now);
             cache.delete_group_policy(group, now);
         });
-
-        Ok(updated_at)
+        Ok(())
     }
 
     async fn save_group_and_publish(&self, group: &str, edit: &dyn GroupEdit, gi: GroupInfo) -> Result<GroupInfo> {

@@ -349,17 +349,31 @@ impl GroupEdit for ObjectGroupEdit {
     }
 
     async fn delete_empty(&self) -> Result<()> {
-        if matches!(self.mode, GroupWriteMode::Conditional(_)) {
-            return Err(Error::InvalidArgument);
-        }
         for path in [&self.policy_path, &self.path] {
-            let opts = self.fenced(IamObjectOptions {
+            let mut opts = self.fenced(IamObjectOptions {
                 delete_prefix: true,
                 delete_prefix_object: true,
                 ..Default::default()
             })?;
+            if let GroupWriteMode::Conditional(target) = &self.mode {
+                if target.is_lock_lost() {
+                    return Err(Error::GroupRevisionUnavailable);
+                }
+                if path == &self.path {
+                    // Reuse the exact object lock acquired before reading the
+                    // generation. Never borrow that key for its policy mapping.
+                    opts.add_write_commit_guard(target);
+                } else if let Some(signal) = target.lock_lost_signal() {
+                    opts.add_namespace_lock_lost_signal(signal);
+                }
+            }
             match self.api.delete_object(ObjectStore::BUCKET_NAME, path, opts).await {
-                Ok(_) | Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => (),
+                Ok(_) => (),
+                Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {
+                    if path == &self.path && matches!(self.mode, GroupWriteMode::Conditional(_)) {
+                        return Err(Error::GroupRevisionMismatch);
+                    }
+                }
                 Err(err) => return Err(err.into()),
             }
         }
@@ -2442,6 +2456,139 @@ mod tests {
         assert_eq!(iam.get_group_info(group).await.expect("unchanged cache").members, stored.group.members);
         assert_eq!(iam.user_group_memberships(&old), [group]);
         assert!(iam.user_group_memberships(&new).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn delete_group_if_revision_checks_disk_members_and_recreation_before_removing_mappings() {
+        use crate::store::{Store, UserType};
+        use crate::{manager::IamCache, sys::IamSys};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let user = plugin_delegation_identity();
+        let member = user.credentials.access_key.clone();
+        store
+            .save_regular_user_revision(&member, &user, None)
+            .await
+            .expect("seed member");
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("initial cache"));
+        let group = "delete-revision";
+        assert!(matches!(iam.prepare_group_deletion(group, |_| true).await, Err(Error::NoSuchGroup(_))));
+        iam.create_group(group, vec![]).await.expect("create empty group");
+        iam.policy_db_set(group, UserType::Reg, true, "readonly")
+            .await
+            .expect("attach policy");
+        let initial = store
+            .group_record(group)
+            .await
+            .expect("group record")
+            .revision
+            .expect("group revision");
+
+        // A different cache performs the legacy update. Neither an old empty
+        // cache nor a current token for a nonempty record can delete it.
+        let peer = IamSys::new(IamCache::new(store.clone()).await.expect("peer cache"));
+        peer.add_users_to_group(group, vec![member.clone()])
+            .await
+            .expect("legacy member addition");
+        let updated = store.group_record(group).await.expect("updated group");
+        assert_ne!(updated.revision, Some(initial));
+        assert!(matches!(
+            iam.prepare_group_deletion(group, |r| r == initial).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        assert!(matches!(
+            iam.prepare_group_deletion(group, |r| Some(r) == updated.revision).await,
+            Err(Error::GroupNotEmpty)
+        ));
+        let (unchanged, revision) = iam.get_group_description_with_revision(group).await.expect("group unchanged");
+        assert_eq!(unchanged.members, std::slice::from_ref(&member));
+        assert_eq!(unchanged.policy, "readonly");
+        assert_eq!(revision, updated.revision);
+
+        peer.remove_users_from_group(group, vec![member])
+            .await
+            .expect("empty without deleting");
+        let empty = store
+            .group_record(group)
+            .await
+            .expect("empty group")
+            .revision
+            .expect("empty revision");
+        let prepared = iam
+            .prepare_group_deletion(group, |r| r == empty)
+            .await
+            .expect("prepare removal");
+        drop(prepared);
+        assert_eq!(store.group_record(group).await.expect("abandoned preflight").revision, Some(empty));
+        iam.prepare_group_deletion(group, |r| r == empty)
+            .await
+            .expect("match generation")
+            .commit()
+            .await
+            .expect("remove empty group");
+        assert!(matches!(store.group_record(group).await, Err(Error::NoSuchGroup(_))));
+        assert!(iam.get_group_info(group).await.is_none());
+        assert!(iam.get_mapped_policy_record(group, UserType::Reg, true).await.is_none());
+        let cold = IamSys::new(IamCache::new(store.clone()).await.expect("reload group and policy records"));
+        assert!(cold.get_group_info(group).await.is_none());
+        assert!(cold.get_mapped_policy_record(group, UserType::Reg, true).await.is_none());
+        cold.create_group(group, vec![]).await.expect("create successor");
+        assert!(matches!(
+            iam.prepare_group_deletion(group, |r| r == empty).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        let (recreated, revision) = cold
+            .get_group_description_with_revision(group)
+            .await
+            .expect("successor exists");
+        assert!(recreated.policy.is_empty() && recreated.members.is_empty());
+        assert_ne!(revision, Some(empty));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn delete_group_if_revision_holds_legacy_and_direct_writers_until_commit() {
+        use crate::store::{GroupInfo, Store};
+        use crate::{manager::IamCache, sys::IamSys};
+        use tokio::time::{Duration, timeout};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("initial cache"));
+        let group = "pinned-delete";
+        iam.create_group(group, vec![]).await.expect("create group");
+        let revision = store.group_record(group).await.expect("group record").revision;
+        let removal = iam
+            .prepare_group_deletion(group, |r| Some(r) == revision)
+            .await
+            .expect("pin group");
+        let legacy = iam.set_group_status(group, false);
+        let rewrite = store.save_group_info(group, GroupInfo::new(vec![]));
+        tokio::pin!(legacy, rewrite);
+        assert!(timeout(Duration::from_millis(100), &mut legacy).await.is_err());
+        assert!(timeout(Duration::from_millis(100), &mut rewrite).await.is_err());
+        // Neither writer is being polled here. The deletion must reuse its
+        // own lock instead of waiting for another writer on the same object.
+        timeout(Duration::from_secs(5), removal.commit())
+            .await
+            .expect("no recursive object locking")
+            .expect("commit deletion");
+        assert!(iam.get_group_info(group).await.is_none());
+        timeout(Duration::from_secs(5), rewrite)
+            .await
+            .expect("release direct writer")
+            .expect("direct replacement");
+        timeout(Duration::from_secs(5), legacy)
+            .await
+            .expect("release legacy writer")
+            .expect("update replacement");
+        let current = store.group_record(group).await.expect("replacement exists");
+        assert_ne!(current.revision, revision);
+        assert_eq!(current.group.status, "disabled");
+        assert!(matches!(
+            iam.prepare_group_deletion(group, |r| Some(r) == revision).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
     }
 
     #[tokio::test]

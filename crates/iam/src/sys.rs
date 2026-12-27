@@ -211,6 +211,28 @@ pub struct IamSys<T> {
     roles_map: HashMap<ARN, String>,
 }
 
+/// An empty group whose storage generation matched under the group transaction
+/// and object locks. Dropping it before commit leaves the group unchanged.
+#[must_use]
+pub struct GroupDeletion<'a, T> {
+    iam: &'a IamSys<T>,
+    group: &'a str,
+    edit: Box<dyn crate::store::GroupEdit>,
+}
+
+impl<T: Store> GroupDeletion<'_, T> {
+    /// Remove the checked group and its mapping, publishing the result before
+    /// releasing its locks.
+    ///
+    /// # Errors
+    /// Returns the underlying persistence error if either removal fails.
+    pub async fn commit(self) -> Result<()> {
+        self.iam.store.delete_group_and_publish(self.group, &*self.edit).await?;
+        self.iam.notify_for_group(self.group).await;
+        Ok(())
+    }
+}
+
 /// The two stamps are captured under the same parent lock. Site peers share
 /// the parent write timestamp, while each store owns its own STS generation.
 pub struct StsPublication {
@@ -2192,6 +2214,22 @@ where
             self.notify_for_group(group).await;
 
             Ok::<_, Error>(updated_at)
+        })
+    }
+
+    /// Pin an existing empty group for a conditional removal. The caller can
+    /// durably claim its request after validation without releasing the locks.
+    ///
+    /// # Errors
+    /// Rejects absent, nonempty, unversioned or stale groups and storage errors.
+    pub fn prepare_group_deletion<'a>(
+        &'a self,
+        group: &'a str,
+        matches: impl FnOnce([u8; 16]) -> bool + Send + 'a,
+    ) -> BoxFuture<'a, Result<GroupDeletion<'a, T>>> {
+        Box::pin(async move {
+            let edit = self.store.prepare_group_deletion(group, matches).await?;
+            Ok(GroupDeletion { iam: self, group, edit })
         })
     }
 
@@ -6671,6 +6709,11 @@ mod tests {
             .update_group_if_revision(group, |_| panic!("no revision to match"), GroupChange::SetEnabled(false))
             .await;
         assert!(matches!(result, Err(Error::GroupRevisionUnavailable)));
+        assert!(matches!(
+            iam.prepare_group_deletion(group, |_| panic!("no deletion revision to match"))
+                .await,
+            Err(Error::GroupRevisionUnavailable)
+        ));
         assert_eq!(iam.get_group_description(group).await.unwrap().status, STATUS_ENABLED);
         assert_eq!(iam.store.api.group_record(group).await.unwrap().group.status, STATUS_ENABLED);
     }

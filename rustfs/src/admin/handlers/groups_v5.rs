@@ -1,7 +1,7 @@
 // Copyright 2024 RustFS Team
 // Licensed under the Apache License, Version 2.0.
 
-//! Group creation, enumeration and conditional membership and status changes for Admin v5.
+//! Group creation, enumeration, conditional changes and removal for Admin v5.
 
 use super::admin_v5::{
     etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, single_node_deployment, valid_etag,
@@ -29,10 +29,12 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(super) mod batch;
+mod delete;
 
 pub(super) struct ListGroupsV5Handler;
 pub(super) struct CreateGroupV5Handler;
 pub(super) struct GetGroupV5Handler;
+pub(super) struct DeleteGroupV5Handler;
 
 pub(super) enum GroupMutationV5Handler {
     AddMembers,
@@ -44,8 +46,22 @@ pub(super) enum GroupMutationV5Handler {
 pub(super) fn is_group_write(method: &str) -> bool {
     matches!(
         method,
-        "CreateGroup" | "BatchModifyGroupMembers" | "AddGroupMembers" | "RemoveGroupMembers" | "EnableGroup" | "DisableGroup"
+        "CreateGroup"
+            | "DeleteGroup"
+            | "BatchModifyGroupMembers"
+            | "AddGroupMembers"
+            | "RemoveGroupMembers"
+            | "EnableGroup"
+            | "DisableGroup"
     )
+}
+
+pub(super) fn can_delete_group(store: &ECStore) -> bool {
+    single_node_deployment(store)
+        && store
+            .weak_instance_ctx()
+            .upgrade()
+            .is_some_and(|ctx| !ctx.lock_manager().is_disabled())
 }
 
 // The policy mapping stores "{id}.json" in a single 255-byte path component.
@@ -139,6 +155,11 @@ fn write_error(error: IamError) -> S3Error {
     match error {
         IamError::GroupRevisionMismatch => etag_mismatch(),
         IamError::GroupRevisionUnavailable => s3_error!(ServiceUnavailable),
+        IamError::GroupNotEmpty => {
+            let mut error = S3Error::new(S3ErrorCode::Custom("GroupNotEmpty".into()));
+            error.set_status_code(StatusCode::PRECONDITION_FAILED);
+            error
+        }
         IamError::GroupAlreadyExists => {
             let mut conflict = S3Error::new(S3ErrorCode::Custom("GroupAlreadyExists".into()));
             conflict.set_status_code(StatusCode::CONFLICT);
