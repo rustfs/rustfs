@@ -6190,6 +6190,164 @@
           }
         }
       },
+      "/pluginDelegations": {
+        "post": {
+          "operationId": "CreatePluginDelegation",
+          "description": "Register an immutable scope for the original IAM user. Requires admin:CreatePluginDelegation. Expiry is within the next 24 hours. Replaying a request ID checks current ownership and requires the same active scope.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatePluginDelegationRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Authorized result.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/PluginDelegation"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pluginDelegations/{delegation}": {
+        "get": {
+          "operationId": "GetPluginDelegation",
+          "description": "Read an active delegation as its original owner with admin:GetPluginDelegation.",
+          "parameters": [
+            {
+              "name": "delegation",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized result.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/PluginDelegation"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pluginDelegations/{delegation}:revoke": {
+        "post": {
+          "operationId": "RevokePluginDelegation",
+          "description": "Require admin:RevokePluginDelegation and the same owner and revision. Revocation stops issuance and further use of attempts bound to this delegation.",
+          "parameters": [
+            {
+              "name": "delegation",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokePluginDelegationRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Acknowledged.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Empty"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pluginDelegations/{delegation}:issueAttempt": {
+        "post": {
+          "operationId": "IssuePluginAttempt",
+          "description": "Only the configured broker with admin:IssuePluginAttempt can issue an attempt. The parent policy and live delegation bound the input version and output prefix. The response is returned once. Never retry automatically.",
+          "parameters": [
+            {
+              "name": "delegation",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuePluginAttemptRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Authorized result.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/AttemptCredentials"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/gatewayKeyInventory": {
         "get": {
           "operationId": "GetGatewayKeyInventory",
@@ -16938,6 +17096,226 @@
           "currentVersion": { "type": "string", "minLength": 1 },
           "availableVersion": { "type": "string", "minLength": 1, "description": "Only present if the cached check found a newer version." },
           "checkTime": { "type": "string", "format": "date-time", "description": "UTC time of the last successful check. Absent if no result has been cached." }
+        }
+      },
+      "Restrictions": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "deployment",
+          "bucket",
+          "inputPrefix",
+          "outputPrefix",
+          "expireTime"
+        ],
+        "properties": {
+          "deployment": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "bucket": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "inputPrefix": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "outputBucket": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "outputPrefix": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Whole-second precision, within the next 24 hours."
+          }
+        }
+      },
+      "PluginDelegation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "revision",
+          "owner",
+          "restrictions"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^pluginDelegations/[0-9a-f]{32}$"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "owner": {
+            "type": "string",
+            "pattern": "^users/[^/]+$"
+          },
+          "restrictions": {
+            "$ref": "#/components/schemas/Restrictions"
+          }
+        }
+      },
+      "CreatePluginDelegationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "restrictions"
+        ],
+        "properties": {
+          "restrictions": {
+            "$ref": "#/components/schemas/Restrictions"
+          }
+        }
+      },
+      "RevokePluginDelegationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "PluginInputObject": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "object",
+          "versionId"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "object": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "versionId": {
+            "type": "string",
+            "minLength": 1,
+            "not": {
+              "const": "null"
+            }
+          }
+        }
+      },
+      "IssuePluginAttemptRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tenant",
+          "runId",
+          "attemptId",
+          "revision",
+          "deployment",
+          "input",
+          "outputBucket",
+          "outputPrefix",
+          "ttl"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "runId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "attemptId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "deployment": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "input": {
+            "$ref": "#/components/schemas/PluginInputObject"
+          },
+          "outputBucket": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "outputPrefix": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ttl": {
+            "type": "string",
+            "pattern": "^([1-9][0-9]?|[1-8][0-9]{2}|900)s$"
+          }
+        }
+      },
+      "AttemptCredentials": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "delegation",
+          "revision",
+          "accessKeyId",
+          "secretAccessKey",
+          "sessionToken",
+          "expireTime"
+        ],
+        "properties": {
+          "delegation": {
+            "type": "string",
+            "pattern": "^pluginDelegations/[0-9a-f]{32}$"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "accessKeyId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "secretAccessKey": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sessionToken": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expireTime": {
+            "type": "string",
+            "format": "date-time"
+          }
         }
       },
       "GatewayKeyInventory": {

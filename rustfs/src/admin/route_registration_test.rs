@@ -481,6 +481,22 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/kmsRestores/{restore}:abort"),
         admin_route(Method::GET, "/v5/kms/backupStatus"),
         admin_route(Method::GET, "/v5/tlsCertificate"),
+        admin_route(Method::POST, "/v5/pluginDelegations"),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}:revoke",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef:revoke",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}:issueAttempt",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef:issueAttempt",
+        ),
         admin_route(Method::GET, "/v5/gatewayKeyInventory"),
         admin_route(Method::GET, "/v5/kms/rekeyStatus"),
         admin_route(Method::POST, "/v5/kms:rekey"),

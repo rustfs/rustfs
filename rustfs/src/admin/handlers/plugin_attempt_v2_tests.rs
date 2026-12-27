@@ -165,6 +165,30 @@ impl Fixture {
         }
         .build()
     }
+    fn v5(&self, method: Method, path: &str, user: &str, body: Option<&Value>) -> AdminRequest {
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(self.context.clone()));
+        let mut extensions = http::Extensions::new();
+        extensions.insert(slot);
+        let request = crate::admin::operation::test_support::TestRequest::new(method, path)
+            .extensions(extensions)
+            .credentials(user, SECRET, None);
+        let mut req = match body {
+            Some(value) => request
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(value).expect("JSON request")),
+            None => request,
+        }
+        .build();
+        req.install_req_info(crate::storage::req_info::ReqInfo {
+            cred: Some(rustfs_credentials::Credentials {
+                access_key: user.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        req
+    }
     fn request(&self, body: &Value) -> AdminRequest {
         self.request_as(BROKER, Some(SECRET), serde_json::to_vec(body).expect("attempt JSON").into())
     }
@@ -172,7 +196,7 @@ impl Fixture {
         let mut router = matchit::Router::new();
         router.insert("/{id}", ()).expect("parameter route");
         let path = format!("/{}", record.id);
-        Issue
+        Issue::Compatible
             .call(self.request(body), router.at(&path).expect("actual delegation ID").params)
             .await
     }
@@ -201,6 +225,122 @@ impl Fixture {
             })
             .await
     }
+}
+
+async fn v5_value(response: AdminResponse) -> Value {
+    let (status, headers, mut body) = response.into_parts();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[http::header::CACHE_CONTROL], "no-store");
+    serde_json::from_slice(&body.store_all_limited(1 << 16).await.expect("bounded response")).expect("response JSON")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn plugin_delegations_v5_preserve_owner_revision_and_broker_separation() {
+    use crate::admin::handlers::plugin_delegations_v5::PluginDelegationV5Handler::{Create, Get, Revoke};
+
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_PLUGIN_BROKERS", Some(r#"{"cross-broker":"runner"}"#)),
+            ("RUSTFS_SKIP_BACKGROUND_TASK", Some("1")),
+        ],
+        async {
+            let fixture = Fixture::new().await;
+            let mut policy = Fixture::parent_policy(true, false);
+            policy["Statement"].as_array_mut().expect("statement array").push(json!({
+            "Effect":"Allow", "Action":["admin:CreatePluginDelegation","admin:GetPluginDelegation","admin:RevokePluginDelegation"]
+        }));
+            fixture.policy(PARENT, policy.clone()).await;
+            fixture.user("other-owner", policy).await;
+            let expires = timestamp(i64::try_from(now().expect("clock")).expect("time") + 3600).expect("timestamp");
+            let body = json!({"restrictions":{"deployment":"runner","bucket":"photos","inputPrefix":"input/",
+            "outputBucket":"artifacts","outputPrefix":"output/","expireTime":expires}});
+            let create = format!("/rustfs/admin/v5/pluginDelegations?requestId={}", uuid::Uuid::new_v4());
+            let registering = || fixture.v5(Method::POST, &create, PARENT, Some(&body));
+            let record = v5_value(Create.call(registering(), Params::new()).await.expect("create")).await;
+            assert_eq!(record["owner"], format!("users/{PARENT}"));
+            assert_eq!(record["restrictions"], body["restrictions"]);
+            assert_eq!(
+                record,
+                v5_value(Create.call(registering(), Params::new()).await.expect("same receipt")).await
+            );
+            let path = format!("/rustfs/admin/v5/{}", record["name"].as_str().expect("resource name"));
+            let read = || fixture.v5(Method::GET, &path, PARENT, None);
+            assert_eq!(record, v5_value(Get.call(read(), Params::new()).await.expect("read")).await);
+            for request in [
+                fixture.v5(Method::GET, &path, "other-owner", None),
+                fixture.v5(Method::GET, &path, PARENT, Some(&json!({}))),
+                fixture.v5(Method::GET, &format!("{path}?view=FULL"), PARENT, None),
+            ] {
+                assert!(Get.call(request, Params::new()).await.is_err());
+            }
+            let run = uuid::Uuid::new_v4();
+            let attempt = uuid::Uuid::new_v4();
+            let prefix = format!("output/74656e616e74/{run}/{attempt}/");
+            let issue_path = format!("{path}:issueAttempt");
+            let input = json!({"tenant":"tenant","runId":run,"attemptId":attempt,"revision":record["revision"],
+            "deployment":"runner","input":{"bucket":"photos","object":"input/photo.png","versionId":fixture.input_version},
+            "outputBucket":"artifacts","outputPrefix":prefix,"ttl":"60s"});
+            let issue = || fixture.v5(Method::POST, &issue_path, BROKER, Some(&input));
+            assert!(
+                Issue::V5
+                    .call(fixture.v5(Method::POST, &issue_path, PARENT, Some(&input)), Params::new())
+                    .await
+                    .is_err()
+            );
+            let mut wrong = input.clone();
+            wrong["input"]["versionId"] = json!("null");
+            assert!(
+                Issue::V5
+                    .call(fixture.v5(Method::POST, &issue_path, BROKER, Some(&wrong)), Params::new())
+                    .await
+                    .is_err()
+            );
+            let issued = v5_value(Issue::V5.call(issue(), Params::new()).await.expect("broker grant")).await;
+            assert_eq!(issued["delegation"], record["name"]);
+            assert_eq!(issued["revision"], record["revision"]);
+            assert!(issued["owner"].is_null() && issued["secretAccessKey"].as_str().is_some_and(|s| !s.is_empty()));
+            let (credential, root) = check_admin_key_valid_with_context(
+                issued["sessionToken"].as_str().expect("token"),
+                issued["accessKeyId"].as_str().expect("access key"),
+                Some(fixture.context.as_ref()),
+            )
+            .await
+            .expect("stored temporary identity");
+            assert!(!root && credential.is_temp());
+            let can_read = || {
+                fixture.allowed(
+                    &credential,
+                    S3Action::GetObjectVersionAction,
+                    "photos",
+                    "input/photo.png",
+                    Some(&fixture.input_version),
+                )
+            };
+            assert!(can_read().await);
+            let revoke = format!("{path}:revoke");
+            let revocation = json!({"revision":record["revision"],"requestId":uuid::Uuid::new_v4()});
+            for request in [
+                fixture.v5(Method::POST, &revoke, "other-owner", Some(&revocation)),
+                fixture.v5(Method::POST, &revoke, PARENT, Some(&json!({"revision":"0".repeat(32)}))),
+            ] {
+                assert!(Revoke.call(request, Params::new()).await.is_err());
+            }
+            assert!(can_read().await);
+            for _ in 0..2 {
+                let request = fixture.v5(Method::POST, &revoke, PARENT, Some(&revocation));
+                assert_eq!(
+                    v5_value(Revoke.call(request, Params::new()).await.expect("idempotent revoke")).await,
+                    json!({})
+                );
+            }
+            assert!(!can_read().await);
+            assert!(Get.call(read(), Params::new()).await.is_err());
+            assert!(Issue::V5.call(issue(), Params::new()).await.is_err());
+            assert!(Create.call(registering(), Params::new()).await.is_err());
+        },
+    )
+    .await;
 }
 
 fn registration_body() -> Vec<u8> {
@@ -501,6 +641,18 @@ async fn delegation_v2_persists_and_vends_with_real_parent_intersection() {
                 .await
                 .expect("revoke v2");
             assert!(fixture.issue(&record, &body).await.is_err(), "revoked v2 cannot issue again");
+            assert!(
+                !fixture
+                    .allowed(
+                        &credential,
+                        S3Action::GetObjectVersionAction,
+                        "photos",
+                        "input/photo.png",
+                        Some(&fixture.input_version)
+                    )
+                    .await,
+                "revocation also stops an already issued attempt"
+            );
         },
     )
     .await;

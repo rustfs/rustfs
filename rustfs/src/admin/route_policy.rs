@@ -697,6 +697,30 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/pluginDelegations",
+        CREATE_PLUGIN_DELEGATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}",
+        GET_PLUGIN_DELEGATION,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}:revoke",
+        REVOKE_PLUGIN_DELEGATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}:issueAttempt",
+        ISSUE_PLUGIN_ATTEMPT,
+        RouteRiskLevel::High,
+    ),
+    admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/gatewayKeyInventory",
         INSPECT_DATA,
@@ -4382,6 +4406,18 @@ mod tests {
 
     #[test]
     fn route_policy_requires_inspect_action_for_gateway_key_inventory() {
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/pluginDelegations", CREATE_PLUGIN_DELEGATION);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/pluginDelegations/{delegation}", GET_PLUGIN_DELEGATION);
+        assert_action(
+            HttpMethod::Post,
+            "/rustfs/admin/v5/pluginDelegations/{delegation}:revoke",
+            REVOKE_PLUGIN_DELEGATION,
+        );
+        assert_action(
+            HttpMethod::Post,
+            "/rustfs/admin/v5/pluginDelegations/{delegation}:issueAttempt",
+            ISSUE_PLUGIN_ATTEMPT,
+        );
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/gatewayKeyInventory", INSPECT_DATA);
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/gatewayKeyInventory", SERVER_INFO);
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/gateway-key-inventory", INSPECT_DATA);

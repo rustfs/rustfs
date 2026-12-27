@@ -91,6 +91,8 @@ pub const POLICYNAME: &str = "policy";
 /// Signed subset of the OIDC policy selection granted independently of IAM mappings.
 pub const OIDC_EXPLICIT_POLICIES_CLAIM: &str = "x-rustfs-internal-oidc-explicit-policies";
 pub const PLUGIN_ATTEMPT_CREDENTIAL_CLAIM: &str = "rustfs:plugin-attempt-v1";
+/// The issuer binds a new attempt to an immutable delegation. This is not a grant.
+pub const PLUGIN_ATTEMPT_DELEGATION_CLAIM: &str = "rustfs:plugin-delegation-v1";
 pub const SESSION_POLICY_NAME: &str = "sessionPolicy";
 pub const SESSION_POLICY_NAME_EXTRACTED: &str = "sessionPolicy-extracted";
 const VERIFIED_FEDERATED_POLICY_CLAIM: &str = "x-rustfs-internal-federated-policy";
@@ -649,6 +651,21 @@ impl PreparedIamAuth {
 }
 
 impl<T: Store> IamSys<T> {
+    async fn active_plugin_attempt(&self, claims: &HashMap<String, Value>) -> bool {
+        let Some(binding) = claims.get(PLUGIN_ATTEMPT_DELEGATION_CLAIM) else {
+            // Previously issued, short-lived sessions have no delegation reference.
+            // They remain subject to their original session and parent checks.
+            return true;
+        };
+        let (Some(id), Some(parent)) = (binding.as_str(), claims.get("parent").and_then(Value::as_str)) else {
+            return false;
+        };
+        let Ok(now) = u64::try_from(OffsetDateTime::now_utc().unix_timestamp()) else {
+            return false;
+        };
+        crate::delegation::read_active(&self.store.api, parent, id, now).await.is_ok()
+    }
+
     /// For the authenticated, explicitly configured broker handler only.
     pub fn read_active_plugin_delegation_for_broker<'a>(
         &'a self,
@@ -2860,6 +2877,7 @@ where
                 || self_service_deny_check(args)
                 || args.claims.get(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM) != Some(&Value::Bool(true))
                 || !matches!(state, PolicyPluginState::Disabled)
+                || !self.active_plugin_attempt(args.claims).await
             {
                 return PreparedIamAuth {
                     needs_existing_object_tag: false,
@@ -3463,7 +3481,7 @@ where
 
         let plugin = Self::policy_plugin_state().await;
         let marked = args.claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
-        if marked && !matches!(plugin, PolicyPluginState::Disabled) {
+        if marked && (!matches!(plugin, PolicyPluginState::Disabled) || !self.active_plugin_attempt(args.claims).await) {
             return Err(IamError::IAMActionNotAllowed);
         }
         let auth = self

@@ -101,6 +101,8 @@ use super::{
         UpdateBucketMigrationV5Handler,
     },
     operation_cancel_v5::{CancelOperationV5Handler, GetKmsRekeyStatusV5Handler},
+    plugin_attempt::Issue,
+    plugin_delegations_v5::PluginDelegationV5Handler,
     plugins_instances::reads_v5::{
         GetPluginInstanceV5Handler, ListExtensionInstancesV5Handler, ListExtensionsV5Handler, ListPluginInstancesV5Handler,
         ListPluginsV5Handler,
@@ -1204,6 +1206,26 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetKmsBackupStatusV5Handler),
     )?;
     router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pluginDelegations",
+        AdminOperation(&PluginDelegationV5Handler::Create),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}",
+        AdminOperation(&PluginDelegationV5Handler::Get),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}:revoke",
+        AdminOperation(&PluginDelegationV5Handler::Revoke),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}:issueAttempt",
+        AdminOperation(&Issue::V5),
+    )?;
+    router.insert(
         Method::GET,
         "/rustfs/admin/v5/gatewayKeyInventory",
         AdminOperation(&GetGatewayKeyInventoryV5Handler),
@@ -1981,6 +2003,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "CreateKmsRestore",
         "AbortKmsRestore",
         "GetKmsBackupStatus",
+        "CreatePluginDelegation",
+        "GetPluginDelegation",
+        "RevokePluginDelegation",
+        "IssuePluginAttempt",
         "GetGatewayKeyInventory",
         "GetTlsCertificate",
         "GetKmsRekeyStatus",
