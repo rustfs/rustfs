@@ -88,6 +88,7 @@ pub(super) async fn authorize(
             | ops::get_v5_groups::NAME
             | ops::get_v5_groups_by_group::NAME
             | ops::get_v5_heal_jobs_by_job::NAME
+            | ops::get_v5_heal_responsibilities::NAME
             | ops::get_v5_heal_summary::NAME
             | ops::get_v5_health_report::NAME
             | ops::get_v5_identity_providers::NAME
@@ -99,9 +100,12 @@ pub(super) async fn authorize(
             | ops::get_v5_kms_rekey_status::NAME
             | ops::get_v5_kms_status::NAME
             | ops::get_v5_legacy_replica_metadata::NAME
+            | ops::get_v5_locks::NAME
             | ops::get_v5_log_entries::NAME
             | ops::get_v5_metric_samples::NAME
             | ops::get_v5_module_switches::NAME
+            | ops::get_v5_nodes_by_node_heal_responsibilities::NAME
+            | ops::get_v5_nodes_by_node_heal_responsibilities_by_responsibility::NAME
             | ops::get_v5_notification_targets::NAME
             | ops::get_v5_object_data_cache::NAME
             | ops::get_v5_operations::NAME
@@ -156,6 +160,7 @@ pub(super) async fn authorize(
             | ops::patch_v5_buckets_by_bucket_quota::NAME
             | ops::patch_v5_buckets_by_bucket_replication_targets_by_target::NAME
             | ops::patch_v5_buckets_by_bucket_settings::NAME
+            | ops::patch_v5_kms_config::NAME
             | ops::patch_v5_replication_sites_by_site::NAME
             | ops::patch_v5_site_replication::NAME
             | ops::patch_v5_tiers_by_tier::NAME
@@ -208,10 +213,21 @@ pub(super) async fn authorize(
             | ops::post_v5_groups_by_group_remove_members::NAME
             | ops::post_v5_heal_jobs::NAME
             | ops::post_v5_heal_jobs_by_job_cancel::NAME
+            | ops::post_v5_heal_responsibilities_by_responsibility_accept_unverified_risk::NAME
+            | ops::post_v5_heal_responsibilities_by_responsibility_recheck::NAME
+            | ops::post_v5_heal_responsibilities_by_responsibility_refresh::NAME
             | ops::post_v5_iam_exports::NAME
+            | ops::post_v5_kms_keys::NAME
             | ops::post_v5_legacy_replica_metadata_repair::NAME
+            | ops::post_v5_locks_by_lock_force_unlock::NAME
+            | ops::post_v5_nodes_by_node_freeze::NAME
+            | ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_accept_unverified_risk::NAME
+            | ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_recheck::NAME
+            | ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_refresh::NAME
             | ops::post_v5_nodes_by_node_restart::NAME
             | ops::post_v5_nodes_by_node_stop::NAME
+            | ops::post_v5_nodes_by_node_unfreeze::NAME
+            | ops::post_v5_object_data_cache_flush::NAME
             | ops::post_v5_object_transfers::NAME
             | ops::post_v5_object_zip_downloads::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
@@ -428,6 +444,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_groups::NAME => Some((ops::get_v5_groups::AUTH, Some(AdminAction::ListGroupsAdminAction))),
         ops::get_v5_groups_by_group::NAME => Some((ops::get_v5_groups_by_group::AUTH, Some(AdminAction::GetGroupAdminAction))),
         ops::get_v5_heal_jobs_by_job::NAME => Some((ops::get_v5_heal_jobs_by_job::AUTH, Some(AdminAction::HealAdminAction))),
+        ops::get_v5_heal_responsibilities::NAME => {
+            Some((ops::get_v5_heal_responsibilities::AUTH, Some(AdminAction::HealAdminAction)))
+        }
         ops::get_v5_heal_summary::NAME => Some((ops::get_v5_heal_summary::AUTH, Some(AdminAction::HealAdminAction))),
         ops::get_v5_health_report::NAME => Some((ops::get_v5_health_report::AUTH, Some(AdminAction::HealthInfoAdminAction))),
         ops::get_v5_identity_providers::NAME => {
@@ -447,9 +466,17 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_legacy_replica_metadata::NAME => {
             Some((ops::get_v5_legacy_replica_metadata::AUTH, Some(AdminAction::ReplicationDiff)))
         }
+        ops::get_v5_locks::NAME => Some((ops::get_v5_locks::AUTH, Some(AdminAction::TopLocksAdminAction))),
         ops::get_v5_log_entries::NAME => Some((ops::get_v5_log_entries::AUTH, Some(AdminAction::ConsoleLogAdminAction))),
         ops::get_v5_metric_samples::NAME => Some((ops::get_v5_metric_samples::AUTH, Some(AdminAction::GetMetricsAction))),
         ops::get_v5_module_switches::NAME => Some((ops::get_v5_module_switches::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_nodes_by_node_heal_responsibilities::NAME => {
+            Some((ops::get_v5_nodes_by_node_heal_responsibilities::AUTH, Some(AdminAction::HealAdminAction)))
+        }
+        ops::get_v5_nodes_by_node_heal_responsibilities_by_responsibility::NAME => Some((
+            ops::get_v5_nodes_by_node_heal_responsibilities_by_responsibility::AUTH,
+            Some(AdminAction::HealAdminAction),
+        )),
         ops::get_v5_notification_targets::NAME => {
             Some((ops::get_v5_notification_targets::AUTH, Some(AdminAction::GetBucketTargetAction)))
         }
@@ -550,6 +577,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
         ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::get_v5_users_by_user_mfa::NAME => Some((ops::get_v5_users_by_user_mfa::AUTH, Some(AdminAction::GetUserAdminAction))),
+        ops::patch_v5_kms_config::NAME => Some((ops::patch_v5_kms_config::AUTH, None)),
         ops::patch_v5_replication_sites_by_site::NAME => {
             Some((ops::patch_v5_replication_sites_by_site::AUTH, Some(AdminAction::SiteReplicationAddAction)))
         }
@@ -606,13 +634,50 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_heal_jobs_by_job_cancel::NAME => {
             Some((ops::post_v5_heal_jobs_by_job_cancel::AUTH, Some(AdminAction::HealAdminAction)))
         }
+        ops::post_v5_heal_responsibilities_by_responsibility_accept_unverified_risk::NAME => Some((
+            ops::post_v5_heal_responsibilities_by_responsibility_accept_unverified_risk::AUTH,
+            Some(AdminAction::HealAdminAction),
+        )),
+        ops::post_v5_heal_responsibilities_by_responsibility_recheck::NAME => Some((
+            ops::post_v5_heal_responsibilities_by_responsibility_recheck::AUTH,
+            Some(AdminAction::HealAdminAction),
+        )),
+        ops::post_v5_heal_responsibilities_by_responsibility_refresh::NAME => Some((
+            ops::post_v5_heal_responsibilities_by_responsibility_refresh::AUTH,
+            Some(AdminAction::HealAdminAction),
+        )),
         ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
+        ops::post_v5_kms_keys::NAME => Some((ops::post_v5_kms_keys::AUTH, None)),
         ops::post_v5_legacy_replica_metadata_repair::NAME => Some((ops::post_v5_legacy_replica_metadata_repair::AUTH, None)),
+        ops::post_v5_locks_by_lock_force_unlock::NAME => {
+            Some((ops::post_v5_locks_by_lock_force_unlock::AUTH, Some(AdminAction::ForceUnlockAdminAction)))
+        }
+        ops::post_v5_nodes_by_node_freeze::NAME => {
+            Some((ops::post_v5_nodes_by_node_freeze::AUTH, Some(AdminAction::ServiceFreezeAdminAction)))
+        }
+        ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_accept_unverified_risk::NAME => Some((
+            ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_accept_unverified_risk::AUTH,
+            Some(AdminAction::HealAdminAction),
+        )),
+        ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_recheck::NAME => Some((
+            ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_recheck::AUTH,
+            Some(AdminAction::HealAdminAction),
+        )),
+        ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_refresh::NAME => Some((
+            ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_refresh::AUTH,
+            Some(AdminAction::HealAdminAction),
+        )),
         ops::post_v5_nodes_by_node_restart::NAME => {
             Some((ops::post_v5_nodes_by_node_restart::AUTH, Some(AdminAction::ServiceRestartAdminAction)))
         }
         ops::post_v5_nodes_by_node_stop::NAME => {
             Some((ops::post_v5_nodes_by_node_stop::AUTH, Some(AdminAction::ServiceStopAdminAction)))
+        }
+        ops::post_v5_nodes_by_node_unfreeze::NAME => {
+            Some((ops::post_v5_nodes_by_node_unfreeze::AUTH, Some(AdminAction::ServiceFreezeAdminAction)))
+        }
+        ops::post_v5_object_data_cache_flush::NAME => {
+            Some((ops::post_v5_object_data_cache_flush::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
         ops::post_v5_object_transfers::NAME => Some((ops::post_v5_object_transfers::AUTH, None)),
         ops::post_v5_object_zip_downloads::NAME => Some((ops::post_v5_object_zip_downloads::AUTH, None)),
@@ -1514,6 +1579,18 @@ mod tests {
 
         for (name, auth, action, permission_expected) in [
             (config::NAME, config::AUTH, "kms:Configure", Permission::SectionRead),
+            (
+                ops::post_v5_kms_keys::NAME,
+                ops::post_v5_kms_keys::AUTH,
+                "kms:Configure",
+                Permission::SectionRead,
+            ),
+            (
+                ops::patch_v5_kms_config::NAME,
+                ops::patch_v5_kms_config::AUTH,
+                "kms:Configure",
+                Permission::SectionRead,
+            ),
             (backup::NAME, backup::AUTH, "kms:Backup", Permission::SectionRead),
             (
                 tls::NAME,
@@ -1575,6 +1652,72 @@ mod tests {
         assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::get_v5_heal_responsibilities::NAME,
+                ops::get_v5_heal_responsibilities::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::get_v5_nodes_by_node_heal_responsibilities::NAME,
+                ops::get_v5_nodes_by_node_heal_responsibilities::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::get_v5_nodes_by_node_heal_responsibilities_by_responsibility::NAME,
+                ops::get_v5_nodes_by_node_heal_responsibilities_by_responsibility::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (ops::get_v5_locks::NAME, ops::get_v5_locks::AUTH, Some(AdminAction::TopLocksAdminAction)),
+            (
+                ops::post_v5_locks_by_lock_force_unlock::NAME,
+                ops::post_v5_locks_by_lock_force_unlock::AUTH,
+                Some(AdminAction::ForceUnlockAdminAction),
+            ),
+            (
+                ops::post_v5_heal_responsibilities_by_responsibility_refresh::NAME,
+                ops::post_v5_heal_responsibilities_by_responsibility_refresh::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::post_v5_heal_responsibilities_by_responsibility_recheck::NAME,
+                ops::post_v5_heal_responsibilities_by_responsibility_recheck::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::post_v5_heal_responsibilities_by_responsibility_accept_unverified_risk::NAME,
+                ops::post_v5_heal_responsibilities_by_responsibility_accept_unverified_risk::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_refresh::NAME,
+                ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_refresh::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_recheck::NAME,
+                ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_recheck::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_accept_unverified_risk::NAME,
+                ops::post_v5_nodes_by_node_heal_responsibilities_by_responsibility_accept_unverified_risk::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
+                ops::post_v5_nodes_by_node_freeze::NAME,
+                ops::post_v5_nodes_by_node_freeze::AUTH,
+                Some(AdminAction::ServiceFreezeAdminAction),
+            ),
+            (
+                ops::post_v5_nodes_by_node_unfreeze::NAME,
+                ops::post_v5_nodes_by_node_unfreeze::AUTH,
+                Some(AdminAction::ServiceFreezeAdminAction),
+            ),
+            (
+                ops::post_v5_object_data_cache_flush::NAME,
+                ops::post_v5_object_data_cache_flush::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
             (summary::NAME, summary::AUTH, Some(AdminAction::HealAdminAction)),
             (
                 ops::post_v5_pools_check_config::NAME,
