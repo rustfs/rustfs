@@ -77,28 +77,28 @@ impl KeyLifecycleV5Handler {
             ),
         }
     }
+}
 
-    async fn parse(self, req: &mut AdminRequest) -> S3Result<(KeyStateEdit, StateChange)> {
-        let edit = match self {
-            Self::Enable => KeyStateEdit::Enable,
-            Self::Disable => KeyStateEdit::Disable,
-            Self::CancelDeletion => KeyStateEdit::CancelDeletion,
-            Self::ScheduleDeletion => {
-                let body: Schedule = read_limited_json_body(req, 16 * 1024).await?;
-                if !(MIN_PENDING_DELETION_WINDOW_DAYS..=MAX_PENDING_DELETION_WINDOW_DAYS).contains(&body.pending_window_in_days) {
-                    return Err(s3_error!(InvalidArgument));
-                }
-                return Ok((
-                    KeyStateEdit::ScheduleDeletion(body.pending_window_in_days),
-                    StateChange {
-                        etag: body.etag,
-                        request_id: body.request_id,
-                    },
-                ));
+async fn read_lifecycle_change(handler: KeyLifecycleV5Handler, req: &mut AdminRequest) -> S3Result<(KeyStateEdit, StateChange)> {
+    let edit = match handler {
+        KeyLifecycleV5Handler::Enable => KeyStateEdit::Enable,
+        KeyLifecycleV5Handler::Disable => KeyStateEdit::Disable,
+        KeyLifecycleV5Handler::CancelDeletion => KeyStateEdit::CancelDeletion,
+        KeyLifecycleV5Handler::ScheduleDeletion => {
+            let body: Schedule = read_limited_json_body(req, 16 * 1024).await?;
+            if !(MIN_PENDING_DELETION_WINDOW_DAYS..=MAX_PENDING_DELETION_WINDOW_DAYS).contains(&body.pending_window_in_days) {
+                return Err(s3_error!(InvalidArgument));
             }
-        };
-        Ok((edit, read_limited_json_body(req, 16 * 1024).await?))
-    }
+            return Ok((
+                KeyStateEdit::ScheduleDeletion(body.pending_window_in_days),
+                StateChange {
+                    etag: body.etag,
+                    request_id: body.request_id,
+                },
+            ));
+        }
+    };
+    Ok((edit, read_limited_json_body(req, 16 * 1024).await?))
 }
 
 /// Bound the durable receipt. GetKmsKey can still return the full live report.
@@ -232,7 +232,7 @@ impl Operation for KeyLifecycleV5Handler {
         .await;
         audit.gate(allowed, operation, Some(&id))?;
         recovery_identity::check(req.headers(), req.uri().query(), store.id)?;
-        let (edit, body) = self.parse(&mut req).await?;
+        let (edit, body) = read_lifecycle_change(*self, &mut req).await?;
         let expected = revision(&body.etag)?;
         let request = match edit {
             KeyStateEdit::ScheduleDeletion(days) => {

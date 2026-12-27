@@ -19,7 +19,7 @@ async fn parse(kind: KmsMetadataV5Handler, query: &str, body: Value) -> bool {
         .header("content-type", "application/json")
         .body(body.to_string())
         .build();
-    let Ok((token, _, _)) = kind.parse(&mut req, "a/b%20").await else { return false };
+    let Ok((token, _, _)) = read_metadata_change(kind, &mut req, "a/b%20").await else { return false };
     revision(&token).is_ok()
 }
 
@@ -61,8 +61,7 @@ async fn empty_description_clears_the_value_like_the_legacy_service() {
         .header("content-type", "application/json")
         .body(body.to_string())
         .build();
-    let (_, change, _) = KmsMetadataV5Handler::Update
-        .parse(&mut req, "a")
+    let (_, change, _) = read_metadata_change(KmsMetadataV5Handler::Update, &mut req, "a")
         .await
         .expect("explicit empty description");
     assert!(matches!(change, Change::Description(None)));

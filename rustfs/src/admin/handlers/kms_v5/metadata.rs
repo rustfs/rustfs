@@ -155,38 +155,42 @@ impl KmsMetadataV5Handler {
             ),
         }
     }
+}
 
-    async fn parse(self, req: &mut AdminRequest, id: &str) -> S3Result<(String, Change, Option<String>)> {
-        match self {
-            Self::Update => {
-                let query: Query = parse_query(req.uri().query())?;
-                let body: Update = read_json_body_with_validated_query(req, BODY_LIMIT).await?;
-                if query.update_mask != "description"
-                    || body.name != format!("kmsKeys/{}", encode_id(id))
-                    || body.description.len() > 8192
-                {
-                    return Err(s3_error!(InvalidArgument));
-                }
-                let description = (!body.description.is_empty()).then_some(body.description);
-                Ok((body.etag, Change::Description(description), query.request_id))
+async fn read_metadata_change(
+    handler: KmsMetadataV5Handler,
+    req: &mut AdminRequest,
+    id: &str,
+) -> S3Result<(String, Change, Option<String>)> {
+    match handler {
+        KmsMetadataV5Handler::Update => {
+            let query: Query = parse_query(req.uri().query())?;
+            let body: Update = read_json_body_with_validated_query(req, BODY_LIMIT).await?;
+            if query.update_mask != "description"
+                || body.name != format!("kmsKeys/{}", encode_id(id))
+                || body.description.len() > 8192
+            {
+                return Err(s3_error!(InvalidArgument));
             }
-            Self::AddTags => {
-                let body: AddTags = read_limited_json_body(req, BODY_LIMIT).await?;
-                validate_keys(body.tags.iter().map(|tag| tag.key.as_str()))?;
-                if body
-                    .tags
-                    .iter()
-                    .any(|tag| tag.value.len() > 256 || tag.value.chars().any(char::is_control))
-                {
-                    return Err(s3_error!(InvalidArgument));
-                }
-                Ok((body.etag, Change::Add(body.tags), body.request_id))
+            let description = (!body.description.is_empty()).then_some(body.description);
+            Ok((body.etag, Change::Description(description), query.request_id))
+        }
+        KmsMetadataV5Handler::AddTags => {
+            let body: AddTags = read_limited_json_body(req, BODY_LIMIT).await?;
+            validate_keys(body.tags.iter().map(|tag| tag.key.as_str()))?;
+            if body
+                .tags
+                .iter()
+                .any(|tag| tag.value.len() > 256 || tag.value.chars().any(char::is_control))
+            {
+                return Err(s3_error!(InvalidArgument));
             }
-            Self::RemoveTags => {
-                let body: RemoveTags = read_limited_json_body(req, BODY_LIMIT).await?;
-                validate_keys(body.tag_keys.iter().map(String::as_str))?;
-                Ok((body.etag, Change::Remove(body.tag_keys), body.request_id))
-            }
+            Ok((body.etag, Change::Add(body.tags), body.request_id))
+        }
+        KmsMetadataV5Handler::RemoveTags => {
+            let body: RemoveTags = read_limited_json_body(req, BODY_LIMIT).await?;
+            validate_keys(body.tag_keys.iter().map(String::as_str))?;
+            Ok((body.etag, Change::Remove(body.tag_keys), body.request_id))
         }
     }
 }
@@ -270,7 +274,7 @@ impl Operation for KmsMetadataV5Handler {
         .await;
         audit.gate_admin(allowed, operation, Some(&id))?;
         recovery_identity::check(req.headers(), req.uri().query(), store.id)?;
-        let (etag, change, request_id) = self.parse(&mut req, &id).await?;
+        let (etag, change, request_id) = read_metadata_change(*self, &mut req, &id).await?;
         let expected = revision(&etag)?;
         let request = Request::new(&req, name, request_id.as_deref(), &(&id, &etag, &change))?;
         if !deployment_methods(&req, &store).await.contains(&name) {

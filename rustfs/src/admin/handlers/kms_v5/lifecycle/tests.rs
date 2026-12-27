@@ -118,7 +118,7 @@ async fn only_schedule_accepts_a_required_integer_window_and_never_accepts_immed
             .header("content-type", "application/json")
             .body(body.to_string())
             .build();
-        let result = handler.parse(&mut req).await.ok().map(|(edit, _)| edit);
+        let result = read_lifecycle_change(handler, &mut req).await.ok().map(|(edit, _)| edit);
         assert_eq!(result, expected);
     }
 }
